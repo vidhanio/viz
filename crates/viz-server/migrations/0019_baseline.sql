@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS harness_catalogs (
+CREATE TABLE harness_catalogs (
     name TEXT PRIMARY KEY,
     data TEXT NOT NULL,
     commands TEXT
@@ -6,14 +6,14 @@ CREATE TABLE IF NOT EXISTS harness_catalogs (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS checkpoint_releases (
+CREATE TABLE checkpoint_releases (
     ref_id TEXT PRIMARY KEY,
     git_dir TEXT NOT NULL
 ) STRICT;
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS project_access (
+CREATE TABLE project_access (
     project TEXT NOT NULL REFERENCES projects(path) ON DELETE CASCADE ON UPDATE CASCADE,
     harness TEXT NOT NULL,
     access TEXT NOT NULL,
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS project_access (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS harness_status (
+CREATE TABLE harness_status (
     name TEXT PRIMARY KEY,
     status TEXT NOT NULL,
     checked_at INTEGER NOT NULL
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS harness_status (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS blobs (
+CREATE TABLE blobs (
     id TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
     mime TEXT NOT NULL,
@@ -41,24 +41,24 @@ CREATE TABLE IF NOT EXISTS blobs (
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS blobs_preview ON blobs(preview) WHERE preview IS NOT NULL;
+CREATE INDEX blobs_preview ON blobs(preview) WHERE preview IS NOT NULL;
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS blob_releases (
+CREATE TABLE blob_releases (
     id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS worktree_releases (
+CREATE TABLE worktree_releases (
     path TEXT PRIMARY KEY,
     token TEXT NOT NULL
 ) WITHOUT ROWID;
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS projects (
+CREATE TABLE projects (
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     path TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS projects (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS threads (
+CREATE TABLE threads (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     title TEXT NOT NULL,
     user_title INTEGER NOT NULL,
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS threads (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS entries (
+CREATE TABLE entries (
     seq INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS entries (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS runs (
+CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     kind TEXT NOT NULL DEFAULT 'prompt' CHECK (kind IN ('prompt', 'unprompted')),
@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS runs (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS run_requests (
+CREATE TABLE run_requests (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     run BLOB NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS run_requests (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS run_checkpoints (
+CREATE TABLE run_checkpoints (
     run BLOB PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
     git_dir TEXT NOT NULL,
     before_ref TEXT NOT NULL,
@@ -154,7 +154,7 @@ CREATE TABLE IF NOT EXISTS run_checkpoints (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS thread_attachments (
+CREATE TABLE thread_attachments (
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     id TEXT NOT NULL,
     blob TEXT NOT NULL REFERENCES blobs(id) ON DELETE RESTRICT,
@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS thread_attachments (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS thread_pulls (
+CREATE TABLE thread_pulls (
     thread BLOB PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     cwd TEXT NOT NULL,
     remote_host TEXT NOT NULL,
@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS thread_pulls (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS launch_requests (
+CREATE TABLE launch_requests (
     request_id TEXT PRIMARY KEY,
     thread BLOB NOT NULL CHECK (length(thread) = 16),
     run BLOB CHECK (length(run) = 16)
@@ -185,7 +185,7 @@ CREATE TABLE IF NOT EXISTS launch_requests (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS fork_requests (
+CREATE TABLE fork_requests (
     request_id TEXT PRIMARY KEY NOT NULL,
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     prompt TEXT
@@ -193,7 +193,7 @@ CREATE TABLE IF NOT EXISTS fork_requests (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS task_receipts (
+CREATE TABLE task_receipts (
     environment TEXT NOT NULL,
     task BLOB NOT NULL CHECK (length(task) = 16),
     thread BLOB NOT NULL CHECK (length(thread) = 16),
@@ -203,7 +203,7 @@ CREATE TABLE IF NOT EXISTS task_receipts (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS task_retractions (
+CREATE TABLE task_retractions (
     environment TEXT NOT NULL,
     task BLOB NOT NULL CHECK (length(task) = 16),
     PRIMARY KEY (environment, task)
@@ -211,7 +211,7 @@ CREATE TABLE IF NOT EXISTS task_retractions (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS task_follow_ups (
+CREATE TABLE task_follow_ups (
     environment TEXT NOT NULL,
     task BLOB NOT NULL CHECK (length(task) = 16),
     run BLOB NOT NULL CHECK (length(run) = 16),
@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS task_follow_ups (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS task_wakes (
+CREATE TABLE task_wakes (
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     task BLOB NOT NULL CHECK (length(task) = 16),
     sequence BLOB NOT NULL CHECK (length(sequence) IN (0, 16)),
@@ -232,7 +232,7 @@ CREATE TABLE IF NOT EXISTS task_wakes (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS agent_tasks (
+CREATE TABLE agent_tasks (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     parent BLOB NOT NULL CHECK (length(parent) = 16),
     parent_run BLOB CHECK (length(parent_run) = 16),
@@ -254,7 +254,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS stopped_task_runs (
+CREATE TABLE stopped_task_runs (
     thread BLOB NOT NULL CHECK (length(thread) = 16),
     run BLOB NOT NULL CHECK (length(run) = 16),
     handled INTEGER NOT NULL CHECK (handled IN (0, 1)),
@@ -263,86 +263,86 @@ CREATE TABLE IF NOT EXISTS stopped_task_runs (
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS threads_project ON threads(project);
+CREATE INDEX threads_project ON threads(project);
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS entries_thread ON entries(thread, id);
+CREATE INDEX entries_thread ON entries(thread, id);
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS entries_tool ON entries(thread, tool_session, json_extract(data, '$.data.body.data.id'))
+CREATE INDEX entries_tool ON entries(thread, tool_session, json_extract(data, '$.data.body.data.id'))
     WHERE tool_session IS NOT NULL;
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS entries_thread_visible
+CREATE INDEX entries_thread_visible
     ON entries(thread, id)
     WHERE json_extract(data, '$.kind') != 'tool_update';
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS entries_thread_turn_starts
+CREATE INDEX entries_thread_turn_starts
     ON entries(thread, id)
     WHERE json_extract(data, '$.kind') IN ('prompt', 'continued');
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS runs_thread ON runs(thread, id DESC);
+CREATE INDEX runs_thread ON runs(thread, id DESC);
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS runs_queue ON runs(thread, position, id) WHERE status = 'queued';
+CREATE INDEX runs_queue ON runs(thread, position, id) WHERE status = 'queued';
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
+CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
 
 -- #[toasty::breakpoint]
 
-CREATE UNIQUE INDEX IF NOT EXISTS runs_active ON runs(thread) WHERE status = 'running';
+CREATE UNIQUE INDEX runs_active ON runs(thread) WHERE status = 'running';
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS run_requests_pending ON run_requests(thread, id) WHERE pending;
+CREATE INDEX run_requests_pending ON run_requests(thread, id) WHERE pending;
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS run_requests_run ON run_requests(run);
+CREATE INDEX run_requests_run ON run_requests(run);
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS thread_attachments_blob ON thread_attachments(blob);
+CREATE INDEX thread_attachments_blob ON thread_attachments(blob);
 
 -- #[toasty::breakpoint]
 
-CREATE UNIQUE INDEX IF NOT EXISTS agent_tasks_request ON agent_tasks (parent, request_id) WHERE request_id IS NOT NULL;
+CREATE UNIQUE INDEX agent_tasks_request ON agent_tasks (parent, request_id) WHERE request_id IS NOT NULL;
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS agent_tasks_pending ON agent_tasks (id) WHERE delivery != 'delivered';
+CREATE INDEX agent_tasks_pending ON agent_tasks (id) WHERE delivery != 'delivered';
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS agent_tasks_family ON agent_tasks (parent, parent_run, wake_run);
+CREATE INDEX agent_tasks_family ON agent_tasks (parent, parent_run, wake_run);
 
 -- #[toasty::breakpoint]
 
-CREATE INDEX IF NOT EXISTS stopped_task_runs_pending ON stopped_task_runs (thread, run) WHERE handled = 0;
+CREATE INDEX stopped_task_runs_pending ON stopped_task_runs (thread, run) WHERE handled = 0;
 
 -- #[toasty::breakpoint]
 
-CREATE VIRTUAL TABLE IF NOT EXISTS search_entries USING fts5(text);
+CREATE VIRTUAL TABLE search_entries USING fts5(text);
 
 -- #[toasty::breakpoint]
 
-CREATE TRIGGER IF NOT EXISTS entry_search_delete AFTER DELETE ON entries BEGIN
+CREATE TRIGGER entry_search_delete AFTER DELETE ON entries BEGIN
     DELETE FROM search_entries WHERE rowid = old.rowid;
 END;
 
 -- #[toasty::breakpoint]
 
-CREATE TABLE IF NOT EXISTS drafts (
+CREATE TABLE drafts (
     id BLOB PRIMARY KEY NOT NULL CHECK (length(id) = 16),
     thread BLOB UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
     launch TEXT,
@@ -350,7 +350,3 @@ CREATE TABLE IF NOT EXISTS drafts (
     updated_at INTEGER NOT NULL,
     CHECK ((thread IS NULL) <> (launch IS NULL))
 ) STRICT;
-
--- #[toasty::breakpoint]
-
-PRAGMA user_version = 19;
