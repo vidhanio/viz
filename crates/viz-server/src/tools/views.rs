@@ -248,6 +248,7 @@ fn line(entry: Entry, text: usize, output: usize) -> Line {
                 .unwrap_or_else(|| "ended".into()),
         ),
         EntryData::Continued => ("continued", String::new()),
+        EntryData::Resumed => ("resumed", String::new()),
         EntryData::TaskResult {
             text: result, task, ..
         } => (

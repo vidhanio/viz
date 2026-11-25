@@ -558,6 +558,16 @@ impl Session<'_> {
                 self.spawn_done(async move { client.stop_thread(id).await });
                 Ok(())
             }
+            ServerEffect::Resume(thread) => {
+                let client = self.client.clone();
+                self.spawn_done(async move {
+                    client
+                        .request(&viz_client::protocol::ResumeThread { thread })
+                        .await
+                        .map(drop)
+                });
+                Ok(())
+            }
             ServerEffect::Project { op_id, change } => {
                 self.project(op_id, change);
                 Ok(())

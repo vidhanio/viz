@@ -16,10 +16,10 @@ use viz_protocol::{
     ListBranches, ListEntries, ListHarnessSessions, ListHarnesses, ListProjects, ListThreads,
     ListWorktrees, MoveThread, ProjectList, ProjectResult, PromoteThread, ReadClone, ReadFile,
     ReadProject, ReadThreadState, RemoveProject, RemoveQueuedInput, RemoveWorktree,
-    RestoreCheckpoint, RetitleThread, SearchFiles, SearchHits, SearchThreads, SendInput,
-    SetProjectAccess, SetThreadAccess, StartClone, StatBlob, SteerQueuedInput, StopThread,
-    ThreadList, ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread,
-    WaitThread,
+    RestoreCheckpoint, ResumeThread, RetitleThread, SearchFiles, SearchHits, SearchThreads,
+    SendInput, SetProjectAccess, SetThreadAccess, StartClone, StatBlob, SteerQueuedInput,
+    StopThread, ThreadList, ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput,
+    UpdateThread, WaitThread,
 };
 
 use super::{Workspace, runs, store};
@@ -159,6 +159,9 @@ handlers! {
         }
         ForkThread, |workspace, input| {
             workspace.fork(input).await
+        }
+        ResumeThread, |workspace, ResumeThread { thread }| {
+            workspace.resume_thread(thread).await
         }
         SendInput, |workspace, ctx, input| {
             if let Some(origin) = &input.origin {

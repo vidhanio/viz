@@ -454,6 +454,15 @@ pub struct SendInput {
     pub origin: Option<Origin>,
 }
 
+/// Ask the agent to pick up where its last turn stopped.
+///
+/// Useful after a rate limit or a failure. The thread shows a `resumed` marker
+/// in place of a prompt; the agent receives a short hidden instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeThread {
+    pub thread: ThreadId,
+}
+
 /// How to deliver input to a busy thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]

@@ -530,7 +530,7 @@ impl Transcript {
                 self.update_tool(entry, &record, None);
                 changed = true;
             }
-            EntryData::Run(_) | EntryData::Continued => {}
+            EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => {}
         }
         if changed {
             self.bump_rev();
@@ -540,7 +540,10 @@ impl Transcript {
     fn entry(&mut self, entry: &Entry) {
         let is_turn_start = matches!(
             entry.data,
-            EntryData::Prompt { .. } | EntryData::Continued | EntryData::TaskResult { .. }
+            EntryData::Prompt { .. }
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. }
         );
         if !self.has_entries {
             self.has_entries = true;
@@ -569,9 +572,10 @@ impl Transcript {
                 }
                 self.start(*id);
             }
-            EntryData::Continued => {
+            EntryData::Continued | EntryData::Resumed => {
                 self.items.push(Item::Continued {
                     key: format!("e{id}"),
+                    resumed: matches!(data, EntryData::Resumed),
                 });
                 self.start(*id);
             }

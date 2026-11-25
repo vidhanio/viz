@@ -82,23 +82,13 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
     let connected = s.model.connected();
 
     let mut bar = row()
-        .key(format!("{}-meta", end.key))
-        .w_full()
-        .pt(S6)
-        .px(S4)
+        .key(format!("{}-actions", end.key))
         .gap(S4)
-        .center_y();
+        .center_y()
+        .shrink()
+        .min_w(0.0);
     if !is_latest {
         bar = bar.group_opacity(0.0, 1.0);
-    }
-
-    if turn.interrupted {
-        bar = bar.child(
-            rune_kit::Badge::new("Interrupted")
-                .build(&t.k)
-                .key("interrupted")
-                .mr(S4),
-        );
     }
 
     if !answer.is_empty() {
@@ -154,10 +144,10 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
         );
     }
 
-    let meta_parts = build_meta_parts(s, turn, cost);
-    if !meta_parts.is_empty() {
+    let parts = build_meta_parts(s, turn, cost);
+    if !parts.is_empty() {
         bar = bar.child(
-            text(meta_parts.join(" · "))
+            text(parts.join(" · "))
                 .font(t.micro)
                 .color(t.faint)
                 .ml(S4)
@@ -167,7 +157,28 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
         );
     }
 
-    Some(bar)
+    Some(
+        row()
+            .key(format!("{}-meta", end.key))
+            .w_full()
+            .pt(S6)
+            .px(S4)
+            .gap(S6)
+            .center_y()
+            .children(turn.interrupted.then(|| interrupted_mark(t)))
+            .child(bar),
+    )
+}
+
+/// Marks a turn the user stopped; unlike the footer's actions it stays
+/// visible on earlier turns.
+fn interrupted_mark(t: &Theme) -> El {
+    row()
+        .key("interrupted")
+        .gap(S4)
+        .center_y()
+        .child(icon(&ui::CIRCLE_STOP, 11.0).color(t.faint).a11y_hidden())
+        .child(text("Interrupted").font(t.micro_medium).color(t.muted))
 }
 
 fn build_meta_parts(s: &Desktop, turn: &TurnView<'_>, cost: Option<String>) -> Vec<String> {
@@ -210,7 +221,7 @@ fn assistant_markdown_style(t: &Theme) -> MarkdownStyle {
     t.markdown()
         .inline_code_bg(t.chip_fill)
         .inline_code_pad(4.0)
-        .code_block(t.surface, Color::TRANSPARENT)
+        .code_block(Color::TRANSPARENT, Color::TRANSPARENT)
         .code_block_padding(S12, 10.0)
         .code_margin(10.0, 12.0)
         .text_width(2.0_f32.mul_add(-CHAT_LANE_PADDING_X, CHAT_CONTENT_MAX_WIDTH))

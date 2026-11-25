@@ -3,8 +3,8 @@
 //! running tool timers.
 
 use viz_client::protocol::{
-    EntryAnchor, EntryData, EntryId, FileRoot, ForkPoint, ForkThread, Forked, LineWindow,
-    SendInput, ThreadId, VizUri,
+    EntryAnchor, EntryData, EntryId, FileRoot, ForkPoint, ForkThread, Forked, LineWindow, ThreadId,
+    VizUri,
 };
 
 use super::selection::{focus_draft, open_in_environment, open_thread, select_thread};
@@ -124,8 +124,8 @@ pub enum TimelineMsg {
     CloseFilePreview,
     /// Dismiss an inline error banner by key.
     DismissError(String),
-    /// Retry the most recent user prompt in the active thread.
-    RetryLastPrompt,
+    /// Ask the agent to continue where its last turn stopped.
+    Resume,
     /// Advance the wall-clock timestamp used for live working timers and
     /// running tool timeout rings.
     TickToolClock(i64),
@@ -390,24 +390,12 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             model.timeline.dismissed_errors.insert(key);
             model.timeline.bump_fold_rev();
         }
-        TimelineMsg::RetryLastPrompt => {
+        TimelineMsg::Resume => {
             if model.connected()
                 && !model.busy()
                 && let Some(thread) = model.selection.selected
-                && let Some(Item::User(user)) = model.transcript().items.iter().rev().find(
-                    |item| matches!(item, Item::User(user) if !user.prompt.text.trim().is_empty()),
-                )
             {
-                if let Some(entry) = user.entry_id.filter(|_| user.full.is_some()) {
-                    let key = user.key.clone();
-                    model
-                        .timeline
-                        .entry_actions
-                        .insert((thread, entry), EntryAction::RetryPrompt);
-                    request_entry(model, key, entry, &mut effects);
-                } else {
-                    retry_prompt(thread, user.prompt.clone(), &mut effects);
-                }
+                effects.push(Effect::Server(ServerEffect::Resume(thread)));
             }
         }
         TimelineMsg::TickToolClock(now) => {
@@ -541,19 +529,6 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
     }
 }
 
-fn retry_prompt(thread: ThreadId, prompt: viz_client::protocol::Prompt, effects: &mut Vec<Effect>) {
-    effects.push(Effect::Server(ServerEffect::SendInput {
-        recovery: None,
-        input: SendInput {
-            thread,
-            mode: None,
-            prompt,
-            request_id: None,
-            origin: None,
-        },
-    }));
-}
-
 fn quote_excerpt(source: &str) -> String {
     let lines: Vec<String> = source
         .lines()
@@ -628,11 +603,6 @@ pub(super) fn apply_entry_loaded(
                             effects,
                         ),
                         Some(EntryAction::EditPrompt) => fork_before(thread, entry, true, effects),
-                        Some(EntryAction::RetryPrompt)
-                            if model.selection.selected == Some(thread) && !model.busy() =>
-                        {
-                            retry_prompt(thread, prompt.clone(), effects);
-                        }
                         _ => {}
                     }
                 }

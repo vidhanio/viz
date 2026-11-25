@@ -24,9 +24,12 @@ pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) origin: Option<&'a Origin>,
     pub(super) request_id: Option<&'a str>,
-    /// The entry of a task's result that stands in for a prompt: the input is
-    /// the agent's, not the user's.
+    /// An entry already appended that stands in for the prompt, such as a
+    /// task's result or a resume marker.
     pub(super) existing_entry: Option<EntryId>,
+    /// The input is the agent's, not the user's, so it does not count as the
+    /// user's activity.
+    pub(super) by_agent: bool,
     pub(super) place: Place,
 }
 
@@ -37,6 +40,7 @@ impl<'a> NewRun<'a> {
             origin: None,
             request_id: None,
             existing_entry: None,
+            by_agent: false,
             place: Place::End,
         }
     }
@@ -73,7 +77,7 @@ pub(super) fn enqueue(db: &Conn, thread: ThreadId, new: NewRun<'_>) -> Result<Ru
         "UPDATE threads SET title = ?2 WHERE id = ?1",
         [thread.into(), title.into()],
     )?;
-    if new.existing_entry.is_some() {
+    if new.by_agent {
         store::touch(db, thread, lifecycle::on_agent_activity)?;
     } else {
         store::touch(db, thread, lifecycle::on_input)?;

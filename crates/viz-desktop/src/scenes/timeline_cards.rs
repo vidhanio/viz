@@ -15,7 +15,7 @@ use super::{
         preview_tool_entry, prompt,
     },
     fixtures::seed_workspace,
-    timeline::{BASE_TS, run_end},
+    timeline::{BASE_TS, run_end, timed_text},
 };
 use crate::{app::Desktop, model::Model};
 
@@ -182,6 +182,15 @@ fn cards_entries() -> Vec<EntryData> {
             None,
             Some("Usage limit reached for this 5-hour window. Resets at 19:00 UTC."),
         ),
+        EntryData::Resumed,
+        timed_text(
+            "resumed-text",
+            "Picking up the rollout plan where it stopped.",
+            false,
+            BASE_TS + 9_000,
+            BASE_TS + 12_000,
+        ),
+        run_end(Some("cancelled"), None, None),
         prompt("Retry with the fallback model."),
         run_end(
             None,

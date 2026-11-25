@@ -88,8 +88,8 @@ pub use requests::{
     FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
     ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, PromoteThread,
-    PromotedThread, ReadFile, RemoveProject, RemoveWorktree, SearchFiles, SendInput, SendMode,
-    Sent, StatBlob, StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
+    PromotedThread, ReadFile, RemoveProject, RemoveWorktree, ResumeThread, SearchFiles, SendInput,
+    SendMode, Sent, StatBlob, StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -266,6 +266,7 @@ methods! {
     LaunchThread => "thread.launch", Launched, OP_CONN_PEER;
     ForkThread => "thread.fork", Forked, OP_PEER;
     SendInput => "thread.send", Sent, OP_CONN_PEER;
+    ResumeThread => "thread.resume", Sent, OP_CONN_PEER;
     Watch => "thread.watch", Watching, OP_CONN;
     Unwatch => "thread.unwatch", Watching, OP_CONN;
     SearchThreads => "threads.search", SearchHits, OP_PEER;

@@ -11,8 +11,8 @@ use crate::{
     model::{CompactionNotice, ErrorKind, MediaItem},
     motion,
     theme::{
-        CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S4, S6, S8, S12, Size,
-        Theme,
+        CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S4, S6, S8, S12,
+        Size, Theme,
     },
     ui::{self, Tone},
     update::{Msg, TimelineMsg},
@@ -197,9 +197,14 @@ fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
-/// Hairline-flanked system divider indicating the agent continued on its own.
-pub fn continued_divider(key: &str, t: &Theme) -> El {
-    hairline_divider(key, &ui::AGENT, "Continued on its own", t.muted, t)
+/// Hairline-flanked divider where the agent picked up again after its turn
+/// ended, on its own or because the user asked it to continue.
+pub fn continued_divider(key: &str, resumed: bool, t: &Theme) -> El {
+    if resumed {
+        hairline_divider(key, &ui::ROTATE_CCW, "Continued", t.muted, t)
+    } else {
+        hairline_divider(key, &ui::AGENT, "Continued on its own", t.muted, t)
+    }
 }
 
 /// Hairline-flanked divider for a non-default ACP stop reason (`max_tokens`,
@@ -361,13 +366,15 @@ pub fn media_card(s: &Desktop, media: &MediaItem, t: &Theme) -> El {
     col().key(media.key.clone()).w_full().py(S4).child(card)
 }
 
-/// Inline turn error banner distinguishing usage-limit warnings from auth and
-/// general failures, with optional Retry and Dismiss actions.
+/// Inline turn error row: the failure's kind and message, a dismiss, and on
+/// the latest turn a quiet `Continue` that asks the agent to pick up where it
+/// stopped.
 pub fn error_banner(
     s: &Desktop,
     key: &str,
     kind: ErrorKind,
     message: &str,
+    latest: bool,
     t: &Theme,
 ) -> Option<El> {
     if s.model.timeline.dismissed_errors.contains(key) {
@@ -377,27 +384,23 @@ pub fn error_banner(
         ErrorKind::UsageLimit => Tone::Warning,
         ErrorKind::Auth | ErrorKind::General => Tone::Danger,
     };
+    let ink = tone.color(t);
     let dismiss_key = key.to_owned();
-    let mut card = rune_kit::Card::new()
-        .accent(tone.color(t))
-        .title(kind.heading(), Some(tone.glyph()))
-        .description(message);
-
-    if s.model.connected() && !s.model.busy() && kind != ErrorKind::Auth {
-        card = card.action(
-            rune_kit::Button::new("Retry")
-                .variant(ButtonVariant::Neutral)
-                .control_size(Size::Small.kit())
-                .icon(&ui::REFRESH_CW)
+    let mut actions = row().gap(S2).center_y();
+    if latest && s.model.connected() && !s.model.busy() && kind != ErrorKind::Auth {
+        actions = actions.child(
+            rune_kit::Button::new("Continue")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(Size::Micro.kit())
+                .icon(&ui::ROTATE_CCW)
                 .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::RetryLastPrompt), tx);
+                    s.dispatch(Msg::Timeline(TimelineMsg::Resume), tx);
                 })
                 .build(&t.k)
-                .key("retry"),
+                .key("continue"),
         );
     }
-
-    card = card.action(
+    actions = actions.child(
         rune_kit::IconButton::new(&ui::CLOSE)
             .help("Dismiss")
             .variant(rune_kit::IconButtonVariant::GhostMuted)
@@ -411,13 +414,40 @@ pub fn error_banner(
             .build(&t.k)
             .key("dismiss"),
     );
-
+    let body = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(S2)
+        .child(text(kind.heading()).font(t.small_medium).color(t.text))
+        .children((!message.trim().is_empty()).then(|| {
+            text(message.trim())
+                .font(t.small)
+                .color(t.muted)
+                .wrap_anywhere()
+        }));
     Some(
-        col()
-            .key(key.to_owned())
-            .w_full()
-            .py(S6)
-            .child(card.build(&t.k)),
+        col().key(key.to_owned()).w_full().py(S6).child(
+            row()
+                .key("error")
+                .role("alert")
+                .w_full()
+                .pl(S12)
+                .pr(S6)
+                .py(S8)
+                .gap(S8)
+                .radius(RADIUS_CARD)
+                .fill(ink.alpha(0.06))
+                .border(HAIRLINE, ink.alpha(0.22))
+                .child(
+                    icon(tone.glyph(), ICON_SMALL)
+                        .color(ink)
+                        .mt(3.0)
+                        .a11y_hidden(),
+                )
+                .child(body)
+                .child(actions),
+        ),
     )
 }
 

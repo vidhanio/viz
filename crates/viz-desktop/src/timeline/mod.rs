@@ -639,7 +639,13 @@ fn render_item(s: &Desktop, item: &Item, pos: StackPos, t: &Theme) -> El {
         Item::User(user) => {
             return lane(user_row::user_row(s, user, pos, t).pb(S4));
         }
-        Item::Continued { .. } => return lane(dividers::continued_divider(&item_row_key(item), t)),
+        Item::Continued { resumed, .. } => {
+            return lane(dividers::continued_divider(
+                &item_row_key(item),
+                *resumed,
+                t,
+            ));
+        }
         Item::TaskResult(result) => task_result::task_result(s, result, t),
         Item::Compaction(notice) => dividers::compaction_divider(s, notice, t),
         Item::Plan(plan) => plan_card::plan_card(s, plan, t),
@@ -703,7 +709,7 @@ fn render_answer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme) -
         }
     }
     for (key, kind, message) in &turn.notices {
-        if let Some(banner) = dividers::error_banner(s, key, *kind, message, t) {
+        if let Some(banner) = dividers::error_banner(s, key, *kind, message, is_latest, t) {
             answer = answer.child(banner);
         }
     }

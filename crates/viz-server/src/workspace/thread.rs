@@ -23,7 +23,10 @@ use super::{
     worker::Intent,
     worktree::{self, Placement},
 };
-use crate::{acp::Housekeeping, error::Error, tasks};
+use crate::{acp::Housekeeping, error::Error, tasks, wire::NewEntry};
+
+/// The hidden instruction a resumed run sends the agent.
+const RESUME_PROMPT: &str = "Continue from where you left off.";
 
 impl Workspace {
     /// Launches a thread; a worktree target is resolved, and a new worktree
@@ -264,6 +267,32 @@ impl Workspace {
         if created {
             self.relist(thread);
         }
+        Ok(sent)
+    }
+
+    /// Queue a run that asks the agent to continue, marked by a `resumed`
+    /// entry in place of a prompt.
+    pub(crate) async fn resume_thread(self: &Arc<Self>, thread: ThreadId) -> Result<Sent, Error> {
+        let ws = Arc::clone(self);
+        let sent = self
+            .db
+            .write_tx(move |tx| {
+                store::require(tx, thread)?;
+                let entry = store::append(tx, thread, &NewEntry::Resumed)?;
+                let prompt = viz_protocol::Prompt::new(RESUME_PROMPT);
+                let run = runs::enqueue(
+                    tx,
+                    thread,
+                    NewRun {
+                        existing_entry: Some(entry),
+                        ..NewRun::new(&prompt)
+                    },
+                )?;
+                Ok(Sent { run })
+            })
+            .await?;
+        ws.kick(thread, false);
+        self.relist(thread);
         Ok(sent)
     }
 

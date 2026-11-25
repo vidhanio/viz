@@ -145,6 +145,9 @@ pub enum EntryData {
     /// The agent continued on its own after its turn ended: the start of an
     /// unprompted run, in place of a prompt.
     Continued,
+    /// The user asked the agent to continue: the start of a run whose prompt
+    /// is a hidden instruction to pick up where it stopped.
+    Resumed,
     TaskResult {
         task: TaskId,
         text: String,

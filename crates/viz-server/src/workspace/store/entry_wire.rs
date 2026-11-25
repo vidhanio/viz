@@ -73,7 +73,7 @@ pub(in crate::workspace) fn preview(entry: &mut Entry, stored_bytes: u64) -> usi
                     .as_mut()
                     .is_some_and(|answer| truncate_head(answer, TEXT_CAP))
         }
-        EntryData::Continued => false,
+        EntryData::Continued | EntryData::Resumed => false,
     };
     if trimmed {
         entry.full = Some(stored_bytes);

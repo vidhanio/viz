@@ -794,6 +794,7 @@ impl Workspace {
             let prompt = viz_protocol::Prompt::new(text);
             let run = NewRun {
                 existing_entry: Some(entry),
+                by_agent: true,
                 ..NewRun::new(&prompt)
             };
             Some(runs::enqueue(db, thread, run)?)

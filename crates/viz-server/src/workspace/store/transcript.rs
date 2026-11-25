@@ -421,7 +421,10 @@ fn page_around(
 }
 
 const fn is_turn_start(entry: &Entry) -> bool {
-    matches!(entry.data, NewEntry::Prompt { .. } | NewEntry::Continued)
+    matches!(
+        entry.data,
+        NewEntry::Prompt { .. } | NewEntry::Continued | NewEntry::Resumed
+    )
 }
 
 fn has_visible_before(db: &Conn, thread: ThreadId, id: EntryId) -> Result<bool, Error> {

@@ -188,6 +188,7 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
         | ServerEffect::Delete { .. }
         | ServerEffect::Move { .. }
         | ServerEffect::Abort(_)
+        | ServerEffect::Resume(_)
         | ServerEffect::Update { op_id: None, .. }
         | ServerEffect::Project { op_id: None, .. }
         | ServerEffect::SteerQueued { .. }

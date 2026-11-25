@@ -11631,6 +11631,56 @@
         }
       }
     },
+    "thread.resume": {
+      "scopes": [
+        "operator",
+        "connector",
+        "peer_tool"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ResumeThread",
+        "description": "Ask the agent to pick up where its last turn stopped.\n\nUseful after a rate limit or a failure. The thread shows a `resumed` marker\nin place of a prompt; the agent receives a short hidden instruction.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Sent",
+        "description": "`thread.send` result.",
+        "type": "object",
+        "properties": {
+          "run": {
+            "description": "The run the input became.",
+            "$ref": "#/$defs/RunId"
+          }
+        },
+        "required": [
+          "run"
+        ],
+        "$defs": {
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      }
+    },
     "thread.watch": {
       "scopes": [
         "operator",
@@ -12062,6 +12112,19 @@
                   "kind": {
                     "type": "string",
                     "const": "continued"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "The user asked the agent to continue: the start of a run whose prompt\nis a hidden instruction to pick up where it stopped.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "resumed"
                   }
                 },
                 "required": [
@@ -15493,6 +15556,19 @@
               "kind": {
                 "type": "string",
                 "const": "continued"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          {
+            "description": "The user asked the agent to continue: the start of a run whose prompt\nis a hidden instruction to pick up where it stopped.",
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "resumed"
               }
             },
             "required": [

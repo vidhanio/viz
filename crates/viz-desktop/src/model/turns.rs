@@ -286,7 +286,7 @@ fn record_span(turn: &mut TurnView<'_>, start: Option<i64>, end: Option<i64>) {
 pub fn item_row_key(item: &Item) -> String {
     match item {
         Item::User(_) => format!("{}-row", item.key()),
-        Item::Continued { key } => format!("turn-{key}-continued"),
+        Item::Continued { key, .. } => format!("turn-{key}-continued"),
         _ => item.key().to_owned(),
     }
 }

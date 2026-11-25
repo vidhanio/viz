@@ -353,6 +353,8 @@ pub enum ServerEffect {
     },
     /// Stop an active run on a thread.
     Abort(ThreadId),
+    /// Ask the agent to continue where its last turn stopped.
+    Resume(ThreadId),
     /// Update a project pin.
     Project {
         /// Optional optimistic mutation id.

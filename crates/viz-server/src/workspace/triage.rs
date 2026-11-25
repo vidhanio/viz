@@ -48,7 +48,10 @@ impl Workspace {
                 let mut sources = row(
                     tx,
                     "SELECT json_extract(session, '$.title'), (SELECT prompt FROM runs
-                        WHERE thread = t.id AND kind = 'prompt' ORDER BY id DESC LIMIT 1)
+                        WHERE thread = t.id AND kind = 'prompt' AND NOT EXISTS (
+                            SELECT 1 FROM entries e WHERE e.id = runs.prompt_entry
+                                AND json_extract(e.data, '$.kind') = 'resumed'
+                        ) ORDER BY id DESC LIMIT 1)
                      FROM threads AS t WHERE id = ?1",
                     [thread.into()],
                 )?

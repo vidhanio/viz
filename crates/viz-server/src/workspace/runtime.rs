@@ -403,7 +403,10 @@ fn handoff_note(
     let turns = rows(
         db,
         "SELECT prompt, coalesce(answer, '') FROM runs WHERE thread = ?1 AND kind = 'prompt'
-            AND status IN ('completed', 'failed', 'cancelled', 'interrupted') ORDER BY id DESC",
+            AND status IN ('completed', 'failed', 'cancelled', 'interrupted') AND NOT EXISTS (
+                SELECT 1 FROM entries e WHERE e.id = runs.prompt_entry
+                    AND json_extract(e.data, '$.kind') = 'resumed'
+            ) ORDER BY id DESC",
         [thread.into()],
     )?
     .map(|mut row| {

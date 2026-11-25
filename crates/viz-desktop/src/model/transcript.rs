@@ -138,10 +138,13 @@ pub enum Item {
     Compaction(CompactionNotice),
     /// Non-text media or embedded resource emitted by the agent.
     Media(MediaItem),
-    /// The agent resumed work on its own.
+    /// The agent picked up work after its turn ended: on its own, or because
+    /// the user asked it to continue.
     Continued {
         /// Stable element key.
         key: String,
+        /// The user asked for it (`EntryData::Resumed`).
+        resumed: bool,
     },
     /// A non-default ACP stop reason shown in the activity timeline.
     TurnStatus {
@@ -182,7 +185,7 @@ impl Item {
             Self::TurnEnd(end) => &end.key,
             Self::Text { key, .. }
             | Self::Thinking { key, .. }
-            | Self::Continued { key }
+            | Self::Continued { key, .. }
             | Self::TurnStatus { key, .. }
             | Self::Notice { key, .. } => key,
         }
