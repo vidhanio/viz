@@ -402,11 +402,14 @@ fn handoff_note(
 ) -> Result<String, Error> {
     let turns = rows(
         db,
-        "SELECT text, coalesce(answer, '') FROM runs WHERE thread = ?1 AND kind = 'prompt'
+        "SELECT prompt, coalesce(answer, '') FROM runs WHERE thread = ?1 AND kind = 'prompt'
             AND status IN ('completed', 'failed', 'cancelled', 'interrupted') ORDER BY id DESC",
         [thread.into()],
     )?
-    .map(|mut row| Ok((row.str(0)?, row.str(1)?)))
+    .map(|mut row| {
+        let prompt: viz_protocol::Prompt = store::from_json(&row.str(0)?)?;
+        Ok((prompt.display_text(), row.str(1)?))
+    })
     .collect::<Result<Vec<_>, Error>>()?;
     let reason = match handoff {
         Handoff::Moved { from } => Reason::Moved { from, to: cwd },

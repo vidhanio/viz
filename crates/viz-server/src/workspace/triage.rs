@@ -68,13 +68,18 @@ impl Workspace {
                 let (prior, _) = store::metadata(tx, thread)?;
                 let mut sources = row(
                     tx,
-                    "SELECT json_extract(session, '$.title'), (SELECT text FROM runs
-                        WHERE thread = t.id AND kind = 'prompt' AND text <> '' ORDER BY id DESC LIMIT 1)
+                    "SELECT json_extract(session, '$.title'), (SELECT prompt FROM runs
+                        WHERE thread = t.id AND kind = 'prompt' ORDER BY id DESC LIMIT 1)
                      FROM threads AS t WHERE id = ?1",
                     [thread.into()],
                 )?
                 .ok_or(Error::NoThread(thread))?;
-                let (harness, prompt) = (sources.opt_str(0)?, sources.opt_str(1)?);
+                let harness = sources.opt_str(0)?;
+                let prompt = sources
+                    .opt_str(1)?
+                    .map(|json| store::from_json::<viz_protocol::Prompt>(&json))
+                    .transpose()?
+                    .map(|prompt| prompt.display_text());
                 let next = threads::retitle(prior.clone(), harness.as_deref(), prompt.as_deref());
                 store::save_metadata(tx, thread, &next)?;
                 Ok(store::updated(&prior, &next))
