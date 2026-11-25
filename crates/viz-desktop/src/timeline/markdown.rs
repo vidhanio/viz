@@ -261,9 +261,9 @@ fn scan_prose_entities(
                 continue;
             }
         } else if i + ENTITY_ID_LEN <= bytes.len()
+            && matches!(&bytes[i..i + 4], b"thr_" | b"tsk_" | b"ent_" | b"prj_")
             && is_id_start_boundary(slice, i)
             && is_id_end_boundary(slice, i + ENTITY_ID_LEN)
-            && matches!(&bytes[i..i + 4], b"thr_" | b"tsk_" | b"ent_" | b"prj_")
             && let Some(entity) = EntityRef::parse(&slice[i..i + ENTITY_ID_LEN])
         {
             let uri = entity.to_uri();
@@ -295,11 +295,16 @@ fn is_id_start_boundary(slice: &str, idx: usize) -> bool {
             .is_some_and(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '/' && ch != ':')
 }
 
+/// Whether an id ending at byte `end` is followed by a non-id character.
+///
+/// `end` may fall inside a multi-byte character (for example when an
+/// `→` sits within the candidate span); that span can't be an ASCII id, so it
+/// isn't a boundary.
 fn is_id_end_boundary(slice: &str, end: usize) -> bool {
     end >= slice.len()
-        || slice[end..]
-            .chars()
-            .next()
+        || slice
+            .get(end..)
+            .and_then(|rest| rest.chars().next())
             .is_some_and(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
 }
 
