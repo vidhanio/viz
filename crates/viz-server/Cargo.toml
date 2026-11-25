@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 viz-client.workspace = true
 rusqlite_migration.workspace = true
+toasty.workspace = true
+toasty-core.workspace = true
+toasty-driver-sqlite.workspace = true
 jiff.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

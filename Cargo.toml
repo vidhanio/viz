@@ -60,8 +60,13 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false }
 rmcp = "3.11"
 rfd = { version = "0.18", default-features = false }
-rusqlite = { version = "0.43", features = ["backup", "blob", "bundled"] }
-rusqlite_migration = "2.9"
+rusqlite = { version = "0.40", features = ["backup", "blob", "bundled"] }
+rusqlite_migration = "2.6.0, <2.7"
+toasty = { git = "https://github.com/tokio-rs/toasty", branch = "main", default-features = false, features = [
+  "migration",
+] }
+toasty-core = { git = "https://github.com/tokio-rs/toasty", branch = "main" }
+toasty-driver-sqlite = { git = "https://github.com/tokio-rs/toasty", branch = "main" }
 rustix = "1"
 rustls = { version = "0.23", default-features = false }
 schemars = "1"

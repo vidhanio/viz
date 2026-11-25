@@ -1,44 +1,53 @@
-//! Unsent drafts: one per existing thread, any number for threads not yet
-//! launched. Each save or delete is a workspace delta, so every client's
-//! sidebar and composer follow.
+//! Typed storage for unsent thread and launch drafts.
 
-use viz_protocol::{Draft, DraftId, DraftLaunch, DraftTarget, ThreadId};
+use toasty::Model;
+use toasty_core::driver::operation::TransactionMode;
+use uuid::Uuid;
+use viz_protocol::{Draft, DraftId, DraftTarget, ThreadId};
 
 use super::{
     Workspace,
     notifications::EntityChange,
-    sql::{Conn, Row, exec, row, rows},
-    store::{self, from_json, json},
+    store::{from_json, json},
 };
 use crate::error::Error;
 
-const COLUMNS: &str = "id, thread, launch, prompt, updated_at";
+#[derive(Debug, Model)]
+#[table = "drafts"]
+pub(super) struct StoredDraft {
+    #[key]
+    id: Vec<u8>,
+    #[unique]
+    thread: Option<Vec<u8>>,
+    launch: Option<String>,
+    prompt: String,
+    updated_at: i64,
+}
 
 impl Workspace {
     pub(crate) async fn list_drafts(&self) -> Result<Vec<Draft>, Error> {
         self.db
-            .read(|db| {
-                rows(
-                    db,
-                    &format!("SELECT {COLUMNS} FROM drafts ORDER BY updated_at DESC"),
-                    [],
-                )?
-                .map(|mut row| decode(&mut row))
-                .collect()
+            .orm_read(async |db| {
+                StoredDraft::all()
+                    .order_by(StoredDraft::fields().updated_at().desc())
+                    .exec(db)
+                    .await?
+                    .into_iter()
+                    .map(decode)
+                    .collect()
             })
             .await
     }
 
     pub(crate) async fn read_draft(&self, draft: DraftId) -> Result<Option<Draft>, Error> {
         self.db
-            .read(move |db| {
-                row(
-                    db,
-                    &format!("SELECT {COLUMNS} FROM drafts WHERE id = ?1"),
-                    [draft.into()],
-                )?
-                .map(|mut row| decode(&mut row))
-                .transpose()
+            .orm_read(async move |db| {
+                StoredDraft::filter_by_id(draft.as_uuid().as_bytes().to_vec())
+                    .first()
+                    .exec(db)
+                    .await?
+                    .map(decode)
+                    .transpose()
             })
             .await
     }
@@ -47,37 +56,55 @@ impl Workspace {
         let id = draft.id;
         let replaced = self
             .db
-            .write_tx(move |tx| {
-                let (thread, launch) = match &draft.target {
+            .orm_write(async move |db| {
+                let mut tx = db
+                    .transaction_builder()
+                    .mode(TransactionMode::Immediate)
+                    .begin()
+                    .await?;
+                let (thread, launch, replaced) = match &draft.target {
                     DraftTarget::Thread { thread } => {
-                        store::require(tx, *thread)?;
-                        (Some(*thread), None)
+                        let key = thread.as_uuid().as_bytes().to_vec();
+                        let exists = toasty::sql::query("SELECT 1 FROM threads WHERE id = ?1")
+                            .bind(key.clone())
+                            .exec(&mut tx)
+                            .await?;
+                        if exists.is_empty() {
+                            return Err(Error::NoThread(*thread));
+                        }
+                        let previous = StoredDraft::filter(
+                            StoredDraft::fields().thread().eq(Some(key.clone())),
+                        )
+                        .first()
+                        .exec(&mut tx)
+                        .await?;
+                        let replaced = previous
+                            .map(|row| uuid(&row.id).map(DraftId::from_uuid))
+                            .transpose()?
+                            .filter(|previous| *previous != id);
+                        if let Some(previous) = replaced {
+                            StoredDraft::delete_by_id(
+                                &mut tx,
+                                previous.as_uuid().as_bytes().to_vec(),
+                            )
+                            .await?;
+                        }
+                        (Some(key), None, replaced)
                     }
-                    DraftTarget::Launch(launch) => (None, Some(json(launch)?)),
+                    DraftTarget::Launch(launch) => (None, Some(json(launch)?), None),
                 };
-                let replaced = match thread {
-                    Some(thread) => replace_thread_draft(tx, thread, draft.id)?,
-                    None => Vec::new(),
-                };
-                exec(
-                    tx,
-                    "INSERT INTO drafts (id, thread, launch, prompt, updated_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5)
-                    ON CONFLICT(id) DO UPDATE SET thread = excluded.thread,
-                        launch = excluded.launch, prompt = excluded.prompt,
-                        updated_at = excluded.updated_at",
-                    [
-                        draft.id.into(),
-                        thread.into(),
-                        launch.into(),
-                        json(&draft.prompt)?.into(),
-                        draft.updated_at.into(),
-                    ],
-                )?;
+                StoredDraft::upsert_by_id(id.as_uuid().as_bytes().to_vec())
+                    .thread(thread)
+                    .launch(launch)
+                    .prompt(json(&draft.prompt)?)
+                    .updated_at(draft.updated_at)
+                    .exec(&mut tx)
+                    .await?;
+                tx.commit().await?;
                 Ok(replaced)
             })
             .await?;
-        for draft in replaced {
+        if let Some(draft) = replaced {
             self.emit_entity(EntityChange::DraftRemoved(draft));
         }
         self.emit_entity(EntityChange::DraftUpsert(id));
@@ -86,8 +113,8 @@ impl Workspace {
 
     pub(crate) async fn delete_draft(&self, draft: DraftId) -> Result<(), Error> {
         self.db
-            .write(move |db| {
-                exec(db, "DELETE FROM drafts WHERE id = ?1", [draft.into()])?;
+            .orm_write(async move |db| {
+                StoredDraft::delete_by_id(db, draft.as_uuid().as_bytes().to_vec()).await?;
                 Ok(())
             })
             .await?;
@@ -96,33 +123,22 @@ impl Workspace {
     }
 }
 
-/// Deletes `thread`'s draft unless it is `keep`, returning what it removed.
-fn replace_thread_draft(db: &Conn, thread: ThreadId, keep: DraftId) -> Result<Vec<DraftId>, Error> {
-    let removed = rows(
-        db,
-        "SELECT id FROM drafts WHERE thread = ?1 AND id <> ?2",
-        [thread.into(), keep.into()],
-    )?
-    .map(|row| row.id(0))
-    .collect::<Result<Vec<DraftId>, Error>>()?;
-    exec(
-        db,
-        "DELETE FROM drafts WHERE thread = ?1 AND id <> ?2",
-        [thread.into(), keep.into()],
-    )?;
-    Ok(removed)
+fn uuid(bytes: &[u8]) -> Result<Uuid, Error> {
+    Uuid::from_slice(bytes).map_err(Error::corrupt)
 }
 
-fn decode(row: &mut Row) -> Result<Draft, Error> {
-    let target = match (row.opt_id::<ThreadId>(1)?, row.opt_str(2)?) {
-        (Some(thread), _) => DraftTarget::Thread { thread },
-        (None, Some(launch)) => DraftTarget::Launch(Box::new(from_json::<DraftLaunch>(&launch)?)),
+fn decode(row: StoredDraft) -> Result<Draft, Error> {
+    let target = match (row.thread, row.launch) {
+        (Some(thread), _) => DraftTarget::Thread {
+            thread: ThreadId::from_uuid(uuid(&thread)?),
+        },
+        (None, Some(launch)) => DraftTarget::Launch(Box::new(from_json(&launch)?)),
         (None, None) => return Err(Error::corrupt("draft without a target")),
     };
     Ok(Draft {
-        id: row.id(0)?,
+        id: DraftId::from_uuid(uuid(&row.id)?),
         target,
-        prompt: from_json(&row.str(3)?)?,
-        updated_at: row.i64(4)?,
+        prompt: from_json(&row.prompt)?,
+        updated_at: row.updated_at,
     })
 }

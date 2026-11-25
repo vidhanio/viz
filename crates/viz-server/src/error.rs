@@ -62,6 +62,8 @@ pub(crate) enum Error {
     },
     #[error("workspace database: {0}")]
     Storage(#[from] rusqlite::Error),
+    #[error("workspace database: {0}")]
+    Toasty(#[from] toasty::Error),
     #[error("workspace SQLite writer stopped")]
     WriterStopped,
     /// A stored value this version cannot interpret.
@@ -145,6 +147,7 @@ impl Error {
             }
             Self::Peer { kind, .. } => *kind,
             Self::Storage(_)
+            | Self::Toasty(_)
             | Self::WriterStopped
             | Self::Corrupt(_)
             | Self::Json(_)

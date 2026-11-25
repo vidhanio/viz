@@ -1,10 +1,9 @@
 //! Upgrade the workspace database at startup.
 //!
-//! One transaction holds the write lock while the old database is backed up
-//! and every pending migration runs, so a failed upgrade leaves the database
-//! as it was. Foreign keys are not enforced meanwhile: dropping a table to
-//! rebuild it would otherwise delete the rows referring to it. They are
-//! checked before the commit instead.
+//! The historical upgrades share a write transaction and a pre-upgrade backup.
+//! They check foreign keys before commit because several upgrades rebuild
+//! tables with foreign key enforcement suspended. Toasty applies subsequent
+//! migrations with foreign keys enabled and records them in its own ledger.
 
 mod uuid_ids;
 
@@ -17,8 +16,14 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, backup::Backup, params};
 use rusqlite_migration::{HookError, M, Migrations};
+use toasty::{
+    Db,
+    migration::{MigrationFile, MigrationSet},
+};
+use toasty_driver_sqlite::{Sqlite, Synchronous};
 
-use crate::workspace::blobs;
+use super::{BUSY_TIMEOUT, READ_POOL_SIZE};
+use crate::workspace::{blobs, drafts::StoredDraft};
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0001_baseline.sql"),
@@ -39,9 +44,31 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0016_resource_releases.sql"),
     include_str!("../../../migrations/0017_uuid_ids.sql"),
     include_str!("../../../migrations/0018_drop_thread_order.sql"),
-    include_str!("../../../migrations/0019_drafts.sql"),
 ];
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The final version ever stored in SQLite’s `user_version`. Drafts were
+/// originally shipped at this version, before Toasty tracked migrations.
+const DRAFT_SCHEMA_VERSION: usize = 19;
+
+/// Toasty owns schema changes after the historical SQLite data conversions.
+const ORM_MIGRATIONS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+    DRAFT_SCHEMA_VERSION as u64,
+    "0019_drafts",
+    include_str!("../../../migrations/0019_drafts.sql"),
+)]);
+
+pub(super) async fn open_orm(path: &Path) -> anyhow::Result<Db> {
+    let driver = Sqlite::open(path)
+        .foreign_keys(true)
+        .busy_timeout(BUSY_TIMEOUT)
+        .synchronous(Synchronous::Normal);
+    let db = Db::builder()
+        .models(toasty::models!(StoredDraft))
+        .max_pool_size(READ_POOL_SIZE)
+        .build(driver)
+        .await?;
+    ORM_MIGRATIONS.apply(&db).await?;
+    Ok(db)
+}
 
 pub(super) fn open(path: &Path) -> anyhow::Result<Connection> {
     let mut db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -68,6 +95,9 @@ pub(super) fn open_reader(path: &Path) -> anyhow::Result<Connection> {
 fn migrate(db: &mut Connection, path: &Path) -> anyhow::Result<()> {
     db.set_transaction_behavior(TransactionBehavior::Immediate);
     let current = schema_version(db)?;
+    if current == DRAFT_SCHEMA_VERSION {
+        return Ok(());
+    }
     ensure!(
         current <= MIGRATIONS.len(),
         "workspace schema version {current} exceeds supported version {}",

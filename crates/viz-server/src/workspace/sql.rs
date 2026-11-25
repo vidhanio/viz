@@ -7,6 +7,8 @@
 
 mod migrations;
 
+pub(super) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -19,7 +21,7 @@ use rusqlite::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
-use viz_protocol::{DraftId, EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
+use viz_protocol::{EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
 
 use crate::error::Error;
 
@@ -69,6 +71,7 @@ impl Drop for PooledReader {
 pub(crate) struct Database {
     writer: mpsc::UnboundedSender<WriteJob>,
     readers: Arc<ReadPool>,
+    orm: toasty::Db,
 }
 
 impl Database {
@@ -104,6 +107,7 @@ impl Database {
                 }
             })?;
         initialized.await??;
+        let orm = migrations::open_orm(&path).await?;
         let reader_conns = tokio::task::spawn_blocking(move || {
             (0..READ_POOL_SIZE)
                 .map(|_| migrations::open_reader(&path))
@@ -112,11 +116,32 @@ impl Database {
         .await??;
         Ok(Self {
             writer,
+            orm,
             readers: Arc::new(ReadPool {
                 semaphore: Arc::new(Semaphore::new(READ_POOL_SIZE)),
                 connections: Mutex::new(reader_conns),
             }),
         })
+    }
+
+    /// Runs typed reads through Toasty’s connection pool.
+    pub(super) async fn orm_read<T: Send + 'static>(
+        &self,
+        operation: impl AsyncFnOnce(&mut toasty::Db) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut db = self.orm.clone();
+        operation(&mut db).await
+    }
+
+    /// Orders ORM writes with existing workspace mutations on the writer
+    /// thread.
+    pub(super) async fn orm_write<T: Send + 'static>(
+        &self,
+        operation: impl AsyncFnOnce(&mut toasty::Db) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut db = self.orm.clone();
+        self.write(move |_| tokio::runtime::Handle::current().block_on(operation(&mut db)))
+            .await
     }
 
     /// Executes a synchronous read-only query closure on the WAL reader pool.
@@ -289,8 +314,7 @@ sql_ids!(
     EntryId,
     HarnessRequestId,
     TaskId,
-    ProjectId,
-    DraftId
+    ProjectId
 );
 
 impl Value {
