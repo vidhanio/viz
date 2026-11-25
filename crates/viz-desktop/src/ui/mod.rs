@@ -26,7 +26,8 @@ use rune_kit::Loader;
 )]
 pub use self::{
     badge::{
-        Tone, diff_stat, diff_stat_rolling, dot, github_state, pr_state, tooltip_text, with_tooltip,
+        Tone, diff_stat, diff_stat_rolling, dot, github_state, pr_state, toggle_chip, toggle_tint,
+        tooltip_text, with_tooltip,
     },
     dialog::{DialogForm, dialog_actions, dialog_body, dialog_cancel, dialog_subject, sheet},
     entity::{EntityInk, EntityKind, EntityPalette},

@@ -383,7 +383,13 @@ fn model_row(
                     t.faint,
                 )
             },
-            |level| (level.label.clone(), selected_chip_fill(t), t.delegated),
+            |level| {
+                (
+                    level.label.clone(),
+                    ui::toggle_tint(t.delegated, t),
+                    t.delegated,
+                )
+            },
         );
         let mut badge = row()
             .key(format!("completion-levels-{index}"))
@@ -447,11 +453,6 @@ fn thinking_bar(
     bar
 }
 
-/// Tint behind the selected thinking level, shared by row badges and the bar.
-fn selected_chip_fill(t: &Theme) -> Color {
-    t.delegated.alpha(if t.k.dark { 0.22 } else { 0.14 })
-}
-
 fn thinking_chip(
     row_index: usize,
     thinking: Option<usize>,
@@ -459,25 +460,12 @@ fn thinking_chip(
     selected: bool,
     t: &Theme,
 ) -> El {
-    let fill = if selected {
-        selected_chip_fill(t)
-    } else {
-        t.chip_fill
-    };
-    let ink = if selected { t.delegated } else { t.muted };
     let key = thinking.map_or_else(
         || "thinking-chip-default".to_owned(),
         |idx| format!("thinking-chip-{idx}"),
     );
-    let mut chip = row()
-        .key(key)
-        .role("button")
+    ui::toggle_chip(key, None, label, selected, t.delegated, t)
         .label(format!("Thinking: {label}"))
-        .px(S6)
-        .py(S2)
-        .radius(RADIUS_XS)
-        .fill(fill)
-        .preserve_focus_on_press(true)
         .on_press_tx(move |s: &mut Desktop, tx| {
             let cursor = s.draft_cursor();
             s.dispatch(
@@ -489,11 +477,6 @@ fn thinking_chip(
                 tx,
             );
         })
-        .child(text(label).font(t.micro_medium).color(ink).a11y_hidden());
-    if !selected {
-        chip = chip.hover(t.hover_wash).press(t.pressed_wash);
-    }
-    chip
 }
 
 #[expect(

@@ -2,7 +2,7 @@
 //! drag-and-drop accent frame, prompt history recall, length warning, and
 //! footer controls (no voice input).
 
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, icon, row, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, icon, row, text, text_input};
 
 use super::{
     actions::{PillPalette, primary_actions},
@@ -13,9 +13,7 @@ use crate::{
     attachments as attachment_io,
     model::{PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT, available_commands},
     motion,
-    theme::{
-        HAIRLINE, ICON_SMALL, RADIUS_SM, RADIUS_SURFACE, S4, S8, S10, S14, S16, S40, S44, Theme,
-    },
+    theme::{HAIRLINE, ICON_SMALL, RADIUS_SURFACE, S4, S8, S10, S14, S16, S40, S44, Theme},
     ui,
     update::{ComposerMsg, Msg},
 };
@@ -283,48 +281,21 @@ fn compact_chip(s: &Desktop, t: &Theme) -> Option<El> {
         return None;
     }
     let active = s.model.composer.compact_before_send;
-    let label = if active { "Compact" } else { "Keep" };
     Some(
-        row()
-            .key("compact-toggle")
-            .role("button")
-            .label("Compact before send")
-            .a11y_value(if active { "On" } else { "Off" })
-            .h(26.0)
-            .px(S8)
-            .gap(S4)
-            .center_y()
-            .radius(RADIUS_SM)
-            .fill(if active {
-                t.warning.alpha(0.14)
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                HAIRLINE,
-                if active {
-                    t.warning.alpha(0.32)
-                } else {
-                    t.hairline
-                },
-            )
-            .hover_group()
-            .hover(t.hover_wash)
-            .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(|s: &mut Desktop, tx| {
-                s.dispatch(Msg::Composer(ComposerMsg::ToggleCompactBeforeSend), tx);
-            })
-            .child(
-                icon(&ui::MINIMIZE2, ICON_SMALL)
-                    .color(if active { t.warning } else { t.muted })
-                    .a11y_hidden(),
-            )
-            .child(
-                text(label)
-                    .font(t.small_medium)
-                    .color(if active { t.warning } else { t.muted })
-                    .a11y_hidden(),
-            ),
+        ui::toggle_chip(
+            "compact-toggle",
+            Some(&ui::MINIMIZE2),
+            if active { "Compact" } else { "Keep" },
+            active,
+            t.warning,
+            t,
+        )
+        .label("Compact before send")
+        .a11y_value(if active { "On" } else { "Off" })
+        .focusable(true)
+        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .on_press_tx(|s: &mut Desktop, tx| {
+            s.dispatch(Msg::Composer(ComposerMsg::ToggleCompactBeforeSend), tx);
+        }),
     )
 }

@@ -6,7 +6,7 @@ use viz_client::protocol::{GitHubItemKind, GitHubPull, GitHubPullState};
 
 use crate::{
     motion,
-    theme::{DOT, ICON, S6, Theme},
+    theme::{DOT, ICON, ICON_SMALL, RADIUS_XS, S4, S6, S24, Theme},
 };
 
 /// Semantic accent role for status cards, toasts, and inline status elements.
@@ -130,4 +130,39 @@ pub fn dot(color: Color) -> El {
         .radius(DOT / 2.0)
         .fill(color)
         .a11y_hidden()
+}
+
+/// Background tint of an "on" [`toggle_chip`] (and anything that mirrors one).
+pub fn toggle_tint(tint: Color, t: &Theme) -> Color {
+    tint.alpha(if t.k.dark { 0.22 } else { 0.14 })
+}
+
+/// Flat pressable on/off chip: `tint`-washed with `tint` ink when `on`, muted
+/// and transparent otherwise. Callers attach the press handler and a11y.
+pub fn toggle_chip(
+    key: impl Into<String>,
+    glyph: Option<&'static Icon>,
+    label: &str,
+    on: bool,
+    tint: Color,
+    t: &Theme,
+) -> El {
+    let ink = if on { tint } else { t.muted };
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .h(S24)
+        .px(S6)
+        .gap(S4)
+        .center_y()
+        .radius(RADIUS_XS)
+        .preserve_focus_on_press(true)
+        .children(glyph.map(|glyph| icon(glyph, ICON_SMALL).color(ink).a11y_hidden()))
+        .child(text(label).font(t.small_medium).color(ink).a11y_hidden());
+    chip = if on {
+        chip.fill(toggle_tint(tint, t))
+    } else {
+        chip.hover(t.hover_wash).press(t.pressed_wash)
+    };
+    chip
 }
