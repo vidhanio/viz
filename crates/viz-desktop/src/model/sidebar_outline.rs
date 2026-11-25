@@ -14,7 +14,7 @@ use super::{
     Model,
     cache::EnvState,
     filter::FuzzyRanker,
-    sidebar::{ProjectFilter, SHELF_WORKING, effective_shelf},
+    sidebar::{ProjectFilter, effective_shelf},
     timeline::first_non_empty_line,
 };
 
@@ -86,11 +86,9 @@ pub struct SidebarOutline<'a> {
     pub open: Option<ThreadId>,
     /// Active unsent draft thread shown at the top of the list, if any.
     pub draft: Option<DraftPreview<'a>>,
-    /// Pinned top-level threads in manual `pin` order.
-    pub pinned: Vec<&'a ThreadSummary>,
     /// Running, waiting-on-children, or attention-awaiting top-level threads.
     pub working: Vec<&'a ThreadSummary>,
-    /// Main unsettled triage queue in server/manual order.
+    /// Main unsettled triage queue, most recently used first.
     pub active: Vec<&'a ThreadSummary>,
     /// Snoozed threads ordered soonest wake time first.
     pub snoozed: Vec<&'a ThreadSummary>,
@@ -115,7 +113,6 @@ impl<'a> SidebarOutline<'a> {
         let mut outline = Self {
             open: model.selection.selected,
             draft: derive_draft(model, text, filter, &known_projects),
-            pinned: Vec::new(),
             working: Vec::new(),
             active: Vec::new(),
             snoozed: Vec::new(),
@@ -140,7 +137,6 @@ impl<'a> SidebarOutline<'a> {
             }
             match effective_shelf(thread, now) {
                 Shelf::Archived => {}
-                Shelf::Pinned => outline.pinned.push(thread),
                 Shelf::Working => outline.working.push(thread),
                 Shelf::Active => outline.active.push(thread),
                 Shelf::Snoozed => outline.snoozed.push(thread),
@@ -156,7 +152,6 @@ impl<'a> SidebarOutline<'a> {
     #[must_use]
     pub const fn primary_empty(&self) -> bool {
         self.draft.is_none()
-            && self.pinned.is_empty()
             && self.working.is_empty()
             && self.active.is_empty()
             && self.snoozed.is_empty()
@@ -212,22 +207,13 @@ fn derive_draft<'a>(
 }
 
 fn sort_shelves(outline: &mut SidebarOutline<'_>) {
-    outline
-        .pinned
-        .sort_by_key(|t| (t.lifecycle.pin.unwrap_or(i64::MAX), Reverse(t.id)));
     outline.working.sort_by_key(|t| {
         let needs_user = !matches!(t.attention, Some(Attention::Approval | Attention::Question));
-        let latest = t.last_input_at.unwrap_or(t.updated_at);
-        (needs_user, Reverse(latest), Reverse(t.id))
+        (needs_user, Reverse(t.updated_at), Reverse(t.id))
     });
-    outline.active.sort_by_key(|t| {
-        let latest = t.last_input_at.unwrap_or(t.updated_at);
-        let (first, second) = t
-            .lifecycle
-            .order
-            .map_or((i64::MIN, Reverse(latest)), |order| (order, Reverse(0)));
-        (first, second, Reverse(t.id))
-    });
+    outline
+        .active
+        .sort_by_key(|t| (Reverse(t.updated_at), Reverse(t.id)));
     outline
         .snoozed
         .sort_by_key(|t| (t.lifecycle.snoozed_until.unwrap_or(i64::MAX), Reverse(t.id)));
@@ -330,9 +316,8 @@ pub fn sidebar_positions(
     let mut from_pos = None;
     let mut to_pos = None;
     for (index, thread) in outline
-        .pinned
+        .working
         .iter()
-        .chain(&outline.working)
         .chain(&outline.active)
         .chain(&outline.snoozed)
         .chain(&outline.settled)
@@ -356,16 +341,9 @@ pub fn sidebar_positions(
 #[must_use]
 pub fn nth_visible_thread(model: &Model, index: usize, now: i64) -> Option<ThreadId> {
     let outline = SidebarOutline::derive(model, now);
-    let working_open = model.sidebar.is_shelf_open(SHELF_WORKING);
-    let working_iter = if working_open {
-        outline.working.as_slice()
-    } else {
-        &[]
-    };
     outline
-        .pinned
+        .working
         .iter()
-        .chain(working_iter)
         .chain(&outline.active)
         .nth(index)
         .map(|thread| thread.id)

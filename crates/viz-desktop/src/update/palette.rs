@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use viz_client::protocol::{EntryAnchor, Position, ThreadId, TriageAction};
+use viz_client::protocol::{EntryAnchor, ThreadId, TriageAction};
 
 use super::{
     NavKey, projects,
@@ -283,13 +283,7 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
         .selection
         .selected
         .and_then(|id| model.summary(id))
-        .map(|thread| {
-            (
-                thread.id,
-                thread.lifecycle.pin.is_some(),
-                thread.lifecycle.archived,
-            )
-        });
+        .map(|thread| (thread.id, thread.lifecycle.archived));
     match command {
         PaletteCommand::AddProject
         | PaletteCommand::Projects
@@ -319,17 +313,9 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
             });
             effects.push(Effect::SavePrefs(model.to_prefs()));
         }
-        PaletteCommand::Pin | PaletteCommand::Archive => {
-            if let Some((id, pinned, archived)) = thread {
-                let action = if command == PaletteCommand::Pin {
-                    if pinned {
-                        TriageAction::Unpin
-                    } else {
-                        TriageAction::Pin {
-                            position: Position::Top,
-                        }
-                    }
-                } else if archived {
+        PaletteCommand::Archive => {
+            if let Some((id, archived)) = thread {
+                let action = if archived {
                     TriageAction::Unarchive
                 } else {
                     TriageAction::Archive
@@ -344,7 +330,7 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
             }
         }
         PaletteCommand::Delete => {
-            if let Some((id, _, _)) = thread {
+            if let Some((id, _)) = thread {
                 open_edit(model, SidebarEdit::DeleteThread(id), String::new(), effects);
             }
         }

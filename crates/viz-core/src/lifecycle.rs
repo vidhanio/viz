@@ -8,8 +8,7 @@
 use std::cmp::Reverse;
 
 use viz_protocol::{
-    Attention, AutoSettle, Lifecycle, Position, RunStatus, SettledBy, Shelf, Standing, ThreadId,
-    TriageAction,
+    Attention, AutoSettle, Lifecycle, RunStatus, SettledBy, Shelf, Standing, ThreadId, TriageAction,
 };
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -89,25 +88,8 @@ pub enum Rejection {
     Working,
     #[error("a snooze must end in the future")]
     Past,
-    #[error("a settled thread cannot be pinned, arranged or snoozed")]
+    #[error("a settled thread cannot be snoozed")]
     Contradiction,
-    #[error("thread {0} is not in that list")]
-    NotListed(ThreadId),
-}
-
-/// The list to renumber for a change of position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum List {
-    Pinned,
-    Active,
-}
-
-/// The lifecycle after an action, and the place to make for it in a list (see
-/// [`place`]).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Triage {
-    pub lifecycle: Lifecycle,
-    pub position: Option<(List, Position)>,
 }
 
 /// Apply an action by the user.
@@ -119,9 +101,8 @@ pub fn triage(
     action: TriageAction,
     working: bool,
     now: i64,
-) -> Result<Triage, Rejection> {
+) -> Result<Lifecycle, Rejection> {
     let mut next = current.clone();
-    let mut position = None;
     match action {
         TriageAction::Settle => {
             if working {
@@ -140,16 +121,6 @@ pub fn triage(
             next.snoozed_until = Some(until);
         }
         TriageAction::Wake => wake(&mut next),
-        TriageAction::Pin { position: at } => {
-            bring_back(&mut next);
-            position = Some((List::Pinned, at));
-        }
-        TriageAction::Unpin => next.pin = None,
-        TriageAction::Arrange { position: at } => {
-            bring_back(&mut next);
-            next.pin = None;
-            position = Some((List::Active, at));
-        }
         TriageAction::Archive => next.archived = true,
         TriageAction::Unarchive => {
             if next.archived && next.standing == Standing::Open {
@@ -162,26 +133,19 @@ pub fn triage(
         TriageAction::AutoSettle { mode } => next.auto_settle = mode,
         TriageAction::Restore { lifecycle } => {
             if matches!(lifecycle.standing, Standing::Settled { .. })
-                && (lifecycle.pin.is_some()
-                    || lifecycle.order.is_some()
-                    || lifecycle.snoozed_until.is_some())
+                && lifecycle.snoozed_until.is_some()
             {
                 return Err(Rejection::Contradiction);
             }
             next = lifecycle;
         }
     }
-    Ok(Triage {
-        lifecycle: next,
-        position,
-    })
+    Ok(next)
 }
 
 const fn settle(lifecycle: &mut Lifecycle, by: SettledBy, at: i64) {
     lifecycle.standing = Standing::Settled { at, by };
     lifecycle.snoozed_until = None;
-    lifecycle.pin = None;
-    lifecycle.order = None;
     lifecycle.unread = false;
 }
 
@@ -196,40 +160,6 @@ const fn wake(lifecycle: &mut Lifecycle) {
         lifecycle.snoozed_until = None;
         lifecycle.standing = Standing::Kept;
     }
-}
-
-const fn bring_back(lifecycle: &mut Lifecycle) {
-    wake(lifecycle);
-    keep(lifecycle);
-    lifecycle.archived = false;
-}
-
-/// The positions that put `thread` at `position` in a list.
-///
-/// The list is given from top to bottom without the thread. `arranged` is how
-/// many at the end of the list have a position already: those above keep
-/// following activity unless the thread goes among or above them.
-///
-/// # Errors
-/// The thread to go before must be in the list.
-pub fn place(
-    mut list: Vec<ThreadId>,
-    arranged: usize,
-    thread: ThreadId,
-    position: Position,
-) -> Result<Vec<(ThreadId, i64)>, Rejection> {
-    let index = match position {
-        Position::Top => 0,
-        Position::Bottom => list.len(),
-        Position::Before { thread: target } if target == thread => return Ok(Vec::new()),
-        Position::Before { thread: target } => list
-            .iter()
-            .position(|&id| id == target)
-            .ok_or(Rejection::NotListed(target))?,
-    };
-    let first = index.min(list.len() - arranged.min(list.len()));
-    list.insert(index, thread);
-    Ok(list.into_iter().skip(first).zip(0..).collect())
 }
 
 /// The user sent input.
@@ -331,7 +261,7 @@ fn settle_due(
         .then_some(SettledBy::Inactivity)
 }
 
-/// The shelf a thread is on. Pinned threads stay in place while they work.
+/// The shelf a thread is on.
 #[must_use]
 pub const fn shelf(lifecycle: &Lifecycle, activity: &Activity, now: i64) -> Shelf {
     if lifecycle.archived {
@@ -344,9 +274,6 @@ pub const fn shelf(lifecycle: &Lifecycle, activity: &Activity, now: i64) -> Shel
         && until > now
     {
         return Shelf::Snoozed;
-    }
-    if lifecycle.pin.is_some() {
-        return Shelf::Pinned;
     }
     if activity.working || activity.waiting_on > 0 || activity.awaiting.is_some() {
         return Shelf::Working;
@@ -367,7 +294,7 @@ pub const fn attention(lifecycle: &Lifecycle, activity: &Activity) -> Option<Att
 }
 
 /// Sorts a thread list from top to bottom: by shelf, and within each by the
-/// user's order, the next to wake, or the latest activity.
+/// next to wake, when it settled, or the most recent use.
 #[must_use]
 pub fn sort_key(
     shelf: Shelf,
@@ -375,21 +302,15 @@ pub fn sort_key(
     activity: &Activity,
     thread: ThreadId,
 ) -> impl Ord + use<> {
-    let latest = activity.last_input_at.unwrap_or(activity.updated_at);
-    let (first, second) = match shelf {
-        Shelf::Pinned => (lifecycle.pin.unwrap_or_default(), 0),
-        Shelf::Working => (0, -latest),
-        Shelf::Active => lifecycle
-            .order
-            .map_or((i64::MIN, -latest), |order| (order, 0)),
-        Shelf::Snoozed => (lifecycle.snoozed_until.unwrap_or_default(), 0),
+    let rank = match shelf {
+        Shelf::Snoozed => lifecycle.snoozed_until.unwrap_or_default(),
         Shelf::Settled => match lifecycle.standing {
-            Standing::Settled { at, .. } => (-at, 0),
-            Standing::Open | Standing::Kept => (0, 0),
+            Standing::Settled { at, .. } => -at,
+            Standing::Open | Standing::Kept => 0,
         },
-        Shelf::Archived => (-activity.updated_at, 0),
+        Shelf::Working | Shelf::Active | Shelf::Archived => -activity.updated_at,
     };
-    (shelf, first, second, Reverse(thread))
+    (shelf, rank, Reverse(thread))
 }
 
 /// Poll visible threads and threads still in the active triage shelves.

@@ -1,26 +1,12 @@
-//! Thread row metadata and the drag insertion indicator.
+//! Thread row metadata.
 
-use rune::{El, el, icon, row, text};
+use rune::{El, icon, row, text};
 use viz_client::protocol::{GitHubPull, Project, ThreadStatus, ThreadSummary};
 
 use crate::{
     theme::{ICON_MD, ICON_SMALL, S2, S4, S6, Theme},
     ui,
 };
-
-/// Crisp `2px` `accent` horizontal drop insertion bar with a `4px` left end
-/// cap.
-pub(super) fn drop_indicator(key: impl Into<String>, t: &Theme) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(6.0)
-        .px(S4)
-        .center_y()
-        .a11y_hidden()
-        .child(el().size(4.0, 4.0).radius(2.0).fill(t.accent))
-        .child(el().grow(1.0).h(2.0).radius(1.0).fill(t.accent))
-}
 
 /// Branch, pull request and harness metadata.
 pub(super) fn metadata_row(

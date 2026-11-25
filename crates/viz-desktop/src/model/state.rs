@@ -12,7 +12,7 @@ use viz_client::protocol::{
 use super::{
     composer_state::AttachmentTarget,
     prefs::default_collapsed_shelves,
-    sidebar::{ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SidebarDrag},
+    sidebar::{ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE},
 };
 
 /// The window's default size on launch, in points; headless renders use it too.
@@ -414,7 +414,7 @@ pub enum SidebarEdit {
 }
 
 /// Pure sidebar UI state: project filter, triage shelf collapses, hover card,
-/// inline rename, drag-and-drop state, popovers, menus, and dialogs.
+/// inline rename, popovers, menus, and dialogs.
 #[derive(Debug, Clone)]
 pub struct SidebarState {
     /// Active project filter (`All`, one project path, or `NoProject`).
@@ -439,8 +439,6 @@ pub struct SidebarState {
     pub snooze_popover: Option<ThreadId>,
     /// Active inline title rename state on a thread card.
     pub inline_rename: Option<InlineRename>,
-    /// Active pointer drag state for pinning and reordering cards.
-    pub drag: Option<SidebarDrag>,
     /// Whether the footer environment switcher menu is open.
     pub env_menu: bool,
     /// Whether the footer read-only workspace/shortcuts popover is open.
@@ -466,7 +464,6 @@ impl Default for SidebarState {
             hover_card: None,
             snooze_popover: None,
             inline_rename: None,
-            drag: None,
             env_menu: false,
             info_menu: false,
             menu: None,
@@ -483,7 +480,17 @@ impl SidebarState {
         !self.collapsed_shelves.contains(key)
     }
 
-    /// Closes all sidebar popovers, hover cards, inline edits, drags, and modal
+    /// Whether a menu, popover, filter, or inline rename holds the pointer's
+    /// attention, so thread hover previews stay closed.
+    #[must_use]
+    pub const fn hover_blocked(&self) -> bool {
+        self.menu.is_some()
+            || self.snooze_popover.is_some()
+            || self.filter_open
+            || self.inline_rename.is_some()
+    }
+
+    /// Closes all sidebar popovers, hover cards, inline edits, and modal
     /// dialogs.
     pub fn dismiss_overlays(&mut self) {
         self.filter_open = false;
@@ -493,7 +500,6 @@ impl SidebarState {
         self.hover_card = None;
         self.snooze_popover = None;
         self.inline_rename = None;
-        self.drag = None;
         self.env_menu = false;
         self.info_menu = false;
         self.menu = None;

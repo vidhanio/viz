@@ -101,7 +101,6 @@ lucide! {
     /// Pin thread.
     PIN = Pin;
     /// Unpin thread.
-    PIN_OFF = PinOff;
     /// Archive / settle thread.
     ARCHIVE = Archive;
     /// Delete item.

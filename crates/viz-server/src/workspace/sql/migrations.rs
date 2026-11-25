@@ -38,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0015_prompts.sql"),
     include_str!("../../../migrations/0016_resource_releases.sql"),
     include_str!("../../../migrations/0017_uuid_ids.sql"),
+    include_str!("../../../migrations/0018_drop_thread_order.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 

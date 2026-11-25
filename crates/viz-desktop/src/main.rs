@@ -187,7 +187,6 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape
         && (s.model.sidebar.inline_rename.is_some()
-            || s.model.sidebar.drag.is_some()
             || s.model.sidebar.filter_open
             || s.model.sidebar.snooze_popover.is_some()
             || s.model.sidebar.info_menu

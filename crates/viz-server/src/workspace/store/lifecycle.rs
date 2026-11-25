@@ -13,7 +13,7 @@ use super::{
 use crate::error::Error;
 
 /// Columns of a thread `t` for [`decode`].
-pub(super) const COLUMNS: &str = "t.settled_at, t.settled_by, t.kept, t.snoozed_until, t.pin, t.sort_order,
+pub(super) const COLUMNS: &str = "t.settled_at, t.settled_by, t.kept, t.snoozed_until,
     t.auto_settle, t.archived, t.unread, t.updated_at, t.last_input_at,
     EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued','running')),
     t.setup_failed,
@@ -52,34 +52,32 @@ pub(super) fn decode(
     let lifecycle = Lifecycle {
         standing,
         snoozed_until: row.opt_i64(first + 3)?,
-        pin: row.opt_i64(first + 4)?,
-        order: row.opt_i64(first + 5)?,
-        auto_settle: match row.str(first + 6)?.as_str() {
+        auto_settle: match row.str(first + 4)?.as_str() {
             "follow" => AutoSettle::Follow,
             "never" => AutoSettle::Never,
             mode => return Err(Error::corrupt(format_args!("automatic settlement {mode}"))),
         },
-        archived: row.flag(first + 7)?,
-        unread: row.flag(first + 8)?,
+        archived: row.flag(first + 5)?,
+        unread: row.flag(first + 6)?,
     };
-    let working = row.flag(first + 11)?;
+    let working = row.flag(first + 9)?;
     let last: Option<RunStatus> = row
-        .opt_str(first + 13)?
+        .opt_str(first + 11)?
         .as_deref()
         .map(runs::decode_status)
         .transpose()?;
-    let status = viz_core::threads::status(working, row.flag(first + 12)?, last);
+    let status = viz_core::threads::status(working, row.flag(first + 10)?, last);
     let activity = Activity {
         working,
         failed: status == ThreadStatus::Failed,
-        awaiting: match row.opt_str(first + 15)?.as_deref() {
+        awaiting: match row.opt_str(first + 13)?.as_deref() {
             None => None,
             Some("permission") => Some(Awaiting::Approval),
             Some(_) => Some(Awaiting::Question),
         },
-        waiting_on: u32::try_from(row.u64(first + 14)?).unwrap_or(u32::MAX),
-        updated_at: row.i64(first + 9)?,
-        last_input_at: row.opt_i64(first + 10)?,
+        waiting_on: u32::try_from(row.u64(first + 12)?).unwrap_or(u32::MAX),
+        updated_at: row.i64(first + 7)?,
+        last_input_at: row.opt_i64(first + 8)?,
         pull_request: None,
     };
     Ok((lifecycle, activity, status))
@@ -142,16 +140,14 @@ pub(in crate::workspace) fn save_lifecycle(
     };
     exec(
         db,
-        "UPDATE threads SET settled_at = ?2, settled_by = ?3, kept = ?4, snoozed_until = ?5, pin = ?6,
-            sort_order = ?7, auto_settle = ?8, archived = ?9, unread = ?10 WHERE id = ?1",
+        "UPDATE threads SET settled_at = ?2, settled_by = ?3, kept = ?4, snoozed_until = ?5,
+            auto_settle = ?6, archived = ?7, unread = ?8 WHERE id = ?1",
         [
             thread.into(),
             settled_at.into(),
             settled_by.into(),
             kept.into(),
             lifecycle.snoozed_until.into(),
-            lifecycle.pin.into(),
-            lifecycle.order.into(),
             auto_settle.into(),
             lifecycle.archived.into(),
             lifecycle.unread.into(),

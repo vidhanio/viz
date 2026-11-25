@@ -1,16 +1,16 @@
-//! Unified triage shelf stack (Drafts, Pinned, Working, Active, Snoozed) and
+//! Unified triage shelf stack (Drafts, Working, Active, Snoozed) and the
 //! bottom-anchored Settled drawer.
 
 use rune::{El, Icon, ScrollFade, ScrollSpec, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle};
 use viz_client::protocol::Shelf;
 
-use super::{card, card_meta, draft};
+use super::{card, draft};
 use crate::{
     app::Desktop,
-    model::{DragShelf, DropZone, SHELF_SETTLED, SHELF_SNOOZED, SHELF_WORKING, SidebarOutline},
+    model::{SHELF_SETTLED, SHELF_SNOOZED, SidebarOutline},
     motion,
-    theme::{ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S8, S10, S12, Theme},
+    theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S10, S12, Theme},
     ui,
     update::{Msg, SidebarMsg},
 };
@@ -18,11 +18,8 @@ use crate::{
 /// Maximum height of the expanded bottom-anchored Settled drawer (points).
 const SETTLED_MAX_HEIGHT: f32 = 120.0;
 
-/// Primary scrollable shelves: Drafts, Pinned, Working, Active, Snoozed.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single top-to-bottom triage shelf pipeline matching sidebar shelf ordering"
-)]
+/// Primary scrollable shelves: Drafts, Working, Active, and Snoozed. Working
+/// threads sit on top, set off from the rest by a divider rather than a header.
 pub(super) fn primary_shelves(
     s: &Desktop,
     outline: &SidebarOutline<'_>,
@@ -30,11 +27,6 @@ pub(super) fn primary_shelves(
     layer: &mut Vec<El>,
 ) -> El {
     let m = &s.model;
-    let measuring = m.sidebar.drag.is_some();
-    let active_drag = m.sidebar.drag.as_ref().filter(|drag| drag.active);
-    let dragging_to_empty_pinned = active_drag
-        .is_some_and(|drag| drag.source_shelf == DragShelf::Active && outline.pinned.is_empty());
-
     let mut stack = motion::fold_container(
         col()
             .key("sidebar-shelves")
@@ -49,88 +41,30 @@ pub(super) fn primary_shelves(
         stack = stack.child(motion::fold_row(draft::draft_card(s, preview, t)));
     }
 
-    if !outline.pinned.is_empty() || dragging_to_empty_pinned {
-        stack = stack.child(
-            row()
-                .key("shelf-pinned-header")
-                .w_full()
-                .h(24.0)
-                .px(S8)
-                .gap(S6)
-                .center_y()
-                .a11y_hidden()
-                .child(icon(&ui::PIN, 11.0).color(t.faint))
-                .child(text("Pinned").font(t.micro_medium).color(t.muted))
-                .child(rune::spacer())
-                .child(shelf_count("shelf-pinned-count", outline.pinned.len(), t)),
-        );
-        let list = if outline.pinned.is_empty() {
-            empty_drop_zone(
-                "drop-to-pin",
-                "Drop to pin",
-                m.sidebar
-                    .drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.target == Some((DragShelf::Pinned, None))),
-                t,
-            )
-        } else {
-            reorderable_shelf(s, outline, Shelf::Pinned, DragShelf::Pinned, t, layer)
-        };
-        stack = stack.child(measure(list, measuring, DropZone::Shelf(DragShelf::Pinned)));
-        if !outline.working.is_empty() || !outline.active.is_empty() {
-            stack = stack.child(shelf_divider("pinned-divider", t));
-        }
+    let mut card =
+        |thread, shelf| motion::fold_row(card::thread_card(s, outline, thread, shelf, t, layer));
+    stack = stack.children(
+        outline
+            .working
+            .iter()
+            .map(|thread| card(thread, Shelf::Working)),
+    );
+    if !outline.working.is_empty() && !outline.active.is_empty() {
+        stack = stack.child(shelf_divider("working-divider", t));
     }
-
-    if !outline.working.is_empty() {
-        let open = m.sidebar.is_shelf_open(SHELF_WORKING);
-        stack = stack.child(collapsible_shelf_header(
-            "shelf-working-header",
-            SHELF_WORKING,
-            None,
-            "Working",
-            outline.working.len(),
-            open,
-            26.0,
-            t,
-        ));
-        if open {
-            for thread in &outline.working {
-                stack = stack.child(motion::fold_row(card::thread_card(
-                    s,
-                    outline,
-                    thread,
-                    Shelf::Working,
-                    None,
-                    t,
-                    layer,
-                )));
-            }
-        }
-        if !outline.active.is_empty() {
-            stack = stack.child(shelf_divider("working-divider", t));
-        }
-    }
-
-    if !outline.active.is_empty() {
-        let list = reorderable_shelf(s, outline, Shelf::Active, DragShelf::Active, t, layer);
-        stack = stack.child(measure(list, measuring, DropZone::Shelf(DragShelf::Active)));
-    } else if active_drag.is_some_and(|drag| drag.source_shelf == DragShelf::Pinned) {
-        let targeted =
-            active_drag.is_some_and(|drag| drag.target == Some((DragShelf::Active, None)));
-        stack = stack.child(measure(
-            empty_drop_zone("drop-to-active", "Drop to unpin", targeted, t),
-            measuring,
-            DropZone::Shelf(DragShelf::Active),
-        ));
-    } else if outline.primary_empty() {
+    stack = stack.children(
+        outline
+            .active
+            .iter()
+            .map(|thread| card(thread, Shelf::Active)),
+    );
+    if outline.primary_empty() {
         stack = stack.child(draft::empty_primary_state(s, t));
     }
 
     if !outline.snoozed.is_empty() {
         let open = m.sidebar.is_shelf_open(SHELF_SNOOZED);
-        if !outline.pinned.is_empty() || !outline.working.is_empty() || !outline.active.is_empty() {
+        if !outline.working.is_empty() || !outline.active.is_empty() {
             stack = stack.child(shelf_divider("snoozed-divider", t));
         }
         stack = stack.child(collapsible_shelf_header(
@@ -144,83 +78,16 @@ pub(super) fn primary_shelves(
             t,
         ));
         if open {
-            for thread in &outline.snoozed {
-                stack = stack.child(motion::fold_row(card::thread_card(
-                    s,
-                    outline,
-                    thread,
-                    Shelf::Snoozed,
-                    None,
-                    t,
-                    layer,
-                )));
-            }
+            stack = stack.children(
+                outline
+                    .snoozed
+                    .iter()
+                    .map(|thread| card(thread, Shelf::Snoozed)),
+            );
         }
     }
 
     stack
-}
-
-/// Captures settled layout in window points so the pointer and commit share a
-/// drop target.
-pub(super) fn measure(element: El, measuring: bool, zone: DropZone) -> El {
-    if measuring {
-        element.on_layout_tx(move |s: &mut Desktop, rect, tx| {
-            if let Some(drag) = &mut s.model.sidebar.drag {
-                drag.rects.insert(zone, rect);
-            }
-            tx.live_only();
-        })
-    } else {
-        element
-    }
-}
-
-fn empty_drop_zone(key: &'static str, label: &'static str, targeted: bool, t: &Theme) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(34.0)
-        .center()
-        .radius(RADIUS_CONTROL)
-        .fill(if targeted {
-            t.hover_wash
-        } else {
-            t.surface_recessed
-        })
-        .child(text(label).font(t.small_medium).color(t.muted))
-}
-
-fn reorderable_shelf(
-    s: &Desktop,
-    outline: &SidebarOutline<'_>,
-    shelf: Shelf,
-    drag_shelf: DragShelf,
-    t: &Theme,
-    layer: &mut Vec<El>,
-) -> El {
-    let (key, threads) = match drag_shelf {
-        DragShelf::Pinned => ("shelf-pinned-list", &outline.pinned),
-        DragShelf::Active => ("shelf-active-list", &outline.active),
-    };
-    let target = s.model.sidebar.drag.as_ref().and_then(|drag| drag.target);
-    col()
-        .key(key)
-        .w_full()
-        .gap(S2)
-        .children(
-            threads.iter().map(|thread| {
-                card::thread_card(s, outline, thread, shelf, Some(drag_shelf), t, layer)
-            }),
-        )
-        .children((target == Some((drag_shelf, None))).then(|| {
-            card_meta::drop_indicator("drop-after-last", t).pin(
-                Some(0.0),
-                None,
-                Some(0.0),
-                Some(-3.0),
-            )
-        }))
 }
 
 /// Bottom-anchored Settled drawer always visible above the sidebar footer.
@@ -261,9 +128,11 @@ pub(super) fn settled_drawer(
                     .py(S8),
             );
         } else {
-            inner = inner.children(outline.settled[..visible].iter().map(|thread| {
-                card::thread_card(s, outline, thread, Shelf::Settled, None, t, layer)
-            }));
+            inner = inner.children(
+                outline.settled[..visible]
+                    .iter()
+                    .map(|thread| card::thread_card(s, outline, thread, Shelf::Settled, t, layer)),
+            );
             if remaining > 0 {
                 inner = inner.child(
                     row()
@@ -318,7 +187,7 @@ fn shelf_count(key: impl Into<String>, count: usize, t: &Theme) -> El {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared collapsible shelf header builder for Working, Snoozed, and Settled"
+    reason = "shared collapsible shelf header builder for Snoozed and Settled"
 )]
 fn collapsible_shelf_header(
     header_key: &'static str,

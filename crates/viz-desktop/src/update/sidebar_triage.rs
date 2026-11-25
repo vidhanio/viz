@@ -1,8 +1,8 @@
 //! Sidebar triage helpers: optimistic lifecycle mutations with 5-second undo
-//! toasts, drag-and-drop commit, inline rename, project filter keyboard nav,
+//! toasts, inline rename, project filter keyboard nav,
 //! and confirmation/rename dialog submission.
 
-use viz_client::protocol::{Position, ThreadId, TriageAction};
+use viz_client::protocol::{ThreadId, TriageAction};
 
 use super::{
     NavKey,
@@ -12,8 +12,8 @@ use super::{
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
     model::{
-        DragShelf, InlineRename, Model, NewThread, ProjectFilter, SidebarEdit, SidebarOutline,
-        UndoTriage, project_filter_options, step_index, thread_title,
+        InlineRename, Model, NewThread, ProjectFilter, SidebarEdit, UndoTriage,
+        project_filter_options, step_index, thread_title,
     },
 };
 
@@ -145,54 +145,6 @@ pub(super) fn commit_inline_rename(model: &mut Model, effects: &mut Vec<Effect>)
             effects,
         );
     }
-}
-
-pub(super) fn finish_drag(model: &mut Model, cancelled: bool, now: i64, effects: &mut Vec<Effect>) {
-    let Some(drag) = model.sidebar.drag.take() else {
-        return;
-    };
-    if cancelled || !drag.active || !model.connected() {
-        return;
-    }
-    let Some((target_shelf, before)) = drag.target else {
-        return;
-    };
-    let outline = SidebarOutline::derive(model, now);
-    let rows = |shelf| match shelf {
-        DragShelf::Pinned => &outline.pinned,
-        DragShelf::Active => &outline.active,
-    };
-    let Some(source_index) = rows(drag.source_shelf)
-        .iter()
-        .position(|thread| thread.id == drag.thread)
-    else {
-        return;
-    };
-    if drag.source_shelf == target_shelf
-        && rows(target_shelf)
-            .get(source_index + 1)
-            .map(|thread| thread.id)
-            == before
-    {
-        return;
-    }
-    let target_rows = rows(target_shelf);
-    let position = if let Some(thread) = before {
-        if !target_rows.iter().any(|row| row.id == thread) {
-            return;
-        }
-        Position::Before { thread }
-    } else {
-        Position::Bottom
-    };
-    let (action, undo_title) = match (drag.source_shelf, target_shelf) {
-        (_, DragShelf::Pinned) => (TriageAction::Pin { position }, None),
-        (DragShelf::Pinned, DragShelf::Active) => {
-            (TriageAction::Arrange { position }, Some("Thread unpinned"))
-        }
-        (DragShelf::Active, DragShelf::Active) => (TriageAction::Arrange { position }, None),
-    };
-    apply_triage(model, drag.thread, action, undo_title, now, effects);
 }
 
 pub(super) fn open_edit(

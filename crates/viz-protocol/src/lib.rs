@@ -75,8 +75,8 @@ pub use interactions::{
     RunRequest, SetProjectAccess, SetThreadAccess, Withdrawal,
 };
 pub use lifecycle::{
-    Attention, AutoSettle, Lifecycle, Position, RetitleThread, SettledBy, Shelf, Standing,
-    ThreadUpdated, TriageAction, TriageThread, Triaged,
+    Attention, AutoSettle, Lifecycle, RetitleThread, SettledBy, Shelf, Standing, ThreadUpdated,
+    TriageAction, TriageThread, Triaged,
 };
 pub use project_settings::{
     DefaultCheckout, ProjectAutoSettle, ProjectIcon, ProjectIconChange, ProjectSettings,

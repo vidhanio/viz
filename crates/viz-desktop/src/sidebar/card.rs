@@ -1,17 +1,16 @@
-//! Compact sidebar threads, zero-shift hover quick actions, inline
-//! rename, and drag-and-drop pinning/reordering.
+//! Compact sidebar threads, zero-shift hover quick actions, and inline
+//! rename.
 
 use std::time::Duration;
 
-use rune::{Anim, Color, Drag, El, Key, KeyEvent, Phase, Tx, col, icon, row, text, text_input};
+use rune::{Color, El, Key, KeyEvent, Tx, col, icon, row, text, text_input};
 use rune_kit::{IconButtonVariant, Placement};
 use viz_client::protocol::{Attention, Shelf, ThreadStatus, ThreadSummary, TriageAction};
 
 use super::{actions, card_meta, hover_card, menu};
 use crate::{
     app::Desktop,
-    model::{DragShelf, DropZone, SidebarOutline, format_wake_label, thread_title},
-    motion,
+    model::{SidebarOutline, format_wake_label, thread_title},
     theme::{HAIRLINE, ICON_MD, RADIUS_SM, RADIUS_XS, S2, S4, S6, S10, Size, Theme},
     ui,
     update::{INLINE_RENAME_INPUT, Msg, SelectionMsg, SidebarMsg},
@@ -24,14 +23,13 @@ const HOVER_CARD_DELAY: Duration = Duration::from_millis(450);
 /// Renders one flat triage row.
 #[expect(
     clippy::too_many_lines,
-    reason = "cohesive thread row combining identity, title, metadata, hover actions, and drag state"
+    reason = "cohesive thread row combining identity, title, metadata, and hover actions"
 )]
 pub(super) fn thread_card(
     s: &Desktop,
     outline: &SidebarOutline<'_>,
     thread: &ThreadSummary,
     shelf: Shelf,
-    drag_shelf: Option<DragShelf>,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
@@ -53,11 +51,6 @@ pub(super) fn thread_card(
         && (m.sidebar.hovered_thread == Some(id)
             || m.sidebar.snooze_popover == Some(id)
             || m.sidebar.hover_card == Some(id));
-    let lifted = m
-        .sidebar
-        .drag
-        .as_ref()
-        .filter(|drag| drag.active && drag.thread == id);
 
     menu::thread_context_menu(s, thread, &key, shelf, outline.now, t, layer);
 
@@ -72,9 +65,7 @@ pub(super) fn thread_card(
         .children(status);
     let row3 = card_meta::metadata_row(thread, project, selected, t);
 
-    let fill = if lifted.is_some() {
-        t.surface_raised
-    } else if selected {
+    let fill = if selected {
         t.selected
     } else {
         Color::TRANSPARENT
@@ -99,7 +90,7 @@ pub(super) fn thread_card(
         .child(identity)
         .child(row3);
 
-    if matches!(shelf, Shelf::Settled | Shelf::Snoozed) && !selected && lifted.is_none() {
+    if matches!(shelf, Shelf::Settled | Shelf::Snoozed) && !selected {
         card = card.layer_opacity(0.82);
     }
     if thread.lifecycle.unread {
@@ -130,75 +121,7 @@ pub(super) fn thread_card(
                 }
             });
     }
-    if let Some(shelf) = drag_shelf
-        && m.connected()
-        && !renaming
-    {
-        let now = outline.now;
-        card = super::shelves::measure(card, m.sidebar.drag.is_some(), DropZone::Row(shelf, id))
-            .motion(motion::REFLOW)
-            .on_drag(
-                move |s: &mut Desktop, drag: &mut Drag, tx: &mut Tx| match drag.phase {
-                    Phase::Down => s.dispatch(
-                        Msg::Sidebar(SidebarMsg::DragStart { thread: id, shelf }),
-                        tx,
-                    ),
-                    Phase::Move => {
-                        tx.animated();
-                        s.dispatch(
-                            Msg::Sidebar(SidebarMsg::DragMove {
-                                dy: drag.dy,
-                                point: drag.window_point(),
-                                now,
-                            }),
-                            tx,
-                        );
-                    }
-                    Phase::Up => {
-                        let cancelled = drag.cancelled();
-                        if !cancelled {
-                            s.dispatch(
-                                Msg::Sidebar(SidebarMsg::DragMove {
-                                    dy: drag.dy,
-                                    point: drag.window_point(),
-                                    now,
-                                }),
-                                tx,
-                            );
-                        }
-                        s.dispatch(Msg::Sidebar(SidebarMsg::DragEnd { cancelled, now }), tx);
-                    }
-                },
-            );
-    }
-    if let Some(drag) = lifted {
-        card = card
-            .offset(0.0, drag.dy)
-            .offset_motion(Anim::INSTANT)
-            .scale(1.01)
-            .shadow(
-                6.0,
-                18.0,
-                Color::BLACK.alpha(if t.k.dark { 0.38 } else { 0.14 }),
-            )
-            .raise();
-    }
-
-    if let Some(shelf) = drag_shelf
-        && m.sidebar
-            .drag
-            .as_ref()
-            .is_some_and(|drag| drag.target == Some((shelf, Some(id))))
-    {
-        card = card.child(card_meta::drop_indicator("drop-before", t).pin(
-            Some(0.0),
-            Some(-3.0),
-            Some(0.0),
-            None,
-        ));
-    }
-
-    let hovered_preview = m.sidebar.hover_card == Some(id) && !hover_card::suppressed(s);
+    let hovered_preview = m.sidebar.hover_card == Some(id) && !m.sidebar.hover_blocked();
     if m.connected() && !renaming {
         let trigger = col()
             .key(format!("thread-wrap-{id}"))
@@ -289,19 +212,8 @@ fn resting_status(
                 ),
         );
     }
-    let age = crate::model::time::relative_age(thread.updated_at, outline.now);
-    let pinned = thread.lifecycle.pin.is_some();
-    if age.is_none() && !pinned {
-        return None;
-    }
-    let mut slot = row().gap(S4).center_y().a11y_hidden();
-    if pinned {
-        slot = slot.child(icon(&ui::PIN, 10.0).color(t.faint));
-    }
-    if let Some(age) = age {
-        slot = slot.child(text(age).font(t.mono_micro).color(t.faint));
-    }
-    Some(slot)
+    crate::model::time::relative_age(thread.updated_at, outline.now)
+        .map(|age| text(age).font(t.mono_micro).color(t.faint).a11y_hidden())
 }
 
 fn hover_actions(
@@ -349,16 +261,18 @@ fn hover_actions(
         Shelf::Settled => action_btn(&ui::ROTATE_CCW, "Reopen", TriageAction::Reopen, None),
         Shelf::Snoozed => action_btn(&ui::ROTATE_CCW, "Unsnooze", TriageAction::Wake, None),
         Shelf::Working => snooze_btn(),
-        Shelf::Pinned | Shelf::Active | Shelf::Archived => row()
-            .gap(S2)
-            .center_y()
-            .child(snooze_btn())
-            .child(action_btn(
-                &ui::CIRCLE_CHECK,
-                "Settle",
-                TriageAction::Settle,
-                Some("Thread settled"),
-            )),
+        Shelf::Active | Shelf::Archived => {
+            row()
+                .gap(S2)
+                .center_y()
+                .child(snooze_btn())
+                .child(action_btn(
+                    &ui::CIRCLE_CHECK,
+                    "Settle",
+                    TriageAction::Settle,
+                    Some("Thread settled"),
+                ))
+        }
     }
 }
 

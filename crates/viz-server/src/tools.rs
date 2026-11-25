@@ -96,7 +96,7 @@ rpc_tools! {
     "thread_retitle", RetitleThread, RetitleThread, no_link, identity,
         "Replace a thread's title by one from its harness or latest prompt.";
     "thread_triage", TriageThread, TriageThread, no_link, identity,
-        "Change where a thread stands in the user's list: settle finished work, reopen it, snooze it until a time in Unix milliseconds, pin, arrange, archive, or mark it read. Returns the state before, which the restore action puts back.";
+        "Change where a thread stands in the user's list: settle finished work, reopen it, snooze it until a time in Unix milliseconds, archive it, or mark it read. Returns the state before, which the restore action puts back.";
     "thread_move", MoveThread, MoveThread, no_link, identity,
         "Move an idle project thread to a new worktree ({\"mode\":\"new\"}), an existing one, or back to the project checkout ({\"mode\":\"local\"}). Its conversation continues there.";
     "project_list", ListProjects, ListProjects, no_link, identity,

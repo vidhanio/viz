@@ -1,8 +1,6 @@
 //! Pure transitions for the unified triage sidebar: shelves, project filter
-//! combobox, hover cards, inline rename, drag-and-drop, and routing into
+//! combobox, hover cards, inline rename, and routing into
 //! [`super::sidebar_triage`].
-
-use std::collections::BTreeMap;
 
 use viz_client::protocol::{ThreadId, TriageAction, WorktreeTarget};
 
@@ -11,15 +9,15 @@ use super::{
     NavKey,
     selection::{clear_selection, prepare_draft, select_thread},
     sidebar_triage::{
-        apply_triage, commit_inline_rename, finish_drag, handle_filter_key, start_filtered_draft,
+        apply_triage, commit_inline_rename, handle_filter_key, start_filtered_draft,
         start_inline_rename, submit_edit,
     },
 };
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
     model::{
-        ContextMenu, ContextSubmenu, DragShelf, Model, NewThread, ProjectFilter, SETTLED_PAGE_SIZE,
-        SidebarDrag, SidebarEdit, SidebarOutline, SnoozePreset, UndoTriage, nth_visible_thread,
+        ContextMenu, ContextSubmenu, Model, NewThread, ProjectFilter, SETTLED_PAGE_SIZE,
+        SidebarEdit, SnoozePreset, UndoTriage, nth_visible_thread,
     },
 };
 
@@ -30,7 +28,7 @@ pub const PROJECT_FILTER_INPUT: &str = "project-filter-input";
 /// Element key of the inline thread title rename input.
 pub const INLINE_RENAME_INPUT: &str = "sidebar-inline-rename";
 
-/// Messages emitted by the sidebar view, overlays, drag gestures, and
+/// Messages emitted by the sidebar view, overlays, and
 /// shortcuts.
 #[derive(Debug)]
 pub enum SidebarMsg {
@@ -96,9 +94,6 @@ pub enum SidebarMsg {
     CloseRowMenu,
     /// Expand or collapse a submenu inside the open thread context menu.
     ToggleSubmenu(ContextSubmenu),
-    /// Set the active hover-expanded submenu inside the open thread context
-    /// menu.
-    SetSubmenu(Option<ContextSubmenu>),
     /// Apply a lifecycle triage action optimistically with optional 5s undo
     /// toast.
     Triage {
@@ -148,29 +143,6 @@ pub enum SidebarMsg {
     CommitInlineRename,
     /// Cancel the active inline title edit.
     CancelInlineRename,
-    /// Pointer pressed on a draggable Pinned or Active thread card.
-    DragStart {
-        /// Thread id.
-        thread: ThreadId,
-        /// Source shelf (`Pinned` or `Active`).
-        shelf: DragShelf,
-    },
-    /// Pointer moved during a card drag gesture.
-    DragMove {
-        /// Vertical displacement from press point in points.
-        dy: f32,
-        /// Current pointer in window points.
-        point: [f32; 2],
-        /// Current timestamp in Unix ms.
-        now: i64,
-    },
-    /// Pointer released or cancelled on a card drag gesture.
-    DragEnd {
-        /// True when cancelled (e.g., Escape or lost focus).
-        cancelled: bool,
-        /// Current timestamp in Unix ms.
-        now: i64,
-    },
     /// Open a modal rename or delete confirmation dialog.
     OpenEdit {
         /// Dialog variant.
@@ -197,7 +169,7 @@ pub enum SidebarMsg {
         /// Current timestamp in Unix ms.
         now: i64,
     },
-    /// Dismiss transient popovers, inline rename, or an active drag on Escape.
+    /// Dismiss transient popovers or inline rename on Escape.
     DismissTransient,
 }
 
@@ -275,12 +247,7 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
             model.sidebar.hovered_thread = target;
         }
         SidebarMsg::HoverCard(target) => {
-            let blocked = model.sidebar.menu.is_some()
-                || model.sidebar.snooze_popover.is_some()
-                || model.sidebar.filter_open
-                || model.sidebar.inline_rename.is_some()
-                || model.sidebar.drag.as_ref().is_some_and(|d| d.active);
-            model.sidebar.hover_card = if blocked { None } else { target };
+            model.sidebar.hover_card = target.filter(|_| !model.sidebar.hover_blocked());
         }
         SidebarMsg::ToggleSnoozePopover(thread) => {
             model.sidebar.hover_card = None;
@@ -319,13 +286,6 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
                 } else {
                     Some(sub)
                 };
-            }
-        }
-        SidebarMsg::SetSubmenu(sub) => {
-            if let Some(menu) = &mut model.sidebar.menu
-                && menu.submenu != sub
-            {
-                menu.submenu = sub;
             }
         }
         SidebarMsg::Triage {
@@ -399,31 +359,6 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
         }
         SidebarMsg::CommitInlineRename => commit_inline_rename(model, &mut effects),
         SidebarMsg::CancelInlineRename => model.sidebar.inline_rename = None,
-        SidebarMsg::DragStart { thread, shelf } => {
-            if model.connected() {
-                model.sidebar.hover_card = None;
-                model.sidebar.drag = Some(SidebarDrag {
-                    thread,
-                    source_shelf: shelf,
-                    target: None,
-                    dy: 0.0,
-                    active: false,
-                    rects: BTreeMap::new(),
-                });
-            }
-        }
-        SidebarMsg::DragMove { dy, point, now } => {
-            if let Some(mut drag) = model.sidebar.drag.take() {
-                let outline = SidebarOutline::derive(model, now);
-                drag.move_to(dy, point, &outline);
-                if drag.active {
-                    model.sidebar.hover_card = None;
-                    model.sidebar.snooze_popover = None;
-                }
-                model.sidebar.drag = Some(drag);
-            }
-        }
-        SidebarMsg::DragEnd { cancelled, now } => finish_drag(model, cancelled, now, &mut effects),
         SidebarMsg::OpenEdit {
             edit,
             initial_value,
@@ -460,7 +395,6 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
         }
         SidebarMsg::DismissTransient => {
             model.sidebar.inline_rename = None;
-            model.sidebar.drag = None;
             model.sidebar.hover_card = None;
             model.sidebar.snooze_popover = None;
             model.sidebar.info_menu = false;

@@ -14,13 +14,6 @@ pub struct Lifecycle {
     /// Put off until this time, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<i64>,
-    /// Position among pinned threads, if pinned; lower is higher up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<i64>,
-    /// Position among active threads, if the user arranged it. Threads without
-    /// one come first, the latest input on top.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub order: Option<i64>,
     /// Whether it settles by itself.
     #[serde(default)]
     pub auto_settle: AutoSettle,
@@ -73,7 +66,6 @@ pub enum AutoSettle {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Shelf {
-    Pinned,
     /// Running, queued, or waiting for work it delegated.
     Working,
     Active,
@@ -96,24 +88,11 @@ pub enum Attention {
     Unread,
 }
 
-/// Where to put a thread in its list.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "at", rename_all = "lowercase")]
-pub enum Position {
-    #[default]
-    Top,
-    Before {
-        thread: ThreadId,
-    },
-    Bottom,
-}
-
 /// A change to a thread's [`Lifecycle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum TriageAction {
-    /// Done with it: clears its pin, position and snooze. Refused while it
-    /// works.
+    /// Done with it: clears its snooze. Refused while it works.
     Settle,
     /// Not done after all.
     Reopen,
@@ -124,17 +103,6 @@ pub enum TriageAction {
     },
     /// End a snooze.
     Wake,
-    /// Pin it, or move it among the pinned threads.
-    Pin {
-        #[serde(default)]
-        position: Position,
-    },
-    Unpin,
-    /// Place it among the active threads, bringing it back from wherever it
-    /// was.
-    Arrange {
-        position: Position,
-    },
     Archive,
     Unarchive,
     MarkUnread,

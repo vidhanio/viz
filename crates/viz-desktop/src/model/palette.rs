@@ -10,7 +10,7 @@ const RECENT_LIMIT: usize = 12;
 const CHAT_LIMIT: usize = 24;
 
 /// All local commands in palette display order.
-pub const PALETTE_COMMANDS: [PaletteCommand; 14] = [
+pub const PALETTE_COMMANDS: [PaletteCommand; 13] = [
     PaletteCommand::NewThread,
     PaletteCommand::AddProject,
     PaletteCommand::Projects,
@@ -21,7 +21,6 @@ pub const PALETTE_COMMANDS: [PaletteCommand; 14] = [
     PaletteCommand::Diff,
     PaletteCommand::Scratch,
     PaletteCommand::Sidebar,
-    PaletteCommand::Pin,
     PaletteCommand::Archive,
     PaletteCommand::Delete,
     PaletteCommand::Stop,
@@ -43,10 +42,6 @@ impl PaletteCommand {
             Self::Diff => "Toggle diff",
             Self::Scratch => "New thread without a project",
             Self::Sidebar => "Toggle sidebar",
-            Self::Pin if thread.is_some_and(|thread| thread.lifecycle.pin.is_some()) => {
-                "Unpin thread"
-            }
-            Self::Pin => "Pin thread",
             Self::Archive if thread.is_some_and(|thread| thread.lifecycle.archived) => {
                 "Unarchive thread"
             }
@@ -88,7 +83,7 @@ impl PaletteCommand {
             Self::Import => !model.harnesses().is_empty(),
             Self::Promote => thread.is_some_and(|thread| thread.project.is_none()),
             Self::Environments => model.connection.environments.len() > 1,
-            Self::Pin | Self::Archive | Self::Delete => {
+            Self::Archive | Self::Delete => {
                 model.selection.new_thread.is_none() && thread.is_some()
             }
             Self::Stop => model.selection.selected.is_some() && model.busy(),

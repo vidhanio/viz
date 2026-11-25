@@ -38,17 +38,6 @@ pub fn wrap_hover_card(
     card.build(&t.overlay, layer)
 }
 
-/// Whether sidebar hover cards should be suppressed while a competing menu,
-/// popover, inline rename, or drag is active.
-pub(super) fn suppressed(s: &Desktop) -> bool {
-    let sb = &s.model.sidebar;
-    sb.menu.is_some()
-        || sb.snooze_popover.is_some()
-        || sb.filter_open
-        || sb.inline_rename.is_some()
-        || sb.drag.as_ref().is_some_and(|drag| drag.active)
-}
-
 /// Shared title, standing, and metadata body for a hovered thread card.
 pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, now: i64, t: &Theme) -> El {
     let project = thread

@@ -380,8 +380,6 @@ pub enum PaletteCommand {
     Scratch,
     /// Show or hide the sidebar.
     Sidebar,
-    /// Pin or unpin the selected thread.
-    Pin,
     /// Archive or unarchive the selected thread.
     Archive,
     /// Confirm deleting the selected thread.

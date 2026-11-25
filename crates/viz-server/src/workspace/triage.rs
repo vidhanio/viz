@@ -3,19 +3,10 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::time;
-use viz_core::{
-    lifecycle::{self, List},
-    threads,
-};
-use viz_protocol::{
-    Lifecycle, RetitleThread, Shelf, Standing, ThreadId, ThreadUpdated, TriageThread, Triaged,
-};
+use viz_core::{lifecycle, threads};
+use viz_protocol::{RetitleThread, ThreadUpdated, TriageThread, Triaged};
 
-use super::{
-    Workspace,
-    sql::{Conn, exec, row},
-    store,
-};
+use super::{Workspace, sql::row, store};
 use crate::{acp::Housekeeping, error::Error};
 
 /// The longest wait between looks at the clock; a suspended machine may have
@@ -29,20 +20,8 @@ impl Workspace {
             .db
             .write_tx(move |tx| {
                 let (prior, activity) = store::lifecycle(tx, thread)?;
-                let decided = lifecycle::triage(&prior, action, activity.working, store::now())?;
-                store::save_lifecycle(tx, thread, &decided.lifecycle)?;
-                if let Some((list, position)) = decided.position {
-                    let (others, arranged) = others(tx, thread, list)?;
-                    let places = lifecycle::place(others, arranged, thread, position)?;
-                    let statement = match list {
-                        List::Pinned => "UPDATE threads SET pin = ?2 WHERE id = ?1",
-                        List::Active => "UPDATE threads SET sort_order = ?2 WHERE id = ?1",
-                    };
-                    for (thread, place) in places {
-                        exec(tx, statement, [thread.into(), place.into()])?;
-                    }
-                }
-                let (lifecycle, _) = store::lifecycle(tx, thread)?;
+                let lifecycle = lifecycle::triage(&prior, action, activity.working, store::now())?;
+                store::save_lifecycle(tx, thread, &lifecycle)?;
                 let binding = store::binding(tx, thread)?;
                 Ok((prior, lifecycle, binding))
             })
@@ -150,35 +129,4 @@ impl Workspace {
         }
         Ok(wait)
     }
-}
-
-/// The threads of a list from top to bottom, without `thread`, and how many of
-/// them at the end have a position.
-fn others(db: &Conn, thread: ThreadId, list: List) -> Result<(Vec<ThreadId>, usize), Error> {
-    let mut others = store::standings(db)?;
-    let shelf = match list {
-        List::Pinned => Shelf::Pinned,
-        List::Active => Shelf::Active,
-    };
-    let position = |lifecycle: &Lifecycle| match list {
-        List::Pinned => lifecycle.pin,
-        List::Active => lifecycle.order,
-    };
-    others.retain(|other| {
-        let open = !matches!(other.lifecycle.standing, Standing::Settled { .. });
-        other.thread != thread
-            && open
-            && other.lifecycle.pin.is_some() == matches!(list, List::Pinned)
-    });
-    others.sort_by_cached_key(|other| {
-        lifecycle::sort_key(shelf, &other.lifecycle, &other.activity, other.thread)
-    });
-    let arranged = others
-        .iter()
-        .filter(|other| position(&other.lifecycle).is_some())
-        .count();
-    Ok((
-        others.into_iter().map(|other| other.thread).collect(),
-        arranged,
-    ))
 }

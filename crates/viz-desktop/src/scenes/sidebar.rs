@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-/// Populated unified triage sidebar showing Drafts, Pinned, Working, Active,
+/// Populated unified triage sidebar showing Drafts, Working, Active,
 /// Snoozed, and an expanded bottom-anchored Settled drawer with pagination.
 pub(super) fn triage(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
@@ -178,11 +178,7 @@ fn seed_triage_workspace(m: &mut Model) {
             worktree: Some(sample_wt("viz-sidebar", "feat/triage-sidebar")),
             model: Some("Claude Opus 4.7".into()),
             thinking: Some("high".into()),
-            lifecycle: Lifecycle {
-                pin: Some(0),
-                ..Lifecycle::default()
-            },
-            shelf: Shelf::Pinned,
+            shelf: Shelf::Active,
             ..base_thread(
                 40,
                 "Ship unified sidebar layout",
@@ -195,11 +191,10 @@ fn seed_triage_workspace(m: &mut Model) {
             model: Some("GPT-5.4".into()),
             thinking: Some("medium".into()),
             lifecycle: Lifecycle {
-                pin: Some(1),
                 unread: true,
                 ..Lifecycle::default()
             },
-            shelf: Shelf::Pinned,
+            shelf: Shelf::Active,
             attention: Some(Attention::Unread),
             ..base_thread(
                 39,

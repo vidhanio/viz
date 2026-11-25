@@ -71,9 +71,9 @@ pub use self::{
     },
     prefs::Prefs,
     sidebar::{
-        ContextSubmenu, DragShelf, DropZone, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE,
-        SHELF_SETTLED, SHELF_SNOOZED, SHELF_WORKING, SidebarDrag, SnoozePreset, UndoTriage,
-        apply_optimistic_triage, format_wake_label, sync_summary_derived,
+        ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED,
+        SHELF_SNOOZED, SnoozePreset, UndoTriage, apply_optimistic_triage, format_wake_label,
+        sync_summary_derived,
     },
     sidebar_outline::{
         DraftPreview, ProjectFilterOption, SidebarOutline, nth_visible_thread,

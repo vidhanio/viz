@@ -1,7 +1,7 @@
-//! Pure unified triage sidebar state types, snooze presets, optimistic
-//! lifecycle transitions, and drag-drop target computation.
+//! Pure unified triage sidebar state types, snooze presets, and optimistic
+//! lifecycle transitions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use viz_client::protocol::{
     Attention, Lifecycle, SettledBy, Shelf, Standing, ThreadId, ThreadStatus, ThreadSummary,
@@ -10,16 +10,12 @@ use viz_client::protocol::{
 
 use super::time::{DAY_MS, HOUR_MS};
 
-/// Shelf key for the collapsible Working section.
-pub const SHELF_WORKING: &str = "working";
 /// Shelf key for the collapsible Snoozed section.
 pub const SHELF_SNOOZED: &str = "snoozed";
 /// Shelf key for the bottom-anchored Settled drawer.
 pub const SHELF_SETTLED: &str = "settled";
 /// Number of settled threads revealed per page in the Settled drawer.
 pub const SETTLED_PAGE_SIZE: usize = 15;
-/// Pointer vertical movement in points before a card press becomes a drag.
-pub const DRAG_THRESHOLD: f32 = 6.0;
 
 /// Active project filter restricting visible triage shelves.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -66,82 +62,6 @@ pub struct InlineRename {
     pub thread: ThreadId,
     /// Current draft title string.
     pub value: String,
-}
-
-/// Triage shelf participating in drag-and-drop pinning and reordering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DragShelf {
-    /// Pinned shelf (`TriageAction::Pin`).
-    Pinned,
-    /// Active triage queue (`TriageAction::Arrange` / `TriageAction::Unpin`).
-    Active,
-}
-
-/// A rendered drop zone in window points, tracked only during a gesture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DropZone {
-    Viewport,
-    Shelf(DragShelf),
-    Row(DragShelf, ThreadId),
-}
-
-/// One insertion slot, shared by the preview marker and the committed move.
-pub type DropTarget = (DragShelf, Option<ThreadId>);
-
-/// Active pointer drag state for pinning and reordering sidebar thread cards.
-#[derive(Debug, Clone)]
-pub struct SidebarDrag {
-    pub thread: ThreadId,
-    pub source_shelf: DragShelf,
-    pub target: Option<DropTarget>,
-    pub dy: f32,
-    pub active: bool,
-    pub rects: BTreeMap<DropZone, [f32; 4]>,
-}
-
-impl SidebarDrag {
-    /// Resolves the insertion slot from the pointer and measured shelf bounds.
-    pub fn move_to(&mut self, dy: f32, point: [f32; 2], outline: &super::SidebarOutline<'_>) {
-        self.dy = dy;
-        self.active |= dy.abs() >= DRAG_THRESHOLD;
-        self.target = self
-            .active
-            .then(|| self.target_at(point, outline))
-            .flatten();
-    }
-
-    fn target_at(
-        &self,
-        [x, y]: [f32; 2],
-        outline: &super::SidebarOutline<'_>,
-    ) -> Option<DropTarget> {
-        let contains = |zone| {
-            self.rects
-                .get(&zone)
-                .is_some_and(|&[left, top, width, height]| {
-                    x >= left && x <= left + width && y >= top && y <= top + height
-                })
-        };
-        if !contains(DropZone::Viewport) {
-            return None;
-        }
-        let (destination, rows) = [
-            (DragShelf::Pinned, &outline.pinned),
-            (DragShelf::Active, &outline.active),
-        ]
-        .into_iter()
-        .find(|(shelf, _)| contains(DropZone::Shelf(*shelf)))?;
-        let before = rows
-            .iter()
-            .map(|row| row.id)
-            .filter(|&thread| thread != self.thread)
-            .find(|&thread| {
-                self.rects
-                    .get(&DropZone::Row(destination, thread))
-                    .is_some_and(|&[_, top, _, height]| y < height.mul_add(0.5, top))
-            });
-        Some((destination, before))
-    }
 }
 
 /// Snooze duration preset offered in the hover popover and context menu.
@@ -240,9 +160,6 @@ pub const fn effective_shelf(thread: &ThreadSummary, now: i64) -> Shelf {
     {
         return Shelf::Snoozed;
     }
-    if thread.lifecycle.pin.is_some() {
-        return Shelf::Pinned;
-    }
     let working = matches!(thread.status, ThreadStatus::Working)
         || thread.waiting_on > 0
         || matches!(
@@ -282,8 +199,6 @@ pub fn apply_optimistic_triage(summary: &mut ThreadSummary, action: &TriageActio
                 by: SettledBy::User,
             };
             lc.snoozed_until = None;
-            lc.pin = None;
-            lc.order = None;
             lc.unread = false;
         }
         TriageAction::Reopen => {
@@ -302,31 +217,6 @@ pub fn apply_optimistic_triage(summary: &mut ThreadSummary, action: &TriageActio
                 lc.snoozed_until = None;
                 lc.standing = Standing::Kept;
             }
-        }
-        TriageAction::Pin { .. } => {
-            if lc.snoozed_until.is_some() {
-                lc.snoozed_until = None;
-                lc.standing = Standing::Kept;
-            } else if matches!(lc.standing, Standing::Settled { .. }) {
-                lc.standing = Standing::Kept;
-            }
-            lc.archived = false;
-            if lc.pin.is_none() {
-                lc.pin = Some(-1);
-            }
-        }
-        TriageAction::Unpin => {
-            lc.pin = None;
-        }
-        TriageAction::Arrange { .. } => {
-            if lc.snoozed_until.is_some() {
-                lc.snoozed_until = None;
-                lc.standing = Standing::Kept;
-            } else if matches!(lc.standing, Standing::Settled { .. }) {
-                lc.standing = Standing::Kept;
-            }
-            lc.archived = false;
-            lc.pin = None;
         }
         TriageAction::Archive => {
             lc.archived = true;

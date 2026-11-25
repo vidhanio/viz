@@ -84,14 +84,9 @@ pub(super) fn list() -> Vec<ThreadSummary> {
         updated_at: now_ms() - i64::try_from(30 - id).unwrap_or_default() * 60_000,
         lifecycle: Lifecycle {
             unread: id == 9,
-            pin: (id == 4).then_some(0),
             ..Lifecycle::default()
         },
-        shelf: if id == 4 {
-            Shelf::Pinned
-        } else {
-            Shelf::Active
-        },
+        shelf: Shelf::Active,
         attention: (id == 9).then_some(Attention::Unread),
         waiting_on: 0,
         forked_from: None,

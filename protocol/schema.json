@@ -4688,22 +4688,6 @@
                 ],
                 "format": "int64"
               },
-              "pin": {
-                "description": "Position among pinned threads, if pinned; lower is higher up.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "order": {
-                "description": "Position among active threads, if the user arranged it. Threads without\none come first, the latest input on top.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
               "autoSettle": {
                 "description": "Whether it settles by itself.",
                 "$ref": "#/$defs/AutoSettle",
@@ -4816,7 +4800,6 @@
               {
                 "type": "string",
                 "enum": [
-                  "pinned",
                   "active",
                   "snoozed",
                   "settled",
@@ -5014,7 +4997,7 @@
         ],
         "oneOf": [
           {
-            "description": "Done with it: clears its pin, position and snooze. Refused while it\nworks.",
+            "description": "Done with it: clears its snooze. Refused while it works.",
             "type": "object",
             "properties": {
               "action": {
@@ -5069,54 +5052,6 @@
             },
             "required": [
               "action"
-            ]
-          },
-          {
-            "description": "Pin it, or move it among the pinned threads.",
-            "type": "object",
-            "properties": {
-              "action": {
-                "type": "string",
-                "const": "pin"
-              },
-              "position": {
-                "$ref": "#/$defs/Position",
-                "default": {
-                  "at": "top"
-                }
-              }
-            },
-            "required": [
-              "action"
-            ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "action": {
-                "type": "string",
-                "const": "unpin"
-              }
-            },
-            "required": [
-              "action"
-            ]
-          },
-          {
-            "description": "Place it among the active threads, bringing it back from wherever it\nwas.",
-            "type": "object",
-            "properties": {
-              "action": {
-                "type": "string",
-                "const": "arrange"
-              },
-              "position": {
-                "$ref": "#/$defs/Position"
-              }
-            },
-            "required": [
-              "action",
-              "position"
             ]
           },
           {
@@ -5207,51 +5142,6 @@
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "Position": {
-            "description": "Where to put a thread in its list.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "at": {
-                    "type": "string",
-                    "const": "top"
-                  }
-                },
-                "required": [
-                  "at"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "at": {
-                    "type": "string",
-                    "const": "before"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "at",
-                  "thread"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "at": {
-                    "type": "string",
-                    "const": "bottom"
-                  }
-                },
-                "required": [
-                  "at"
-                ]
-              }
-            ]
-          },
           "AutoSettle": {
             "description": "A thread's say in automatic settlement.",
             "oneOf": [
@@ -5277,22 +5167,6 @@
               },
               "snoozedUntil": {
                 "description": "Put off until this time, in Unix milliseconds.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "pin": {
-                "description": "Position among pinned threads, if pinned; lower is higher up.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "order": {
-                "description": "Position among active threads, if the user arranged it. Threads without\none come first, the latest input on top.",
                 "type": [
                   "integer",
                   "null"
@@ -5419,22 +5293,6 @@
               },
               "snoozedUntil": {
                 "description": "Put off until this time, in Unix milliseconds.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "pin": {
-                "description": "Position among pinned threads, if pinned; lower is higher up.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "order": {
-                "description": "Position among active threads, if the user arranged it. Threads without\none come first, the latest input on top.",
                 "type": [
                   "integer",
                   "null"
@@ -18553,22 +18411,6 @@
             ],
             "format": "int64"
           },
-          "pin": {
-            "description": "Position among pinned threads, if pinned; lower is higher up.",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "order": {
-            "description": "Position among active threads, if the user arranged it. Threads without\none come first, the latest input on top.",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
           "autoSettle": {
             "description": "Whether it settles by itself.",
             "$ref": "#/$defs/AutoSettle",
@@ -18681,7 +18523,6 @@
           {
             "type": "string",
             "enum": [
-              "pinned",
               "active",
               "snoozed",
               "settled",

@@ -1,7 +1,6 @@
 //! Unified thread-triage sidebar: titlebar chrome, search & utility bar,
-//! project filter combobox, triage shelves (Drafts, Pinned, Working, Active,
-//! Snoozed, Settled), hover preview cards, drag-and-drop, context menus, and
-//! environments footer.
+//! project filter combobox, triage shelves (Drafts, Working, Active, Snoozed,
+//! Settled), hover preview cards, context menus, and environments footer.
 
 mod actions;
 mod card;
@@ -19,7 +18,7 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
-    model::{DropZone, ProjectFilter, SidebarOutline, chord::Chord},
+    model::{ProjectFilter, SidebarOutline, chord::Chord},
     motion,
     theme::{
         HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT,
@@ -44,7 +43,6 @@ pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>)
         shelves::primary_shelves(s, &outline, t, layer).pb(crate::theme::S12),
         t,
     );
-    let body = shelves::measure(body, s.model.sidebar.drag.is_some(), DropZone::Viewport);
     let settled = shelves::settled_drawer(s, &outline, t, layer);
     let bottom = footer::footer(s, t, layer);
 
