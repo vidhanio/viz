@@ -118,18 +118,6 @@ pub(crate) fn blob_rel_path(blob_id: &str) -> Result<RelPath, Error> {
         .map_err(|error| Error::invalid(error.to_string()))
 }
 
-/// Synchronous atomic blob write used during SQLite startup migrations.
-pub(crate) fn write_blob_sync(blobs_dir: &Path, bytes: &[u8]) -> anyhow::Result<String> {
-    ensure_private_dir(blobs_dir)?;
-    let blob_id = sha256_hex(bytes);
-    let rel = RelPath::parse(&format!("sha256/{}/{}", &blob_id[..2], blob_id))?;
-    let root = Root::open(blobs_dir)?;
-    if !root.exists(&rel) {
-        root.write_atomic_private(&rel, bytes)?;
-    }
-    Ok(blob_id)
-}
-
 impl BlobStore {
     /// Opens or creates the private (`0700`) blob root under `workspace_dir`.
     pub(crate) fn open(workspace_dir: &Path, leases: Arc<ResourceLeases>) -> anyhow::Result<Self> {

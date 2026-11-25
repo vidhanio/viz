@@ -15,8 +15,9 @@ use std::{
     thread,
 };
 
+use anyhow::Context as _;
 use rusqlite::{
-    OptionalExtension as _, Transaction, TransactionBehavior, params_from_iter,
+    OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior, params_from_iter,
     types::{ToSql, ToSqlOutput, Value as SqlValue},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -76,6 +77,7 @@ pub(crate) struct Database {
 
 impl Database {
     pub(super) async fn open(path: PathBuf) -> anyhow::Result<Self> {
+        let orm = migrations::open(&path).await?;
         let (writer, mut inbox) = mpsc::unbounded_channel::<WriteJob>();
         let (ready, initialized) = oneshot::channel();
         let writer_path = path.clone();
@@ -84,7 +86,7 @@ impl Database {
             .name("viz-sqlite".into())
             .spawn(move || {
                 let _runtime = runtime.enter();
-                let mut db = match migrations::open(&writer_path) {
+                let mut db = match open_connection(&writer_path, false) {
                     Ok(db) => {
                         if ready.send(Ok(())).is_err() {
                             return;
@@ -107,10 +109,9 @@ impl Database {
                 }
             })?;
         initialized.await??;
-        let orm = migrations::open_orm(&path).await?;
         let reader_conns = tokio::task::spawn_blocking(move || {
             (0..READ_POOL_SIZE)
-                .map(|_| migrations::open_reader(&path))
+                .map(|_| open_connection(&path, true))
                 .collect::<anyhow::Result<Vec<_>>>()
         })
         .await??;
@@ -214,6 +215,21 @@ impl Database {
         })
         .await
     }
+}
+
+/// Opens a connection for existing synchronous workspace queries.
+fn open_connection(path: &std::path::Path, read_only: bool) -> anyhow::Result<Conn> {
+    let access = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let db = Conn::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("opening {}", path.display()))?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(db)
 }
 
 /// Starts an `IMMEDIATE` write transaction inside a [`Database::write`]
