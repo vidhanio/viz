@@ -121,8 +121,12 @@ pub enum AttachmentTarget {
 pub enum CompletionKind {
     /// `/command` completion (built-in actions + ACP harness commands).
     Slash,
-    /// `@` mention completion (files, threads, environments, models).
-    Mention,
+    /// `@` workspace file and directory completion.
+    File,
+    /// `^` harness, model, and optional thinking-level completion.
+    Model,
+    /// `&` thread and delegated task completion.
+    Thread,
     /// `$` skill completion (ignoring numeric currency like `$100`).
     Skill,
     /// `#` GitHub issue and pull request mention completion.
@@ -170,6 +174,9 @@ pub struct CompletionState {
     pub github: Option<Result<Vec<GitHubItem>, String>>,
     /// Highlighted row index.
     pub highlighted: usize,
+    /// Explicitly chosen thinking-level index for the highlighted `^` model
+    /// row (`None` uses the model's default or query-matched level).
+    pub thinking_index: Option<usize>,
     /// True after pressing Escape on the current token.
     pub dismissed: bool,
 }
@@ -184,6 +191,7 @@ impl CompletionState {
         self.files_query = None;
         self.github = None;
         self.highlighted = 0;
+        self.thinking_index = None;
         self.dismissed = false;
     }
 
@@ -199,6 +207,7 @@ impl CompletionState {
             self.request = self.request.wrapping_add(1);
             self.due = None;
             self.highlighted = 0;
+            self.thinking_index = None;
             self.dismissed = false;
         } else {
             self.reset();
@@ -223,15 +232,43 @@ impl CompletionState {
         self.highlighted = highlighted;
     }
 
-    /// Seeds a file-mention completion state for preview scenes.
+    /// Seeds a `@` file completion state for preview scenes.
     pub fn preview_files(&mut self, query: &str, files: Vec<FileSearchMatch>, highlighted: usize) {
         self.reset();
         self.token = Some(CompletionToken {
-            kind: CompletionKind::Mention,
+            kind: CompletionKind::File,
             range: 0..query.len() + 1,
             query: query.to_owned(),
         });
         self.files = Some(Ok(files));
+        self.highlighted = highlighted;
+    }
+
+    /// Seeds a `^` model + thinking completion state for preview scenes.
+    pub fn preview_models(
+        &mut self,
+        query: &str,
+        highlighted: usize,
+        thinking_index: Option<usize>,
+    ) {
+        self.reset();
+        self.token = Some(CompletionToken {
+            kind: CompletionKind::Model,
+            range: 0..query.len() + 1,
+            query: query.to_owned(),
+        });
+        self.highlighted = highlighted;
+        self.thinking_index = thinking_index;
+    }
+
+    /// Seeds a `&` thread and task completion state for preview scenes.
+    pub fn preview_threads(&mut self, query: &str, highlighted: usize) {
+        self.reset();
+        self.token = Some(CompletionToken {
+            kind: CompletionKind::Thread,
+            range: 0..query.len() + 1,
+            query: query.to_owned(),
+        });
         self.highlighted = highlighted;
     }
 

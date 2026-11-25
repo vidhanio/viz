@@ -40,9 +40,11 @@ pub use self::{
     async_slot::AsyncSlot,
     cache::{Checkouts, EnvState, HistoryWindow, OpenThread},
     completion::{
-        BuiltinCommand, CompletionChoice, GitHubEntry, MentionEntry, SkillEntry, SlashEntry,
-        available_commands, completion_choice_at, completion_count, completion_token_at,
-        matching_commands, matching_github, matching_mentions, matching_skills,
+        BuiltinCommand, CompletionChoice, GitHubEntry, ModelEntry, SkillEntry, SlashEntry,
+        ThreadMentionEntry, ThreadMentionKind, available_commands, completion_choice_at,
+        completion_count, completion_model_choice, completion_token_at, matching_commands,
+        matching_files, matching_github, matching_models, matching_skills,
+        matching_threads_and_tasks,
     },
     composer_state::{
         AttachmentStatus, AttachmentTarget, CompletionKind, CompletionToken, ComposerState,

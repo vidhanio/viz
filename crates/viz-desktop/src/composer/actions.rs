@@ -221,6 +221,12 @@ fn circle_action(
 #[derive(Clone, Copy)]
 pub(super) struct PillPalette {
     pill_bg: Color,
+    accent_bg: Color,
+    accent_text: Color,
+    delegated_bg: Color,
+    info_bg: Color,
+    info: Color,
+    steer: Color,
     text: Color,
     text_secondary: Color,
     delegated: Color,
@@ -232,8 +238,15 @@ pub(super) struct PillPalette {
 impl PillPalette {
     /// Extracts flat base16 pill tokens from the active [`Theme`].
     pub(super) fn from_theme(t: &Theme) -> Self {
+        let tint = if t.k.dark { 0.14 } else { 0.10 };
         Self {
             pill_bg: t.text.alpha(if t.k.dark { 0.08 } else { 0.06 }),
+            accent_bg: t.accent.alpha(tint),
+            accent_text: t.accent_text,
+            delegated_bg: t.delegated.alpha(tint),
+            info_bg: t.info.alpha(tint),
+            info: t.info,
+            steer: t.steer,
             text: t.text,
             text_secondary: t.text_secondary,
             delegated: t.delegated,
@@ -256,10 +269,17 @@ impl PillPalette {
             Some(PromptRef::File {
                 directory: true, ..
             }) => style.icon(&ui::FOLDER),
-            Some(PromptRef::Thread { .. }) => style.icon(&ui::THREAD),
+            Some(PromptRef::Thread { .. }) => style
+                .bg(self.accent_bg)
+                .fg(self.accent_text)
+                .icon(&ui::THREAD),
+            Some(PromptRef::Task { .. }) => style.bg(self.info_bg).fg(self.info).icon(&ui::BOT),
             Some(PromptRef::Environment { .. }) => style.icon(&ui::SERVER),
-            Some(PromptRef::Model { .. }) => style.icon(&ui::CPU),
-            Some(PromptRef::Skill { .. }) => style.icon(&ui::SPARKLES),
+            Some(PromptRef::Model { harness, .. }) => {
+                let glyph = harness.as_deref().map_or(&ui::CPU, ui::harness_icon);
+                style.bg(self.delegated_bg).fg(self.delegated).icon(glyph)
+            }
+            Some(PromptRef::Skill { .. }) => style.fg(self.steer).icon(&ui::SPARKLES),
             Some(PromptRef::Attachment { name, .. }) => style.icon(rune_kit::file_icon(&name)),
             Some(PromptRef::GitHub { item }) => {
                 let (fg, glyph) = match (item.kind, item.state.to_ascii_lowercase().as_str()) {

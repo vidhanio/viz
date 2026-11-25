@@ -6353,6 +6353,7 @@ dependencies = [
  "lucide-static-svg",
  "mime_guess",
  "notify-rust",
+ "nucleo-matcher",
  "pulldown-cmark",
  "rfd 0.18.0",
  "rune",

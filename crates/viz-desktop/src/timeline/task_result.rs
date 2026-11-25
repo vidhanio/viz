@@ -34,13 +34,16 @@ pub fn task_result(s: &Desktop, result: &TaskResult, t: &Theme) -> El {
 
     if open {
         let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
+        let prepared = super::markdown::prepare_entity_markdown(&result.detail, &s.model);
         card = card.child(
             col().key("detail").w_full().child(ui::rule(t)).child(
                 col().w_full().padding(S12).child(
-                    super::markdown::with_file_pills(
-                        Markdown::new(result.detail.clone())
+                    super::markdown::with_entity_pills(
+                        Markdown::new(prepared.as_ref().to_owned())
                             .style(t.markdown().body_font(t.ui).text(t.muted).link(t.text))
                             .selectable(true),
+                        &prepared,
+                        &s.model,
                         cwd,
                         t,
                     )

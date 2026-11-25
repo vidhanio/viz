@@ -14,7 +14,8 @@ use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect},
     model::{
         BuiltinCommand, CompletionChoice, CompletionKind, DraftCursor, Item, Model, NewThread,
-        completion_choice_at, completion_count, completion_token_at,
+        completion_choice_at, completion_count, completion_model_choice, completion_token_at,
+        matching_models,
     },
 };
 
@@ -159,7 +160,7 @@ pub(super) fn poll_completion(
         let query = token.query.clone();
         model.composer.completion.advance(token);
         match kind {
-            CompletionKind::Mention
+            CompletionKind::File
                 if model.selection.selected.is_some() || model.project_path().is_some() =>
             {
                 let immediate = query.is_empty() || model.composer.completion.files.is_none();
@@ -187,7 +188,7 @@ pub(super) fn poll_completion(
         model.composer.completion.due = None;
         let request = model.composer.completion.request;
         match token.kind {
-            CompletionKind::Mention => dispatch_file_search(model, token.query, effects),
+            CompletionKind::File => dispatch_file_search(model, token.query, effects),
             CompletionKind::PullRequest => {
                 if let Some(project) = model.project().filter(|p| p.git) {
                     effects.push(Effect::Server(ServerEffect::SearchGitHub {
@@ -197,7 +198,10 @@ pub(super) fn poll_completion(
                     }));
                 }
             }
-            CompletionKind::Slash | CompletionKind::Skill => {}
+            CompletionKind::Slash
+            | CompletionKind::Model
+            | CompletionKind::Thread
+            | CompletionKind::Skill => {}
         }
     }
 }
@@ -246,13 +250,37 @@ pub(super) fn handle_completion_key(
         }
         NavKey::Down | NavKey::Up if count > 0 => {
             let index = model.composer.completion.highlighted.min(count - 1);
-            model.composer.completion.highlighted = if key == NavKey::Down {
+            let next = if key == NavKey::Down {
                 (index + 1) % count
             } else if index == 0 {
                 count - 1
             } else {
                 index - 1
             };
+            model.composer.completion.highlighted = next;
+            model.composer.completion.thinking_index = None;
+            effects.push(Effect::ScrollIntoView {
+                list: "composer-completion-scroll",
+                item: format!("completion-row-{next}"),
+            });
+        }
+        NavKey::Left | NavKey::Right if token.kind == CompletionKind::Model && count > 0 => {
+            let list = matching_models(model, &token.query);
+            let index = model.composer.completion.highlighted.min(count - 1);
+            if let Some(entry) = list.get(index)
+                && !entry.thinking_levels.is_empty()
+            {
+                let slots = entry.thinking_levels.len() + 1;
+                let current_slot = entry
+                    .effective_thinking(model.composer.completion.thinking_index)
+                    .map_or(0, |level| level + 1);
+                let next_slot = if key == NavKey::Right {
+                    (current_slot + 1) % slots
+                } else {
+                    (current_slot + slots - 1) % slots
+                };
+                model.composer.completion.thinking_index = next_slot.checked_sub(1);
+            }
         }
         NavKey::Enter | NavKey::Tab if count > 0 => {
             let index = model.composer.completion.highlighted.min(count - 1);
@@ -279,6 +307,36 @@ pub(super) fn choose_completion(
     let Some(choice) = completion_choice_at(model, &token, index) else {
         return;
     };
+    apply_completion_choice(model, &token, choice, effects);
+}
+
+pub(super) fn choose_completion_thinking(
+    model: &mut Model,
+    index: usize,
+    thinking: Option<usize>,
+    cursor: &DraftCursor,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(token) = completion_token_at(
+        &model.composer.draft.text,
+        cursor,
+        &model.composer.draft.pills,
+    )
+    .filter(|token| model.composer.completion.matches(token)) else {
+        return;
+    };
+    let Some(choice) = completion_model_choice(model, &token, index, thinking) else {
+        return;
+    };
+    apply_completion_choice(model, &token, choice, effects);
+}
+
+fn apply_completion_choice(
+    model: &mut Model,
+    token: &crate::model::CompletionToken,
+    choice: CompletionChoice,
+    effects: &mut Vec<Effect>,
+) {
     let start = token.range.start;
     let end = token.range.end;
     let trailing = model.composer.draft.text.get(end..).unwrap_or_default();

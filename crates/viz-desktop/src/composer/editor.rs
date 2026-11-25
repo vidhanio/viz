@@ -34,7 +34,7 @@ pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
     } else if m.composer.editing_queued.is_some() {
         "Update queued message…"
     } else {
-        "Ask anything. @ files, $ skills, / commands"
+        "Ask anything. @ files, ^ models, & threads, $ skills, / commands"
     };
 
     let field = draft_field(s, placeholder, t);

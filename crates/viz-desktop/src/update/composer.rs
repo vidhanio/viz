@@ -11,8 +11,8 @@ pub use super::home::{
 use super::{
     NavKey,
     composer_actions::{
-        cancel_edit_queued, choose_completion, edit_queued, handle_completion_key, poll_completion,
-        send_input, step_history,
+        cancel_edit_queued, choose_completion, choose_completion_thinking, edit_queued,
+        handle_completion_key, poll_completion, send_input, step_history,
     },
     home::{
         close_home_project_picker, handle_draft_branch_key, handle_home_project_key,
@@ -94,6 +94,16 @@ pub enum ComposerMsg {
     ChooseCompletion {
         /// Row index in the active completion drawer.
         index: usize,
+        /// Current composer cursor snapshot.
+        cursor: DraftCursor,
+    },
+    /// User picked `^` model row `index` with an explicit thinking-level chip
+    /// (`None` selects the model default without an override).
+    ChooseCompletionThinking {
+        /// Row index in the active `^` completion drawer.
+        index: usize,
+        /// Selected thinking-level index, or `None` for Default.
+        thinking: Option<usize>,
         /// Current composer cursor snapshot.
         cursor: DraftCursor,
     },
@@ -258,12 +268,24 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         ComposerMsg::PollCompletion { clock, cursor } => {
             poll_completion(model, clock, &cursor, &mut effects);
         }
-        ComposerMsg::CompletionHover(index) => model.composer.completion.highlighted = index,
+        ComposerMsg::CompletionHover(index) => {
+            if model.composer.completion.highlighted != index {
+                model.composer.completion.highlighted = index;
+                model.composer.completion.thinking_index = None;
+            }
+        }
         ComposerMsg::CompletionKey { key, cursor } => {
             handle_completion_key(model, key, &cursor, &mut effects);
         }
         ComposerMsg::ChooseCompletion { index, cursor } => {
             choose_completion(model, index, &cursor, &mut effects);
+        }
+        ComposerMsg::ChooseCompletionThinking {
+            index,
+            thinking,
+            cursor,
+        } => {
+            choose_completion_thinking(model, index, thinking, &cursor, &mut effects);
         }
         ComposerMsg::ToggleHomeProjectPicker => toggle_home_project_picker(model, &mut effects),
         ComposerMsg::CloseHomeProjectPicker => close_home_project_picker(model, &mut effects),

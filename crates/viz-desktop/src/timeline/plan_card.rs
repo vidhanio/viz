@@ -223,11 +223,14 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
     let fold_key = format!("{key}-expanded");
     let expanded = !collapsible || s.model.is_fold_open(&fold_key, false);
     let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
-    let md = super::markdown::with_file_pills(
-        Markdown::new(source.to_owned())
+    let prepared = super::markdown::prepare_entity_markdown(source, &s.model);
+    let md = super::markdown::with_entity_pills(
+        Markdown::new(prepared.as_ref().to_owned())
             .style(t.markdown().body_font(t.ui))
             .selectable(true)
             .copy_source(true),
+        &prepared,
+        &s.model,
         cwd,
         t,
     )

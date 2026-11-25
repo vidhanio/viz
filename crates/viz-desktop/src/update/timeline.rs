@@ -4,7 +4,7 @@
 
 use viz_client::protocol::{
     EntryAnchor, EntryData, EntryId, FileRoot, ForkPoint, ForkThread, Forked, LineWindow,
-    SendInput, ThreadId,
+    SendInput, ThreadId, VizUri,
 };
 
 use super::selection::{focus_draft, open_in_environment, open_thread, select_thread};
@@ -358,7 +358,10 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             copy_feedback(model, key, text, &mut effects);
         }
         TimelineMsg::OpenUrl(url) => {
-            if let Some((path, lines)) = crate::timeline::file_preview::parse_file_link(&url) {
+            if let Some(uri) = VizUri::parse(&url) {
+                open_viz_uri(model, uri, &mut effects);
+            } else if let Some((path, lines)) = crate::timeline::file_preview::parse_file_link(&url)
+            {
                 open_file_preview(model, path, lines, &mut effects);
             } else if let Some((thread, id)) =
                 crate::timeline::file_preview::parse_attachment_link(&url)
@@ -438,6 +441,127 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
         }
     }
     effects
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single exhaustive router across all VizUri variants"
+)]
+fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
+    match uri {
+        VizUri::Thread {
+            thread,
+            entry: None,
+        } => {
+            model.git.popup = None;
+            select_thread(model, thread, effects);
+        }
+        VizUri::Thread {
+            thread,
+            entry: Some(entry),
+        } => {
+            model.git.popup = None;
+            if model.selection.selected != Some(thread) {
+                select_thread(model, thread, effects);
+            }
+            model.palette.message_jump = Some((thread, entry));
+            super::palette::continue_message_jump(model, effects);
+        }
+        VizUri::Task { task } => {
+            model.git.popup = None;
+            let found = model
+                .tasks()
+                .iter()
+                .find(|item| item.id == task)
+                .map(|item| (item.thread, item.environment.clone()));
+            match found {
+                Some((Some(child), environment)) => {
+                    if environment == model.active_env_key() {
+                        select_thread(model, child, effects);
+                    } else {
+                        open_in_environment(model, environment, Some(child), effects);
+                    }
+                }
+                Some((None, _)) => {
+                    effects.push(Effect::Toast {
+                        title: "Delegated task has no thread yet".into(),
+                        detail: Some(task.short()),
+                    });
+                }
+                None => {
+                    effects.push(Effect::Toast {
+                        title: "Delegated task not found".into(),
+                        detail: Some(task.short()),
+                    });
+                }
+            }
+        }
+        VizUri::Entry { entry } => {
+            if let Some(thread) = model.selection.selected {
+                model.palette.message_jump = Some((thread, entry));
+                super::palette::continue_message_jump(model, effects);
+            } else {
+                effects.push(Effect::Toast {
+                    title: "Open a thread to jump to this entry".into(),
+                    detail: Some(entry.short()),
+                });
+            }
+        }
+        VizUri::Project { project } => {
+            let found = model
+                .cache()
+                .projects()
+                .find(|item| item.id == project)
+                .map(|item| item.path.clone());
+            if let Some(path) = found {
+                model.sidebar.project_filter = crate::model::ProjectFilter::Project(path);
+                if !model.panels.sidebar.open {
+                    model.panels.sidebar.open = true;
+                    effects.push(Effect::SyncSidebarPane {
+                        open: Some(true),
+                        width: None,
+                    });
+                }
+            } else {
+                effects.push(Effect::Toast {
+                    title: "Project not found in this environment".into(),
+                    detail: Some(project.short()),
+                });
+            }
+        }
+        VizUri::Attachment { thread, id } => {
+            let (name, mime) = lookup_attachment_meta(model, thread, &id);
+            open_attachment_preview(model, thread, id, name, &mime, effects);
+        }
+        VizUri::Model {
+            harness,
+            model: model_value,
+            thinking,
+        } => {
+            let detail = match (harness, thinking) {
+                (Some(h), Some(level)) => format!("{h} · {model_value} · {level}"),
+                (Some(h), None) => format!("{h} · {model_value}"),
+                (None, Some(level)) => format!("{model_value} · {level}"),
+                (None, None) => model_value,
+            };
+            effects.push(Effect::Toast {
+                title: "Model reference".into(),
+                detail: Some(detail),
+            });
+        }
+        VizUri::Run { run } => {
+            effects.push(Effect::Toast {
+                title: "Run reference".into(),
+                detail: Some(run.short()),
+            });
+        }
+        VizUri::Request { request } => {
+            effects.push(Effect::Toast {
+                title: "Request reference".into(),
+                detail: Some(request.short()),
+            });
+        }
+    }
 }
 
 fn retry_prompt(thread: ThreadId, prompt: viz_client::protocol::Prompt, effects: &mut Vec<Effect>) {

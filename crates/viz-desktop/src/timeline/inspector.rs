@@ -41,7 +41,7 @@ pub fn tool_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
     } else if !tool.search_matches.is_empty() {
         search_inspector(s, tool, t)
     } else if action == ToolAction::Other && tool.raw_input_pretty.is_some() {
-        dynamic_tool_inspector(tool, t)
+        dynamic_tool_inspector(s, tool, t)
     } else {
         plain_output_inspector(s, tool, action == ToolAction::Read, t)
     };
@@ -56,7 +56,7 @@ pub fn tool_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
 }
 
 /// Renders an expanded reasoning trace beside a `2pt` hairline rule.
-pub fn thought_inspector(key: &str, body: &str, streaming: bool, t: &Theme) -> El {
+pub fn thought_inspector(s: &Desktop, key: &str, body: &str, streaming: bool, t: &Theme) -> El {
     let scrolled = col()
         .key(format!("{key}-thought-scroll"))
         .w_full()
@@ -65,7 +65,9 @@ pub fn thought_inspector(key: &str, body: &str, streaming: bool, t: &Theme) -> E
         .scroll(ScrollSpec {
             stick_bottom: streaming,
         })
-        .child(activity_markdown(body, t.ui, t.muted, streaming, true, t))
+        .child(activity_markdown(
+            s, body, t.ui, t.muted, streaming, true, t,
+        ))
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k));
     row()
         .key(format!("{key}-thought-detail"))
@@ -112,6 +114,7 @@ fn compact_thought_preview(body: &str) -> String {
 }
 
 fn activity_markdown(
+    s: &Desktop,
     body: &str,
     font: TextStyle,
     color: Color,
@@ -119,14 +122,16 @@ fn activity_markdown(
     interactive: bool,
     t: &Theme,
 ) -> El {
-    let mut markdown = Markdown::new(body)
+    let prepared = super::markdown::prepare_entity_markdown(body, &s.model);
+    let mut markdown = Markdown::new(prepared.as_ref().to_owned())
         .style(t.markdown().body_font(font).text(color))
         .streaming(streaming)
         .selectable(interactive)
         .scroll_wide(interactive)
         .copy_source(interactive);
     if interactive {
-        markdown = super::markdown::with_file_pills(markdown, None, t);
+        let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
+        markdown = super::markdown::with_entity_pills(markdown, &prepared, &s.model, cwd, t);
     }
     markdown.build(&t.k).w_full()
 }
@@ -236,7 +241,7 @@ fn cmd_header(s: &Desktop, tool: &Tool, t: &Theme) -> El {
     )
 }
 
-fn dynamic_tool_inspector(tool: &Tool, t: &Theme) -> El {
+fn dynamic_tool_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
     let mut card = inspector_frame("mcp-card", t);
 
     if let Some(args) = &tool.raw_input_pretty {
@@ -263,7 +268,7 @@ fn dynamic_tool_inspector(tool: &Tool, t: &Theme) -> El {
             .child(ui::rule(t))
             .child(output_scroll(
                 "mcp-out",
-                tool_output(trimmed, false, streaming, t),
+                tool_output(s, trimmed, false, streaming, t),
                 240.0,
                 streaming,
                 t,
@@ -322,7 +327,7 @@ fn plain_output_inspector(s: &Desktop, tool: &Tool, mono: bool, t: &Theme) -> El
         .child(ui::rule(t))
         .child(output_scroll(
             "plain-scroll",
-            tool_output(tool.output.trim_end(), mono, streaming, t),
+            tool_output(s, tool.output.trim_end(), mono, streaming, t),
             CMD_OUTPUT_MAX_H,
             streaming,
             t,
@@ -340,14 +345,14 @@ fn section_head(label: &str, t: &Theme) -> El {
 
 /// Keep source reads and structured JSON literal. Text results from other
 /// tools use the same Markdown renderer as reasoning.
-fn tool_output(body: &str, literal: bool, streaming: bool, t: &Theme) -> El {
+fn tool_output(s: &Desktop, body: &str, literal: bool, streaming: bool, t: &Theme) -> El {
     if literal
         || (body.trim_start().starts_with(['{', '['])
             && serde_json::from_str::<serde_json::Value>(body).is_ok())
     {
         literal_output(body, t)
     } else {
-        activity_markdown(body, t.ui, t.text, streaming, true, t)
+        activity_markdown(s, body, t.ui, t.text, streaming, true, t)
     }
 }
 

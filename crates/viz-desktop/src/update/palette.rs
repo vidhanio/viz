@@ -220,7 +220,7 @@ fn handle_key(
                 item: choice.key(),
             });
         }
-        NavKey::Escape | NavKey::Tab => {}
+        NavKey::Escape | NavKey::Tab | NavKey::Left | NavKey::Right => {}
     }
 }
 

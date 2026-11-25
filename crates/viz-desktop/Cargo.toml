@@ -15,6 +15,7 @@ fontique.workspace = true
 jiff.workspace = true
 lucide-static-svg.workspace = true
 mime_guess.workspace = true
+nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune = { workspace = true, features = ["native-file-dialog"] }

@@ -155,6 +155,7 @@ pub fn entry_inspector_row(s: &Desktop, item: &Item, streaming: bool, t: &Theme)
         Item::Thinking {
             key, text: body, ..
         } => motion::fold_row(lane(inspector::thought_inspector(
+            s,
             key,
             body.trim(),
             streaming,

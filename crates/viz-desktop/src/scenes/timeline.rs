@@ -4,9 +4,10 @@
 use std::fmt::Write as _;
 
 use viz_client::protocol::{
-    Attention, Body, EntryData, Exit, LiveTurn, Prompt, PromptRef, RunEnd, SearchMatch, Segment,
-    SettledBy, Shelf, Standing, ThreadId, ThreadStatus, ToolCallStatus, ToolContent, ToolDiff,
-    ToolPayload, TranscriptEntry, TurnTokens, TurnUsage, UsageCost,
+    Attention, Body, EntryData, EntryId, Exit, LiveTurn, ProjectId, Prompt, PromptRef, RunEnd,
+    SearchMatch, Segment, SettledBy, Shelf, Standing, Task, TaskId, TaskStatus, ThreadId,
+    ThreadStatus, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry, TurnTokens,
+    TurnUsage, UsageCost,
 };
 
 use super::{
@@ -213,6 +214,71 @@ pub(super) fn status_line(s: &mut Desktop) {
         threads.push(child);
         s.model.cache_mut().set_threads(threads);
     }
+    s.sync_widgets_from_model();
+}
+
+/// Showcases clickable inline entity pills in user prompts (`^` model + `&`
+/// thread/task) and assistant prose (`viz://thread/...`,
+/// `viz://thread/...#ent_...`, `viz://task/...`, `viz://project/...`, bare
+/// `thr_...`/`tsk_...` IDs, exact single-ID code spans, and untouched fenced
+/// code blocks).
+pub(super) fn entities(s: &mut Desktop) {
+    seed_workspace(&mut s.model);
+    s.model.clear_folds(Some(THREAD));
+    s.model.disclosure.tool_clock = BASE_TS + 30_000;
+
+    let other_thread = ThreadId::from_u128(10);
+    let task_id = TaskId::from_u128(0x0195_a8c0_6b1e_7c42_9a3d_5f0e_8b7c_1d2a);
+    let entry_id = EntryId::from_u128(0x0195_a8c0_7777_7c42_9a3d_5f0e_8b7c_1d2c);
+    let project_id = ProjectId::from_u128(1);
+
+    s.model.cache_mut().tasks = vec![Task {
+        id: task_id,
+        parent: THREAD,
+        environment: "local".into(),
+        thread: Some(other_thread),
+        run: None,
+        title: "Audit markdown CRLF line endings".into(),
+        status: TaskStatus::Completed,
+        reachable: true,
+        result: Some("All fixtures passed.".into()),
+        error: None,
+    }];
+
+    let assistant_prose = format!(
+        "I reviewed the prior context in viz://thread/{other_thread} and the specific checkpoint at viz://thread/{other_thread}#{entry_id}.\n\n\
+         The delegated check {task_id} finished cleanly for project `{project_id}` while matching the spec in [markdown.rs](file:///work/workbench/crates/export/src/markdown.rs#L12-L24).\n\n\
+         You can also jump directly to `{other_thread}` or compare with viz://model/claude/claude-opus-4-7?thinking=high.\n\n\
+         ```rust\n\
+         let raw = \"{other_thread}\";\n\
+         let uri = \"viz://task/{task_id}\";\n\
+         ```"
+    );
+
+    let entries = vec![
+        EntryData::Prompt {
+            prompt: Prompt {
+                text: "Compare [&Audit markdown CRLF line endings](ref:0) with [^Claude Opus 4.7 · High](ref:1) inside [@markdown.rs](ref:2).".into(),
+                refs: vec![
+                    PromptRef::Task { task: task_id },
+                    PromptRef::Model {
+                        harness: Some("claude".into()),
+                        model: "claude-opus-4-7".into(),
+                        thinking: Some("high".into()),
+                    },
+                    PromptRef::File {
+                        path: "crates/export/src/markdown.rs".into(),
+                        directory: false,
+                    },
+                ],
+            },
+            origin: None,
+        },
+        timed_text("1:1", &assistant_prose, false, BASE_TS, BASE_TS + 2_400),
+        run_end(Some("end_turn"), Some(usage(3_120, 480, 0.04)), None),
+    ];
+
+    s.model.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
     s.sync_widgets_from_model();
 }
 

@@ -1,14 +1,17 @@
 //! Pure inline composer completion types, token parsing, and choice mapping
-//! for `@` mentions, `/` commands, `$` skills, and `#` GitHub items.
+//! for `@` files, `^` models & thinking levels, `&` threads & tasks, `/`
+//! commands, `$` skills, and `#` GitHub items.
 
 use std::ops::Range;
 
 use viz_client::protocol::{
-    FileSearchKind, FileSearchMatch, GitHubItem, PromptRef, SlashCommand, ThreadId,
+    Attention, FileSearchKind, FileSearchMatch, GitHubItem, PromptRef, Shelf, SlashCommand, TaskId,
+    TaskStatus, ThreadId, ThreadStatus,
 };
 
 pub use super::completion_match::{
-    matching_commands, matching_github, matching_mentions, matching_skills,
+    matching_commands, matching_files, matching_github, matching_models, matching_skills,
+    matching_threads_and_tasks,
 };
 use super::{CompletionKind, CompletionToken, DraftCursor, DraftPill, Model};
 
@@ -23,7 +26,7 @@ pub enum BuiltinCommand {
     Compact,
 }
 
-/// One selectable item in the tucked `/` slash-command drawer.
+/// One selectable item in the `/` slash-command completion panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashEntry {
     /// Command name without the leading `/`.
@@ -34,38 +37,133 @@ pub struct SlashEntry {
     pub hint: Option<String>,
     /// Built-in desktop action, if not forwarded directly to the harness.
     pub builtin: Option<BuiltinCommand>,
-    /// Ranking score (lower is better).
+    /// Ranking score (higher is better).
     pub score: u32,
 }
 
-/// One selectable item in the tucked `@` mention drawer.
+/// One selectable reasoning / thinking level offered by a model in `^`
+/// completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MentionEntry {
-    /// Workspace file or directory from `files.search`.
-    File(FileSearchMatch),
-    /// Recent thread in the active environment.
+pub struct ModelThinkingChoice {
+    /// Wire value carried in [`PromptRef::Model::thinking`].
+    pub value: String,
+    /// Short display label (e.g., `Low`, `Medium`, `High`, `Xhigh`).
+    pub label: String,
+}
+
+/// One selectable harness + model item in the `^` completion panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEntry {
+    /// Owning harness identifier (e.g., `claude`, `codex`).
+    pub harness_id: String,
+    /// Human-readable harness name (e.g., `Claude Code`, `Codex`).
+    pub harness_name: String,
+    /// Wire model value.
+    pub model_value: String,
+    /// Clean display name for the model.
+    pub model_label: String,
+    /// Optional sub-provider group heading.
+    pub group: Option<String>,
+    /// Available thinking levels for this model, if any.
+    pub thinking_levels: Vec<ModelThinkingChoice>,
+    /// Thinking-level index matched by an explicit `:level` query suffix.
+    pub matched_thinking: Option<usize>,
+    /// Whether this model is currently active in the open thread or draft.
+    pub is_current: bool,
+    /// Ranking score (higher is better).
+    pub score: u32,
+}
+
+impl ModelEntry {
+    /// Resolves the effective thinking-level index given an explicit UI
+    /// override from
+    /// [`super::composer_state::CompletionState::thinking_index`].
+    #[must_use]
+    pub fn effective_thinking(&self, override_index: Option<usize>) -> Option<usize> {
+        let len = self.thinking_levels.len();
+        if len == 0 {
+            return None;
+        }
+        override_index
+            .or(self.matched_thinking)
+            .filter(|&index| index < len)
+    }
+
+    /// Formats the accepted `^` pill choice using `thinking_choice`.
+    #[must_use]
+    pub fn to_choice(&self, thinking_choice: Option<&ModelThinkingChoice>) -> CompletionChoice {
+        let label = thinking_choice.map_or_else(
+            || format!("^{}", self.model_label),
+            |level| format!("^{} · {}", self.model_label, level.label),
+        );
+        CompletionChoice::Pill {
+            target: PromptRef::Model {
+                harness: Some(self.harness_id.clone()),
+                model: self.model_value.clone(),
+                thinking: thinking_choice.map(|level| level.value.clone()),
+            },
+            label,
+        }
+    }
+}
+
+/// Target metadata for one `&` thread or delegated task completion row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadMentionKind {
+    /// Conversation thread in the active environment.
     Thread {
         /// Thread identifier.
         id: ThreadId,
-        /// Display title.
-        title: String,
-        /// Optional project name subtitle.
+        /// Triage shelf (`Working`, `Inbox`, `Snoozed`, `Settled`).
+        shelf: Shelf,
+        /// Live execution status.
+        status: ThreadStatus,
+        /// Pending attention marker, if any.
+        attention: Option<Attention>,
+        /// Harness running this thread.
+        harness_id: String,
+        /// Optional project display name.
         project: Option<String>,
+        /// Last updated Unix timestamp (ms).
+        updated_at: i64,
     },
-    /// Configured viz environment peer.
-    Environment {
-        /// Environment id.
-        id: String,
-        /// Reachability subtitle.
-        reachable: bool,
+    /// Delegated task tracked by the active environment.
+    Task {
+        /// Delegated task identifier.
+        id: TaskId,
+        /// Current task lifecycle status.
+        status: TaskStatus,
+        /// Environment where the task runs.
+        environment: String,
+        /// Child thread opened for the task, if any.
+        thread: Option<ThreadId>,
+        /// Last updated Unix timestamp (ms).
+        updated_at: i64,
     },
-    /// Quick model mention from the active harness's model catalog.
-    Model {
-        /// Wire model value.
-        value: String,
-        /// Display label.
-        label: String,
-    },
+}
+
+/// One selectable thread or delegated task item in the `&` completion panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMentionEntry {
+    /// Primary display title.
+    pub title: String,
+    /// Compact prefixed identifier (e.g., `thr_0195a8c0` or `tsk_0195a8c0`).
+    pub short_id: String,
+    /// Kind-specific metadata and identifiers.
+    pub kind: ThreadMentionKind,
+    /// Ranking score (higher is better).
+    pub score: u32,
+}
+
+impl ThreadMentionEntry {
+    /// Last updated Unix timestamp (ms) used as a recency tie-breaker.
+    #[must_use]
+    pub const fn updated_at(&self) -> i64 {
+        match &self.kind {
+            ThreadMentionKind::Thread { updated_at, .. }
+            | ThreadMentionKind::Task { updated_at, .. } => *updated_at,
+        }
+    }
 }
 
 /// Source badge displayed on `$` skill rows.
@@ -97,7 +195,7 @@ impl SkillOrigin {
     }
 }
 
-/// One selectable item in the tucked `$` skill drawer.
+/// One selectable item in the `$` skill completion panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillEntry {
     /// Skill name without `$`.
@@ -106,11 +204,11 @@ pub struct SkillEntry {
     pub description: String,
     /// Source badge label.
     pub origin: SkillOrigin,
-    /// Ranking score (lower is better).
+    /// Ranking score (higher is better).
     pub score: u32,
 }
 
-/// One selectable item in the tucked `#` pull-request / issue drawer.
+/// One selectable item in the `#` pull-request / issue completion panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubEntry {
     /// Underlying GitHub item.
@@ -129,15 +227,17 @@ pub enum CompletionChoice {
     SlashText(String),
     /// Insert an atomic [`rune::Mark::Pill`] replacing the trigger range.
     Pill {
-        target: viz_client::protocol::PromptRef,
-        /// Visible pill text (e.g., `@main.rs`, `$review`, `#42`).
+        /// Typed reference carried in the prompt wire format.
+        target: PromptRef,
+        /// Visible pill text (e.g., `@main.rs`, `^Opus · High`, `&Fix export`,
+        /// `$review`, `#42`).
         label: String,
     },
 }
 
-/// Parses an active `@`, `/`, `$`, or `#` completion token at the composer
-/// caret, ignoring positions inside existing atomic pills and numeric currency
-/// values such as `$100`.
+/// Parses an active `@`, `^`, `&`, `/`, `$`, or `#` completion token at the
+/// composer caret, ignoring positions inside existing atomic pills and numeric
+/// currency values such as `$100`.
 #[must_use]
 pub fn completion_token_at(
     text: &str,
@@ -166,7 +266,9 @@ pub fn completion_token_at(
     let query = chars.as_str();
     let kind = match trigger {
         '/' => CompletionKind::Slash,
-        '@' if !word.starts_with("@\"") => CompletionKind::Mention,
+        '@' if !word.starts_with("@\"") => CompletionKind::File,
+        '^' => CompletionKind::Model,
+        '&' => CompletionKind::Thread,
         '$' if !query.starts_with(|c: char| c.is_ascii_digit()) => CompletionKind::Skill,
         '#' => CompletionKind::PullRequest,
         _ => return None,
@@ -205,13 +307,16 @@ pub fn completion_count(model: &Model, token: &CompletionToken) -> usize {
         CompletionKind::Slash => {
             matching_commands(model, &token.query, token.range.start == 0).len()
         }
-        CompletionKind::Mention => matching_mentions(model, &token.query).len(),
+        CompletionKind::File => matching_files(model, &token.query).len(),
+        CompletionKind::Model => matching_models(model, &token.query).len(),
+        CompletionKind::Thread => matching_threads_and_tasks(model, &token.query).len(),
         CompletionKind::Skill => matching_skills(model, &token.query).len(),
         CompletionKind::PullRequest => matching_github(model, &token.query).len(),
     }
 }
 
-/// Resolves row `index` for `token` into a [`CompletionChoice`].
+/// Resolves row `index` for `token` into a [`CompletionChoice`], applying any
+/// selected thinking level for `^` model rows.
 #[must_use]
 pub fn completion_choice_at(
     model: &Model,
@@ -227,10 +332,26 @@ pub fn completion_choice_at(
                 CompletionChoice::Builtin,
             ))
         }
-        CompletionKind::Mention => {
-            let list = matching_mentions(model, &token.query);
+        CompletionKind::File => {
+            let list = matching_files(model, &token.query);
+            let file = list.get(index)?;
+            Some(file_to_choice(file))
+        }
+        CompletionKind::Model => {
+            let list = matching_models(model, &token.query);
             let entry = list.get(index)?;
-            Some(mention_to_choice(entry))
+            let override_index = (index == model.composer.completion.highlighted)
+                .then_some(model.composer.completion.thinking_index)
+                .flatten();
+            let thinking = entry
+                .effective_thinking(override_index)
+                .and_then(|level| entry.thinking_levels.get(level));
+            Some(entry.to_choice(thinking))
+        }
+        CompletionKind::Thread => {
+            let list = matching_threads_and_tasks(model, &token.query);
+            let entry = list.get(index)?;
+            Some(thread_mention_to_choice(entry))
         }
         CompletionKind::Skill => {
             let list = matching_skills(model, &token.query);
@@ -255,38 +376,47 @@ pub fn completion_choice_at(
     }
 }
 
-fn mention_to_choice(entry: &MentionEntry) -> CompletionChoice {
-    match entry {
-        MentionEntry::File(file) => {
-            let short = file
-                .path
-                .rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty())
-                .unwrap_or(&file.path);
-            CompletionChoice::Pill {
-                target: PromptRef::File {
-                    path: file.path.clone(),
-                    directory: file.kind == FileSearchKind::Directory,
-                },
-                label: format!("@{short}"),
-            }
-        }
-        MentionEntry::Thread { id, title, .. } => CompletionChoice::Pill {
-            target: PromptRef::Thread { thread: *id },
-            label: format!("@{title}"),
+/// Resolves row `index` for a `^` model completion with an explicit thinking
+/// level index (`None` inserts the model without a thinking override).
+#[must_use]
+pub fn completion_model_choice(
+    model: &Model,
+    token: &CompletionToken,
+    index: usize,
+    thinking_index: Option<usize>,
+) -> Option<CompletionChoice> {
+    if token.kind != CompletionKind::Model {
+        return None;
+    }
+    let list = matching_models(model, &token.query);
+    let entry = list.get(index)?;
+    let thinking = thinking_index.and_then(|level| entry.thinking_levels.get(level));
+    Some(entry.to_choice(thinking))
+}
+
+fn file_to_choice(file: &FileSearchMatch) -> CompletionChoice {
+    let short = file
+        .path
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&file.path);
+    CompletionChoice::Pill {
+        target: PromptRef::File {
+            path: file.path.clone(),
+            directory: file.kind == FileSearchKind::Directory,
         },
-        MentionEntry::Environment { id, .. } => CompletionChoice::Pill {
-            target: PromptRef::Environment { name: id.clone() },
-            label: format!("@{id}"),
-        },
-        MentionEntry::Model { value, label } => CompletionChoice::Pill {
-            target: PromptRef::Model {
-                harness: None,
-                model: value.clone(),
-                thinking: None,
-            },
-            label: format!("@{label}"),
-        },
+        label: format!("@{short}"),
+    }
+}
+
+fn thread_mention_to_choice(entry: &ThreadMentionEntry) -> CompletionChoice {
+    let target = match &entry.kind {
+        ThreadMentionKind::Thread { id, .. } => PromptRef::Thread { thread: *id },
+        ThreadMentionKind::Task { id, .. } => PromptRef::Task { task: *id },
+    };
+    CompletionChoice::Pill {
+        target,
+        label: format!("&{}", entry.title),
     }
 }

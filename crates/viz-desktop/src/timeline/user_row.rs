@@ -8,7 +8,7 @@ use std::{collections::HashMap, fmt::Write as _, path::Path};
 
 use rune::{Color, El, Image, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle};
-use viz_client::protocol::{PromptRef, ThreadId};
+use viz_client::protocol::{PromptRef, ThreadId, VizUri};
 
 use super::{file_preview, markdown as timeline_md};
 use crate::{
@@ -163,7 +163,7 @@ fn bubble(
     }
 
     if !prepared_md.is_empty() {
-        let body = user_markdown_body(s, user, thread, cwd, prepared_md, t);
+        let body = user_markdown_body(s, user, thread, cwd, &prepared_md, t);
 
         if collapsible && !expanded {
             let clipped = col()
@@ -224,7 +224,7 @@ fn user_markdown_body(
     user: &User,
     thread: ThreadId,
     cwd: Option<&str>,
-    source: String,
+    source: &str,
     t: &Theme,
 ) -> El {
     let mut image_map: HashMap<String, Image> = HashMap::new();
@@ -239,12 +239,15 @@ fn user_markdown_body(
     }
 
     let border = t.hairline;
-    let mut md = timeline_md::with_file_pills(
-        Markdown::new(source)
+    let prepared = timeline_md::prepare_entity_markdown(source, &s.model);
+    let mut md = timeline_md::with_entity_pills(
+        Markdown::new(prepared.as_ref().to_owned())
             .style(user_markdown_style(t))
             .selectable(true)
             .copy_source(true)
             .scroll_wide(true),
+        &prepared,
+        &s.model,
         cwd,
         t,
     );
@@ -324,6 +327,26 @@ fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option
             PromptRef::File { path, .. } => Some(context_file_url(path, cwd)),
             PromptRef::Link { uri, .. } => Some(uri.clone()),
             PromptRef::GitHub { item } => Some(item.url.clone()),
+            PromptRef::Thread { thread } => Some(
+                VizUri::Thread {
+                    thread: *thread,
+                    entry: None,
+                }
+                .to_string(),
+            ),
+            PromptRef::Task { task } => Some(VizUri::Task { task: *task }.to_string()),
+            PromptRef::Model {
+                harness,
+                model,
+                thinking,
+            } => Some(
+                VizUri::Model {
+                    harness: harness.clone(),
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                }
+                .to_string(),
+            ),
             PromptRef::Attachment { id, mime, .. } => {
                 image = mime.starts_with("image/")
                     && s.thread_attachment_image(thread, id)

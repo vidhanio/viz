@@ -64,7 +64,7 @@ pub(super) fn handle_filter_key(
                 close_project_filter(model, effects);
             }
         }
-        NavKey::Up | NavKey::Down | NavKey::Tab => {}
+        NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right | NavKey::Tab => {}
     }
 }
 

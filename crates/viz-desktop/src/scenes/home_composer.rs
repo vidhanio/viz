@@ -4,10 +4,11 @@
 //! CTA + dashed queued deck.
 
 use viz_client::protocol::{
-    Access, AccessKind, AccessMode, AccessSource, CommandSource, Environment, EnvironmentStatus,
-    FileSearchKind, FileSearchMatch, GitHubItem, GitHubItemKind, GitHubPull, GitHubPullState,
-    Harness, HarnessStatus, Project, ProjectSettings, QueuedInput, RunId, SlashCommand,
-    ThreadStatus, WorktreeTarget,
+    Access, AccessKind, AccessMode, AccessSource, CommandSource, ConfigOption, DependentChoice,
+    DependentOption, Environment, EnvironmentStatus, FileSearchKind, FileSearchMatch, GitHubItem,
+    GitHubItemKind, GitHubPull, GitHubPullState, Harness, HarnessStatus, OptionChoice, OptionKind,
+    OptionValue, Project, ProjectSettings, QueuedInput, RunId, SlashCommand, Task, TaskId,
+    TaskStatus, ThreadId, ThreadStatus, WorktreeTarget,
 };
 
 use super::{
@@ -177,10 +178,15 @@ pub(super) fn composer_chips(s: &mut Desktop) {
         state: "open".into(),
     };
     s.model.composer.draft = crate::composer::codec::decode(&viz_client::protocol::Prompt {
-        text: "Inspect [@markdown.rs](ref:0) and [@markdown.rs](ref:1) with [$rust-review](ref:2) for [#142](ref:3).".into(),
+        text: "Inspect [@markdown.rs](ref:0) using [^Claude Opus 4.7 · High](ref:1) from [&Preserve final newline](ref:2) with [$rust-review](ref:3) for [#142](ref:4).".into(),
         refs: vec![
             viz_client::protocol::PromptRef::File { path: "src/export/markdown.rs".into(), directory: false },
-            viz_client::protocol::PromptRef::File { path: "src/import/markdown.rs".into(), directory: false },
+            viz_client::protocol::PromptRef::Model {
+                harness: Some("claude".into()),
+                model: "claude-opus-4-7".into(),
+                thinking: Some("high".into()),
+            },
+            viz_client::protocol::PromptRef::Thread { thread: THREAD },
             viz_client::protocol::PromptRef::Skill { name: "rust-review".into() },
             viz_client::protocol::PromptRef::GitHub { item: pr },
         ],
@@ -437,5 +443,143 @@ fn greet(name: &str) -> String {
 ```";
     s.model.composer.draft.text = text.into();
     s.model.composer.draft_focused = true;
+    s.sync_widgets_from_model();
+}
+
+/// `^` model & thinking-level completion popup spanning multiple configured
+/// harnesses with interactive thinking-level chips on the highlighted row.
+pub(super) fn composer_caret(s: &mut Desktop) {
+    seed_workspace(&mut s.model);
+    let make_levels = |vals: &[&str], def: &str| DependentOption {
+        id: "effort".into(),
+        name: "Effort".into(),
+        description: None,
+        value: OptionValue::Select(def.into()),
+        choices: vals
+            .iter()
+            .map(|v| DependentChoice {
+                value: (*v).into(),
+                name: (*v).into(),
+                description: None,
+            })
+            .collect(),
+    };
+    let make_model_opt = |current: &str, items: &[(&str, &str, &[&str], &str)]| ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: None,
+        category: Some("model".into()),
+        kind: OptionKind::Select,
+        value: OptionValue::Select(current.into()),
+        choices: items
+            .iter()
+            .map(|(val, name, lvls, def)| OptionChoice {
+                value: (*val).into(),
+                name: (*name).into(),
+                description: None,
+                group: None,
+                thinking: (!lvls.is_empty()).then(|| make_levels(lvls, def)),
+            })
+            .collect(),
+    };
+
+    s.model.cache_mut().harnesses = vec![
+        Harness {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            default: true,
+            icon: "claude".into(),
+            status: HarnessStatus::Ready,
+            checked_at: None,
+            options: vec![make_model_opt(
+                "claude-opus-4-7",
+                &[
+                    (
+                        "claude-opus-4-7",
+                        "Claude Opus 4.7",
+                        &["low", "medium", "high", "max"],
+                        "high",
+                    ),
+                    (
+                        "claude-sonnet-4-6",
+                        "Claude Sonnet 4.6",
+                        &["low", "medium", "high"],
+                        "medium",
+                    ),
+                    ("claude-haiku-4-5", "Claude Haiku 4.5", &[], ""),
+                ],
+            )],
+            access: preview_access_modes(),
+            commands: Vec::new(),
+        },
+        Harness {
+            id: "codex".into(),
+            name: "Codex".into(),
+            default: false,
+            icon: "codex".into(),
+            status: HarnessStatus::Ready,
+            checked_at: None,
+            options: vec![make_model_opt(
+                "gpt-5.4",
+                &[
+                    (
+                        "gpt-5.4",
+                        "GPT-5.4",
+                        &["low", "medium", "high", "xhigh"],
+                        "high",
+                    ),
+                    ("gpt-5.4-mini", "GPT-5.4 Mini", &["low", "medium"], "medium"),
+                ],
+            )],
+            access: preview_access_modes(),
+            commands: Vec::new(),
+        },
+    ];
+    let claude_options = s.model.harnesses()[0].options.clone();
+    if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
+        state.harness = "claude".into();
+        state.options = claude_options;
+    }
+    s.model.composer.draft.text = "^".into();
+    s.model.composer.draft_focused = true;
+    s.sync_widgets_from_model();
+    s.model.composer.completion.preview_models("", 0, Some(2));
+}
+
+/// `&` thread and delegated task completion popup showing threads with status
+/// dots and delegated tasks with lifecycle badges.
+pub(super) fn composer_amp(s: &mut Desktop) {
+    seed_workspace(&mut s.model);
+    let now = super::timeline::BASE_TS + 3_600_000;
+    s.model.disclosure.tool_clock = now;
+    s.model.cache_mut().tasks = vec![
+        Task {
+            id: TaskId::from_u128(0x0195_a8c0_6b1e_7c42_9a3d_5f0e_8b7c_1d2a),
+            parent: THREAD,
+            environment: "local".into(),
+            thread: Some(ThreadId::from_u128(10)),
+            run: None,
+            title: "Verify CRLF export across Windows fixtures".into(),
+            status: TaskStatus::Running,
+            reachable: true,
+            result: None,
+            error: None,
+        },
+        Task {
+            id: TaskId::from_u128(0x0195_a8c0_9911_7c42_9a3d_5f0e_8b7c_1d2b),
+            parent: THREAD,
+            environment: "build-box".into(),
+            thread: Some(ThreadId::from_u128(11)),
+            run: None,
+            title: "Build release tarballs on Linux runner".into(),
+            status: TaskStatus::Completed,
+            reachable: true,
+            result: Some("Built 2 tarballs cleanly.".into()),
+            error: None,
+        },
+    ];
+    s.model.composer.draft.text = "Continue from &".into();
+    s.model.composer.draft_focused = true;
+    s.model.composer.completion.preview_threads("", 0);
     s.sync_widgets_from_model();
 }

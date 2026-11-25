@@ -1,23 +1,71 @@
-//! Pure ranking and filtering matchers for the composer's tucked `/`, `@`,
-//! `$`, and `#` completion drawers.
+//! Pure `nucleo-matcher` ranking and filtering for the composer's `/`, `@`,
+//! `^`, `&`, `$`, and `#` completion drawers.
 
+use nucleo_matcher::{
+    Config, Matcher, Utf32Str,
+    pattern::{CaseMatching, Normalization, Pattern},
+};
 use viz_client::protocol::{
-    CommandSource, EnvironmentStatus, GitHubItem, GitHubItemKind, GitHubPullState,
+    CommandSource, ConfigOption, FileSearchMatch, GitHubItem, GitHubItemKind, GitHubPullState,
+    OptionKind, OptionValue, TaskStatus, ThreadStatus,
 };
 
 use super::{
-    Model, OptionRole,
+    Model, ModelLevels, OptionRole, choice_group,
     completion::{
-        BuiltinCommand, GitHubEntry, MentionEntry, SkillEntry, SkillOrigin, SlashEntry,
-        available_commands,
+        BuiltinCommand, GitHubEntry, ModelEntry, ModelThinkingChoice, SkillEntry, SkillOrigin,
+        SlashEntry, ThreadMentionEntry, ThreadMentionKind, available_commands,
     },
-    option_role, thread_title,
+    model_menu::rail_harnesses,
+    model_name, option_role, picker_scope, provider_name, thread_title,
 };
+
+/// Maximum items returned for empty-query `&` thread and task lists.
+const MAX_THREAD_MENTIONS: usize = 32;
+
+/// Local single-pass fuzzy ranker backed by `nucleo-matcher`.
+struct FuzzyRanker {
+    matcher: Matcher,
+    pattern: Pattern,
+    buf: Vec<char>,
+    empty: bool,
+}
+
+impl FuzzyRanker {
+    fn new(query: &str, match_paths: bool) -> Self {
+        let trimmed = query.trim();
+        let config = if match_paths {
+            Config::DEFAULT.match_paths()
+        } else {
+            Config::DEFAULT
+        };
+        Self {
+            matcher: Matcher::new(config),
+            pattern: Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart),
+            buf: Vec::new(),
+            empty: trimmed.is_empty(),
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    fn score(&mut self, candidate: &str) -> Option<u32> {
+        if self.empty {
+            return Some(0);
+        }
+        self.buf.clear();
+        let haystack = Utf32Str::new(candidate, &mut self.buf);
+        self.pattern.score(haystack, &mut self.matcher)
+    }
+}
 
 /// Ranked `/` slash commands (built-in commands at prompt start + ACP harness
 /// commands + skills exposed as `/skill:<name>`).
 #[must_use]
 pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<SlashEntry> {
+    let mut ranker = FuzzyRanker::new(query, false);
     let mut out = Vec::new();
     let harness_commands = available_commands(model);
     if at_start {
@@ -39,7 +87,7 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
             ),
         ];
         for (name, description, builtin) in builtins {
-            if let Some(score) = score_command(name, description, query) {
+            if let Some(score) = score_named_item(&mut ranker, name, description) {
                 let is_harness_compact = builtin == BuiltinCommand::Compact
                     && harness_commands
                         .iter()
@@ -49,7 +97,7 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
                     description: description.to_owned(),
                     hint: None,
                     builtin: (!is_harness_compact).then_some(builtin),
-                    score,
+                    score: score.saturating_add(8),
                 });
             }
         }
@@ -71,29 +119,30 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
         {
             continue;
         }
-        if let Some(score) = score_command(&display_name, desc, query) {
+        if let Some(score) = score_named_item(&mut ranker, &display_name, desc) {
             out.push(SlashEntry {
                 name: display_name,
                 description: command.description.clone(),
                 hint: command.hint.clone(),
                 builtin: None,
-                score: score.saturating_add(1),
+                score,
             });
         }
     }
-    out.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
     out
 }
 
 /// Ranked `$` skills advertised by the active thread or harness.
 #[must_use]
 pub fn matching_skills(model: &Model, query: &str) -> Vec<SkillEntry> {
+    let mut ranker = FuzzyRanker::new(query, false);
     let mut out = Vec::new();
     for command in available_commands(model) {
         if command.source != CommandSource::Skill {
             continue;
         }
-        if let Some(score) = score_command(&command.name, &command.description, query) {
+        if let Some(score) = score_named_item(&mut ranker, &command.name, &command.description) {
             out.push(SkillEntry {
                 name: command.name.clone(),
                 description: command.description.clone(),
@@ -102,99 +151,413 @@ pub fn matching_skills(model: &Model, query: &str) -> Vec<SkillEntry> {
             });
         }
     }
-    out.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
     out
 }
 
-/// Ranked `@` mentions combining workspace files, recent threads, peer
-/// environments, and active-harness models.
+/// Ranked `@` workspace files and directories only.
 #[must_use]
-pub fn matching_mentions(model: &Model, query: &str) -> Vec<MentionEntry> {
-    let mut out = Vec::new();
-    let query_lower = query.trim().to_ascii_lowercase();
+pub fn matching_files(model: &Model, query: &str) -> Vec<FileSearchMatch> {
     let completion = &model.composer.completion;
-    if let Some(Ok(files)) = &completion.files {
-        let exact = completion.files_query.as_deref() == Some(query);
-        if exact || query_lower.is_empty() {
-            for matched in files {
-                out.push(MentionEntry::File(matched.clone()));
+    let Some(Ok(files)) = &completion.files else {
+        return Vec::new();
+    };
+    let trimmed = query.trim();
+    if trimmed.is_empty() || completion.files_query.as_deref() == Some(query) {
+        return files.clone();
+    }
+    let mut ranker = FuzzyRanker::new(trimmed, true);
+    let mut scored: Vec<(u32, &FileSearchMatch)> = files
+        .iter()
+        .filter_map(|matched| {
+            let name = matched
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(matched.path.as_str());
+            let name_score = ranker.score(name).map(|s| s.saturating_add(24));
+            let path_score = ranker.score(&matched.path);
+            let score = match (name_score, path_score) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(s), None) | (None, Some(s)) => s,
+                (None, None) => return None,
+            };
+            Some((score, matched))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    scored.into_iter().map(|(_, file)| file.clone()).collect()
+}
+
+/// Ranked `^` harness + model + optional thinking-level entries across every
+/// configured harness.
+///
+/// Supports `^opus`, `^claude/opus`, and `^opus:high` / `^claude/opus:high`.
+#[must_use]
+pub fn matching_models(model: &Model, query: &str) -> Vec<ModelEntry> {
+    let trimmed = query.trim();
+    let (model_query, thinking_query) = split_model_query(trimmed);
+    let mut model_ranker = FuzzyRanker::new(model_query, false);
+    let mut thinking_ranker = thinking_query
+        .filter(|q| !q.is_empty())
+        .map(|q| FuzzyRanker::new(q, false));
+
+    let scope = picker_scope(model);
+    let active_harness = scope.map(|s| s.harness);
+    let active_model = scope.and_then(|s| s.selected());
+
+    let mut out = Vec::new();
+    for harness in rail_harnesses(model.harnesses()) {
+        let own = active_harness == Some(harness.id.as_str());
+        let options = if own {
+            scope.map_or(harness.options.as_slice(), |s| s.options)
+        } else {
+            harness.options.as_slice()
+        };
+        collect_harness_models(
+            &harness.id,
+            &harness.name,
+            options,
+            own,
+            active_model.as_ref(),
+            &mut model_ranker,
+            thinking_query,
+            thinking_ranker.as_mut(),
+            &mut out,
+        );
+    }
+
+    if let Some(scope) = scope
+        && !model
+            .harnesses()
+            .iter()
+            .any(|harness| harness.id == scope.harness)
+    {
+        collect_harness_models(
+            scope.harness,
+            scope.harness_name(),
+            scope.options,
+            true,
+            active_model.as_ref(),
+            &mut model_ranker,
+            thinking_query,
+            thinking_ranker.as_mut(),
+            &mut out,
+        );
+    }
+
+    if model_ranker.is_empty() {
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.is_current.cmp(&a.is_current))
+        });
+    } else {
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.is_current.cmp(&a.is_current))
+                .then_with(|| a.model_label.cmp(&b.model_label))
+                .then_with(|| a.harness_name.cmp(&b.harness_name))
+        });
+    }
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single helper collecting models for one harness catalog"
+)]
+fn collect_harness_models(
+    harness_id: &str,
+    harness_name: &str,
+    options: &[ConfigOption],
+    own_harness: bool,
+    active_model: Option<&super::ModelRef>,
+    model_ranker: &mut FuzzyRanker,
+    thinking_query: Option<&str>,
+    mut thinking_ranker: Option<&mut FuzzyRanker>,
+    out: &mut Vec<ModelEntry>,
+) {
+    let Some(model_opt) = options
+        .iter()
+        .find(|opt| option_role(opt) == OptionRole::Model && opt.kind == OptionKind::Select)
+    else {
+        return;
+    };
+    let shared_thinking = options
+        .iter()
+        .find(|opt| option_role(opt) == OptionRole::Thinking && opt.kind == OptionKind::Select)
+        .filter(|opt| opt.choices.len() > 1);
+    let current_harness_model = match &model_opt.value {
+        OptionValue::Select(value) => Some(value.as_str()),
+        OptionValue::Boolean(_) => None,
+    };
+    let any_per_model_thinking = model_opt
+        .choices
+        .iter()
+        .any(|choice| choice.thinking.is_some());
+
+    for choice in &model_opt.choices {
+        let label = model_name(choice);
+        let group = choice_group(choice).map(|g| provider_name(g).into_owned());
+        let is_current =
+            active_model.is_some_and(|cur| cur.harness == harness_id && cur.value == choice.value);
+
+        let thinking_levels = resolve_thinking_levels(
+            choice,
+            shared_thinking,
+            current_harness_model == Some(choice.value.as_str()),
+            any_per_model_thinking,
+        );
+
+        let matched_thinking = if let Some(ranker) = thinking_ranker.as_deref_mut() {
+            let best = thinking_levels
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, level)| {
+                    let s = ranker
+                        .score(&level.label)
+                        .into_iter()
+                        .chain(ranker.score(&level.value))
+                        .max()?;
+                    Some((s, idx))
+                })
+                .max_by_key(|&(score, _)| score);
+            match best {
+                Some((_, idx)) => Some(idx),
+                None => continue,
             }
         } else {
-            let mut scored: Vec<(u32, &viz_client::protocol::FileSearchMatch)> = files
-                .iter()
-                .filter_map(|matched| {
-                    let name = matched
-                        .path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(matched.path.as_str());
-                    let score = score_text(name, &query_lower)
-                        .or_else(|| score_text(&matched.path, &query_lower).map(|s| s + 10))?;
-                    Some((score, matched))
-                })
-                .collect();
-            scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
-            for (_, matched) in scored {
-                out.push(MentionEntry::File(matched.clone()));
+            None
+        };
+
+        let base_score = if model_ranker.is_empty() {
+            let mut rank = 100u32;
+            if is_current {
+                rank += 40;
             }
-        }
+            if own_harness {
+                rank += 20;
+            }
+            if thinking_query.is_some() && !thinking_levels.is_empty() {
+                rank += 15;
+            }
+            rank
+        } else {
+            let combined = format!("{harness_id}/{label} {harness_name} {}", choice.value);
+            let direct_label = model_ranker.score(label).map(|s| s.saturating_add(32));
+            let direct_value = model_ranker
+                .score(&choice.value)
+                .map(|s| s.saturating_add(16));
+            let full_score = model_ranker.score(&combined);
+            let Some(mut best) = direct_label
+                .into_iter()
+                .chain(direct_value)
+                .chain(full_score)
+                .max()
+            else {
+                continue;
+            };
+            if is_current {
+                best = best.saturating_add(12);
+            } else if own_harness {
+                best = best.saturating_add(6);
+            }
+            if thinking_query.is_some() && !thinking_levels.is_empty() {
+                best = best.saturating_add(10);
+            }
+            best
+        };
+
+        out.push(ModelEntry {
+            harness_id: harness_id.to_owned(),
+            harness_name: harness_name.to_owned(),
+            model_value: choice.value.clone(),
+            model_label: label.to_owned(),
+            group,
+            thinking_levels,
+            matched_thinking,
+            is_current,
+            score: base_score,
+        });
     }
-    let max_threads = if out.is_empty() { 8 } else { 4 };
-    let mut added_threads = 0usize;
+}
+
+fn resolve_thinking_levels(
+    choice: &viz_client::protocol::OptionChoice,
+    shared_thinking: Option<&ConfigOption>,
+    is_harness_default_model: bool,
+    any_per_model_thinking: bool,
+) -> Vec<ModelThinkingChoice> {
+    let levels = choice
+        .thinking
+        .as_ref()
+        .filter(|dep| dep.choices.len() > 1)
+        .map_or_else(
+            || {
+                (is_harness_default_model || !any_per_model_thinking)
+                    .then_some(shared_thinking)
+                    .flatten()
+                    .map(ModelLevels::Current)
+            },
+            |dependent| Some(ModelLevels::Model(dependent)),
+        );
+    let Some(levels) = levels else {
+        return Vec::new();
+    };
+    levels
+        .choices()
+        .map(|(value, name)| ModelThinkingChoice {
+            value: value.to_owned(),
+            label: levels.choice_label(value, name).into_owned(),
+        })
+        .collect()
+}
+
+fn split_model_query(query: &str) -> (&str, Option<&str>) {
+    match query.rsplit_once(':') {
+        Some((model_part, thinking_part)) => (model_part.trim(), Some(thinking_part.trim())),
+        None => (query, None),
+    }
+}
+
+/// Ranked `&` references spanning non-archived threads and delegated tasks.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single pass collecting and scoring threads and delegated tasks together"
+)]
+#[must_use]
+pub fn matching_threads_and_tasks(model: &Model, query: &str) -> Vec<ThreadMentionEntry> {
+    let mut ranker = FuzzyRanker::new(query, false);
+    let mut out = Vec::new();
+
     for thread in model.cache().threads() {
-        if Some(thread.id) == model.selection.selected || thread.lifecycle.archived {
+        if thread.lifecycle.archived {
+            continue;
+        }
+        if ranker.is_empty() && Some(thread.id) == model.selection.selected {
             continue;
         }
         let title = thread_title(thread);
-        if !query_lower.is_empty() && score_text(title, &query_lower).is_none() {
-            continue;
-        }
+        let short_id = thread.id.short();
+        let full_id = thread.id.to_string();
         let project = thread
             .project
             .as_deref()
             .and_then(|path| model.cache().project(path))
             .map(|p| p.name.clone());
-        out.push(MentionEntry::Thread {
-            id: thread.id,
-            title: title.to_owned(),
-            project,
-        });
-        added_threads += 1;
-        if added_threads >= max_threads {
-            break;
-        }
-    }
-    if model.connection.environments.len() >= 2 {
-        for env in &model.connection.environments {
-            if !query_lower.is_empty() && score_text(&env.id, &query_lower).is_none() {
+
+        let score = if ranker.is_empty() {
+            let active_boost = u32::from(thread.status == ThreadStatus::Working) * 20
+                + u32::from(thread.attention.is_some()) * 15;
+            100 + active_boost
+        } else {
+            let title_score = ranker.score(title).map(|s| s.saturating_add(24));
+            let id_score = ranker
+                .score(&short_id)
+                .into_iter()
+                .chain(ranker.score(&full_id))
+                .max()
+                .map(|s| s.saturating_add(16));
+            let project_score = project
+                .as_deref()
+                .and_then(|name| ranker.score(name))
+                .map(|s| s.saturating_add(4));
+            let combined_score = project
+                .as_deref()
+                .and_then(|name| ranker.score(&format!("{title} {name}")));
+            let Some(best) = title_score
+                .into_iter()
+                .chain(id_score)
+                .chain(project_score)
+                .chain(combined_score)
+                .max()
+            else {
                 continue;
-            }
-            out.push(MentionEntry::Environment {
-                id: env.id.clone(),
-                reachable: env.status != EnvironmentStatus::Unreachable,
-            });
-        }
+            };
+            best
+        };
+
+        out.push(ThreadMentionEntry {
+            title: title.to_owned(),
+            short_id,
+            kind: ThreadMentionKind::Thread {
+                id: thread.id,
+                shelf: thread.shelf,
+                status: thread.status,
+                attention: thread.attention,
+                harness_id: thread.harness.clone(),
+                project,
+                updated_at: thread.updated_at,
+            },
+            score,
+        });
     }
-    if !query_lower.is_empty() {
-        let options = active_options(model);
-        if let Some(model_opt) = options
-            .iter()
-            .find(|opt| option_role(opt) == OptionRole::Model)
-        {
-            for choice in &model_opt.choices {
-                if score_text(&choice.name, &query_lower).is_some()
-                    || score_text(&choice.value, &query_lower).is_some()
-                {
-                    out.push(MentionEntry::Model {
-                        value: choice.value.clone(),
-                        label: choice.name.clone(),
-                    });
-                    if out.len() >= 32 {
-                        break;
-                    }
-                }
-            }
-        }
+
+    for task in model.tasks() {
+        let title = if task.title.trim().is_empty() {
+            "Delegated task"
+        } else {
+            task.title.trim()
+        };
+        let short_id = task.id.short();
+        let full_id = task.id.to_string();
+        let score = if ranker.is_empty() {
+            let active_boost = match task.status {
+                TaskStatus::Running => 25,
+                TaskStatus::Queued => 15,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => 0,
+            };
+            100 + active_boost
+        } else {
+            let title_score = ranker.score(title).map(|s| s.saturating_add(24));
+            let id_score = ranker
+                .score(&short_id)
+                .into_iter()
+                .chain(ranker.score(&full_id))
+                .max()
+                .map(|s| s.saturating_add(16));
+            let env_score = ranker
+                .score(&format!("{title} {}", task.environment))
+                .map(|s| s.saturating_add(4));
+            let Some(best) = title_score
+                .into_iter()
+                .chain(id_score)
+                .chain(env_score)
+                .max()
+            else {
+                continue;
+            };
+            best
+        };
+
+        let updated_at = task
+            .thread
+            .and_then(|id| model.summary(id))
+            .map_or(0, |summary| summary.updated_at);
+        out.push(ThreadMentionEntry {
+            title: title.to_owned(),
+            short_id,
+            kind: ThreadMentionKind::Task {
+                id: task.id,
+                status: task.status,
+                environment: task.environment.clone(),
+                thread: task.thread,
+                updated_at,
+            },
+            score,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.updated_at().cmp(&a.updated_at()))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    if ranker.is_empty() {
+        out.truncate(MAX_THREAD_MENTIONS);
     }
     out
 }
@@ -204,7 +567,9 @@ pub fn matching_mentions(model: &Model, query: &str) -> Vec<MentionEntry> {
 #[must_use]
 pub fn matching_github(model: &Model, query: &str) -> Vec<GitHubEntry> {
     let mut out = Vec::new();
-    let q = query.trim().trim_start_matches('#').to_ascii_lowercase();
+    let trimmed = query.trim().trim_start_matches('#');
+    let mut ranker = FuzzyRanker::new(trimmed, false);
+
     if let Some(pr) = model
         .selection
         .selected
@@ -212,7 +577,10 @@ pub fn matching_github(model: &Model, query: &str) -> Vec<GitHubEntry> {
         .and_then(|summary| summary.pull_request.as_ref())
     {
         let number_str = pr.number.to_string();
-        if q.is_empty() || number_str.contains(&q) || pr.title.to_ascii_lowercase().contains(&q) {
+        let matched = ranker.is_empty()
+            || ranker.score(&number_str).is_some()
+            || ranker.score(&pr.title).is_some();
+        if matched {
             let state = if pr.draft {
                 "draft"
             } else {
@@ -250,19 +618,6 @@ pub fn matching_github(model: &Model, query: &str) -> Vec<GitHubEntry> {
     out
 }
 
-fn active_options(model: &Model) -> &[viz_client::protocol::ConfigOption] {
-    if let Some(state) = model.thread_state() {
-        return &state.options;
-    }
-    model
-        .selection
-        .new_thread
-        .as_ref()
-        .and_then(|draft| draft.active_harness(model.harnesses()))
-        .or_else(|| model.harnesses().iter().find(|h| h.default))
-        .map_or(&[], |harness| harness.options.as_slice())
-}
-
 fn infer_skill_origin(name: &str, description: &str) -> SkillOrigin {
     let lower_desc = description.to_ascii_lowercase();
     let lower_name = name.to_ascii_lowercase();
@@ -279,51 +634,15 @@ fn infer_skill_origin(name: &str, description: &str) -> SkillOrigin {
     }
 }
 
-/// Scores a slash command or skill against `query`:
-/// exact (`0`) < prefix (`2`) < word-boundary (`4`) < substring (`6`) <
-/// description match (`20`) < fuzzy (`100`).
-#[must_use]
-pub fn score_command(name: &str, description: &str, query: &str) -> Option<u32> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
+fn score_named_item(ranker: &mut FuzzyRanker, name: &str, description: &str) -> Option<u32> {
+    if ranker.is_empty() {
         return Some(0);
     }
-    if let Some(score) = score_text(name, &q) {
-        return Some(score);
+    let name_score = ranker.score(name).map(|s| s.saturating_add(32));
+    let desc_score = ranker.score(description);
+    match (name_score, desc_score) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(s), None) | (None, Some(s)) => Some(s),
+        (None, None) => None,
     }
-    let desc_lower = description.to_ascii_lowercase();
-    if desc_lower.contains(&q) {
-        return Some(20);
-    }
-    fuzzy_match(&name.to_ascii_lowercase(), &q).then_some(100)
-}
-
-fn score_text(candidate: &str, query_lower: &str) -> Option<u32> {
-    let lower = candidate.to_ascii_lowercase();
-    if lower == query_lower {
-        Some(0)
-    } else if lower.starts_with(query_lower) {
-        Some(2)
-    } else if lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word.starts_with(query_lower))
-    {
-        Some(4)
-    } else if lower.contains(query_lower) {
-        Some(6)
-    } else if fuzzy_match(&lower, query_lower) {
-        Some(100)
-    } else {
-        None
-    }
-}
-
-fn fuzzy_match(haystack: &str, needle: &str) -> bool {
-    let mut chars = haystack.chars();
-    for target in needle.chars() {
-        if !chars.any(|ch| ch == target) {
-            return false;
-        }
-    }
-    true
 }

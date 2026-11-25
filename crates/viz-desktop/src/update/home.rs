@@ -85,7 +85,7 @@ pub(super) fn handle_home_project_key(model: &mut Model, key: NavKey, effects: &
                 ));
             }
         }
-        NavKey::Up | NavKey::Down | NavKey::Tab => {}
+        NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right | NavKey::Tab => {}
     }
 }
 
@@ -197,6 +197,6 @@ pub(super) fn handle_draft_branch_key(model: &mut Model, key: NavKey, effects: &
                 ));
             }
         }
-        NavKey::Up | NavKey::Down | NavKey::Tab => {}
+        NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right | NavKey::Tab => {}
     }
 }

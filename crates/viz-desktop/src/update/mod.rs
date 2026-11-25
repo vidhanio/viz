@@ -46,6 +46,10 @@ pub enum NavKey {
     Up,
     /// Move highlight down.
     Down,
+    /// Step selection left (e.g., model thinking levels).
+    Left,
+    /// Step selection right (e.g., model thinking levels).
+    Right,
     /// Activate highlighted choice.
     Enter,
     /// Complete highlighted choice.
