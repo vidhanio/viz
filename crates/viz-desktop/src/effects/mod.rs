@@ -291,7 +291,7 @@ pub enum ServerEffect {
         thread: Option<ThreadId>,
     },
     /// Cancel a delegated task.
-    CancelTask(String),
+    CancelTask(viz_client::protocol::TaskId),
     /// Launch a new thread from a fresh draft and send its first prompt.
     Create {
         /// Local draft sequence id.

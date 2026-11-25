@@ -421,11 +421,7 @@ impl Session<'_> {
                 recovery,
             } => self.launch(draft, *params, recovery).await,
             ServerEffect::CancelTask(task) => {
-                self.client
-                    .request(&CancelTask {
-                        task: viz_client::protocol::TaskId(task),
-                    })
-                    .await?;
+                self.client.request(&CancelTask { task }).await?;
                 self.refresh_tasks().await
             }
             ServerEffect::Environment { .. } => {

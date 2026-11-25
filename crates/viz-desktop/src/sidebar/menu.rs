@@ -689,7 +689,7 @@ fn auto_settle_entries(thread: ThreadId, current: AutoSettle, now: i64) -> Vec<C
 }
 
 fn copy_entries(thread: &ThreadSummary, branch: Option<&str>) -> Vec<CtxEntry> {
-    let thread_id = thread.id.0.to_string();
+    let thread_id = thread.id.to_string();
     let mut entries = vec![
         CtxItem::new("Copy thread ID")
             .on_select_tx(move |s: &mut Desktop, tx| {

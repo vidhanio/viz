@@ -6,7 +6,7 @@ use std::{
 };
 
 use viz_core::projects::Preferences;
-use viz_protocol::ProjectSettings;
+use viz_protocol::{ProjectId, ProjectSettings};
 
 use super::super::{
     sql::{Conn, row, rows},
@@ -47,6 +47,7 @@ pub(in crate::workspace) fn path_text(path: &Path) -> Result<&str, Error> {
 /// enrichment runs outside any database lock.
 #[derive(Debug)]
 pub(in crate::workspace) struct ProjectRow {
+    pub(in crate::workspace) id: ProjectId,
     pub(in crate::workspace) path: String,
     pub(in crate::workspace) name: String,
     pub(in crate::workspace) created_at: i64,
@@ -66,11 +67,18 @@ pub(in crate::workspace) fn require_project(db: &Conn, path: &str) -> Result<Str
 }
 
 pub(in crate::workspace) fn project_row(db: &Conn, path: &str) -> Result<ProjectRow, Error> {
-    let (name, created_at, prefs) = preferences(db, path)?;
+    let mut row = row(
+        db,
+        "SELECT id, name, created_at, settings FROM projects WHERE path = ?1",
+        [path.into()],
+    )?
+    .ok_or_else(|| Error::NoProject(path.to_owned()))?;
+    let prefs: Preferences = from_json(&row.str(3)?)?;
     Ok(ProjectRow {
+        id: row.id(0)?,
         path: path.to_owned(),
-        name,
-        created_at,
+        name: row.str(1)?,
+        created_at: row.i64(2)?,
         settings: prefs.settings,
     })
 }
@@ -89,20 +97,16 @@ pub(in crate::workspace) fn preferences(
 }
 
 /// A project with its checkout's Git state (runs outside any SQLite closure).
-pub(in crate::workspace) async fn project_at(
-    path: String,
-    name: String,
-    created_at: i64,
-    settings: ProjectSettings,
-) -> Project {
-    let checkout = worktree::head(Path::new(&path)).await;
+pub(in crate::workspace) async fn project_at(row: ProjectRow) -> Project {
+    let checkout = worktree::head(Path::new(&row.path)).await;
     Project {
-        settings,
+        id: row.id,
+        settings: row.settings,
         git: checkout.is_some(),
         branch: checkout.flatten(),
-        path,
-        name,
-        created_at,
+        path: row.path,
+        name: row.name,
+        created_at: row.created_at,
     }
 }
 
@@ -119,16 +123,17 @@ pub(in crate::workspace) async fn thread_worktree(path: Option<String>) -> Optio
 pub(in crate::workspace) fn project_rows(db: &Conn) -> Result<Vec<ProjectRow>, Error> {
     let records = rows(
         db,
-        "SELECT path, name, created_at, settings FROM projects ORDER BY name, path",
+        "SELECT id, path, name, created_at, settings FROM projects ORDER BY name, path",
         [],
     )?;
     let mut out = Vec::new();
     for mut record in records {
-        let prefs: Preferences = from_json(&record.str(3)?)?;
+        let prefs: Preferences = from_json(&record.str(4)?)?;
         out.push(ProjectRow {
-            path: record.str(0)?,
-            name: record.str(1)?,
-            created_at: record.i64(2)?,
+            id: record.id(0)?,
+            path: record.str(1)?,
+            name: record.str(2)?,
+            created_at: record.i64(3)?,
             settings: prefs.settings,
         });
     }

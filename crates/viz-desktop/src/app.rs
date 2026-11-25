@@ -53,7 +53,7 @@ impl OpenThreadMedia {
 /// [`Model`].
 pub struct ShellWidgets {
     pub request_edit: TextEdit,
-    pub request_step: Option<(viz_client::protocol::RequestId, usize)>,
+    pub request_step: Option<(viz_client::protocol::HarnessRequestId, usize)>,
     pub git_query: TextEdit,
     pub git_message: TextEdit,
     pub git_body: TextEdit,

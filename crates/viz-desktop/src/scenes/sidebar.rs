@@ -6,8 +6,8 @@
 use rune::TextEdit;
 use viz_client::protocol::{
     Attention, GitHubPull, GitHubPullState, Harness, HarnessStatus, Lifecycle, Project,
-    ProjectIcon, ProjectSettings, SettledBy, Shelf, Standing, Task, TaskStatus, ThreadId,
-    ThreadStatus, ThreadSummary, ThreadWorktree, WorktreeTarget,
+    ProjectIcon, ProjectId, ProjectSettings, SettledBy, Shelf, Standing, Task, TaskId, TaskStatus,
+    ThreadId, ThreadStatus, ThreadSummary, ThreadWorktree, WorktreeTarget,
 };
 
 use super::{
@@ -29,9 +29,10 @@ const HOUR_MS: i64 = 60 * MINUTE_MS;
 /// Snoozed, and an expanded bottom-anchored Settled drawer with pagination.
 pub(super) fn triage(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
-    s.model
-        .cache_mut()
-        .retain_threads(|t| matches!(t.id, ThreadId(40 | 38 | 34 | 29)) || t.id.0 >= 100);
+    s.model.cache_mut().retain_threads(|t| {
+        [40, 38, 34, 29].map(ThreadId::from_u128).contains(&t.id)
+            || t.id >= ThreadId::from_u128(100)
+    });
     let mut draft = NewThread::new(1, s.model.cache().project("/work/workbench"));
     draft.worktree = Some(WorktreeTarget::New {
         base: Some("main".into()),
@@ -58,7 +59,7 @@ pub(super) fn filter(s: &mut Desktop) {
 /// zero-shift hover quick actions revealed.
 pub(super) fn hover(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
-    s.model.sidebar.hover_card = Some(ThreadId(32));
+    s.model.sidebar.hover_card = Some(ThreadId::from_u128(32));
     s.sync_widgets_from_model();
 }
 
@@ -66,7 +67,7 @@ pub(super) fn hover(s: &mut Desktop) {
 pub(super) fn context(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
-        format!("thread-{}", ThreadId(32)),
+        format!("thread-{}", ThreadId::from_u128(32)),
         132.0,
         248.0,
         Some(ContextSubmenu::Snooze),
@@ -80,7 +81,7 @@ pub(super) fn undo(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
     let draft_title = "Fix CRLF export whitespace";
     s.model.sidebar.inline_rename = Some(InlineRename {
-        thread: ThreadId(32),
+        thread: ThreadId::from_u128(32),
         value: draft_title.into(),
     });
     s.widgets.inline_rename = TextEdit::new(draft_title);
@@ -90,7 +91,7 @@ pub(super) fn undo(s: &mut Desktop) {
         "Thread settled",
         "Audit error messages",
         UndoTriage {
-            thread: ThreadId(34),
+            thread: ThreadId::from_u128(34),
             prior: Lifecycle::default(),
         },
     );
@@ -155,18 +156,22 @@ fn seed_triage_workspace(m: &mut Model) {
         ),
     ]
     .into_iter()
-    .map(|(name, path, days, branch, pinned, icon)| Project {
-        name: name.into(),
-        path: path.into(),
-        created_at: now - days * 24 * HOUR_MS,
-        git: branch.is_some(),
-        branch: branch.map(str::to_owned),
-        settings: ProjectSettings {
-            pinned,
-            icon,
-            ..ProjectSettings::default()
+    .enumerate()
+    .map(
+        |(index, (name, path, days, branch, pinned, icon))| Project {
+            id: ProjectId::from_u128(index as u128 + 1),
+            name: name.into(),
+            path: path.into(),
+            created_at: now - days * 24 * HOUR_MS,
+            git: branch.is_some(),
+            branch: branch.map(str::to_owned),
+            settings: ProjectSettings {
+                pinned,
+                icon,
+                ..ProjectSettings::default()
+            },
         },
-    })
+    )
     .collect();
 
     let mut threads = vec![
@@ -263,7 +268,7 @@ fn seed_triage_workspace(m: &mut Model) {
             )
         },
         ThreadSummary {
-            parent: Some(ThreadId(32)),
+            parent: Some(ThreadId::from_u128(32)),
             model: Some("GPT-5.4".into()),
             thinking: Some("high".into()),
             status: ThreadStatus::Working,
@@ -277,7 +282,7 @@ fn seed_triage_workspace(m: &mut Model) {
             )
         },
         ThreadSummary {
-            parent: Some(ThreadId(32)),
+            parent: Some(ThreadId::from_u128(32)),
             model: Some("Claude Sonnet 4.6".into()),
             thinking: Some("medium".into()),
             ..base_thread(
@@ -392,24 +397,12 @@ fn seed_triage_workspace(m: &mut Model) {
         access: Vec::new(),
     }];
     cache.tasks = vec![
-        sample_task(
-            "41",
-            32,
-            41,
-            TaskStatus::Running,
-            "Compare markdown exports",
-        ),
-        sample_task(
-            "42",
-            32,
-            42,
-            TaskStatus::Completed,
-            "Review CRLF edge cases",
-        ),
+        sample_task(41, 32, 41, TaskStatus::Running, "Compare markdown exports"),
+        sample_task(42, 32, 42, TaskStatus::Completed, "Review CRLF edge cases"),
     ];
 
-    select_preview(m, ThreadId(32));
-    let open = m.cache_mut().open_thread_mut(ThreadId(32));
+    select_preview(m, ThreadId::from_u128(32));
+    let open = m.cache_mut().open_thread_mut(ThreadId::from_u128(32));
     open.state = Some(super::data::thread_state());
     open.transcript = super::data::transcript(&[]);
     open.loading = false;
@@ -430,7 +423,7 @@ fn base_thread(
         _ => "Google Antigravity",
     };
     ThreadSummary {
-        id: ThreadId(id),
+        id: ThreadId::from_u128(u128::from(id)),
         title: title.into(),
         parent: None,
         parent_environment: None,
@@ -459,12 +452,12 @@ fn sample_wt(slug: &str, branch: &str) -> ThreadWorktree {
     }
 }
 
-fn sample_task(id: &str, parent: u64, thread: u64, status: TaskStatus, title: &str) -> Task {
+fn sample_task(id: u128, parent: u64, thread: u64, status: TaskStatus, title: &str) -> Task {
     Task {
-        id: id.into(),
-        parent: ThreadId(parent),
+        id: TaskId::from_u128(id),
+        parent: ThreadId::from_u128(u128::from(parent)),
         environment: "local".into(),
-        thread: Some(ThreadId(thread)),
+        thread: Some(ThreadId::from_u128(u128::from(thread))),
         run: None,
         status,
         reachable: true,

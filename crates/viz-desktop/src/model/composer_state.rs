@@ -3,7 +3,9 @@
 
 use std::ops::Range;
 
-use viz_client::protocol::{FileSearchMatch, GitHubItem, PromptRef, RunId, SearchHit, ThreadId};
+use viz_client::protocol::{
+    EntryId, FileSearchMatch, GitHubItem, PromptRef, RunId, SearchHit, ThreadId,
+};
 
 use crate::composer::codec::{DraftPill, PillRef, RefId};
 
@@ -364,7 +366,7 @@ pub enum PaletteChoice {
         /// Matched thread id.
         thread: ThreadId,
         /// Matched entry id.
-        entry: u64,
+        entry: EntryId,
     },
 }
 

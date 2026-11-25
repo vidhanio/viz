@@ -113,7 +113,7 @@ impl PaletteRow<'_> {
             Self::Thread(thread) => PaletteChoice::Thread(thread.id),
             Self::Message(hit) => PaletteChoice::Message {
                 thread: hit.thread,
-                entry: hit.entry.0,
+                entry: hit.entry,
             },
         }
     }

@@ -2,7 +2,7 @@
 //! The receiver deduplicates each wake by the continuation's run ID.
 
 use viz_core::tasks::{self, Receipt, WakeEdge};
-use viz_protocol::{RunId, RunKind, TaskId, ThreadId};
+use viz_protocol::{RunId, RunKind, ThreadId};
 
 use super::{
     runs,
@@ -50,7 +50,7 @@ pub(super) fn record(db: &Conn, thread: ThreadId, run: RunId) -> Result<(), Erro
     .map(|mut row| {
         Ok(Receipt {
             environment: row.str(0)?,
-            task: TaskId(row.str(1)?),
+            task: row.id(1)?,
             run: row.id(2)?,
             stopped: row.flag(3)?,
         })

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use viz_core::fork::{Cut, Turn};
-use viz_protocol::{EntryId, Prompt, ThreadId};
+use viz_protocol::{EntryId, Prompt, RunId, ThreadId};
 
 use super::{
     super::sql::{Conn, exec, row, rows},
@@ -18,9 +18,11 @@ pub(in crate::workspace) fn turns(
 ) -> Result<(Vec<Turn>, Option<EntryId>), Error> {
     let turns = rows(
         db,
-        "SELECT id, prompt_entry, end_entry FROM runs
-         WHERE thread = ?1 AND prompt_entry IS NOT NULL AND (end_entry IS NOT NULL OR status = 'running')
-         ORDER BY prompt_entry",
+        "SELECT r.id, r.prompt_entry, r.end_entry,
+            (SELECT max(e.id) FROM entries AS e WHERE e.thread = r.thread AND e.id < r.prompt_entry)
+         FROM runs AS r
+         WHERE r.thread = ?1 AND r.prompt_entry IS NOT NULL AND (r.end_entry IS NOT NULL OR r.status = 'running')
+         ORDER BY r.prompt_entry",
         [thread.into()],
     )?
     .map(|row| {
@@ -28,6 +30,7 @@ pub(in crate::workspace) fn turns(
             run: row.id(0)?,
             start: row.id(1)?,
             end: row.opt_id(2)?,
+            previous: row.opt_id(3)?,
         })
     })
     .collect::<Result<Vec<_>, Error>>()?;
@@ -99,8 +102,8 @@ pub(in crate::workspace) fn copy_history(
         }
         let copy = row(
             db,
-            "INSERT INTO entries (thread, data) VALUES (?1, ?2) RETURNING id",
-            [fork.into(), data.into()],
+            "INSERT INTO entries (id, thread, data) VALUES (?1, ?2, ?3) RETURNING id",
+            [EntryId::new().into(), fork.into(), data.into()],
         )?
         .expect("entry INSERT RETURNING yielded one row")
         .id::<EntryId>(0)?;
@@ -120,13 +123,14 @@ pub(in crate::workspace) fn copy_history(
         let target = |entry: Option<EntryId>| entry.and_then(|entry| copies.get(&entry).copied());
         exec(
             db,
-            "INSERT INTO runs (thread, kind, status, position, prompt, origin, prompt_entry, end_entry, answer, error, usage)
-             SELECT ?1, kind, status, 0, prompt, origin, ?3, ?4, answer, error, usage FROM runs WHERE id = ?2",
+            "INSERT INTO runs (id, thread, kind, status, position, prompt, origin, prompt_entry, end_entry, answer, error, usage)
+             SELECT ?5, ?1, kind, status, 0, prompt, origin, ?3, ?4, answer, error, usage FROM runs WHERE id = ?2",
             [
                 fork.into(),
                 run.into(),
                 target(bounds.opt_id(0)?).into(),
                 target(bounds.opt_id(1)?).into(),
+                RunId::new().into(),
             ],
         )?;
     }

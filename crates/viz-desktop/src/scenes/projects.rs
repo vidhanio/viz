@@ -143,7 +143,7 @@ pub(super) fn sessions(s: &mut Desktop) {
                     cwd: PROJECT.into(),
                     title: Some("Review folder permissions".into()),
                     updated_at: Some("2026-11-21 09:13".into()),
-                    thread: Some(ThreadId(1)),
+                    thread: Some(ThreadId::from_u128(1)),
                 },
             ],
         })),

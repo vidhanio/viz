@@ -11,7 +11,7 @@ use viz_core::{
 use viz_protocol::Prompt;
 
 use super::{
-    sql::{Conn, Row, exec, row, rows},
+    sql::{Conn, Row, exec, id_array, row, rows},
     store,
 };
 use crate::{
@@ -47,8 +47,8 @@ pub(super) fn enqueue(db: &Conn, thread: ThreadId, new: NewRun<'_>) -> Result<Ru
     let position = queue_position(db, thread, new.place)?;
     let run = row(
         db,
-        "INSERT INTO runs (thread, status, position, prompt, origin, request_id, prompt_entry)
-        VALUES (?1, 'queued', ?2, ?3, ?4, ?5, ?6) RETURNING id",
+        "INSERT INTO runs (id, thread, status, position, prompt, origin, request_id, prompt_entry)
+        VALUES (?7, ?1, 'queued', ?2, ?3, ?4, ?5, ?6) RETURNING id",
         [
             thread.into(),
             position.into(),
@@ -56,6 +56,7 @@ pub(super) fn enqueue(db: &Conn, thread: ThreadId, new: NewRun<'_>) -> Result<Ru
             origin.into(),
             new.request_id.into(),
             new.existing_entry.into(),
+            RunId::new().into(),
         ],
     )?
     .expect("run INSERT RETURNING yielded one row")
@@ -132,8 +133,8 @@ pub(crate) fn by_ids(
     rows(
         db,
         "SELECT id, status, answer, error, kind, usage FROM runs WHERE thread = ?1
-         AND id IN (SELECT value FROM json_each(?2))",
-        [thread.into(), store::json(runs)?.into()],
+         AND id IN (SELECT unhex(value) FROM json_each(?2))",
+        [thread.into(), id_array(runs)],
     )?
     .map(|record| decode_run(thread, record))
     .collect()
@@ -312,12 +313,13 @@ pub(super) fn begin_unprompted(db: &Conn, thread: ThreadId) -> Result<(RunId, En
     let entry = store::append(db, thread, &NewEntry::Continued)?;
     let run = row(
         db,
-        "INSERT INTO runs (thread, kind, status, position, prompt_entry, prompt)
-        VALUES (?1, 'unprompted', 'running', 0, ?2, ?3) RETURNING id",
+        "INSERT INTO runs (id, thread, kind, status, position, prompt_entry, prompt)
+        VALUES (?4, ?1, 'unprompted', 'running', 0, ?2, ?3) RETURNING id",
         [
             thread.into(),
             entry.into(),
             store::json(&Prompt::default())?.into(),
+            RunId::new().into(),
         ],
     )?
     .expect("run INSERT RETURNING yielded one row")
@@ -415,8 +417,8 @@ fn save_order(db: &Conn, queue: &[RunId]) -> Result<(), Error> {
     exec(
         db,
         "UPDATE runs AS r SET position = j.key FROM json_each(?1) AS j
-         WHERE r.id = j.value AND r.position <> j.key",
-        [store::json(queue)?.into()],
+         WHERE r.id = unhex(j.value) AND r.position <> j.key",
+        [id_array(queue)],
     )?;
     Ok(())
 }
@@ -425,8 +427,8 @@ fn cancel_queued(db: &Conn, runs: &[RunId], reason: &str) -> Result<(), Error> {
     exec(
         db,
         "UPDATE runs SET status = 'cancelled', error = ?2
-         WHERE id IN (SELECT value FROM json_each(?1))",
-        [store::json(runs)?.into(), reason.into()],
+         WHERE id IN (SELECT unhex(value) FROM json_each(?1))",
+        [id_array(runs), reason.into()],
     )?;
     Ok(())
 }

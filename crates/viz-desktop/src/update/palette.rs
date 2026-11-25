@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use viz_client::protocol::{EntryAnchor, EntryId, Position, ThreadId, TriageAction};
+use viz_client::protocol::{EntryAnchor, Position, ThreadId, TriageAction};
 
 use super::{
     NavKey, projects,
@@ -263,7 +263,7 @@ fn choose(model: &mut Model, choice: PaletteChoice, effects: &mut Vec<Effect>) {
             if model.selection.selected != Some(thread) {
                 select_thread(model, thread, effects);
             }
-            model.palette.message_jump = Some((thread, EntryId(entry)));
+            model.palette.message_jump = Some((thread, entry));
             continue_message_jump(model, effects);
         }
     }

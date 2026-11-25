@@ -3,7 +3,7 @@
 
 use viz_client::protocol::{
     ConfigOption, Entry, EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileContent,
-    FileSearchMatch, Forked, GitHubItem, Harness, Lifecycle, LiveDelta, Project, RequestId,
+    FileSearchMatch, Forked, GitHubItem, Harness, HarnessRequestId, Lifecycle, LiveDelta, Project,
     SearchHit, Task, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
 };
 
@@ -49,7 +49,7 @@ pub enum ServerMsg {
     /// Reply to an agent approval or question request finished.
     RequestAnswered {
         /// Request id that was answered.
-        request: RequestId,
+        request: HarnessRequestId,
         /// Completion result or error string.
         result: Result<(), String>,
     },

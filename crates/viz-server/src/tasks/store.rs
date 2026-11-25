@@ -56,7 +56,7 @@ pub(super) fn read(db: &Conn, id: &TaskId, parent: Option<ThreadId>) -> Result<S
     )?
     .map(decode)
     .transpose()?
-    .ok_or_else(|| Error::NoTask(id.clone()))
+    .ok_or_else(|| Error::NoTask(*id))
 }
 
 /// The tasks listed under `parent`, or under any thread, newest first.
@@ -95,7 +95,7 @@ fn decode(mut row: Row) -> Result<Stored, Error> {
         status => return Err(Error::corrupt(format_args!("task status {status}"))),
     };
     Ok(Stored {
-        id: TaskId(row.str(0)?),
+        id: row.id(0)?,
         parent: row.id(1)?,
         parent_run: row.opt_id(2)?,
         environment: row.str(3)?,
@@ -231,7 +231,7 @@ pub(super) fn prior_request(
         "SELECT id FROM agent_tasks WHERE parent = ?1 AND request_id = ?2",
         [parent.into(), request.into()],
     )?
-    .map(|mut row| row.str(0).map(TaskId))
+    .map(|row| row.id(0))
     .transpose()
 }
 
@@ -293,7 +293,7 @@ fn family(db: &Conn, thread: ThreadId, run: RunId) -> Result<FamilyRows, Error> 
     )?
     .map(|mut row| {
         Ok(Member {
-            id: TaskId(row.str(0)?),
+            id: row.id(0)?,
             parent: row.id(1)?,
             delivery: decode_delivery(&mut row, 2)?,
         })
@@ -303,7 +303,7 @@ fn family(db: &Conn, thread: ThreadId, run: RunId) -> Result<FamilyRows, Error> 
         db,
         "SELECT a.parent_run, w.run FROM task_wakes w
          JOIN agent_tasks a ON a.id = w.task AND a.parent = w.thread
-         WHERE w.thread = ?1 AND w.sequence > 0 AND w.run IS NOT NULL AND a.parent_run IS NOT NULL",
+         WHERE w.thread = ?1 AND w.sequence != X'' AND w.run IS NOT NULL AND a.parent_run IS NOT NULL",
         [thread.into()],
     )?
     .map(|row| {

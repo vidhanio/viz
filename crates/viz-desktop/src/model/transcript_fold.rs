@@ -520,7 +520,7 @@ impl Transcript {
                     .find(|item| matches!(item, Item::TaskResult(r) if r.entry_id == Some(id)))
                 {
                     let key = existing.key.clone();
-                    *existing = TaskResult::parse(key, Some(id), None, &task, &text);
+                    *existing = TaskResult::parse(key, Some(id), None, task, &text);
                     changed = true;
                 }
             }
@@ -578,7 +578,7 @@ impl Transcript {
                     format!("e{id}"),
                     Some(*id),
                     *full,
-                    task,
+                    *task,
                     text,
                 )));
                 self.start(*id);

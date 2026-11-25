@@ -17,7 +17,7 @@ use crate::{
 #[derive(Debug)]
 pub enum TimelineMsg {
     /// Cancel a running or queued delegated task.
-    CancelTask(String),
+    CancelTask(viz_client::protocol::TaskId),
     /// Toggle a per-thread timeline fold (turn fold, tool inspector, long
     /// message, plan collapse, or changed-files folder) anchored on screen.
     ToggleFold {

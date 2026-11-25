@@ -72,7 +72,7 @@ pub(super) fn new_agent(s: &mut Desktop) {
 pub(super) fn context_menu(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
-        format!("thread-{}", ThreadId(9)),
+        format!("thread-{}", ThreadId::from_u128(9)),
         120.0,
         280.0,
         Some(ContextSubmenu::MoveToProject),
@@ -85,7 +85,7 @@ pub(super) fn context_menu(s: &mut Desktop) {
 pub(super) fn context_menu_edge(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
-        format!("thread-{}", ThreadId(9)),
+        format!("thread-{}", ThreadId::from_u128(9)),
         s.model.panels.window_width - 12.0,
         s.model.panels.window_height - 12.0,
         Some(ContextSubmenu::Snooze),
@@ -97,8 +97,8 @@ pub(super) fn palette(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     let hits = [
         (
-            11,
-            1,
+            11_u32,
+            1_u32,
             "Make the markdown export preserve a final \u{1}newline\u{2}.",
         ),
         (
@@ -113,8 +113,8 @@ pub(super) fn palette(s: &mut Desktop) {
         ),
     ]
     .map(|(thread, entry, snippet)| SearchHit {
-        thread: ThreadId(thread),
-        entry: EntryId(entry),
+        thread: ThreadId::from_u128(u128::from(thread)),
+        entry: EntryId::from_u128(u128::from(entry)),
         snippet: snippet.into(),
     })
     .into();
@@ -173,7 +173,7 @@ pub(super) fn empty(s: &mut Desktop) {
 
 pub(super) fn loading(s: &mut Desktop) {
     seed_workspace(&mut s.model);
-    select_preview(&mut s.model, ThreadId(10));
+    select_preview(&mut s.model, ThreadId::from_u128(10));
     s.sync_widgets_from_model();
 }
 
@@ -190,6 +190,7 @@ pub(super) fn onboarding(s: &mut Desktop) {
 pub(super) fn projects(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.cache_mut().push_project(Project {
+        id: viz_client::protocol::ProjectId::from_u128(3),
         settings: viz_client::protocol::ProjectSettings::default(),
         name: "Release scripts".into(),
         path: "/work/release-scripts".into(),
@@ -223,8 +224,8 @@ pub(super) fn draft_worktree(s: &mut Desktop) {
 pub(super) fn move_thread(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     seed_checkouts(&mut s.model);
-    select_preview(&mut s.model, ThreadId(10));
-    let open = s.model.cache_mut().open_thread_mut(ThreadId(10));
+    select_preview(&mut s.model, ThreadId::from_u128(10));
+    let open = s.model.cache_mut().open_thread_mut(ThreadId::from_u128(10));
     open.transcript = transcript(&[]);
     open.loading = false;
     s.model.composer.open_picker = Some(checkout::THREAD_CHECKOUT.into());

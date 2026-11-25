@@ -3,7 +3,8 @@
 use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, IconButtonVariant, Markdown};
 use viz_client::protocol::{
-    FieldKind, FormValue, QuestionField, RequestAnswer, RequestBody, RequestId, question_fields,
+    FieldKind, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
+    question_fields,
 };
 
 use crate::{
@@ -47,7 +48,7 @@ pub fn sync(app: &mut Desktop) {
     app.widgets.request_edit = TextEdit::new(value.as_deref().unwrap_or_default());
 }
 
-fn select(app: &mut Desktop, id: RequestId, kind: FieldKind, value: &str, tx: &mut Tx) {
+fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str, tx: &mut Tx) {
     if kind == FieldKind::Choices {
         let mut values = question(&app.model)
             .and_then(|request| {
@@ -149,7 +150,7 @@ fn action(
 
 fn editor(
     app: &Desktop,
-    id: RequestId,
+    id: HarnessRequestId,
     field: &QuestionField<'_>,
     disabled: bool,
     t: &Theme,
@@ -316,7 +317,7 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
     )
 }
 
-fn controls(id: RequestId, step: usize, last: bool, disabled: bool, t: &Theme) -> El {
+fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &Theme) -> El {
     row()
         .key("question-actions")
         .gap(S4)

@@ -36,7 +36,7 @@ impl Workspace {
             return Err(Rejection::MovedThread.into());
         }
         let origin_env = args.origin_environment.clone();
-        let task_id = args.task.clone();
+        let task_id = args.task;
         let parent_id = args.parent;
         let local_env = self.environment.clone();
         let precheck = self
@@ -95,7 +95,7 @@ impl Workspace {
     ) -> Result<(Received, bool), Error> {
         let parent_binding = if args.thread.is_none() {
             let origin_env = args.origin_environment.clone();
-            let task_id = args.task.clone();
+            let task_id = args.task;
             let parent_id = args.parent;
             let local_env = self.environment.clone();
             let precheck = self

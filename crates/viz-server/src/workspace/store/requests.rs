@@ -2,7 +2,7 @@
 
 use viz_core::requests::{self, Command};
 use viz_protocol::{
-    Access, AccessMode, RequestBody, RequestId, RequestState, RunId, RunRequest, ThreadId,
+    Access, AccessMode, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId,
     Withdrawal,
 };
 
@@ -35,9 +35,10 @@ pub(in crate::workspace) fn insert_request(
     let created_at = now();
     let row = row(
         db,
-        "INSERT INTO run_requests (thread, run, created_at, body, state) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO run_requests (id, thread, run, created_at, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
         RETURNING id",
         [
+            HarnessRequestId::new().into(),
             thread.into(),
             run.into(),
             created_at.into(),
@@ -59,7 +60,7 @@ pub(in crate::workspace) fn insert_request(
 pub(in crate::workspace) fn request(
     db: &Conn,
     thread: ThreadId,
-    id: RequestId,
+    id: HarnessRequestId,
 ) -> Result<Option<RunRequest>, Error> {
     row(
         db,

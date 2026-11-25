@@ -17,7 +17,6 @@ use tokio::{
     time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use viz_core::tasks::{self as decisions, Command, Delegator, Rejection, is_settled};
 use viz_protocol::{
     CancelTask, ClearTasks, Cleared, DelegateInput, DelegateTask, DeleteTask, Empty, ListTasks,
@@ -205,9 +204,9 @@ impl Tasks {
                     None => false,
                 };
                 let parent_run = decisions::open(Delegator { active, stopping }, turn)?;
-                let id = TaskId(Uuid::new_v4().to_string());
+                let id = TaskId::new();
                 let payload = serde_json::to_string(&ReceiveTask {
-                    task: id.clone(),
+                    task: id,
                     origin_environment: local_env,
                     parent,
                     thread: input.thread,
@@ -264,7 +263,7 @@ impl Tasks {
         task: &TaskId,
         parent: Option<ThreadId>,
     ) -> Result<(), Error> {
-        let task_owned = task.clone();
+        let task_owned = *task;
         let owner = self
             .workspace
             .db
@@ -335,7 +334,7 @@ impl Tasks {
         task: &TaskId,
         parent: Option<ThreadId>,
     ) -> Result<Task, Error> {
-        let task_owned = task.clone();
+        let task_owned = *task;
         let current = self
             .workspace
             .db
@@ -386,7 +385,7 @@ impl Tasks {
     }
 
     async fn read(&self, id: &TaskId, parent: Option<ThreadId>) -> Result<Task, Error> {
-        let id = id.clone();
+        let id = *id;
         let stored = self
             .workspace
             .db
@@ -396,7 +395,7 @@ impl Tasks {
     }
 
     pub(crate) async fn read_opt(&self, id: &TaskId) -> Result<Option<Task>, Error> {
-        let id = id.clone();
+        let id = *id;
         let stored = self
             .workspace
             .db
@@ -414,7 +413,7 @@ impl Tasks {
     fn task(&self, stored: Stored) -> Task {
         let receipt = stored.state.phase.receipt();
         Task {
-            id: stored.id.0,
+            id: stored.id,
             parent: stored.parent,
             reachable: self.peers.reachable(&stored.environment),
             environment: stored.environment,
@@ -429,12 +428,12 @@ impl Tasks {
 
     fn signal_upsert(&self, task: &TaskId, parent: Option<ThreadId>) {
         let _ = self.changed.send(());
-        self.workspace.task_upserted(task.clone(), parent);
+        self.workspace.task_upserted(*task, parent);
     }
 
     fn signal_removed(&self, task: &TaskId, parent: Option<ThreadId>) {
         let _ = self.changed.send(());
-        self.workspace.task_removed(task.clone(), parent);
+        self.workspace.task_removed(*task, parent);
     }
 
     fn signal_resync(&self) {
@@ -449,9 +448,9 @@ fn hold_admission(tasks: &Arc<Tasks>, id: &TaskId) -> Awaited {
         .awaited
         .lock()
         .expect("awaited tasks lock poisoned")
-        .insert(id.clone());
+        .insert(*id);
     Awaited {
         tasks: Arc::clone(tasks),
-        id: id.clone(),
+        id: *id,
     }
 }

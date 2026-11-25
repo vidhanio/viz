@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use viz_core::projects;
-use viz_protocol::{ProjectSettings, ProjectSettingsPatch, Setting, ThreadId};
+use viz_protocol::{ProjectId, ProjectSettingsPatch, Setting, ThreadId};
 
 use super::{
     Workspace,
@@ -31,17 +31,21 @@ impl Workspace {
                 .to_owned()
         });
         let path_for_tx = path.clone();
-        let (name, created_at, settings) = self
+        let project = self
             .db
             .write_tx(move |tx| {
-                let requested_at = store::now();
                 let count = exec(
                     tx,
-                    "INSERT INTO projects (path, name, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                    [path_for_tx.as_str().into(), name.as_str().into(), requested_at.into()],
+                    "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                    [
+                        ProjectId::new().into(),
+                        path_for_tx.as_str().into(),
+                        name.as_str().into(),
+                        store::now().into(),
+                    ],
                 )?;
                 if count == 0 {
-                    let (name, created_at, current) = store::preferences(tx, &path_for_tx)?;
+                    let (_, _, current) = store::preferences(tx, &path_for_tx)?;
                     let prefs = projects::edit(
                         current,
                         ProjectSettingsPatch {
@@ -54,14 +58,12 @@ impl Workspace {
                         "UPDATE projects SET settings = ?2 WHERE path = ?1",
                         [path_for_tx.as_str().into(), store::json(&prefs)?.into()],
                     )?;
-                    Ok((name, created_at, prefs.settings))
-                } else {
-                    Ok((name, requested_at, ProjectSettings::default()))
                 }
+                store::project_row(tx, &path_for_tx)
             })
             .await?;
-        self.project_changed(path.clone());
-        Ok(store::project_at(path, name, created_at, settings).await)
+        self.project_changed(path);
+        Ok(store::project_at(project).await)
     }
 
     pub(super) async fn update_project(

@@ -73,7 +73,7 @@ fn queued_card(s: &Desktop, item: &QueuedInput, t: &Theme) -> El {
     let attachment_count = item.prompt.attachments().count();
 
     let mut bubble = col()
-        .key(format!("queued-bubble-{}", run.0))
+        .key(format!("queued-bubble-{run}"))
         .role("listitem")
         .label(format!("Queued: {display}"))
         .w_full()
@@ -131,7 +131,7 @@ fn queued_card(s: &Desktop, item: &QueuedInput, t: &Theme) -> El {
 
     motion::reflow(
         row()
-            .key(format!("queued-row-{}", run.0))
+            .key(format!("queued-row-{run}"))
             .w_full()
             .justify_end()
             .hover_group()
@@ -186,7 +186,7 @@ fn queued_actions(
         .key("remove");
 
     row()
-        .key(format!("queued-actions-{}", run.0))
+        .key(format!("queued-actions-{run}"))
         .mt(S2)
         .gap(S4)
         .center_y()

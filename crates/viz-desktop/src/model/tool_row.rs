@@ -120,7 +120,7 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
         terminal_truncated,
         full: None,
         review: record.review.clone(),
-        task_id: record.task_id.clone(),
+        task_id: record.task_id,
         child: record.viz.as_ref().and_then(|viz| viz.child),
         child_environment: record.viz.as_ref().and_then(|viz| viz.environment.clone()),
         viz: record.viz.as_ref().map(|viz| viz.tool.clone()),

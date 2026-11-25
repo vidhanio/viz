@@ -67,8 +67,8 @@ pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>)
 pub fn overlays(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     if let Some(context) = &s.model.sidebar.menu
         && let Some(raw_id) = context.key.strip_prefix("header-thread-")
-        && let Ok(raw) = raw_id.parse::<u64>()
-        && let Some(thread) = s.model.summary(viz_client::protocol::ThreadId(raw))
+        && let Ok(id) = raw_id.parse()
+        && let Some(thread) = s.model.summary(id)
     {
         let now = theme::now_ms();
         let shelf = crate::model::sidebar::effective_shelf(thread, now);

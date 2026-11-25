@@ -141,8 +141,7 @@ pub fn install_notifications(ui: AppHandle<Desktop>) {
     rune_notify::on_click(move |click| {
         let thread = click
             .get("thread")
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(ThreadId);
+            .and_then(|value| value.parse::<ThreadId>().ok());
         ui.update(move |s, tx| {
             rune_notify::bring_to_front();
             if let Some(id) = thread {

@@ -21,8 +21,8 @@ use viz_core::{
     requests::{self, Admission, Asker, Command},
 };
 use viz_protocol::{
-    AccessMode, AnswerRequest, AnsweredBy, OptionValue, RequestAnswer, RequestBody, RequestId,
-    RequestState, RunId, RunRequest, SetProjectAccess, ThreadId, Withdrawal,
+    AccessMode, AnswerRequest, AnsweredBy, HarnessRequestId, OptionValue, RequestAnswer,
+    RequestBody, RequestState, RunId, RunRequest, SetProjectAccess, ThreadId, Withdrawal,
 };
 
 use super::{Workspace, sessions, sql, store};
@@ -30,7 +30,7 @@ use crate::error::Error;
 
 #[derive(Default)]
 pub(super) struct Requests {
-    waiters: Mutex<HashMap<RequestId, Waiter>>,
+    waiters: Mutex<HashMap<HarnessRequestId, Waiter>>,
 }
 
 struct Waiter {
@@ -39,7 +39,7 @@ struct Waiter {
 }
 
 impl Requests {
-    fn waiters(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Waiter>> {
+    fn waiters(&self) -> std::sync::MutexGuard<'_, HashMap<HarnessRequestId, Waiter>> {
         self.waiters.lock().expect("request waiters poisoned")
     }
 
@@ -51,7 +51,7 @@ impl Requests {
 
 enum Admitted {
     Answer(RequestAnswer),
-    Wait(RequestId, oneshot::Receiver<RequestAnswer>),
+    Wait(HarnessRequestId, oneshot::Receiver<RequestAnswer>),
     Refuse,
 }
 
@@ -260,7 +260,7 @@ impl Workspace {
     async fn withdraw_one(
         &self,
         thread: ThreadId,
-        id: RequestId,
+        id: HarnessRequestId,
         reason: Withdrawal,
     ) -> Result<(), Error> {
         let changed = self

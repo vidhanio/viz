@@ -18,7 +18,8 @@ use rusqlite::{
     types::{ToSql, ToSqlOutput, Value as SqlValue},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use viz_protocol::{EntryId, RequestId, RunId, TaskId, ThreadId};
+use uuid::Uuid;
+use viz_protocol::{EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
 
 use crate::error::Error;
 
@@ -236,38 +237,66 @@ impl From<u64> for Value {
     }
 }
 
-/// Numeric identifiers stored as SQLite integers.
-pub(crate) trait Id {
-    fn from_column(value: u64) -> Self;
+/// Managed identifiers stored as their UUID's 16 big-endian bytes, which
+/// SQLite compares bytewise, so v7 UUID columns sort by creation. Only the
+/// wire form carries the type prefix.
+pub(crate) trait Id: Copy {
+    fn from_uuid(uuid: Uuid) -> Self;
+    fn uuid(self) -> Uuid;
+}
+
+/// A JSON array of ids as hex text, in order, for statements that iterate it
+/// with `json_each` and compare `unhex(value)` against id columns.
+pub(crate) fn id_array<'a, T: Id + 'a>(ids: impl IntoIterator<Item = &'a T>) -> Value {
+    let hex: Vec<String> = ids
+        .into_iter()
+        .map(|id| id.uuid().simple().to_string())
+        .collect();
+    Value::Sql(SqlValue::Text(
+        serde_json::to_string(&hex).expect("hex strings serialize"),
+    ))
 }
 
 macro_rules! sql_ids {
     ($($id:ident),+) => {$(
         impl Id for $id {
-            fn from_column(value: u64) -> Self {
-                Self(value)
+            fn from_uuid(uuid: Uuid) -> Self {
+                Self::from_uuid(uuid)
+            }
+
+            fn uuid(self) -> Uuid {
+                self.as_uuid()
             }
         }
 
         impl From<$id> for Value {
             fn from(id: $id) -> Self {
-                Self::Unsigned(id.0)
+                Self::Sql(SqlValue::Blob(id.as_uuid().as_bytes().to_vec()))
+            }
+        }
+
+        impl From<&$id> for Value {
+            fn from(id: &$id) -> Self {
+                (*id).into()
             }
         }
     )+};
 }
 
-sql_ids!(ThreadId, RunId, EntryId, RequestId);
+sql_ids!(
+    ThreadId,
+    RunId,
+    EntryId,
+    HarnessRequestId,
+    TaskId,
+    ProjectId
+);
 
-impl From<TaskId> for Value {
-    fn from(id: TaskId) -> Self {
-        id.0.into()
-    }
-}
-
-impl From<&TaskId> for Value {
-    fn from(id: &TaskId) -> Self {
-        id.as_str().into()
+impl Value {
+    /// A wake's `task_wakes.sequence` key: the empty blob for a task's result,
+    /// which sorts before every continuation run's id.
+    pub(crate) fn wake_sequence(run: Option<RunId>) -> Self {
+        run.map_or_else(|| Self::Sql(SqlValue::Blob(Vec::new())), Into::into)
     }
 }
 
@@ -375,11 +404,17 @@ impl Row {
     }
 
     pub(crate) fn id<T: Id>(&self, col: usize) -> Result<T, Error> {
-        self.u64(col).map(T::from_column)
+        self.opt_id(col)?.ok_or_else(|| invalid_column(col))
     }
 
     pub(crate) fn opt_id<T: Id>(&self, col: usize) -> Result<Option<T>, Error> {
-        Ok(self.opt_u64(col)?.map(T::from_column))
+        match &self.0[col] {
+            SqlValue::Blob(bytes) => Uuid::from_slice(bytes)
+                .map(|uuid| Some(T::from_uuid(uuid)))
+                .map_err(|_| invalid_column(col)),
+            SqlValue::Null => Ok(None),
+            _ => Err(invalid_column(col)),
+        }
     }
 
     pub(crate) fn flag(&self, col: usize) -> Result<bool, Error> {

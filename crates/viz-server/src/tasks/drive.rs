@@ -74,7 +74,7 @@ impl Tasks {
                     "SELECT id FROM agent_tasks WHERE delivery != 'delivered'",
                     [],
                 )?
-                .map(|mut row| Ok(Job::Task(TaskId(row.str(0)?))))
+                .map(|row| Ok(Job::Task(row.id(0)?)))
                 .collect::<Result<Vec<_>, Error>>()?;
                 for row in sql::rows(
                     tx,
@@ -93,7 +93,7 @@ impl Tasks {
                 )? {
                     jobs.push(Job::FollowUp {
                         environment: row.str(0)?,
-                        task: TaskId(row.str(1)?),
+                        task: row.id(1)?,
                         run: row.id(2)?,
                     });
                 }
@@ -106,7 +106,7 @@ impl Tasks {
         let tasks = Arc::clone(self);
         match job {
             Job::Task(id) => {
-                let id = id.clone();
+                let id = *id;
                 tokio::spawn(async move {
                     tokio::select! {
                         () = tasks.shutdown.cancelled() => {},
@@ -120,7 +120,7 @@ impl Tasks {
                 task,
                 run,
             } => {
-                let (environment, task, run) = (environment.clone(), task.clone(), *run);
+                let (environment, task, run) = (environment.clone(), *task, *run);
                 tokio::spawn(async move {
                     tokio::select! {
                         () = tasks.shutdown.cancelled() => {},
@@ -177,7 +177,7 @@ impl Tasks {
 
     /// Take the persisted task's next step, and record what came of it.
     async fn advance(&self, id: &TaskId) -> Result<Advance, Error> {
-        let id_owned = id.clone();
+        let id_owned = *id;
         let task = match self
             .workspace
             .db
@@ -214,7 +214,7 @@ impl Tasks {
     /// An answer that never arrives decides nothing: the offer is repeated
     /// until the receiver admits or refuses it, or it is retracted.
     async fn offer(&self, id: &TaskId, target: &str) -> Result<Advance, Error> {
-        let id_owned = id.clone();
+        let id_owned = *id;
         let payload = self
             .workspace
             .db
@@ -270,7 +270,7 @@ impl Tasks {
     async fn retract(&self, id: &TaskId, target: &str) -> Result<Advance, Error> {
         let request = RetractTask {
             origin_environment: self.peers.local.clone(),
-            task: id.clone(),
+            task: *id,
         };
         let result = if self.is_local(target) {
             self.workspace.retract(request).await
@@ -347,7 +347,7 @@ impl Tasks {
     /// Decide and store what `command` does to the task as it is now, which
     /// may differ from when the step was chosen.
     pub(super) async fn apply(&self, id: &TaskId, command: Command<'_>) -> Result<(), Error> {
-        let id_owned = id.clone();
+        let id_owned = *id;
         let owned = OwnedCommand::from(command);
         let parent = self
             .workspace

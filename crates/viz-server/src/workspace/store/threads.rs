@@ -184,9 +184,10 @@ pub(in crate::workspace) fn create_thread(
     reservations.admit_checkout(new.checkout)?;
     let row = row(
         db,
-        "INSERT INTO threads (harness, cwd, project, parent, parent_environment, title, user_title, session, updated_at, worktree)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+        "INSERT INTO threads (id, harness, cwd, project, parent, parent_environment, title, user_title, session, updated_at, worktree)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
         [
+            ThreadId::new().into(),
             new.harness.into(),
             new.checkout.cwd.as_str().into(),
             new.project.into(),

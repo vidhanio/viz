@@ -129,7 +129,7 @@ pub(super) fn apply_workspace_delta(
                 model.cache_mut().upsert_task(*task);
             }
             WorkspaceChange::TaskRemoved { task } => {
-                model.cache_mut().remove_task(&task.0);
+                model.cache_mut().remove_task(task);
             }
             WorkspaceChange::Resync => {}
         }

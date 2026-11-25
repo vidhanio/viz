@@ -188,7 +188,7 @@ fn subagents(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Optio
     let mut rows = Vec::new();
     for tool in tools {
         let task = delegated_task(m, tool);
-        if task.is_some_and(|task| !tasks.insert(task.id.as_str())) {
+        if task.is_some_and(|task| !tasks.insert(task.id)) {
             continue;
         }
         if let Some((thread, env)) = child_link(tool, task)
@@ -221,7 +221,7 @@ fn subagents(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Optio
         rows.push(task_controls(s, item, task, t));
     }
     for task in m.tasks().iter().filter(|task| task.parent == id) {
-        if tasks.contains(task.id.as_str()) {
+        if tasks.contains(&task.id) {
             continue;
         }
         if let Some(thread) = task.thread
@@ -397,7 +397,7 @@ fn task_controls(
     }) else {
         return item;
     };
-    let id = task.id.clone();
+    let id = task.id;
     rune::row()
         .key(format!("subagent-task-{id}"))
         .w_full()
@@ -410,7 +410,7 @@ fn task_controls(
                 .control_size(crate::theme::Size::Micro.kit())
                 .disabled(!s.model.connected())
                 .on_press_tx(move |s: &mut Desktop, tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::CancelTask(id.clone())), tx);
+                    s.dispatch(Msg::Timeline(TimelineMsg::CancelTask(id)), tx);
                 })
                 .build(&t.k),
         )

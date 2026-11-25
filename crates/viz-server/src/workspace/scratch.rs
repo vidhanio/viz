@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use viz_core::placement;
-use viz_protocol::{ProjectSettings, PromoteThread, PromotedThread, ThreadId};
+use viz_protocol::{ProjectId, PromoteThread, PromotedThread, ThreadId};
 
 use super::{
     Workspace,
@@ -95,7 +95,7 @@ impl Workspace {
         }
         let requested_name = args.name;
         let current_for_tx = current.clone();
-        let (name, now, threads) = self
+        let (project, threads) = self
             .db
             .write_tx(move |tx| {
                 let binding = store::binding(tx, thread_id)?;
@@ -104,11 +104,15 @@ impl Workspace {
                 }
                 let title = store::thread_title(tx, thread_id)?;
                 let name = placement::ScratchPromotion::name(requested_name, title)?;
-                let now = store::now();
                 let inserted = exec(
                     tx,
-                    "INSERT INTO projects (path, name, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                    [current_for_tx.as_str().into(), name.as_str().into(), now.into()],
+                    "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                    [
+                        ProjectId::new().into(),
+                        current_for_tx.as_str().into(),
+                        name.as_str().into(),
+                        store::now().into(),
+                    ],
                 )?;
                 if inserted == 0 {
                     return Err(Error::invalid("scratch folder is already a project"));
@@ -125,14 +129,14 @@ impl Workspace {
                     "UPDATE threads SET project = ?1 WHERE cwd = ?1 AND project IS NULL",
                     [current_for_tx.as_str().into()],
                 )?;
-                Ok((name, now, threads))
+                Ok((store::project_row(tx, &current_for_tx)?, threads))
             })
             .await?;
         self.project_changed(current.clone());
         for &thread in &threads {
             self.relist(thread);
         }
-        let project = store::project_at(current, name, now, ProjectSettings::default()).await;
+        let project = store::project_at(project).await;
         Ok(PromotedThread { project, threads })
     }
 }

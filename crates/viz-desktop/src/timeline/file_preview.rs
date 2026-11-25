@@ -102,8 +102,8 @@ pub fn parse_attachment_link(raw: &str) -> Option<(ThreadId, String)> {
     let rest = raw.strip_prefix("viz-attachment://")?;
     let (thread_part, id_part) = rest.split_once('/')?;
     let id = id_part.split(['#', '?']).next().unwrap_or(id_part);
-    let thread = thread_part.parse::<u64>().ok()?;
-    (!id.is_empty()).then_some((ThreadId(thread), id.to_owned()))
+    let thread = thread_part.parse::<ThreadId>().ok()?;
+    (!id.is_empty()).then_some((thread, id.to_owned()))
 }
 
 /// Formats a file URI for use in timeline links.

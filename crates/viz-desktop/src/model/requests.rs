@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use viz_client::protocol::{FormValue, RequestBody, RequestId, RequestState, RunRequest};
+use viz_client::protocol::{FormValue, HarnessRequestId, RequestBody, RequestState, RunRequest};
 
 use super::Model;
 
 #[derive(Debug, Clone, Default)]
 pub struct Requests {
     pub environment: String,
-    pub sending: BTreeSet<RequestId>,
-    pub resolved: BTreeSet<RequestId>,
-    pub forms: BTreeMap<RequestId, Form>,
+    pub sending: BTreeSet<HarnessRequestId>,
+    pub resolved: BTreeSet<HarnessRequestId>,
+    pub forms: BTreeMap<HarnessRequestId, Form>,
 }
 
 #[derive(Debug, Clone, Default)]

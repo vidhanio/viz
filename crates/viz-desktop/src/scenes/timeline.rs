@@ -203,7 +203,7 @@ pub(super) fn status_line(s: &mut Desktop) {
         };
     }
     if let Some(mut child) = s.model.cache().summary(THREAD).cloned() {
-        child.id = ThreadId(99);
+        child.id = ThreadId::from_u128(99);
         child.title = "Verify release build".into();
         child.parent = Some(THREAD);
         child.shelf = Shelf::Working;

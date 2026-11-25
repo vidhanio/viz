@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ContentBlock, ContentKind, ThreadId};
+use crate::{ContentBlock, ContentKind, TaskId, ThreadId};
 
 /// Characters kept of a tool's input when shown as text.
 const INPUT_LIMIT: usize = 4000;
@@ -36,7 +36,7 @@ pub struct ToolCall {
     /// Display text derived from raw output or a harness envelope.
     pub display_output: Option<String>,
     /// Task id confirmed by a delegation receipt.
-    pub task_id: Option<String>,
+    pub task_id: Option<TaskId>,
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
     /// What the call produced, in the harness's order.

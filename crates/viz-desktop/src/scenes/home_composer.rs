@@ -108,6 +108,7 @@ pub(super) fn home_project_menu(s: &mut Desktop) {
         project.settings.pinned = true;
     }
     s.model.cache_mut().push_project(Project {
+        id: viz_client::protocol::ProjectId::from_u128(3),
         settings: ProjectSettings::default(),
         name: "Release scripts".into(),
         path: "/work/release-scripts".into(),
@@ -396,11 +397,11 @@ pub(super) fn composer_queued(s: &mut Desktop) {
         };
         state.queue = vec![
             QueuedInput {
-                run: RunId(501),
+                run: RunId::from_u128(501),
                 prompt: viz_client::protocol::Prompt::new("Also check whether fenced code blocks preserve CRLF endings."),
             },
             QueuedInput {
-                run: RunId(502),
+                run: RunId::from_u128(502),
                 prompt: viz_client::protocol::Prompt {
                     text: "Update the CLI flag help text once the exporter passes. [export.log](ref:0)".into(),
                     refs: vec![viz_client::protocol::PromptRef::Attachment { id: "export.log".into(), name: "export.log".into(), mime: "text/plain".into() }],

@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{EntryId, Origin, Patch, RunId, ThreadId, ToolCall, TranscriptEntry};
+use super::{EntryId, Origin, Patch, RunId, TaskId, ThreadId, ToolCall, TranscriptEntry};
 
 /// Reference to a binary blob already staged via the content WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -146,7 +146,7 @@ pub enum EntryData {
     /// unprompted run, in place of a prompt.
     Continued,
     TaskResult {
-        task: String,
+        task: TaskId,
         text: String,
     },
 }

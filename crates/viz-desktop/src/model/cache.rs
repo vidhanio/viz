@@ -245,7 +245,7 @@ impl EnvState {
     }
 
     /// Removes a delegated task by id.
-    pub fn remove_task(&mut self, id: &str) {
+    pub fn remove_task(&mut self, id: viz_client::protocol::TaskId) {
         self.tasks.retain(|task| task.id != id);
     }
 

@@ -309,7 +309,7 @@ pub(super) struct Tasks {
 
 #[derive(Debug, Serialize)]
 struct TaskLine {
-    id: String,
+    id: TaskId,
     title: String,
     status: TaskStatus,
     environment: String,

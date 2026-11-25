@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use viz_protocol::{
     AnswerRequest, AnsweredBy, Cleared, CreateProject, DelegateInput, Empty, EntryAnchor, EntryId,
-    EnvironmentList, ForkThread, Forked, HarnessList, HarnessOptions, LaunchThread, Launched,
-    ListBranches, ListEntries, ListHarnesses, ListProjects, ListThreads, ListWorktrees, Method,
-    MoveThread, ReadThreadState, RemoveProject, RemoveWorktree, RequestAnswer, RequestId,
-    RetitleThread, SearchThreads, SendInput, Shelf, StopThread, TaskId, TaskResult, ThreadId,
-    ThreadStateResult, TriageThread, UpdateProject, UpdateThread, WaitThread,
+    EnvironmentList, ForkThread, Forked, HarnessList, HarnessOptions, HarnessRequestId,
+    LaunchThread, Launched, ListBranches, ListEntries, ListHarnesses, ListProjects, ListThreads,
+    ListWorktrees, Method, MoveThread, ReadThreadState, RemoveProject, RemoveWorktree,
+    RequestAnswer, RetitleThread, SearchThreads, SendInput, Shelf, StopThread, TaskId, TaskResult,
+    ThreadId, ThreadStateResult, TriageThread, UpdateProject, UpdateThread, WaitThread,
 };
 
 use self::inputs::{SendText, ThreadUpdate, ToolInput, WaitRun};
@@ -340,7 +340,7 @@ impl Tools {
             let request = ListEntries {
                 thread: input.thread,
                 anchor: EntryAnchor::Before {
-                    entry: EntryId(wanted.0.saturating_add(1)),
+                    entry: EntryId::from_u128(wanted.as_uuid().as_u128().saturating_add(1)),
                 },
                 limit: Some(1),
             };
@@ -602,7 +602,7 @@ struct ListedModel<'a> {
 #[derive(Deserialize, JsonSchema)]
 struct ChildAnswer {
     thread: ThreadId,
-    request: RequestId,
+    request: HarnessRequestId,
     answer: RequestAnswer,
 }
 

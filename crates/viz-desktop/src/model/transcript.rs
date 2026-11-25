@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use viz_client::protocol::{
     Compaction, CompactionStatus, ContentBlock, Entry, EntryId, Origin, Plan, PlanContent,
-    PlanPriority, PlanStatus, Review, Segment, ThreadId, ToolDiff, TurnUsage,
+    PlanPriority, PlanStatus, Review, Segment, TaskId, ThreadId, ToolDiff, TurnUsage,
 };
 
 /// Metadata paired 1:1 with each live item in [`Transcript::acp_partial`] so
@@ -336,7 +336,7 @@ pub struct TaskResult {
     /// Stored byte size when the wire task result was trimmed.
     pub full: Option<u64>,
     /// The task's id, to find it among the thread's tasks.
-    pub task: String,
+    pub task: TaskId,
     /// Task title extracted from the delivery header.
     pub title: String,
     /// `completed`, `failed` or `cancelled`.
@@ -350,7 +350,7 @@ impl TaskResult {
         key: String,
         entry_id: Option<EntryId>,
         full: Option<u64>,
-        task: &str,
+        task: TaskId,
         text: &str,
     ) -> Self {
         let (head, detail) = text.split_once("\n\n").unwrap_or((text, ""));
@@ -364,7 +364,7 @@ impl TaskResult {
             key,
             entry_id,
             full,
-            task: task.to_owned(),
+            task,
             title: title.to_owned(),
             status: status.to_owned(),
             detail: detail.trim().to_owned(),
@@ -438,7 +438,7 @@ pub struct Tool {
     /// Automatic approval review verdict (e.g. Guardian Review).
     pub review: Option<Review>,
     /// The task confirmed by a viz delegation receipt.
-    pub task_id: Option<String>,
+    pub task_id: Option<TaskId>,
     /// The thread a subagent call delegated to.
     pub child: Option<ThreadId>,
     /// Target environment for the delegated child thread, if remote.

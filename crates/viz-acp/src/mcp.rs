@@ -70,7 +70,8 @@ pub struct ToolResult {
 }
 
 const PATH: &str = "/mcp";
-const INSTRUCTIONS: &str = "viz runs you in a thread. Delegate work to child threads with delegate_task, and read or drive other threads with the thread tools.";
+const INSTRUCTIONS: &str = "viz runs you in a thread. Delegate work to child threads with delegate_task, and read or drive other threads with the thread tools. \
+Threads, tasks, entries, and projects have ids like thr_…, tsk_…, ent_…, and prj_…; writing an id or a viz:// URI (viz://thread/<id>, viz://thread/<id>#<entry>, viz://task/<id>, viz://project/<id>) in your reply renders it as a link in the user's workspace.";
 
 /// Runs viz's tools for an authenticated MCP call.
 pub trait Dispatch: Send + Sync + 'static {

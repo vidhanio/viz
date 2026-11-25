@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use viz_client::protocol::{
     Body, Compaction, CompactionStatus, EntryData, ForkSource, Plan, PlanContent, PlanEntry,
-    PlanPriority, PlanStatus, Task, TaskStatus, ThreadId, ToolCall, ToolCallStatus, ToolPayload,
-    VizLink,
+    PlanPriority, PlanStatus, Task, TaskId, TaskStatus, ThreadId, ToolCall, ToolCallStatus,
+    ToolPayload, VizLink,
 };
 
 use super::{
@@ -36,7 +36,7 @@ fn seed_cards(m: &mut Model) {
     let mut threads = list();
     if let Some(active) = threads.iter_mut().find(|t| t.id == THREAD) {
         active.forked_from = Some(ForkSource {
-            thread: ThreadId(10),
+            thread: ThreadId::from_u128(10),
             entry: None,
         });
     }
@@ -52,10 +52,10 @@ fn seed_cards(m: &mut Model) {
 fn cards_tasks() -> Vec<Task> {
     vec![
         Task {
-            id: "20".into(),
+            id: TaskId::from_u128(20),
             parent: THREAD,
             environment: "local".into(),
-            thread: Some(ThreadId(20)),
+            thread: Some(ThreadId::from_u128(20)),
             run: None,
             status: TaskStatus::Running,
             reachable: true,
@@ -64,10 +64,10 @@ fn cards_tasks() -> Vec<Task> {
             error: None,
         },
         Task {
-            id: "21".into(),
+            id: TaskId::from_u128(21),
             parent: THREAD,
             environment: "local".into(),
-            thread: Some(ThreadId(21)),
+            thread: Some(ThreadId::from_u128(21)),
             run: None,
             status: TaskStatus::Completed,
             reachable: true,
@@ -76,10 +76,10 @@ fn cards_tasks() -> Vec<Task> {
             error: None,
         },
         Task {
-            id: "22".into(),
+            id: TaskId::from_u128(22),
             parent: THREAD,
             environment: "build-box".into(),
-            thread: Some(ThreadId(22)),
+            thread: Some(ThreadId::from_u128(22)),
             run: None,
             status: TaskStatus::Completed,
             reachable: true,
@@ -88,10 +88,10 @@ fn cards_tasks() -> Vec<Task> {
             error: None,
         },
         Task {
-            id: "23".into(),
+            id: TaskId::from_u128(23),
             parent: THREAD,
             environment: "gpu-node".into(),
-            thread: Some(ThreadId(23)),
+            thread: Some(ThreadId::from_u128(23)),
             run: None,
             status: TaskStatus::Failed,
             reachable: true,
@@ -107,7 +107,7 @@ fn cards_entries() -> Vec<EntryData> {
         preview_tool_entry(ToolCall {
             viz: Some(VizLink {
                 tool: "delegate_task".into(),
-                child: Some(ThreadId(child)),
+                child: Some(ThreadId::from_u128(u128::from(child))),
                 environment: env.map(str::to_owned),
             }),
             ..preview_tool(id, title, ToolPayload::Other { summary: None }, status)

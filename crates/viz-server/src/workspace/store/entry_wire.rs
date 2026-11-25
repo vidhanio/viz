@@ -264,7 +264,7 @@ pub(in crate::workspace) async fn read_entry_chunk(
         .read_snapshot(move |tx| {
             let meta = row(
                 tx,
-                "SELECT rev, length(CAST(data AS BLOB)) FROM entries WHERE thread = ?1 AND id = ?2",
+                "SELECT rev, length(CAST(data AS BLOB)), rowid FROM entries WHERE thread = ?1 AND id = ?2",
                 [thread.into(), entry.into()],
             )?
             .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
@@ -275,8 +275,7 @@ pub(in crate::workspace) async fn read_entry_chunk(
                     "entry changed between reads; restart at offset zero",
                 ));
             }
-            let rowid =
-                i64::try_from(entry.0).map_err(|_| Error::invalid("entry id exceeds rowid"))?;
+            let rowid = meta.i64(2)?;
             let blob = tx.blob_open(MAIN_DB, "entries", "data", rowid, true)?;
             let mut prefix = [0; 512];
             let read = blob.read_at(&mut prefix, 0)?;

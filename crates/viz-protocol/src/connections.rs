@@ -212,7 +212,7 @@ pub struct TaskList {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct Task {
-    pub id: String,
+    pub id: TaskId,
     pub parent: ThreadId,
     pub environment: String,
     pub thread: Option<ThreadId>,

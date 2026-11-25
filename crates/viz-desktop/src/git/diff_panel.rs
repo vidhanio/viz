@@ -413,12 +413,7 @@ fn scope_item(title: &str, description: &str, selected: bool, target: GitDiffTar
 }
 
 fn run_id(value: &str) -> Option<RunId> {
-    value
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|&id| id > 0)
-        .map(RunId)
+    value.trim().parse::<RunId>().ok()
 }
 
 pub fn restore_dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {

@@ -140,7 +140,7 @@ fn bubble(
     fold_key: &str,
     t: &Theme,
 ) -> El {
-    let thread = s.model.selection.selected.unwrap_or(ThreadId(0));
+    let thread = s.model.selection.selected.unwrap_or(ThreadId::from_u128(0));
     let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
     let prepared_md = prepare_user_markdown(s, user, thread, cwd);
     let corners = pos.corners();
@@ -234,10 +234,7 @@ fn user_markdown_body(
             && img.is_ready()
             && img.error().is_none()
         {
-            image_map.insert(
-                format!("viz-attachment://{}/{}", thread.0, att.id),
-                img.clone(),
-            );
+            image_map.insert(format!("viz-attachment://{thread}/{}", att.id), img.clone());
         }
     }
 
@@ -331,7 +328,7 @@ fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option
                 image = mime.starts_with("image/")
                     && s.thread_attachment_image(thread, id)
                         .is_some_and(|img| img.is_ready() && img.error().is_none());
-                Some(format!("viz-attachment://{}/{id}", thread.0))
+                Some(format!("viz-attachment://{thread}/{id}"))
             }
             _ => None,
         };

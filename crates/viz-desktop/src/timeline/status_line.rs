@@ -164,13 +164,13 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
             ));
         }
         if !m.busy() {
-            let task_id = first.id.clone();
+            let task_id = first.id;
             actions.push(inline_action(
                 "stop-delegated-task",
                 "Stop",
                 !m.connected(),
                 move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::CancelTask(task_id.clone())), tx);
+                    s.dispatch(Msg::Timeline(TimelineMsg::CancelTask(task_id)), tx);
                 },
                 t,
             ));

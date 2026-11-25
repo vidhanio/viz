@@ -23,7 +23,7 @@ impl Tasks {
     /// Give the parent thread a settled result.
     pub(super) async fn deliver(&self, task: &TaskId) -> Result<(), Error> {
         let _delivery = self.delivery.lock().await;
-        let task_id = task.clone();
+        let task_id = *task;
         let task = self
             .workspace
             .db
@@ -35,13 +35,13 @@ impl Tasks {
         let text = task.state.report(&task.id, &task.title, &task.environment);
         let wake = NewWake {
             thread: task.parent,
-            task: task.id.clone(),
+            task: task.id,
             source: WakeSource::Result,
             text,
             mode,
         };
         let state = task.state;
-        let id = task.id.clone();
+        let id = task.id;
         let parent = task.parent;
         let deleted = self
             .workspace
@@ -77,7 +77,7 @@ impl Tasks {
         run: RunId,
     ) -> Result<bool, Error> {
         let env_owned = environment.to_owned();
-        let task_owned = task.clone();
+        let task_owned = *task;
         let Some((thread, text)) = self
             .workspace
             .db
@@ -96,7 +96,7 @@ impl Tasks {
         };
         let request = FollowUp {
             source: self.peers.local.clone(),
-            task: task.clone(),
+            task: *task,
             thread,
             run,
             text,
@@ -110,7 +110,7 @@ impl Tasks {
         };
         if acknowledged {
             let env_owned = environment.to_owned();
-            let task_owned = task.clone();
+            let task_owned = *task;
             self.workspace
                 .db
                 .write(move |conn| {
@@ -130,7 +130,7 @@ impl Tasks {
     /// transcript entries, but cannot be woken by a follow-up.
     pub(crate) async fn follow_up(&self, request: FollowUp) -> Result<bool, Error> {
         let _delivery = self.delivery.lock().await;
-        let task_id = request.task.clone();
+        let task_id = request.task;
         let source = request.source.clone();
         let (task, stopped) = self
             .workspace
@@ -165,7 +165,7 @@ impl Tasks {
             "Task {} ({}) on {} thread {} continued.\n\n{}",
             request.task, task.title, request.source, request.thread, request.text,
         );
-        let task_id = request.task.clone();
+        let task_id = request.task;
         let parent = task.parent;
         let wake = NewWake {
             thread: parent,

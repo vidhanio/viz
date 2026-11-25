@@ -7,13 +7,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{RequestId, RunId, ThreadId};
+use crate::{HarnessRequestId, RunId, ThreadId};
 
 /// A durable request issued by a harness while a run is under way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRequest {
-    pub id: RequestId,
+    pub id: HarnessRequestId,
     pub thread: ThreadId,
     pub run: RunId,
     /// Unix milliseconds.
@@ -128,7 +128,7 @@ pub enum Withdrawal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AnswerRequest {
     pub thread: ThreadId,
-    pub request: RequestId,
+    pub request: HarnessRequestId,
     pub answer: RequestAnswer,
 }
 

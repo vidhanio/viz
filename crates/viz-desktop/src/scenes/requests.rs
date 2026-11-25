@@ -2,8 +2,8 @@
 
 use serde_json::json;
 use viz_client::protocol::{
-    FormValue, PermissionKind, PermissionOption, RequestBody, RequestId, RequestState, RunId,
-    RunRequest,
+    FormValue, HarnessRequestId, PermissionKind, PermissionOption, RequestBody, RequestState,
+    RunId, RunRequest,
 };
 
 use super::{data::THREAD, fixtures};
@@ -68,7 +68,12 @@ fn seed_question(app: &mut Desktop, multi: bool) {
         },
     );
     if multi {
-        let form = app.model.requests.forms.entry(RequestId(1)).or_default();
+        let form = app
+            .model
+            .requests
+            .forms
+            .entry(HarnessRequestId::from_u128(1))
+            .or_default();
         form.step = 1;
         form.fields
             .insert("format".into(), FormValue::Text("csv".into()));
@@ -90,9 +95,9 @@ fn add(app: &mut Desktop, body: RequestBody) {
         .as_mut()
         .expect("preview thread");
     state.requests.push(RunRequest {
-        id: RequestId(1),
+        id: HarnessRequestId::from_u128(1),
         thread: THREAD,
-        run: RunId(1),
+        run: RunId::from_u128(1),
         created_at: 0,
         body,
         state: RequestState::Pending,

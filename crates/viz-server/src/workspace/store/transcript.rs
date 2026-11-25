@@ -27,17 +27,20 @@ pub(in crate::workspace) fn publish(
             let report_order = report.order;
             let previous = row(
                 db,
-                "SELECT id, data FROM entries WHERE thread = ?1 AND tool_session = ?2
+                "SELECT id, data, rowid FROM entries WHERE thread = ?1 AND tool_session = ?2
                  AND json_extract(data, '$.data.body.data.id') = ?3 ORDER BY id DESC LIMIT 1",
                 [thread.into(), session.into(), report.id.as_str().into()],
             )?
-            .map(decode_raw_entry)
+            .map(|row| Ok::<_, Error>((row.i64(2)?, decode_raw_entry(row)?)))
             .transpose()?;
-            if let Some(Entry {
-                id,
-                data: NewEntry::Transcript(mut original),
-                ..
-            }) = previous
+            if let Some((
+                rowid,
+                Entry {
+                    id,
+                    data: NewEntry::Transcript(mut original),
+                    ..
+                },
+            )) = previous
                 && let Body::Tool(record) = &mut original.body
             {
                 let updated = report.apply((**record).clone());
@@ -56,9 +59,9 @@ pub(in crate::workspace) fn publish(
                     exec(
                         db,
                         "DELETE FROM search_entries WHERE rowid = ?1",
-                        [id.into()],
+                        [rowid.into()],
                     )?;
-                    index(db, thread, id, &updated.title)?;
+                    index(db, rowid, &updated.title)?;
                 }
                 (
                     NewEntry::ToolUpdate {
@@ -100,13 +103,14 @@ pub(in crate::workspace) fn append(
     thread: ThreadId,
     data: &NewEntry,
 ) -> Result<EntryId, Error> {
-    let id = row(
+    let id = EntryId::new();
+    let rowid = row(
         db,
-        "INSERT INTO entries (thread, data) VALUES (?1, ?2) RETURNING id",
-        [thread.into(), json(data)?.into()],
+        "INSERT INTO entries (id, thread, data) VALUES (?1, ?2, ?3) RETURNING rowid",
+        [id.into(), thread.into(), json(data)?.into()],
     )?
     .expect("entry INSERT RETURNING yielded one row")
-    .id(0)?;
+    .i64(0)?;
     let text = match data {
         NewEntry::Prompt { prompt, .. } => &prompt.text,
         NewEntry::TaskResult { text, .. } => text,
@@ -118,11 +122,13 @@ pub(in crate::workspace) fn append(
         },
         _ => return Ok(id),
     };
-    index(db, thread, id, text)?;
+    index(db, rowid, text)?;
     Ok(id)
 }
 
-fn index(db: &Conn, thread: ThreadId, id: EntryId, text: &str) -> Result<(), Error> {
+/// Indexes an entry's text under the entry's rowid, which search joins back
+/// to `entries`.
+fn index(db: &Conn, rowid: i64, text: &str) -> Result<(), Error> {
     if !text.trim().is_empty() {
         let text = if text.contains(['\0', '\u{1}', '\u{2}']) {
             text.replace(['\0', '\u{1}', '\u{2}'], " ").into()
@@ -131,8 +137,8 @@ fn index(db: &Conn, thread: ThreadId, id: EntryId, text: &str) -> Result<(), Err
         };
         exec(
             db,
-            "INSERT INTO search_entries (rowid, thread, text) VALUES (?1, ?2, ?3)",
-            [id.into(), thread.into(), text],
+            "INSERT INTO search_entries (rowid, text) VALUES (?1, ?2)",
+            [rowid.into(), text],
         )?;
     }
     Ok(())
@@ -451,12 +457,21 @@ pub(in crate::workspace) fn entries_after(
     const PAGE_BUDGET: usize = limits::PAGE_WIRE_BYTES;
 
     require(db, thread)?;
-    let fetched = rows(
-        db,
-        "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
-         WHERE thread = ?1 AND id > coalesce(?2, 0) ORDER BY id LIMIT ?3",
-        [thread.into(), after.into(), (limit + 1).into()],
-    )?
+    let fetched = if let Some(after) = after {
+        rows(
+            db,
+            "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+             WHERE thread = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+            [thread.into(), after.into(), (limit + 1).into()],
+        )?
+    } else {
+        rows(
+            db,
+            "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+             WHERE thread = ?1 ORDER BY id LIMIT ?2",
+            [thread.into(), (limit + 1).into()],
+        )?
+    }
     .map(decode_sized_entry)
     .collect::<Result<Vec<_>, _>>()?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
@@ -519,9 +534,9 @@ pub(in crate::workspace) fn search(
     }
     rows(
         db,
-        "SELECT s.thread, s.rowid, snippet(search_entries, 0, char(1), char(2), '…', 32)
-        FROM search_entries AS s
-        WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), s.rowid DESC LIMIT ?2",
+        "SELECT e.thread, e.id, snippet(search_entries, 0, char(1), char(2), '…', 32)
+        FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
+        WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.id DESC LIMIT ?2",
         [terms.into(), limit.into()],
     )?
     .map(|mut row| {

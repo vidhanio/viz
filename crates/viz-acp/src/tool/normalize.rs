@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 use viz_protocol::{
-    ContentKind, Exit, FileOperation, FileTarget, Location, SearchMatch, ToolCall, ToolCallStatus,
-    ToolContent, ToolPayload,
+    ContentKind, Exit, FileOperation, FileTarget, Location, SearchMatch, TaskId, ToolCall,
+    ToolCallStatus, ToolContent, ToolPayload,
 };
 
 const MAX_SEARCH_MATCHES: usize = 60;
@@ -428,7 +428,7 @@ fn readable_output(
     output: &str,
     preserve_output: bool,
     delegation: bool,
-) -> (Cow<'_, str>, Option<String>) {
+) -> (Cow<'_, str>, Option<TaskId>) {
     if (preserve_output && !delegation) || !output.trim_start().starts_with(['{', '[']) {
         return (Cow::Borrowed(output), None);
     }
@@ -438,7 +438,7 @@ fn readable_output(
             .as_ref()
             .ok()
             .and_then(|value| value.get("task")?.get("id"));
-        id.and_then(Value::as_str).map(str::to_owned)
+        id.and_then(Value::as_str).and_then(|id| id.parse().ok())
     } else {
         None
     };

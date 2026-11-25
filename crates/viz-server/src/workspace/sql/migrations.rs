@@ -6,6 +6,8 @@
 //! rebuild it would otherwise delete the rows referring to it. They are
 //! checked before the commit instead.
 
+mod uuid_ids;
+
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -36,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0014_performance_and_hydration.sql"),
     include_str!("../../../migrations/0015_prompts.sql"),
     include_str!("../../../migrations/0016_resource_releases.sql"),
+    include_str!("../../../migrations/0017_uuid_ids.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -85,6 +88,9 @@ fn migrate(db: &mut Connection, path: &Path) -> anyhow::Result<()> {
         let version = index + 1;
         if version == 15 {
             migrate_prompts(&tx)?;
+        }
+        if version == 17 {
+            uuid_ids::migrate_uuid_ids(&tx)?;
         }
         tx.execute_batch(sql)
             .with_context(|| format!("applying workspace migration {version:04}"))?;

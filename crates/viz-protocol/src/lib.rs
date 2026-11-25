@@ -23,6 +23,7 @@ mod requests;
 mod threads;
 mod tool;
 mod transcript;
+mod uri;
 
 pub use catalog::{
     ContextUsage, Harness, HarnessSession, HarnessSessions, HarnessStatus, ImportSession,
@@ -63,7 +64,9 @@ pub use history::{
     SearchHit, SearchHits, SearchThreads, SteerQueuedInput, TurnTokens, TurnUsage,
     UpdateQueuedInput, UsageCost,
 };
-pub use ids::{EntryId, HostId, RequestId, RunId, TaskId, ThreadId};
+pub use ids::{
+    EntryId, HarnessRequestId, HostId, IdParseError, ProjectId, RunId, TaskId, ThreadId,
+};
 pub use interactions::{
     Access, AccessKind, AccessMode, AccessSource, AnswerRequest, AnsweredBy, FormValue,
     NativeAccess, PermissionKind, PermissionOption, RequestAnswer, RequestBody, RequestState,
@@ -101,6 +104,7 @@ pub use transcript::{
     Body, Compaction, CompactionStatus, ContentBlock, ContentKind, LiveDelta, LiveTurn, Media,
     MediaBlob, Plan, PlanContent, Segment, TextKind, TranscriptEntry,
 };
+pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u32 = 4;

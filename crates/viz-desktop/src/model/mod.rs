@@ -483,15 +483,13 @@ impl Model {
         for (env, threads) in &prefs.drafts {
             let env_map = &mut self.envs.entry(env.clone()).or_default().drafts;
             for (thread_key, text) in threads {
-                if let Ok(raw_id) = thread_key.parse::<u64>()
+                if let Ok(id) = thread_key.parse::<ThreadId>()
                     && !text.is_empty()
                 {
-                    env_map
-                        .entry(ThreadId(raw_id))
-                        .or_insert_with(|| DraftData {
-                            text: text.clone(),
-                            ..DraftData::default()
-                        });
+                    env_map.entry(id).or_insert_with(|| DraftData {
+                        text: text.clone(),
+                        ..DraftData::default()
+                    });
                 }
             }
         }
@@ -505,7 +503,7 @@ impl Model {
             let mut env_drafts = BTreeMap::new();
             for (id, draft) in &state.drafts {
                 if !draft.text.is_empty() {
-                    env_drafts.insert(id.0.to_string(), draft.text.clone());
+                    env_drafts.insert(id.to_string(), draft.text.clone());
                 }
             }
             if !env_drafts.is_empty() {
@@ -518,7 +516,7 @@ impl Model {
             drafts
                 .entry(self.active_env_key().to_owned())
                 .or_default()
-                .insert(id.0.to_string(), self.composer.draft.text.clone());
+                .insert(id.to_string(), self.composer.draft.text.clone());
         }
         Prefs {
             version: prefs::PREFS_VERSION,

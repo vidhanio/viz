@@ -4,7 +4,7 @@ use std::{collections::HashSet, fmt::Write as _, path::Path};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use url::Url;
-use viz_protocol::{Prompt, PromptRef};
+use viz_protocol::{Prompt, PromptRef, VizUri};
 
 use crate::{
     Capabilities, Error,
@@ -14,6 +14,10 @@ use crate::{
 };
 
 /// Builds text and resource blocks from the prompt's typed Markdown links.
+///
+/// Threads, tasks, and models stay inline links to their canonical `viz://`
+/// URIs, which the harness can pass back to viz tools, without a resource
+/// block the harness could not fetch.
 ///
 /// # Errors
 /// Returns an error for an invalid attachment path.
@@ -30,6 +34,28 @@ pub fn build_prompt(
     for anchor in prompt.anchors() {
         description.push_str(&prompt.text[end..anchor.range.start]);
         end = anchor.range.end;
+        let label = anchor.label.replace(['[', ']'], " ");
+        let inline = match anchor.target {
+            PromptRef::Thread { thread } => Some(VizUri::Thread {
+                thread: *thread,
+                entry: None,
+            }),
+            PromptRef::Task { task } => Some(VizUri::Task { task: *task }),
+            PromptRef::Model {
+                harness,
+                model,
+                thinking,
+            } => Some(VizUri::Model {
+                harness: harness.clone(),
+                model: model.clone(),
+                thinking: thinking.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(uri) = inline {
+            let _ = write!(description, "[{label}](<{uri}>)");
+            continue;
+        }
         let target = match anchor.target {
             PromptRef::File { path, .. } => Url::from_file_path(cwd.join(path))
                 .ok()
@@ -52,12 +78,7 @@ pub fn build_prompt(
             _ => None,
         };
         if let Some(target) = target {
-            let _ = write!(
-                description,
-                "[{}](<{}>)",
-                anchor.label.replace(['[', ']'], " "),
-                target.uri
-            );
+            let _ = write!(description, "[{label}](<{}>)", target.uri);
             if emitted.insert(anchor.index) {
                 resources.push(ContentBlock::ResourceLink(target));
             }

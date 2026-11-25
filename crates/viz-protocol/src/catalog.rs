@@ -18,6 +18,8 @@ pub struct ContextUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
+    /// Stable managed id.
+    pub id: crate::ProjectId,
     /// Project preferences shared by all clients.
     pub settings: crate::ProjectSettings,
     /// Display name.

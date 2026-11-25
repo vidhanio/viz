@@ -211,10 +211,9 @@
         "additionalProperties": false,
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -245,7 +244,7 @@
             "type": "object",
             "properties": {
               "id": {
-                "type": "string"
+                "$ref": "#/$defs/TaskId"
               },
               "parent": {
                 "$ref": "#/$defs/ThreadId"
@@ -304,17 +303,20 @@
               "title"
             ]
           },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "TaskStatus": {
             "type": "string",
@@ -360,8 +362,9 @@
         ],
         "$defs": {
           "TaskId": {
-            "description": "A delegated task's id, allocated by the environment that owns the parent\nthread.",
-            "type": "string"
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -386,7 +389,7 @@
             "type": "object",
             "properties": {
               "id": {
-                "type": "string"
+                "$ref": "#/$defs/TaskId"
               },
               "parent": {
                 "$ref": "#/$defs/ThreadId"
@@ -445,17 +448,20 @@
               "title"
             ]
           },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "TaskStatus": {
             "type": "string",
@@ -489,8 +495,9 @@
         ],
         "$defs": {
           "TaskId": {
-            "description": "A delegated task's id, allocated by the environment that owns the parent\nthread.",
-            "type": "string"
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -511,7 +518,7 @@
             "type": "object",
             "properties": {
               "id": {
-                "type": "string"
+                "$ref": "#/$defs/TaskId"
               },
               "parent": {
                 "$ref": "#/$defs/ThreadId"
@@ -570,17 +577,20 @@
               "title"
             ]
           },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "TaskStatus": {
             "type": "string",
@@ -699,10 +709,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -809,7 +818,7 @@
             "type": "object",
             "properties": {
               "id": {
-                "type": "string"
+                "$ref": "#/$defs/TaskId"
               },
               "parent": {
                 "$ref": "#/$defs/ThreadId"
@@ -868,17 +877,20 @@
               "title"
             ]
           },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "TaskStatus": {
             "type": "string",
@@ -913,8 +925,9 @@
         ],
         "$defs": {
           "TaskId": {
-            "description": "A delegated task's id, allocated by the environment that owns the parent\nthread.",
-            "type": "string"
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -944,10 +957,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -1007,16 +1019,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -1090,16 +1100,14 @@
             ]
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunKind": {
             "description": "What started a run.",
@@ -1274,10 +1282,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -1689,10 +1696,9 @@
             ]
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Prompt": {
             "description": "Markdown with inline links into an ordered list of typed targets.",
@@ -1823,6 +1829,22 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "skill"
                   },
                   "name": {
@@ -1851,19 +1873,32 @@
                 ]
               },
               {
+                "description": "A model, optionally pinned to a harness and thinking level.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "model"
                   },
-                  "name": {
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
                     "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "type",
-                  "name"
+                  "model"
                 ]
               }
             ]
@@ -1905,10 +1940,14 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "AttachmentCapabilities": {
             "description": "Attachment capabilities of a thread's runner.",
@@ -2254,9 +2293,13 @@
               },
               "taskId": {
                 "description": "Task id confirmed by a delegation receipt.",
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "rawInput": true,
@@ -3172,7 +3215,7 @@
             "type": "object",
             "properties": {
               "id": {
-                "$ref": "#/$defs/RequestId"
+                "$ref": "#/$defs/HarnessRequestId"
               },
               "thread": {
                 "$ref": "#/$defs/ThreadId"
@@ -3201,11 +3244,10 @@
               "state"
             ]
           },
-          "RequestId": {
-            "description": "A harness request's id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+          "HarnessRequestId": {
+            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RequestBody": {
             "description": "What the harness asked for.",
@@ -3531,6 +3573,10 @@
             "description": "A working directory shared by a group of threads.",
             "type": "object",
             "properties": {
+              "id": {
+                "description": "Stable managed id.",
+                "$ref": "#/$defs/ProjectId"
+              },
               "settings": {
                 "description": "Project preferences shared by all clients.",
                 "$ref": "#/$defs/ProjectSettings"
@@ -3561,12 +3607,18 @@
               }
             },
             "required": [
+              "id",
               "settings",
               "name",
               "path",
               "createdAt",
               "git"
             ]
+          },
+          "ProjectId": {
+            "description": "A project id: `prj_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^prj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ProjectSettings": {
             "description": "Stored project preferences. Optional defaults inherit from the environment.",
@@ -3820,16 +3872,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -3876,16 +3926,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Prompt": {
             "description": "Markdown with inline links into an ordered list of typed targets.",
@@ -4016,6 +4064,22 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "skill"
                   },
                   "name": {
@@ -4044,19 +4108,32 @@
                 ]
               },
               {
+                "description": "A model, optionally pinned to a harness and thinking level.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "model"
                   },
-                  "name": {
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
                     "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "type",
-                  "name"
+                  "model"
                 ]
               }
             ]
@@ -4096,6 +4173,11 @@
               "issue",
               "pull_request"
             ]
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Nullable_RunId": {
             "anyOf": [
@@ -4314,10 +4396,9 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ForkSource": {
             "description": "Where a thread was forked from.",
@@ -4344,10 +4425,9 @@
             ]
           },
           "EntryId": {
-            "description": "A transcript entry id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ThreadWorktree": {
             "description": "A linked Git worktree a thread runs in.",
@@ -4683,10 +4763,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Nullable_string": {
             "type": [
@@ -4749,10 +4828,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -4998,10 +5076,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Position": {
             "description": "Where to put a thread in its list.",
@@ -5376,10 +5453,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -5435,16 +5511,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -5479,10 +5553,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -5534,6 +5607,10 @@
             "description": "A working directory shared by a group of threads.",
             "type": "object",
             "properties": {
+              "id": {
+                "description": "Stable managed id.",
+                "$ref": "#/$defs/ProjectId"
+              },
               "settings": {
                 "description": "Project preferences shared by all clients.",
                 "$ref": "#/$defs/ProjectSettings"
@@ -5564,12 +5641,18 @@
               }
             },
             "required": [
+              "id",
               "settings",
               "name",
               "path",
               "createdAt",
               "git"
             ]
+          },
+          "ProjectId": {
+            "description": "A project id: `prj_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^prj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ProjectSettings": {
             "description": "Stored project preferences. Optional defaults inherit from the environment.",
@@ -5846,6 +5929,10 @@
             "description": "A working directory shared by a group of threads.",
             "type": "object",
             "properties": {
+              "id": {
+                "description": "Stable managed id.",
+                "$ref": "#/$defs/ProjectId"
+              },
               "settings": {
                 "description": "Project preferences shared by all clients.",
                 "$ref": "#/$defs/ProjectSettings"
@@ -5876,12 +5963,18 @@
               }
             },
             "required": [
+              "id",
               "settings",
               "name",
               "path",
               "createdAt",
               "git"
             ]
+          },
+          "ProjectId": {
+            "description": "A project id: `prj_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^prj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ProjectSettings": {
             "description": "Stored project preferences. Optional defaults inherit from the environment.",
@@ -6707,10 +6800,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -6835,10 +6927,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "GitAction": {
             "oneOf": [
@@ -6995,16 +7086,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "CheckpointEdge": {
             "description": "The worktree state at the start or end of a run.",
@@ -7045,10 +7134,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "GitDiffTarget": {
             "oneOf": [
@@ -7139,10 +7227,9 @@
             ]
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -7352,10 +7439,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -7477,10 +7563,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -8050,10 +8135,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -8133,10 +8217,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -8226,10 +8309,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -8509,6 +8591,22 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "skill"
                   },
                   "name": {
@@ -8537,19 +8635,32 @@
                 ]
               },
               {
+                "description": "A model, optionally pinned to a harness and thinking level.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "model"
                   },
-                  "name": {
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
                     "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "type",
-                  "name"
+                  "model"
                 ]
               }
             ]
@@ -8591,10 +8702,14 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -8774,16 +8889,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -9738,10 +9851,9 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -9806,16 +9918,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -9868,10 +9978,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -10012,10 +10121,9 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "LineWindow": {
             "description": "Bounded 1-based line window requested from a text file.",
@@ -10189,10 +10297,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -10454,6 +10561,22 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "skill"
                   },
                   "name": {
@@ -10482,19 +10605,32 @@
                 ]
               },
               {
+                "description": "A model, optionally pinned to a harness and thinking level.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "model"
                   },
-                  "name": {
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
                     "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "type",
-                  "name"
+                  "model"
                 ]
               }
             ]
@@ -10536,10 +10672,14 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -10719,16 +10859,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -10791,10 +10929,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ForkPoint": {
             "description": "Where a fork leaves its source.",
@@ -10849,10 +10986,9 @@
             ]
           },
           "EntryId": {
-            "description": "A transcript entry id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -10945,10 +11081,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Prompt": {
             "description": "Markdown with inline links into an ordered list of typed targets.",
@@ -11079,6 +11214,22 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "skill"
                   },
                   "name": {
@@ -11107,19 +11258,32 @@
                 ]
               },
               {
+                "description": "A model, optionally pinned to a harness and thinking level.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "model"
                   },
-                  "name": {
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
                     "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "type",
-                  "name"
+                  "model"
                 ]
               }
             ]
@@ -11159,6 +11323,11 @@
               "issue",
               "pull_request"
             ]
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -11216,10 +11385,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "SendMode": {
             "description": "How to deliver input to a busy thread.",
@@ -11358,6 +11526,22 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "skill"
                   },
                   "name": {
@@ -11386,19 +11570,32 @@
                 ]
               },
               {
+                "description": "A model, optionally pinned to a harness and thinking level.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "model"
                   },
-                  "name": {
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
                     "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "type",
-                  "name"
+                  "model"
                 ]
               }
             ]
@@ -11438,6 +11635,11 @@
               "issue",
               "pull_request"
             ]
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Origin": {
             "description": "Where an input came from, so its reply is routed back there.",
@@ -11496,10 +11698,9 @@
         ],
         "$defs": {
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -11525,10 +11726,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -11569,10 +11769,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -11659,16 +11858,14 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "EntryId": {
-            "description": "A transcript entry id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -11769,16 +11966,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "EntryId": {
-            "description": "A transcript entry id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -11958,7 +12153,7 @@
                     "type": "object",
                     "properties": {
                       "task": {
-                        "type": "string"
+                        "$ref": "#/$defs/TaskId"
                       },
                       "text": {
                         "type": "string"
@@ -11978,10 +12173,9 @@
             ]
           },
           "EntryId": {
-            "description": "A transcript entry id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Prompt": {
             "description": "Markdown with inline links into an ordered list of typed targets.",
@@ -12112,6 +12306,22 @@
                 "properties": {
                   "type": {
                     "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
                     "const": "skill"
                   },
                   "name": {
@@ -12140,19 +12350,32 @@
                 ]
               },
               {
+                "description": "A model, optionally pinned to a harness and thinking level.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "model"
                   },
-                  "name": {
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
                     "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "type",
-                  "name"
+                  "model"
                 ]
               }
             ]
@@ -12194,10 +12417,14 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Origin": {
             "description": "Where an input came from, so its reply is routed back there.",
@@ -12549,9 +12776,13 @@
               },
               "taskId": {
                 "description": "Task id confirmed by a delegation receipt.",
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "rawInput": true,
@@ -13498,7 +13729,7 @@
             "$ref": "#/$defs/ThreadId"
           },
           "request": {
-            "$ref": "#/$defs/RequestId"
+            "$ref": "#/$defs/HarnessRequestId"
           },
           "answer": {
             "$ref": "#/$defs/RequestAnswer"
@@ -13511,16 +13742,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "RequestId": {
-            "description": "A harness request's id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+          "HarnessRequestId": {
+            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RequestAnswer": {
             "description": "A reply to a pending request.",
@@ -13606,7 +13835,7 @@
         "type": "object",
         "properties": {
           "id": {
-            "$ref": "#/$defs/RequestId"
+            "$ref": "#/$defs/HarnessRequestId"
           },
           "thread": {
             "$ref": "#/$defs/ThreadId"
@@ -13635,23 +13864,20 @@
           "state"
         ],
         "$defs": {
-          "RequestId": {
-            "description": "A harness request's id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+          "HarnessRequestId": {
+            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RequestBody": {
             "description": "What the harness asked for.",
@@ -13970,10 +14196,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "AccessMode": {
             "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
@@ -14196,16 +14421,14 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
-            "description": "A run id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -14404,10 +14627,9 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -14469,10 +14691,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -14613,10 +14834,9 @@
         ],
         "$defs": {
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -14644,6 +14864,10 @@
             "description": "A working directory shared by a group of threads.",
             "type": "object",
             "properties": {
+              "id": {
+                "description": "Stable managed id.",
+                "$ref": "#/$defs/ProjectId"
+              },
               "settings": {
                 "description": "Project preferences shared by all clients.",
                 "$ref": "#/$defs/ProjectSettings"
@@ -14674,12 +14898,18 @@
               }
             },
             "required": [
+              "id",
               "settings",
               "name",
               "path",
               "createdAt",
               "git"
             ]
+          },
+          "ProjectId": {
+            "description": "A project id: `prj_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^prj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ProjectSettings": {
             "description": "Stored project preferences. Optional defaults inherit from the environment.",
@@ -14908,10 +15138,9 @@
             ]
           },
           "ThreadId": {
-            "description": "A thread id.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -15203,16 +15432,14 @@
         ]
       },
       "ThreadId": {
-        "description": "A thread id.",
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 1
+        "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "RunId": {
-        "description": "A run id.",
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 1
+        "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "Entry": {
         "type": "object",
@@ -15353,7 +15580,7 @@
                 "type": "object",
                 "properties": {
                   "task": {
-                    "type": "string"
+                    "$ref": "#/$defs/TaskId"
                   },
                   "text": {
                     "type": "string"
@@ -15373,10 +15600,9 @@
         ]
       },
       "EntryId": {
-        "description": "A transcript entry id.",
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 1
+        "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "Prompt": {
         "description": "Markdown with inline links into an ordered list of typed targets.",
@@ -15507,6 +15733,22 @@
             "properties": {
               "type": {
                 "type": "string",
+                "const": "task"
+              },
+              "task": {
+                "$ref": "#/$defs/TaskId"
+              }
+            },
+            "required": [
+              "type",
+              "task"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
                 "const": "skill"
               },
               "name": {
@@ -15535,19 +15777,32 @@
             ]
           },
           {
+            "description": "A model, optionally pinned to a harness and thinking level.",
             "type": "object",
             "properties": {
               "type": {
                 "type": "string",
                 "const": "model"
               },
-              "name": {
+              "harness": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
                 "type": "string"
+              },
+              "thinking": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
               "type",
-              "name"
+              "model"
             ]
           }
         ]
@@ -15587,6 +15842,11 @@
           "issue",
           "pull_request"
         ]
+      },
+      "TaskId": {
+        "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "TranscriptEntry": {
         "description": "One part of a turn's output.",
@@ -15899,9 +16159,13 @@
           },
           "taskId": {
             "description": "Task id confirmed by a delegation receipt.",
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TaskId"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "rawInput": true,
@@ -17379,7 +17643,7 @@
         "type": "object",
         "properties": {
           "id": {
-            "$ref": "#/$defs/RequestId"
+            "$ref": "#/$defs/HarnessRequestId"
           },
           "thread": {
             "$ref": "#/$defs/ThreadId"
@@ -17408,11 +17672,10 @@
           "state"
         ]
       },
-      "RequestId": {
-        "description": "A harness request's id.",
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 1
+      "HarnessRequestId": {
+        "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "RequestBody": {
         "description": "What the harness asked for.",
@@ -18374,6 +18637,10 @@
         "description": "A working directory shared by a group of threads.",
         "type": "object",
         "properties": {
+          "id": {
+            "description": "Stable managed id.",
+            "$ref": "#/$defs/ProjectId"
+          },
           "settings": {
             "description": "Project preferences shared by all clients.",
             "$ref": "#/$defs/ProjectSettings"
@@ -18404,12 +18671,18 @@
           }
         },
         "required": [
+          "id",
           "settings",
           "name",
           "path",
           "createdAt",
           "git"
         ]
+      },
+      "ProjectId": {
+        "description": "A project id: `prj_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^prj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "ProjectSettings": {
         "description": "Stored project preferences. Optional defaults inherit from the environment.",
@@ -18628,7 +18901,7 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "string"
+            "$ref": "#/$defs/TaskId"
           },
           "parent": {
             "$ref": "#/$defs/ThreadId"
@@ -18696,10 +18969,6 @@
           "failed",
           "cancelled"
         ]
-      },
-      "TaskId": {
-        "description": "A delegated task's id, allocated by the environment that owns the parent\nthread.",
-        "type": "string"
       },
       "Empty": {
         "description": "Empty successful response or notification params.",

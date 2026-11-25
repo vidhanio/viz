@@ -168,7 +168,7 @@ fn title(s: &Desktop, t: &Theme) -> El {
         t,
     );
     let title = title_text(m.title(id), t);
-    let menu_key = format!("header-thread-{}", id.0);
+    let menu_key = format!("header-thread-{id}");
     let with_menu = |el: El| {
         if m.connected() {
             el.on_secondary_press(move |s: &mut Desktop, at, _| {

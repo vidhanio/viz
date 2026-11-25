@@ -503,14 +503,10 @@ async fn resolve_entity_changes(
                 Some(task) => changes.push(WorkspaceChange::TaskUpsert {
                     task: Box::new(task),
                 }),
-                None => changes.push(WorkspaceChange::TaskRemoved {
-                    task: task_id.clone(),
-                }),
+                None => changes.push(WorkspaceChange::TaskRemoved { task: *task_id }),
             }
         } else {
-            changes.push(WorkspaceChange::TaskRemoved {
-                task: task_id.clone(),
-            });
+            changes.push(WorkspaceChange::TaskRemoved { task: *task_id });
         }
     }
     Ok(changes)

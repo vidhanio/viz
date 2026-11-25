@@ -10,7 +10,7 @@ use viz_client::protocol::{
 
 use crate::model::Transcript;
 
-pub(super) const THREAD: ThreadId = ThreadId(11);
+pub(super) const THREAD: ThreadId = ThreadId::from_u128(11);
 pub(super) const WORKTREE: &str = "/state/worktrees/workbench/viz-trim-export-whitespace";
 
 pub(super) fn list() -> Vec<ThreadSummary> {
@@ -62,9 +62,9 @@ pub(super) fn list() -> Vec<ThreadSummary> {
         (4, "Draft release notes", None, None, Idle),
     ]
     .map(|(id, title, parent, project, status)| ThreadSummary {
-        id: ThreadId(id),
+        id: ThreadId::from_u128(u128::from(id)),
         title: title.into(),
-        parent: parent.map(ThreadId),
+        parent: parent.map(|id: u64| ThreadId::from_u128(u128::from(id))),
         parent_environment: None,
         project: project.map(str::to_owned),
         pull_request: None,
@@ -195,7 +195,7 @@ pub(super) fn transcript(attachments: &[&str]) -> Transcript {
                 ),
             }),
         ],
-        Some(EntryId(1)),
+        Some(EntryId::from_u128(1)),
     )
 }
 
@@ -314,7 +314,7 @@ pub(super) fn preview_thread(
     let entries = (1_u64..)
         .zip(entries)
         .map(|(id, data)| Entry {
-            id: EntryId(id),
+            id: EntryId::from_u128(u128::from(id)),
             full: None,
             data,
         })

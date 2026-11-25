@@ -61,7 +61,7 @@ use self::{
     reconcile::ResourceLeases,
     requests::Requests,
     runs::NewRun,
-    sql::{Conn, Database, exec, row, rows},
+    sql::{Conn, Database, Value, exec, row, rows},
     worker::Workers,
 };
 use crate::{
@@ -203,11 +203,8 @@ impl Workspace {
 
     pub(crate) async fn list_projects(&self) -> Result<Vec<crate::wire::Project>, Error> {
         let rows = self.db.read(|conn| store::project_rows(conn)).await?;
-        let mut projects: Vec<_> = futures_util::future::join_all(
-            rows.into_iter()
-                .map(|row| store::project_at(row.path, row.name, row.created_at, row.settings)),
-        )
-        .await;
+        let mut projects: Vec<_> =
+            futures_util::future::join_all(rows.into_iter().map(store::project_at)).await;
         projects.sort_by_key(|project| {
             (
                 !project.settings.pinned,
@@ -223,7 +220,7 @@ impl Workspace {
             .db
             .read(move |conn| store::project_row(conn, &path))
             .await?;
-        Ok(store::project_at(row.path, row.name, row.created_at, row.settings).await)
+        Ok(store::project_at(row).await)
     }
 
     pub(crate) async fn read_project_opt(
@@ -793,7 +790,11 @@ impl Workspace {
         let previous = row(
             db,
             "SELECT run FROM task_wakes WHERE thread = ?1 AND task = ?2 AND sequence = ?3",
-            [thread.into(), task.into(), source.sequence().into()],
+            [
+                thread.into(),
+                task.into(),
+                Value::wake_sequence(source.sequence()),
+            ],
         )?
         .map(|row| row.opt_id(0))
         .transpose()?;
@@ -809,7 +810,7 @@ impl Workspace {
             Wake::Append(mode) => mode,
         };
         let result = NewEntry::TaskResult {
-            task: task.to_string(),
+            task: *task,
             text: text.clone(),
         };
         let entry = store::append(db, thread, &result)?;
@@ -834,7 +835,7 @@ impl Workspace {
             [
                 thread.into(),
                 task.into(),
-                source.sequence().into(),
+                Value::wake_sequence(source.sequence()),
                 run.into(),
             ],
         )?;

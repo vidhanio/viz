@@ -571,13 +571,13 @@ pub enum WakeSource {
 }
 
 impl WakeSource {
-    /// The durable key of the wake among its task's wakes. Run IDs start at
-    /// one.
+    /// The durable key of the wake among its task's wakes: `None` for the
+    /// result, otherwise the continuation's run.
     #[must_use]
-    pub const fn sequence(self) -> u64 {
+    pub const fn sequence(self) -> Option<RunId> {
         match self {
-            Self::Result => 0,
-            Self::Continuation(run) => run.0,
+            Self::Result => None,
+            Self::Continuation(run) => Some(run),
         }
     }
 }

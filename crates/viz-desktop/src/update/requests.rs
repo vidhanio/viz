@@ -1,7 +1,7 @@
 //! Resolve pending harness requests and advance structured form steps.
 
 use viz_client::protocol::{
-    AnswerRequest, FormValue, RequestAnswer, RequestBody, RequestId, question_fields,
+    AnswerRequest, FormValue, HarnessRequestId, RequestAnswer, RequestBody, question_fields,
 };
 
 use crate::{
@@ -11,15 +11,15 @@ use crate::{
 
 #[derive(Debug)]
 pub enum RequestMsg {
-    Answer(RequestId, RequestAnswer),
-    Finished(RequestId, Result<(), String>),
-    Collapse(RequestId),
-    Back(RequestId),
-    Choose(RequestId, FormValue, bool),
-    Next(RequestId, String),
+    Answer(HarnessRequestId, RequestAnswer),
+    Finished(HarnessRequestId, Result<(), String>),
+    Collapse(HarnessRequestId),
+    Back(HarnessRequestId),
+    Choose(HarnessRequestId, FormValue, bool),
+    Next(HarnessRequestId, String),
 }
 
-fn answer(model: &mut Model, id: RequestId, answer: RequestAnswer) -> Vec<Effect> {
+fn answer(model: &mut Model, id: HarnessRequestId, answer: RequestAnswer) -> Vec<Effect> {
     if !model.connected() || model.requests.sending.contains(&id) {
         return Vec::new();
     }

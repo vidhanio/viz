@@ -9,6 +9,8 @@ pub struct Turn {
     pub run: RunId,
     /// Its prompt, or what stands in for one.
     pub start: EntryId,
+    /// The thread's entry just before `start`, if any.
+    pub previous: Option<EntryId>,
     /// `None` while it runs.
     pub end: Option<EntryId>,
 }
@@ -48,10 +50,9 @@ pub fn cut(
     point: ForkPoint,
     entry_exists: bool,
 ) -> Result<Cut, Rejection> {
-    let before = |entry: EntryId| entry.0.checked_sub(1).filter(|&id| id > 0).map(EntryId);
     let running = turns.iter().find(|turn| turn.end.is_none());
     let through = match point {
-        ForkPoint::Head => running.map_or(last, |turn| before(turn.start)),
+        ForkPoint::Head => running.map_or(last, |turn| turn.previous),
         ForkPoint::Through { entry } => {
             if !entry_exists || last.is_none_or(|last| entry > last) {
                 return Err(Rejection::NoEntry(entry));
@@ -66,10 +67,10 @@ pub fn cut(
             }
         }
         ForkPoint::Before { entry } => {
-            if !turns.iter().any(|turn| turn.start == entry) {
+            let Some(turn) = turns.iter().find(|turn| turn.start == entry) else {
                 return Err(Rejection::NotAPrompt(entry));
-            }
-            before(entry)
+            };
+            turn.previous
         }
     };
     let runs = turns

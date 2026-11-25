@@ -3,8 +3,8 @@
 
 use viz_client::protocol::{
     Body, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit, GitBranch, LiveTurn,
-    PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Task, TaskStatus, ThreadId, ThreadStatus,
-    ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, VizLink, Worktree,
+    PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Task, TaskId, TaskStatus, ThreadId,
+    ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, VizLink, Worktree,
 };
 
 use super::data::{
@@ -30,6 +30,11 @@ pub(super) fn seed_workspace(m: &mut Model) {
         ("Field notes", "/work/field-notes"),
     ]
     .map(|(name, path)| Project {
+        id: viz_client::protocol::ProjectId::from_u128(if path == "/work/workbench" {
+            1
+        } else {
+            2
+        }),
         settings: viz_client::protocol::ProjectSettings::default(),
         name: name.into(),
         path: path.into(),
@@ -183,8 +188,8 @@ pub(super) fn seed_worklog(m: &mut Model) {
             }),
             response("The test caught the last block's ending; I’ll fix that next."),
             EntryData::TaskResult {
-                task: "t-21".into(),
-                text: "Task t-21 (Review line endings) on local thread 21 completed.\n\nCRLF survives the join; only the final newline was missing.".into(),
+                task: TaskId::from_u128(21),
+                text: "Task tsk_00000000 (Review line endings) on local thread 21 completed.\n\nCRLF survives the join; only the final newline was missing.".into(),
             },
             EntryData::Run(RunEnd {
                 usage: None,
@@ -211,14 +216,14 @@ pub(super) fn seed_subagents(m: &mut Model) {
     let cache = m.cache_mut();
     cache.set_threads(list());
     cache.tasks = [
-        (20, "Compare exports", TaskStatus::Running),
+        (20_u64, "Compare exports", TaskStatus::Running),
         (21, "Review line endings", TaskStatus::Completed),
     ]
     .map(|(id, title, status)| Task {
-        id: id.to_string(),
+        id: TaskId::from_u128(u128::from(id)),
         parent: THREAD,
         environment: "local".into(),
-        thread: Some(ThreadId(id)),
+        thread: Some(ThreadId::from_u128(u128::from(id))),
         run: None,
         status,
         reachable: true,
@@ -235,7 +240,7 @@ pub(super) fn seed_subagents(m: &mut Model) {
         preview_tool_entry(ToolCall {
             viz: Some(VizLink {
                 tool: "delegate_task".into(),
-                child: Some(ThreadId(20)),
+                child: Some(ThreadId::from_u128(20)),
                 environment: None,
             }),
             ..preview_tool("spawn-1", "Compare exports", ToolPayload::Other { summary: None }, ToolCallStatus::InProgress)
@@ -243,7 +248,7 @@ pub(super) fn seed_subagents(m: &mut Model) {
         preview_tool_entry(ToolCall {
             viz: Some(VizLink {
                 tool: "delegate_task".into(),
-                child: Some(ThreadId(21)),
+                child: Some(ThreadId::from_u128(21)),
                 environment: None,
             }),
             display_output: Some("CRLF survives the join; only the final newline was missing.\nNo other changes needed.".into()),
@@ -252,7 +257,7 @@ pub(super) fn seed_subagents(m: &mut Model) {
         preview_tool_entry(ToolCall {
             viz: Some(VizLink {
                 tool: "thread_send".into(),
-                child: Some(ThreadId(20)),
+                child: Some(ThreadId::from_u128(20)),
                 environment: None,
             }),
             ..preview_tool("message-1", "Compare exports", ToolPayload::Other { summary: None }, ToolCallStatus::Completed)
@@ -267,10 +272,10 @@ pub(super) fn seed_thread_details_subagents(m: &mut Model) {
     seed_subagents(m);
     let cache = m.cache_mut();
     cache.tasks.push(Task {
-        id: "22".into(),
+        id: TaskId::from_u128(22),
         parent: THREAD,
         environment: "build-box".into(),
-        thread: Some(ThreadId(22)),
+        thread: Some(ThreadId::from_u128(22)),
         run: None,
         status: TaskStatus::Completed,
         reachable: true,
@@ -279,10 +284,10 @@ pub(super) fn seed_thread_details_subagents(m: &mut Model) {
         error: None,
     });
     cache.tasks.push(Task {
-        id: "23".into(),
+        id: TaskId::from_u128(23),
         parent: THREAD,
         environment: "local".into(),
-        thread: Some(ThreadId(23)),
+        thread: Some(ThreadId::from_u128(23)),
         run: None,
         status: TaskStatus::Completed,
         reachable: true,
@@ -308,7 +313,7 @@ pub(super) fn seed_agents(m: &mut Model) {
 pub(super) fn seed_subagent(m: &mut Model) {
     seed_workspace(m);
     m.cache_mut().set_threads(list());
-    select_preview(m, ThreadId(20));
+    select_preview(m, ThreadId::from_u128(20));
     let mut state = thread_state();
     state.status = ThreadStatus::Working;
     state.usage = Some(ContextUsage {
@@ -345,7 +350,7 @@ pub(super) fn seed_subagent(m: &mut Model) {
         None,
     );
     transcript.sync_acp(state.live.as_ref());
-    let open = m.cache_mut().open_thread_mut(ThreadId(20));
+    let open = m.cache_mut().open_thread_mut(ThreadId::from_u128(20));
     open.loading = false;
     open.transcript = transcript;
     open.state = Some(state);
@@ -376,7 +381,7 @@ pub(super) fn seed_checkouts(m: &mut Model) {
                     branch: Some("viz/trim-export-whitespace".into()),
                     main: false,
                     managed: true,
-                    threads: vec![ThreadId(10)],
+                    threads: vec![ThreadId::from_u128(10)],
                 },
             ],
         }),

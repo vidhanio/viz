@@ -6,7 +6,7 @@ use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{GitHubItem, PromptAttachment, ThreadId};
+use crate::{GitHubItem, PromptAttachment, TaskId, ThreadId};
 
 /// Markdown with inline links into an ordered list of typed targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -39,14 +39,20 @@ pub enum PromptRef {
     Thread {
         thread: ThreadId,
     },
+    Task {
+        task: TaskId,
+    },
     Skill {
         name: String,
     },
     Environment {
         name: String,
     },
+    /// A model, optionally pinned to a harness and thinking level.
     Model {
-        name: String,
+        harness: Option<String>,
+        model: String,
+        thinking: Option<String>,
     },
 }
 

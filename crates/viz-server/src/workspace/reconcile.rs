@@ -192,7 +192,7 @@ pub(super) async fn reconcile_startup(
                 .map(|mut row| row.str(0))
                 .collect::<Result<_, _>>()?;
             let live_threads: HashSet<String> = rows(tx, "SELECT id FROM threads", [])?
-                .map(|row| Ok(row.u64(0)?.to_string()))
+                .map(|row| Ok(row.id::<viz_protocol::ThreadId>(0)?.to_string()))
                 .collect::<Result<_, Error>>()?;
             let mut live_paths = HashSet::new();
             for mut row in rows(
@@ -424,7 +424,7 @@ impl Workspace {
             .db
             .read_snapshot(|tx| {
                 let live_threads: HashSet<String> = rows(tx, "SELECT id FROM threads", [])?
-                    .map(|row| Ok(row.u64(0)?.to_string()))
+                    .map(|row| Ok(row.id::<viz_protocol::ThreadId>(0)?.to_string()))
                     .collect::<Result<_, Error>>()?;
                 let mut live_paths = HashSet::new();
                 for mut row in rows(

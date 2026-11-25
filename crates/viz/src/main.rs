@@ -36,9 +36,9 @@ enum Command {
     Status,
     /// Send a message to a thread and print its reply.
     Send {
-        /// Target thread id.
+        /// Target thread id (`thr_…`).
         #[arg(long)]
-        thread: u64,
+        thread: ThreadId,
         /// The message.
         text: Vec<String>,
     },
@@ -59,13 +59,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Config => print_config(cli.config.as_deref(), &client.server),
         Command::Status => status(&endpoint()?).await,
-        Command::Send { thread, text } => {
-            let thread = Some(thread)
-                .filter(|id| *id > 0)
-                .map(ThreadId)
-                .context("--thread must be a positive thread id")?;
-            send(&endpoint()?, thread, text.join(" ")).await
-        }
+        Command::Send { thread, text } => send(&endpoint()?, thread, text.join(" ")).await,
     }
 }
 

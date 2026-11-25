@@ -282,7 +282,9 @@ fn mention_to_choice(entry: &MentionEntry) -> CompletionChoice {
         },
         MentionEntry::Model { value, label } => CompletionChoice::Pill {
             target: PromptRef::Model {
-                name: value.clone(),
+                harness: None,
+                model: value.clone(),
+                thinking: None,
             },
             label: format!("@{label}"),
         },

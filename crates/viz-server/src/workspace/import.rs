@@ -162,14 +162,15 @@ fn persist_turns(
         )?;
         exec(
             tx,
-            "INSERT INTO runs (thread, kind, status, position, prompt, prompt_entry, end_entry, answer)
-            VALUES (?1, 'prompt', 'completed', 0, ?2, ?3, ?4, ?5)",
+            "INSERT INTO runs (id, thread, kind, status, position, prompt, prompt_entry, end_entry, answer)
+            VALUES (?6, ?1, 'prompt', 'completed', 0, ?2, ?3, ?4, ?5)",
             [
                 thread.into(),
                 store::json(&viz_protocol::Prompt::new(turn.prompt))?.into(),
                 prompt.into(),
                 end.into(),
                 turn.answer.into(),
+                viz_protocol::RunId::new().into(),
             ],
         )?;
     }

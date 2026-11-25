@@ -107,7 +107,12 @@ fn card(app: &Desktop, request: &RunRequest, t: &Theme) -> Option<El> {
     )
 }
 
-fn choose(app: &mut Desktop, id: viz_client::protocol::RequestId, option: String, tx: &mut Tx) {
+fn choose(
+    app: &mut Desktop,
+    id: viz_client::protocol::HarnessRequestId,
+    option: String,
+    tx: &mut Tx,
+) {
     app.dispatch(
         Msg::Requests(RequestMsg::Answer(id, RequestAnswer::Permission { option })),
         tx,
