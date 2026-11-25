@@ -1,8 +1,10 @@
 //! Pure command-palette filtering and result-row derivations.
 
+use std::cmp::Reverse;
+
 use viz_client::protocol::{Project, SearchHit, ThreadSummary};
 
-use super::{Model, PaletteChoice, PaletteCommand, thread_title};
+use super::{Model, PaletteChoice, PaletteCommand, filter::FuzzyRanker, thread_title};
 
 const RECENT_LIMIT: usize = 12;
 const CHAT_LIMIT: usize = 24;
@@ -134,56 +136,18 @@ impl PaletteRow<'_> {
     }
 }
 
-/// Case-insensitive multi-word substring filter.
-#[must_use]
-pub fn matches_filter(label: &str, filter: &str) -> bool {
-    if filter.is_empty() {
-        return true;
-    }
-    if label.is_ascii() {
-        filter.split_whitespace().all(|word| {
-            label
-                .as_bytes()
-                .windows(word.len())
-                .any(|part| part.eq_ignore_ascii_case(word.as_bytes()))
-        })
-    } else {
-        let folded = label.to_lowercase();
-        filter.split_whitespace().all(|word| folded.contains(word))
-    }
-}
-
-/// Reward exact and prefix matches ahead of substrings and ordered characters.
-fn rank(label: &str, filter: &str) -> Option<u8> {
-    let label = label.to_lowercase();
-    if filter.is_empty() || label == filter {
-        return Some(0);
-    }
-    if label.starts_with(filter) {
-        return Some(1);
-    }
-    if matches_filter(&label, filter) {
-        return Some(2);
-    }
-    let mut chars = label.chars();
-    filter
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .all(|expected| chars.any(|ch| ch == expected))
-        .then_some(3)
-}
-
 /// Derives all visible palette rows for the current filter and connection.
 pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
     let raw = model.palette.filter.as_str();
     let actions_only = raw.starts_with('>');
     let filter = raw.strip_prefix('>').unwrap_or(raw).trim_start();
+    let mut ranker = FuzzyRanker::new(filter, false);
     let mut commands: Vec<_> = PALETTE_COMMANDS
         .into_iter()
         .filter(|command| command.available(model))
         .filter_map(|command| {
             Some((
-                rank(command.label(model), filter)?,
+                Reverse(ranker.score(command.label(model))?),
                 PaletteRow::Command(command),
             ))
         })
@@ -208,7 +172,7 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                     .unwrap_or_default();
                 let context = format!("{title} {name} {branch} {path}");
                 Some((
-                    rank(title, filter).or_else(|| rank(&context, filter))?,
+                    Reverse(ranker.best([title, context.as_str()])?),
                     PaletteRow::Thread(thread),
                 ))
             })
@@ -218,7 +182,7 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                 PaletteRow::Thread(thread) => thread.updated_at,
                 _ => 0,
             };
-            (*score, std::cmp::Reverse(updated_at))
+            (*score, Reverse(updated_at))
         });
         rows.extend(
             threads
@@ -232,7 +196,7 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
             .enumerate()
             .filter_map(|(index, project)| {
                 Some((
-                    rank(&project.name, filter).or_else(|| rank(&project.path, filter))?,
+                    Reverse(ranker.best([project.name.as_str(), project.path.as_str()])?),
                     PaletteRow::Project(index, project),
                 ))
             })

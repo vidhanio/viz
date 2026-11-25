@@ -8,7 +8,7 @@ use viz_client::protocol::{ConfigOption, OptionChoice};
 
 use super::{
     Catalog, Model, ModelMenuState, ModelRef, PickerScope, RailTab, catalogs, choice_group,
-    model_name, picker_scope, provider_name, status_usable,
+    filter::FuzzyRanker, model_name, picker_scope, provider_name, status_usable,
 };
 
 /// Groups longer than this fold behind "Show more" while browsing.
@@ -252,7 +252,7 @@ fn searched<'a>(
     row: &impl Fn(&Catalog<'a>, &'a OptionChoice) -> ModelRow<'a>,
     items: &mut Vec<ListItem<'a>>,
 ) {
-    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut ranker = FuzzyRanker::new(query, false);
     for catalog in catalogs {
         if locked && !catalog.own {
             continue;
@@ -260,10 +260,10 @@ fn searched<'a>(
         let Some(option) = catalog.model_option() else {
             continue;
         };
-        let matches: Vec<_> = option
+        let mut scored: Vec<_> = option
             .choices
             .iter()
-            .filter(|choice| {
+            .filter_map(|choice| {
                 let group = choice_group(choice).unwrap_or_default();
                 let haystack = format!(
                     "{} {} {group} {} {}",
@@ -271,11 +271,13 @@ fn searched<'a>(
                     provider_name(group),
                     model_name(choice),
                     choice.value
-                )
-                .to_lowercase();
-                words.iter().all(|word| haystack.contains(word.as_str()))
+                );
+                let score = ranker.best([model_name(choice), haystack.as_str()])?;
+                Some((score, choice))
             })
             .collect();
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let matches: Vec<_> = scored.into_iter().map(|(_, choice)| choice).collect();
         if matches.is_empty() {
             continue;
         }

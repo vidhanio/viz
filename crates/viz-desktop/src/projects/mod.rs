@@ -9,7 +9,7 @@ use crate::{
     app::Desktop,
     model::{
         Model,
-        palette::matches_filter,
+        filter::FuzzyRanker,
         projects::{
             Destination, ProjectAction as Action, ProjectPage, ProjectReply, ProjectView as View,
         },
@@ -194,14 +194,20 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
         _ => Vec::new(),
     };
     if !matches!(page.view, View::Folders(_) | View::Repositories) {
-        let filter = page.query.trim().to_lowercase();
-        options.retain(|item| {
-            matches_filter(&item.title, &filter)
-                || item
-                    .subtitle
-                    .as_ref()
-                    .is_some_and(|value| matches_filter(value, &filter))
-        });
+        let mut ranker = FuzzyRanker::new(&page.query, false);
+        let mut scored: Vec<_> = options
+            .into_iter()
+            .filter_map(|item| {
+                let score = ranker.best(
+                    [Some(item.title.as_str()), item.subtitle.as_deref()]
+                        .into_iter()
+                        .flatten(),
+                )?;
+                Some((score, item))
+            })
+            .collect();
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        options = scored.into_iter().map(|(_, item)| item).collect();
     }
     options
 }

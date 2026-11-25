@@ -13,7 +13,7 @@ use viz_client::protocol::{
 use super::{
     Model,
     cache::EnvState,
-    palette::matches_filter,
+    filter::FuzzyRanker,
     sidebar::{ProjectFilter, SHELF_WORKING, effective_shelf},
     timeline::first_non_empty_line,
 };
@@ -246,7 +246,6 @@ fn sort_shelves(outline: &mut SidebarOutline<'_>) {
 #[must_use]
 pub fn project_filter_options(model: &Model, now: i64) -> Vec<ProjectFilterOption<'_>> {
     let cache = model.cache();
-    let query = model.sidebar.filter_query.trim().to_lowercase();
     let known: HashSet<_> = cache.projects().map(|p| p.path.as_str()).collect();
 
     let mut total = 0usize;
@@ -270,26 +269,27 @@ pub fn project_filter_options(model: &Model, now: i64) -> Vec<ProjectFilterOptio
     }
 
     let mut options = Vec::new();
-    if matches_filter("All projects", &query) {
+    let mut ranker = FuzzyRanker::new(&model.sidebar.filter_query, true);
+    if ranker.score("All projects").is_some() {
         options.push(ProjectFilterOption::All { count: total });
     }
-    let mut projects: Vec<&Project> = cache
+    let mut projects: Vec<(u32, &Project)> = cache
         .projects()
         .filter(|p| !p.settings.archived)
-        .filter(|p| matches_filter(&p.name, &query) || matches_filter(&p.path, &query))
+        .filter_map(|p| Some((ranker.best([p.name.as_str(), p.path.as_str()])?, p)))
         .collect();
-    projects.sort_by(|a, b| {
-        b.settings
-            .pinned
-            .cmp(&a.settings.pinned)
+    projects.sort_by(|(a_score, a), (b_score, b)| {
+        b_score
+            .cmp(a_score)
+            .then_with(|| b.settings.pinned.cmp(&a.settings.pinned))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path))
     });
-    for project in projects {
+    for (_, project) in projects {
         let count = by_project.get(project.path.as_str()).copied().unwrap_or(0);
         options.push(ProjectFilterOption::Project { project, count });
     }
-    if matches_filter("No project", &query) {
+    if ranker.score("No project").is_some() {
         options.push(ProjectFilterOption::NoProject { count: no_project });
     }
     options

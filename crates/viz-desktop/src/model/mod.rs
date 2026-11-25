@@ -10,6 +10,7 @@ pub mod chord;
 pub mod completion;
 mod completion_match;
 pub mod composer_state;
+pub mod filter;
 pub mod git;
 pub mod home;
 pub mod model_list;

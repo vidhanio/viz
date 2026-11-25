@@ -1,10 +1,6 @@
 //! Pure `nucleo-matcher` ranking and filtering for the composer's `/`, `@`,
 //! `^`, `&`, `$`, and `#` completion drawers.
 
-use nucleo_matcher::{
-    Config, Matcher, Utf32Str,
-    pattern::{CaseMatching, Normalization, Pattern},
-};
 use viz_client::protocol::{
     CommandSource, ConfigOption, FileSearchMatch, GitHubItem, GitHubItemKind, GitHubPullState,
     OptionKind, OptionValue, TaskStatus, ThreadStatus,
@@ -16,6 +12,7 @@ use super::{
         BuiltinCommand, GitHubEntry, ModelEntry, ModelThinkingChoice, SkillEntry, SkillOrigin,
         SlashEntry, ThreadMentionEntry, ThreadMentionKind, available_commands,
     },
+    filter::FuzzyRanker,
     model_menu::rail_harnesses,
     model_name, option_role, picker_scope, provider_name, thread_title,
 };
@@ -24,49 +21,6 @@ use super::{
 const MAX_THREAD_MENTIONS: usize = 32;
 /// Maximum ranked models rendered in the `^` inline completion list.
 const MAX_MODEL_RESULTS: usize = 40;
-
-/// Local single-pass fuzzy ranker backed by `nucleo-matcher`.
-///
-/// Defers constructing `Matcher` (and its internal DP buffers) until a
-/// non-empty query is actually scored.
-struct FuzzyRanker {
-    matcher: Option<Matcher>,
-    pattern: Pattern,
-    buf: Vec<char>,
-    empty: bool,
-}
-
-impl FuzzyRanker {
-    fn new(query: &str, match_paths: bool) -> Self {
-        let trimmed = query.trim();
-        let empty = trimmed.is_empty();
-        let matcher = (!empty).then(|| {
-            let config = if match_paths {
-                Config::DEFAULT.match_paths()
-            } else {
-                Config::DEFAULT
-            };
-            Matcher::new(config)
-        });
-        Self {
-            matcher,
-            pattern: Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart),
-            buf: Vec::new(),
-            empty,
-        }
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.empty
-    }
-
-    fn score(&mut self, candidate: &str) -> Option<u32> {
-        let matcher = self.matcher.as_mut()?;
-        self.buf.clear();
-        let haystack = Utf32Str::new(candidate, &mut self.buf);
-        self.pattern.score(haystack, matcher)
-    }
-}
 
 /// Ranked `/` slash commands (built-in commands at prompt start + ACP harness
 /// commands + skills exposed as `/skill:<name>`).

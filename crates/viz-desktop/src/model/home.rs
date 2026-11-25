@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 
 use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
-use super::{Model, palette::matches_filter};
+use super::{Model, filter::FuzzyRanker};
 
 /// One selectable option inside the Home hero Project Picker combobox.
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +42,7 @@ impl HomeProjectOption<'_> {
 /// or matching the query.
 #[must_use]
 pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
-    let query = model.composer.home_project.query.trim().to_lowercase();
+    let mut ranker = FuzzyRanker::new(&model.composer.home_project.query, true);
     let cache = model.cache();
     let mut recent_by_project = std::collections::HashMap::<&str, i64>::new();
     for thread in cache.threads() {
@@ -51,36 +51,35 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
             *entry = (*entry).max(thread.updated_at);
         }
     }
-    let mut projects: Vec<&Project> = cache
+    let mut projects: Vec<(u32, &Project)> = cache
         .projects()
         .filter(|project| !project.settings.archived)
-        .filter(|project| {
-            query.is_empty()
-                || matches_filter(&project.name, &query)
-                || matches_filter(&project.path, &query)
+        .filter_map(|project| {
+            let score = ranker.best([project.name.as_str(), project.path.as_str()])?;
+            Some((score, project))
         })
         .collect();
-    projects.sort_by(|a, b| {
+    projects.sort_by(|(a_score, a), (b_score, b)| {
         let a_recent = recent_by_project.get(a.path.as_str()).copied().unwrap_or(0);
         let b_recent = recent_by_project.get(b.path.as_str()).copied().unwrap_or(0);
-        b.settings
-            .pinned
-            .cmp(&a.settings.pinned)
+        b_score
+            .cmp(a_score)
+            .then_with(|| b.settings.pinned.cmp(&a.settings.pinned))
             .then_with(|| Reverse(a_recent).cmp(&Reverse(b_recent)))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path))
     });
     let mut out: Vec<HomeProjectOption<'_>> = projects
         .into_iter()
-        .map(HomeProjectOption::Project)
+        .map(|(_, project)| HomeProjectOption::Project(project))
         .collect();
     let has_project = model
         .selection
         .new_thread
         .as_ref()
         .is_some_and(|draft| draft.project.is_some());
-    if (has_project && query.is_empty())
-        || (!query.is_empty() && matches_filter("No project", &query))
+    if (has_project && ranker.is_empty())
+        || (!ranker.is_empty() && ranker.score("No project").is_some())
     {
         out.push(HomeProjectOption::NoProject);
     }
@@ -90,7 +89,7 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
 /// Filtered branches for the Home Context Strip branch/base-ref picker.
 #[must_use]
 pub fn draft_branch_options<'a>(model: &'a Model, project: &'a Project) -> Vec<&'a GitBranch> {
-    let query = model.composer.draft_branch.query.trim().to_lowercase();
+    let mut ranker = FuzzyRanker::new(&model.composer.draft_branch.query, true);
     let Some(checkouts) = model.checkouts(&project.path) else {
         return Vec::new();
     };
@@ -104,14 +103,18 @@ pub fn draft_branch_options<'a>(model: &'a Model, project: &'a Project) -> Vec<&
         .new_thread
         .as_ref()
         .is_some_and(|draft| draft.remote_base);
-    checkouts
+    let mut branches: Vec<(u32, &GitBranch)> = checkouts
         .branches
         .iter()
-        .filter(|branch| {
-            if is_new_worktree && remote_base && !branch.remote && branch.upstream.is_none() {
-                return true;
-            }
-            query.is_empty() || matches_filter(&branch.name, &query)
+        .filter_map(|branch| {
+            let local_base =
+                is_new_worktree && remote_base && !branch.remote && branch.upstream.is_none();
+            let score = ranker
+                .score(&branch.name)
+                .or_else(|| local_base.then_some(0))?;
+            Some((score, branch))
         })
-        .collect()
+        .collect();
+    branches.sort_by_key(|(score, _)| Reverse(*score));
+    branches.into_iter().map(|(_, branch)| branch).collect()
 }
