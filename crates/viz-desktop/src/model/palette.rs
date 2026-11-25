@@ -54,13 +54,16 @@ impl PaletteCommand {
         }
     }
 
-    /// Single-key command shortcut hint, when bound.
+    /// The chord bound to this command, when there is one.
     #[must_use]
-    pub const fn shortcut(self) -> Option<&'static str> {
+    pub const fn shortcut(self) -> Option<super::chord::Chord> {
+        use super::chord::Chord;
         match self {
-            Self::NewThread => Some("N"),
-            Self::Sidebar => Some("B"),
-            Self::Stop => Some("."),
+            Self::NewThread => Some(Chord::NewThread),
+            Self::Sidebar => Some(Chord::Sidebar),
+            Self::Stop => Some(Chord::Stop),
+            Self::Diff => Some(Chord::Diff),
+            Self::Scratch => Some(Chord::NewThreadWithoutProject),
             _ => None,
         }
     }

@@ -111,8 +111,7 @@ fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> E
     if let PaletteRow::Command(command) = result
         && let Some(shortcut) = command.shortcut()
     {
-        item =
-            item.trailing(rune_kit::Keybind::new(&[ui::COMMAND_KEY, shortcut]).build(&t.overlay));
+        item = item.trailing(ui::keybind(shortcut, t));
     }
     item.build(t)
 }

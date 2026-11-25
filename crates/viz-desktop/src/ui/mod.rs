@@ -60,32 +60,14 @@ pub use self::{
     },
 };
 use crate::{
+    model::chord::Chord,
     theme::{HAIRLINE, ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme},
     update::NavKey,
 };
 
-/// Platform command modifier display label (`⌘` on macOS, `Ctrl` elsewhere).
-pub const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl"
-};
-
-/// The sidebar toggle's shortcut, as its tooltip shows it.
-pub const SIDEBAR_SHORTCUT: &str = if cfg!(target_os = "macos") {
-    "⌘B"
-} else {
-    "Ctrl+B"
-};
-
-/// Formats a command-key shortcut for tooltips (`⌘N` on macOS, `Ctrl+N`
-/// elsewhere).
-pub fn shortcut(key: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("{COMMAND_KEY}{key}")
-    } else {
-        format!("{COMMAND_KEY}+{key}")
-    }
+/// Keycaps for `chord` in an overlay surface.
+pub fn keybind(chord: Chord, t: &Theme) -> El {
+    rune_kit::Keybind::new(&chord.keycaps()).build(&t.overlay)
 }
 
 /// A horizontal hairline across its parent, snapped to whole device pixels.

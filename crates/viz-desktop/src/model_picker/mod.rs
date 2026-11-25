@@ -28,7 +28,8 @@ use rune_kit::{Placement, scrim};
 use crate::{
     app::Desktop,
     model::{
-        MODEL_PICKER, PickerColumn, context_badge, effort_column, picker_list, picker_scope, speed,
+        MODEL_PICKER, PickerColumn, chord::Chord, context_badge, effort_column, picker_list,
+        picker_scope, speed,
     },
     theme::{
         HAIRLINE, ICON_SMALL, MODEL_PICKER_BODY_HEIGHT, MODEL_PICKER_OPTIONS_WIDTH,
@@ -159,7 +160,7 @@ pub fn trigger_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El>
                 .a11y_hidden(),
         );
     }
-    let trigger = ui::with_tooltip(trigger, "Model", Some(&ui::shortcut("/")));
+    let trigger = ui::with_tooltip(trigger, "Model", Some(&Chord::ModelPicker.label()));
     if open {
         popover(s, t, layer);
     }

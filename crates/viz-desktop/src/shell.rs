@@ -11,11 +11,16 @@ use rune_kit::{
 
 use crate::{
     app::Desktop,
+    model::chord::Chord,
     motion,
     theme::{HAIRLINE, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, Theme},
     ui,
     update::{Msg, SidebarMsg},
 };
+
+/// The sidebar toggle's tooltip chord; the toggle borrows it for `'static`.
+static SIDEBAR_CHORD: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| Chord::Sidebar.label());
 
 /// Explicit structural slots composed by the desktop window shell.
 pub struct ShellSlots {
@@ -92,7 +97,7 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
                 .size(Size::Compact.kit())
                 .edge(S12)
                 .gap(S8)
-                .shortcut(ui::SIDEBAR_SHORTCUT)
+                .shortcut(&SIDEBAR_CHORD)
                 .unread(s.model.has_unread()),
         )
         .sidebar_peek(

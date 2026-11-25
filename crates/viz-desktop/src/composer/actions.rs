@@ -6,6 +6,7 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
+    model::chord::Chord,
     motion,
     theme::{HAIRLINE, ICON_MD, RADIUS_PILL, S2, S6, S32, Size, Theme},
     ui,
@@ -134,7 +135,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         return actions.child(stop);
     }
 
-    let queue_hint = format!("Queue message ({}+Enter)", ui::COMMAND_KEY);
+    let queue_hint = format!("Queue message ({})", Chord::Queue.label());
     let queue_btn = rune_kit::IconButton::new(&ui::LIST_PLUS)
         .help(&queue_hint)
         .variant(IconButtonVariant::GhostMuted)
@@ -150,7 +151,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         .key("stop")
         .role("button")
         .label("Stop generating")
-        .help(format!("Stop generating  {}", ui::shortcut(".")))
+        .help(format!("Stop generating  {}", Chord::Stop.label()))
         .size(Size::Compact.height(), Size::Compact.height())
         .center()
         .radius(RADIUS_PILL)
@@ -165,7 +166,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         })
         .child(el().size(9.0, 9.0).radius(2.0).fill(t.danger).a11y_hidden());
 
-    let steer_tip = format!("Steer active turn · {}+Enter to queue", ui::COMMAND_KEY);
+    let steer_tip = format!("Steer active turn · {} to queue", Chord::Queue.label());
     let steer = circle_action(
         "send",
         "Steer active turn",

@@ -8,7 +8,7 @@ use viz_client::protocol::EnvironmentStatus;
 
 use crate::{
     app::Desktop,
-    model::Status,
+    model::{Status, chord::Chord},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S12, Size, Theme},
     ui,
     update::{Msg, SelectionMsg, SidebarMsg},
@@ -282,23 +282,11 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     }
     let close = |s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseInfoMenu));
     let shortcuts = [
-        (
-            "Command palette",
-            rune_kit::Keybind::new(&[ui::COMMAND_KEY, "K"]).build(&t.k),
-        ),
-        (
-            "Toggle sidebar",
-            rune_kit::Keybind::new(&[ui::COMMAND_KEY, "B"]).build(&t.k),
-        ),
-        (
-            "New thread",
-            rune_kit::Keybind::new(&[ui::COMMAND_KEY, "N"]).build(&t.k),
-        ),
-        (
-            "Jump to thread",
-            rune_kit::Keybind::new(&[ui::COMMAND_KEY, "1–9"]).build(&t.k),
-        ),
-        ("Rename thread", rune_kit::Keybind::new(&["F2"]).build(&t.k)),
+        ("Command palette", Chord::Palette),
+        ("Toggle sidebar", Chord::Sidebar),
+        ("New thread", Chord::NewThread),
+        ("Jump to thread", Chord::JumpToThread),
+        ("Rename thread", Chord::Rename),
     ];
     let mut body = col().w(220.0).gap(S8);
     for (label, caps) in shortcuts {
@@ -308,7 +296,7 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
                 .gap(S8)
                 .center_y()
                 .child(text(label).font(t.small).color(t.muted).grow(1.0))
-                .child(caps),
+                .child(ui::keybind(caps, t)),
         );
     }
     body = body.child(ui::rule(t)).child(

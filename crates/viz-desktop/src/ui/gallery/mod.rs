@@ -15,6 +15,7 @@ use self::{
 };
 use crate::{
     app::Desktop,
+    model::chord::Chord,
     motion,
     motion_scene::MotionDemo,
     theme::{CARD_INSET, DIALOG_MAX_WIDTH, HAIRLINE, RADIUS_CARD, S4, S8, S12, S16, Size, Theme},
@@ -281,7 +282,7 @@ fn gallery_popover(viewport: [f32; 2], t: &Theme) -> El {
                 .center_y()
                 .child(text("Anchored popover").font(t.title).color(t.text_strong))
                 .child(rune::spacer())
-                .child(rune_kit::Keybind::new(&[ui::COMMAND_KEY, "K"]).build(&t.k)),
+                .child(ui::keybind(Chord::Palette, t)),
         )
         .child(ui::rule(t))
         .child(

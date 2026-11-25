@@ -7,6 +7,7 @@ use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, State};
 use super::{GalleryState, edit_gallery, gallery_card, with_gallery};
 use crate::{
     app::Desktop,
+    model::chord::Chord,
     theme::{RADIUS_PILL, S6, S8, Size, Theme},
     ui,
 };
@@ -91,7 +92,7 @@ fn button_variants(state: &GalleryState, t: &Theme) -> El {
             Button::new("Ghost")
                 .variant(ButtonVariant::Ghost)
                 .control_size(Size::Compact.kit())
-                .shortcut(ui::shortcut("N"))
+                .shortcut(Chord::NewThread.label())
                 .build(&t.k),
         )
         .child(
@@ -300,7 +301,7 @@ pub(super) fn badges_card(state: &GalleryState, t: &Theme) -> El {
         .w_full()
         .gap(S8)
         .center_y()
-        .child(rune_kit::Keybind::new(&[ui::COMMAND_KEY, "K"]).build(&t.k))
+        .child(ui::keybind(Chord::Palette, t))
         .child(rune_kit::Keybind::new(&["Shift", "↵"]).build(&t.k))
         .child(ui::with_tooltip(
             rune_kit::Keybind::new(&["Esc"]).build(&t.k),

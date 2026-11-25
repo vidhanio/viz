@@ -19,7 +19,7 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
-    model::{DropZone, ProjectFilter, SidebarOutline},
+    model::{DropZone, ProjectFilter, SidebarOutline, chord::Chord},
     motion,
     theme::{
         HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT,
@@ -84,7 +84,7 @@ pub fn new_thread_button(s: &Desktop, size: Size, t: &Theme) -> El {
         .help("New thread")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(size.kit())
-        .shortcut(ui::shortcut("N"))
+        .shortcut(Chord::NewThread.label())
         .disabled(!m.connected() || m.selection.new_thread.is_some())
         .on_press_tx(|s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(SidebarMsg::NewThread), tx))
         .build(&t.k)
@@ -195,7 +195,7 @@ fn search_trigger(t: &Theme) -> El {
                     .a11y_hidden(),
             ),
         "Search",
-        Some(&ui::shortcut("K")),
+        Some(&Chord::Palette.label()),
     )
 }
 

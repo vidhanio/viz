@@ -5,7 +5,7 @@
 //!   combobox (`home/project_picker.rs`).
 //! - **State B (Project selected)**: `"What should we build in <project>?"`
 //!   (wide single line, stacked narrow fallback) + `"or start without a
-//!   project"` sub-row (`Ctrl+Alt+N` / `Cmd+Option+N`).
+//!   project"` sub-row ([`Chord::NewThreadWithoutProject`]).
 //! - **State C (Zero projects configured)**: `"What should we work on?"`, `"Add
 //!   a project, or start without one."`, primary `"Add project"` + outline
 //!   `"Start without a project"`.
@@ -21,7 +21,7 @@ use viz_client::protocol::Project;
 use crate::{
     app::Desktop,
     composer,
-    model::Model,
+    model::{Model, chord::Chord},
     motion,
     theme::{
         CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, HAIRLINE, ICON_MD, RADIUS_SM, S2, S4, S6, S8,
@@ -191,17 +191,13 @@ fn state_b_hero(
         project_picker::popover(s, t, layer);
     }
 
-    let without_shortcut = if cfg!(target_os = "macos") {
-        "⌘⌥N"
-    } else {
-        "Ctrl+Alt+N"
-    };
+    let without_shortcut = Chord::NewThreadWithoutProject.label();
     let without = row()
         .key("start-without-project")
         .role("button")
         .label("or start without a project")
         .help(format!("Start without a project ({without_shortcut})"))
-        .shortcut_hint(without_shortcut)
+        .shortcut_hint(&without_shortcut)
         .focusable(true)
         .focus_ring(HAIRLINE, S2, t.accent)
         .hover_group()

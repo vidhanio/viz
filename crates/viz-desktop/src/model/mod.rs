@@ -6,6 +6,7 @@
 
 pub mod async_slot;
 pub mod cache;
+pub mod chord;
 pub mod completion;
 mod completion_match;
 pub mod composer_state;
