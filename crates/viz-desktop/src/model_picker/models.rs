@@ -220,33 +220,20 @@ fn fold(key: &str, expanded: bool, hidden: usize, t: &Theme) -> El {
     } else {
         format!("Show more ({hidden})")
     };
-    row()
+    let base = row()
         .key(format!("model-fold-{key}"))
-        .role("button")
-        .label(&label)
-        .expanded(expanded)
-        .focusable(false)
-        .preserve_focus_on_press(true)
         .w_full()
         .h(S28)
         .px(S8)
         .gap(S6)
         .center_y()
-        .radius(RADIUS_CONTROL)
-        .hover(t.hover_wash)
-        .hover_group()
+        .radius(RADIUS_CONTROL);
+    ui::disclosure(base, expanded, t)
+        .label(&label)
+        .focusable(false)
+        .preserve_focus_on_press(true)
         .on_press_tx(send(ModelPickerMsg::ToggleFold(key.to_owned())))
-        .child(
-            crate::motion::chevron(
-                &ui::CHEVRON,
-                ICON_SMALL,
-                expanded,
-                std::f32::consts::FRAC_PI_2,
-            )
-            .color(t.muted)
-            .group_color(t.text)
-            .a11y_hidden(),
-        )
+        .child(ui::disclosure_chevron(expanded, ICON_SMALL, t))
         .child(
             text(label)
                 .font(t.small)

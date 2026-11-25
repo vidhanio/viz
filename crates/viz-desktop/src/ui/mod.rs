@@ -60,7 +60,7 @@ pub use self::{
     },
 };
 use crate::{
-    theme::{ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme},
+    theme::{HAIRLINE, ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme},
     update::NavKey,
 };
 
@@ -128,6 +128,27 @@ pub fn radar(size: f32, color: Color, t: &Theme) -> El {
 /// Accent circular spinner at [`ICON_SMALL`] size.
 pub fn spinner(t: &Theme) -> El {
     radar(ICON_SMALL, t.accent, t)
+}
+
+/// Makes `row` an expand/collapse control: button role, `expanded` state,
+/// hover wash and group, and a keyboard focus ring. Callers add the
+/// [`disclosure_chevron`], layout, and press handler.
+pub fn disclosure(row: El, open: bool, t: &Theme) -> El {
+    row.role("button")
+        .expanded(open)
+        .hover(t.hover_wash)
+        .hover_group()
+        .focusable(true)
+        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+}
+
+/// The right-pointing chevron of a [`disclosure`] that turns down when open.
+pub fn disclosure_chevron(open: bool, size: f32, t: &Theme) -> El {
+    crate::motion::chevron(&CHEVRON, size, open, std::f32::consts::FRAC_PI_2)
+        .key("chevron")
+        .color(t.faint)
+        .group_color(t.text)
+        .a11y_hidden()
 }
 
 /// Decodes shared list-navigation keys (`Up`/`Down`, `Ctrl+N`/`Ctrl+P`,

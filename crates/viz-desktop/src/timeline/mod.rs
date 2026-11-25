@@ -45,6 +45,24 @@ use crate::{
     update::{Msg, TimelineMsg},
 };
 
+/// Press handler toggling timeline fold `key`, keeping `anchor` steady.
+fn toggle_fold(
+    key: String,
+    default_open: bool,
+    anchor: Option<String>,
+) -> impl Fn(&mut Desktop, &mut Tx) + 'static {
+    move |s: &mut Desktop, tx: &mut Tx| {
+        s.dispatch(
+            Msg::Timeline(TimelineMsg::ToggleFold {
+                key: key.clone(),
+                default_open,
+                anchor: anchor.clone(),
+            }),
+            tx,
+        );
+    }
+}
+
 /// Constrains a direct child of the timeline's flat growth stack to the
 /// centered reading lane width.
 pub fn lane(child: El) -> El {

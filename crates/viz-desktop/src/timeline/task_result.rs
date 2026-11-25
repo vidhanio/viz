@@ -1,8 +1,6 @@
 //! Delegated task outcome delivery cards (`TaskResult`) with expandable
 //! Markdown detail and drill-down link to the child thread.
 
-use std::f32::consts::FRAC_PI_2;
-
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, Markdown};
 
@@ -116,30 +114,9 @@ fn task_result_heading(
         );
 
     if has_detail {
-        heading = heading
-            .role("button")
-            .expanded(open)
-            .hover(t.hover_wash)
-            .hover_group()
-            .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::ToggleFold {
-                        key: fold_key.clone(),
-                        default_open: false,
-                        anchor: Some(header_key.clone()),
-                    }),
-                    tx,
-                );
-            })
-            .child(
-                motion::chevron(&ui::CHEVRON, ICON_SMALL, open, FRAC_PI_2)
-                    .key("chevron")
-                    .color(t.faint)
-                    .group_color(t.text)
-                    .a11y_hidden(),
-            );
+        heading = ui::disclosure(heading, open, t)
+            .on_press_tx(super::toggle_fold(fold_key, false, Some(header_key)))
+            .child(ui::disclosure_chevron(open, ICON_SMALL, t));
     }
 
     if let Some((child, environment)) = task

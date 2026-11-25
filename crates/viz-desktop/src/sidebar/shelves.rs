@@ -1,8 +1,6 @@
 //! Unified triage shelf stack (Drafts, Pinned, Working, Active, Snoozed) and
 //! bottom-anchored Settled drawer.
 
-use std::f32::consts::FRAC_PI_2;
-
 use rune::{El, Icon, ScrollFade, ScrollSpec, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle};
 use viz_client::protocol::Shelf;
@@ -12,7 +10,7 @@ use crate::{
     app::Desktop,
     model::{DragShelf, DropZone, SHELF_SETTLED, SHELF_SNOOZED, SHELF_WORKING, SidebarOutline},
     motion,
-    theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S8, S10, S12, Theme},
+    theme::{ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S8, S10, S12, Theme},
     ui,
     update::{Msg, SidebarMsg},
 };
@@ -332,22 +330,17 @@ fn collapsible_shelf_header(
     height: f32,
     t: &Theme,
 ) -> El {
-    let mut header = row()
+    let base = row()
         .key(header_key)
-        .role("button")
-        .label(format!("{label} ({count})"))
-        .expanded(open)
         .w_full()
         .h(height)
         .px(S8)
         .gap(S6)
         .center_y()
-        .radius(RADIUS_SM)
-        .hover_group()
-        .hover(t.hover_wash)
+        .radius(RADIUS_SM);
+    let mut header = ui::disclosure(base, open, t)
+        .label(format!("{label} ({count})"))
         .press(t.pressed_wash)
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .on_press_tx(move |s: &mut Desktop, tx| {
             motion::toggle_anchored(header_key, tx);
             s.dispatch(Msg::Sidebar(SidebarMsg::ToggleShelf(shelf_key)), tx);
@@ -365,12 +358,7 @@ fn collapsible_shelf_header(
         )
         .child(rune::spacer())
         .child(shelf_count(format!("{header_key}-count"), count, t))
-        .child(
-            motion::chevron(&ui::CHEVRON, ICON_SMALL, open, FRAC_PI_2)
-                .color(t.faint)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+        .child(ui::disclosure_chevron(open, ICON_SMALL, t))
 }
 
 fn shelf_divider(key: &'static str, t: &Theme) -> El {

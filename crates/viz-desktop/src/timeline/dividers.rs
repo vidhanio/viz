@@ -2,8 +2,6 @@
 //! omitted entry chunk loader), non-text media cards, and inline turn error
 //! banners.
 
-use std::f32::consts::FRAC_PI_2;
-
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::ButtonVariant;
 use viz_client::protocol::{CompactionStatus, ContentKind, ForkSource};
@@ -169,31 +167,10 @@ fn compaction_pill(
         pill = pill.help(err.to_owned());
     }
     if has_summary {
-        pill = pill
-            .role("button")
+        pill = ui::disclosure(pill, open, t)
             .label(label)
-            .expanded(open)
-            .hover(t.hover_wash)
-            .hover_group()
-            .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::ToggleFold {
-                        key: fold_key.clone(),
-                        default_open: false,
-                        anchor: None,
-                    }),
-                    tx,
-                );
-            })
-            .child(
-                motion::chevron(&ui::CHEVRON, ICON_SMALL, open, FRAC_PI_2)
-                    .key("chevron")
-                    .color(t.faint)
-                    .group_color(t.text)
-                    .a11y_hidden(),
-            );
+            .on_press_tx(super::toggle_fold(fold_key, false, None))
+            .child(ui::disclosure_chevron(open, ICON_SMALL, t));
     }
     pill
 }

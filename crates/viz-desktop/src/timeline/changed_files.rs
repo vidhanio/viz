@@ -2,15 +2,12 @@
 //! (`rune-kit::FileTree`), file icons, per-file `+N -M` diff stats,
 //! expand/collapse-all, and `"Open diff"` actions.
 
-use std::f32::consts::FRAC_PI_2;
-
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{FileNode, FileTree, TreeModel, file_icon};
 
 use crate::{
     app::Desktop,
     model::{ChangedFile, TurnView},
-    motion,
     theme::{
         CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S6, S8, S12, S14,
         S24, Theme,
@@ -198,11 +195,8 @@ fn folder_row(
 ) -> El {
     let row_key = format!("{fold_key}-row");
     let anchor = row_key.clone();
-    row()
+    let base = row()
         .key(row_key)
-        .role("button")
-        .label(format!("Folder {}", node.name))
-        .expanded(open)
         .w_full()
         .min_h(S24)
         .pl(indent)
@@ -210,28 +204,11 @@ fn folder_row(
         .py(S2)
         .gap(S6)
         .center_y()
-        .radius(RADIUS_SM)
-        .hover(t.hover_wash)
-        .hover_group()
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::ToggleFold {
-                    key: fold_key.clone(),
-                    default_open: true,
-                    anchor: Some(anchor.clone()),
-                }),
-                tx,
-            );
-        })
-        .child(
-            motion::chevron(&ui::CHEVRON, ICON_SMALL, open, FRAC_PI_2)
-                .key("chevron")
-                .color(t.faint)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+        .radius(RADIUS_SM);
+    ui::disclosure(base, open, t)
+        .label(format!("Folder {}", node.name))
+        .on_press_tx(super::toggle_fold(fold_key, true, Some(anchor)))
+        .child(ui::disclosure_chevron(open, ICON_SMALL, t))
         .child(
             icon(if open { &ui::FOLDER_OPEN } else { &ui::FOLDER }, ICON_MD)
                 .color(t.muted)

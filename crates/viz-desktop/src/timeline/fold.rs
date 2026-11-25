@@ -1,9 +1,7 @@
 //! Live Working header and Completed Turn Fold (`"Worked for 5s >"`), driven
 //! by zero-bounce critically-damped springs from [`crate::motion`].
 
-use std::f32::consts::FRAC_PI_2;
-
-use rune::{El, Tx, col, el, row, text};
+use rune::{El, col, el, row, text};
 
 use super::lane;
 use crate::{
@@ -12,9 +10,8 @@ use crate::{
         Item, ToolStatus, TurnView, format_clock_hm, format_turn_duration, work_group_summary,
     },
     motion,
-    theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, Theme},
+    theme::{ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, Theme},
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Whether a work-log entry is still actively streaming or running.
@@ -104,32 +101,18 @@ pub fn live_earlier_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let header_key = format!("{fold_key}-head");
     let toggle_key = fold_key.clone();
     let anchor = header_key.clone();
-    let trigger = row()
+    let base = row()
         .key(header_key)
-        .role("button")
-        .label(summary.clone())
-        .expanded(open)
         .w_full()
         .min_h(crate::theme::S24)
         .px(S4)
         .py(S2)
         .gap(S6)
         .center_y()
-        .radius(RADIUS_SM)
-        .hover(t.hover_wash)
-        .hover_group()
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::ToggleFold {
-                    key: toggle_key.clone(),
-                    default_open: false,
-                    anchor: Some(anchor.clone()),
-                }),
-                tx,
-            );
-        })
+        .radius(RADIUS_SM);
+    let trigger = ui::disclosure(base, open, t)
+        .label(summary.clone())
+        .on_press_tx(super::toggle_fold(toggle_key, false, Some(anchor)))
         .child(
             text(summary)
                 .font(t.small)
@@ -139,13 +122,7 @@ pub fn live_earlier_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
                 .shrink()
                 .min_w(0.0),
         )
-        .child(
-            motion::chevron(&ui::CHEVRON, ICON_SMALL, open, FRAC_PI_2)
-                .key("chevron")
-                .color(t.faint)
-                .group_color(t.text)
-                .a11y_hidden(),
-        );
+        .child(ui::disclosure_chevron(open, ICON_SMALL, t));
 
     lane(col().key(fold_key).w_full().pb(S2).child(trigger))
 }
@@ -170,31 +147,19 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
     let toggle_key = fold_key.clone();
     let anchor = header_key.clone();
 
-    let mut header = row()
+    let base = row()
         .key(header_key)
-        .role("button")
-        .label(label.clone())
-        .expanded(open)
         .w_full()
         .px(S4)
         .pt(S4)
         .pb(S8)
         .gap(S6)
         .center_y()
-        .radius(RADIUS_SM)
-        .hover_group()
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::ToggleFold {
-                    key: toggle_key.clone(),
-                    default_open,
-                    anchor: Some(anchor.clone()),
-                }),
-                tx,
-            );
-        })
+        .radius(RADIUS_SM);
+    let mut header = ui::disclosure(base, open, t)
+        .hover(rune::Color::TRANSPARENT)
+        .label(label.clone())
+        .on_press_tx(super::toggle_fold(toggle_key, default_open, Some(anchor)))
         .child(
             text(label)
                 .font(t.ui)
@@ -203,13 +168,7 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
                 .truncate()
                 .shrink(),
         )
-        .child(
-            motion::chevron(&ui::CHEVRON, ICON_MD, open, FRAC_PI_2)
-                .key("chevron")
-                .color(t.faint)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+        .child(ui::disclosure_chevron(open, ICON_MD, t))
         .child(el().grow(1.0).min_w(0.0).a11y_hidden());
 
     if failures > 0 {

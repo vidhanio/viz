@@ -2,8 +2,6 @@
 //! with Lucide icons, bounded scroll, and expandable
 //! inspectors.
 
-use std::f32::consts::FRAC_PI_2;
-
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::ProgressCircle;
 
@@ -374,30 +372,10 @@ fn make_foldable(
     open: bool,
     t: &Theme,
 ) -> El {
-    head.role("button")
+    ui::disclosure(head, open, t)
         .label(label)
-        .expanded(open)
-        .hover(t.hover_wash)
-        .hover_group()
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::ToggleFold {
-                    key: toggle_key.clone(),
-                    default_open: false,
-                    anchor: Some(anchor.clone()),
-                }),
-                tx,
-            );
-        })
-        .child(
-            motion::chevron(&ui::CHEVRON, ICON_SMALL, open, FRAC_PI_2)
-                .key("chevron")
-                .color(t.faint)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+        .on_press_tx(super::toggle_fold(toggle_key, false, Some(anchor)))
+        .child(ui::disclosure_chevron(open, ICON_SMALL, t))
 }
 
 /// Fixed `24×24pt` centered leading icon slot for work-log rows.
