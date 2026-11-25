@@ -11,11 +11,18 @@ use toasty_driver_sqlite::{Sqlite, Synchronous};
 use super::{BUSY_TIMEOUT, READ_POOL_SIZE};
 use crate::workspace::drafts::StoredDraft;
 
-const MIGRATIONS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
-    19,
-    "0019_baseline",
-    include_str!("../../../migrations/0019_baseline.sql"),
-)]);
+const MIGRATIONS: MigrationSet = MigrationSet::new(&[
+    MigrationFile::new(
+        19,
+        "0019_baseline",
+        include_str!("../../../migrations/0019_baseline.sql"),
+    ),
+    MigrationFile::new(
+        20,
+        "0020_entry_metadata",
+        include_str!("../../../migrations/0020_entry_metadata.sql"),
+    ),
+]);
 
 pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
     let driver = Sqlite::open(path)

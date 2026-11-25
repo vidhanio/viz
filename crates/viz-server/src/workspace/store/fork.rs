@@ -7,7 +7,7 @@ use viz_protocol::{EntryId, Prompt, RunId, ThreadId};
 
 use super::{
     super::sql::{Conn, exec, row, rows},
-    from_json, json,
+    from_json, tool_storage, transcript,
 };
 use crate::{error::Error, wire::NewEntry};
 
@@ -95,18 +95,13 @@ pub(in crate::workspace) fn copy_history(
         "SELECT id, data FROM entries WHERE thread = ?1 AND id <= ?2 ORDER BY id",
         [source.into(), through.into()],
     )? {
-        let mut data = entry.str(1)?;
-        if let NewEntry::ToolUpdate { entry, record } = from_json(&data)? {
-            let entry = copies.get(&entry).copied().unwrap_or(entry);
-            data = json(&NewEntry::ToolUpdate { entry, record })?;
+        let mut data = tool_storage::decode(&entry.str(1)?)?;
+        if let NewEntry::ToolUpdate { entry, .. } = &mut data
+            && let Some(copy) = copies.get(entry)
+        {
+            *entry = *copy;
         }
-        let copy = row(
-            db,
-            "INSERT INTO entries (id, thread, data) VALUES (?1, ?2, ?3) RETURNING id",
-            [EntryId::new().into(), fork.into(), data.into()],
-        )?
-        .expect("entry INSERT RETURNING yielded one row")
-        .id::<EntryId>(0)?;
+        let (copy, _) = transcript::insert(db, fork, &data, None)?;
         let original = entry.id(0)?;
         copies.insert(original, copy);
         last = Some(original);

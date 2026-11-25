@@ -28,7 +28,7 @@ pub(in crate::workspace) fn publish(
             let previous = row(
                 db,
                 "SELECT id, data, rowid FROM entries WHERE thread = ?1 AND tool_session = ?2
-                 AND json_extract(data, '$.data.body.data.id') = ?3 ORDER BY id DESC LIMIT 1",
+                 AND tool_call = ?3 ORDER BY id DESC LIMIT 1",
                 [thread.into(), session.into(), report.id.as_str().into()],
             )?
             .map(|row| Ok::<_, Error>((row.i64(2)?, decode_raw_entry(row)?)))
@@ -83,18 +83,7 @@ pub(in crate::workspace) fn publish(
             }
         }
     };
-    let id = append(db, thread, &entry)?;
-    if let NewEntry::Transcript(TranscriptEntry {
-        body: Body::Tool(_),
-        ..
-    }) = entry
-    {
-        exec(
-            db,
-            "UPDATE entries SET tool_session = ?2 WHERE id = ?1",
-            [id.into(), session.into()],
-        )?;
-    }
+    append_indexed(db, thread, &entry, Some(session))?;
     Ok(patch)
 }
 
@@ -103,14 +92,58 @@ pub(in crate::workspace) fn append(
     thread: ThreadId,
     data: &NewEntry,
 ) -> Result<EntryId, Error> {
+    append_indexed(db, thread, data, None)
+}
+
+/// Inserts the entry and records the fields used to find it in the transcript.
+pub(super) fn insert(
+    db: &Conn,
+    thread: ThreadId,
+    data: &NewEntry,
+    session: Option<&str>,
+) -> Result<(EntryId, i64), Error> {
+    let kind = match data {
+        NewEntry::Prompt { .. } => "prompt",
+        NewEntry::Transcript(_) => "transcript",
+        NewEntry::ToolUpdate { .. } => "tool_update",
+        NewEntry::Run(_) => "run",
+        NewEntry::Continued => "continued",
+        NewEntry::Resumed => "resumed",
+        NewEntry::TaskResult { .. } => "task_result",
+    };
+    let tool = match data {
+        NewEntry::Transcript(TranscriptEntry {
+            body: Body::Tool(call),
+            ..
+        }) => Some(call.id.as_str()),
+        _ => None,
+    };
     let id = EntryId::new();
     let rowid = row(
         db,
-        "INSERT INTO entries (id, thread, data) VALUES (?1, ?2, ?3) RETURNING rowid",
-        [id.into(), thread.into(), json(data)?.into()],
+        "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING rowid",
+        [
+            id.into(),
+            thread.into(),
+            json(data)?.into(),
+            kind.into(),
+            session.filter(|_| tool.is_some()).into(),
+            tool.into(),
+        ],
     )?
     .expect("entry INSERT RETURNING yielded one row")
     .i64(0)?;
+    Ok((id, rowid))
+}
+
+fn append_indexed(
+    db: &Conn,
+    thread: ThreadId,
+    data: &NewEntry,
+    session: Option<&str>,
+) -> Result<EntryId, Error> {
+    let (id, rowid) = insert(db, thread, data, session)?;
     let text = match data {
         NewEntry::Prompt { prompt, .. } => &prompt.text,
         NewEntry::TaskResult { text, .. } => text,
@@ -206,7 +239,7 @@ fn page_backward(
         rows(
             db,
             "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
-             WHERE thread = ?1 AND id < ?2 AND json_extract(data, '$.kind') != 'tool_update'
+             WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
              ORDER BY id DESC LIMIT ?3",
             [thread.into(), before.into(), (limit + 1).into()],
         )?
@@ -216,7 +249,7 @@ fn page_backward(
         rows(
             db,
             "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
-             WHERE thread = ?1 AND json_extract(data, '$.kind') != 'tool_update'
+             WHERE thread = ?1 AND kind != 'tool_update'
              ORDER BY id DESC LIMIT ?2",
             [thread.into(), (limit + 1).into()],
         )?
@@ -276,7 +309,7 @@ fn page_forward(
     let fetched = rows(
         db,
         "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
-         WHERE thread = ?1 AND id > ?2 AND json_extract(data, '$.kind') != 'tool_update'
+         WHERE thread = ?1 AND id > ?2 AND kind != 'tool_update'
          ORDER BY id ASC LIMIT ?3",
         [thread.into(), after.into(), (limit + 1).into()],
     )?
@@ -326,7 +359,7 @@ fn page_around(
     let turn_start = row(
         db,
         "SELECT id FROM entries
-         WHERE thread = ?1 AND id <= ?2 AND json_extract(data, '$.kind') IN ('prompt', 'continued')
+         WHERE thread = ?1 AND id <= ?2 AND kind IN ('prompt', 'continued')
          ORDER BY id DESC LIMIT 1",
         [thread.into(), target.into()],
     )?
@@ -338,7 +371,7 @@ fn page_around(
     let back_fetched = rows(
         db,
         "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
-         WHERE thread = ?1 AND id < ?2 AND json_extract(data, '$.kind') != 'tool_update'
+         WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
          ORDER BY id DESC LIMIT ?3",
         [thread.into(), target.into(), (half_limit + 1).into()],
     )?
@@ -377,7 +410,7 @@ fn page_around(
     let fwd_fetched = rows(
         db,
         "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
-         WHERE thread = ?1 AND id >= ?2 AND json_extract(data, '$.kind') != 'tool_update'
+         WHERE thread = ?1 AND id >= ?2 AND kind != 'tool_update'
          ORDER BY id ASC LIMIT ?3",
         [thread.into(), target.into(), (fwd_limit + 1).into()],
     )?
@@ -431,7 +464,7 @@ fn has_visible_before(db: &Conn, thread: ThreadId, id: EntryId) -> Result<bool, 
     Ok(row(
         db,
         "SELECT 1 FROM entries
-         WHERE thread = ?1 AND id < ?2 AND json_extract(data, '$.kind') != 'tool_update'
+         WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
          LIMIT 1",
         [thread.into(), id.into()],
     )?
@@ -442,7 +475,7 @@ fn has_visible_after(db: &Conn, thread: ThreadId, id: EntryId) -> Result<bool, E
     Ok(row(
         db,
         "SELECT 1 FROM entries
-         WHERE thread = ?1 AND id > ?2 AND json_extract(data, '$.kind') != 'tool_update'
+         WHERE thread = ?1 AND id > ?2 AND kind != 'tool_update'
          LIMIT 1",
         [thread.into(), id.into()],
     )?
