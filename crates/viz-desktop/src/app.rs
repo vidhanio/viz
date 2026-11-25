@@ -237,6 +237,7 @@ impl Desktop {
         crate::git::diff_panel::sync(self);
         crate::requests::sync(self);
         self.decode_draft_attachments();
+        crate::timeline::sync_rows(self);
         if let Some(tx) = tx.as_deref_mut() {
             let title = self.model.window_title();
             if self.last_window_title != Some(title) {
@@ -324,6 +325,7 @@ impl Desktop {
             .diff_pane
             .set_width(self.model.panels.diff.width);
         self.widgets.diff_pane.set_open(self.model.panels.diff.open);
+        crate::timeline::sync_rows(self);
     }
 
     /// Returns the decoded image handle for `project` in the active

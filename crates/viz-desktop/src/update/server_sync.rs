@@ -277,7 +277,7 @@ pub(super) fn apply_history_loaded(
         }
         EntryAnchor::Around { entry } => {
             let transcript = Transcript::from_entries(&page.entries, page.before);
-            if let Some(target) = crate::timeline::message_row(&transcript, entry) {
+            if let Some(target) = crate::model::message_row(&transcript, entry) {
                 open.history = Some(crate::model::HistoryWindow {
                     transcript,
                     after: page.after,

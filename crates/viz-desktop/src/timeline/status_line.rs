@@ -20,6 +20,38 @@ const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
+/// Fast pure check matching [`timeline_status`] without building any elements.
+#[must_use]
+pub fn has_timeline_status(m: &crate::model::Model) -> bool {
+    let Some(selected) = m.selection.selected else {
+        return false;
+    };
+    if !matches!(m.connection.status, Status::Connected { .. }) {
+        return true;
+    }
+    if m.summary(selected).is_some_and(|summary| {
+        matches!(
+            summary.shelf,
+            Shelf::Snoozed | Shelf::Settled | Shelf::Archived
+        ) || summary.lifecycle.snoozed_until.is_some()
+    }) {
+        return true;
+    }
+    if m.tasks().iter().any(|task| {
+        task.parent == selected && matches!(task.status, TaskStatus::Running | TaskStatus::Queued)
+    }) {
+        return true;
+    }
+    crate::model::requests::pending(m).next().is_none()
+        && m.cache().threads().any(|thread| {
+            thread.parent == Some(selected)
+                && matches!(
+                    thread.attention,
+                    Some(Attention::Approval | Attention::Question)
+                )
+        })
+}
+
 /// Renders the stack of active bottom-of-chat status lines for the currently
 /// selected thread, or `None` when nothing needs attention or lifecycle chrome.
 pub fn timeline_status(s: &Desktop, t: &Theme) -> Option<El> {

@@ -22,7 +22,7 @@ mod task_result;
 mod user_row;
 mod work_log;
 
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle};
@@ -33,7 +33,8 @@ use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
     app::{Desktop, motion_switch},
     model::{
-        Item, ToolStatus, Transcript, TurnSpec, TurnView, project_turn, turn_items, turn_specs,
+        Item, ToolStatus, TurnSpec, TurnView, answer_key, item_row_key, project_turn, turn_items,
+        turn_specs,
     },
     motion,
     theme::{
@@ -66,11 +67,17 @@ struct RowRevision {
     has_status: bool,
 }
 
-/// Indexed timeline rows use stable keys so Rune can anchor the viewport on
-/// prepend and glide disclosures directly inside the single growth stack.
+/// Indexed timeline rows kept in sync after every dispatch so Rune can anchor
+/// the viewport on prepend and glide disclosures directly inside the single
+/// growth stack without view-time interior mutability.
 #[derive(Default)]
-pub struct TimelineRows(RefCell<Option<(RowRevision, Rc<RowIndex>)>>);
+pub struct TimelineRows {
+    rev: Option<RowRevision>,
+    version: u64,
+    index: RowIndex,
+}
 
+#[derive(Default)]
 struct RowIndex {
     turns: Vec<TurnSpec>,
     rows: Vec<RowSpec>,
@@ -383,116 +390,47 @@ fn push_work_entry(
     }
 }
 
-fn item_row_key(item: &Item) -> String {
-    match item {
-        Item::User(_) => format!("{}-row", item.key()),
-        Item::Continued { key } => format!("turn-{key}-continued"),
-        _ => item.key().to_owned(),
-    }
-}
-
-fn answer_key(turn: &TurnSpec) -> String {
-    format!("{}-answer", turn.key)
-}
-
-/// Search result destination and disclosures required to reveal it.
-pub struct MessageTarget {
-    pub selector: String,
-    pub folds: [Option<String>; 3],
-}
-
-/// Resolves a search result to its virtual row and optional child.
-pub fn message_row(
-    transcript: &Transcript,
-    entry: viz_client::protocol::EntryId,
-) -> Option<MessageTarget> {
-    let key = transcript.message_row(entry)?;
-    turn_specs(transcript).into_iter().find_map(|turn| {
-        turn_items(transcript, turn.start, turn.end).find_map(|(item, _)| {
-            if key != item.key() && key.strip_suffix("-row") != Some(item.key()) {
-                return None;
-            }
-            let mut folds = [None, None, None];
-            let selector = match item {
-                Item::User(_) | Item::TaskResult(_) => item_row_key(item),
-                Item::Compaction(_) => {
-                    folds[0] = Some(format!("{key}-summary"));
-                    key.to_owned()
-                }
-                Item::Text { .. } => format!("{}/{key}", answer_key(&turn)),
-                Item::Thinking { .. } | Item::Tool(_) => {
-                    folds[0] = Some(format!("{}-fold", turn.key));
-                    folds[1] = Some(format!("{}-live-earlier", turn.key));
-                    if matches!(item, Item::Thinking { .. }) {
-                        folds[2] = Some(key.to_owned());
-                    }
-                    key.to_owned()
-                }
-                _ => return None,
-            };
-            Some(MessageTarget { selector, folds })
+/// Recomputes [`TimelineRows`] after a state transition whenever the active
+/// thread, transcript, fold state, or bookend visibility changed.
+pub fn sync_rows(s: &mut Desktop) {
+    let m = &s.model;
+    let thread = m.transcript();
+    let has_status = status_line::has_timeline_status(m);
+    let has_pending_requests = crate::model::requests::pending(m)
+        .any(|request| matches!(request.body, RequestBody::Permission { .. }));
+    let forked_from = thread
+        .before
+        .is_none()
+        .then(|| {
+            m.selection
+                .selected
+                .and_then(|id| m.summary(id))
+                .and_then(|sum| sum.forked_from)
         })
-    })
-}
-
-impl TimelineRows {
-    fn get(
-        &self,
-        s: &Desktop,
-        forked_from: Option<ForkSource>,
-        has_pending_requests: bool,
-        has_status: bool,
-    ) -> (RowRevision, Rc<RowIndex>) {
-        let rev = RowRevision {
-            epoch: s.model.connection.epoch,
-            page: s.model.timeline_page_key(),
-            transcript_rev: s.model.transcript().rev,
-            fold_rev: s.model.timeline.fold_rev,
-            busy: s.model.busy(),
-            forked_from: forked_from.map(|source| source.thread),
-            has_pending_requests,
-            has_status,
-        };
-        let mut current = self.0.borrow_mut();
-        let entry = current.get_or_insert_with(|| {
-            (
-                rev.clone(),
-                Rc::new(RowIndex::new(
-                    s,
-                    forked_from,
-                    has_pending_requests,
-                    has_status,
-                )),
-            )
-        });
-        if entry.0 != rev {
-            *entry = (
-                rev,
-                Rc::new(RowIndex::new(
-                    s,
-                    forked_from,
-                    has_pending_requests,
-                    has_status,
-                )),
-            );
-        }
-        entry.clone()
+        .flatten();
+    let rev = RowRevision {
+        epoch: m.connection.epoch,
+        page: m.timeline_page_key(),
+        transcript_rev: thread.rev,
+        fold_rev: m.timeline.fold_rev,
+        busy: m.busy(),
+        forked_from: forked_from.map(|source| source.thread),
+        has_pending_requests,
+        has_status,
+    };
+    if s.widgets.timeline_rows.rev.as_ref() == Some(&rev) {
+        return;
     }
+    let index = RowIndex::new(s, forked_from, has_pending_requests, has_status);
+    s.widgets.timeline_rows.rev = Some(rev);
+    s.widgets.timeline_rows.version = s.widgets.timeline_rows.version.wrapping_add(1);
+    s.widgets.timeline_rows.index = index;
 }
 
-fn build_rows(
-    s: &Desktop,
-    forked_from: Option<ForkSource>,
-    has_pending_requests: bool,
-    has_status: bool,
-    t: &'static Theme,
-) -> El {
-    let (version, index) =
-        s.widgets
-            .timeline_rows
-            .get(s, forked_from, has_pending_requests, has_status);
-    let keys = index.clone();
-    let visible = index.clone();
+fn build_rows(s: &Desktop, t: &'static Theme) -> El {
+    let rows = &s.widgets.timeline_rows;
+    let count = rows.index.rows.len();
+    let version = rows.version;
     motion::fold_container(
         col()
             .key("timeline-turns")
@@ -505,16 +443,24 @@ fn build_rows(
     )
     .child_exit(motion::fade(motion::SETTLE_PAIR))
     .virtual_rows(
-        index.rows.len(),
+        count,
         84.0,
-        move |_: &Desktop, i| keys.rows[i].key.clone().into(),
-        move |s: &Desktop, i| index.build(s, i, t),
+        |s: &Desktop, i| {
+            s.widgets
+                .timeline_rows
+                .index
+                .rows
+                .get(i)
+                .map_or_else(|| format!("row-missing-{i}"), |row| row.key.clone())
+                .into()
+        },
+        move |s: &Desktop, i| s.widgets.timeline_rows.index.build(s, i, t),
     )
     .virtual_rows_version(version)
-    .on_visible_rows(move |s: &mut Desktop, range| visible_rows(s, &visible, range))
+    .on_visible_rows(visible_rows)
 }
 
-fn visible_rows(s: &mut Desktop, index: &RowIndex, range: std::ops::Range<usize>) -> bool {
+fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
     if range.is_empty() || !s.model.connected() {
         return false;
     }
@@ -525,7 +471,9 @@ fn visible_rows(s: &mut Desktop, index: &RowIndex, range: std::ops::Range<usize>
         s.dispatch_local(Msg::Timeline(TimelineMsg::LoadEarlier));
     }
     let mut seen = HashSet::new();
-    let requests: Vec<_> = index.rows[range]
+    let rows = &s.widgets.timeline_rows.index.rows;
+    let clamped = range.start.min(rows.len())..range.end.min(rows.len());
+    let requests: Vec<_> = rows[clamped]
         .iter()
         .filter_map(|spec| {
             let (RowKind::Item(item_index, _)
@@ -566,7 +514,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
     let thread = m.transcript();
     plan_card::mount_menu(s, t, layer);
-    let has_status = status_line::timeline_status(s, t).is_some();
+    let has_status = status_line::has_timeline_status(m);
     let has_pending_requests = crate::model::requests::pending(m)
         .any(|request| matches!(request.body, RequestBody::Permission { .. }));
     let is_empty = thread.items.is_empty()
@@ -589,19 +537,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
             .pt(S24)
             .pb(S32)
     } else {
-        let forked_from = thread.before.is_none().then(|| {
-            m.selection
-                .selected
-                .and_then(|id| m.summary(id))
-                .and_then(|sum| sum.forked_from)
-        });
-        build_rows(
-            s,
-            forked_from.flatten(),
-            has_pending_requests,
-            has_status,
-            t,
-        )
+        build_rows(s, t)
     };
 
     let page = m.timeline_page_key();

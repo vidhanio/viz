@@ -1,7 +1,7 @@
 //! Pure transcript data model: user prompts, assistant prose/reasoning,
 //! rich tool records, plans, compactions, media, and run ends.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use viz_client::protocol::{
     Compaction, CompactionStatus, ContentBlock, Entry, EntryId, Origin, Plan, PlanContent,
@@ -29,6 +29,9 @@ pub struct Transcript {
     /// Exclusive cursor for the next page of older entries.
     pub before: Option<EntryId>,
     pub(super) message_rows: BTreeMap<EntryId, String>,
+    /// O(1) index from committed [`EntryId`] to its slot in [`Self::items`],
+    /// eliminating linear scans on `ToolUpdate` and content-plane hydration.
+    pub(super) entry_indices: HashMap<EntryId, usize>,
     pub(super) plan: Option<(Option<String>, usize)>,
     pub(super) ended_run: bool,
     pub(super) acp_turn: Option<String>,

@@ -93,7 +93,10 @@ pub use self::{
         Tool, ToolStatus, Transcript, TurnEnd, User,
     },
     turn_format::{format_clock_hm, format_cost, format_turn_duration, work_group_summary},
-    turns::{ChangedFile, TurnSpec, TurnView, project_turn, turn_items, turn_specs},
+    turns::{
+        ChangedFile, MessageTarget, TurnSpec, TurnView, answer_key, item_row_key, message_row,
+        project_turn, turn_items, turn_specs,
+    },
 };
 pub use crate::composer::codec::DraftPill;
 

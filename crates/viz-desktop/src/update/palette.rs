@@ -386,7 +386,7 @@ pub(super) fn continue_message_jump(model: &mut Model, effects: &mut Vec<Effect>
         return;
     }
     model.palette.message_jump = None;
-    if let Some(target) = crate::timeline::message_row(model.transcript(), entry) {
+    if let Some(target) = crate::model::message_row(model.transcript(), entry) {
         if matches!(model.history_request(), Some(EntryAnchor::Around { .. })) {
             model.cache_mut().open_thread_mut(thread).history_request = None;
         }
@@ -413,7 +413,7 @@ pub(super) fn request_history(
 pub(super) fn reveal_message(
     model: &mut Model,
     thread: ThreadId,
-    target: crate::timeline::MessageTarget,
+    target: crate::model::MessageTarget,
     effects: &mut Vec<Effect>,
 ) {
     for key in target.folds.into_iter().flatten() {

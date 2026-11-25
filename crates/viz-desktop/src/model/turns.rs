@@ -280,3 +280,61 @@ fn record_span(turn: &mut TurnView<'_>, start: Option<i64>, end: Option<i64>) {
         turn.ended_at = Some(turn.ended_at.map_or(e, |prev| prev.max(e)));
     }
 }
+
+/// Stable virtual-row key for a top-level transcript item.
+#[must_use]
+pub fn item_row_key(item: &Item) -> String {
+    match item {
+        Item::User(_) => format!("{}-row", item.key()),
+        Item::Continued { key } => format!("turn-{key}-continued"),
+        _ => item.key().to_owned(),
+    }
+}
+
+/// Stable virtual-row key for a turn's assistant answer row.
+#[must_use]
+pub fn answer_key(turn: &TurnSpec) -> String {
+    format!("{}-answer", turn.key)
+}
+
+/// Search or URI jump destination and disclosures required to reveal it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageTarget {
+    pub selector: String,
+    pub folds: [Option<String>; 3],
+}
+
+/// Resolves a committed entry id to its virtual row selector and disclosures.
+#[must_use]
+pub fn message_row(
+    transcript: &Transcript,
+    entry: viz_client::protocol::EntryId,
+) -> Option<MessageTarget> {
+    let key = transcript.message_row(entry)?;
+    turn_specs(transcript).into_iter().find_map(|turn| {
+        turn_items(transcript, turn.start, turn.end).find_map(|(item, _)| {
+            if key != item.key() && key.strip_suffix("-row") != Some(item.key()) {
+                return None;
+            }
+            let mut folds = [None, None, None];
+            let selector = match item {
+                Item::User(_) | Item::TaskResult(_) => item_row_key(item),
+                Item::Compaction(_) => {
+                    folds[0] = Some(format!("{key}-summary"));
+                    key.to_owned()
+                }
+                Item::Text { .. } => format!("{}/{key}", answer_key(&turn)),
+                Item::Thinking { .. } | Item::Tool(_) => {
+                    folds[0] = Some(format!("{}-fold", turn.key));
+                    folds[1] = Some(format!("{}-live-earlier", turn.key));
+                    if matches!(item, Item::Thinking { .. }) {
+                        folds[2] = Some(key.to_owned());
+                    }
+                    key.to_owned()
+                }
+                _ => return None,
+            };
+            Some(MessageTarget { selector, folds })
+        })
+    })
+}

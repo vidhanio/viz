@@ -98,8 +98,8 @@ impl Transcript {
         let acp_start = self.acp_start;
         let committed_text = self.acp_text_index;
         let items = &self.items;
-        let mut i = 0usize;
-        while i < self.acp_partial.len() {
+        let mut keep = 0usize;
+        for i in 0..self.acp_partial.len() {
             let remove = match &self.acp_partial[i] {
                 Item::Text { .. } | Item::Thinking { .. } => committed_text.is_some_and(|c| {
                     text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= c)
@@ -109,13 +109,16 @@ impl Transcript {
                     .any(|item| matches!(item, Item::Tool(t) if t.call_id == tool.call_id)),
                 _ => false,
             };
-            if remove {
-                self.acp_partial.remove(i);
-                self.live_meta.remove(i);
-            } else {
-                i += 1;
+            if !remove {
+                if keep != i {
+                    self.acp_partial.swap(keep, i);
+                    self.live_meta.swap(keep, i);
+                }
+                keep += 1;
             }
         }
+        self.acp_partial.truncate(keep);
+        self.live_meta.truncate(keep);
         self.refresh_leading_live_text_prefix();
     }
 
@@ -417,7 +420,16 @@ impl Transcript {
             }
             for raw in &self.leading_raw {
                 self.message_rows.remove(&raw.id);
+                self.entry_indices.remove(&raw.id);
             }
+            self.entry_indices.retain(|_, idx| {
+                if *idx < removed_items {
+                    false
+                } else {
+                    *idx -= removed_items;
+                    true
+                }
+            });
             Self::from_entries(
                 page.entries.iter().chain(self.leading_raw.iter()),
                 page.before,
@@ -440,6 +452,10 @@ impl Transcript {
         if let Some((_, plan_idx)) = &mut self.plan {
             *plan_idx = plan_idx.saturating_add(shift);
         }
+        for idx in self.entry_indices.values_mut() {
+            *idx = idx.saturating_add(shift);
+        }
+        self.entry_indices.extend(prefix.entry_indices);
         self.message_rows.extend(prefix.message_rows);
         self.leading_raw = prefix.leading_raw;
         self.leading_item_count = prefix.leading_item_count;
@@ -461,52 +477,40 @@ impl Transcript {
             raw.full = None;
         }
         let mut changed = false;
+        let indexed = self.entry_indices.get(&id).copied();
         match data {
-            EntryData::Transcript(segment) => {
-                match segment.body {
-                    Body::Tool(record) => {
-                        if let Some(Item::Tool(tool)) = self
-                            .items
-                            .iter_mut()
-                            .find(|item| matches!(item, Item::Tool(t) if t.entry == Some(id)))
-                        {
-                            let mut parsed = project_tool(None, &record, true);
-                            parsed.key.clone_from(&tool.key);
-                            parsed.entry = Some(id);
-                            parsed.full = None;
-                            **tool = parsed;
-                            changed = true;
-                        }
+            EntryData::Transcript(segment) => match segment.body {
+                Body::Tool(record) => {
+                    if let Some(Item::Tool(tool)) = indexed.and_then(|i| self.items.get_mut(i)) {
+                        let mut parsed = project_tool(None, &record, true);
+                        parsed.key.clone_from(&tool.key);
+                        parsed.entry = Some(id);
+                        parsed.full = None;
+                        **tool = parsed;
+                        changed = true;
                     }
-                    Body::Plan(plan) => {
-                        if let Some(Item::Plan(existing)) = self
-                            .items
-                            .iter_mut()
-                            .find(|item| matches!(item, Item::Plan(p) if p.entry_id == Some(id)))
-                        {
-                            let key = existing.key.clone();
-                            *existing = PlanCard::from_wire(key, Some(id), None, &plan);
-                            changed = true;
-                        }
-                    }
-                    Body::Compaction(c) => {
-                        if let Some(Item::Compaction(existing)) = self.items.iter_mut().find(
-                            |item| matches!(item, Item::Compaction(n) if n.entry_id == Some(id)),
-                        ) {
-                            let key = existing.key.clone();
-                            *existing = CompactionNotice::from_wire(key, Some(id), None, &c);
-                            changed = true;
-                        }
-                    }
-                    Body::Text(_) | Body::Thought(_) | Body::Media(_) => {}
                 }
-            }
+                Body::Plan(plan) => {
+                    if let Some(Item::Plan(existing)) = indexed.and_then(|i| self.items.get_mut(i))
+                    {
+                        let key = existing.key.clone();
+                        *existing = PlanCard::from_wire(key, Some(id), None, &plan);
+                        changed = true;
+                    }
+                }
+                Body::Compaction(c) => {
+                    if let Some(Item::Compaction(existing)) =
+                        indexed.and_then(|i| self.items.get_mut(i))
+                    {
+                        let key = existing.key.clone();
+                        *existing = CompactionNotice::from_wire(key, Some(id), None, &c);
+                        changed = true;
+                    }
+                }
+                Body::Text(_) | Body::Thought(_) | Body::Media(_) => {}
+            },
             EntryData::Prompt { prompt, origin } => {
-                if let Some(Item::User(user)) = self
-                    .items
-                    .iter_mut()
-                    .find(|item| matches!(item, Item::User(u) if u.entry_id == Some(id)))
-                {
+                if let Some(Item::User(user)) = indexed.and_then(|i| self.items.get_mut(i)) {
                     user.prompt = prompt;
                     user.origin = origin;
                     user.full = None;
@@ -514,10 +518,8 @@ impl Transcript {
                 }
             }
             EntryData::TaskResult { task, text } => {
-                if let Some(Item::TaskResult(existing)) = self
-                    .items
-                    .iter_mut()
-                    .find(|item| matches!(item, Item::TaskResult(r) if r.entry_id == Some(id)))
+                if let Some(Item::TaskResult(existing)) =
+                    indexed.and_then(|i| self.items.get_mut(i))
                 {
                     let key = existing.key.clone();
                     *existing = TaskResult::parse(key, Some(id), None, task, &text);
@@ -555,6 +557,7 @@ impl Transcript {
                 let steered = self.acp_turn.is_some() && !self.ended_run;
                 if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
                     self.message_rows.insert(*id, format!("e{id}-0-row"));
+                    self.entry_indices.insert(*id, self.items.len());
                     self.items.push(Item::User(User {
                         key: format!("e{id}-0"),
                         entry_id: Some(*id),
@@ -574,6 +577,7 @@ impl Transcript {
             }
             EntryData::TaskResult { task, text } => {
                 self.message_rows.insert(*id, format!("e{id}"));
+                self.entry_indices.insert(*id, self.items.len());
                 self.items.push(Item::TaskResult(TaskResult::parse(
                     format!("e{id}"),
                     Some(*id),
@@ -606,6 +610,7 @@ impl Transcript {
                 tool.entry = Some(id);
                 tool.full = full;
                 self.message_rows.insert(id, tool.key.clone());
+                self.entry_indices.insert(id, self.items.len());
                 self.items.push(Item::Tool(Box::new(tool)));
             }
             Body::Plan(plan) => {
@@ -618,28 +623,37 @@ impl Transcript {
                     existing.full = full;
                     existing.at = projected.at.or(existing.at);
                     existing.content = projected.content;
+                    self.entry_indices.insert(id, *index);
                 } else {
-                    self.plan = Some((plan.id.clone(), self.items.len()));
+                    let index = self.items.len();
+                    self.plan = Some((plan.id.clone(), index));
+                    self.entry_indices.insert(id, index);
                     self.items.push(Item::Plan(projected));
                 }
             }
             Body::Compaction(c) => {
                 let projected = CompactionNotice::from_wire(format!("e{id}"), Some(id), full, c);
-                if let Some(Item::Compaction(existing)) = self.items[self.acp_start..]
-                    .iter_mut()
-                    .find(|item| matches!(item, Item::Compaction(prev) if prev.id == c.id))
+                if let Some(offset) = self.items[self.acp_start..]
+                    .iter()
+                    .position(|item| matches!(item, Item::Compaction(prev) if prev.id == c.id))
                 {
-                    existing.entry_id = Some(id);
-                    existing.full = full;
-                    existing.status = projected.status;
-                    existing.summary = projected.summary;
-                    existing.error = projected.error;
-                    existing.tokens_before = projected.tokens_before.or(existing.tokens_before);
-                    existing.tokens_after = projected.tokens_after.or(existing.tokens_after);
-                    existing.ended_at = projected.ended_at;
-                    self.message_rows.insert(id, existing.key.clone());
+                    let index = self.acp_start + offset;
+                    if let Item::Compaction(existing) = &mut self.items[index] {
+                        existing.entry_id = Some(id);
+                        existing.full = full;
+                        existing.status = projected.status;
+                        existing.summary = projected.summary;
+                        existing.error = projected.error;
+                        existing.tokens_before = projected.tokens_before.or(existing.tokens_before);
+                        existing.tokens_after = projected.tokens_after.or(existing.tokens_after);
+                        existing.ended_at = projected.ended_at;
+                        self.message_rows.insert(id, existing.key.clone());
+                        self.entry_indices.insert(id, index);
+                    }
                 } else {
+                    let index = self.items.len();
                     self.message_rows.insert(id, projected.key.clone());
+                    self.entry_indices.insert(id, index);
                     self.items.push(Item::Compaction(projected));
                 }
             }
@@ -737,10 +751,9 @@ impl Transcript {
     }
 
     fn update_tool(&mut self, entry: EntryId, record: &ToolCall, full: Option<u64>) {
-        if let Some(tool) = self.items.iter_mut().find_map(|item| match item {
-            Item::Tool(tool) if tool.entry == Some(entry) => Some(tool),
-            _ => None,
-        }) {
+        if let Some(&index) = self.entry_indices.get(&entry)
+            && let Some(Item::Tool(tool)) = self.items.get_mut(index)
+        {
             let mut updated = project_tool(None, record, full.is_none());
             updated.key.clone_from(&tool.key);
             updated.entry = Some(entry);
