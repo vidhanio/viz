@@ -18,6 +18,11 @@
 # url = "https://viz.example.com"
 # token = { file = "/run/secrets/viz-token" }
 
+# For SSH, use a destination or host alias from your OpenSSH config.
+# Leave socket, url, and token unset when using ssh.
+# ssh = "user@workstation"
+# command = "/path/to/viz-server" # Optional remote executable. Defaults to viz-server.
+
 [server]
 # Local clients connect over a private 0600 Unix socket by default
 # (same runtime-directory fallbacks as [client.server]).
@@ -42,10 +47,16 @@
 # Configure peers in both directions for remote delegation.
 # - `token` is the outbound bearer token sent to the peer (matching that peer's `accept`).
 # - `accept` is the unique inbound bearer token accepted from this peer (requires `listen`).
-# [server.environments.lab]
+# [server.peers.lab]
 # url = "https://lab.example.com"
 # token = { file = "/run/secrets/viz-lab-outbound" }
 # accept = { file = "/run/secrets/viz-lab-inbound" }
+
+# SSH peers use the same private Unix socket bridge as SSH clients.
+# Set ssh and optional command in place of url and token.
+# [server.peers.studio]
+# ssh = "user@studio"
+# command = "/path/to/viz-server"
 
 # Trusted ACP runners run under the server account and own their model credentials.
 # viz does not add a sandbox or interactive permission policy.

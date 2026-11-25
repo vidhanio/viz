@@ -41,10 +41,7 @@ impl Paths {
     /// unset.
     pub fn from_env() -> Result<Self> {
         let config_dir = config_dir()?;
-        let state_dir = match var("STATE_DIRECTORY") {
-            Some(dir) => dir,
-            None => xdg("XDG_STATE_HOME", ".local/state")?.join("viz"),
-        };
+        let state_dir = state_dir()?;
         Ok(Self {
             config_dir,
             state_dir,
@@ -53,31 +50,42 @@ impl Paths {
 }
 
 /// Locates the per-user runtime directory, including Linux login sessions
-/// that do not export `XDG_RUNTIME_DIR`.
+/// that do not export `XDG_RUNTIME_DIR`, with the state directory as fallback.
 #[must_use]
 pub fn runtime_dir() -> Option<PathBuf> {
+    login_runtime_dir().or_else(|| state_dir().ok())
+}
+
+fn login_runtime_dir() -> Option<PathBuf> {
     if let Some(dir) = var("XDG_RUNTIME_DIR").filter(|dir| dir.is_absolute()) {
         return Some(dir);
     }
     #[cfg(target_os = "linux")]
     {
         let dir = PathBuf::from("/run/user").join(rustix::process::getuid().as_raw().to_string());
-        dir.is_dir().then_some(dir)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        if cfg!(target_os = "macos") {
-            var("TMPDIR").filter(|dir| dir.is_absolute())
-        } else {
-            None
+        if dir.is_dir() {
+            return Some(dir);
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = var("TMPDIR").filter(|dir| dir.is_absolute()) {
+        return Some(dir);
+    }
+    None
+}
+
+fn state_dir() -> Result<PathBuf> {
+    match var("STATE_DIRECTORY") {
+        Some(dir) => Ok(dir),
+        None => Ok(xdg("XDG_STATE_HOME", ".local/state")?.join("viz")),
     }
 }
 
 /// Resolves the default local Unix domain socket path shared by server,
 /// desktop, and CLI:
 ///
-/// Uses [`runtime_dir`] when available and falls back to the state directory.
+/// Uses the login runtime directory when available and falls back to the state
+/// directory.
 ///
 /// # Errors
 ///
@@ -85,11 +93,10 @@ pub fn runtime_dir() -> Option<PathBuf> {
 /// or [`Error::InvalidSocket`] if the resolved path exceeds platform socket
 /// path limits.
 pub fn default_socket() -> Result<PathBuf> {
-    let path = if let Some(runtime) = runtime_dir() {
-        runtime.join("viz").join("rpc.sock")
-    } else {
-        Paths::from_env()?.state_dir.join("rpc.sock")
-    };
+    let path = login_runtime_dir().map_or_else(
+        || state_dir().map(|dir| dir.join("rpc.sock")),
+        |dir| Ok(dir.join("viz").join("rpc.sock")),
+    )?;
     validate_socket_path(&path)?;
     Ok(path)
 }

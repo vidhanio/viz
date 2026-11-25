@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+percent-encoding.workspace = true
 jsonrpsee-types.workspace = true
 pulldown-cmark.workspace = true
 schemars.workspace = true

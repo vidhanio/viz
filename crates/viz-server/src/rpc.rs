@@ -23,8 +23,8 @@ pub(crate) enum Principal {
     Local,
     /// Remote operator authenticated with `server.token` over TCP.
     Client,
-    /// Configured peer environment authenticated with its per-peer `accept`
-    /// credential over TCP.
+    /// Peer authenticated by a TCP accept credential or the private Unix
+    /// socket.
     Peer(Arc<str>),
 }
 
@@ -62,10 +62,10 @@ impl CallCtx {
         }
     }
 
-    /// Context for an authenticated peer calling `POST /v2/rpc`.
-    pub(crate) const fn peer_http(source: Arc<str>) -> Self {
+    /// Context for a persistent delegation channel.
+    pub(crate) const fn delegation(principal: Principal) -> Self {
         Self {
-            principal: Principal::Peer(source),
+            principal,
             scope: MethodScope::PEER_DELEGATION.union(MethodScope::PEER_TOOL),
             client: None,
         }

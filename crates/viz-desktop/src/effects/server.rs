@@ -23,6 +23,7 @@ use crate::{
 
 /// Delay between reconnect attempts while disconnected.
 const RETRY: Duration = Duration::from_secs(3);
+const MAX_RETRY: Duration = Duration::from_secs(60);
 use viz_client::protocol::rpc::ErrorCode;
 
 /// Starts the background Tokio thread owning the server WebSocket session.
@@ -109,6 +110,7 @@ async fn run(
     let mut selected = None;
     let mut environment = None;
     let mut next_session = 0_u64;
+    let mut backoff = RETRY;
     loop {
         let info = ClientInfo {
             kind: ClientKind::App,
@@ -134,34 +136,43 @@ async fn run(
                         {
                             Ended::Quit => return,
                             Ended::Environment { target, thread } => {
+                                backoff = RETRY;
                                 selected = thread;
                                 environment = Some(target);
                                 continue;
                             }
+                            Ended::SetupFailed(error) => error,
                             Ended::Lost(error) => {
+                                backoff = RETRY;
                                 toast(ui, "Lost the connection to the server", error.to_string());
-                                error.to_string()
+                                error
                             }
                         }
                     }
                     Err(error) => {
                         connection.client.close();
-                        error.to_string()
+                        error
                     }
                 }
             }
-            Err(error) => error.to_string(),
+            Err(error) => error,
         };
-        tracing::debug!(%endpoint, "server connection unavailable; retrying");
-        dispatch_global(ui, ServerMsg::StatusChanged(Status::Error(lost)));
+        let automatic = !lost.is_permanent();
+        tracing::debug!(%endpoint, automatic, "server connection unavailable");
+        dispatch_global(
+            ui,
+            ServerMsg::StatusChanged(Status::Error(lost.to_string())),
+        );
         signal(&mut first);
-        let retry = tokio::time::sleep(RETRY);
+        let retry = tokio::time::sleep(backoff);
+        backoff = (backoff * 2).min(MAX_RETRY);
         tokio::pin!(retry);
         loop {
             tokio::select! {
-                () = &mut retry => break,
+                () = &mut retry, if automatic => break,
                 command = commands.recv() => match command {
                     Some(command) => if !offline::handle(ui, command, &mut selected, &mut environment) {
+                        backoff = RETRY;
                         break;
                     },
                     None => return,
@@ -174,6 +185,7 @@ async fn run(
 /// Why a live connection session ended.
 enum Ended {
     Quit,
+    SetupFailed(Error),
     Lost(Error),
     Environment {
         target: String,
@@ -210,7 +222,7 @@ async fn session(
     };
     if let Err(error) = session.start(hello, selected).await {
         session.close();
-        return Ended::Lost(error);
+        return Ended::SetupFailed(error);
     }
     signal(first);
     let ended = session.drive(notifications, commands, selected).await;

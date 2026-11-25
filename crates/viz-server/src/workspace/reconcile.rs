@@ -37,7 +37,6 @@ use super::{
 };
 use crate::error::Error;
 
-const PEER_STAGE_TTL: Duration = Duration::from_secs(300);
 const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
 
 /// In-memory lease registry preventing background reconciliation from removing
@@ -50,15 +49,12 @@ pub(crate) struct ResourceLeases {
 #[derive(Debug, Default)]
 struct LeaseState {
     blobs: HashMap<String, usize>,
-    peer_staged_blobs: HashMap<String, Instant>,
     client_staged_blobs: HashMap<(String, String), Instant>,
     scratch_dirs: HashMap<PathBuf, usize>,
 }
 
 impl LeaseState {
     fn expire_stages(&mut self) {
-        self.peer_staged_blobs
-            .retain(|_, when| when.elapsed() < PEER_STAGE_TTL);
         self.client_staged_blobs
             .retain(|_, when| when.elapsed() < CLIENT_STAGE_TTL);
     }
@@ -66,7 +62,6 @@ impl LeaseState {
     fn active_blobs(&self) -> HashSet<&str> {
         self.blobs
             .keys()
-            .chain(self.peer_staged_blobs.keys())
             .chain(self.client_staged_blobs.keys().map(|(_, blob)| blob))
             .map(String::as_str)
             .collect()
@@ -133,15 +128,6 @@ impl ResourceLeases {
             blob: blob_id.to_owned(),
             leases: Arc::clone(self),
         }
-    }
-
-    /// Keeps a peer upload alive until task admission can claim it.
-    pub(crate) fn mark_peer_staged(&self, blob_id: &str) {
-        let mut state = self.lock();
-        state.expire_stages();
-        state
-            .peer_staged_blobs
-            .insert(blob_id.to_owned(), Instant::now());
     }
 
     /// Keeps a content-plane stage alive for the authenticated principal.

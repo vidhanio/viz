@@ -22,25 +22,49 @@ use tokio_tungstenite::{
     tungstenite::{
         Message,
         client::IntoClientRequest,
-        http::{HeaderMap, HeaderValue, Uri},
+        http::{HeaderValue, Uri},
         protocol::WebSocketConfig,
     },
 };
+use viz_config::ExposeSecret as _;
 use viz_protocol::{
     Hello, HelloParams, Method, PROTOCOL_VERSION,
     rpc::{Id, Request, Response, RpcError},
 };
 
-use crate::{Endpoint, Error, Result};
+use crate::{Endpoint, Error, Result, ssh::SshStream};
 
 const RPC_PATH: &str = "/v2/rpc";
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+/// Async byte stream underlying an upgraded viz WebSocket.
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-type Socket = WebSocketStream<MaybeTlsStream<Box<dyn Io>>>;
+/// Raw WebSocket used by the server gateway.
+pub type Socket = WebSocketStream<MaybeTlsStream<Box<dyn Io>>>;
 
-async fn dial(endpoint: &Endpoint, headers: HeaderMap, frame_limit: usize) -> Result<Socket> {
+/// Identity and mode for a server-to-server WebSocket.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerIdentity<'a> {
+    /// Environment initiating the connection.
+    pub source: &'a str,
+    /// Environment receiving the connection.
+    pub destination: &'a str,
+    /// Selects the peer RPC scope instead of the operator gateway.
+    pub delegation: bool,
+}
+
+/// Upgrades a viz connection, optionally targeting a peer and asserting the
+/// source environment on local and SSH transports.
+///
+/// # Errors
+///
+/// Returns an error if the remote does not accept the WebSocket upgrade.
+pub async fn dial(
+    endpoint: &Endpoint,
+    peer: Option<PeerIdentity<'_>>,
+    frame_limit: usize,
+) -> Result<Socket> {
     static TLS: Once = Once::new();
     let connect_error = |source: Box<dyn std::error::Error + Send + Sync>| Error::Connect {
         endpoint: endpoint.to_string(),
@@ -49,6 +73,7 @@ async fn dial(endpoint: &Endpoint, headers: HeaderMap, frame_limit: usize) -> Re
     let config = WebSocketConfig::default()
         .max_message_size(Some(frame_limit))
         .max_frame_size(Some(frame_limit));
+    let mut ssh = None;
     let (mut request, stream): (_, Box<dyn Io>) = match endpoint {
         Endpoint::Unix { path } => {
             let request = format!("ws://localhost{RPC_PATH}")
@@ -57,6 +82,17 @@ async fn dial(endpoint: &Endpoint, headers: HeaderMap, frame_limit: usize) -> Re
             let stream = UnixStream::connect(path)
                 .await
                 .map_err(|error| connect_error(error.into()))?;
+            (request, Box::new(stream))
+        }
+        Endpoint::Ssh {
+            destination,
+            command,
+        } => {
+            let request = format!("ws://localhost{RPC_PATH}")
+                .into_client_request()
+                .map_err(|error| connect_error(error.into()))?;
+            let (stream, process) = SshStream::spawn(destination, command.as_deref())?;
+            ssh = Some((destination, process));
             (request, Box::new(stream))
         }
         Endpoint::Http { url, token } => {
@@ -71,10 +107,13 @@ async fn dial(endpoint: &Endpoint, headers: HeaderMap, frame_limit: usize) -> Re
             let authority = uri
                 .authority()
                 .ok_or_else(|| connect_error("expected an HTTP(S) authority".into()))?;
-            let mut request = format!("{scheme}://{authority}{RPC_PATH}")
-                .into_client_request()
-                .map_err(|error| connect_error(error.into()))?;
-            let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
+            let mut request = format!(
+                "{scheme}://{authority}{}{RPC_PATH}",
+                uri.path().trim_end_matches('/')
+            )
+            .into_client_request()
+            .map_err(|error| connect_error(error.into()))?;
+            let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
                 .map_err(|error| connect_error(error.into()))?;
             auth.set_sensitive(true);
             request.headers_mut().insert("authorization", auth);
@@ -88,12 +127,42 @@ async fn dial(endpoint: &Endpoint, headers: HeaderMap, frame_limit: usize) -> Re
             (request, Box::new(stream))
         }
     };
-    request.headers_mut().extend(headers);
-    let (socket, _) =
-        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None)
-            .await
-            .map_err(|error| connect_error(error.into()))?;
-    Ok(socket)
+    if let Some(PeerIdentity {
+        source,
+        destination,
+        delegation,
+    }) = peer
+    {
+        let headers = request.headers_mut();
+        headers.insert(
+            "x-viz-environment",
+            HeaderValue::from_str(destination).map_err(|error| connect_error(error.into()))?,
+        );
+        if delegation {
+            headers.insert("x-viz-peer-rpc", HeaderValue::from_static("1"));
+        }
+        if !matches!(endpoint, Endpoint::Http { .. }) {
+            headers.insert(
+                "x-viz-peer",
+                HeaderValue::from_str(source).map_err(|error| connect_error(error.into()))?,
+            );
+        }
+    }
+    let upgrading =
+        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(15), upgrading).await;
+    match (result, ssh) {
+        (Ok(Ok((socket, _))), _) => Ok(socket),
+        (Ok(Err(error)), Some((destination, process))) => {
+            Err(process.upgrade_error(destination, error).await)
+        }
+        (Ok(Err(error)), None) => Err(connect_error(error.into())),
+        (Err(_), Some((destination, _))) => Err(Error::Ssh {
+            message: format!("{destination}: WebSocket upgrade timed out"),
+            permanent: false,
+        }),
+        (Err(error), None) => Err(connect_error(error.into())),
+    }
 }
 
 pub fn request<M: Method>(id: u64, params: &M) -> Result<Message> {
@@ -138,11 +207,12 @@ impl<V: Send + 'static> Transport<V> {
     pub async fn connect(
         endpoint: &Endpoint,
         params: HelloParams,
+        peer: Option<PeerIdentity<'_>>,
         frame_limit: usize,
         capacity: usize,
         mut dispatch: impl FnMut(Message, &Pending<u64, V>) -> bool + Send + 'static,
     ) -> Result<(Self, Hello)> {
-        let mut ws = dial(endpoint, HeaderMap::new(), frame_limit).await?;
+        let mut ws = dial(endpoint, peer, frame_limit).await?;
         ws.send(request(0, &params)?)
             .await
             .map_err(|_| Error::Closed)?;
@@ -172,6 +242,14 @@ impl<V: Send + 'static> Transport<V> {
                 _ => return Err(Error::Closed),
             }
         };
+        if let Some(peer) = peer
+            && hello.environment != peer.destination
+        {
+            return Err(Error::Environment {
+                expected: peer.destination.to_owned(),
+                actual: hello.environment,
+            });
+        }
         if hello.protocol != PROTOCOL_VERSION {
             return Err(Error::Protocol {
                 server: hello.protocol,
@@ -210,6 +288,10 @@ impl<V: Send + 'static> Transport<V> {
             },
             hello,
         ))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.outgoing.is_closed()
     }
 
     pub fn next_id(&self) -> u64 {

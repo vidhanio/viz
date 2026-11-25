@@ -16,7 +16,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::Mutex;
 use url::Url;
-use viz_config::SecretString;
+use viz_config::{ExposeSecret as _, SecretString};
 
 const CACHE_CAPACITY: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -200,11 +200,11 @@ impl GitHub {
             return Err(Error::LoggedOut);
         }
         let token = String::from_utf8(output.stdout).map_err(|_| Error::LoggedOut)?;
-        let token = SecretString::new(token.trim().to_owned());
+        let token = SecretString::from(token.trim());
         let api = Octocrab::builder()
             .base_uri(self.0.api_origin.as_str())
             .map_err(|error| transport(&error, &token))?
-            .personal_token(token.expose().to_owned())
+            .personal_token(token.expose_secret().to_owned())
             .build()
             .map_err(|error| transport(&error, &token))?;
         let auth = Arc::new(Authenticated {
@@ -534,7 +534,7 @@ fn sanitized(message: &str, token: &SecretString) -> String {
     if SENSITIVE.is_match(&plain) {
         return "diagnostic contains HTTP authentication or headers".to_owned();
     }
-    let scrubbed = plain.replace(token.expose(), "[redacted]");
+    let scrubbed = plain.replace(token.expose_secret(), "[redacted]");
     let scrubbed = TOKEN.replace_all(&scrubbed, "[redacted]");
     URL.replace_all(&scrubbed, "[URL]")
         .chars()

@@ -2,6 +2,7 @@
 
 use std::{env, fmt, fs, io, path::PathBuf};
 
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 
 /// A secret given inline, read from a file, or read from an environment
@@ -14,11 +15,11 @@ use serde::Deserialize;
 /// ```
 ///
 /// `Debug` never shows an inline value.
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Secret {
     /// The secret value itself.
-    Inline(String),
+    Inline(SecretString),
     /// A file whose contents (trailing newline trimmed) are the secret.
     File {
         /// Path to the file. `$CREDENTIALS_DIRECTORY`-relative paths are not
@@ -49,7 +50,7 @@ impl Secret {
     ///
     /// Returns a [`ResolveSecretError`] if the file or variable can't be read,
     /// or the value is empty.
-    pub fn resolve(&self) -> Result<String, ResolveSecretError> {
+    pub fn resolve(&self) -> Result<SecretString, ResolveSecretError> {
         let value = match self {
             Self::Inline(value) => value.clone(),
             Self::File { file } => {
@@ -64,14 +65,16 @@ impl Secret {
                         value.pop();
                     }
                 }
-                value
+                value.into()
             }
-            Self::Env { env } => env::var(env).map_err(|source| ResolveSecretError::Env {
-                name: env.clone(),
-                source,
-            })?,
+            Self::Env { env } => env::var(env)
+                .map_err(|source| ResolveSecretError::Env {
+                    name: env.clone(),
+                    source,
+                })?
+                .into(),
         };
-        if value.is_empty() {
+        if value.expose_secret().is_empty() {
             return Err(ResolveSecretError::Empty {
                 secret: self.clone(),
             });
@@ -105,28 +108,4 @@ pub enum ResolveSecretError {
         /// The secret; being empty, it reveals nothing.
         secret: Secret,
     },
-}
-
-/// An already resolved secret whose debug representation is always redacted.
-#[derive(Clone)]
-pub struct SecretString(String);
-
-impl SecretString {
-    /// Wraps a resolved credential.
-    #[must_use]
-    pub const fn new(value: String) -> Self {
-        Self(value)
-    }
-
-    /// Borrows the plaintext credential.
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for SecretString {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[REDACTED]")
-    }
 }

@@ -140,7 +140,11 @@ in
   };
 
   config = mkIf cfg.enable {
-    home.packages = [ cfg.package ] ++ lib.optional cfg.desktop.enable cfg.desktop.package;
+    home.packages = [
+      cfg.package
+    ]
+    ++ lib.optional cfg.server.enable cfg.server.package
+    ++ lib.optional cfg.desktop.enable cfg.desktop.package;
 
     xdg.configFile = {
       "viz/config.toml" = mkIf (!cfg.mutableSettings && settings != { }) {

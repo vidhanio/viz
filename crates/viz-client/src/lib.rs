@@ -14,4 +14,7 @@ pub use crate::{
     error::{Error, Result},
 };
 
+mod ssh;
 mod transport;
+
+pub use transport::{PeerIdentity, Socket, dial};

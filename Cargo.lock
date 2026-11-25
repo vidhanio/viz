@@ -2635,9 +2635,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.38.2"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -4343,11 +4343,10 @@ dependencies = [
 
 [[package]]
 name = "rsqlite-vfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "hashbrown 0.16.1",
  "thiserror 2.0.21",
 ]
 
@@ -4672,9 +4671,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.40.2"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23f2a97da3e3873c73cb2a2e71b35c40ff95e0b1eefa8d72d8499a6928c3b5b3"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
@@ -4683,6 +4682,16 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
+]
+
+[[package]]
+name = "rusqlite_migration"
+version = "2.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebdcf690caa87fbe286387def857714dd5582121df5bc1e985cbc8bba3bbb7b"
+dependencies = [
+ "log",
+ "rusqlite",
 ]
 
 [[package]]
@@ -4930,6 +4939,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
 dependencies = [
+ "serde",
  "zeroize",
 ]
 
@@ -5342,14 +5352,12 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.5.5"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
- "js-sys",
  "rsqlite-vfs",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -6262,9 +6270,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
+ "shlex",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -6277,7 +6287,9 @@ dependencies = [
 name = "viz-config"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "rustix 1.1.6",
+ "secrecy",
  "serde",
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -6380,6 +6392,7 @@ name = "viz-protocol"
 version = "0.1.0"
 dependencies = [
  "jsonrpsee-types",
+ "percent-encoding",
  "pulldown-cmark",
  "schemars 1.2.3",
  "serde",
@@ -6401,12 +6414,14 @@ dependencies = [
  "clap",
  "futures",
  "futures-util",
+ "hex",
  "image",
  "listenfd",
  "mime_guess",
  "pulldown-cmark",
  "reqwest",
  "rusqlite",
+ "rusqlite_migration",
  "rustls",
  "schemars 1.2.3",
  "sd-notify",
@@ -6423,6 +6438,7 @@ dependencies = [
  "url",
  "uuid",
  "viz-acp",
+ "viz-client",
  "viz-config",
  "viz-core",
  "viz-fs",

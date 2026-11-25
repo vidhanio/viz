@@ -496,48 +496,6 @@ impl Workspace {
             .await
     }
 
-    /// Validates and persists a blob pushed by an authenticated peer
-    /// (`PUT /v2/blobs/{sha}`), marking it staged for GC until `task.receive`
-    /// attaches it to a thread.
-    pub(crate) async fn receive_peer_blob(
-        &self,
-        expected_sha: &str,
-        bytes: Vec<u8>,
-    ) -> Result<(), Error> {
-        if !viz_protocol::BlobDigest::is_valid(expected_sha) {
-            return Err(Error::invalid("invalid blob sha256"));
-        }
-        if bytes.len() > viz_protocol::limits::ATTACHMENT_TOTAL_BYTES {
-            return Err(Error::invalid("blob exceeds 20 MiB limit"));
-        }
-        let actual = blobs::sha256_hex(&bytes);
-        if actual != expected_sha {
-            return Err(Error::invalid("blob digest does not match path sha256"));
-        }
-        let (blob_id, size, permit) = self.blobs.put(bytes).await?;
-        let now = store::now();
-        let blob_for_write = blob_id.clone();
-        self.db
-            .write(move |conn| {
-                exec(
-                    conn,
-                    "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT DO NOTHING",
-                    [
-                        blob_for_write.as_str().into(),
-                        size.into(),
-                        "application/octet-stream".into(),
-                        now.into(),
-                    ],
-                )?;
-                Ok(())
-            })
-            .await?;
-        self.blobs.mark_peer_staged(&blob_id);
-        drop(permit);
-        Ok(())
-    }
-
     pub(crate) async fn prepare_delegated_attachments(
         &self,
         principal_key: &str,

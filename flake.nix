@@ -77,6 +77,7 @@
           desktopRuntimeBins = [
             pkgs.xdg-utils
             pkgs.fontconfig.bin
+            pkgs.openssh
           ];
 
           src = lib.fileset.toSource {
@@ -119,6 +120,13 @@
           };
           cargoArtifacts = craneLib.buildDepsOnly (commonArgs // { doCheck = false; });
 
+          sshWrapper = name: {
+            nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+            postFixup = ''
+              wrapProgram $out/bin/${name} --suffix PATH : ${lib.makeBinPath [ pkgs.openssh ]}
+            '';
+          };
+
           crate =
             name: extra:
             craneLib.buildPackage (
@@ -140,8 +148,8 @@
           };
 
           packages = {
-            server = crate "viz-server" { };
-            viz = crate "viz" { };
+            server = crate "viz-server" (sshWrapper "viz-server");
+            viz = crate "viz" (sshWrapper "viz");
             desktop = crate "viz-desktop" {
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
               postFixup = ''

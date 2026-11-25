@@ -273,7 +273,7 @@ impl Tools {
             if environment == self.peers.local {
                 Handler::<M>::handle(&self.workspace, &CallCtx::internal(), input.into()).await
             } else {
-                self.peers.call::<M>(environment, &input, wait).await
+                self.peers.call::<M>(environment, &input.into(), wait).await
             }
         })
     }

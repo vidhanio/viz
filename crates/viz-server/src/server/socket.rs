@@ -7,10 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use axum::{
-    extract::ws::{Message, WebSocket},
-    http::header::AUTHORIZATION,
-};
+use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
@@ -19,10 +16,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
     time::timeout,
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{Message as PeerMessage, client::IntoClientRequest, protocol::WebSocketConfig},
-};
+use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     ConnectionChannel, Empty, ListEnvironments, Method, RunState, SendInput, TaskId, Unwatch,
@@ -48,6 +42,7 @@ pub(super) async fn connect(
     mut socket: WebSocket,
     server: Arc<Server>,
     principal: Principal,
+    delegation: bool,
 ) -> Result<()> {
     let message = timeout(HANDSHAKE, socket.next())
         .await?
@@ -110,7 +105,11 @@ pub(super) async fn connect(
     socket
         .send(json_message(&Response::new(request.id, Ok(hello)))?)
         .await?;
-    let ctx = CallCtx::websocket(principal, params.client);
+    let ctx = if delegation {
+        CallCtx::delegation(principal)
+    } else {
+        CallCtx::websocket(principal, params.client)
+    };
     match params.channel {
         ConnectionChannel::Control => local_session(socket, server, ctx).await,
         ConnectionChannel::Content => super::content::session(socket, server, ctx).await,
@@ -748,25 +747,20 @@ async fn proxy(
             .peers
             .get(environment)
             .context("unknown environment")?;
-        let mut url = peer.url.clone();
-        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        url.set_scheme(scheme)
-            .map_err(|()| anyhow::anyhow!("invalid peer scheme"))?;
-        let mut request = url.as_str().into_client_request()?;
-        request
-            .headers_mut()
-            .insert(AUTHORIZATION, format!("Bearer {}", peer.token).parse()?);
-        request
-            .headers_mut()
-            .insert("x-viz-environment", environment.parse()?);
-        let ws_config = WebSocketConfig::default()
-            .max_message_size(Some(viz_protocol::limits::MAX_WS_FRAME))
-            .max_frame_size(Some(viz_protocol::limits::MAX_WS_FRAME));
-        let (mut link, _) = timeout(
-            HANDSHAKE,
-            connect_async_with_config(request, Some(ws_config), false),
+        let frame_limit = match params.channel {
+            ConnectionChannel::Control => viz_protocol::limits::MAX_WS_FRAME,
+            ConnectionChannel::Content => viz_protocol::limits::MAX_CONTENT_FRAME_BYTES,
+        };
+        let mut link = viz_client::dial(
+            &peer.endpoint,
+            Some(viz_client::PeerIdentity {
+                source: &server.peers.local,
+                destination: environment,
+                delegation: false,
+            }),
+            frame_limit,
         )
-        .await??;
+        .await?;
         link.send(PeerMessage::Text(
             serde_json::to_string(&viz_protocol::rpc::Request::new(
                 id.clone(),
@@ -797,11 +791,17 @@ async fn proxy(
         Ok(pair) => pair,
         Err(error) => {
             server.peers.mark(environment, false);
+            let detail = error.to_string();
+            let response = if error
+                .downcast_ref::<viz_client::Error>()
+                .is_some_and(viz_client::Error::is_permanent)
+            {
+                Error::invalid(detail)
+            } else {
+                Error::unavailable(detail)
+            };
             socket
-                .send(json_message(&Response::<Value>::new(
-                    id,
-                    Err(Error::unavailable(error.to_string())),
-                ))?)
+                .send(json_message(&Response::<Value>::new(id, Err(response)))?)
                 .await?;
             return Ok(());
         }

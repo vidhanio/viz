@@ -1,4 +1,4 @@
-//! Authenticated HTTP peer calls and incremental WebSocket sessions over
+//! Authenticated peer calls and incremental WebSocket sessions over
 //! local Unix domain sockets and optional authenticated TCP listeners.
 
 mod content;
@@ -10,23 +10,21 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
-    body::Bytes,
-    extract::{
-        DefaultBodyLimit, Path as AxumPath, Request as HttpRequest, State, WebSocketUpgrade,
-    },
+    extract::{Request as HttpRequest, State, WebSocketUpgrade},
     http::{
-        HeaderMap, Method as HttpMethod, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN},
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, ORIGIN},
     },
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
-    routing::{get, put},
+    routing::get,
 };
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{json, value::RawValue};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, UnixListener};
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{EnvironmentList, HostId, ListEnvironments, Method};
+use viz_config::{ExposeSecret as _, SecretString};
+use viz_protocol::{EnvironmentList, HostId, ListEnvironments};
 
 use crate::{
     config::Config,
@@ -34,10 +32,7 @@ use crate::{
     error::{Error, RequestError},
     rpc::{self, CallCtx, Principal, Route, handlers},
     tasks::{self, Tasks},
-    wire::{
-        BLOBS_PATH, HEALTH_PATH, Hello, HelloParams, Id, PROTOCOL_VERSION, RPC_PATH, Request,
-        Response, encode, params, raw_params,
-    },
+    wire::{HEALTH_PATH, Hello, HelloParams, Id, PROTOCOL_VERSION, RPC_PATH, Request},
     workspace::{self, Workspace},
 };
 
@@ -55,8 +50,8 @@ pub(crate) struct Server {
 
 #[derive(Clone)]
 struct TcpAuth {
-    client_token: Option<Arc<str>>,
-    peer_tokens: Arc<[(Arc<str>, Arc<str>)]>,
+    client_token: Option<Arc<SecretString>>,
+    peer_tokens: Arc<[(Arc<str>, Arc<SecretString>)]>,
 }
 
 impl TcpAuth {
@@ -87,10 +82,10 @@ impl TcpAuth {
         let mut matched = self
             .client_token
             .as_ref()
-            .filter(|token| bool::from(given.ct_eq(token.as_bytes())))
+            .filter(|token| bool::from(given.ct_eq(token.expose_secret().as_bytes())))
             .map(|_| Principal::Client);
         for (env_id, token) in self.peer_tokens.iter() {
-            if bool::from(given.ct_eq(token.as_bytes())) {
+            if bool::from(given.ct_eq(token.expose_secret().as_bytes())) {
                 matched = Some(Principal::Peer(Arc::clone(env_id)));
             }
         }
@@ -115,15 +110,8 @@ impl Listener {
         let guard_state = self.clone();
         Router::new()
             .route(HEALTH_PATH, get(health))
-            .route(RPC_PATH, get(upgrade).post(peer_rpc))
-            .route(
-                BLOBS_PATH,
-                put(peer_put_blob).layer(DefaultBodyLimit::max(
-                    viz_protocol::limits::ATTACHMENT_TOTAL_BYTES,
-                )),
-            )
+            .route(RPC_PATH, get(upgrade))
             .layer(middleware::from_fn_with_state(guard_state, guard))
-            .layer(DefaultBodyLimit::max(MAX_FRAME))
             .with_state(self)
     }
 }
@@ -137,13 +125,6 @@ async fn guard(
     if headers.contains_key(ORIGIN) {
         return (StatusCode::FORBIDDEN, "browser origin rejected").into_response();
     }
-    if request.method() == HttpMethod::POST && !is_json_content_type(headers) {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected Content-Type: application/json",
-        )
-            .into_response();
-    }
     if headers
         .get("x-viz-environment")
         .is_some_and(|value| value.as_bytes() != listener.server.environment.as_bytes())
@@ -151,23 +132,31 @@ async fn guard(
         return (StatusCode::BAD_REQUEST, "environment identity mismatch").into_response();
     }
     let principal = match &listener.transport {
-        Transport::Unix => Principal::Local,
+        Transport::Unix => match headers.get("x-viz-peer") {
+            Some(value) => match value.to_str() {
+                Ok(id) if crate::config::valid_name(id) && id != listener.server.environment => {
+                    Principal::Peer(Arc::from(id))
+                }
+                _ => return (StatusCode::BAD_REQUEST, "invalid peer identity").into_response(),
+            },
+            None => Principal::Local,
+        },
         Transport::Tcp(auth) => match auth.authenticate(headers) {
             Some(principal) => principal,
             None => return StatusCode::UNAUTHORIZED.into_response(),
         },
     };
+    let delegation = headers.contains_key("x-viz-peer-rpc");
+    if delegation && !matches!(principal, Principal::Peer(_)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    request.extensions_mut().insert(PeerRpc(delegation));
     request.extensions_mut().insert(principal);
     next.run(request).await
 }
 
-fn is_json_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-}
+#[derive(Clone, Copy)]
+struct PeerRpc(bool);
 
 impl Server {
     pub(crate) fn new(
@@ -295,122 +284,18 @@ async fn health(
 async fn upgrade(
     State(listener): State<Listener>,
     Extension(principal): Extension<Principal>,
+    Extension(PeerRpc(delegation)): Extension<PeerRpc>,
     ws: WebSocketUpgrade,
 ) -> HttpResponse {
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |socket| async move {
-            if let Err(error) = socket::connect(socket, listener.server, principal).await {
+            if let Err(error) =
+                socket::connect(socket, listener.server, principal, delegation).await
+            {
                 tracing::debug!(%error, "client disconnected");
             }
         })
-}
-
-async fn peer_rpc(
-    State(listener): State<Listener>,
-    Extension(principal): Extension<Principal>,
-    body: Bytes,
-) -> HttpResponse {
-    let Principal::Peer(source) = principal else {
-        return (
-            StatusCode::FORBIDDEN,
-            "HTTP RPC is restricted to authenticated peers",
-        )
-            .into_response();
-    };
-    let request = match parse_request(&body) {
-        Ok(request) => request,
-        Err(error) => {
-            return Json(Response::<Value>::new(Id::Null, Err(error.into()))).into_response();
-        }
-    };
-    let response = if request.method == HelloParams::NAME {
-        params::<HelloParams>(&request).and_then(|params| {
-            if params
-                .environment
-                .as_deref()
-                .is_some_and(|id| id != listener.server.environment)
-            {
-                return Err(Error::invalid(
-                    "peer RPC must address the receiving environment",
-                ));
-            }
-            encode(listener.server.hello(&params)?)
-        })
-    } else {
-        let ctx = CallCtx::peer_http(source);
-        let result = tokio::select! {
-            () = listener.server.stop.cancelled() => Err(Error::unavailable("server is stopping")),
-            result = listener.server.call(&ctx, request.method_name(), raw_params(&request)) => result,
-        };
-        match result {
-            Ok(value) => Ok(value),
-            Err(Error::Request(RequestError::Forbidden(message))) => {
-                return (StatusCode::FORBIDDEN, message).into_response();
-            }
-            Err(Error::Request(RequestError::UnknownMethod(_))) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    "method not permitted on peer HTTP RPC",
-                )
-                    .into_response();
-            }
-            Err(error) => Err(error),
-        }
-    };
-    Json(Response::new(request.id, response)).into_response()
-}
-
-async fn peer_put_blob(
-    State(listener): State<Listener>,
-    Extension(principal): Extension<Principal>,
-    AxumPath(sha): AxumPath<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> HttpResponse {
-    let Principal::Peer(_) = principal else {
-        return (
-            StatusCode::FORBIDDEN,
-            "blob upload is restricted to authenticated peers",
-        )
-            .into_response();
-    };
-    let octet_stream = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| {
-            media
-                .trim()
-                .eq_ignore_ascii_case("application/octet-stream")
-        });
-    if !octet_stream {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected Content-Type: application/octet-stream",
-        )
-            .into_response();
-    }
-    if body.len() > viz_protocol::limits::ATTACHMENT_TOTAL_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "blob exceeds 20 MiB limit").into_response();
-    }
-    match listener
-        .server
-        .workspace
-        .receive_peer_blob(&sha, body.to_vec())
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => {
-            let status = match error.kind() {
-                crate::error::Kind::Invalid => StatusCode::BAD_REQUEST,
-                crate::error::Kind::NotFound => StatusCode::NOT_FOUND,
-                crate::error::Kind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-                crate::error::Kind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, error.to_string()).into_response()
-        }
-    }
 }
 
 fn parse_request(data: &[u8]) -> Result<Request<'_>, RequestError> {

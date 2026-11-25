@@ -14,7 +14,7 @@ pub trait PeerMethod: Method + DeserializeOwned + Send {
 }
 
 /// Content-addressed attachment reference pushed to a peer via
-/// `PUT /v2/blobs/{sha}` before `task.receive`.
+/// the content WebSocket before `task.receive`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PeerAttachment {
     #[serde(flatten)]

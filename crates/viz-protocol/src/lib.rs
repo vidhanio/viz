@@ -124,10 +124,11 @@ impl MethodScope {
     /// Full operator session (local Unix socket, authenticated TCP client, or
     /// peer-proxied desktop/CLI WebSocket).
     pub const OPERATOR: Self = Self(1 << 0);
-    /// Server-to-server durable delegation RPC over authenticated peer HTTP.
+    /// Server-to-server durable delegation RPC over an authenticated peer
+    /// WebSocket.
     pub const PEER_DELEGATION: Self = Self(1 << 2);
     /// Cross-environment workspace RPC invoked by a peer's MCP tools over
-    /// authenticated peer HTTP.
+    /// an authenticated peer WebSocket.
     pub const PEER_TOOL: Self = Self(1 << 3);
 
     /// Combines two capability bitmasks.

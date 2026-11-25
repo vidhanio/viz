@@ -17,7 +17,6 @@ use crate::error::{Error, Kind, RequestError};
 
 pub(crate) const RPC_PATH: &str = "/v2/rpc";
 pub(crate) const HEALTH_PATH: &str = "/v2/health";
-pub(crate) const BLOBS_PATH: &str = "/v2/blobs/{sha}";
 
 pub(crate) use viz_acp::StoredAttachment;
 

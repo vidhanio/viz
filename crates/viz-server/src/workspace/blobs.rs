@@ -3,7 +3,6 @@
 //! disk uploads, and non-hardlinked read-only harness materialization.
 
 use std::{
-    fmt::Write as _,
     fs,
     io::{self, Write as _},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
@@ -83,7 +82,7 @@ impl StagedUpload {
             .map_err(|error| Error::unavailable(format!("flushing upload: {error}")))?;
         drop(file);
         tokio::task::spawn_blocking(move || {
-            let blob_id = format_hex(&self.hasher.finalize_reset());
+            let blob_id = hex::encode(self.hasher.finalize_reset());
             let permit = self.leases.lease_blob(&blob_id);
             let shard_dir = self.blobs_root.join("sha256").join(&blob_id[..2]);
             ensure_private_dir(&shard_dir)
@@ -106,16 +105,7 @@ impl StagedUpload {
 /// Computes the canonical lowercase 64-character SHA-256 hex digest of `bytes`.
 #[must_use]
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    format_hex(&Sha256::digest(bytes))
-}
-
-fn format_hex(digest: &[u8]) -> String {
-    digest
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Maps a validated SHA-256 hex digest to its confined `sha256/<ab>/<hex>`
@@ -151,12 +141,6 @@ impl BlobStore {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Marks `blob_id` as recently pushed by a peer (`PUT /v2/blobs/{sha}`)
-    /// so background GC preserves it while `task.receive` links it.
-    pub(crate) fn mark_peer_staged(&self, blob_id: &str) {
-        self.leases.mark_peer_staged(blob_id);
     }
 
     /// Starts a streamed disk-backed upload into `$STATE/<env>/blobs/uploads/`.

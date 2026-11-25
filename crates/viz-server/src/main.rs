@@ -12,6 +12,7 @@ mod environments;
 mod error;
 mod rpc;
 mod server;
+mod stdio;
 mod tasks;
 mod tools;
 mod wire;
@@ -48,6 +49,8 @@ struct Cli {
 enum Command {
     /// Start the server (also the default when no command is given).
     Serve,
+    /// Bridge stdin and stdout to the server Unix socket.
+    Stdio,
     /// Write JSON Schema for the shared wire types.
     Schema {
         /// Write to this file instead of stdout.
@@ -62,6 +65,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let _ = rustls::crypto::ring::default_provider().install_default();
     match cli.command.unwrap_or(Command::Serve) {
+        Command::Stdio => stdio(cli.config.as_deref()),
         Command::McpBridge => runtime()?.block_on(acp::bridge::run()).map_err(Into::into),
         Command::Schema { output } => {
             let schema = serde_json::json!({
@@ -95,6 +99,14 @@ fn main() -> Result<()> {
     }
 }
 
+fn stdio(explicit: Option<&std::path::Path>) -> Result<()> {
+    let path = config::load_socket(explicit)?;
+    let runtime = runtime()?;
+    let result = runtime.block_on(stdio::bridge(&path));
+    runtime.shutdown_background();
+    result
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -110,7 +122,7 @@ async fn run(config: Config, activation: daemon::Activated) -> Result<()> {
     };
     let stop = CancellationToken::new();
     let signals = daemon::shutdown_signals(stop.clone())?;
-    let peers = Arc::new(Peers::new(&config)?);
+    let peers = Arc::new(Peers::new(&config));
     let (mcp, listener) = Mcp::bind(tools::definitions()).await?;
     let workspace = Workspace::open(&config, mcp.clone()).await?;
     let tasks = Tasks::new(Arc::clone(&workspace), Arc::clone(&peers));

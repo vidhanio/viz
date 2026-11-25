@@ -4,8 +4,6 @@
 /// A missing identifier cannot establish that two processes share a host.
 #[must_use]
 pub fn local_host_fingerprint() -> Option<String> {
-    use std::fmt::Write as _;
-
     use sha2::{Digest as _, Sha256};
 
     let id = local_machine_id()?;
@@ -17,11 +15,7 @@ pub fn local_host_fingerprint() -> Option<String> {
     digest.update(b"viz host identity\0");
     digest.update(std::env::consts::OS);
     digest.update(id);
-    let mut encoded = String::with_capacity(64);
-    for byte in digest.finalize() {
-        write!(encoded, "{byte:02x}").ok()?;
-    }
-    Some(encoded)
+    Some(hex::encode(digest.finalize()))
 }
 
 #[cfg(target_os = "linux")]

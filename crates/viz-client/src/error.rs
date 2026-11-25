@@ -1,6 +1,6 @@
 //! Errors talking to the server.
 
-use crate::protocol::PROTOCOL_VERSION;
+use crate::protocol::{HelloParams, Method as _, PROTOCOL_VERSION, rpc::ErrorCode};
 
 /// Errors talking to the server.
 #[derive(Debug, thiserror::Error)]
@@ -12,6 +12,14 @@ pub enum Error {
         endpoint: String,
         /// The underlying error.
         source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// OpenSSH could not establish the remote transport.
+    #[error("SSH: {message}")]
+    Ssh {
+        /// OpenSSH diagnostic or upgrade failure.
+        message: String,
+        /// Whether manual intervention is needed before reconnecting.
+        permanent: bool,
     },
     /// The server returned a JSON-RPC error.
     #[error("{method}: server error {code}: {message}")]
@@ -47,12 +55,36 @@ pub enum Error {
     /// The connection closed.
     #[error("connection to the server closed")]
     Closed,
+    /// The peer reported a different environment from the configured
+    /// destination.
+    #[error("expected environment {expected}, server reported {actual}")]
+    Environment {
+        /// Configured destination.
+        expected: String,
+        /// Environment reported by the server.
+        actual: String,
+    },
     /// The server speaks another protocol version.
     #[error("server speaks protocol {server}, this client speaks {PROTOCOL_VERSION}")]
     Protocol {
         /// The server's version.
         server: u32,
     },
+}
+
+impl Error {
+    /// Whether retrying requires user intervention.
+    #[must_use]
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::Ssh { permanent, .. } => *permanent,
+            Self::Protocol { .. } | Self::Environment { .. } => true,
+            Self::Rpc { method, code, .. } => {
+                *method == HelloParams::NAME && *code == ErrorCode::INVALID_PARAMS
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A `Result` with this crate's [`Error`].

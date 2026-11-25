@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::rpc::Response;
 
 use crate::{
-    Endpoint, Error, Result,
+    Endpoint, Error, PeerIdentity, Result,
     protocol::{
         ClientInfo, ConfigureThread, CreateProject, DeleteThread, EntryPage, Harness,
         HarnessOptions, HarnessOptionsResult, Hello, HelloParams, LaunchThread, ListEntries,
@@ -66,7 +66,37 @@ impl Client {
         info: ClientInfo,
         environment: Option<String>,
     ) -> Result<Connection> {
+        Self::connect_with_peer(endpoint, info, environment, None).await
+    }
+
+    /// Connects a persistent control channel scoped to peer requests.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`].
+    pub async fn connect_peer(
+        endpoint: &Endpoint,
+        info: ClientInfo,
+        peer: PeerIdentity<'_>,
+    ) -> Result<Self> {
+        Self::connect_with_peer(
+            endpoint,
+            info,
+            Some(peer.destination.to_owned()),
+            Some(peer),
+        )
+        .await
+        .map(|connection| connection.client)
+    }
+
+    async fn connect_with_peer(
+        endpoint: &Endpoint,
+        info: ClientInfo,
+        environment: Option<String>,
+        peer: Option<PeerIdentity<'_>>,
+    ) -> Result<Connection> {
         let (notify_tx, notifications) = mpsc::channel(NOTIFICATION_CAPACITY);
+        let notify_tx = peer.is_none().then_some(notify_tx);
         let (transport, hello) = Transport::connect(
             endpoint,
             HelloParams {
@@ -75,9 +105,10 @@ impl Client {
                 environment,
                 channel: viz_protocol::ConnectionChannel::Control,
             },
+            peer,
             limits::MAX_WS_FRAME,
             OUTGOING_CAPACITY,
-            move |message, pending| dispatch(message, pending, &notify_tx),
+            move |message, pending| dispatch(message, pending, notify_tx.as_ref()),
         )
         .await?;
         let client = Self { transport };
@@ -87,6 +118,12 @@ impl Client {
             notifications,
             hello,
         })
+    }
+
+    /// Whether this connection has disconnected.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed()
     }
 
     /// Closes this WebSocket and fails calls that are still pending.
@@ -400,7 +437,7 @@ impl Client {
 fn dispatch(
     message: Message,
     pending: &Pending<u64, RpcReply>,
-    notifications: &mpsc::Sender<Notification>,
+    notifications: Option<&mpsc::Sender<Notification>>,
 ) -> bool {
     let Message::Text(text) = message else {
         return true;
@@ -416,7 +453,9 @@ fn dispatch(
         let reply = serde_json::from_value::<Response<'_, Value>>(value)
             .map(|reply| reply.payload.into_result());
         pending.resolve(&id, reply);
-    } else if value.get("method").is_some() {
+    } else if let Some(notifications) = notifications
+        && value.get("method").is_some()
+    {
         match serde_json::from_value(value) {
             Ok(notification) => {
                 if let Err(mpsc::error::TrySendError::Full(_)) =

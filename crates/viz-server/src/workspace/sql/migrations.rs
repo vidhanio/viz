@@ -15,9 +15,8 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, backup::Backup, params,
-};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, backup::Backup, params};
+use rusqlite_migration::{HookError, M, Migrations};
 
 use crate::workspace::blobs;
 
@@ -65,53 +64,69 @@ pub(super) fn open_reader(path: &Path) -> anyhow::Result<Connection> {
 }
 
 fn migrate(db: &mut Connection, path: &Path) -> anyhow::Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?;
-    let current = usize::try_from(current).context("invalid workspace schema version")?;
+    db.set_transaction_behavior(TransactionBehavior::Immediate);
+    let current = schema_version(db)?;
     ensure!(
         current <= MIGRATIONS.len(),
         "workspace schema version {current} exceeds supported version {}",
         MIGRATIONS.len()
     );
-    if current == MIGRATIONS.len() {
-        return Ok(());
-    }
-    let populated: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
-        [],
-        |row| row.get(0),
-    )?;
-    if populated {
-        backup(path, current)?;
-    }
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+    let migrations = MIGRATIONS.iter().enumerate().map(|(index, &sql)| {
         let version = index + 1;
-        if version == 15 {
-            migrate_prompts(&tx)?;
+        let first = index == current;
+        if first || matches!(version, 13 | 15 | 17) {
+            let path = path.to_owned();
+            M::up_with_hook("", move |tx| {
+                (|| -> anyhow::Result<()> {
+                    let populated = if first {
+                        ensure!(schema_version(tx)? == current, "workspace schema changed during startup");
+                        let populated = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        if populated {
+                            backup(&path, current)?;
+                        }
+                        populated
+                    } else {
+                        false
+                    };
+                    match version {
+                        15 => migrate_prompts(tx)?,
+                        17 => uuid_ids::migrate_uuid_ids(tx)?,
+                        _ => {}
+                    }
+                    tx.execute_batch(sql)?;
+                    if version == 1 && populated {
+                        ensure_baseline(tx)?;
+                    }
+                    if version == 13 {
+                        migrate_blobs(tx, &path)?;
+                    }
+                    if version == MIGRATIONS.len() {
+                        let mut check = tx.prepare("PRAGMA foreign_key_check")?;
+                        if let Some(row) = check.query([])?.next()? {
+                            let table: String = row.get(0)?;
+                            bail!("migrating the workspace left dangling references in {table}");
+                        }
+                    }
+                    Ok(())
+                })()
+                .map_err(|error| HookError::Hook(format!("workspace migration {version:04}: {error:#}")))
+            })
+        } else {
+            M::up(sql)
         }
-        if version == 17 {
-            uuid_ids::migrate_uuid_ids(&tx)?;
-        }
-        tx.execute_batch(sql)
-            .with_context(|| format!("applying workspace migration {version:04}"))?;
-        if populated && version == 1 {
-            ensure_baseline(&tx)?;
-        }
-        if version == 13 {
-            migrate_blobs(&tx, path)?;
-        }
-        tx.pragma_update(None, "user_version", i32::try_from(version)?)?;
-    }
-    let violation = tx
-        .query_row("PRAGMA foreign_key_check", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()?;
-    if let Some(table) = violation {
-        bail!("migrating the workspace left dangling references in {table}");
-    }
-    tx.commit()?;
+    });
+    Migrations::new(migrations.collect()).to_latest(db)?;
+    db.set_transaction_behavior(TransactionBehavior::Deferred);
     Ok(())
+}
+
+fn schema_version(db: &Connection) -> anyhow::Result<usize> {
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?;
+    usize::try_from(version).context("invalid workspace schema version")
 }
 
 /// Databases from before migrations carry no version, and the baseline leaves

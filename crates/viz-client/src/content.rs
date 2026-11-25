@@ -16,7 +16,7 @@ use viz_protocol::{
     encode_content_frame, limits, rpc::ErrorCode,
 };
 
-use crate::{Endpoint, Error, Result, transport::Transport};
+use crate::{Endpoint, Error, PeerIdentity, Result, transport::Transport};
 const OUTGOING_CAPACITY: usize = 64;
 const PULL_PIPELINE: usize = 4;
 
@@ -68,6 +68,34 @@ impl ContentClient {
         info: ClientInfo,
         environment: Option<String>,
     ) -> Result<Self> {
+        Self::connect_with_peer(endpoint, info, environment, None).await
+    }
+
+    /// Connects a persistent content channel scoped to peer uploads.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`].
+    pub async fn connect_peer(
+        endpoint: &Endpoint,
+        info: ClientInfo,
+        peer: PeerIdentity<'_>,
+    ) -> Result<Self> {
+        Self::connect_with_peer(
+            endpoint,
+            info,
+            Some(peer.destination.to_owned()),
+            Some(peer),
+        )
+        .await
+    }
+
+    async fn connect_with_peer(
+        endpoint: &Endpoint,
+        info: ClientInfo,
+        environment: Option<String>,
+        peer: Option<PeerIdentity<'_>>,
+    ) -> Result<Self> {
         let (transport, _) = Transport::connect(
             endpoint,
             HelloParams {
@@ -76,6 +104,7 @@ impl ContentClient {
                 environment,
                 channel: ConnectionChannel::Content,
             },
+            peer,
             limits::MAX_CONTENT_FRAME_BYTES,
             OUTGOING_CAPACITY,
             |message, pending| {
@@ -99,6 +128,12 @@ impl ContentClient {
             transport,
             next_upload: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    /// Whether this connection has disconnected.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed()
     }
 
     /// Closes this content WebSocket and fails any in-flight transfers.

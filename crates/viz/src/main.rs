@@ -68,6 +68,14 @@ fn print_config(explicit: Option<&Path>, server: &Connection) -> anyhow::Result<
     print_path("desktop", &Component::Desktop.path(None)?)?;
     print_path("cli", &Component::Cli.path(explicit)?)?;
     println!("\n[client.server]");
+    if let Some(ssh) = &server.ssh {
+        println!("ssh: {ssh}");
+        println!(
+            "command: {}",
+            server.command.as_deref().unwrap_or("viz-server")
+        );
+        return Ok(());
+    }
     if let Some(url) = server.url.as_deref() {
         println!(
             "url: {}",

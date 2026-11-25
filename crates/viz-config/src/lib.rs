@@ -11,10 +11,12 @@ mod paths;
 pub use host::local_host_fingerprint;
 mod secret;
 
+pub use secrecy::{ExposeSecret, SecretString};
+
 pub use crate::{
     connection::{Client, Connection},
     error::{Error, Result},
     file::Component,
     paths::{MAX_UNIX_SOCKET_PATH, Paths, default_socket, runtime_dir, validate_socket_path},
-    secret::{ResolveSecretError, Secret, SecretString},
+    secret::{ResolveSecretError, Secret},
 };

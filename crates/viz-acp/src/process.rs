@@ -110,7 +110,10 @@ fn launch_env(config: &HarnessConfig) -> Result<BTreeMap<String, String>> {
         let value = secret
             .resolve()
             .map_err(|_| Error::Environment(name.clone()))?;
-        env.insert(name.clone(), value);
+        env.insert(
+            name.clone(),
+            viz_config::ExposeSecret::expose_secret(&value).to_owned(),
+        );
     }
     let mut inherited: BTreeMap<_, _> = runtime_env().collect();
     inherited.extend(env);

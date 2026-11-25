@@ -30,6 +30,7 @@ fontique = { version = "0.12", default-features = false, features = [
 futures-util = { version = "0.3", default-features = false }
 futures = "0.3"
 git2 = { version = "0.21", default-features = false }
+hex = "0.4"
 http = "1"
 http-body-util = "0.1"
 ignore = "0.4"
@@ -52,22 +53,26 @@ octocrab = { version = "0.54", default-features = false, features = [
   "rustls-ring",
 ] }
 notify-rust = { version = "4", default-features = false }
+percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false }
 rmcp = "3.11"
 rfd = { version = "0.18", default-features = false }
-rusqlite = { version = "0.40", features = ["backup", "blob", "bundled"] }
+rusqlite = { version = "0.43", features = ["backup", "blob", "bundled"] }
+rusqlite_migration = "2.9"
 rustix = "1"
 rustls = { version = "0.23", default-features = false }
 schemars = "1"
 sd-notify = "0.5"
+secrecy = { version = "0.10", features = ["serde"] }
 serde = "1"
 serde-saphyr = { version = "2", default-features = false, features = [
   "deserialize",
 ] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
+shlex = "2"
 subtle = "2"
 tempfile = "3"
 windows-sys = "0.61"
