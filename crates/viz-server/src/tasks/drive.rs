@@ -231,12 +231,14 @@ impl Tasks {
             for attachment in &request.attachments {
                 match self
                     .workspace
-                    .read_blob(&attachment.blob, attachment.size)
+                    .read_blob(attachment.reference.blob.as_str(), attachment.size)
                     .await
                 {
                     Ok(bytes) => {
-                        if let Err(error) =
-                            self.peers.push_blob(target, &attachment.blob, bytes).await
+                        if let Err(error) = self
+                            .peers
+                            .push_blob(target, attachment.reference.blob.as_str(), bytes)
+                            .await
                         {
                             upload_err = Some(error);
                             break;
@@ -320,7 +322,7 @@ impl Tasks {
             None => self.apply(id, Command::Vanished).await?,
             Some(run) if (run.thread, run.id) == (receipt.thread, receipt.run) => {
                 self.apply(id, Command::Progressed(&run)).await?;
-                if is_open(run.status) {
+                if is_open(run.state.status()) {
                     return Ok(settling.map_or_else(|| self.pause(target), Advance::Settling));
                 }
             }

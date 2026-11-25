@@ -7,12 +7,12 @@ use std::collections::HashSet;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use viz_protocol::{
-    BlobAttachment, BlobInfo, Body, ContentKind, LiveTurn, Media, MediaBlob, RunId, ThreadId,
+    BlobInfo, BlobRef, Body, ContentKind, LiveTurn, Media, MediaBlob, RunId, ThreadId,
     peer::PeerAttachment,
 };
 
 use super::{
-    Workspace, blobs,
+    Workspace,
     reconcile::{BlobPermit, ResourceLeases},
     sql::{Conn, exec, row},
     store, thumbs,
@@ -81,9 +81,11 @@ pub(super) async fn stage_committed(
     drop(permit);
     Ok(BlobInfo {
         id: blob_id.clone(),
-        blob: blob_id,
-        name,
-        mime,
+        reference: BlobRef {
+            blob: digest(blob_id)?,
+            name,
+            mime,
+        },
         size,
     })
 }
@@ -219,8 +221,8 @@ pub(super) fn claim_prompt(
             if lookup(db, thread, id)?.is_some() {
                 stored.push(id.clone());
             } else {
-                staged.push(BlobAttachment {
-                    blob: id.clone(),
+                staged.push(BlobRef {
+                    blob: digest(id.clone())?,
                     name: name.clone(),
                     mime: mime.clone(),
                 });
@@ -242,18 +244,15 @@ pub(super) fn claim_staged(
     leases: &ResourceLeases,
     principal_key: &str,
     thread: ThreadId,
-    staged: &[BlobAttachment],
+    staged: &[BlobRef],
     stored_ids: &[String],
 ) -> Result<Vec<PromptAttachment>, Error> {
     let mut remaining = TOTAL_LIMIT;
     let mut attachments = Vec::with_capacity(staged.len() + stored_ids.len());
     for item in staged {
         validate_name(&item.name)?;
-        if !blobs::is_valid_blob_id(&item.blob) {
-            return Err(Error::invalid("invalid attachment blob identifier"));
-        }
-        let authorized = leases.has_client_stage(principal_key, &item.blob)
-            || lookup(db, thread, &item.blob)?.is_some();
+        let authorized = leases.has_client_stage(principal_key, item.blob.as_str())
+            || lookup(db, thread, item.blob.as_str())?.is_some();
         if !authorized {
             return Err(Error::invalid(format!(
                 "attachment blob {} is not staged by this client or owned by thread {thread}",
@@ -283,7 +282,7 @@ pub(super) fn claim_staged(
             ],
         )?;
         attachments.push(PromptAttachment {
-            id: item.blob.clone(),
+            id: item.blob.to_string(),
             name: item.name.clone(),
             mime: item.mime.clone(),
         });
@@ -294,8 +293,8 @@ pub(super) fn claim_staged(
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
         attachments.push(PromptAttachment {
             id: info.id,
-            name: info.name,
-            mime: info.mime,
+            name: info.reference.name,
+            mime: info.reference.mime,
         });
     }
     Ok(attachments)
@@ -481,16 +480,18 @@ pub(super) fn link_peer(
     let mut remaining = TOTAL_LIMIT;
     let mut attachments = Vec::with_capacity(refs.len());
     for item in refs {
-        validate_name(&item.name)?;
-        if !blobs::is_valid_blob_id(&item.blob) {
-            return Err(Error::invalid("invalid peer blob identifier"));
-        }
+        validate_name(&item.reference.name)?;
         let stored_size = row(
             db,
             "SELECT size FROM blobs WHERE id = ?1",
-            [item.blob.as_str().into()],
+            [item.reference.blob.as_str().into()],
         )?
-        .ok_or_else(|| Error::unavailable(format!("blob {} has not been pushed yet", item.blob)))?
+        .ok_or_else(|| {
+            Error::unavailable(format!(
+                "blob {} has not been pushed yet",
+                item.reference.blob
+            ))
+        })?
         .u64(0)?;
         if stored_size != item.size {
             return Err(Error::invalid("peer attachment size mismatch"));
@@ -504,16 +505,16 @@ pub(super) fn link_peer(
              ON CONFLICT(thread, id) DO UPDATE SET name = excluded.name, mime = excluded.mime",
             [
                 thread.into(),
-                item.blob.as_str().into(),
-                item.blob.as_str().into(),
-                item.name.as_str().into(),
-                item.mime.as_str().into(),
+                item.reference.blob.as_str().into(),
+                item.reference.blob.as_str().into(),
+                item.reference.name.as_str().into(),
+                item.reference.mime.as_str().into(),
             ],
         )?;
         attachments.push(PromptAttachment {
-            id: item.blob.clone(),
-            name: item.name.clone(),
-            mime: item.mime.clone(),
+            id: item.reference.blob.to_string(),
+            name: item.reference.name.clone(),
+            mime: item.reference.mime.clone(),
         });
     }
     Ok(attachments)
@@ -575,9 +576,11 @@ pub(super) async fn store_committed(
     drop(permit);
     Ok(BlobInfo {
         id: blob_id.clone(),
-        blob: blob_id,
-        name,
-        mime,
+        reference: BlobRef {
+            blob: digest(blob_id)?,
+            name,
+            mime,
+        },
         size,
     })
 }
@@ -589,14 +592,20 @@ pub(super) async fn prepare_delegated(
     workspace: &Workspace,
     principal_key: &str,
     parent: ThreadId,
-    uploads: Vec<BlobAttachment>,
-    stored_ids: &[String],
+    refs: Vec<viz_protocol::DelegateAttachment>,
 ) -> Result<Vec<PeerAttachment>, Error> {
-    if uploads.is_empty() && stored_ids.is_empty() {
+    if refs.is_empty() {
         return Ok(Vec::new());
     }
     let principal_key = principal_key.to_owned();
-    let stored_ids = stored_ids.to_vec();
+    let mut uploads = Vec::new();
+    let mut stored_ids = Vec::new();
+    for attachment in refs {
+        match attachment {
+            viz_protocol::DelegateAttachment::Staged { reference } => uploads.push(reference),
+            viz_protocol::DelegateAttachment::Stored { id } => stored_ids.push(id),
+        }
+    }
     let leases = std::sync::Arc::clone(&workspace.leases);
     let out = workspace
         .db
@@ -607,9 +616,11 @@ pub(super) async fn prepare_delegated(
             for item in refs {
                 let info = owned(tx, parent, &item.id)?;
                 out.push(PeerAttachment {
-                    blob: info.blob,
-                    name: item.name,
-                    mime: item.mime,
+                    reference: BlobRef {
+                        blob: info.reference.blob,
+                        name: item.name,
+                        mime: item.mime,
+                    },
                     size: info.size,
                 });
             }
@@ -647,7 +658,7 @@ pub(super) async fn materialize(
             let mut resolved = Vec::with_capacity(refs.len());
             for item in refs {
                 let info = owned(tx, thread, &item.id)?;
-                resolved.push((item, info.blob, info.size));
+                resolved.push((item, info.reference.blob, info.size));
             }
             Ok(resolved)
         })
@@ -661,7 +672,12 @@ pub(super) async fn materialize(
         let path = if written.insert((id.clone(), name.clone())) {
             workspace
                 .blobs
-                .materialize_copy(&blob, &directory, &name, size.min(TOTAL_LIMIT as u64))
+                .materialize_copy(
+                    blob.as_str(),
+                    &directory,
+                    &name,
+                    size.min(TOTAL_LIMIT as u64),
+                )
                 .await?
         } else {
             directory.join(&name)
@@ -698,9 +714,11 @@ fn lookup(db: &Conn, thread: ThreadId, id: &str) -> Result<Option<BlobInfo>, Err
     };
     Ok(Some(BlobInfo {
         id: row.str(0)?,
-        blob: row.str(1)?,
-        name: row.str(2)?,
-        mime: row.str(3)?,
+        reference: BlobRef {
+            blob: digest(row.str(1)?)?,
+            name: row.str(2)?,
+            mime: row.str(3)?,
+        },
         size: row.u64(4)?,
     }))
 }
@@ -721,4 +739,8 @@ fn validate_name(name: &str) -> Result<(), Error> {
 
 fn too_large() -> Error {
     Error::invalid("attachments exceed 20 MiB total")
+}
+
+fn digest(value: String) -> Result<viz_protocol::BlobDigest, Error> {
+    viz_protocol::BlobDigest::try_from(value).map_err(|error| Error::invalid(error.to_string()))
 }

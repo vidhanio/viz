@@ -4,7 +4,7 @@
 
 use std::{mem, time::Duration};
 
-use viz_client::protocol::{LaunchThread, RunId, SendInput, SendMode};
+use viz_client::protocol::{FileRoot, LaunchThread, RunId, SendInput, SendMode};
 
 use super::{
     NavKey,
@@ -69,9 +69,12 @@ pub(super) fn send_input(
             draft: thread.id,
             recovery: Box::new(submitted),
             params: Box::new(LaunchThread {
-                project: thread.project.clone(),
-                worktree: thread.worktree.clone(),
-                harness: thread.harness.clone(),
+                placement: viz_client::protocol::Placement {
+                    project: thread.project.clone(),
+                    worktree: thread.worktree.clone(),
+                    harness: thread.harness.clone(),
+                    ..viz_client::protocol::Placement::default()
+                },
                 options: thread.options.clone(),
                 access: thread.access.clone(),
                 prompt: Some(prompt),
@@ -201,16 +204,21 @@ pub(super) fn poll_completion(
 
 fn dispatch_file_search(model: &Model, query: String, effects: &mut Vec<Effect>) {
     let request = model.composer.completion.request;
-    let thread = model.selection.selected;
-    let project = thread.is_none().then(|| model.project_path()).flatten();
-    if thread.is_some() || project.is_some() {
-        effects.push(Effect::Server(ServerEffect::SearchFiles {
-            thread,
-            project: project.map(str::to_owned),
-            request,
-            query,
-        }));
-    }
+
+    let root = if let Some(thread) = model.selection.selected {
+        FileRoot::Thread { thread }
+    } else if let Some(project) = model.project_path() {
+        FileRoot::Project {
+            project: project.to_owned(),
+        }
+    } else {
+        return;
+    };
+    effects.push(Effect::Server(ServerEffect::SearchFiles {
+        root,
+        request,
+        query,
+    }));
 }
 
 pub(super) fn handle_completion_key(

@@ -35,21 +35,21 @@ impl Workspace {
         principal_key: String,
         mut args: LaunchThread,
     ) -> Result<Launched, Error> {
-        threads::validate_request_id(args.request_id.as_deref())?;
-        if let Some(project) = args.project.clone() {
+        if let Some(project) = args.placement.project.clone() {
             let (_, _, preferences) = self
                 .db
                 .read(move |conn| store::preferences(conn, &project))
                 .await?;
             viz_core::projects::launch_defaults(&mut args, preferences.settings);
         }
-        let Some(target) = args.worktree.clone() else {
+        let Some(target) = args.placement.worktree.clone() else {
             return self
                 .launch_in(principal_key, args, None)
                 .await
                 .map(|(launched, _)| launched);
         };
         let project = args
+            .placement
             .project
             .clone()
             .ok_or(placement::Rejection::NoProject)?;
@@ -58,7 +58,12 @@ impl Workspace {
         if let Some(found) = self
             .db
             .read_snapshot(move |tx| {
-                if let Some(found) = launched(tx, request_id.as_deref())? {
+                if let Some(found) = launched(
+                    tx,
+                    request_id
+                        .as_ref()
+                        .map(viz_protocol::IdempotencyKey::as_str),
+                )? {
                     return Ok(Some(found));
                 }
                 store::require_project(tx, &project_for_read)?;
@@ -97,7 +102,7 @@ impl Workspace {
         args: LaunchThread,
         placement: Option<&Placement>,
     ) -> Result<(Launched, bool), Error> {
-        let scratch = if args.project.is_none() && placement.is_none() {
+        let scratch = if args.placement.project.is_none() && placement.is_none() {
             let title = args.title.as_deref().map_or_else(
                 || titles::from_prompt(args.prompt.as_ref().map_or("", |prompt| &prompt.text)),
                 str::to_owned,
@@ -131,15 +136,20 @@ impl Workspace {
             .db
             .write(move |conn| {
                 let tx = sql::immediate(conn)?;
-                if let Some(found) = launched(&tx, args.request_id.as_deref())? {
+                if let Some(found) = launched(
+                    &tx,
+                    args.request_id
+                        .as_ref()
+                        .map(viz_protocol::IdempotencyKey::as_str),
+                )? {
                     return Ok((found, false));
                 }
                 threads::validate_title(args.title.as_deref())?;
-                let (harness, config) = ws.harness(args.harness.as_deref())?;
+                let (harness, config) = ws.harness(args.placement.harness.as_deref())?;
                 let access = if let Some(mode) = args.access {
                     let options = super::sessions::catalog(&tx, harness)?
                         .map_or_else(Vec::new, |catalog| {
-                            catalog.options(config, args.model.as_deref())
+                            catalog.options(config, args.placement.model.as_deref())
                         });
                     Some(requests::choose(&options, &mode)?)
                 } else {
@@ -151,11 +161,11 @@ impl Workspace {
                         cwd,
                         worktree: None,
                     },
-                    (None, None) => ws.checkout_for(&tx, args.project.as_deref())?,
+                    (None, None) => ws.checkout_for(&tx, args.placement.project.as_deref())?,
                 };
                 let session = SavedSession {
                     desired: args.options,
-                    selection: selection(args.model, args.thinking),
+                    selection: selection(args.placement.model, args.placement.thinking),
                     ..SavedSession::default()
                 };
                 let thread = store::create_thread(
@@ -164,7 +174,7 @@ impl Workspace {
                     &NewThread {
                         harness,
                         checkout: &checkout,
-                        project: args.project.as_deref(),
+                        project: args.placement.project.as_deref(),
                         parent: None,
                         parent_environment: None,
                         title: args.title.as_deref(),
@@ -184,7 +194,7 @@ impl Workspace {
                     exec(
                         &tx,
                         "INSERT INTO launch_requests (request_id, thread, run) VALUES (?1, ?2, ?3)",
-                        [request_id.into(), thread.into(), run.into()],
+                        [request_id.as_str().into(), thread.into(), run.into()],
                     )?;
                 }
                 tx.commit()?;
@@ -204,7 +214,6 @@ impl Workspace {
         args: SendInput,
     ) -> Result<Sent, Error> {
         let thread = args.thread;
-        threads::validate_request_id(args.request_id.as_deref())?;
         let ws = Arc::clone(self);
         let (sent, created) = self
             .db
@@ -212,7 +221,7 @@ impl Workspace {
                 let tx = sql::immediate(conn)?;
                 store::require(&tx, thread)?;
                 let previous = match &args.request_id {
-                    Some(request_id) => runs::by_request(&tx, thread, request_id)?,
+                    Some(request_id) => runs::by_request(&tx, thread, request_id.as_str())?,
                     None => None,
                 };
                 let state = decisions::SubmissionState {
@@ -233,7 +242,10 @@ impl Workspace {
                     thread,
                     NewRun {
                         origin: args.origin.as_ref(),
-                        request_id: args.request_id.as_deref(),
+                        request_id: args
+                            .request_id
+                            .as_ref()
+                            .map(viz_protocol::IdempotencyKey::as_str),
                         place,
                         ..NewRun::new(&args.prompt)
                     },

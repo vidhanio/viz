@@ -23,7 +23,7 @@ use crate::{
 
 /// Delay between reconnect attempts while disconnected.
 const RETRY: Duration = Duration::from_secs(3);
-const NOT_FOUND: i64 = -32001;
+use viz_client::protocol::rpc::ErrorCode;
 
 /// Starts the background Tokio thread owning the server WebSocket session.
 /// `first` fires once the first connection attempt has reached the UI queue.
@@ -370,7 +370,8 @@ impl Session<'_> {
         if let Some(thread) = *selected {
             match self.switch(Some(thread)).await {
                 Err(Error::Rpc {
-                    code: NOT_FOUND, ..
+                    code: ErrorCode::NOT_FOUND,
+                    ..
                 }) => *selected = None,
                 result => result?,
             }
@@ -381,7 +382,7 @@ impl Session<'_> {
                 session: self.id,
                 version: hello.version,
                 environment: hello.environment,
-                local_host: viz_client::protocol::HostId::local().as_ref() == Some(&hello.host),
+                local_host: viz_config::local_host_fingerprint().as_ref() == Some(&hello.host.0),
                 rev,
                 environments: environments.environments,
                 harnesses,
@@ -470,12 +471,11 @@ impl Session<'_> {
             ServerEffect::Abort(id) => self.client.stop_thread(id).await,
             ServerEffect::Project { op_id, change } => self.project(op_id, change).await,
             ServerEffect::SearchFiles {
-                thread,
-                project,
+                root,
                 request,
                 query,
             } => {
-                self.search_files(thread, project, request, query);
+                self.search_files(root, request, query);
                 Ok(())
             }
             ServerEffect::ProjectPalette(request, command) => {

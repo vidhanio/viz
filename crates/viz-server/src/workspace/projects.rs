@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use viz_core::projects;
-use viz_protocol::{ProjectId, ProjectSettingsPatch, Setting, ThreadId};
+use viz_protocol::{Patch, ProjectId, ProjectSettingsPatch, ThreadId};
 
 use super::{
     Workspace,
@@ -76,7 +76,7 @@ impl Workspace {
         if name.as_deref().is_some_and(|name| name.trim().is_empty()) {
             return Err(projects::Rejection::EmptyName.into());
         }
-        if let Some(Setting::Set(harness)) = &changes.default_harness {
+        if let Patch::Set(harness) = &changes.default_harness {
             self.harness(Some(harness))?;
         }
         if let Some(dirs) = &mut changes.additional_directories {

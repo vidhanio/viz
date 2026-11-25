@@ -182,7 +182,10 @@ impl Server {
             peers,
             tasks,
             environment: config.environment.clone(),
-            host: HostId::local().unwrap_or_else(|| HostId(uuid::Uuid::new_v4().to_string())),
+            host: HostId(
+                viz_config::local_host_fingerprint()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            ),
             stop,
         }
     }

@@ -16,9 +16,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::Mutex;
 use url::Url;
-use viz_config::Secret;
+use viz_config::SecretString;
 
-const CACHE_TTL: Duration = Duration::from_secs(15);
 const CACHE_CAPACITY: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -105,7 +104,7 @@ struct Inner {
 }
 
 struct Authenticated {
-    token: Secret,
+    token: SecretString,
     api: Octocrab,
     requests: Mutex<Requests>,
 }
@@ -118,7 +117,7 @@ struct Requests {
 
 #[derive(Clone)]
 struct Cached {
-    etag: Option<header::HeaderValue>,
+    etag: header::HeaderValue,
     at: Instant,
     body: Arc<str>,
 }
@@ -201,11 +200,11 @@ impl GitHub {
             return Err(Error::LoggedOut);
         }
         let token = String::from_utf8(output.stdout).map_err(|_| Error::LoggedOut)?;
-        let token = Secret::Inline(token.trim().to_owned());
+        let token = SecretString::new(token.trim().to_owned());
         let api = Octocrab::builder()
             .base_uri(self.0.api_origin.as_str())
             .map_err(|error| transport(&error, &token))?
-            .personal_token(token.resolve().map_err(|_| Error::LoggedOut)?)
+            .personal_token(token.expose().to_owned())
             .build()
             .map_err(|error| transport(&error, &token))?;
         let auth = Arc::new(Authenticated {
@@ -251,20 +250,15 @@ impl GitHub {
         let route = self.rest(path);
         let key = format!("{route}\n{}", accept.unwrap_or_default());
         let auth = self.auth().await?;
-        let cached = auth.requests.lock().await.cache.get(&key).cloned();
-        if let Some(entry) = &cached
-            && entry.at.elapsed() < CACHE_TTL
-        {
-            return Ok(Arc::clone(&entry.body));
-        }
         auth.admit().await?;
+        let cached = auth.requests.lock().await.cache.get(&key).cloned();
         let api = &auth.api;
         let mut headers = HeaderMap::new();
         if let Some(accept) = accept {
             headers.insert(header::ACCEPT, header::HeaderValue::from_static(accept));
         }
-        if let Some(etag) = cached.as_ref().and_then(|entry| entry.etag.clone()) {
-            headers.insert(header::IF_NONE_MATCH, etag);
+        if let Some(entry) = &cached {
+            headers.insert(header::IF_NONE_MATCH, entry.etag.clone());
         }
         let response = within(
             api._get_with_headers(route.as_str(), Some(headers)),
@@ -275,22 +269,21 @@ impl GitHub {
         let etag = response.headers().get(header::ETAG).cloned();
         self.forget_unauthorized(status, &auth).await;
         let throttled = auth.record_limit(status, response.headers()).await;
-        let entry = if status == StatusCode::NOT_MODIFIED {
-            Cached {
-                at: Instant::now(),
-                ..cached.ok_or(Error::Http(status))?
-            }
-        } else {
-            require_success(status, throttled)?;
-            let body = read_bounded_body(response, &auth.token).await?;
-            Cached {
-                etag,
-                at: Instant::now(),
-                body: Arc::from(body),
-            }
-        };
-        let body = Arc::clone(&entry.body);
+        if status == StatusCode::NOT_MODIFIED {
+            return cached.map(|entry| entry.body).ok_or(Error::Http(status));
+        }
+        require_success(status, throttled)?;
+        let body: Arc<str> = Arc::from(read_bounded_body(response, &auth.token).await?);
         let mut requests = auth.requests.lock().await;
+        let Some(etag) = etag else {
+            requests.cache.remove(&key);
+            return Ok(body);
+        };
+        let entry = Cached {
+            etag,
+            at: Instant::now(),
+            body: Arc::clone(&body),
+        };
         if requests.cache.len() >= CACHE_CAPACITY
             && !requests.cache.contains_key(&key)
             && let Some(oldest) = requests
@@ -452,7 +445,10 @@ pub fn missing_graphql(message: &'static str) -> Error {
     }
 }
 
-async fn read_bounded_body<B>(response: http::Response<B>, token: &Secret) -> Result<String, Error>
+async fn read_bounded_body<B>(
+    response: http::Response<B>,
+    token: &SecretString,
+) -> Result<String, Error>
 where
     B: http_body_util::BodyExt,
     B::Error: StdError + Send + Sync + 'static,
@@ -488,7 +484,7 @@ where
 
 async fn within<T>(
     request: impl Future<Output = octocrab::Result<T>>,
-    token: &Secret,
+    token: &SecretString,
 ) -> Result<T, Error> {
     tokio::time::timeout(REQUEST_TIMEOUT, request)
         .await
@@ -496,7 +492,7 @@ async fn within<T>(
         .map_err(|error| transport(&error, token))
 }
 
-fn transport(error: &octocrab::Error, token: &Secret) -> Error {
+fn transport(error: &octocrab::Error, token: &SecretString) -> Error {
     let message = match error {
         octocrab::Error::GitHub { .. } | octocrab::Error::Graphql { .. } => {
             "unexpected API error envelope".to_owned()
@@ -519,7 +515,7 @@ fn transport(error: &octocrab::Error, token: &Secret) -> Error {
     Error::Transport(TransportFailure { message })
 }
 
-fn sanitized(message: &str, token: &Secret) -> String {
+fn sanitized(message: &str, token: &SecretString) -> String {
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)header|authorization|cookie|bearer|basic |\b(?:[a-z][a-z0-9]*(?:-[a-z0-9]+)+|accept|host|etag|date|link|vary|location)["']?\s*[:=]"#)
             .expect("header diagnostic regex is valid")
@@ -538,10 +534,7 @@ fn sanitized(message: &str, token: &Secret) -> String {
     if SENSITIVE.is_match(&plain) {
         return "diagnostic contains HTTP authentication or headers".to_owned();
     }
-    let scrubbed = token.resolve().ok().map_or_else(
-        || plain.clone(),
-        |secret| plain.replace(&secret, "[redacted]"),
-    );
+    let scrubbed = plain.replace(token.expose(), "[redacted]");
     let scrubbed = TOKEN.replace_all(&scrubbed, "[redacted]");
     URL.replace_all(&scrubbed, "[URL]")
         .chars()

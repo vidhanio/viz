@@ -33,8 +33,6 @@ pub enum Rejection {
     NoProject,
     #[error("the thread moved concurrently")]
     Moved,
-    #[error("requestId must contain 1 to 256 characters")]
-    RequestId,
 }
 
 /// Validate an explicit title before recording it as user-owned.
@@ -44,18 +42,6 @@ pub enum Rejection {
 pub fn validate_title(title: Option<&str>) -> Result<(), Rejection> {
     if title == Some("") {
         Err(Rejection::EmptyTitle)
-    } else {
-        Ok(())
-    }
-}
-
-/// Validate a launch or send retry key.
-///
-/// # Errors
-/// Rejects empty and oversized keys.
-pub fn validate_request_id(request_id: Option<&str>) -> Result<(), Rejection> {
-    if request_id.is_some_and(|id| id.is_empty() || id.chars().count() > 256) {
-        Err(Rejection::RequestId)
     } else {
         Ok(())
     }

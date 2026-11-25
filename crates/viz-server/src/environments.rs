@@ -11,12 +11,14 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use jsonrpsee_types::{Id, Response, ResponsePayload, TwoPointZero};
 use reqwest::{Client, header::HeaderValue, redirect::Policy};
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use url::{Host, Url};
-use viz_protocol::{ClientInfo, ClientKind, HelloParams, Method};
+use viz_protocol::{
+    ClientInfo, ClientKind, HelloParams, Method,
+    rpc::{Id, Request, Response},
+};
 
 use crate::{
     config::Config,
@@ -278,14 +280,6 @@ impl Peers {
         params: &(impl Serialize + Sync),
         timeout: Duration,
     ) -> Result<Result<M::Response, Error>, PeerRpcError> {
-        #[derive(Serialize)]
-        struct Request<'a, P> {
-            jsonrpc: TwoPointZero,
-            id: u64,
-            method: &'a str,
-            params: &'a P,
-        }
-
         let _permit = peer.permits.acquire().await?;
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let mut response = self
@@ -293,12 +287,7 @@ impl Peers {
             .post(peer.url.clone())
             .bearer_auth(&peer.token)
             .header("x-viz-environment", &peer.destination)
-            .json(&Request {
-                jsonrpc: TwoPointZero,
-                id,
-                method: M::NAME,
-                params,
-            })
+            .json(&Request::new(Id::Number(id), M::NAME, params))
             .timeout(timeout)
             .send()
             .await?;
@@ -319,15 +308,13 @@ impl Peers {
             bytes.extend_from_slice(&chunk);
         }
         let reply: Response<'_, M::Response> = serde_json::from_slice(&bytes)?;
-        if reply.jsonrpc.is_none() || reply.id != Id::Number(id) {
+        if reply.id != Id::Number(id) {
             return Err(PeerRpcError::MismatchedReply);
         }
-        Ok(match reply.payload {
-            ResponsePayload::Success(value) => Ok(value.into_owned()),
-            ResponsePayload::Error(error) => {
-                Err(crate::wire::peer_error(error.code(), error.message()))
-            }
-        })
+        Ok(reply
+            .payload
+            .into_result()
+            .map_err(|error| crate::wire::peer_error(error.code, &error.message)))
     }
 }
 

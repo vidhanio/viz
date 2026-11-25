@@ -1,6 +1,6 @@
 //! Convert an edited project setting into a typed server patch.
 
-use viz_client::protocol::{ProjectAutoSettle, ProjectIconChange, ProjectSettingsPatch, Setting};
+use viz_client::protocol::{Patch, ProjectAutoSettle, ProjectIconChange, ProjectSettingsPatch};
 
 use crate::{effects::projects::ProjectRequest, model::projects::Field};
 
@@ -8,11 +8,11 @@ pub(super) fn edit(project: String, field: &Field, value: &str) -> Result<Projec
     let mut patch = ProjectSettingsPatch::default();
     let mut name = None;
     let setting = || {
-        Some(if value.is_empty() {
-            Setting::Clear
+        if value.is_empty() {
+            Patch::Clear
         } else {
-            Setting::Set(value.into())
-        })
+            Patch::Set(value.into())
+        }
     };
     match field {
         Field::Name if value.is_empty() => return Err("Enter a project name.".into()),
@@ -35,7 +35,7 @@ pub(super) fn edit(project: String, field: &Field, value: &str) -> Result<Projec
                 .ok()
                 .filter(|days| *days > 0)
                 .ok_or("Enter a positive number of days.")?;
-            patch.auto_settle = Some(Setting::Set(ProjectAutoSettle::AfterDays { days }));
+            patch.auto_settle = Patch::Set(ProjectAutoSettle::AfterDays { days });
         }
         Field::Emoji if value.is_empty() => return Err("Enter an emoji.".into()),
         Field::Emoji => {

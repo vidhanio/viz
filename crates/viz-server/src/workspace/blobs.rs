@@ -118,19 +118,10 @@ fn format_hex(digest: &[u8]) -> String {
         })
 }
 
-/// Returns whether `id` is a valid canonical lowercase SHA-256 hex digest.
-#[must_use]
-pub(crate) fn is_valid_blob_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-}
-
 /// Maps a validated SHA-256 hex digest to its confined `sha256/<ab>/<hex>`
 /// relative path inside the blob root.
 pub(crate) fn blob_rel_path(blob_id: &str) -> Result<RelPath, Error> {
-    if !is_valid_blob_id(blob_id) {
+    if !viz_protocol::BlobDigest::is_valid(blob_id) {
         return Err(Error::invalid("invalid blob identifier"));
     }
     RelPath::parse(&format!("sha256/{}/{}", &blob_id[..2], blob_id))

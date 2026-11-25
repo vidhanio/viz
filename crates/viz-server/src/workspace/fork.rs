@@ -22,7 +22,6 @@ impl Workspace {
     /// the fork fails or repeats an earlier request, in a tracked job that
     /// outlives a caller who stops waiting.
     pub(super) async fn fork(self: &Arc<Self>, args: ForkThread) -> Result<Forked, Error> {
-        threads::validate_request_id(args.request_id.as_deref())?;
         threads::validate_title(args.title.as_deref())?;
         let Some(target) = args.worktree.clone() else {
             return self.fork_in(args, None).await.map(|(forked, _)| forked);
@@ -32,7 +31,12 @@ impl Workspace {
         let precheck = self
             .db
             .read_snapshot(move |tx| {
-                if let Some(found) = by_request(tx, request_id.as_deref())? {
+                if let Some(found) = by_request(
+                    tx,
+                    request_id
+                        .as_ref()
+                        .map(viz_protocol::IdempotencyKey::as_str),
+                )? {
                     return Ok(Err(found));
                 }
                 let binding = store::binding(tx, source_thread)?;
@@ -86,7 +90,12 @@ impl Workspace {
             let precheck = self
                 .db
                 .read_snapshot(move |tx| {
-                    if let Some(found) = by_request(tx, request_id.as_deref())? {
+                    if let Some(found) = by_request(
+                        tx,
+                        request_id
+                            .as_ref()
+                            .map(viz_protocol::IdempotencyKey::as_str),
+                    )? {
                         return Ok(Err(found));
                     }
                     let binding = store::binding(tx, source_thread)?;
@@ -134,7 +143,7 @@ impl Workspace {
             .db
             .write(move |conn| {
                 let tx = sql::immediate(conn)?;
-                if let Some(found) = by_request(&tx, args.request_id.as_deref())? {
+                if let Some(found) = by_request(&tx, args.request_id.as_ref().map(viz_protocol::IdempotencyKey::as_str))? {
                     return Ok((found, false));
                 }
                 let binding = store::binding(&tx, source)?;
@@ -226,7 +235,7 @@ impl Workspace {
                     exec(
                         &tx,
                         "INSERT INTO fork_requests (request_id, thread, prompt) VALUES (?1, ?2, ?3)",
-                        [request_id.into(), thread.into(), prompt.as_ref().map(store::json).transpose()?.into()],
+                        [request_id.as_str().into(), thread.into(), prompt.as_ref().map(store::json).transpose()?.into()],
                     )?;
                 }
                 tx.commit()?;

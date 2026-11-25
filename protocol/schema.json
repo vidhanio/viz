@@ -1,5 +1,5 @@
 {
-  "protocol": 4,
+  "protocol": 5,
   "methods": {
     "hello": {
       "scopes": [
@@ -624,40 +624,10 @@
               "null"
             ]
           },
-          "project": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "worktree": {
-            "description": "Checkout of the project to run in: `{\"mode\": \"new\"}` isolates the\nchild on a new branch. Omit to use `project`'s checkout, or the\nparent's checkout when `project` is omitted too.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/WorktreeTarget"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "harness": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "thinking": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "placement": {
+            "description": "Placement of a new child thread. Omit to inherit the parent's checkout.",
+            "$ref": "#/$defs/Placement",
+            "default": {}
           },
           "thread": {
             "anyOf": [
@@ -676,22 +646,18 @@
           "attachments": {
             "type": "array",
             "items": {
-              "$ref": "#/$defs/BlobAttachment"
-            }
-          },
-          "attachmentIds": {
-            "type": "array",
-            "items": {
-              "type": "string"
+              "$ref": "#/$defs/DelegateAttachment"
             }
           },
           "requestId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "minLength": 1,
-            "maxLength": 256
+            "anyOf": [
+              {
+                "$ref": "#/$defs/IdempotencyKey"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "title": {
             "description": "A short name for the task and its new thread. Defaults to the start of\n`text`.",
@@ -712,6 +678,49 @@
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "Placement": {
+            "description": "Project, checkout, and initial runner options for a new thread.",
+            "type": "object",
+            "properties": {
+              "project": {
+                "description": "Registered project directory, if specified.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree": {
+                "description": "Checkout selection. Omit to use the workspace default.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorktreeTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "harness": {
+                "description": "Configured runner. Omit to use the workspace or project default.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thinking": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -776,13 +785,52 @@
               }
             ]
           },
-          "BlobAttachment": {
-            "description": "Reference to a binary blob already staged via the content WebSocket.",
+          "DelegateAttachment": {
+            "description": "An attachment supplied with a delegated task.",
+            "oneOf": [
+              {
+                "description": "A blob staged by the caller on the content channel.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "staged"
+                  },
+                  "reference": {
+                    "$ref": "#/$defs/BlobRef"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reference"
+                ]
+              },
+              {
+                "description": "An attachment already belonging to the parent thread.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "stored"
+                  },
+                  "id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ]
+              }
+            ]
+          },
+          "BlobRef": {
+            "description": "Content digest and presentation metadata for a named attachment.",
             "type": "object",
             "properties": {
               "blob": {
                 "description": "Canonical lowercase SHA-256 hex digest returned by `UploadStage` or\n`UploadFinish`.",
-                "type": "string"
+                "$ref": "#/$defs/BlobDigest"
               },
               "name": {
                 "description": "Display name.",
@@ -798,6 +846,15 @@
               "name",
               "mime"
             ]
+          },
+          "BlobDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "IdempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
           }
         }
       },
@@ -1054,6 +1111,7 @@
         ],
         "$defs": {
           "Run": {
+            "description": "The current state of a run and any result carried by that state.",
             "type": "object",
             "properties": {
               "id": {
@@ -1065,21 +1123,6 @@
               "kind": {
                 "description": "What started the run.",
                 "$ref": "#/$defs/RunKind"
-              },
-              "status": {
-                "$ref": "#/$defs/RunStatus"
-              },
-              "answer": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "usage": {
                 "anyOf": [
@@ -1095,8 +1138,99 @@
             "required": [
               "id",
               "thread",
-              "kind",
-              "status"
+              "kind"
+            ],
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "queued"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "running"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "completed"
+                  },
+                  "answer": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "failed"
+                  },
+                  "error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "cancelled"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "interrupted"
+                  },
+                  "error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              }
             ]
           },
           "RunId": {
@@ -1122,17 +1256,6 @@
                 "type": "string",
                 "const": "unprompted"
               }
-            ]
-          },
-          "RunStatus": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "running",
-              "completed",
-              "failed",
-              "cancelled",
-              "interrupted"
             ]
           },
           "TurnUsage": {
@@ -3780,7 +3903,7 @@
                   },
                   "blob": {
                     "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "type": "string"
+                    "$ref": "#/$defs/BlobDigest"
                   }
                 },
                 "required": [
@@ -3790,6 +3913,10 @@
                 ]
               }
             ]
+          },
+          "BlobDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -5814,7 +5941,7 @@
                   },
                   "blob": {
                     "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "type": "string"
+                    "$ref": "#/$defs/BlobDigest"
                   }
                 },
                 "required": [
@@ -5824,6 +5951,10 @@
                 ]
               }
             ]
+          },
+          "BlobDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -6136,7 +6267,7 @@
                   },
                   "blob": {
                     "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "type": "string"
+                    "$ref": "#/$defs/BlobDigest"
                   }
                 },
                 "required": [
@@ -6146,6 +6277,10 @@
                 ]
               }
             ]
+          },
+          "BlobDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -6266,15 +6401,7 @@
                 "default": null
               },
               "order": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Setting"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
+                "$ref": "#/$defs/Nullable_int64"
               },
               "archived": {
                 "type": [
@@ -6284,26 +6411,10 @@
                 "default": null
               },
               "defaultHarness": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Setting2"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
+                "$ref": "#/$defs/Nullable_string"
               },
               "defaultModel": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Setting2"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
+                "$ref": "#/$defs/Nullable_string"
               },
               "defaultOptions": {
                 "type": [
@@ -6327,26 +6438,10 @@
                 "default": null
               },
               "baseBranch": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Setting2"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
+                "$ref": "#/$defs/Nullable_string"
               },
               "branchPrefix": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Setting2"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
+                "$ref": "#/$defs/Nullable_string"
               },
               "additionalDirectories": {
                 "type": [
@@ -6359,15 +6454,7 @@
                 "default": null
               },
               "autoSettle": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Setting3"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
+                "$ref": "#/$defs/Nullable_ProjectAutoSettle"
               }
             }
           },
@@ -6445,7 +6532,7 @@
                     "type": "string"
                   },
                   "blob": {
-                    "type": "string"
+                    "$ref": "#/$defs/BlobDigest"
                   }
                 },
                 "required": [
@@ -6456,71 +6543,21 @@
               }
             ]
           },
-          "Setting": {
-            "description": "Replace a nullable preference or resume inheriting its default.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "op": {
-                    "type": "string",
-                    "const": "set"
-                  },
-                  "value": {
-                    "type": "integer",
-                    "format": "int64"
-                  }
-                },
-                "required": [
-                  "op",
-                  "value"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "op": {
-                    "type": "string",
-                    "const": "clear"
-                  }
-                },
-                "required": [
-                  "op"
-                ]
-              }
-            ]
+          "BlobDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           },
-          "Setting2": {
-            "description": "Replace a nullable preference or resume inheriting its default.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "op": {
-                    "type": "string",
-                    "const": "set"
-                  },
-                  "value": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "op",
-                  "value"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "op": {
-                    "type": "string",
-                    "const": "clear"
-                  }
-                },
-                "required": [
-                  "op"
-                ]
-              }
+          "Nullable_int64": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "Nullable_string": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "OptionValue": {
@@ -6543,36 +6580,13 @@
               "newWorktree"
             ]
           },
-          "Setting3": {
-            "description": "Replace a nullable preference or resume inheriting its default.",
-            "oneOf": [
+          "Nullable_ProjectAutoSettle": {
+            "anyOf": [
               {
-                "type": "object",
-                "properties": {
-                  "op": {
-                    "type": "string",
-                    "const": "set"
-                  },
-                  "value": {
-                    "$ref": "#/$defs/ProjectAutoSettle"
-                  }
-                },
-                "required": [
-                  "op",
-                  "value"
-                ]
+                "$ref": "#/$defs/ProjectAutoSettle"
               },
               {
-                "type": "object",
-                "properties": {
-                  "op": {
-                    "type": "string",
-                    "const": "clear"
-                  }
-                },
-                "required": [
-                  "op"
-                ]
+                "type": "null"
               }
             ]
           },
@@ -8389,18 +8403,6 @@
                   "null"
                 ]
               },
-              "model": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "thinking": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "prompt": {
                 "anyOf": [
                   {
@@ -8412,27 +8414,24 @@
                 ]
               },
               "requestId": {
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/IdempotencyKey"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "project": {
-                "description": "Project directory. Omit to create a private scratch directory.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "harness": {
-                "description": "Configured runner; absent uses the server default.",
+                "description": "Registered project directory, if specified.",
                 "type": [
                   "string",
                   "null"
                 ]
               },
               "worktree": {
-                "description": "Where in the project's repository to run. Omit to use the project's\ndefault checkout mode. Requires `project`.",
+                "description": "Checkout selection. Omit to use the workspace default.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/WorktreeTarget"
@@ -8440,6 +8439,25 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "harness": {
+                "description": "Configured runner. Omit to use the workspace or project default.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thinking": {
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "access": {
@@ -8710,6 +8728,11 @@
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "IdempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -9940,23 +9963,8 @@
         "description": "Search a thread's working directory or a registered project for files.",
         "type": "object",
         "properties": {
-          "thread": {
-            "description": "Thread whose working directory is searched. Supply exactly one target.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/ThreadId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "project": {
-            "description": "Registered project directory searched for a draft.",
-            "type": [
-              "string",
-              "null"
-            ]
+          "root": {
+            "$ref": "#/$defs/FileRoot"
           },
           "query": {
             "description": "Fuzzy path query.",
@@ -9974,9 +9982,51 @@
           }
         },
         "required": [
+          "root",
           "query"
         ],
         "$defs": {
+          "FileRoot": {
+            "description": "Root directory confining a workspace file read.",
+            "oneOf": [
+              {
+                "description": "Confine reads to the thread's working directory.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "thread"
+                  },
+                  "thread": {
+                    "description": "Owning thread id.",
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "thread"
+                ]
+              },
+              {
+                "description": "Confine reads to a registered project directory.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "project"
+                  },
+                  "project": {
+                    "description": "Registered project path.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "project"
+                ]
+              }
+            ]
+          },
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
@@ -10314,15 +10364,15 @@
             "type": "string"
           },
           "blob": {
-            "description": "Lowercase SHA-256 hex digest of the stored content bytes.",
-            "type": "string"
+            "description": "Canonical lowercase SHA-256 hex digest returned by `UploadStage` or\n`UploadFinish`.",
+            "$ref": "#/$defs/BlobDigest"
           },
           "name": {
-            "description": "Original filename.",
+            "description": "Display name.",
             "type": "string"
           },
           "mime": {
-            "description": "MIME media type.",
+            "description": "Media type.",
             "type": "string"
           },
           "size": {
@@ -10338,7 +10388,13 @@
           "name",
           "mime",
           "size"
-        ]
+        ],
+        "$defs": {
+          "BlobDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
       }
     },
     "thread.launch": {
@@ -10359,18 +10415,6 @@
               "null"
             ]
           },
-          "model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "thinking": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "prompt": {
             "anyOf": [
               {
@@ -10382,27 +10426,24 @@
             ]
           },
           "requestId": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/IdempotencyKey"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "project": {
-            "description": "Project directory. Omit to create a private scratch directory.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "harness": {
-            "description": "Configured runner; absent uses the server default.",
+            "description": "Registered project directory, if specified.",
             "type": [
               "string",
               "null"
             ]
           },
           "worktree": {
-            "description": "Where in the project's repository to run. Omit to use the project's\ndefault checkout mode. Requires `project`.",
+            "description": "Checkout selection. Omit to use the workspace default.",
             "anyOf": [
               {
                 "$ref": "#/$defs/WorktreeTarget"
@@ -10410,6 +10451,25 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "harness": {
+            "description": "Configured runner. Omit to use the workspace or project default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thinking": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "access": {
@@ -10681,6 +10741,11 @@
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
+          "IdempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
             "oneOf": [
@@ -10918,9 +10983,13 @@
           },
           "requestId": {
             "description": "Idempotency key: a retry with the same id returns the same thread.",
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/IdempotencyKey"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },
@@ -11052,6 +11121,11 @@
                 ]
               }
             ]
+          },
+          "IdempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
           }
         }
       },
@@ -11362,9 +11436,13 @@
           },
           "requestId": {
             "description": "Idempotency key: a retry with the same id returns the same run.",
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/IdempotencyKey"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "origin": {
@@ -11640,6 +11718,11 @@
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "IdempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
           },
           "Origin": {
             "description": "Where an input came from, so its reply is routed back there.",
@@ -15071,7 +15154,7 @@
                   },
                   "blob": {
                     "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "type": "string"
+                    "$ref": "#/$defs/BlobDigest"
                   }
                 },
                 "required": [
@@ -15081,6 +15164,10 @@
                 ]
               }
             ]
+          },
+          "BlobDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -18844,7 +18931,7 @@
               },
               "blob": {
                 "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                "type": "string"
+                "$ref": "#/$defs/BlobDigest"
               }
             },
             "required": [
@@ -18854,6 +18941,10 @@
             ]
           }
         ]
+      },
+      "BlobDigest": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
       },
       "DefaultCheckout": {
         "type": "string",

@@ -52,7 +52,7 @@ pub(crate) enum Error {
     #[error("{message}")]
     Peer {
         kind: Kind,
-        code: i32,
+        code: viz_protocol::rpc::ErrorCode,
         message: String,
     },
     #[error("environment {environment}: {source}")]

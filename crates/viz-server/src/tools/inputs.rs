@@ -23,7 +23,7 @@ pub(super) struct SendText {
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<SendMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    request_id: Option<String>,
+    request_id: Option<viz_protocol::IdempotencyKey>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

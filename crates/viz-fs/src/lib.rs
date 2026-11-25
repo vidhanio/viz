@@ -550,23 +550,22 @@ pub fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
 /// Sniffs a MIME type from magic bytes first, falling back to `path`'s
 /// extension.
 #[must_use]
-pub fn sniff_mime(path: &Path, prefix: &[u8]) -> String {
+pub fn sniff_mime(path: &Path, prefix: &[u8]) -> &'static str {
     if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "image/png".to_owned();
+        return "image/png";
     }
     if prefix.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return "image/jpeg".to_owned();
+        return "image/jpeg";
     }
     if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
-        return "image/gif".to_owned();
+        return "image/gif";
     }
     if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP" {
-        return "image/webp".to_owned();
+        return "image/webp";
     }
     mime_guess::from_path(path)
         .first_raw()
         .unwrap_or("application/octet-stream")
-        .to_owned()
 }
 
 fn looks_binary(prefix: &[u8], truncated: bool) -> bool {

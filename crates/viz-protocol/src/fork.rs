@@ -25,7 +25,7 @@ pub struct ForkThread {
     pub title: Option<String>,
     /// Idempotency key: a retry with the same id returns the same thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
+    pub request_id: Option<crate::IdempotencyKey>,
 }
 
 /// Where a fork leaves its source.

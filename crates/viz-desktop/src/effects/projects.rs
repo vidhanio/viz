@@ -118,7 +118,7 @@ async fn execute(
                 .await?;
             let icon = ProjectIconChange::Uploaded {
                 media_type: file.mime,
-                blob: staged.blob,
+                blob: staged.reference.blob,
             };
             save(
                 client,

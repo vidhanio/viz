@@ -1,16 +1,16 @@
 //! Shared protocol types and the server's JSON-RPC envelope.
 
-use jsonrpsee_types::{ErrorObject, Response as JsonResponse, ResponsePayload};
-pub(crate) use jsonrpsee_types::{Id, Request};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
+use viz_protocol::rpc::{ErrorCode, Response as JsonResponse, RpcError};
 pub(crate) use viz_protocol::{
-    AttachmentCapabilities, BlobAttachment, ClientKind, ConfigOption, ContextUsage as Usage, Entry,
+    AttachmentCapabilities, ClientKind, ConfigOption, ContextUsage as Usage, Entry,
     EntryData as NewEntry, EntryId, EntryPage, Environment, EnvironmentStatus, Harness, Hello,
     HelloParams, LiveTurn, Notification, OptionValue, Origin, PROTOCOL_VERSION, Project,
     PromptAttachment, QueuedInput, Run, RunId, RunKind, RunStatus, SearchHit,
     SlashCommand as Command, Task, TaskStatus, ThreadId, ThreadState, ThreadSummary,
     ThreadWorktree, ToolCallStatus, WaitResult,
+    rpc::{Id, IncomingRequest as Request},
 };
 
 use crate::error::{Error, Kind, RequestError};
@@ -21,18 +21,13 @@ pub(crate) const BLOBS_PATH: &str = "/v2/blobs/{sha}";
 
 pub(crate) use viz_acp::StoredAttachment;
 
-const INVALID_PARAMS: i32 = -32602;
-const NOT_FOUND: i32 = -32001;
-const UNAVAILABLE: i32 = -32002;
-const INTERNAL: i32 = -32603;
-
 /// Keep the peer's code and message while classifying what its answer means.
-pub(crate) fn peer_error(code: i32, message: &str) -> Error {
+pub(crate) fn peer_error(code: ErrorCode, message: &str) -> Error {
     Error::Peer {
         kind: match code {
-            INVALID_PARAMS => Kind::Invalid,
-            NOT_FOUND => Kind::NotFound,
-            UNAVAILABLE => Kind::Unavailable,
+            ErrorCode::INVALID_PARAMS => Kind::Invalid,
+            ErrorCode::NOT_FOUND => Kind::NotFound,
+            ErrorCode::UNAVAILABLE => Kind::Unavailable,
             _ => Kind::Internal,
         },
         code,
@@ -40,21 +35,21 @@ pub(crate) fn peer_error(code: i32, message: &str) -> Error {
     }
 }
 
-pub(crate) const fn error_code(error: &Error) -> i32 {
+pub(crate) const fn error_code(error: &Error) -> ErrorCode {
     match error {
         Error::Peer { code, .. } => *code,
         Error::Request(request) => match request {
-            RequestError::Malformed(_) => -32700,
-            RequestError::NotARequest(_) => -32600,
-            RequestError::UnknownMethod(_) => -32601,
-            RequestError::HelloRequired => -32000,
-            RequestError::Forbidden(_) => -32003,
+            RequestError::Malformed(_) => ErrorCode::PARSE_ERROR,
+            RequestError::NotARequest(_) => ErrorCode::INVALID_REQUEST,
+            RequestError::UnknownMethod(_) => ErrorCode::METHOD_NOT_FOUND,
+            RequestError::HelloRequired => ErrorCode::HELLO_REQUIRED,
+            RequestError::Forbidden(_) => ErrorCode::UNAUTHORIZED,
         },
         error => match error.kind() {
-            Kind::Invalid => INVALID_PARAMS,
-            Kind::NotFound => NOT_FOUND,
-            Kind::Unavailable => UNAVAILABLE,
-            Kind::Internal => INTERNAL,
+            Kind::Invalid => ErrorCode::INVALID_PARAMS,
+            Kind::NotFound => ErrorCode::NOT_FOUND,
+            Kind::Unavailable => ErrorCode::UNAVAILABLE,
+            Kind::Internal => ErrorCode::INTERNAL,
         },
     }
 }
@@ -111,18 +106,17 @@ pub(crate) fn params<T: DeserializeOwned>(request: &Request<'_>) -> Result<T, Er
 
 #[derive(Serialize)]
 #[serde(transparent)]
-pub(crate) struct Response<'a, T: Clone>(JsonResponse<'a, T>);
+pub(crate) struct Response<'a, T>(JsonResponse<'a, T>);
 
-impl<'a, T: Clone> Response<'a, T> {
+impl<'a, T> Response<'a, T> {
     pub(crate) fn new(id: Id<'a>, result: Result<T, Error>) -> Self {
-        let payload = match result {
-            Ok(result) => ResponsePayload::success(result),
-            Err(error) => ResponsePayload::error(ErrorObject::owned(
-                error_code(&error),
-                error.to_string(),
-                git_failure(&error),
-            )),
-        };
-        Self(JsonResponse::new(payload, id))
+        Self(JsonResponse::new(
+            id,
+            result.map_err(|error| RpcError {
+                code: error_code(&error),
+                message: error.to_string(),
+                data: git_failure(&error).and_then(|failure| serde_json::to_value(failure).ok()),
+            }),
+        ))
     }
 }

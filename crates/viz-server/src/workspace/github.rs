@@ -191,6 +191,7 @@ impl Workspace {
     ) -> Result<viz_protocol::Launched, Error> {
         let mut launch = args.launch;
         let project = launch
+            .placement
             .project
             .as_deref()
             .ok_or_else(|| Error::invalid("GitHub thread requires a project"))?;

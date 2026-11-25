@@ -179,68 +179,95 @@ ids! {
 #[serde(transparent)]
 pub struct HostId(pub String);
 
-impl HostId {
-    /// Reads the platform machine identifier and hashes it for the wire.
-    /// A missing identifier cannot establish that two processes share a host.
+/// Canonical lowercase hexadecimal SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct BlobDigest(String);
+
+/// Client-supplied idempotency key containing 1–256 Unicode characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct IdempotencyKey(String);
+
+/// A string failed the invariants of its wire identifier type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidKey {
+    #[error("blob digest must contain 64 lowercase hexadecimal characters")]
+    BlobDigest,
+    #[error("requestId must contain 1 to 256 characters")]
+    IdempotencyKey,
+}
+
+impl BlobDigest {
+    /// Checks whether a string is in canonical SHA-256 form.
     #[must_use]
-    pub fn local() -> Option<Self> {
-        use std::fmt::Write as _;
-
-        use sha2::{Digest as _, Sha256};
-
-        let id = local_machine_id()?;
-        let id = id.trim();
-        if id.is_empty() {
-            return None;
-        }
-        let mut digest = Sha256::new();
-        digest.update(b"viz host identity\0");
-        digest.update(std::env::consts::OS);
-        digest.update(id);
-        let mut encoded = String::with_capacity(64);
-        for byte in digest.finalize() {
-            write!(encoded, "{byte:02x}").ok()?;
-        }
-        Some(Self(encoded))
+    pub fn is_valid(value: &str) -> bool {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     }
 }
 
-#[cfg(target_os = "linux")]
-fn local_machine_id() -> Option<String> {
-    std::fs::read_to_string("/etc/machine-id")
-        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
-        .ok()
+impl IdempotencyKey {
+    fn is_valid(value: &str) -> bool {
+        !value.is_empty() && value.chars().nth(256).is_none()
+    }
 }
 
-#[cfg(target_os = "macos")]
-fn local_machine_id() -> Option<String> {
-    let output = std::process::Command::new("/usr/sbin/ioreg")
-        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output()
-        .ok()?;
-    let properties = std::str::from_utf8(&output.stdout).ok()?;
-    let (_, value) = properties.split_once("\"IOPlatformUUID\" = \"")?;
-    Some(value.split_once('"')?.0.to_owned())
+impl From<Uuid> for IdempotencyKey {
+    fn from(value: Uuid) -> Self {
+        Self(value.to_string())
+    }
 }
 
-#[cfg(target_os = "windows")]
-fn local_machine_id() -> Option<String> {
-    let output = std::process::Command::new("reg.exe")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-            "/reg:64",
-        ])
-        .output()
-        .ok()?;
-    let properties = String::from_utf8_lossy(&output.stdout);
-    let (_, value) = properties.split_once("REG_SZ")?;
-    Some(value.trim().to_owned())
+macro_rules! string_key {
+    ($name:ident, $schema:tt) => {
+        impl $name {
+            /// Borrows the validated wire value.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = InvalidKey;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                if Self::is_valid(&value) {
+                    Ok(Self(value))
+                } else {
+                    Err(InvalidKey::$name)
+                }
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = InvalidKey;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::try_from(value.to_owned())
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut SchemaGenerator) -> Schema {
+                json_schema!($schema)
+            }
+        }
+    };
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn local_machine_id() -> Option<String> {
-    None
-}
+string_key!(BlobDigest, { "type": "string", "pattern": "^[0-9a-f]{64}$" });
+string_key!(IdempotencyKey, { "type": "string", "minLength": 1, "maxLength": 256 });

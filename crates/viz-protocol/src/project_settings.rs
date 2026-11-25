@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::OptionValue;
+use crate::{OptionValue, Patch};
 
 /// Stored project preferences. Optional defaults inherit from the environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -32,24 +32,22 @@ pub struct ProjectSettings {
 pub struct ProjectSettingsPatch {
     pub icon: Option<ProjectIconChange>,
     pub pinned: Option<bool>,
-    pub order: Option<Setting<i64>>,
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub order: Patch<i64>,
     pub archived: Option<bool>,
-    pub default_harness: Option<Setting<String>>,
-    pub default_model: Option<Setting<String>>,
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub default_harness: Patch<String>,
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub default_model: Patch<String>,
     pub default_options: Option<BTreeMap<String, OptionValue>>,
     pub default_checkout: Option<DefaultCheckout>,
-    pub base_branch: Option<Setting<String>>,
-    pub branch_prefix: Option<Setting<String>>,
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub base_branch: Patch<String>,
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub branch_prefix: Patch<String>,
     pub additional_directories: Option<Vec<String>>,
-    pub auto_settle: Option<Setting<ProjectAutoSettle>>,
-}
-
-/// Replace a nullable preference or resume inheriting its default.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "op", content = "value", rename_all = "camelCase")]
-pub enum Setting<T> {
-    Set(T),
-    Clear,
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub auto_settle: Patch<ProjectAutoSettle>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -89,7 +87,7 @@ pub enum ProjectIcon {
     Uploaded {
         media_type: String,
         /// Lowercase SHA-256 hex digest stored in the workspace blob store.
-        blob: String,
+        blob: crate::BlobDigest,
     },
 }
 
@@ -112,6 +110,6 @@ pub enum ProjectIconChange {
     /// Content-addressed image blob staged via the content WebSocket.
     Uploaded {
         media_type: String,
-        blob: String,
+        blob: crate::BlobDigest,
     },
 }

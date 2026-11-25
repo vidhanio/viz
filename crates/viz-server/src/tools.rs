@@ -84,7 +84,7 @@ rpc_tools! {
     "thread_launch", LaunchThread, LaunchThread, |response: &Launched| Some(response.thread), identity,
         "Start an independent thread for the user. Use delegate_task instead when you need its result.";
     "thread_fork", ForkThread, ForkThread, |forked: &Forked| Some(forked.thread), identity,
-        "Copy a thread's history into a new idle thread: up to its head, through an entry's run, or before a prompt ({\"at\":\"before\",\"entry\":…}). Pass worktree {\"mode\":\"new\"} to give it its own checkout.";
+        "Copy a thread's history into a new idle thread: up to its head, through an entry's run, or before a prompt ({\"at\":\"before\",\"entry\":…}). Pass placement.worktree {\"mode\":\"new\"} to give it its own checkout.";
     "thread_send", SendInput, SendText, no_link, identity,
         "Send an input to an existing thread. mode \"steer\" ends its current turn for this input; otherwise it queues. Returns the run to wait for.";
     "thread_wait", WaitThread, WaitRun, no_link, views::waited,
@@ -122,7 +122,7 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         definition::<Target<SpawnOptions>>("harness_list", "List the harnesses threads can run. Pass a harness and search to find its models, or a harness and model for its thinking levels."),
         definition::<Target<FindThreads>>("thread_list", "List threads, the ones that matter most first. Filter by project or shelf."),
         definition::<Target<ReadEntries>>("thread_read", "Read a thread's transcript, newest page first. Long texts and tool outputs are shortened; pass entry to read one whole, or before for earlier ones."),
-        definition::<DelegateInput>("delegate_task", "Delegate a self-contained task to a new child thread, which sees only what you write in text. Pass worktree {\"mode\":\"new\"} to isolate its changes, thread to give a child of yours another task, or environment to run it elsewhere. The result arrives as a new input here, so end your turn instead of polling unless you must wait."),
+        definition::<DelegateInput>("delegate_task", "Delegate a self-contained task to a new child thread, which sees only what you write in text. Pass placement.worktree {\"mode\":\"new\"} to isolate its changes, thread to give a child of yours another task, or environment to run it elsewhere. The result arrives as a new input here, so end your turn instead of polling unless you must wait."),
         definition::<Empty>("task_list", "List the tasks this thread delegated, without their results."),
         definition::<TaskStatus>("task_status", "Read one of this thread's tasks with its result. Set wait to wait up to 45 seconds for it to end; when timedOut is set, call again."),
         definition::<TaskKey>("task_cancel", "Cancel one of this thread's tasks and everything delegated from it. An unreachable task stays until it can be told."),

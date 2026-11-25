@@ -20,8 +20,7 @@ use tokio_util::sync::CancellationToken;
 use viz_core::tasks::{self as decisions, Command, Delegator, Rejection, is_settled};
 use viz_protocol::{
     CancelTask, ClearTasks, Cleared, DelegateInput, DelegateTask, DeleteTask, Empty, ListTasks,
-    TaskId, TaskList, TaskResult, TaskStatusRequest, TaskStatusResult,
-    peer::{ReceiveTask, TaskTarget},
+    TaskId, TaskList, TaskResult, TaskStatusRequest, TaskStatusResult, peer::ReceiveTask,
 };
 
 use self::store::{New, Stored, prior_request, stop_exists};
@@ -162,25 +161,20 @@ impl Tasks {
         if environment != self.peers.local && self.peers.get(&environment).is_none() {
             return Err(Rejection::UnknownEnvironment(environment).into());
         }
-        decisions::validate_request(&input.text, input.request_id.as_deref())?;
+        decisions::validate_request(&input.text)?;
         let title = decisions::title(input.title.as_deref(), &input.text)?;
         if let Some(request_id) = input.request_id.clone()
             && let Some(id) = self
                 .workspace
                 .db
-                .read(move |conn| prior_request(conn, parent, &request_id))
+                .read(move |conn| prior_request(conn, parent, request_id.as_str()))
                 .await?
         {
             return self.admitted(&id, parent).await;
         }
         let attachments = self
             .workspace
-            .prepare_delegated_attachments(
-                principal_key,
-                parent,
-                input.attachments,
-                &input.attachment_ids,
-            )
+            .prepare_delegated_attachments(principal_key, parent, input.attachments)
             .await?;
 
         let local_env = self.peers.local.clone();
@@ -190,7 +184,11 @@ impl Tasks {
             .db
             .write(move |conn| {
                 let tx = sql::immediate(conn)?;
-                let prior = if let Some(request_id) = input.request_id.as_deref() {
+                let prior = if let Some(request_id) = input
+                    .request_id
+                    .as_ref()
+                    .map(viz_protocol::IdempotencyKey::as_str)
+                {
                     prior_request(&tx, parent, request_id)?
                 } else {
                     None
@@ -210,13 +208,7 @@ impl Tasks {
                     origin_environment: local_env,
                     parent,
                     thread: input.thread,
-                    target: TaskTarget {
-                        project: input.project,
-                        worktree: input.worktree,
-                        harness: input.harness,
-                        model: input.model,
-                        thinking: input.thinking,
-                    },
+                    target: input.placement,
                     title: input.title,
                     text: input.text,
                     attachments,
@@ -230,7 +222,10 @@ impl Tasks {
                         environment: &environment,
                         title: &title,
                         payload: &payload,
-                        request_id: input.request_id.as_deref(),
+                        request_id: input
+                            .request_id
+                            .as_ref()
+                            .map(viz_protocol::IdempotencyKey::as_str),
                     },
                 )?;
                 tx.commit()?;

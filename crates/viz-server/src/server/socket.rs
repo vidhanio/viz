@@ -13,7 +13,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, value::RawValue};
 use tokio::{
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
@@ -25,8 +25,8 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    ConnectionChannel, Empty, ListEnvironments, Method, SendInput, TaskId, Unwatch, UnwatchGit,
-    Watch, WatchGit, Watching, WorkspaceChange,
+    ConnectionChannel, Empty, ListEnvironments, Method, RunState, SendInput, TaskId, Unwatch,
+    UnwatchGit, Watch, WatchGit, Watching, WorkspaceChange,
 };
 
 use super::{Server, parse_request};
@@ -35,7 +35,7 @@ use crate::{
     rpc::{self, CallCtx, Principal},
     wire::{
         ClientKind, EntryId, Hello, HelloParams, Id, Notification, PROTOCOL_VERSION, Request,
-        Response, RunStatus, ThreadId, ThreadState, params, raw_params,
+        Response, ThreadId, ThreadState, params, raw_params,
     },
     workspace::{Change, EntityChange, WatchChange},
 };
@@ -709,17 +709,16 @@ async fn client_call(
         let Some(result) = status.run else {
             return Ok(());
         };
-        let (text, error) = match result.status {
-            RunStatus::Completed => (result.answer, None),
-            RunStatus::Failed | RunStatus::Cancelled | RunStatus::Interrupted => (
+
+        let status = result.state.status();
+        let (text, error) = match result.state {
+            RunState::Completed { answer } => (answer, None),
+            RunState::Failed { error } | RunState::Interrupted { error } => (
                 None,
-                Some(
-                    result
-                        .error
-                        .unwrap_or_else(|| format!("run ended ({:?})", result.status)),
-                ),
+                Some(error.unwrap_or_else(|| format!("run ended ({status:?})"))),
             ),
-            RunStatus::Queued | RunStatus::Running => continue,
+            RunState::Cancelled => (None, Some(format!("run ended ({status:?})"))),
+            RunState::Queued | RunState::Running => continue,
         };
         return send_note(
             outgoing,
@@ -769,9 +768,11 @@ async fn proxy(
         )
         .await??;
         link.send(PeerMessage::Text(
-            serde_json::to_string(
-                &json!({"jsonrpc":"2.0","id":id,"method":"hello","params":params}),
-            )?
+            serde_json::to_string(&viz_protocol::rpc::Request::new(
+                id.clone(),
+                HelloParams::NAME,
+                &params,
+            ))?
             .into(),
         ))
         .await?;
@@ -779,15 +780,17 @@ async fn proxy(
             .await?
             .context("peer closed before hello")??;
         let bytes = response.into_data();
-        let result: jsonrpsee_types::Response<'_, Hello> = serde_json::from_slice(&bytes)?;
+        let result: viz_protocol::rpc::Response<'_, Hello> = serde_json::from_slice(&bytes)?;
         ensure!(result.id == id, "peer returned the wrong request ID");
-        let reply = jsonrpsee_types::ResponseSuccess::try_from(result)
-            .map_err(|error| anyhow::anyhow!("peer rejected hello: {error}"))?;
+        let reply = result
+            .payload
+            .into_result()
+            .map_err(|error| anyhow::anyhow!("peer rejected hello: {}", error.message))?;
         ensure!(
-            reply.result.protocol == PROTOCOL_VERSION && reply.result.environment == environment,
+            reply.protocol == PROTOCOL_VERSION && reply.environment == environment,
             "peer identity or protocol changed"
         );
-        Ok::<_, anyhow::Error>((link, reply.result))
+        Ok::<_, anyhow::Error>((link, reply))
     }
     .await;
     let (mut link, response) = match connected {

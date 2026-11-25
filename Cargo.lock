@@ -6277,7 +6277,9 @@ dependencies = [
 name = "viz-config"
 version = "0.1.0"
 dependencies = [
+ "rustix 1.1.6",
  "serde",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "toml",
 ]
@@ -6377,11 +6379,12 @@ dependencies = [
 name = "viz-protocol"
 version = "0.1.0"
 dependencies = [
+ "jsonrpsee-types",
  "pulldown-cmark",
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -6399,7 +6402,6 @@ dependencies = [
  "futures",
  "futures-util",
  "image",
- "jsonrpsee-types",
  "listenfd",
  "mime_guess",
  "pulldown-cmark",

@@ -373,10 +373,8 @@ pub enum ServerEffect {
     },
     /// Search project files for `@` completion.
     SearchFiles {
-        /// Active thread whose checkout is searched.
-        thread: Option<ThreadId>,
-        /// Project directory searched when composing a new thread.
-        project: Option<String>,
+        /// Checkout or project directory to search.
+        root: viz_client::protocol::FileRoot,
         /// Monotonic completion request id.
         request: u64,
         /// File query string.

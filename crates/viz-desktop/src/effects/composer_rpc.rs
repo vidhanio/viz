@@ -17,8 +17,7 @@ impl Session<'_> {
     /// returning ranked [`viz_client::protocol::FileSearchMatch`] entries.
     pub(super) fn search_files(
         &mut self,
-        thread: Option<ThreadId>,
-        project: Option<String>,
+        root: viz_client::protocol::FileRoot,
         request: u64,
         query: String,
     ) {
@@ -26,8 +25,7 @@ impl Session<'_> {
         self.spawn_msg(async move {
             let result = client
                 .search_files(&SearchFiles {
-                    thread,
-                    project,
+                    root,
                     query,
                     limit: Some(40),
                 })

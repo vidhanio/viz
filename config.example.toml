@@ -10,7 +10,8 @@
 [client.server]
 # Shared by every client (desktop, CLI): the server to connect to.
 # Defaults to the local 0600 Unix domain socket ($XDG_RUNTIME_DIR/viz/rpc.sock,
-# falling back to $TMPDIR/viz/rpc.sock on macOS or <state_dir>/rpc.sock).
+# falling back to /run/user/<uid>/viz/rpc.sock on Linux when available,
+# $TMPDIR/viz/rpc.sock on macOS, or <state_dir>/rpc.sock).
 # socket = "/run/user/1000/viz/rpc.sock"
 # For TCP servers, set url (mutually exclusive with socket) and a bearer token.
 # Non-loopback URLs must use HTTPS.
@@ -19,8 +20,7 @@
 
 [server]
 # Local clients connect over a private 0600 Unix socket by default
-# ($XDG_RUNTIME_DIR/viz/rpc.sock, falling back to $TMPDIR/viz/rpc.sock on macOS
-# or <state_dir>/rpc.sock).
+# (same runtime-directory fallbacks as [client.server]).
 # socket = "/run/user/1000/viz/rpc.sock"
 # Optional TCP listener for remote clients or peer environments. Put an HTTPS
 # reverse proxy in front of this listener for remote hosts. Always requires

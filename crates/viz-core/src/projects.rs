@@ -1,8 +1,8 @@
 //! Pure project editing and launch preferences.
 
 use viz_protocol::{
-    DefaultCheckout, LaunchThread, ProjectAutoSettle, ProjectIcon, ProjectIconChange,
-    ProjectSettings, ProjectSettingsPatch, Setting, WorktreeTarget,
+    DefaultCheckout, LaunchThread, Patch, ProjectAutoSettle, ProjectIcon, ProjectIconChange,
+    ProjectSettings, ProjectSettingsPatch, WorktreeTarget,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -38,11 +38,11 @@ pub fn edit(
 ) -> Result<Preferences, Rejection> {
     if matches!(
         patch.auto_settle,
-        Some(Setting::Set(ProjectAutoSettle::AfterDays { days: 0 }))
+        Patch::Set(ProjectAutoSettle::AfterDays { days: 0 })
     ) {
         return Err(Rejection::SettleDays);
     }
-    if let Some(Setting::Set(prefix)) = &patch.branch_prefix
+    if let Patch::Set(prefix) = &patch.branch_prefix
         && (prefix.is_empty()
             || !prefix
                 .chars()
@@ -62,17 +62,10 @@ pub fn edit(
             ProjectIconChange::Emoji { emoji } if !emoji.trim().is_empty() && emoji.len() <= 64 => {
                 ProjectIcon::Emoji { emoji }
             }
-            ProjectIconChange::Uploaded { media_type, blob }
-                if blob.len() == 64
-                    && blob
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) =>
-            {
+            ProjectIconChange::Uploaded { media_type, blob } => {
                 ProjectIcon::Uploaded { media_type, blob }
             }
-            ProjectIconChange::Lucide { .. }
-            | ProjectIconChange::Emoji { .. }
-            | ProjectIconChange::Uploaded { .. } => {
+            ProjectIconChange::Lucide { .. } | ProjectIconChange::Emoji { .. } => {
                 return Err(Rejection::Icon);
             }
         };
@@ -87,42 +80,35 @@ pub fn edit(
     if let Some(dirs) = patch.additional_directories {
         settings.additional_directories = dirs;
     }
-    apply(&mut settings.order, patch.order);
-    apply(&mut settings.default_harness, patch.default_harness);
-    apply(&mut settings.default_model, patch.default_model);
-    apply(&mut settings.base_branch, patch.base_branch);
-    apply(&mut settings.branch_prefix, patch.branch_prefix);
-    apply(&mut settings.auto_settle, patch.auto_settle);
+    settings.order = patch.order.apply(settings.order.take());
+    settings.default_harness = patch.default_harness.apply(settings.default_harness.take());
+    settings.default_model = patch.default_model.apply(settings.default_model.take());
+    settings.base_branch = patch.base_branch.apply(settings.base_branch.take());
+    settings.branch_prefix = patch.branch_prefix.apply(settings.branch_prefix.take());
+    settings.auto_settle = patch.auto_settle.apply(settings.auto_settle.take());
     Ok(current)
-}
-
-fn apply<T>(value: &mut Option<T>, patch: Option<Setting<T>>) {
-    if let Some(patch) = patch {
-        *value = match patch {
-            Setting::Set(value) => Some(value),
-            Setting::Clear => None,
-        };
-    }
 }
 
 /// Apply project defaults to fields the caller omitted.
 pub fn launch_defaults(args: &mut LaunchThread, settings: ProjectSettings) {
-    if args.harness.is_none() {
-        args.harness = settings.default_harness;
+    if args.placement.harness.is_none() {
+        args.placement.harness = settings.default_harness;
     }
-    if args.model.is_none() {
-        args.model = settings.default_model;
+    if args.placement.model.is_none() {
+        args.placement.model = settings.default_model;
     }
     for (key, value) in settings.default_options {
         args.options.entry(key).or_insert(value);
     }
-    if args.worktree.is_none() && settings.default_checkout == DefaultCheckout::NewWorktree {
-        args.worktree = Some(WorktreeTarget::New {
+    if args.placement.worktree.is_none()
+        && settings.default_checkout == DefaultCheckout::NewWorktree
+    {
+        args.placement.worktree = Some(WorktreeTarget::New {
             base: None,
             branch: None,
         });
     }
-    if let Some(WorktreeTarget::New { base, .. }) = &mut args.worktree
+    if let Some(WorktreeTarget::New { base, .. }) = &mut args.placement.worktree
         && base.is_none()
     {
         *base = settings.base_branch;

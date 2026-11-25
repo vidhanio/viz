@@ -9,7 +9,7 @@ use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
 use viz_client::{
     Client, Endpoint,
-    protocol::{ClientInfo, ClientKind, RunStatus, SendInput, ThreadId, WaitThread},
+    protocol::{ClientInfo, ClientKind, RunState, SendInput, ThreadId, WaitThread},
 };
 use viz_config::{Component, Connection, default_socket};
 
@@ -147,22 +147,24 @@ async fn send(endpoint: &Endpoint, thread: ThreadId, text: String) -> anyhow::Re
             continue;
         }
         let run = result.run.context("run no longer exists")?;
-        match run.status {
-            RunStatus::Completed => {
-                if let Some(answer) = run.answer {
+        let status = run.state.status();
+        match run.state {
+            RunState::Completed { answer } => {
+                if let Some(answer) = answer {
                     println!("{answer}");
                     return Ok(());
                 }
                 bail!("run completed without an answer");
             }
-            RunStatus::Failed | RunStatus::Cancelled | RunStatus::Interrupted => {
-                if let Some(error) = run.error {
+            RunState::Failed { error } | RunState::Interrupted { error } => {
+                if let Some(error) = error {
                     bail!("{error}");
                 }
-                bail!("run ended without completing ({:?})", run.status);
+                bail!("run ended without completing ({status:?})");
             }
-            RunStatus::Queued | RunStatus::Running => {
-                bail!("wait returned non-terminal status ({:?})", run.status);
+            RunState::Cancelled => bail!("run ended without completing ({status:?})"),
+            RunState::Queued | RunState::Running => {
+                bail!("wait returned non-terminal status ({status:?})");
             }
         }
     }

@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet};
 
 use viz_protocol::{
-    Run, RunId, RunKind, RunStatus, TaskId, TaskStatus, ThreadId,
+    Run, RunId, RunKind, RunState, RunStatus, TaskId, TaskStatus, ThreadId,
     peer::{ReceiveTask, Received},
 };
 
@@ -307,25 +307,29 @@ fn cancel(task: &Task) -> Task {
 /// wanted.
 fn progressed(task: &Task, run: &Run) -> Option<Task> {
     let cancelling = matches!(task.phase, Phase::Cancelling(_));
-    Some(match run.status {
-        RunStatus::Queued => return None,
-        RunStatus::Running => Task {
+    Some(match &run.state {
+        RunState::Queued => return None,
+        RunState::Running => Task {
             status: TaskStatus::Running,
             ..task.clone()
         },
-        RunStatus::Completed => task.settled(TaskStatus::Completed, run.answer.as_deref(), None),
-        RunStatus::Failed => task.settled(
+        RunState::Completed { answer } => {
+            task.settled(TaskStatus::Completed, answer.as_deref(), None)
+        }
+        RunState::Failed { error } => task.settled(
             TaskStatus::Failed,
             None,
-            Some(run.error.as_deref().unwrap_or("run failed")),
+            Some(error.as_deref().unwrap_or("run failed")),
         ),
-        RunStatus::Interrupted if cancelling => task.settled(TaskStatus::Cancelled, None, None),
-        RunStatus::Interrupted => task.settled(
+        RunState::Interrupted { .. } if cancelling => {
+            task.settled(TaskStatus::Cancelled, None, None)
+        }
+        RunState::Interrupted { error } => task.settled(
             TaskStatus::Failed,
             None,
-            Some(run.error.as_deref().unwrap_or("run interrupted")),
+            Some(error.as_deref().unwrap_or("run interrupted")),
         ),
-        RunStatus::Cancelled => task.settled(TaskStatus::Cancelled, None, None),
+        RunState::Cancelled => task.settled(TaskStatus::Cancelled, None, None),
     })
 }
 
@@ -402,8 +406,6 @@ pub enum Rejection {
     UnknownEnvironment(String),
     #[error("task requires nonempty text")]
     EmptyText,
-    #[error("task requestId must contain 1–256 bytes")]
-    RequestId,
     #[error("the delegating run is no longer active")]
     StaleRun,
     #[error("the delegating run is being cancelled")]
@@ -451,16 +453,13 @@ pub fn open(parent: Delegator, turn: Option<RunId>) -> Result<Option<RunId>, Rej
     Ok(parent.active)
 }
 
-/// A retry key accepted for a delegation.
+/// Validates the text of a delegated task.
 ///
 /// # Errors
-/// Rejects empty and oversized keys.
-pub fn validate_request(text: &str, request_id: Option<&str>) -> Result<(), Rejection> {
+/// Rejects empty or whitespace-only text.
+pub fn validate_request(text: &str) -> Result<(), Rejection> {
     if text.trim().is_empty() {
         return Err(Rejection::EmptyText);
-    }
-    if request_id.is_some_and(|id| id.is_empty() || id.len() > 256) {
-        return Err(Rejection::RequestId);
     }
     Ok(())
 }
@@ -486,28 +485,26 @@ impl Family {
     ) -> Self {
         let mut active: Vec<RunId> = outcome
             .iter()
-            .filter(|run| is_open(run.status))
+            .filter(|run| is_open(run.state.status()))
             .map(|run| run.id)
             .collect();
         wakes.sort_unstable_by_key(|run| std::cmp::Reverse(run.id));
         active.extend(
             wakes
                 .iter()
-                .filter(|run| is_open(run.status))
+                .filter(|run| is_open(run.state.status()))
                 .map(|run| run.id),
         );
         let cancelled_run = outcome
             .iter()
             .chain(&wakes)
-            .any(|run| run.status == RunStatus::Cancelled);
+            .any(|run| matches!(run.state, RunState::Cancelled));
         if active.is_empty()
             && !pending_delivery
             && !cancelled_run
             && let (Some(root), Some(wake)) = (&mut outcome, wakes.into_iter().next())
         {
-            root.status = wake.status;
-            root.answer = wake.answer;
-            root.error = wake.error;
+            root.state = wake.state;
         }
         Self {
             outcome,
@@ -538,23 +535,19 @@ impl Family {
         if self.pending() {
             Some(
                 self.outcome
-                    .filter(|outcome| is_open(outcome.status))
+                    .filter(|outcome| is_open(outcome.state.status()))
                     .unwrap_or(Run {
                         usage: None,
                         id: run,
                         thread,
                         kind: RunKind::Prompt,
-                        status: RunStatus::Running,
-                        answer: None,
-                        error: None,
+                        state: RunState::Running,
                     }),
             )
         } else {
             self.outcome.map(|mut outcome| {
                 if stopped || self.cancelled_run {
-                    outcome.status = RunStatus::Cancelled;
-                    outcome.answer = None;
-                    outcome.error = None;
+                    outcome.state = RunState::Cancelled;
                 }
                 outcome
             })
@@ -728,11 +721,13 @@ pub fn continued(
     edges: impl IntoIterator<Item = WakeEdge>,
     receipts: impl IntoIterator<Item = Receipt>,
 ) -> Option<(&str, Vec<Receipt>)> {
-    if continuation.kind != RunKind::Unprompted || continuation.status != RunStatus::Completed {
+    if continuation.kind != RunKind::Unprompted {
         return None;
     }
-    let answer = continuation
-        .answer
+    let RunState::Completed { answer } = &continuation.state else {
+        return None;
+    };
+    let answer = answer
         .as_deref()
         .filter(|text| !text.trim_matches(' ').is_empty())?;
     let (prompt, RunStatus::Completed) = preceding? else {

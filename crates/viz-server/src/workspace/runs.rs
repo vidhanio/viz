@@ -167,17 +167,32 @@ pub(super) fn active(db: &Conn, thread: ThreadId) -> Result<Option<RunId>, Error
 }
 
 fn decode_run(thread: ThreadId, mut row: Row) -> Result<Run, Error> {
+    use viz_protocol::RunState;
+
+    let id = row.id(0)?;
+    let state = match decode_status(&row.str(1)?)? {
+        RunStatus::Queued => RunState::Queued,
+        RunStatus::Running => RunState::Running,
+        RunStatus::Completed => RunState::Completed {
+            answer: row.opt_str(2)?,
+        },
+        RunStatus::Failed => RunState::Failed {
+            error: row.opt_str(3)?,
+        },
+        RunStatus::Cancelled => RunState::Cancelled,
+        RunStatus::Interrupted => RunState::Interrupted {
+            error: row.opt_str(3)?,
+        },
+    };
     Ok(Run {
-        id: row.id(0)?,
+        id,
         thread,
         kind: if row.str(4)? == "unprompted" {
             RunKind::Unprompted
         } else {
             RunKind::Prompt
         },
-        status: decode_status(&row.str(1)?)?,
-        answer: row.opt_str(2)?,
-        error: row.opt_str(3)?,
+        state,
         usage: row
             .opt_str(5)?
             .as_deref()

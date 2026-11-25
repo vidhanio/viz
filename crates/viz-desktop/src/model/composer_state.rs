@@ -70,7 +70,7 @@ pub enum AttachmentStatus {
 pub struct DraftData {
     /// Submission key and payload fingerprint retained after an uncertain
     /// reply.
-    pub retry_submission: Option<(String, [u8; 32])>,
+    pub retry_submission: Option<(viz_client::protocol::IdempotencyKey, [u8; 32])>,
     /// Markdown prompt text (including pill label spans).
     pub text: String,
     /// Atomic inline chips and their stable reference identities.

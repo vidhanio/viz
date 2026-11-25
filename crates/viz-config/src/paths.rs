@@ -52,12 +52,32 @@ impl Paths {
     }
 }
 
+/// Locates the per-user runtime directory, including Linux login sessions
+/// that do not export `XDG_RUNTIME_DIR`.
+#[must_use]
+pub fn runtime_dir() -> Option<PathBuf> {
+    if let Some(dir) = var("XDG_RUNTIME_DIR").filter(|dir| dir.is_absolute()) {
+        return Some(dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = PathBuf::from("/run/user").join(rustix::process::getuid().as_raw().to_string());
+        dir.is_dir().then_some(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if cfg!(target_os = "macos") {
+            var("TMPDIR").filter(|dir| dir.is_absolute())
+        } else {
+            None
+        }
+    }
+}
+
 /// Resolves the default local Unix domain socket path shared by server,
 /// desktop, and CLI:
 ///
-/// 1. `$XDG_RUNTIME_DIR/viz/rpc.sock` when `$XDG_RUNTIME_DIR` is absolute.
-/// 2. `$TMPDIR/viz/rpc.sock` on macOS when `$TMPDIR` is absolute.
-/// 3. `<state_dir>/rpc.sock` as a private per-user fallback.
+/// Uses [`runtime_dir`] when available and falls back to the state directory.
 ///
 /// # Errors
 ///
@@ -65,12 +85,8 @@ impl Paths {
 /// or [`Error::InvalidSocket`] if the resolved path exceeds platform socket
 /// path limits.
 pub fn default_socket() -> Result<PathBuf> {
-    let path = if let Some(runtime) = var("XDG_RUNTIME_DIR").filter(|dir| dir.is_absolute()) {
+    let path = if let Some(runtime) = runtime_dir() {
         runtime.join("viz").join("rpc.sock")
-    } else if cfg!(target_os = "macos")
-        && let Some(tmp) = var("TMPDIR").filter(|dir| dir.is_absolute())
-    {
-        tmp.join("viz").join("rpc.sock")
     } else {
         Paths::from_env()?.state_dir.join("rpc.sock")
     };

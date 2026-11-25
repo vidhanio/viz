@@ -3,10 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    BlobAttachment, Empty, Entry, EntryId, Origin, RunId, TaskId, ThreadId, ThreadState,
-    WorktreeTarget,
-};
+use super::{BlobRef, Empty, Entry, EntryId, Origin, RunId, TaskId, ThreadId, ThreadState};
 
 /// `thread.watch` params: start receiving
 /// [`Notification::ThreadView`] for a thread.
@@ -151,11 +148,37 @@ pub struct Run {
     pub thread: ThreadId,
     /// What started the run.
     pub kind: RunKind,
-    pub status: RunStatus,
-    pub answer: Option<String>,
-    pub error: Option<String>,
+    #[serde(flatten)]
+    pub state: RunState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::TurnUsage>,
+}
+
+/// The current state of a run and any result carried by that state.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum RunState {
+    Queued,
+    Running,
+    Completed { answer: Option<String> },
+    Failed { error: Option<String> },
+    Cancelled,
+    Interrupted { error: Option<String> },
+}
+
+impl RunState {
+    /// The phase of a run without its result data.
+    #[must_use]
+    pub const fn status(&self) -> RunStatus {
+        match self {
+            Self::Queued => RunStatus::Queued,
+            Self::Running => RunStatus::Running,
+            Self::Completed { .. } => RunStatus::Completed,
+            Self::Failed { .. } => RunStatus::Failed,
+            Self::Cancelled => RunStatus::Cancelled,
+            Self::Interrupted { .. } => RunStatus::Interrupted,
+        }
+    }
 }
 
 /// What started a run.
@@ -293,35 +316,32 @@ pub struct TaskResult {
 pub struct DelegateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    /// Checkout of the project to run in: `{"mode": "new"}` isolates the
-    /// child on a new branch. Omit to use `project`'s checkout, or the
-    /// parent's checkout when `project` is omitted too.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<WorktreeTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<String>,
+    /// Placement of a new child thread. Omit to inherit the parent's checkout.
+    #[serde(default)]
+    pub placement: crate::Placement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
     #[schemars(length(min = 1))]
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<BlobAttachment>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachment_ids: Vec<String>,
+    pub attachments: Vec<DelegateAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 256))]
-    pub request_id: Option<String>,
+    pub request_id: Option<crate::IdempotencyKey>,
     /// A short name for the task and its new thread. Defaults to the start of
     /// `text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 200))]
     pub title: Option<String>,
+}
+
+/// An attachment supplied with a delegated task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DelegateAttachment {
+    /// A blob staged by the caller on the content channel.
+    Staged { reference: BlobRef },
+    /// An attachment already belonging to the parent thread.
+    Stored { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -293,9 +293,14 @@ const AGAIN: &str = "still running; call again to keep waiting";
 
 pub(super) fn waited(result: WaitResult) -> Waited {
     Waited {
-        run: result.run.map(|run| Run {
-            answer: run.answer.map(|answer| bounded(&answer, WHOLE)),
-            ..run
+        run: result.run.map(|mut run| {
+            if let viz_protocol::RunState::Completed {
+                answer: Some(answer),
+            } = &mut run.state
+            {
+                *answer = bounded(answer, WHOLE);
+            }
+            run
         }),
         timed_out: result.timed_out,
         hint: result.timed_out.then_some(AGAIN),

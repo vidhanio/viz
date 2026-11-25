@@ -2,8 +2,8 @@
 
 use rune::{El, Icon, row, text};
 use viz_client::protocol::{
-    DefaultCheckout, Project, ProjectAutoSettle, ProjectIcon, ProjectIconChange,
-    ProjectSettingsPatch as Patch, Setting,
+    DefaultCheckout, Patch as FieldPatch, Project, ProjectAutoSettle, ProjectIcon,
+    ProjectIconChange, ProjectSettingsPatch as Patch,
 };
 
 use super::{OptionRow, push};
@@ -168,7 +168,7 @@ fn lifecycle_options(project: &Project, rows: &mut Vec<OptionRow>) {
             save(
                 id,
                 Patch {
-                    auto_settle: Some(Setting::Clear),
+                    auto_settle: FieldPatch::Clear,
                     ..Patch::default()
                 },
             ),
@@ -196,7 +196,7 @@ fn lifecycle_options(project: &Project, rows: &mut Vec<OptionRow>) {
             save(
                 id,
                 Patch {
-                    auto_settle: Some(Setting::Set(ProjectAutoSettle::Never)),
+                    auto_settle: FieldPatch::Set(ProjectAutoSettle::Never),
                     ..Patch::default()
                 },
             ),

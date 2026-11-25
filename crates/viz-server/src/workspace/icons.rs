@@ -12,7 +12,7 @@ use viz_core::projects::Preferences;
 use viz_protocol::{ProjectIcon, ProjectIconChange};
 
 use super::{
-    Workspace, blobs,
+    Workspace,
     sql::{exec, row},
     store,
 };
@@ -100,10 +100,7 @@ impl Workspace {
         let Some(ProjectIconChange::Uploaded { media_type, blob }) = change else {
             return Ok(());
         };
-        if !blobs::is_valid_blob_id(blob) {
-            return Err(Error::invalid("invalid project icon blob identifier"));
-        }
-        let authorized = if self.leases.has_client_stage(principal_key, blob) {
+        let authorized = if self.leases.has_client_stage(principal_key, blob.as_str()) {
             true
         } else {
             let project = project.to_owned();
@@ -118,7 +115,7 @@ impl Workspace {
                 "project icon blob must be staged on the content channel first",
             ));
         }
-        let bytes = self.blobs.read(blob, LIMIT as u64).await?;
+        let bytes = self.blobs.read(blob.as_str(), LIMIT as u64).await?;
         if bytes.len() > LIMIT || image_type(&bytes) != Some(media_type.as_str()) {
             return Err(Error::invalid("invalid project icon image or media type"));
         }
@@ -157,10 +154,7 @@ impl Workspace {
         match &state.icon {
             ProjectIcon::Lucide { .. } | ProjectIcon::Emoji { .. } => Ok(ProjectIconChunk::Empty),
             ProjectIcon::Uploaded { media_type, blob } => {
-                if !blobs::is_valid_blob_id(blob) {
-                    return Ok(ProjectIconChunk::Empty);
-                }
-                self.serve_icon_blob(blob, media_type, known_etag, offset, len)
+                self.serve_icon_blob(blob.as_str(), media_type, known_etag, offset, len)
                     .await
             }
             ProjectIcon::Automatic => {

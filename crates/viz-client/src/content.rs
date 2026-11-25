@@ -1,36 +1,22 @@
 //! Dedicated content-plane WebSocket client carrying pull-based binary chunks
 //! and thumbnails separately from the control-plane RPC connection.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt, stream::FuturesOrdered};
-use serde::Deserialize;
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
-    sync::{mpsc, oneshot},
-};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
-    },
-};
+use futures_util::{StreamExt, stream::FuturesOrdered};
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{
     BlobInfo, ClientInfo, ConnectionChannel, ContentRequest, ContentResponse, ContentVariant,
-    EntryId, FileRoot, Hello, HelloParams, Method, PROTOCOL_VERSION, ThreadId,
-    decode_content_frame_offset, encode_content_frame, limits,
+    EntryId, FileRoot, HelloParams, PROTOCOL_VERSION, ThreadId, decode_content_frame_offset,
+    encode_content_frame, limits, rpc::ErrorCode,
 };
 
-use crate::{Endpoint, Error, Result};
-
-const RPC_PATH: &str = "/v2/rpc";
+use crate::{Endpoint, Error, Result, transport::Transport};
 const OUTGOING_CAPACITY: usize = 64;
 const PULL_PIPELINE: usize = 4;
 
@@ -65,9 +51,7 @@ pub enum ProjectIconFetch {
 /// run concurrently without blocking control-plane RPCs.
 #[derive(Debug, Clone)]
 pub struct ContentClient {
-    outgoing: mpsc::Sender<Message>,
-    pending: Arc<PendingContent>,
-    next_id: Arc<AtomicU64>,
+    transport: Transport<(ContentResponse, Bytes)>,
     next_upload: Arc<AtomicU64>,
 }
 
@@ -84,141 +68,42 @@ impl ContentClient {
         info: ClientInfo,
         environment: Option<String>,
     ) -> Result<Self> {
-        let connect_err = |source: Box<dyn std::error::Error + Send + Sync>| Error::Connect {
-            endpoint: endpoint.to_string(),
-            source,
-        };
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let ws_config = WebSocketConfig::default()
-            .max_message_size(Some(limits::MAX_CONTENT_FRAME_BYTES))
-            .max_frame_size(Some(limits::MAX_CONTENT_FRAME_BYTES));
-        let hello_params = HelloParams {
-            protocol: PROTOCOL_VERSION,
-            client: info,
-            environment,
-            channel: ConnectionChannel::Content,
-        };
-        match endpoint {
-            Endpoint::Unix { path } => {
-                let stream = tokio::net::UnixStream::connect(path)
-                    .await
-                    .map_err(|e| connect_err(e.into()))?;
-                let request = format!("ws://localhost{RPC_PATH}")
-                    .into_client_request()
-                    .map_err(|e| connect_err(e.into()))?;
-                let (ws, _) =
-                    tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config))
-                        .await
-                        .map_err(|e| connect_err(e.into()))?;
-                Self::finish_connect(ws, hello_params).await
-            }
-            Endpoint::Http { url, token } => {
-                let ws_url = format!("ws{}{RPC_PATH}", &url[4..]);
-                let mut request = ws_url
-                    .into_client_request()
-                    .map_err(|e| connect_err(e.into()))?;
-                let auth = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|e| connect_err(e.into()))?;
-                request.headers_mut().insert("authorization", auth);
-                let (ws, _) =
-                    tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false)
-                        .await
-                        .map_err(|e| connect_err(e.into()))?;
-                Self::finish_connect(ws, hello_params).await
-            }
-        }
-    }
-
-    async fn finish_connect<S>(
-        mut ws: WebSocketStream<S>,
-        hello_params: HelloParams,
-    ) -> Result<Self>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        #[derive(serde::Serialize)]
-        struct HelloRequest<'a> {
-            jsonrpc: &'static str,
-            id: u64,
-            method: &'static str,
-            params: &'a HelloParams,
-        }
-        #[derive(Deserialize)]
-        struct HelloResponse {
-            result: Option<Hello>,
-            error: Option<HelloError>,
-        }
-        #[derive(Deserialize)]
-        struct HelloError {
-            #[serde(default)]
-            code: i64,
-            #[serde(default)]
-            message: String,
-        }
-
-        let hello_json = serde_json::to_string(&HelloRequest {
-            jsonrpc: "2.0",
-            id: 1,
-            method: HelloParams::NAME,
-            params: &hello_params,
-        })
-        .map_err(|source| Error::Encode {
-            method: HelloParams::NAME,
-            source,
-        })?;
-        ws.send(Message::text(hello_json))
-            .await
-            .map_err(|_| Error::Closed)?;
-        let reply_text = loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => break text,
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                _ => return Err(Error::Closed),
-            }
-        };
-        let reply: HelloResponse =
-            serde_json::from_str(reply_text.as_str()).map_err(|source| Error::Decode {
-                method: HelloParams::NAME,
-                source,
-            })?;
-        if let Some(error) = reply.error {
-            return Err(Error::Rpc {
-                method: HelloParams::NAME,
-                code: error.code,
-                message: error.message,
-                git_failure: None,
-            });
-        }
-        let hello = reply.result.ok_or_else(|| Error::Decode {
-            method: HelloParams::NAME,
-            source: serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "hello response missing result",
-            )),
-        })?;
-        if hello.protocol != PROTOCOL_VERSION {
-            return Err(Error::Protocol {
-                server: hello.protocol,
-            });
-        }
-        let pending = Arc::<PendingContent>::default();
-        let outgoing = spawn_content_io(ws, Arc::clone(&pending));
+        let (transport, _) = Transport::connect(
+            endpoint,
+            HelloParams {
+                protocol: PROTOCOL_VERSION,
+                client: info,
+                environment,
+                channel: ConnectionChannel::Content,
+            },
+            limits::MAX_CONTENT_FRAME_BYTES,
+            OUTGOING_CAPACITY,
+            |message, pending| {
+                let Message::Binary(bytes) = message else {
+                    return true;
+                };
+                match decode_content_frame_offset::<ContentResponse>(&bytes) {
+                    Ok((response, start)) => {
+                        pending.resolve(&response.id(), (response, bytes.slice(start..)));
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "invalid binary content frame from server");
+                        false
+                    }
+                }
+            },
+        )
+        .await?;
         Ok(Self {
-            outgoing,
-            pending,
-            next_id: Arc::new(AtomicU64::new(1)),
+            transport,
             next_upload: Arc::new(AtomicU64::new(1)),
         })
     }
 
     /// Closes this content WebSocket and fails any in-flight transfers.
     pub fn close(&self) {
-        if self.outgoing.try_send(Message::Close(None)).is_err() {
-            let outgoing = self.outgoing.clone();
-            tokio::spawn(async move {
-                let _ = outgoing.send(Message::Close(None)).await;
-            });
-        }
+        self.transport.close();
     }
 
     /// Pulls a thread-owned attachment (or its server-rendered preview
@@ -298,7 +183,7 @@ impl ContentClient {
         if written != total {
             return Err(Error::Rpc {
                 method: "content.get_file",
-                code: -32603,
+                code: ErrorCode::INTERNAL,
                 message: "file size changed during download".into(),
                 git_failure: None,
             });
@@ -323,7 +208,7 @@ impl ContentClient {
         const MAX_RETRIES: usize = 3;
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
         for attempt in 0..MAX_RETRIES {
-            let first_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let first_id = self.transport.next_id();
             let first_req = ContentRequest::GetEntry {
                 id: first_id,
                 thread,
@@ -332,7 +217,7 @@ impl ContentClient {
                 offset: 0,
                 len: chunk_len,
             };
-            let (resp, payload) = self.call(first_id, &first_req, &[]).await?;
+            let (resp, payload) = self.call("content.get_entry", &first_req, &[]).await?;
             let (total_size, rev, eof) = match resp {
                 ContentResponse::Chunk {
                     total_size,
@@ -344,7 +229,7 @@ impl ContentClient {
                     if offset != 0 {
                         return Err(Error::Rpc {
                             method: "content.get_entry",
-                            code: -32603,
+                            code: ErrorCode::INTERNAL,
                             message: "out-of-order entry chunk offset".into(),
                             git_failure: None,
                         });
@@ -352,25 +237,17 @@ impl ContentClient {
                     if total_size > max_bytes as u64 || payload.len() > max_bytes {
                         return Err(Error::Rpc {
                             method: "content.get_entry",
-                            code: -32602,
+                            code: ErrorCode::INVALID_PARAMS,
                             message: format!("entry exceeds {max_bytes}-byte client limit"),
                             git_failure: None,
                         });
                     }
                     (total_size, rev, eof)
                 }
-                ContentResponse::Error { code, message, .. } => {
-                    return Err(Error::Rpc {
-                        method: "content.get_entry",
-                        code: i64::from(code),
-                        message,
-                        git_failure: None,
-                    });
-                }
                 _ => {
                     return Err(Error::Rpc {
                         method: "content.get_entry",
-                        code: -32603,
+                        code: ErrorCode::INTERNAL,
                         message: "unexpected entry chunk response".into(),
                         git_failure: None,
                     });
@@ -400,13 +277,16 @@ impl ContentClient {
                 .await
             {
                 Ok(_) => return Ok(bytes),
-                Err(Error::Rpc { code: -32002, .. }) if attempt + 1 < MAX_RETRIES => {}
+                Err(Error::Rpc {
+                    code: ErrorCode::UNAVAILABLE,
+                    ..
+                }) if attempt + 1 < MAX_RETRIES => {}
                 Err(error) => return Err(error),
             }
         }
         Err(Error::Rpc {
             method: "content.get_entry",
-            code: -32002,
+            code: ErrorCode::UNAVAILABLE,
             message: "entry changed repeatedly while streaming".into(),
             git_failure: None,
         })
@@ -423,14 +303,14 @@ impl ContentClient {
     /// content socket disconnects.
     pub async fn stage_blob(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
         let upload = self.stream_upload_chunks(bytes).await?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.transport.next_id();
         let stage = ContentRequest::UploadStage {
             id,
             upload,
             name: name.to_owned(),
             mime: mime.to_owned(),
         };
-        self.finish_upload(id, &stage, "content.upload_stage").await
+        self.finish_upload(&stage, "content.upload_stage").await
     }
 
     /// Streams raw attachment bytes in 256 KiB binary chunks and commits them
@@ -448,7 +328,7 @@ impl ContentClient {
         bytes: &[u8],
     ) -> Result<BlobInfo> {
         let upload = self.stream_upload_chunks(bytes).await?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.transport.next_id();
         let finish = ContentRequest::UploadFinish {
             id,
             upload,
@@ -456,8 +336,7 @@ impl ContentClient {
             name: name.to_owned(),
             mime: mime.to_owned(),
         };
-        self.finish_upload(id, &finish, "content.upload_finish")
-            .await
+        self.finish_upload(&finish, "content.upload_finish").await
     }
 
     /// Pulls a project's image icon over the content plane, honoring `etag` to
@@ -475,7 +354,7 @@ impl ContentClient {
         max_bytes: usize,
     ) -> Result<ProjectIconFetch> {
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
-        let first_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let first_id = self.transport.next_id();
         let first_req = ContentRequest::GetProjectIcon {
             id: first_id,
             project: project.to_owned(),
@@ -483,7 +362,9 @@ impl ContentClient {
             offset: 0,
             len: chunk_len,
         };
-        let (resp, payload) = self.call(first_id, &first_req, &[]).await?;
+        let (resp, payload) = self
+            .call("content.get_project_icon", &first_req, &[])
+            .await?;
         let (total_size, mime, resolved_etag, eof) = match resp {
             ContentResponse::Empty { .. } => return Ok(ProjectIconFetch::None),
             ContentResponse::NotModified { etag, .. } => {
@@ -500,7 +381,7 @@ impl ContentClient {
                 if offset != 0 {
                     return Err(Error::Rpc {
                         method: "content.get_project_icon",
-                        code: -32603,
+                        code: ErrorCode::INTERNAL,
                         message: "out-of-order icon chunk offset".into(),
                         git_failure: None,
                     });
@@ -508,25 +389,17 @@ impl ContentClient {
                 if total_size > max_bytes as u64 || payload.len() > max_bytes {
                     return Err(Error::Rpc {
                         method: "content.get_project_icon",
-                        code: -32602,
+                        code: ErrorCode::INVALID_PARAMS,
                         message: format!("icon exceeds {max_bytes}-byte client limit"),
                         git_failure: None,
                     });
                 }
                 (total_size, mime, etag.unwrap_or_default(), eof)
             }
-            ContentResponse::Error { code, message, .. } => {
-                return Err(Error::Rpc {
-                    method: "content.get_project_icon",
-                    code: i64::from(code),
-                    message,
-                    git_failure: None,
-                });
-            }
             _ => {
                 return Err(Error::Rpc {
                     method: "content.get_project_icon",
-                    code: -32603,
+                    code: ErrorCode::INTERNAL,
                     message: "unexpected project icon response".into(),
                     git_failure: None,
                 });
@@ -563,27 +436,21 @@ impl ContentClient {
         let mut offset = 0usize;
         while offset < bytes.len() {
             let end = (offset + limits::CONTENT_CHUNK_BYTES).min(bytes.len());
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let id = self.transport.next_id();
             let req = ContentRequest::UploadChunk {
                 id,
                 upload,
                 offset: offset as u64,
             };
-            let (resp, _) = self.call(id, &req, &bytes[offset..end]).await?;
+            let (resp, _) = self
+                .call("content.upload", &req, &bytes[offset..end])
+                .await?;
             match resp {
                 ContentResponse::UploadAck { .. } => offset = end,
-                ContentResponse::Error { code, message, .. } => {
-                    return Err(Error::Rpc {
-                        method: "content.upload",
-                        code: i64::from(code),
-                        message,
-                        git_failure: None,
-                    });
-                }
                 _ => {
                     return Err(Error::Rpc {
                         method: "content.upload",
-                        code: -32603,
+                        code: ErrorCode::INTERNAL,
                         message: "unexpected content upload response".into(),
                         git_failure: None,
                     });
@@ -593,24 +460,13 @@ impl ContentClient {
         Ok(upload)
     }
 
-    async fn finish_upload(
-        &self,
-        id: u64,
-        req: &ContentRequest,
-        method: &'static str,
-    ) -> Result<BlobInfo> {
-        let (resp, _) = self.call(id, req, &[]).await?;
+    async fn finish_upload(&self, req: &ContentRequest, method: &'static str) -> Result<BlobInfo> {
+        let (resp, _) = self.call(method, req, &[]).await?;
         match resp {
             ContentResponse::Uploaded { info, .. } => Ok(info),
-            ContentResponse::Error { code, message, .. } => Err(Error::Rpc {
-                method,
-                code: i64::from(code),
-                message,
-                git_failure: None,
-            }),
             _ => Err(Error::Rpc {
                 method,
-                code: -32603,
+                code: ErrorCode::INTERNAL,
                 message: "unexpected content finish response".into(),
                 git_failure: None,
             }),
@@ -640,9 +496,9 @@ impl ContentClient {
         mut build: impl FnMut(u64, u64, u32) -> ContentRequest,
     ) -> Result<(String, u64, u64)> {
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
-        let first_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let first_id = self.transport.next_id();
         let first_req = build(first_id, 0, chunk_len);
-        let (resp, payload) = self.call(first_id, &first_req, &[]).await?;
+        let (resp, payload) = self.call("content.get", &first_req, &[]).await?;
         let (total_size, mime, eof) = match resp {
             ContentResponse::Chunk {
                 total_size,
@@ -654,7 +510,7 @@ impl ContentClient {
                 if offset != 0 {
                     return Err(Error::Rpc {
                         method: "content.get",
-                        code: -32603,
+                        code: ErrorCode::INTERNAL,
                         message: "out-of-order content chunk offset".into(),
                         git_failure: None,
                     });
@@ -662,25 +518,17 @@ impl ContentClient {
                 if total_size > max_bytes || payload.len() as u64 > total_size {
                     return Err(Error::Rpc {
                         method: "content.get",
-                        code: -32602,
+                        code: ErrorCode::INVALID_PARAMS,
                         message: format!("content exceeds {max_bytes}-byte client limit"),
                         git_failure: None,
                     });
                 }
                 (total_size, mime, eof)
             }
-            ContentResponse::Error { code, message, .. } => {
-                return Err(Error::Rpc {
-                    method: "content.get",
-                    code: i64::from(code),
-                    message,
-                    git_failure: None,
-                });
-            }
             _ => {
                 return Err(Error::Rpc {
                     method: "content.get",
-                    code: -32603,
+                    code: ErrorCode::INTERNAL,
                     message: "unexpected content response".into(),
                     git_failure: None,
                 });
@@ -717,14 +565,15 @@ impl ContentClient {
         let chunk_step = u64::from(chunk_len);
         let mut next_offset = written;
         let mut in_flight = FuturesOrdered::new();
-        while in_flight.len() < PULL_PIPELINE && next_offset < total_size {
-            let expected = next_offset;
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let req = build(id, expected, chunk_len);
-            next_offset = next_offset.saturating_add(chunk_step);
-            in_flight.push_back(self.fetch_chunk(expected, id, req));
-        }
-        while let Some((expected, result)) = in_flight.next().await {
+        loop {
+            while in_flight.len() < PULL_PIPELINE && next_offset < total_size {
+                let req = build(self.transport.next_id(), next_offset, chunk_len);
+                in_flight.push_back(self.fetch_chunk(method, next_offset, req));
+                next_offset = next_offset.saturating_add(chunk_step);
+            }
+            let Some((expected, result)) = in_flight.next().await else {
+                break;
+            };
             let (resp, payload) = result?;
             match resp {
                 ContentResponse::Chunk {
@@ -735,7 +584,7 @@ impl ContentClient {
                     if reported_offset != expected || expected != written {
                         return Err(Error::Rpc {
                             method,
-                            code: -32603,
+                            code: ErrorCode::INTERNAL,
                             message: "out-of-order content chunk offset".into(),
                             git_failure: None,
                         });
@@ -744,7 +593,7 @@ impl ContentClient {
                     if end > max_bytes {
                         return Err(Error::Rpc {
                             method,
-                            code: -32602,
+                            code: ErrorCode::INVALID_PARAMS,
                             message: format!("content exceeds {max_bytes}-byte client limit"),
                             git_failure: None,
                         });
@@ -757,26 +606,11 @@ impl ContentClient {
                     if eof || payload.is_empty() {
                         break;
                     }
-                    if next_offset < total_size {
-                        let expected = next_offset;
-                        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                        let req = build(id, expected, chunk_len);
-                        next_offset = next_offset.saturating_add(chunk_step);
-                        in_flight.push_back(self.fetch_chunk(expected, id, req));
-                    }
-                }
-                ContentResponse::Error { code, message, .. } => {
-                    return Err(Error::Rpc {
-                        method,
-                        code: i64::from(code),
-                        message,
-                        git_failure: None,
-                    });
                 }
                 _ => {
                     return Err(Error::Rpc {
                         method,
-                        code: -32603,
+                        code: ErrorCode::INTERNAL,
                         message: "unexpected content response".into(),
                         git_failure: None,
                     });
@@ -788,137 +622,37 @@ impl ContentClient {
 
     async fn fetch_chunk(
         &self,
+        method: &'static str,
         expected: u64,
-        id: u64,
         req: ContentRequest,
     ) -> (u64, Result<(ContentResponse, Bytes)>) {
-        (expected, self.call(id, &req, &[]).await)
+        (expected, self.call(method, &req, &[]).await)
     }
 
     async fn call(
         &self,
-        id: u64,
+        method: &'static str,
         header: &ContentRequest,
         payload: &[u8],
     ) -> Result<(ContentResponse, Bytes)> {
         let frame = encode_content_frame(header, payload).map_err(|error| Error::Rpc {
-            method: "content",
-            code: -32602,
+            method,
+            code: ErrorCode::INVALID_PARAMS,
             message: error.to_string(),
             git_failure: None,
         })?;
-        let (tx, rx) = oneshot::channel();
-        let _guard = ContentGuard::insert(&self.pending, id, tx);
-        if self
-            .outgoing
-            .send(Message::Binary(Bytes::from(frame)))
-            .await
-            .is_err()
-        {
-            return Err(Error::Closed);
+        let (response, payload) = self
+            .transport
+            .call(header.id(), Message::Binary(Bytes::from(frame)))
+            .await?;
+        match response {
+            ContentResponse::Error { code, message, .. } => Err(Error::Rpc {
+                method,
+                code,
+                message,
+                git_failure: None,
+            }),
+            _ => Ok((response, payload)),
         }
-        rx.await.map_err(|_| Error::Closed)
     }
-}
-
-type ContentResponder = oneshot::Sender<(ContentResponse, Bytes)>;
-
-#[derive(Default)]
-struct PendingContent(Mutex<HashMap<u64, ContentResponder>>);
-
-impl std::fmt::Debug for PendingContent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingContent")
-            .field("len", &self.0.lock().map_or(0, |m| m.len()))
-            .finish()
-    }
-}
-
-impl PendingContent {
-    fn insert(&self, id: u64, tx: ContentResponder) {
-        self.0
-            .lock()
-            .expect("pending-content lock poisoned")
-            .insert(id, tx);
-    }
-
-    fn take(&self, id: u64) -> Option<ContentResponder> {
-        self.0
-            .lock()
-            .expect("pending-content lock poisoned")
-            .remove(&id)
-    }
-
-    fn close(&self) {
-        self.0
-            .lock()
-            .expect("pending-content lock poisoned")
-            .clear();
-    }
-}
-
-struct ContentGuard<'a> {
-    pending: &'a PendingContent,
-    id: u64,
-}
-
-impl<'a> ContentGuard<'a> {
-    fn insert(pending: &'a PendingContent, id: u64, tx: ContentResponder) -> Self {
-        pending.insert(id, tx);
-        Self { pending, id }
-    }
-}
-
-impl Drop for ContentGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.pending.take(self.id);
-    }
-}
-
-fn spawn_content_io<S>(
-    ws: WebSocketStream<S>,
-    pending: Arc<PendingContent>,
-) -> mpsc::Sender<Message>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (tx, mut rx) = mpsc::channel::<Message>(OUTGOING_CAPACITY);
-    let (mut sink, mut stream) = ws.split();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                outgoing = rx.recv() => {
-                    let Some(message) = outgoing else { break };
-                    let closing = matches!(message, Message::Close(_));
-                    if sink.send(message).await.is_err() || closing {
-                        break;
-                    }
-                }
-                incoming = stream.next() => {
-                    let Some(Ok(message)) = incoming else { break };
-                    match message {
-                        Message::Binary(bytes) => {
-                            match decode_content_frame_offset::<ContentResponse>(&bytes) {
-                                Ok((resp, payload_start)) => {
-                                    if let Some(responder) = pending.take(resp.id()) {
-                                        let _ = responder
-                                            .send((resp, bytes.slice(payload_start..)));
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, "invalid binary content frame from server");
-                                    break;
-                                }
-                            }
-                        }
-                        Message::Close(_) => break,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        drop(rx);
-        pending.close();
-    });
-    tx
 }

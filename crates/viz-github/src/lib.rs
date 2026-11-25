@@ -1,8 +1,9 @@
 //! Host-scoped GitHub operations for the workspace runtime.
 //!
-//! The client resolves credentials on demand through gh and caches successful
-//! reads. Create calls are explicit and never retried. A client is bound to one
-//! host so a repository remote cannot redirect its credentials.
+//! The client resolves credentials on demand through gh and revalidates REST
+//! reads using `ETag` validators when available. Create calls are explicit and
+//! never retried. A client is bound to one host so a repository remote cannot
+//! redirect its credentials.
 
 mod client;
 mod models;

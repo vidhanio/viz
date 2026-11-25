@@ -429,9 +429,9 @@ pub(super) async fn stage_into_prompt(
             let info = content
                 .stage_blob(&file.name, &file.mime, &file.bytes)
                 .await?;
-            first.clone_from(&info.blob);
+            first.clone_from(&info.id);
             for id in matching {
-                id.clone_from(&info.blob);
+                id.clone_from(&info.id);
             }
         }
     }
@@ -459,12 +459,15 @@ fn submission_fingerprint(environment: &str, payload: &impl serde::Serialize) ->
     Some(writer.0.finalize().into())
 }
 
-fn submission_id(draft: &mut crate::model::DraftData, fingerprint: Option<[u8; 32]>) -> String {
+fn submission_id(
+    draft: &mut crate::model::DraftData,
+    fingerprint: Option<[u8; 32]>,
+) -> viz_client::protocol::IdempotencyKey {
     let id = draft
         .retry_submission
         .take()
         .filter(|(_, previous)| Some(*previous) == fingerprint)
-        .map_or_else(|| uuid::Uuid::new_v4().to_string(), |(id, _)| id);
+        .map_or_else(|| uuid::Uuid::new_v4().into(), |(id, _)| id);
     draft.retry_submission = fingerprint.map(|fingerprint| (id.clone(), fingerprint));
     id
 }

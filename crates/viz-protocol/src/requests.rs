@@ -43,7 +43,8 @@ impl<T> Patch<T> {
 impl<T: Serialize> Serialize for Patch<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Keep | Self::Clear => serializer.serialize_none(),
+            Self::Keep => Err(serde::ser::Error::custom("Patch::Keep must be omitted")),
+            Self::Clear => serializer.serialize_none(),
             Self::Set(value) => serializer.serialize_some(value),
         }
     }
@@ -303,12 +304,7 @@ pub struct HarnessOptionsResult {
 /// Search a thread's working directory or a registered project for files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SearchFiles {
-    /// Thread whose working directory is searched. Supply exactly one target.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread: Option<ThreadId>,
-    /// Registered project directory searched for a draft.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
+    pub root: FileRoot,
     /// Fuzzy path query.
     pub query: String,
     /// Limit from 1 to 200; omit to use the server default.
@@ -437,12 +433,8 @@ pub struct StatBlob {
 pub struct BlobInfo {
     /// Attachment identifier within the thread.
     pub id: String,
-    /// Lowercase SHA-256 hex digest of the stored content bytes.
-    pub blob: String,
-    /// Original filename.
-    pub name: String,
-    /// MIME media type.
-    pub mime: String,
+    #[serde(flatten)]
+    pub reference: crate::BlobRef,
     /// Decoded byte length on disk.
     pub size: u64,
 }
@@ -456,7 +448,7 @@ pub struct SendInput {
     pub prompt: crate::Prompt,
     /// Idempotency key: a retry with the same id returns the same run.
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
+    pub request_id: Option<crate::IdempotencyKey>,
     /// Where the input came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,

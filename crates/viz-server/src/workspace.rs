@@ -68,7 +68,7 @@ use crate::{
     acp::Mcp,
     config::{Config, HarnessConfig},
     error::Error,
-    wire::{BlobAttachment, Entry, EntryPage, NewEntry, Origin, ThreadState, WaitResult},
+    wire::{Entry, EntryPage, NewEntry, Origin, ThreadState, WaitResult},
 };
 
 pub(crate) struct Workspace {
@@ -448,7 +448,7 @@ impl Workspace {
                     timed_out: false,
                 });
             };
-            if !viz_core::runs::is_open(run.status) {
+            if !viz_core::runs::is_open(run.state.status()) {
                 return Ok(WaitResult {
                     run: Some(run),
                     timed_out: false,
@@ -504,7 +504,7 @@ impl Workspace {
         expected_sha: &str,
         bytes: Vec<u8>,
     ) -> Result<(), Error> {
-        if !blobs::is_valid_blob_id(expected_sha) {
+        if !viz_protocol::BlobDigest::is_valid(expected_sha) {
             return Err(Error::invalid("invalid blob sha256"));
         }
         if bytes.len() > viz_protocol::limits::ATTACHMENT_TOTAL_BYTES {
@@ -542,10 +542,9 @@ impl Workspace {
         &self,
         principal_key: &str,
         parent: ThreadId,
-        uploads: Vec<BlobAttachment>,
-        stored_ids: &[String],
+        refs: Vec<viz_protocol::DelegateAttachment>,
     ) -> Result<Vec<viz_protocol::peer::PeerAttachment>, Error> {
-        attachments::prepare_delegated(self, principal_key, parent, uploads, stored_ids).await
+        attachments::prepare_delegated(self, principal_key, parent, refs).await
     }
 
     /// Begins a disk-streamed upload into `$STATE/<env>/blobs/uploads/`.
@@ -597,46 +596,63 @@ impl Workspace {
         let info = self.stat_blob(thread, attachment).await?;
         match variant {
             viz_protocol::ContentVariant::Original => {
-                let (bytes, total) = self.blobs.read_range(&info.blob, offset, len).await?;
-                Ok((bytes, total, info.mime))
+                let (bytes, total) = self
+                    .blobs
+                    .read_range(info.reference.blob.as_str(), offset, len)
+                    .await?;
+                Ok((bytes, total, info.reference.mime))
             }
             viz_protocol::ContentVariant::Preview { max_px } => {
                 let clamped = thumbs::clamp_px(max_px);
                 if clamped == thumbs::ATTACHMENT_PREVIEW_PX {
-                    if let Some((preview_blob, preview_mime)) =
-                        attachments::ensure_preview(self, &info.blob, &info.mime, info.size).await?
+                    if let Some((preview_blob, preview_mime)) = attachments::ensure_preview(
+                        self,
+                        info.reference.blob.as_str(),
+                        &info.reference.mime,
+                        info.size,
+                    )
+                    .await?
                         && let Ok((bytes, total)) =
                             self.blobs.read_range(&preview_blob, offset, len).await
                     {
                         return Ok((bytes, total, preview_mime));
                     }
-                    let (bytes, total) = self.blobs.read_range(&info.blob, offset, len).await?;
-                    return Ok((bytes, total, info.mime));
+                    let (bytes, total) = self
+                        .blobs
+                        .read_range(info.reference.blob.as_str(), offset, len)
+                        .await?;
+                    return Ok((bytes, total, info.reference.mime));
                 }
-                if !thumbs::is_raster_image_mime(&info.mime) {
-                    let (bytes, total) = self.blobs.read_range(&info.blob, offset, len).await?;
-                    return Ok((bytes, total, info.mime));
+                if !thumbs::is_raster_image_mime(&info.reference.mime) {
+                    let (bytes, total) = self
+                        .blobs
+                        .read_range(info.reference.blob.as_str(), offset, len)
+                        .await?;
+                    return Ok((bytes, total, info.reference.mime));
                 }
                 let (header, _) = self
                     .blobs
-                    .read_range(&info.blob, 0, thumbs::HEADER_PROBE_BYTES)
+                    .read_range(info.reference.blob.as_str(), 0, thumbs::HEADER_PROBE_BYTES)
                     .await?;
                 if let Some((width, height)) = thumbs::probe_dimensions(&header)
                     && width <= clamped
                     && height <= clamped
                 {
-                    let (bytes, total) = self.blobs.read_range(&info.blob, offset, len).await?;
-                    return Ok((bytes, total, info.mime));
+                    let (bytes, total) = self
+                        .blobs
+                        .read_range(info.reference.blob.as_str(), offset, len)
+                        .await?;
+                    return Ok((bytes, total, info.reference.mime));
                 }
                 let raw = self
                     .blobs
                     .read(
-                        &info.blob,
+                        info.reference.blob.as_str(),
                         info.size
                             .min(viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64),
                     )
                     .await?;
-                let original_mime = info.mime.clone();
+                let original_mime = info.reference.mime.clone();
                 let rendered = tokio::task::spawn_blocking(move || {
                     thumbs::render_if_larger(&original_mime, &raw, clamped)
                 })
@@ -647,8 +663,11 @@ impl Workspace {
                 if let Some(preview) = rendered {
                     Ok(slice_preview(&preview, offset, len))
                 } else {
-                    let (bytes, total) = self.blobs.read_range(&info.blob, offset, len).await?;
-                    Ok((bytes, total, info.mime))
+                    let (bytes, total) = self
+                        .blobs
+                        .read_range(info.reference.blob.as_str(), offset, len)
+                        .await?;
+                    Ok((bytes, total, info.reference.mime))
                 }
             }
         }
@@ -698,9 +717,8 @@ impl Workspace {
                         mime_guess::from_path(rel.as_path())
                             .first_raw()
                             .unwrap_or("application/octet-stream")
-                            .to_owned()
                     };
-                    Ok((bytes, total, mime))
+                    Ok((bytes, total, mime.to_owned()))
                 }
                 viz_protocol::ContentVariant::Preview { max_px } => {
                     let clamped = thumbs::clamp_px(max_px);
@@ -710,7 +728,7 @@ impl Workspace {
                                 Error::invalid(format!("couldn't inspect image: {error}"))
                             })?;
                     let mime = viz_fs::sniff_mime(rel.as_path(), &header);
-                    if !thumbs::is_raster_image_mime(&mime)
+                    if !thumbs::is_raster_image_mime(mime)
                         || thumbs::probe_dimensions(&header)
                             .is_some_and(|(w, h)| w <= clamped && h <= clamped)
                     {
@@ -718,7 +736,7 @@ impl Workspace {
                         if end <= header.len() as u64 {
                             let start = usize::try_from(offset).unwrap_or(header.len());
                             let finish = usize::try_from(end).unwrap_or(header.len());
-                            return Ok((header[start..finish].to_vec(), total, mime));
+                            return Ok((header[start..finish].to_vec(), total, mime.to_owned()));
                         }
                         let (bytes, total) = root
                             .open_regular(&rel)
@@ -729,15 +747,15 @@ impl Workspace {
                             .map_err(|error| {
                                 Error::invalid(format!("couldn't read image: {error}"))
                             })?;
-                        return Ok((bytes, total, mime));
+                        return Ok((bytes, total, mime.to_owned()));
                     }
                     let raw = root
                         .open_regular(&rel)
                         .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?
                         .read_exact_bounded(viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64)
                         .map_err(|error| Error::invalid(format!("couldn't read image: {error}")))?;
-                    Ok(thumbs::render_if_larger(&mime, &raw, clamped)?.map_or_else(
-                        || slice_bytes(&raw, mime, offset, len),
+                    Ok(thumbs::render_if_larger(mime, &raw, clamped)?.map_or_else(
+                        || slice_bytes(&raw, mime.to_owned(), offset, len),
                         |preview| slice_preview(&preview, offset, len),
                     ))
                 }

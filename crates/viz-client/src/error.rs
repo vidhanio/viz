@@ -19,7 +19,7 @@ pub enum Error {
         /// The method called.
         method: &'static str,
         /// JSON-RPC error code.
-        code: i64,
+        code: viz_protocol::rpc::ErrorCode,
         /// Error message.
         message: String,
         /// Machine-readable Git operation failure, when applicable.

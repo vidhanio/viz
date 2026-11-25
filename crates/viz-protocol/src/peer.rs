@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Method, MethodScope, Run, RunId, TaskId, ThreadId, WorktreeTarget, private};
+use super::{Method, MethodScope, Placement, Run, RunId, TaskId, ThreadId, private};
 
 /// A method restricted to configured peers.
 pub trait PeerMethod: Method + DeserializeOwned + Send {
@@ -17,12 +17,8 @@ pub trait PeerMethod: Method + DeserializeOwned + Send {
 /// `PUT /v2/blobs/{sha}` before `task.receive`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PeerAttachment {
-    /// Lowercase SHA-256 hex digest of the pushed blob bytes.
-    pub blob: String,
-    /// Original filename.
-    pub name: String,
-    /// MIME media type.
-    pub mime: String,
+    #[serde(flatten)]
+    pub reference: crate::BlobRef,
     /// Decoded byte length.
     pub size: u64,
 }
@@ -41,24 +37,9 @@ pub struct ReceiveTask {
     pub title: Option<String>,
     pub text: String,
     #[serde(flatten)]
-    pub target: TaskTarget,
+    pub target: Placement,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PeerAttachment>,
-}
-
-/// Placement and initial runner options for an offered task.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct TaskTarget {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<WorktreeTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<String>,
 }
 
 /// The durable recipient thread and run allocated for an offer.

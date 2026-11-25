@@ -251,7 +251,7 @@ pub enum ContentResponse {
         /// Echoed request id (or `0` for malformed frames without an id).
         id: u64,
         /// Numeric JSON-RPC-compatible error code.
-        code: i32,
+        code: crate::rpc::ErrorCode,
         /// Human-readable error message.
         message: String,
     },

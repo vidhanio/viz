@@ -20,6 +20,7 @@ pub mod peer;
 mod project_settings;
 mod prompt;
 mod requests;
+pub mod rpc;
 mod threads;
 mod tool;
 mod transcript;
@@ -30,11 +31,11 @@ pub use catalog::{
     ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    CancelTask, ClearTasks, Cleared, DelegateInput, DelegateTask, DeleteTask, Environment,
-    EnvironmentList, EnvironmentStatus, ListEnvironments, ListTasks, Notification, ReadProject,
-    ReadThreadState, Run, RunKind, RunStatus, Task, TaskList, TaskResult, TaskStatus,
-    TaskStatusRequest, TaskStatusResult, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch,
-    Watching, WorkspaceChange,
+    CancelTask, ClearTasks, Cleared, DelegateAttachment, DelegateInput, DelegateTask, DeleteTask,
+    Environment, EnvironmentList, EnvironmentStatus, ListEnvironments, ListTasks, Notification,
+    ReadProject, ReadThreadState, Run, RunKind, RunState, RunStatus, Task, TaskList, TaskResult,
+    TaskStatus, TaskStatusRequest, TaskStatusResult, ThreadStateResult, Unwatch, WaitResult,
+    WaitThread, Watch, Watching, WorkspaceChange,
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ConnectionChannel, ContentFrameError, ContentRequest,
@@ -59,13 +60,14 @@ pub use github::{
     GitHubSearch, GitHubSearchResult,
 };
 pub use history::{
-    AttachmentCapabilities, BlobAttachment, Entry, EntryAnchor, EntryData, EntryPage, ListEntries,
+    AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, ListEntries,
     PlanEntry, PlanPriority, PlanStatus, PromptAttachment, QueuedInput, RemoveQueuedInput, RunEnd,
     SearchHit, SearchHits, SearchThreads, SteerQueuedInput, TurnTokens, TurnUsage,
     UpdateQueuedInput, UsageCost,
 };
 pub use ids::{
-    EntryId, HarnessRequestId, HostId, IdParseError, ProjectId, RunId, TaskId, ThreadId,
+    BlobDigest, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey, InvalidKey,
+    ProjectId, RunId, TaskId, ThreadId,
 };
 pub use interactions::{
     Access, AccessKind, AccessMode, AccessSource, AnswerRequest, AnsweredBy, FormValue,
@@ -78,7 +80,7 @@ pub use lifecycle::{
 };
 pub use project_settings::{
     DefaultCheckout, ProjectAutoSettle, ProjectIcon, ProjectIconChange, ProjectSettings,
-    ProjectSettingsPatch, Setting,
+    ProjectSettingsPatch,
 };
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
@@ -93,8 +95,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use threads::{
     CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread, Launched,
-    ListThreads, OptionChoice, OptionKind, OptionValue, SlashCommand, ThreadList, ThreadState,
-    ThreadStatus, ThreadSummary,
+    ListThreads, OptionChoice, OptionKind, OptionValue, Placement, SlashCommand, ThreadList,
+    ThreadState, ThreadStatus, ThreadSummary,
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
@@ -107,7 +109,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Capability bitmask declaring which authenticated caller classes may invoke
 /// a protocol method.

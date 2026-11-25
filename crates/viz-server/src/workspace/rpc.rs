@@ -46,15 +46,14 @@ handlers! {
                 .await?;
             Ok(SearchHits { hits })
         }
-        SearchFiles, |workspace, SearchFiles { thread, project, query, limit }| {
-            let cwd = match (thread, project) {
-                (Some(thread), None) => {
+        SearchFiles, |workspace, SearchFiles { root, query, limit }| {
+            let cwd = match root {
+                FileRoot::Thread { thread } => {
                     workspace.db.read(move |conn| store::thread_cwd(conn, thread)).await?
                 }
-                (None, Some(project)) => {
+                FileRoot::Project { project } => {
                     workspace.db.read(move |conn| store::require_project(conn, &project)).await?
                 }
-                _ => return Err(Error::invalid("choose one file search target")),
             };
             let files = viz_git::find_files(
                 Path::new(&cwd), &query, page_limit(limit, 50)?, &workspace.closing
@@ -357,7 +356,7 @@ impl Workspace {
                 };
                 return Ok(FileContent {
                     path: path_str,
-                    mime,
+                    mime: mime.to_owned(),
                     size: total,
                     body,
                 });
