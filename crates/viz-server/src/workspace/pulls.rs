@@ -352,8 +352,8 @@ fn stored_pull(pull: &PullRequest, cwd: &str, remote: &RemoteRepository) -> Opti
         cwd: cwd.to_owned(),
         remote: remote.clone(),
         finished_at: finished_at
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.timestamp_millis()),
+            .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+            .map(jiff::Timestamp::as_millisecond),
         pull: GitHubPull {
             number: pull.number,
             title: pull.title.clone(),

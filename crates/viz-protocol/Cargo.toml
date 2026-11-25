@@ -14,6 +14,7 @@ pulldown-cmark.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 

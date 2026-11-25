@@ -11,6 +11,7 @@ publish.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
 fontique.workspace = true
+jiff.workspace = true
 lucide-static-svg.workspace = true
 mime_guess.workspace = true
 pulldown-cmark.workspace = true

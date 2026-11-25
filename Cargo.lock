@@ -853,6 +853,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfb"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a347dcabdae9c31b0825fd6a8bed285ec9c2acb89c47827126d52fa4f59cece3"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1492,6 +1503,12 @@ name = "float-cmp"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
+
+[[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
@@ -2293,6 +2310,15 @@ dependencies = [
  "hashbrown 0.17.2",
  "serde",
  "serde_core",
+]
+
+[[package]]
+name = "infer"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4200d433cbd5178df7797c9c2e75b348b728e39631cf14520d1e2fc424201f4"
+dependencies = [
+ "cfb",
 ]
 
 [[package]]
@@ -5215,6 +5241,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+dependencies = [
+ "bstr",
+]
+
+[[package]]
 name = "simplecss"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6313,6 +6348,7 @@ dependencies = [
  "anyhow",
  "clap",
  "fontique",
+ "jiff 1.0.2",
  "lucide-static-svg",
  "mime_guess",
  "notify-rust",
@@ -6345,6 +6381,7 @@ name = "viz-fs"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "infer",
  "libc",
  "mime_guess",
  "thiserror 2.0.21",
@@ -6355,6 +6392,7 @@ name = "viz-git"
 version = "0.1.0"
 dependencies = [
  "git2",
+ "hex",
  "ignore",
  "notify",
  "nucleo-matcher",
@@ -6397,6 +6435,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "similar",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -6410,12 +6449,12 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
- "chrono",
  "clap",
  "futures",
  "futures-util",
  "hex",
  "image",
+ "jiff 1.0.2",
  "listenfd",
  "mime_guess",
  "pulldown-cmark",

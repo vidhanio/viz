@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 cap-std.workspace = true
+infer.workspace = true
 mime_guess.workspace = true
 thiserror.workspace = true
 

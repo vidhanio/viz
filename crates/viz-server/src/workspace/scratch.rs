@@ -37,9 +37,10 @@ impl Workspace {
     /// before taking the database write lock.
     pub(super) async fn prepare_scratch(&self, title: &str) -> Result<PreparedScratch, Error> {
         let root = self.scratch_root().await?;
-        let date = chrono::DateTime::from_timestamp_millis(store::now())
-            .ok_or_else(|| Error::invalid("invalid scratch creation time"))?
-            .date_naive()
+        let date = jiff::Timestamp::from_millisecond(store::now())
+            .map_err(|_| Error::invalid("invalid scratch creation time"))?
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .date()
             .to_string();
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let path = root.join(placement::scratch_name(&date, title, &suffix[..8]));

@@ -179,25 +179,44 @@ impl SnoozePreset {
         }
     }
 
-    /// Resolves the wake timestamp in Unix milliseconds from `now_ms`.
+    /// Resolves the wake timestamp in Unix milliseconds from `now_ms`, using
+    /// the user's local timezone for calendar-aligned presets.
     #[must_use]
-    pub const fn until_ms(self, now_ms: i64) -> i64 {
-        let now = if now_ms > 0 { now_ms } else { 0 };
+    pub fn until_ms(self, now_ms: i64) -> i64 {
+        let now = now_ms.max(0);
         match self {
             Self::OneHour => now.saturating_add(HOUR_MS),
             Self::ThreeHours => now.saturating_add(3 * HOUR_MS),
-            Self::TomorrowMorning => {
-                let day = now.div_euclid(DAY_MS) + 1;
-                day * DAY_MS + 9 * HOUR_MS
-            }
-            Self::NextMonday => {
+            Self::TomorrowMorning => local_morning_ms(now, |zoned| zoned.date().tomorrow().ok())
+                .unwrap_or_else(|| (now.div_euclid(DAY_MS) + 1) * DAY_MS + 9 * HOUR_MS),
+            Self::NextMonday => local_morning_ms(now, |zoned| {
+                let days_ahead = 7 - i64::from(zoned.weekday().to_monday_zero_offset());
+                zoned
+                    .date()
+                    .checked_add(jiff::ToSpan::days(days_ahead))
+                    .ok()
+            })
+            .unwrap_or_else(|| {
                 let day = now.div_euclid(DAY_MS);
                 let weekday = (day + 3).rem_euclid(7);
                 let ahead = 7 - weekday;
                 (day + ahead) * DAY_MS + 9 * HOUR_MS
-            }
+            }),
         }
     }
+}
+
+fn local_morning_ms(
+    now_ms: i64,
+    target_date: impl FnOnce(&jiff::ZonedDateTime) -> Option<jiff::civil::Date>,
+) -> Option<i64> {
+    let tz = jiff::tz::TimeZone::system();
+    let zoned = jiff::Timestamp::from_millisecond(now_ms)
+        .ok()?
+        .to_zoned_datetime(tz.clone());
+    let date = target_date(&zoned)?;
+    let morning = date.at(9, 0, 0, 0).to_zoned_datetime(tz).ok()?;
+    Some(morning.timestamp().as_millisecond())
 }
 
 /// Undo payload attached to a 5-second triage undo toast.

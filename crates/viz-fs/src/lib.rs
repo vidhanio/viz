@@ -551,17 +551,8 @@ pub fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
 /// extension.
 #[must_use]
 pub fn sniff_mime(path: &Path, prefix: &[u8]) -> &'static str {
-    if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "image/png";
-    }
-    if prefix.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return "image/jpeg";
-    }
-    if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
-        return "image/gif";
-    }
-    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP" {
-        return "image/webp";
+    if let Some(kind) = infer::get(prefix) {
+        return kind.mime_type();
     }
     mime_guess::from_path(path)
         .first_raw()

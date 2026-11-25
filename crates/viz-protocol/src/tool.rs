@@ -1,10 +1,11 @@
 //! A tool call as the fold keeps it, and the short text a plain client shows.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use similar::{DiffOp, TextDiff};
 
 use crate::{ContentBlock, ContentKind, TaskId, ThreadId};
 
@@ -221,84 +222,34 @@ impl ToolDiff {
     }
 }
 
-/// Counts changed lines. Large changed regions use a multiset estimate to
-/// bound the cost of comparing reordered lines.
+/// Counts changed lines using Myers diff.
 fn line_stats(old_text: Option<&str>, new_text: &str) -> (u32, u32) {
-    let new_lines: Vec<&str> = new_text.lines().collect();
     let Some(old_text) = old_text else {
-        return (u32::try_from(new_lines.len()).unwrap_or(u32::MAX), 0);
-    };
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let mut prefix = 0;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut old_end = old_lines.len();
-    let mut new_end = new_lines.len();
-    #[expect(
-        clippy::suspicious_operation_groupings,
-        reason = "comparing trailing lines at independent old_end and new_end indices"
-    )]
-    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
-        old_end -= 1;
-        new_end -= 1;
-    }
-    let a = &old_lines[prefix..old_end];
-    let b = &new_lines[prefix..new_end];
-    if a.is_empty() || b.is_empty() {
         return (
-            u32::try_from(b.len()).unwrap_or(u32::MAX),
-            u32::try_from(a.len()).unwrap_or(u32::MAX),
+            u32::try_from(new_text.lines().count()).unwrap_or(u32::MAX),
+            0,
         );
-    }
-    let common = if a.len().saturating_mul(b.len()) <= 65_536 {
-        lcs_len(a, b)
-    } else {
-        multiset_common(a, b)
     };
-    let added = b.len().saturating_sub(common);
-    let removed = a.len().saturating_sub(common);
+    let diff = TextDiff::from_lines(old_text, new_text);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for op in diff.ops() {
+        match *op {
+            DiffOp::Insert { new_len, .. } => added = added.saturating_add(new_len),
+            DiffOp::Delete { old_len, .. } => removed = removed.saturating_add(old_len),
+            DiffOp::Replace {
+                old_len, new_len, ..
+            } => {
+                added = added.saturating_add(new_len);
+                removed = removed.saturating_add(old_len);
+            }
+            DiffOp::Equal { .. } => {}
+        }
+    }
     (
         u32::try_from(added).unwrap_or(u32::MAX),
         u32::try_from(removed).unwrap_or(u32::MAX),
     )
-}
-
-fn lcs_len(a: &[&str], b: &[&str]) -> usize {
-    let mut prev = vec![0usize; b.len() + 1];
-    let mut curr = vec![0usize; b.len() + 1];
-    for &x in a {
-        for (j, &y) in b.iter().enumerate() {
-            curr[j + 1] = if x == y {
-                prev[j] + 1
-            } else {
-                prev[j + 1].max(curr[j])
-            };
-        }
-        std::mem::swap(&mut prev, &mut curr);
-        curr.fill(0);
-    }
-    prev[b.len()]
-}
-
-fn multiset_common<'a>(a: &[&'a str], b: &[&'a str]) -> usize {
-    let mut counts: BTreeMap<&'a str, usize> = BTreeMap::new();
-    for &line in a {
-        *counts.entry(line).or_insert(0) += 1;
-    }
-    let mut common = 0;
-    for &line in b {
-        if let Some(slot) = counts.get_mut(line)
-            && *slot > 0
-        {
-            *slot -= 1;
-            common += 1;
-        }
-    }
-    common
 }
 
 /// A command's output so far.
