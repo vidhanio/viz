@@ -23,6 +23,7 @@ pub mod sidebar;
 pub mod sidebar_outline;
 pub mod state;
 pub mod subagents;
+pub mod time;
 pub mod timeline;
 mod tool_row;
 pub mod transcript;

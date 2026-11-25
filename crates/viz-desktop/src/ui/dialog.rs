@@ -109,6 +109,15 @@ pub fn dialog_actions(buttons: impl IntoIterator<Item = El>) -> El {
     row().w_full().justify_end().gap(S8).children(buttons)
 }
 
+/// The standard ghost `Cancel` button that dismisses a dialog via `close`.
+pub fn dialog_cancel<S: 'static>(close: impl Fn(&mut S) + 'static, t: &Theme) -> El {
+    Button::new("Cancel")
+        .variant(ButtonVariant::Ghost)
+        .control_size(Size::Default.kit())
+        .on_press(close)
+        .build(&t.k)
+}
+
 /// A one-field (or no-field) confirmation dialog.
 pub struct DialogForm<'a> {
     pub title: &'a str,
@@ -144,11 +153,7 @@ impl DialogForm<'_> {
             .field
             .is_some_and(|(value, _)| value.text.trim().is_empty());
         let actions = dialog_actions([
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .control_size(Size::Default.kit())
-                .on_press(close.clone())
-                .build(&t.k),
+            dialog_cancel(close.clone(), t),
             Button::new(self.action)
                 .variant(self.variant)
                 .control_size(Size::Default.kit())

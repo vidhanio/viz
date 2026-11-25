@@ -16,7 +16,6 @@ use crate::{
     },
     motion::Switch,
     motion_scene::MotionDemo,
-    theme,
     update::{self, Msg, ShellMsg},
 };
 
@@ -184,7 +183,7 @@ impl Desktop {
     #[must_use]
     pub fn new(commands: mpsc::UnboundedSender<ServerEffect>) -> Self {
         Self {
-            model: Model::new(theme::now_ms()),
+            model: Model::new(crate::model::time::now_ms()),
             widgets: ShellWidgets::default(),
             commands,
             prefs_saver: None,

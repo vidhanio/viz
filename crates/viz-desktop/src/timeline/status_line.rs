@@ -10,15 +10,11 @@ use viz_client::protocol::{
 
 use crate::{
     app::Desktop,
-    model::Status,
-    theme::{ICON_MD, ICON_SMALL, S4, S6, S16, S20, Size, Theme, now_ms},
+    model::{Status, time},
+    theme::{ICON_MD, ICON_SMALL, S4, S6, S16, S20, Size, Theme},
     ui,
     update::{Msg, SidebarMsg, TimelineMsg},
 };
-
-const MINUTE_MS: i64 = 60_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
-const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// Fast pure check matching [`timeline_status`] without building any elements.
 #[must_use]
@@ -251,7 +247,7 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
     let now = if m.disclosure.tool_clock > 0 {
         m.disclosure.tool_clock
     } else {
-        now_ms()
+        time::now_ms()
     };
     let thread = summary.id;
     let disabled = !m.connected();
@@ -286,7 +282,7 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
     if summary.shelf == Shelf::Settled {
         let label = match summary.lifecycle.standing {
             Standing::Settled { at, .. } if at > 0 && now > 0 => {
-                format!("Settled {}", format_relative_ago(at, now))
+                format!("Settled {}", time::relative_ago(at, now))
             }
             _ => "Settled".to_owned(),
         };
@@ -348,7 +344,7 @@ fn triage_action(
                     thread,
                     action: action.clone(),
                     undo_title: None,
-                    now: now_ms(),
+                    now: time::now_ms(),
                 }),
                 tx,
             );
@@ -423,33 +419,8 @@ fn inline_action(
 }
 
 fn format_snoozed_label(until_ms: i64, now_ms: i64) -> String {
-    let remaining = until_ms.saturating_sub(now_ms).max(0);
-    if remaining < HOUR_MS {
-        let mins = (remaining / MINUTE_MS).max(1);
-        format!("Snoozed, {mins}m left")
-    } else if remaining < DAY_MS {
-        let hours = (remaining + HOUR_MS / 2) / HOUR_MS;
-        format!("Snoozed, {hours}h left")
-    } else if remaining < 2 * DAY_MS {
-        "Snoozed until tomorrow".to_owned()
-    } else {
-        let days = (remaining + DAY_MS / 2) / DAY_MS;
-        format!("Snoozed, {days}d left")
-    }
-}
-
-fn format_relative_ago(at_ms: i64, now_ms: i64) -> String {
-    let elapsed = now_ms.saturating_sub(at_ms).max(0);
-    if elapsed < MINUTE_MS {
-        "just now".to_owned()
-    } else if elapsed < HOUR_MS {
-        let mins = elapsed / MINUTE_MS;
-        format!("{mins}m ago")
-    } else if elapsed < DAY_MS {
-        let hours = elapsed / HOUR_MS;
-        format!("{hours}h ago")
-    } else {
-        let days = elapsed / DAY_MS;
-        format!("{days}d ago")
-    }
+    time::remaining_span(until_ms, now_ms).map_or_else(
+        || "Snoozed until tomorrow".to_owned(),
+        |span| format!("Snoozed, {span} left"),
+    )
 }

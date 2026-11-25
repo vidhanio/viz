@@ -15,7 +15,7 @@ use crate::{
         ThreadMentionKind, matching_commands, matching_files, matching_github,
         matching_models_counted, matching_skills, matching_threads_and_tasks,
     },
-    theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme, relative_age},
+    theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme},
     ui,
     update::{COMPLETION_LIST, ComposerMsg, Msg},
 };
@@ -578,7 +578,7 @@ fn thread_mention_row(
     };
 
     let age = (now_ms > 0)
-        .then(|| relative_age(entry.updated_at(), now_ms))
+        .then(|| crate::model::time::relative_age(entry.updated_at(), now_ms))
         .flatten();
     let mut meta = row().gap(S6).center_y();
     if let Some(sub) = subtitle {

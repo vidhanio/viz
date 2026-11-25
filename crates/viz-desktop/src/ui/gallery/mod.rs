@@ -312,11 +312,10 @@ fn gallery_popover(viewport: [f32; 2], t: &Theme) -> El {
 
 fn gallery_dialog(t: &Theme, overlays: &mut Vec<El>) {
     let actions = ui::dialog_actions([
-        rune_kit::Button::new("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .control_size(Size::Default.kit())
-            .on_press(|s: &mut Desktop| with_gallery(s, |g| g.overlays.dialog = false))
-            .build(&t.overlay),
+        ui::dialog_cancel(
+            |s: &mut Desktop| with_gallery(s, |g| g.overlays.dialog = false),
+            t,
+        ),
         rune_kit::Button::new("Confirm")
             .variant(ButtonVariant::Submit)
             .control_size(Size::Default.kit())

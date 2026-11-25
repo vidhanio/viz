@@ -247,11 +247,7 @@ pub fn push_dialog(s: &Desktop, t: &Theme, overlays: &mut Vec<El>) {
         .and_then(|status| status.branch.as_deref())
         .unwrap_or("Unknown branch");
     let footer = ui::dialog_actions([
-        rune_kit::Button::new("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .control_size(Size::Default.kit())
-            .on_press(super::close_dialog)
-            .build(&t.k),
+        ui::dialog_cancel(super::close_dialog, t),
         rune_kit::Button::new("Create feature branch")
             .variant(ButtonVariant::Outline)
             .control_size(Size::Default.kit())
@@ -370,11 +366,7 @@ pub fn commit_dialog(s: &Desktop, t: &Theme, overlays: &mut Vec<El>) {
     .into_iter()
     .flatten();
     let footer = ui::dialog_actions([
-        rune_kit::Button::new("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .control_size(Size::Default.kit())
-            .on_press(super::close_dialog)
-            .build(&t.k),
+        ui::dialog_cancel(super::close_dialog, t),
         rune_kit::Button::new(if git.busy { "Committing…" } else { "Commit" })
             .variant(ButtonVariant::Submit)
             .control_size(Size::Default.kit())

@@ -372,7 +372,9 @@ impl SubagentRow<'_> {
                                     .max_lines(3)
                             }))
                     },
-                    |child| crate::sidebar::thread_preview(s, child, crate::theme::now_ms(), t),
+                    |child| {
+                        crate::sidebar::thread_preview(s, child, crate::model::time::now_ms(), t)
+                    },
                 )
             },
             t,

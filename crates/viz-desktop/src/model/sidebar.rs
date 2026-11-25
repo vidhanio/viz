@@ -8,6 +8,8 @@ use viz_client::protocol::{
     TriageAction,
 };
 
+use super::time::{DAY_MS, HOUR_MS};
+
 /// Shelf key for the collapsible Working section.
 pub const SHELF_WORKING: &str = "working";
 /// Shelf key for the collapsible Snoozed section.
@@ -18,10 +20,6 @@ pub const SHELF_SETTLED: &str = "settled";
 pub const SETTLED_PAGE_SIZE: usize = 15;
 /// Pointer vertical movement in points before a card press becomes a drag.
 pub const DRAG_THRESHOLD: f32 = 6.0;
-
-const MINUTE_MS: i64 = 60_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
-const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// Active project filter restricting visible triage shelves.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -351,17 +349,6 @@ pub fn apply_optimistic_triage(summary: &mut ThreadSummary, action: &TriageActio
 /// for snoozed cards.
 #[must_use]
 pub fn format_wake_label(until_ms: i64, now_ms: i64) -> String {
-    let remaining = until_ms.saturating_sub(now_ms).max(0);
-    if remaining < HOUR_MS {
-        let mins = (remaining / MINUTE_MS).max(1);
-        format!("in {mins}m")
-    } else if remaining < DAY_MS {
-        let hours = (remaining + HOUR_MS / 2) / HOUR_MS;
-        format!("in {hours}h")
-    } else if remaining < 2 * DAY_MS {
-        "Tomorrow".to_owned()
-    } else {
-        let days = (remaining + DAY_MS / 2) / DAY_MS;
-        format!("in {days}d")
-    }
+    super::time::remaining_span(until_ms, now_ms)
+        .map_or_else(|| "Tomorrow".to_owned(), |span| format!("in {span}"))
 }

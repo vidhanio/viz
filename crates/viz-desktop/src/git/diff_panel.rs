@@ -459,11 +459,7 @@ pub fn restore_dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         )
         .build(&t.k);
     let footer = ui::dialog_actions([
-        rune_kit::Button::new("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .control_size(Size::Default.kit())
-            .on_press(super::close_dialog)
-            .build(&t.k),
+        ui::dialog_cancel(super::close_dialog, t),
         rune_kit::Button::new("Restore")
             .variant(ButtonVariant::Danger)
             .control_size(Size::Default.kit())

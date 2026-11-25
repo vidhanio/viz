@@ -299,13 +299,7 @@ pub(super) fn option(
     }
 }
 
-pub(super) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|now| i64::try_from(now.as_millis()).ok())
-        .unwrap_or_default()
-}
+pub(super) use crate::model::time::now_ms;
 
 pub(super) fn preview_thread(
     entries: impl IntoIterator<Item = EntryData>,

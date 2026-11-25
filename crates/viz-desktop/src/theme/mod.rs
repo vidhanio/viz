@@ -338,28 +338,3 @@ pub fn fraction(used: u64, size: u64) -> f32 {
             .unwrap_or_default();
     f32::from(steps) / f32::from(STEPS)
 }
-
-/// Current wall-clock timestamp in milliseconds since Unix epoch.
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|now| i64::try_from(now.as_millis()).ok())
-        .unwrap_or_default()
-}
-
-/// Compact relative age (`now`, `2m`, `3h`, `4d`, `2w`) for sidebar rows.
-pub fn relative_age(updated_at_ms: i64, now: i64) -> Option<String> {
-    if updated_at_ms <= 0 {
-        return None;
-    }
-    let secs = now.saturating_sub(updated_at_ms).max(0) / 1_000;
-    let label = match secs {
-        0..60 => "now".to_owned(),
-        60..3_600 => format!("{}m", secs / 60),
-        3_600..86_400 => format!("{}h", secs / 3_600),
-        86_400..604_800 => format!("{}d", secs / 86_400),
-        _ => format!("{}w", secs / 604_800),
-    };
-    Some(label)
-}

@@ -188,11 +188,7 @@ pub fn dialog(s: &Desktop, t: &Theme, overlays: &mut Vec<El>) {
         );
     };
     let footer = ui::dialog_actions([
-        rune_kit::Button::new("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .control_size(Size::Default.kit())
-            .on_press(super::close_dialog)
-            .build(&t.k),
+        ui::dialog_cancel(super::close_dialog, t),
         rune_kit::Button::new(if git.busy { "Creating…" } else { "Create PR" })
             .variant(ButtonVariant::Submit)
             .control_size(Size::Default.kit())

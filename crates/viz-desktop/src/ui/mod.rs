@@ -27,7 +27,7 @@ pub use self::{
     badge::{
         Tone, diff_stat, diff_stat_rolling, dot, github_state, pr_state, tooltip_text, with_tooltip,
     },
-    dialog::{DialogForm, dialog_actions, dialog_body, dialog_subject, sheet},
+    dialog::{DialogForm, dialog_actions, dialog_body, dialog_cancel, dialog_subject, sheet},
     feedback::{
         EmptyState, LoadingDelay, empty, empty_state, list_status, loading_state, skeleton_rows,
     },

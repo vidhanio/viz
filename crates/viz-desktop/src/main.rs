@@ -169,7 +169,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.dispatch(
                 Msg::Sidebar(SidebarMsg::JumpToIndex {
                     index: usize::from(digit - 1),
-                    now: theme::now_ms(),
+                    now: crate::model::time::now_ms(),
                 }),
                 tx,
             );
@@ -224,7 +224,7 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         None
     };
     let tool_timer = if let Some(interval_ms) = tick_ms {
-        let now = theme::now_ms();
+        let now = crate::model::time::now_ms();
         tx.wake_after(Duration::from_millis(
             u64::try_from(interval_ms).unwrap_or(1_000),
         ));

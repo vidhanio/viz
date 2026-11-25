@@ -12,7 +12,7 @@ use crate::{
     app::Desktop,
     model::{DragShelf, DropZone, SidebarOutline, format_wake_label, thread_title},
     motion,
-    theme::{self, HAIRLINE, ICON_MD, RADIUS_SM, RADIUS_XS, S2, S4, S6, S10, Size, Theme},
+    theme::{HAIRLINE, ICON_MD, RADIUS_SM, RADIUS_XS, S2, S4, S6, S10, Size, Theme},
     ui,
     update::{INLINE_RENAME_INPUT, Msg, SelectionMsg, SidebarMsg},
 };
@@ -289,7 +289,7 @@ fn resting_status(
                 ),
         );
     }
-    let age = theme::relative_age(thread.updated_at, outline.now);
+    let age = crate::model::time::relative_age(thread.updated_at, outline.now);
     let pinned = thread.lifecycle.pin.is_some();
     if age.is_none() && !pinned {
         return None;

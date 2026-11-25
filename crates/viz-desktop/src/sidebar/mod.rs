@@ -22,8 +22,8 @@ use crate::{
     model::{DropZone, ProjectFilter, SidebarOutline},
     motion,
     theme::{
-        self, HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size,
-        TOOLBAR_HEIGHT, Theme,
+        HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT,
+        Theme,
     },
     ui::{self, ScrollMode},
     update::{Msg, PaletteMsg, SidebarMsg},
@@ -32,7 +32,7 @@ use crate::{
 /// Builds the unified triage workspace sidebar and mounts its overlays into
 /// `layer`.
 pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>) -> El {
-    let now = theme::now_ms();
+    let now = crate::model::time::now_ms();
     let outline = SidebarOutline::with_draft(&s.model, now, &s.widgets.draft.text);
 
     let titlebar = titlebar_wordmark(titlebar_inset, t);
@@ -69,7 +69,7 @@ pub fn overlays(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         && let Ok(id) = raw_id.parse()
         && let Some(thread) = s.model.summary(id)
     {
-        let now = theme::now_ms();
+        let now = crate::model::time::now_ms();
         let shelf = crate::model::sidebar::effective_shelf(thread, now);
         menu::thread_context_menu(s, thread, &context.key, shelf, now, t, layer);
     }

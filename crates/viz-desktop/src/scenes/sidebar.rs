@@ -19,11 +19,9 @@ use crate::{
     model::{
         ContextMenu, ContextSubmenu, InlineRename, Model, NewThread, ProjectFilter, SHELF_SETTLED,
         SHELF_SNOOZED, UndoTriage,
+        time::{HOUR_MS, MINUTE_MS},
     },
 };
-
-const MINUTE_MS: i64 = 60_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
 
 /// Populated unified triage sidebar showing Drafts, Pinned, Working, Active,
 /// Snoozed, and an expanded bottom-anchored Settled drawer with pagination.
