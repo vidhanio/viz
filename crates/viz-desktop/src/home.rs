@@ -53,8 +53,8 @@ pub fn view(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         return zero_projects_hero(t);
     }
 
-    let sidebar_w = if s.widgets.sidebar_pane.is_open() {
-        s.widgets.sidebar_pane.shown_width()
+    let sidebar_w = if m.panels.sidebar.open {
+        m.panels.sidebar.width
     } else {
         0.0
     };

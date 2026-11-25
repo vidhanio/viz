@@ -4,10 +4,10 @@
 use std::time::Duration;
 
 use rune::{Anim, Color, Drag, El, Key, KeyEvent, Phase, Tx, col, icon, row, text, text_input};
-use rune_kit::IconButtonVariant;
+use rune_kit::{IconButtonVariant, Placement};
 use viz_client::protocol::{Attention, Shelf, ThreadStatus, ThreadSummary, TriageAction};
 
-use super::{actions, card_meta, menu};
+use super::{actions, card_meta, hover_card, menu};
 use crate::{
     app::Desktop,
     model::{DragShelf, DropZone, SidebarOutline, format_wake_label, thread_title},
@@ -87,7 +87,7 @@ pub(super) fn thread_card(
         .level(1)
         .w_full()
         .px(S10)
-        .py(S4)
+        .py(S6)
         .gap(S2)
         .radius(RADIUS_SM)
         .fill(fill)
@@ -198,8 +198,9 @@ pub(super) fn thread_card(
         ));
     }
 
+    let hovered_preview = m.sidebar.hover_card == Some(id) && !hover_card::suppressed(s);
     if m.connected() && !renaming {
-        col()
+        let trigger = col()
             .key(format!("thread-wrap-{id}"))
             .w_full()
             .on_hover_change(move |s: &mut Desktop, inside, _| {
@@ -209,7 +210,16 @@ pub(super) fn thread_card(
                     s.dispatch_local(Msg::Sidebar(SidebarMsg::HoverRow(None)));
                 }
             })
-            .child(card)
+            .child(card);
+        hover_card::wrap_hover_card(
+            format!("hover-card-{id}"),
+            trigger,
+            Placement::Right,
+            hovered_preview,
+            || hover_card::thread_preview(s, thread, outline.now, t),
+            t,
+            layer,
+        )
     } else {
         card
     }

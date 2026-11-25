@@ -32,25 +32,35 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
     } else {
         &queue[..VISIBLE_DEFAULT]
     };
-    let mut list = motion::reflow_container(
+    let mut items = motion::reflow_container(
         col()
             .key("queued-stack")
             .role("list")
             .label("Queued messages")
             .w_full()
-            .pb(S8)
             .gap(S8),
     );
     for item in visible {
-        list = list.child(queued_card(s, item, t));
+        items = items.child(queued_card(s, item, t));
     }
+    let body = if expanded && total > VISIBLE_DEFAULT {
+        ui::scroll_viewport("queued-scroll", ui::ScrollMode::Top, items, t).max_h(220.0)
+    } else {
+        items
+    };
+    let mut stack = col()
+        .key("queued-container")
+        .w_full()
+        .pb(S8)
+        .gap(S4)
+        .child(body);
     if total > VISIBLE_DEFAULT {
         let label = if expanded {
             "Show fewer".to_owned()
         } else {
             format!("Show all {total} queued")
         };
-        list = list.child(
+        stack = stack.child(
             row().key("queued-overflow").w_full().justify_end().child(
                 rune_kit::Button::new(label)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
@@ -62,7 +72,7 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
             ),
         );
     }
-    Some(list)
+    Some(stack)
 }
 
 fn queued_card(s: &Desktop, item: &QueuedInput, t: &Theme) -> El {

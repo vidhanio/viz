@@ -10,7 +10,7 @@ mod draft;
 mod filter;
 mod footer;
 mod hover_card;
-pub use hover_card::thread_preview;
+pub use hover_card::{thread_preview, wrap_hover_card};
 mod menu;
 mod shelves;
 
@@ -47,7 +47,6 @@ pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>)
     let body = shelves::measure(body, s.model.sidebar.drag.is_some(), DropZone::Viewport);
     let settled = shelves::settled_drawer(s, &outline, t, layer);
     let bottom = footer::footer(s, t, layer);
-    hover_card::mount(s, &outline, t, layer);
 
     let mut root = col()
         .key("sidebar")

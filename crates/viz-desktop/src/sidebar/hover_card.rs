@@ -1,13 +1,14 @@
-//! Delayed right-anchored thread hover preview card (`450ms` rest delay, flat
-//! opaque `t.surface_raised` surface with `1px t.border_overlay`, zero drop
-//! shadow).
+//! Shared centered, animated thread hover preview card built on
+//! [`rune_kit::HoverCard`] for both left sidebar thread cards and right
+//! subagent cards.
 
-use rune::{Align, El, Icon, Side, col, icon, row, text};
-use viz_client::protocol::{GitHubPull, GitHubPullState, ThreadSummary};
+use rune::{El, Icon, col, icon, row, text};
+use rune_kit::{HoverCard, Placement};
+use viz_client::protocol::{GitHubPull, GitHubPullState, ThreadStatus, ThreadSummary};
 
 use crate::{
     app::Desktop,
-    model::{SidebarOutline, format_wake_label, thread_title},
+    model::{format_wake_label, thread_title},
     theme::{ICON_MD, ICON_SMALL, S4, S6, S8, S12, Theme},
     ui,
 };
@@ -15,53 +16,73 @@ use crate::{
 /// Fixed width of the floating hover preview card (points).
 const HOVER_CARD_WIDTH: f32 = 248.0;
 
-/// Mounts the floating hover preview card into `layer` when a thread card is
-/// hovered and no competing popover or drag is active.
-pub(super) fn mount(s: &Desktop, outline: &SidebarOutline<'_>, t: &Theme, layer: &mut Vec<El>) {
-    let m = &s.model;
-    let Some(id) = m.sidebar.hover_card else {
-        return;
-    };
-    if m.sidebar.menu.is_some()
-        || m.sidebar.snooze_popover.is_some()
-        || m.sidebar.filter_open
-        || m.sidebar.inline_rename.is_some()
-        || m.sidebar.drag.as_ref().is_some_and(|drag| drag.active)
-    {
-        return;
+/// Wraps `trigger` in a center-aligned, animated [`rune_kit::HoverCard`]
+/// positioned on `placement` (`Placement::Right` for the left sidebar,
+/// `Placement::Left` for the right subagent panel).
+pub fn wrap_hover_card(
+    key: impl Into<String>,
+    trigger: El,
+    placement: Placement,
+    open: bool,
+    body: impl FnOnce() -> El,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let mut card = HoverCard::new(key)
+        .trigger(trigger)
+        .placement(placement)
+        .open(open);
+    if open {
+        card = card.child(body().a11y_hidden());
     }
-    let Some(thread) = m.summary(id) else {
-        return;
-    };
-    let anchor_key = format!("thread-{id}");
-    layer.push(ui::anchored_popover(
-        ui::popover_frame(format!("hover-card-{id}"), HOVER_CARD_WIDTH, t),
-        &anchor_key,
-        (Side::Right, Align::Start),
-        S4,
-        m.panels.viewport(),
-        thread_preview(s, thread, outline.now, t),
-    ));
+    card.build(&t.overlay, layer)
 }
 
-/// Shared title and metadata for a hovered thread row.
+/// Whether sidebar hover cards should be suppressed while a competing menu,
+/// popover, inline rename, or drag is active.
+pub(super) fn suppressed(s: &Desktop) -> bool {
+    let sb = &s.model.sidebar;
+    sb.menu.is_some()
+        || sb.snooze_popover.is_some()
+        || sb.filter_open
+        || sb.inline_rename.is_some()
+        || sb.drag.as_ref().is_some_and(|drag| drag.active)
+}
+
+/// Shared title, standing, and metadata body for a hovered thread card.
 pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, now: i64, t: &Theme) -> El {
     let project = thread
         .project
         .as_deref()
         .and_then(|path| s.model.cache().project(path));
+    let standing = match thread.status {
+        ThreadStatus::Working => Some(("Working", t.accent)),
+        ThreadStatus::Failed => Some(("Failed", t.danger)),
+        ThreadStatus::Idle => None,
+    };
+    let mut header = col().w_full().gap(S4).child(
+        text(thread_title(thread))
+            .font(t.panel_row)
+            .color(t.text_strong)
+            .wrap()
+            .max_lines(3)
+            .w_full(),
+    );
+    if let Some((word, ink)) = standing {
+        header = header.child(
+            row()
+                .gap(S6)
+                .center_y()
+                .child(ui::dot(ink))
+                .child(text(word).font(t.small).color(ink)),
+        );
+    }
     col()
-        .w_full()
+        .w(HOVER_CARD_WIDTH)
         .padding(S12)
         .gap(S8)
-        .child(
-            text(thread_title(thread))
-                .font(t.panel_row)
-                .color(t.text_strong)
-                .wrap()
-                .max_lines(3)
-                .w_full(),
-        )
+        .child(header)
+        .child(ui::rule(t))
         .child(hover_metadata(s, now, thread, project, t))
 }
 

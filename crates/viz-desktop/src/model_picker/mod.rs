@@ -213,8 +213,7 @@ fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .child(footer);
     let frame = ui::popover_frame("model-picker", width, t)
         .child(content)
-        .focus_return(TRIGGER)
-        .paint_order(40);
+        .focus_return(TRIGGER);
     layer.push(scrim("model-scrim", close));
     layer.push(rune_kit::popover::anchored(
         &t.overlay,

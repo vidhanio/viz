@@ -370,43 +370,38 @@ fn status_line(
     actions: Vec<El>,
     t: &Theme,
 ) -> El {
-    let mut line = row()
-        .key(key)
-        .w_full()
-        .min_h(S20)
-        .px(S4)
+    let mut summary = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .gap(S6)
         .center_y()
         .child(lead)
-        .child(
-            text(title)
+        .child(text(title).font(t.small_medium).color(t.text).truncate());
+    if let Some(desc) = description {
+        summary = summary.child(
+            text(desc)
                 .font(t.small)
                 .color(t.muted)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
         );
+    }
+    let mut line = row()
+        .key(key)
+        .w_full()
+        .min_h(S20)
+        .px(S6)
+        .py(crate::theme::S4)
+        .gap(S6)
+        .center_y()
+        .child(summary);
     if let Some(role) = role {
         line = line.role(role);
     }
-    if let Some(desc) = description {
-        line = line.child(
-            text(desc)
-                .font(t.small)
-                .color(t.faint)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    }
-    for action in actions {
-        line = line.child(
-            row()
-                .gap(crate::theme::S2)
-                .center_y()
-                .child(text("·").font(t.small).color(t.faint).a11y_hidden())
-                .child(action),
-        );
+    if !actions.is_empty() {
+        line = line.child(row().gap(S4).center_y().children(actions));
     }
     line
 }
@@ -419,7 +414,7 @@ fn inline_action(
     t: &Theme,
 ) -> El {
     rune_kit::Button::new(label)
-        .variant(ButtonVariant::GhostMuted)
+        .variant(ButtonVariant::Outline)
         .control_size(Size::Micro.kit())
         .disabled(disabled)
         .on_press_tx(on_press)

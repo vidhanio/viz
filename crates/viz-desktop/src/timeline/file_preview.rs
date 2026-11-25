@@ -502,16 +502,12 @@ fn file_action(s: &Desktop, preview: &FilePreview, t: &Theme) -> Option<El> {
 
 const LINE_HEIGHT: f32 = 20.0;
 
-/// Positions a newly loaded line window at the top of the viewport.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "scroll layout uses f32 coordinates"
-)]
+/// Reveals a 0-based line inside the preview viewport by its stable virtual
+/// row key so wrapped lines above it do not throw off the jump offset.
 pub fn scroll_to_line(index: usize) -> Effect {
-    Effect::ScrollToInstant {
-        key: PREVIEW_SCROLL_KEY,
-        x: 0.0,
-        y: index as f32 * LINE_HEIGHT,
+    Effect::ScrollCenterInstant {
+        list: PREVIEW_SCROLL_KEY,
+        item: format!("preview-line-{}", index + 1),
     }
 }
 

@@ -2,8 +2,6 @@
 //! chat title) with hover-opening nested submenus (Snooze, Auto-settle
 //! behavior, Move to project, Copy).
 
-use std::rc::Rc;
-
 use rune::{Align, El, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, scrim};
 use viz_client::protocol::{
@@ -23,7 +21,7 @@ const CONTEXT_MENU_WIDTH: f32 = 208.0;
 /// Preferred width of a nested submenu panel (points).
 const SUBMENU_WIDTH: f32 = 160.0;
 
-type SelectAction = Rc<dyn Fn(&mut Desktop, &mut Tx)>;
+type SelectAction = Box<dyn Fn(&mut Desktop, &mut Tx)>;
 
 enum CtxEntry {
     Item(Box<CtxItem>),
@@ -79,7 +77,7 @@ impl CtxItem {
     }
 
     fn on_select_tx(mut self, f: impl Fn(&mut Desktop, &mut Tx) + 'static) -> Self {
-        self.on_select = Some(Rc::new(f));
+        self.on_select = Some(Box::new(f));
         self
     }
 

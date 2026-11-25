@@ -102,7 +102,7 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
             },
         );
     let mut tile = el()
-        .key(format!("attachment-media-{index}"))
+        .key(format!("attachment-media-{}", attachment.id))
         .role("button")
         .label(format!("Preview {}", attachment.name))
         .help(&attachment.name)
@@ -185,7 +185,7 @@ fn file_row(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) 
     let border = if is_error { t.danger } else { t.hairline };
 
     let mut item = row()
-        .key(format!("attachment-file-{index}"))
+        .key(format!("attachment-file-{}", attachment.id))
         .w_full()
         .h(S28)
         .px(S8)

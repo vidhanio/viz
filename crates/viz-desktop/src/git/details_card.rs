@@ -4,8 +4,8 @@
 use std::{collections::HashSet, time::Duration};
 
 use rune::{El, col, text};
-use rune_kit::{HoverCard, Placement, Progress, SidebarHeader};
-use viz_client::protocol::{TaskStatus, ThreadId, ThreadStatus, ThreadSummary};
+use rune_kit::{Placement, Progress, SidebarHeader};
+use viz_client::protocol::{ThreadId, ThreadStatus, ThreadSummary};
 
 use crate::{
     app::Desktop,
@@ -218,7 +218,7 @@ fn subagents(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Optio
             environment: child_link(tool, task).and_then(|(_, env)| env),
         }
         .build(s, t, layer);
-        rows.push(task_controls(s, item, task, t));
+        rows.push(item);
     }
     for task in m.tasks().iter().filter(|task| task.parent == id) {
         if tasks.contains(&task.id) {
@@ -247,7 +247,7 @@ fn subagents(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Optio
             environment: Some(&task.environment),
         }
         .build(s, t, layer);
-        rows.push(task_controls(s, row, Some(task), t));
+        rows.push(row);
     }
     for child in m.cache().threads().filter(|child| {
         child.parent == Some(id)
@@ -340,41 +340,44 @@ impl SubagentRow<'_> {
                     s.widgets.subagent_hover = None;
                 }
             });
-        let mut card = HoverCard::new(format!("{}-preview", self.key))
-            .trigger(trigger)
-            .placement(Placement::Left)
-            .open(hovered);
-        if hovered {
-            let body = self.child.map_or_else(
-                || {
-                    col()
-                        .w(240.0)
-                        .padding(8.0)
-                        .gap(6.0)
-                        .child(
-                            text(self.title)
-                                .font(t.panel_row)
-                                .color(t.text_strong)
-                                .wrap(),
-                        )
-                        .child(text(self.standing.word()).font(t.small).color(ink))
-                        .children(
-                            self.environment
-                                .map(|env| text(env).font(t.small).color(t.muted)),
-                        )
-                        .children(self.subtitle.map(|summary| {
-                            text(summary)
-                                .font(t.small)
-                                .color(t.muted)
-                                .wrap()
-                                .max_lines(3)
-                        }))
-                },
-                |child| crate::sidebar::thread_preview(s, child, crate::theme::now_ms(), t),
-            );
-            card = card.child(body.a11y_hidden());
-        }
-        card.build(&t.overlay, layer)
+        crate::sidebar::wrap_hover_card(
+            format!("{}-preview", self.key),
+            trigger,
+            Placement::Left,
+            hovered,
+            || {
+                self.child.map_or_else(
+                    || {
+                        col()
+                            .w(248.0)
+                            .padding(12.0)
+                            .gap(8.0)
+                            .child(
+                                text(self.title)
+                                    .font(t.panel_row)
+                                    .color(t.text_strong)
+                                    .wrap()
+                                    .max_lines(3),
+                            )
+                            .child(text(self.standing.word()).font(t.small).color(ink))
+                            .children(
+                                self.environment
+                                    .map(|env| text(env).font(t.small).color(t.muted)),
+                            )
+                            .children(self.subtitle.map(|summary| {
+                                text(summary)
+                                    .font(t.small)
+                                    .color(t.muted)
+                                    .wrap()
+                                    .max_lines(3)
+                            }))
+                    },
+                    |child| crate::sidebar::thread_preview(s, child, crate::theme::now_ms(), t),
+                )
+            },
+            t,
+            layer,
+        )
     }
 }
 
@@ -384,36 +387,6 @@ fn task_preview(task: Option<&viz_client::protocol::Task>) -> Option<&str> {
         .as_deref()
         .or(task.result.as_deref())
         .and_then(first_non_empty_line)
-}
-
-fn task_controls(
-    s: &Desktop,
-    item: El,
-    task: Option<&viz_client::protocol::Task>,
-    t: &Theme,
-) -> El {
-    let Some(task) = task.filter(|task| {
-        task.reachable && matches!(task.status, TaskStatus::Queued | TaskStatus::Running)
-    }) else {
-        return item;
-    };
-    let id = task.id;
-    rune::row()
-        .key(format!("subagent-task-{id}"))
-        .w_full()
-        .center_y()
-        .child(item.grow(1.0).shrink().min_w(0.0))
-        .child(
-            rune_kit::IconButton::new(&ui::STOP)
-                .help("Cancel task")
-                .variant(rune_kit::IconButtonVariant::GhostMuted)
-                .control_size(crate::theme::Size::Micro.kit())
-                .disabled(!s.model.connected())
-                .on_press_tx(move |s: &mut Desktop, tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::CancelTask(id)), tx);
-                })
-                .build(&t.k),
-        )
 }
 
 fn usage(s: &Desktop, t: &Theme) -> Option<El> {
