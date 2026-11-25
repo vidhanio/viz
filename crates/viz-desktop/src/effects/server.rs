@@ -233,8 +233,15 @@ async fn session(
 pub(super) enum BackgroundReply {
     Msg(ServerMsg),
     OptionalMsg(Option<ServerMsg>),
+    Outcome {
+        msg: Option<ServerMsg>,
+        result: viz_client::Result<()>,
+    },
     Configured(viz_client::Result<()>),
-    Git { reply: ServerMsg, refresh: bool },
+    Git {
+        reply: ServerMsg,
+        refresh: bool,
+    },
 }
 
 /// Active WebSocket session state owned by the connection task.
@@ -296,6 +303,12 @@ impl Session<'_> {
                         Ok(())
                     }
                     Some(Ok(BackgroundReply::OptionalMsg(None))) | None => Ok(()),
+                    Some(Ok(BackgroundReply::Outcome { msg, result })) => {
+                        if let Some(msg) = msg {
+                            self.dispatch(msg);
+                        }
+                        result
+                    }
                     Some(Ok(BackgroundReply::Configured(result))) => {
                         configuring = false;
                         result
@@ -361,6 +374,23 @@ impl Session<'_> {
             .spawn(async move { BackgroundReply::OptionalMsg(fut.await) });
     }
 
+    pub(super) fn spawn_outcome<F>(&mut self, fut: F)
+    where
+        F: Future<Output = (Option<ServerMsg>, viz_client::Result<()>)> + Send + 'static,
+    {
+        self.jobs.spawn(async move {
+            let (msg, result) = fut.await;
+            BackgroundReply::Outcome { msg, result }
+        });
+    }
+
+    pub(super) fn spawn_done<F>(&mut self, fut: F)
+    where
+        F: Future<Output = viz_client::Result<()>> + Send + 'static,
+    {
+        self.spawn_outcome(async move { (None, fut.await) });
+    }
+
     async fn start(
         &mut self,
         hello: viz_client::protocol::Hello,
@@ -417,7 +447,10 @@ impl Session<'_> {
         selected: &mut Option<ThreadId>,
     ) -> viz_client::Result<()> {
         match command {
-            ServerEffect::Answer(answer) => self.answer(answer).await,
+            ServerEffect::Answer(answer) => {
+                self.answer(answer);
+                Ok(())
+            }
             ServerEffect::Select(thread) => {
                 self.select(thread).await?;
                 *selected = self.watched;
@@ -432,10 +465,29 @@ impl Session<'_> {
                 draft,
                 params,
                 recovery,
-            } => self.launch(draft, *params, recovery).await,
+            } => {
+                self.launch(draft, *params, recovery);
+                Ok(())
+            }
             ServerEffect::CancelTask(task) => {
-                self.client.request(&CancelTask { task }).await?;
-                self.refresh_tasks().await
+                let client = self.client.clone();
+                let environment = self.environment.to_string();
+                self.spawn_outcome(async move {
+                    if let Err(error) = client.request(&CancelTask { task }).await {
+                        return (None, Err(error));
+                    }
+                    match client.request(&ListTasks::default()).await {
+                        Ok(list) => (
+                            Some(ServerMsg::TasksSynced {
+                                environment,
+                                tasks: list.tasks,
+                            }),
+                            Ok(()),
+                        ),
+                        Err(error) => (None, Err(error)),
+                    }
+                });
+                Ok(())
             }
             ServerEffect::Environment { .. } => {
                 unreachable!("environment changes replace the session")
@@ -444,8 +496,14 @@ impl Session<'_> {
                 self.load_draft(id);
                 Ok(())
             }
-            ServerEffect::Harnesses => self.refresh_harnesses().await,
-            ServerEffect::Access { thread, access } => self.set_access(thread, access).await,
+            ServerEffect::Harnesses => {
+                self.refresh_harnesses();
+                Ok(())
+            }
+            ServerEffect::Access { thread, access } => {
+                self.set_access(thread, access);
+                Ok(())
+            }
             ServerEffect::HarnessOptions { harness, model } => {
                 self.harness_options(harness, model);
                 Ok(())
@@ -454,8 +512,14 @@ impl Session<'_> {
                 op_id,
                 thread,
                 change,
-            } => self.update_thread(op_id, thread, &change).await,
-            ServerEffect::Retitle(thread) => self.retitle_thread(thread).await,
+            } => {
+                self.update_thread(op_id, thread, change);
+                Ok(())
+            }
+            ServerEffect::Retitle(thread) => {
+                self.retitle_thread(thread);
+                Ok(())
+            }
             ServerEffect::ReadProjectIcon { project, etag } => {
                 self.read_project_icon(project, etag);
                 Ok(())
@@ -464,24 +528,40 @@ impl Session<'_> {
                 thread,
                 remove_worktree,
             } => {
-                self.client
-                    .delete_thread(&DeleteThread {
-                        thread,
-                        remove_worktree,
-                    })
-                    .await
+                let client = self.client.clone();
+                self.spawn_done(async move {
+                    client
+                        .delete_thread(&DeleteThread {
+                            thread,
+                            remove_worktree,
+                        })
+                        .await
+                });
+                Ok(())
             }
             ServerEffect::LoadCheckouts(project) => {
                 self.load_checkouts(project);
                 Ok(())
             }
-            ServerEffect::Move { thread, worktree } => self
-                .client
-                .request(&MoveThread { thread, worktree })
-                .await
-                .map(drop),
-            ServerEffect::Abort(id) => self.client.stop_thread(id).await,
-            ServerEffect::Project { op_id, change } => self.project(op_id, change).await,
+            ServerEffect::Move { thread, worktree } => {
+                let client = self.client.clone();
+                self.spawn_done(async move {
+                    client
+                        .request(&MoveThread { thread, worktree })
+                        .await
+                        .map(drop)
+                });
+                Ok(())
+            }
+            ServerEffect::Abort(id) => {
+                let client = self.client.clone();
+                self.spawn_done(async move { client.stop_thread(id).await });
+                Ok(())
+            }
+            ServerEffect::Project { op_id, change } => {
+                self.project(op_id, change);
+                Ok(())
+            }
             ServerEffect::SearchFiles {
                 root,
                 request,
@@ -502,19 +582,31 @@ impl Session<'_> {
                 self.search_github(project, request, query);
                 Ok(())
             }
-            ServerEffect::SteerQueued { thread, run } => self.steer_queued(thread, run).await,
+            ServerEffect::SteerQueued { thread, run } => {
+                self.steer_queued(thread, run);
+                Ok(())
+            }
             ServerEffect::UpdateQueued {
                 thread,
                 run,
                 prompt,
                 recovery,
-            } => self.update_queued(thread, run, prompt, recovery).await,
-            ServerEffect::RemoveQueued { thread, run } => self.remove_queued(thread, run).await,
+            } => {
+                self.update_queued(thread, run, prompt, recovery);
+                Ok(())
+            }
+            ServerEffect::RemoveQueued { thread, run } => {
+                self.remove_queued(thread, run);
+                Ok(())
+            }
             ServerEffect::SearchThreads { request, query } => {
                 self.search_threads(request, query);
                 Ok(())
             }
-            ServerEffect::LoadHistory { thread, anchor } => self.load_history(thread, anchor).await,
+            ServerEffect::LoadHistory { thread, anchor } => {
+                self.load_history(thread, anchor);
+                Ok(())
+            }
             ServerEffect::Notify {
                 thread,
                 title,
@@ -531,11 +623,17 @@ impl Session<'_> {
                 platform::spawn_attach(self.ui, scope, target, source);
                 Ok(())
             }
-            ServerEffect::SendInput { input, recovery } => self.send_input(input, recovery).await,
+            ServerEffect::SendInput { input, recovery } => {
+                self.send_input(input, recovery);
+                Ok(())
+            }
             ServerEffect::Fork {
                 params,
                 load_prompt,
-            } => self.fork_thread(params, load_prompt).await,
+            } => {
+                self.fork_thread(params, load_prompt);
+                Ok(())
+            }
             ServerEffect::ReadEntry { thread, key, entry } => {
                 self.read_entry(thread, key, entry);
                 Ok(())
@@ -614,7 +712,10 @@ impl Session<'_> {
                     Ok(())
                 }
             }
-            Notification::HarnessesChanged(_) => self.refresh_harnesses().await,
+            Notification::HarnessesChanged(_) => {
+                self.refresh_harnesses();
+                Ok(())
+            }
             Notification::ThreadState { thread, state } => {
                 if self.watched == Some(thread) {
                     self.dispatch(ServerMsg::ThreadState { thread, state });

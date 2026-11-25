@@ -30,15 +30,27 @@ fn count(value: usize) -> u32 {
 }
 
 pub fn sync(s: &mut Desktop) {
-    let current = &s.model.git.diff;
-    if match (&s.widgets.git_diff_source, current) {
-        (Some(previous), Some(now)) => std::sync::Arc::ptr_eq(previous, now),
-        (None, None) => true,
-        _ => false,
-    } {
+    if s.widgets.git_diff_rev == s.model.git.diff_rev {
         return;
     }
-    let files: Vec<_> = current
+    let same_scope =
+        s.widgets.git_diff_scope == Some((s.model.git.watch.clone(), s.model.git.target.clone()));
+    let collapsed: std::collections::HashSet<String> = if same_scope {
+        s.widgets
+            .git_diff
+            .files()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| s.widgets.git_diff.collapsed(*i))
+            .map(|(_, f)| f.path().to_owned())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let files: Vec<_> = s
+        .model
+        .git
+        .diff
         .iter()
         .flat_map(|diff| diff.files.iter().map(file))
         .collect();
@@ -51,7 +63,22 @@ pub fn sync(s: &mut Desktop) {
     tree.expand_all();
     s.widgets.git_diff_tree = tree;
     s.widgets.git_diff.set_files(files);
-    s.widgets.git_diff_source = current.clone();
+    if !collapsed.is_empty() {
+        let to_collapse: Vec<usize> = s
+            .widgets
+            .git_diff
+            .files()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| collapsed.contains(f.path()))
+            .map(|(i, _)| i)
+            .collect();
+        for index in to_collapse {
+            s.widgets.git_diff.set_collapsed(index, true);
+        }
+    }
+    s.widgets.git_diff_rev = s.model.git.diff_rev;
+    s.widgets.git_diff_scope = Some((s.model.git.watch.clone(), s.model.git.target.clone()));
 }
 
 fn file(wire: &GitDiffFile) -> FileDiff {

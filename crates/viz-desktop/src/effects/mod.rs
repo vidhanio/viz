@@ -57,8 +57,6 @@ pub enum Effect {
     CopyText(String),
     /// Open an external URL in the default handler.
     OpenUrl(String),
-    /// Update the OS window title.
-    SetWindowTitle(&'static str),
     /// Show a floating toast notification.
     Toast {
         /// Primary one-line toast message.
@@ -319,10 +317,11 @@ pub enum ServerEffect {
         /// Mode to apply.
         access: Option<viz_client::protocol::AccessMode>,
     },
-    /// Update or triage an existing thread, paired with an optimistic `op_id`.
+    /// Update or triage an existing thread, paired with an optional optimistic
+    /// `op_id`.
     Update {
         /// Optimistic mutation id for ack/rollback tracking.
-        op_id: u64,
+        op_id: Option<u64>,
         /// Target thread id.
         thread: ThreadId,
         /// Requested thread mutation.

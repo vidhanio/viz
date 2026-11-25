@@ -226,8 +226,8 @@ pub enum ServerMsg {
     },
     /// Thread triage mutation succeeded with authoritative server lifecycle.
     ThreadTriaged {
-        /// Optimistic mutation id.
-        op_id: u64,
+        /// Optimistic mutation id, if recorded.
+        op_id: Option<u64>,
         /// Target thread id.
         thread: ThreadId,
         /// Authoritative post-triage lifecycle.

@@ -71,8 +71,8 @@ pub struct EnvState {
     project_order: Vec<String>,
     threads: BTreeMap<ThreadId, ThreadSummary>,
     thread_order: Vec<ThreadId>,
-    /// Open transcripts and live states keyed by thread id.
-    pub open_threads: BTreeMap<ThreadId, OpenThread>,
+    /// Active open transcript and live state (at most one thread at a time).
+    open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
     pub checkouts: BTreeMap<String, AsyncSlot<Checkouts>>,
     /// Fetched project icon metadata keyed by project path.
@@ -99,7 +99,7 @@ impl EnvState {
         self.project_order.clear();
         self.threads.clear();
         self.thread_order.clear();
-        self.open_threads.clear();
+        self.open_thread = None;
         self.checkouts.clear();
         self.project_icons.clear();
         self.harnesses.clear();
@@ -231,7 +231,13 @@ impl EnvState {
     pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
         let removed = self.threads.remove(&id)?;
         self.thread_order.retain(|known| *known != id);
-        self.open_threads.remove(&id);
+        if self
+            .open_thread
+            .as_ref()
+            .is_some_and(|(open, _)| *open == id)
+        {
+            self.open_thread = None;
+        }
         Some(removed)
     }
 
@@ -285,19 +291,51 @@ impl EnvState {
         self.threads.len()
     }
 
+    /// Clears any cached open transcript.
+    pub fn clear_open_thread(&mut self) {
+        self.open_thread = None;
+    }
+
     /// Drops superseded watches once a new transcript snapshot arrives.
     pub fn retain_open_thread(&mut self, id: ThreadId) {
-        self.open_threads.retain(|thread, _| *thread == id);
+        if self
+            .open_thread
+            .as_ref()
+            .is_some_and(|(open, _)| *open != id)
+        {
+            self.open_thread = None;
+        }
     }
 
     /// Returns the open-thread cache entry for `id`, if loaded.
     #[must_use]
     pub fn open_thread(&self, id: ThreadId) -> Option<&OpenThread> {
-        self.open_threads.get(&id)
+        self.open_thread
+            .as_ref()
+            .and_then(|(open, state)| (*open == id).then_some(state))
+    }
+
+    /// Returns a mutable reference to the open-thread cache entry for `id`, if
+    /// already loaded.
+    pub fn open_thread_existing_mut(&mut self, id: ThreadId) -> Option<&mut OpenThread> {
+        self.open_thread
+            .as_mut()
+            .and_then(|(open, state)| (*open == id).then_some(state))
     }
 
     /// Returns or creates the open-thread cache entry for `id`.
     pub fn open_thread_mut(&mut self, id: ThreadId) -> &mut OpenThread {
-        self.open_threads.entry(id).or_default()
+        if self
+            .open_thread
+            .as_ref()
+            .is_none_or(|(open, _)| *open != id)
+        {
+            self.open_thread = Some((id, OpenThread::default()));
+        }
+        &mut self
+            .open_thread
+            .as_mut()
+            .expect("open thread just inserted")
+            .1
     }
 }

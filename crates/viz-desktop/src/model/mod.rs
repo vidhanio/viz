@@ -72,7 +72,7 @@ pub use self::{
     },
     sidebar_outline::{
         DraftPreview, ProjectFilterOption, SidebarOutline, nth_visible_thread,
-        project_filter_options, sidebar_position,
+        project_filter_options, sidebar_positions,
     },
     state::{
         ConnectionState, ContextMenu, DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH,
@@ -102,7 +102,7 @@ pub use crate::composer::codec::DraftPill;
 pub const DEFAULT_ENV_KEY: &str = "local";
 
 /// Complete pure state of the desktop workspace.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Model {
     pub requests: requests::Requests,
     pub git: git::GitState,
@@ -452,7 +452,7 @@ impl Model {
         if self.descends(from, to) {
             return PaneSwitch::Out;
         }
-        match (sidebar_position(self, from), sidebar_position(self, to)) {
+        match sidebar_positions(self, from, to) {
             (Some(a), Some(b)) if b > a => PaneSwitch::Down,
             (Some(a), Some(b)) if b < a => PaneSwitch::Up,
             _ => PaneSwitch::Fade,

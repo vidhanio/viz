@@ -108,7 +108,6 @@ pub(super) fn update(model: &mut Model, msg: SelectionMsg) -> Vec<Effect> {
         } => open_in_environment(model, environment, thread, &mut effects),
         SelectionMsg::Reconnect => {
             model.connection.status = Status::Connecting;
-            effects.push(Effect::SetWindowTitle(model.window_title()));
             effects.push(Effect::Server(ServerEffect::Reconnect));
         }
     }
@@ -253,7 +252,6 @@ fn travel(model: &mut Model, back: bool, effects: &mut Vec<Effect>) {
 pub(super) fn open_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec<Effect>) {
     model.git.popup = None;
     show_thread(model, thread, effects);
-    effects.push(Effect::SetWindowTitle(model.window_title()));
     effects.push(focus_draft());
     effects.push(Effect::Server(ServerEffect::Select(thread)));
     if model.connected()
@@ -296,7 +294,7 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
     reset_active_view(model);
     if model.cache().open_thread(thread).is_none() {
         model.cache_mut().open_thread_mut(thread).loading = true;
-    } else if let Some(open) = model.cache_mut().open_threads.get_mut(&thread) {
+    } else if let Some(open) = model.cache_mut().open_thread_existing_mut(thread) {
         open.media_slots.clear();
     }
     effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
@@ -363,7 +361,6 @@ pub(super) fn prepare_draft(model: &mut Model, mut thread: NewThread, effects: &
     clear_selection(model, effects);
     effects.push(Effect::Server(ServerEffect::ClearSelection));
     model.selection.new_thread = Some(thread);
-    effects.push(Effect::SetWindowTitle(model.window_title()));
     effects.push(focus_draft());
 }
 
@@ -399,7 +396,6 @@ pub(super) fn open_in_environment(
     effects.push(Effect::ClearPreviewImage);
     effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::Draft)));
     effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::PaletteQuery)));
-    effects.push(Effect::SetWindowTitle(model.window_title()));
     effects.push(Effect::Server(ServerEffect::Environment {
         environment,
         thread,
@@ -420,7 +416,7 @@ pub(super) fn apply_thread_change(
 ) {
     let env = model.active_env_key().to_owned();
     let base_rev = model.cache().rev;
-    let op_id = if let Some(prior) = model.summary(thread).cloned() {
+    let op_id = model.summary(thread).cloned().map(|prior| {
         if let Some(summary) = model.cache_mut().summary_mut(thread) {
             match &change {
                 ThreadChange::Title(title) => summary.title.clone_from(title),
@@ -436,9 +432,7 @@ pub(super) fn apply_thread_change(
                 prior: Box::new(prior),
             },
         )
-    } else {
-        0
-    };
+    });
     effects.push(Effect::Server(ServerEffect::Update {
         op_id,
         thread,

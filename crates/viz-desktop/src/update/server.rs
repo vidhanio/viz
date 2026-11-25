@@ -35,7 +35,6 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 model.connection.reset_session(SessionId(0));
             }
             model.connection.status = status;
-            effects.push(Effect::SetWindowTitle(model.window_title()));
         }
         ServerMsg::Connected {
             session,
@@ -73,7 +72,6 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 }
             }
             apply_workspace_sync(model, rev, projects, threads, tasks, &mut effects);
-            effects.push(Effect::SetWindowTitle(model.window_title()));
         }
         ServerMsg::RequestAnswered { request, result } => {
             return super::requests::update(
@@ -486,7 +484,7 @@ fn apply_thread_attachment_loaded(
         .finish_media(thread, &id, model.selection.selected);
     match result {
         Ok((mime, bytes)) => {
-            if let Some(open) = model.cache_mut().open_threads.get_mut(&thread) {
+            if let Some(open) = model.cache_mut().open_thread_existing_mut(thread) {
                 open.media_slots
                     .entry(id.clone())
                     .or_default()
@@ -503,7 +501,7 @@ fn apply_thread_attachment_loaded(
             }
         }
         Err(error) => {
-            if let Some(open) = model.cache_mut().open_threads.get_mut(&thread) {
+            if let Some(open) = model.cache_mut().open_thread_existing_mut(thread) {
                 open.media_slots.entry(id).or_default().set_error(error);
             }
         }

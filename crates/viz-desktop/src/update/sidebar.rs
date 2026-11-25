@@ -228,7 +228,6 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
         SidebarMsg::DiscardDraft => {
             if model.selection.new_thread.take().is_some() {
                 clear_selection(model, &mut effects);
-                effects.push(Effect::SetWindowTitle(model.window_title()));
             }
         }
         SidebarMsg::ToggleProjectFilter => {

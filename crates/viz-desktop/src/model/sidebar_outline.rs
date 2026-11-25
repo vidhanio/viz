@@ -316,20 +316,39 @@ pub fn top_level(cache: &EnvState, id: ThreadId, environment: Option<&str>) -> T
     top
 }
 
-/// Where `id`'s top-level thread sits in the unified sidebar triage order,
-/// counting from the top, for spatial thread-switch motion.
+/// Compares where `from` and `to`'s top-level threads sit in one single-pass
+/// sidebar triage outline derivation, for spatial thread-switch motion.
 #[must_use]
-pub fn sidebar_position(model: &Model, id: ThreadId) -> Option<usize> {
-    let top = top_level(model.cache(), id, model.connection.environment.as_deref());
+pub fn sidebar_positions(
+    model: &Model,
+    from: ThreadId,
+    to: ThreadId,
+) -> (Option<usize>, Option<usize>) {
+    let from_top = top_level(model.cache(), from, model.connection.environment.as_deref());
+    let to_top = top_level(model.cache(), to, model.connection.environment.as_deref());
     let outline = SidebarOutline::derive(model, 0);
-    outline
+    let mut from_pos = None;
+    let mut to_pos = None;
+    for (index, thread) in outline
         .pinned
         .iter()
         .chain(&outline.working)
         .chain(&outline.active)
         .chain(&outline.snoozed)
         .chain(&outline.settled)
-        .position(|thread| thread.id == top)
+        .enumerate()
+    {
+        if from_pos.is_none() && thread.id == from_top {
+            from_pos = Some(index);
+        }
+        if to_pos.is_none() && thread.id == to_top {
+            to_pos = Some(index);
+        }
+        if from_pos.is_some() && to_pos.is_some() {
+            break;
+        }
+    }
+    (from_pos, to_pos)
 }
 
 /// Returns the `index`-th visible primary thread (`0`-based) for

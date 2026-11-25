@@ -20,99 +20,109 @@ use crate::{
 
 impl Session<'_> {
     /// Relists harnesses so the model picker's catalog stays current.
-    pub(super) async fn refresh_harnesses(&self) -> Result<()> {
-        let harnesses = self.client.list_harnesses().await?;
-        self.dispatch(ServerMsg::HarnessesSynced(harnesses));
-        Ok(())
+    pub(super) fn refresh_harnesses(&mut self) {
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            match client.list_harnesses().await {
+                Ok(harnesses) => (Some(ServerMsg::HarnessesSynced(harnesses)), Ok(())),
+                Err(error) => (None, Err(error)),
+            }
+        });
     }
 
     /// `thread.access`: applies or clears a thread's access mode.
-    pub(super) async fn set_access(
-        &self,
+    pub(super) fn set_access(
+        &mut self,
         thread: ThreadId,
         access: Option<viz_client::protocol::AccessMode>,
-    ) -> Result<()> {
-        self.client
-            .request(&viz_client::protocol::SetThreadAccess { thread, access })
-            .await
-            .map(drop)
+    ) {
+        let client = self.client.clone();
+        self.spawn_done(async move {
+            client
+                .request(&viz_client::protocol::SetThreadAccess { thread, access })
+                .await
+                .map(drop)
+        });
     }
 
-    pub(super) async fn launch(
-        &self,
+    pub(super) fn launch(
+        &mut self,
         draft: u64,
         mut params: LaunchThread,
         mut recovery: Box<crate::model::DraftData>,
-    ) -> Result<()> {
-        let outcome = async {
-            if let Some(prompt) = &mut params.prompt {
-                stage_into_prompt(&self.content, &recovery.attachments, prompt).await?;
-            }
-            let fingerprint = submission_fingerprint(&self.environment, &params);
-            params.request_id = Some(submission_id(&mut recovery, fingerprint));
-            self.client.launch_thread(&params).await
-        }
-        .await;
-        match outcome {
-            Ok(thread) => self.dispatch(ServerMsg::ThreadCreated { draft, thread }),
-            Err(error) => {
-                let detail = error.to_string();
-                let closed = matches!(error, Error::Closed);
-                if !closed {
-                    recovery.retry_submission = None;
+    ) {
+        let client = self.client.clone();
+        let content = self.content.clone();
+        let environment = std::sync::Arc::clone(&self.environment);
+        self.spawn_outcome(async move {
+            let outcome = async {
+                if let Some(prompt) = &mut params.prompt {
+                    stage_into_prompt(&content, &recovery.attachments, prompt).await?;
                 }
-                self.dispatch(ServerMsg::LaunchFailed {
-                    draft,
-                    recovery,
-                    title: "Request failed".into(),
-                    detail: Some(detail),
-                });
-                if closed {
-                    return Err(error);
+                let fingerprint = submission_fingerprint(&environment, &params);
+                params.request_id = Some(submission_id(&mut recovery, fingerprint));
+                client.launch_thread(&params).await
+            }
+            .await;
+            match outcome {
+                Ok(thread) => (Some(ServerMsg::ThreadCreated { draft, thread }), Ok(())),
+                Err(error) => {
+                    let detail = error.to_string();
+                    let closed = matches!(error, Error::Closed);
+                    if !closed {
+                        recovery.retry_submission = None;
+                    }
+                    let msg = ServerMsg::LaunchFailed {
+                        draft,
+                        recovery,
+                        title: "Request failed".into(),
+                        detail: Some(detail),
+                    };
+                    (Some(msg), if closed { Err(error) } else { Ok(()) })
                 }
             }
-        }
-        Ok(())
+        });
     }
 
-    pub(super) async fn send_input(
-        &self,
+    pub(super) fn send_input(
+        &mut self,
         mut input: SendInput,
         mut recovery: Option<Box<super::DraftRecovery>>,
-    ) -> Result<()> {
-        let outcome = async {
-            if let Some(recovery) = &mut recovery {
-                stage_into_prompt(
-                    &self.content,
-                    &recovery.draft.attachments,
-                    &mut input.prompt,
-                )
-                .await?;
-                let mode = input.mode.take();
-                let fingerprint = submission_fingerprint(&self.environment, &input);
-                input.mode = mode;
-                input.request_id = Some(submission_id(&mut recovery.draft, fingerprint));
-            }
-            self.client.send(&input).await
-        }
-        .await;
-        match outcome {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                let detail = error.to_string();
-                let closed = matches!(error, Error::Closed);
-                if !closed && let Some(recovery) = &mut recovery {
-                    recovery.draft.retry_submission = None;
+    ) {
+        let client = self.client.clone();
+        let content = self.content.clone();
+        let environment = std::sync::Arc::clone(&self.environment);
+        self.spawn_outcome(async move {
+            let outcome = async {
+                if let Some(recovery) = &mut recovery {
+                    stage_into_prompt(&content, &recovery.draft.attachments, &mut input.prompt)
+                        .await?;
+                    let mode = input.mode.take();
+                    let fingerprint = submission_fingerprint(&environment, &input);
+                    input.mode = mode;
+                    input.request_id = Some(submission_id(&mut recovery.draft, fingerprint));
                 }
-                self.dispatch(ServerMsg::SendFailed {
-                    thread: input.thread,
-                    recovery,
-                    title: "Request failed".into(),
-                    detail: Some(detail),
-                });
-                if closed { Err(error) } else { Ok(()) }
+                client.send(&input).await
             }
-        }
+            .await;
+            match outcome {
+                Ok(_) => (None, Ok(())),
+                Err(error) => {
+                    let detail = error.to_string();
+                    let closed = matches!(error, Error::Closed);
+                    if !closed && let Some(recovery) = &mut recovery {
+                        recovery.draft.retry_submission = None;
+                    }
+                    let msg = ServerMsg::SendFailed {
+                        thread: input.thread,
+                        recovery,
+                        title: "Request failed".into(),
+                        detail: Some(detail),
+                    };
+                    (Some(msg), if closed { Err(error) } else { Ok(()) })
+                }
+            }
+        });
     }
 
     pub(super) fn load_draft(&mut self, draft: u64) {
@@ -129,79 +139,69 @@ impl Session<'_> {
         });
     }
 
-    pub(super) async fn update_thread(
-        &self,
-        op_id: u64,
+    pub(super) fn update_thread(
+        &mut self,
+        op_id: Option<u64>,
         thread: ThreadId,
-        change: &ThreadChange,
-    ) -> Result<()> {
-        match change {
-            ThreadChange::Triage(action) => {
-                let request = TriageThread {
-                    thread,
-                    action: action.clone(),
-                };
-                match self.client.request(&request).await {
-                    Ok(triaged) => {
-                        self.dispatch(ServerMsg::ThreadTriaged {
-                            op_id,
-                            thread,
-                            lifecycle: Box::new(triaged.lifecycle),
-                        });
-                        Ok(())
+        change: ThreadChange,
+    ) {
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            match change {
+                ThreadChange::Triage(action) => {
+                    let request = TriageThread { thread, action };
+                    match client.request(&request).await {
+                        Ok(triaged) => (
+                            Some(ServerMsg::ThreadTriaged {
+                                op_id,
+                                thread,
+                                lifecycle: Box::new(triaged.lifecycle),
+                            }),
+                            Ok(()),
+                        ),
+                        Err(error) => mutation_failure(op_id, error),
                     }
-                    Err(error) => self.fail_mutation(op_id, error),
+                }
+                ThreadChange::Title(title) => {
+                    let params = UpdateThread {
+                        thread,
+                        title: Some(title),
+                        project: Patch::Keep,
+                    };
+                    match client.update_thread(&params).await {
+                        Ok(()) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                        Err(error) => mutation_failure(op_id, error),
+                    }
+                }
+                ThreadChange::Project(project) => {
+                    let params = UpdateThread {
+                        thread,
+                        title: None,
+                        project: project.map_or(Patch::Clear, Patch::Set),
+                    };
+                    match client.update_thread(&params).await {
+                        Ok(()) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                        Err(error) => mutation_failure(op_id, error),
+                    }
                 }
             }
-            ThreadChange::Title(title) => {
-                let params = UpdateThread {
-                    thread,
-                    title: Some(title.clone()),
-                    project: Patch::Keep,
-                };
-                match self.client.update_thread(&params).await {
-                    Ok(()) => {
-                        self.dispatch(ServerMsg::MutationOk { op_id });
-                        Ok(())
-                    }
-                    Err(error) => self.fail_mutation(op_id, error),
-                }
-            }
-            ThreadChange::Project(project) => {
-                let params = UpdateThread {
-                    thread,
-                    title: None,
-                    project: project.clone().map_or(Patch::Clear, Patch::Set),
-                };
-                match self.client.update_thread(&params).await {
-                    Ok(()) => {
-                        self.dispatch(ServerMsg::MutationOk { op_id });
-                        Ok(())
-                    }
-                    Err(error) => self.fail_mutation(op_id, error),
-                }
-            }
-        }
+        });
     }
 
-    fn fail_mutation(&self, op_id: u64, error: Error) -> Result<()> {
-        let detail = error.to_string();
-        let closed = matches!(error, Error::Closed);
-        self.dispatch(ServerMsg::MutationFailed {
-            op_id,
-            title: "Request failed".into(),
-            detail,
+    pub(super) fn retitle_thread(&mut self, thread: ThreadId) {
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            match client.request(&RetitleThread { thread }).await {
+                Ok(updated) => (
+                    Some(ServerMsg::ThreadRetitled {
+                        thread,
+                        title: updated.title,
+                    }),
+                    Ok(()),
+                ),
+                Err(error) => (None, Err(error)),
+            }
         });
-        if closed { Err(error) } else { Ok(()) }
-    }
-
-    pub(super) async fn retitle_thread(&self, thread: ThreadId) -> Result<()> {
-        let updated = self.client.request(&RetitleThread { thread }).await?;
-        self.dispatch(ServerMsg::ThreadRetitled {
-            thread,
-            title: updated.title,
-        });
-        Ok(())
     }
 
     pub(super) fn read_project_icon(&mut self, project: String, etag: Option<String>) {
@@ -230,63 +230,59 @@ impl Session<'_> {
         });
     }
 
-    pub(super) async fn project(&self, op_id: Option<u64>, change: ProjectChange) -> Result<()> {
-        let result = match &change {
-            ProjectChange::Pin { id, pinned } => {
-                self.client
-                    .update_project(&UpdateProject {
-                        changes: Some(ProjectSettingsPatch {
-                            pinned: Some(*pinned),
-                            ..ProjectSettingsPatch::default()
-                        }),
-                        project: id.clone(),
-                        name: None,
-                    })
-                    .await
+    pub(super) fn project(&mut self, op_id: Option<u64>, change: ProjectChange) {
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            let result = match &change {
+                ProjectChange::Pin { id, pinned } => {
+                    client
+                        .update_project(&UpdateProject {
+                            changes: Some(ProjectSettingsPatch {
+                                pinned: Some(*pinned),
+                                ..ProjectSettingsPatch::default()
+                            }),
+                            project: id.clone(),
+                            name: None,
+                        })
+                        .await
+                }
+            };
+            match result {
+                Ok(()) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                Err(error) => mutation_failure(op_id, error),
             }
-        };
-        match (op_id, result) {
-            (Some(op_id), Ok(())) => {
-                self.dispatch(ServerMsg::MutationOk { op_id });
-                Ok(())
-            }
-            (Some(op_id), Err(error)) => {
-                let detail = error.to_string();
-                let closed = matches!(error, Error::Closed);
-                self.dispatch(ServerMsg::MutationFailed {
-                    op_id,
-                    title: "Request failed".into(),
-                    detail,
-                });
-                if closed { Err(error) } else { Ok(()) }
-            }
-            (None, other) => other,
-        }
+        });
     }
 
-    pub(super) async fn load_history(&self, thread: ThreadId, anchor: EntryAnchor) -> Result<()> {
-        let result = if self.watched == Some(thread) {
-            self.client
-                .list_entries(&ListEntries {
+    pub(super) fn load_history(&mut self, thread: ThreadId, anchor: EntryAnchor) {
+        let watched = self.watched == Some(thread);
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            let result = if watched {
+                client
+                    .list_entries(&ListEntries {
+                        thread,
+                        anchor,
+                        limit: None,
+                    })
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
+            };
+            let (page, error) = match result {
+                Ok(page) => (page, None),
+                Err(error) => (None, Some(error)),
+            };
+            (
+                Some(ServerMsg::HistoryLoaded {
                     thread,
                     anchor,
-                    limit: None,
-                })
-                .await
-                .map(Some)
-        } else {
-            Ok(None)
-        };
-        let (page, error) = match result {
-            Ok(page) => (page, None),
-            Err(error) => (None, Some(error)),
-        };
-        self.dispatch(ServerMsg::HistoryLoaded {
-            thread,
-            anchor,
-            page,
+                    page,
+                }),
+                error.map_or(Ok(()), Err),
+            )
         });
-        error.map_or(Ok(()), Err)
     }
 
     pub(super) fn load_checkouts(&mut self, project: String) {
@@ -367,29 +363,17 @@ impl Session<'_> {
         });
     }
 
-    pub(super) async fn answer(
-        &self,
-        answer: viz_client::protocol::AnswerRequest,
-    ) -> viz_client::Result<()> {
-        let result = self.client.request(&answer).await;
-        let closed = matches!(result, Err(viz_client::Error::Closed));
-        self.dispatch(ServerMsg::RequestAnswered {
-            request: answer.request,
-            result: result.map(drop).map_err(|error| error.to_string()),
+    pub(super) fn answer(&mut self, answer: viz_client::protocol::AnswerRequest) {
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            let result = client.request(&answer).await;
+            let closed = matches!(result, Err(Error::Closed));
+            let msg = ServerMsg::RequestAnswered {
+                request: answer.request,
+                result: result.map(drop).map_err(|error| error.to_string()),
+            };
+            (Some(msg), if closed { Err(Error::Closed) } else { Ok(()) })
         });
-        if closed {
-            return Err(viz_client::Error::Closed);
-        }
-        Ok(())
-    }
-
-    pub(super) async fn refresh_tasks(&self) -> Result<()> {
-        let tasks = self.client.request(&ListTasks::default()).await?.tasks;
-        self.dispatch(ServerMsg::TasksSynced {
-            environment: self.environment.to_string(),
-            tasks,
-        });
-        Ok(())
     }
 
     pub(super) async fn refresh_list(&mut self) -> Result<()> {
@@ -412,6 +396,22 @@ impl Session<'_> {
         });
         Ok(())
     }
+}
+
+fn mutation_failure(op_id: Option<u64>, error: Error) -> (Option<ServerMsg>, Result<()>) {
+    let Some(op_id) = op_id else {
+        return (None, Err(error));
+    };
+    let detail = error.to_string();
+    let closed = matches!(error, Error::Closed);
+    (
+        Some(ServerMsg::MutationFailed {
+            op_id,
+            title: "Request failed".into(),
+            detail,
+        }),
+        if closed { Err(error) } else { Ok(()) },
+    )
 }
 
 pub(super) async fn stage_into_prompt(

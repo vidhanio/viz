@@ -140,7 +140,9 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
             preview_request,
             result: Err("Server disconnected".into()),
         })),
-        ServerEffect::Update { op_id, .. }
+        ServerEffect::Update {
+            op_id: Some(op_id), ..
+        }
         | ServerEffect::Project {
             op_id: Some(op_id), ..
         } => Offline::Dispatch(Msg::Server(ServerMsg::MutationFailed {
@@ -186,6 +188,7 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
         | ServerEffect::Delete { .. }
         | ServerEffect::Move { .. }
         | ServerEffect::Abort(_)
+        | ServerEffect::Update { op_id: None, .. }
         | ServerEffect::Project { op_id: None, .. }
         | ServerEffect::SteerQueued { .. }
         | ServerEffect::RemoveQueued { .. }

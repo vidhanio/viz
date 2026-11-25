@@ -1,12 +1,9 @@
 //! Asynchronous composer RPC helpers: ranked file search, GitHub `#`
 //! pull-request/issue search, queued-input mutations.
 
-use viz_client::{
-    Result,
-    protocol::{
-        GitHubItemKind, GitHubSearch, Patch, RemoveQueuedInput, RunId, SearchFiles,
-        SteerQueuedInput, ThreadId, UpdateQueuedInput,
-    },
+use viz_client::protocol::{
+    GitHubItemKind, GitHubSearch, Patch, RemoveQueuedInput, RunId, SearchFiles, SteerQueuedInput,
+    ThreadId, UpdateQueuedInput,
 };
 
 use super::server::Session;
@@ -67,56 +64,65 @@ impl Session<'_> {
     }
 
     /// Promotes a queued input to steer immediately.
-    pub(super) async fn steer_queued(&self, thread: ThreadId, run: RunId) -> Result<()> {
-        self.client
-            .request(&SteerQueuedInput { thread, run })
-            .await
-            .map(drop)
+    pub(super) fn steer_queued(&mut self, thread: ThreadId, run: RunId) {
+        let client = self.client.clone();
+        self.spawn_done(async move {
+            client
+                .request(&SteerQueuedInput { thread, run })
+                .await
+                .map(drop)
+        });
     }
 
     /// Replaces a queued input in place.
-    pub(super) async fn update_queued(
-        &self,
+    pub(super) fn update_queued(
+        &mut self,
         thread: ThreadId,
         run: RunId,
         mut prompt: viz_client::protocol::Prompt,
         recovery: Box<super::DraftRecovery>,
-    ) -> Result<()> {
-        let outcome = async {
-            super::requests::stage_into_prompt(
-                &self.content,
-                &recovery.draft.attachments,
-                &mut prompt,
-            )
-            .await?;
-            self.client
-                .request(&UpdateQueuedInput {
-                    thread,
-                    run,
-                    prompt: Some(prompt),
-                    before: Patch::Keep,
-                })
-                .await
-        }
-        .await;
-        if let Err(error) = outcome {
-            self.dispatch(ServerMsg::SendFailed {
-                thread,
-                recovery: Some(recovery),
-                title: "Couldn’t update queued input".into(),
-                detail: Some(error.to_string()),
-            });
-            if matches!(error, viz_client::Error::Closed) {
-                return Err(error);
+    ) {
+        let client = self.client.clone();
+        let content = self.content.clone();
+        self.spawn_outcome(async move {
+            let outcome = async {
+                super::requests::stage_into_prompt(
+                    &content,
+                    &recovery.draft.attachments,
+                    &mut prompt,
+                )
+                .await?;
+                client
+                    .request(&UpdateQueuedInput {
+                        thread,
+                        run,
+                        prompt: Some(prompt),
+                        before: Patch::Keep,
+                    })
+                    .await
             }
-        }
-        Ok(())
+            .await;
+            if let Err(error) = outcome {
+                let closed = matches!(error, viz_client::Error::Closed);
+                let msg = ServerMsg::SendFailed {
+                    thread,
+                    recovery: Some(recovery),
+                    title: "Couldn’t update queued input".into(),
+                    detail: Some(error.to_string()),
+                };
+                return (Some(msg), if closed { Err(error) } else { Ok(()) });
+            }
+            (None, Ok(()))
+        });
     }
 
     /// Removes a queued input from the queue.
-    pub(super) async fn remove_queued(&self, thread: ThreadId, run: RunId) -> Result<()> {
-        self.client
-            .remove_queued_input(&RemoveQueuedInput { thread, run })
-            .await
+    pub(super) fn remove_queued(&mut self, thread: ThreadId, run: RunId) {
+        let client = self.client.clone();
+        self.spawn_done(async move {
+            client
+                .remove_queued_input(&RemoveQueuedInput { thread, run })
+                .await
+        });
     }
 }

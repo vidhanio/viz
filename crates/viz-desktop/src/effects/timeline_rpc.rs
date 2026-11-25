@@ -3,7 +3,7 @@
 //! `requests.rs`.
 
 use viz_client::{
-    Client, ContentClient, Result,
+    Client, ContentClient,
     protocol::{
         ContentVariant, EntryData, EntryId, FileBody, FileRoot, ForkThread, LineWindow, ReadFile,
         ThreadId, limits,
@@ -14,13 +14,20 @@ use super::server::Session;
 use crate::update::ServerMsg;
 
 impl Session<'_> {
-    pub(super) async fn fork_thread(&self, params: ForkThread, load_prompt: bool) -> Result<()> {
-        let forked = self.client.request(&params).await?;
-        self.dispatch(ServerMsg::ThreadForked {
-            forked: Box::new(forked),
-            load_prompt,
+    pub(super) fn fork_thread(&mut self, params: ForkThread, load_prompt: bool) {
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            match client.request(&params).await {
+                Ok(forked) => (
+                    Some(ServerMsg::ThreadForked {
+                        forked: Box::new(forked),
+                        load_prompt,
+                    }),
+                    Ok(()),
+                ),
+                Err(error) => (None, Err(error)),
+            }
         });
-        Ok(())
     }
 
     pub(super) fn read_entry(&mut self, thread: ThreadId, key: String, entry: EntryId) {

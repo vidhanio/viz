@@ -109,25 +109,27 @@ pub fn compact_bytes(bytes: usize) -> String {
 /// decoded content as the handles are acquired and dropped.
 #[derive(Default)]
 pub struct DraftImages {
-    source: std::sync::Weak<Vec<DraftAttachment>>,
+    ids: Vec<crate::composer::codec::RefId>,
     handles: Vec<Option<Image>>,
 }
 
 impl DraftImages {
-    pub fn sync(
-        &mut self,
-        attachments: &Arc<Vec<DraftAttachment>>,
-        decoder: &mut Option<ImageCache>,
-    ) {
-        let source = Arc::downgrade(attachments);
-        if source.ptr_eq(&self.source) {
+    pub fn sync(&mut self, attachments: &[DraftAttachment], decoder: &mut Option<ImageCache>) {
+        if self.ids.len() == attachments.len()
+            && self
+                .ids
+                .iter()
+                .zip(attachments)
+                .all(|(id, attachment)| *id == attachment.id)
+        {
             return;
         }
+        self.ids.clear();
+        self.ids.extend(attachments.iter().map(|a| a.id));
         self.handles = attachments
             .iter()
             .map(|attachment| decode(attachment, decoder))
             .collect();
-        self.source = source;
     }
 
     pub fn get(&self, index: usize) -> Option<&Image> {
@@ -140,7 +142,7 @@ fn decode(attachment: &DraftAttachment, decoder: &mut Option<ImageCache>) -> Opt
         return None;
     }
     let decoder = decoder.get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
-    Some(decoder.load_mime(attachment.bytes.clone(), &attachment.mime, 256.0, 2.0))
+    Some(decoder.load_mime(attachment.bytes.to_vec(), &attachment.mime, 256.0, 2.0))
 }
 
 /// Drops a failed thumbnail and asks the decoder to try again.

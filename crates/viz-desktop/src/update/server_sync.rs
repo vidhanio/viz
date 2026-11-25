@@ -195,18 +195,14 @@ pub(super) fn apply_thread_state(
     model: &mut Model,
     thread: ThreadId,
     mut state: ThreadState,
-    effects: &mut Vec<Effect>,
+    _effects: &mut Vec<Effect>,
 ) {
     let live = state.live.take();
     let open = model.cache_mut().open_thread_mut(thread);
-    let status_changed = open.state.as_ref().map(|prev| prev.status) != Some(state.status);
     open.transcript.sync_acp(live.as_ref());
     open.state = Some(state);
     if model.selection.selected == Some(thread) {
         model.composer.model_menu.loading_levels = None;
-        if status_changed {
-            effects.push(Effect::SetWindowTitle(model.window_title()));
-        }
     }
 }
 
@@ -327,7 +323,6 @@ pub(super) fn apply_select_failed(
         } else {
             clear_selection(model, effects);
         }
-        effects.push(Effect::SetWindowTitle(model.window_title()));
     }
     effects.push(Effect::Toast {
         title: "Request failed".into(),
@@ -363,11 +358,13 @@ pub(super) fn apply_thread_created(
 
 pub(super) fn apply_thread_triaged(
     model: &mut Model,
-    op_id: u64,
+    op_id: Option<u64>,
     thread: ThreadId,
     lifecycle: Lifecycle,
 ) {
-    model.optimistic.commit(op_id);
+    if let Some(op_id) = op_id {
+        model.optimistic.commit(op_id);
+    }
     let now = model.disclosure.tool_clock;
     if let Some(summary) = model.cache_mut().summary_mut(thread) {
         summary.lifecycle = lifecycle;
@@ -514,7 +511,7 @@ pub(super) fn apply_attachments_loaded(
                     .or_default(),
             ),
         };
-        let existing = std::sync::Arc::make_mut(&mut draft.attachments);
+        let existing = &mut draft.attachments;
         let prior_len = existing.len();
         let mut size: usize = existing.iter().map(|file| file.bytes.len()).sum();
         for file in loaded.attachments {
@@ -598,8 +595,7 @@ fn prepend_draft(draft: &mut DraftData, mut recovery: DraftData) {
         .attachment_statuses
         .append(&mut draft.attachment_statuses);
     if !draft.attachments.is_empty() {
-        let appended = std::sync::Arc::unwrap_or_clone(std::mem::take(&mut draft.attachments));
-        std::sync::Arc::make_mut(&mut recovery.attachments).extend(appended);
+        recovery.attachments.append(&mut draft.attachments);
     }
     *draft = recovery;
 }

@@ -145,7 +145,7 @@ pub fn unified(s: &mut Desktop) {
     s.model.panels.details_open = false;
     s.model.panels.diff.open = true;
     s.model.panels.diff.width = 550.0;
-    s.model.git.diff = Some(example_diff().into());
+    s.model.git.set_diff(Some(example_diff()));
     s.widgets.git_tree_open = true;
     s.sync_widgets_from_model();
 }

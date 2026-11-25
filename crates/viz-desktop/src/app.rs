@@ -1,11 +1,7 @@
 //! Imperative shell wrapper around [`Model`]: owns Rune widget state, exposes
 //! effect sinks, and funnels every UI event through [`Desktop::dispatch`].
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use rune::{ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
@@ -59,7 +55,11 @@ pub struct ShellWidgets {
     pub git_body: TextEdit,
     pub git_diff: rune_kit::diff::DiffState,
     pub git_diff_tree: rune_kit::TreeModel<rune_kit::FileNode<(usize, u32, u32)>>,
-    pub git_diff_source: Option<std::sync::Arc<viz_client::protocol::GitDiff>>,
+    pub git_diff_rev: u64,
+    pub git_diff_scope: Option<(
+        Option<(viz_client::protocol::ThreadId, String)>,
+        viz_client::protocol::GitDiffTarget,
+    )>,
     pub git_tree_open: bool,
     pub subagent_hover: Option<String>,
     /// Main composer text editor.
@@ -131,7 +131,8 @@ impl Default for ShellWidgets {
             git_body: TextEdit::new(""),
             git_diff: rune_kit::diff::DiffState::new(Vec::new()),
             git_diff_tree: rune_kit::TreeModel::new(),
-            git_diff_source: None,
+            git_diff_rev: 0,
+            git_diff_scope: None,
             git_tree_open: false,
             subagent_hover: None,
             draft,
@@ -170,7 +171,8 @@ pub struct Desktop {
     /// Rune widget controllers synced with [`Self::model`].
     pub widgets: ShellWidgets,
     commands: mpsc::UnboundedSender<ServerEffect>,
-    prefs_path: Option<PathBuf>,
+    prefs_saver: Option<effects::prefs::PrefsSaver>,
+    last_window_title: Option<&'static str>,
     /// Scene-only override for Reduce Motion in headless verification.
     pub reduced_motion: Option<bool>,
     /// Interactive motion workbench or component gallery scene state.
@@ -185,7 +187,8 @@ impl Desktop {
             model: Model::new(theme::now_ms()),
             widgets: ShellWidgets::default(),
             commands,
-            prefs_path: None,
+            prefs_saver: None,
+            last_window_title: None,
             reduced_motion: None,
             motion_demo: None,
         }
@@ -199,13 +202,13 @@ impl Desktop {
     }
 
     /// Loads persisted preferences from `$XDG_STATE_HOME/viz/desktop.json` and
-    /// enables saving future changes there.
+    /// enables asynchronous debounced saving there.
     pub fn restore_prefs(&mut self) {
         let Some(path) = effects::prefs::default_path() else {
             return;
         };
         let prefs = effects::prefs::load(&path);
-        self.prefs_path = Some(path);
+        self.prefs_saver = Some(effects::prefs::PrefsSaver::spawn(path));
         self.dispatch_local(Msg::Shell(ShellMsg::ApplyPrefs(prefs)));
     }
 
@@ -213,6 +216,16 @@ impl Desktop {
     /// returned [`crate::effects::Effect`] with access to Rune's [`Tx`].
     pub fn dispatch(&mut self, msg: Msg, tx: &mut Tx) {
         self.model.palette.pages.clock = tx.clock();
+        self.dispatch_inner(msg, Some(tx));
+    }
+
+    /// Dispatches a synchronous UI message from handlers that do not receive
+    /// [`Tx`].
+    pub fn dispatch_local(&mut self, msg: Msg) {
+        self.dispatch_inner(msg, None);
+    }
+
+    fn dispatch_inner(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
         let before_selected = self.model.selection.selected;
         let effects = self.reduce(msg);
         if self.model.selection.selected != before_selected
@@ -224,23 +237,14 @@ impl Desktop {
         crate::git::diff_panel::sync(self);
         crate::requests::sync(self);
         self.decode_draft_attachments();
-        self.apply_effects(effects, Some(tx));
-    }
-
-    /// Dispatches a synchronous UI message from handlers that do not receive
-    /// [`Tx`].
-    pub fn dispatch_local(&mut self, msg: Msg) {
-        let before_selected = self.model.selection.selected;
-        let effects = self.reduce(msg);
-        if self.model.selection.selected != before_selected
-            && let Some(id) = self.model.selection.selected
-        {
-            effects::platform::clear_thread_notification(id);
+        if let Some(tx) = tx.as_deref_mut() {
+            let title = self.model.window_title();
+            if self.last_window_title != Some(title) {
+                self.last_window_title = Some(title);
+                tx.set_title(title);
+            }
         }
-        self.sync_open_thread_media();
-        crate::git::diff_panel::sync(self);
-        crate::requests::sync(self);
-        self.apply_effects(effects, None);
+        self.apply_effects(effects, tx);
     }
 
     /// Window focus hook called by Rune's window lifecycle.
@@ -264,6 +268,7 @@ impl Desktop {
     /// Synchronizes all Rune widget controllers from [`Self::model`] after a
     /// headless scene populates fixture state directly.
     pub fn sync_widgets_from_model(&mut self) {
+        self.model.git.sync_branch_choices();
         self.sync_open_thread_media();
         crate::git::diff_panel::sync(self);
         crate::requests::sync(self);
@@ -415,8 +420,10 @@ impl Desktop {
         self.widgets.open_thread_media.images.insert(id, image);
     }
 
-    pub(crate) fn prefs_path(&self) -> Option<&Path> {
-        self.prefs_path.as_deref()
+    pub(crate) fn save_prefs(&self, prefs: crate::model::Prefs) {
+        if let Some(saver) = &self.prefs_saver {
+            saver.enqueue(prefs);
+        }
     }
 
     pub(crate) fn send_command(&self, command: ServerEffect) -> Option<ServerEffect> {

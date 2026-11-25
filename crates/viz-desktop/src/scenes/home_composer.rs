@@ -158,7 +158,7 @@ pub(super) fn home_empty(s: &mut Desktop) {
     let cache = s.model.cache_mut();
     cache.clear_projects();
     cache.clear_threads();
-    cache.open_threads.clear();
+    cache.clear_open_thread();
     s.model.selection.selected = None;
     s.model.selection.new_thread = None;
     s.sync_widgets_from_model();
@@ -190,28 +190,33 @@ pub(super) fn composer_chips(s: &mut Desktop) {
             id: crate::composer::codec::RefId::new(),
             name: "timeline-before.png".into(),
             mime: "image/png".into(),
-            bytes: SAMPLE_PNG.to_vec(),
+            bytes: bytes::Bytes::from_static(SAMPLE_PNG),
         },
         DraftAttachment {
             id: crate::composer::codec::RefId::new(),
             name: "composer-mock.png".into(),
             mime: "image/png".into(),
-            bytes: SAMPLE_PNG.to_vec(),
+            bytes: bytes::Bytes::from_static(SAMPLE_PNG),
         },
         DraftAttachment {
             id: crate::composer::codec::RefId::new(),
             name: "export-trace.log".into(),
             mime: "text/plain".into(),
-            bytes: "line 1\nline 2\nexport ok\n".repeat(120).into_bytes(),
+            bytes: "line 1\nline 2\nexport ok\n"
+                .repeat(120)
+                .into_bytes()
+                .into(),
         },
         DraftAttachment {
             id: crate::composer::codec::RefId::new(),
             name: "schema.json".into(),
             mime: "application/json".into(),
-            bytes: "{\"version\":2,\"methods\":[]}\n".repeat(45).into_bytes(),
+            bytes: "{\"version\":2,\"methods\":[]}\n"
+                .repeat(45)
+                .into_bytes()
+                .into(),
         },
-    ]
-    .into();
+    ];
     let draft = &mut s.model.composer.draft;
     let refs = draft
         .attachments

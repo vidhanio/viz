@@ -19,7 +19,7 @@ pub struct DraftAttachment {
     /// MIME media type.
     pub mime: String,
     /// Raw unencoded file bytes.
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
 }
 
 impl DraftAttachment {
@@ -76,7 +76,7 @@ pub struct DraftData {
     /// Atomic inline chips and their stable reference identities.
     pub pills: Vec<DraftPill>,
     /// Prepared attachments queued for the next send.
-    pub attachments: std::sync::Arc<Vec<DraftAttachment>>,
+    pub attachments: Vec<DraftAttachment>,
     /// Per-attachment transient status (defaults to `Ready` when shorter than
     /// `attachments`).
     pub attachment_statuses: Vec<AttachmentStatus>,
@@ -85,7 +85,7 @@ pub struct DraftData {
 impl DraftData {
     /// Whether neither text nor attachments are present.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.text.is_empty() && self.attachments.is_empty()
     }
 

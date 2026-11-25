@@ -44,7 +44,7 @@ pub fn load_attachments(source: AttachmentSource) -> LoadedAttachments {
                     id: crate::composer::codec::RefId::new(),
                     name: "Clipboard.png".into(),
                     mime: "image/png".into(),
-                    bytes: png,
+                    bytes: png.into(),
                 }],
                 errors: Vec::new(),
             };
@@ -99,7 +99,7 @@ fn read_file(path: &Path, max_bytes: usize, too_large: &str) -> io::Result<Draft
         mime: mime_guess::from_path(path)
             .first_or_octet_stream()
             .to_string(),
-        bytes,
+        bytes: bytes.into(),
     })
 }
 

@@ -6346,6 +6346,7 @@ name = "viz-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "fontique",
  "jiff 1.0.2",

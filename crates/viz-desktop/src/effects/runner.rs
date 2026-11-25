@@ -3,7 +3,7 @@
 
 use rune::{TextEdit, Tx};
 
-use super::{EditSync, EditTarget, Effect, ServerEffect, prefs};
+use super::{EditSync, EditTarget, Effect, ServerEffect};
 use crate::app::Desktop;
 
 impl Desktop {
@@ -42,11 +42,7 @@ impl Desktop {
                         tx.as_deref_mut(),
                     );
                 }
-                Effect::SavePrefs(data) => {
-                    if let Some(path) = self.prefs_path() {
-                        prefs::save(path, &data);
-                    }
-                }
+                Effect::SavePrefs(data) => self.save_prefs(data),
                 Effect::CopyText(text) => {
                     if let Some(tx) = tx.as_deref_mut() {
                         tx.copy(text);
@@ -55,11 +51,6 @@ impl Desktop {
                 Effect::OpenUrl(url) => {
                     if let Some(tx) = tx.as_deref_mut() {
                         _ = tx.open_url(&url);
-                    }
-                }
-                Effect::SetWindowTitle(title) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.set_title(title);
                     }
                 }
                 Effect::Toast { title, detail } => {

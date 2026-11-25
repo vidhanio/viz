@@ -70,9 +70,13 @@ pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
         .or(model.git.watch.as_ref())
         .map(|(id, _)| *id);
     let serial = model.git.serial + 1;
+    let diff_rev = model.git.diff_rev.wrapping_add(1);
+    let branch_choices_rev = model.git.branch_choices_rev.wrapping_add(1);
     model.git = GitState {
         watch: next,
         serial,
+        diff_rev,
+        branch_choices_rev,
         ..GitState::default()
     };
     if let Some(thread) = thread.filter(|_| model.connected()) {
@@ -274,9 +278,10 @@ fn accept_reply(
             }
             model.git.default_branch.clone_from(&page.default);
             model.git.branches = Some(page);
+            model.git.sync_branch_choices();
         }
         Ok(Reply::Diff(diff)) => {
-            model.git.diff = Some(diff.into());
+            model.git.set_diff(Some(diff));
             model.git.diff_error = None;
             if let Some(path) = model.timeline.selected_diff_file.clone() {
                 effects.push(Effect::RevealDiffFile(path));
@@ -339,9 +344,11 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 model.git.query.clear();
                 model.git.branch_highlight = None;
                 model.git.branches = None;
+                model.git.sync_branch_choices();
                 branches(model, None, &mut effects);
             } else {
                 model.git.new_worktree = false;
+                model.git.sync_branch_choices();
             }
         }
         GitMsg::HighlightBranch(key) => model.git.branch_highlight = Some(key),
@@ -349,6 +356,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             model.git.branch_highlight = None;
             model.git.query = query;
             model.git.branches = None;
+            model.git.sync_branch_choices();
             branches(model, None, &mut effects);
         }
         GitMsg::MoreBranches => {
@@ -358,6 +366,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 .as_mut()
                 .and_then(|page| page.next.take())
             {
+                model.git.sync_branch_choices();
                 branches(model, Some(offset), &mut effects);
             }
         }
@@ -367,6 +376,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             model.git.query.clear();
             model.git.branch_highlight = None;
             model.git.branches = None;
+            model.git.sync_branch_choices();
             branches(model, None, &mut effects);
         }
         GitMsg::RemoteBase => model.git.remote_base = !model.git.remote_base,
@@ -392,7 +402,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
         }
         GitMsg::Scope(target) => {
             model.git.target = target;
-            model.git.diff = None;
+            model.git.set_diff(None);
             model.git.diff_error = None;
             model.git.popup = None;
             refresh_diff(model, &mut effects);
@@ -408,6 +418,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             let changed = model.git.status != status;
             let initial = model.git.status.is_none() && status.is_some();
             model.git.status = status;
+            model.git.sync_branch_choices();
             if initial {
                 branches(model, None, &mut effects);
                 if let Some(project) = model.project() {
@@ -417,7 +428,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 }
             }
             if model.git.status.is_none() {
-                model.git.diff = None;
+                model.git.set_diff(None);
                 model.git.diff_request = 0;
             }
             if changed

@@ -144,16 +144,15 @@ pub(super) fn attachments(s: &mut Desktop) {
             id: crate::composer::codec::RefId::new(),
             name: "Screenshot 2026-11-18.png".into(),
             mime: "image/png".into(),
-            bytes: Vec::new(),
+            bytes: bytes::Bytes::new(),
         },
         DraftAttachment {
             id: crate::composer::codec::RefId::new(),
             name: "export.log".into(),
             mime: "text/plain".into(),
-            bytes: b"line 1\nline 2\n".to_vec(),
+            bytes: bytes::Bytes::from_static(b"line 1\nline 2\n"),
         },
-    ]
-    .into();
+    ];
     let draft = &mut s.model.composer.draft;
     let refs = draft
         .attachments
@@ -182,7 +181,7 @@ pub(super) fn onboarding(s: &mut Desktop) {
     let cache = s.model.cache_mut();
     cache.clear_projects();
     cache.clear_threads();
-    cache.open_threads.clear();
+    cache.clear_open_thread();
     s.model.selection.selected = None;
     s.sync_widgets_from_model();
 }

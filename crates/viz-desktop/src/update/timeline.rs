@@ -535,7 +535,8 @@ pub(super) fn apply_entry_loaded(
                         _ => {}
                     }
                 }
-                if !oversized && let Some(open) = model.cache_mut().open_threads.get_mut(&thread) {
+                if !oversized && let Some(open) = model.cache_mut().open_thread_existing_mut(thread)
+                {
                     if let Some(window) = &mut open.history {
                         window
                             .transcript
@@ -870,7 +871,7 @@ pub(super) fn apply_loaded_attachment_to_preview(
 }
 
 fn lookup_attachment_meta(model: &Model, thread: ThreadId, id: &str) -> (String, String) {
-    if let Some(open) = model.cache().open_threads.get(&thread) {
+    if let Some(open) = model.cache().open_thread(thread) {
         for item in &open.transcript.items {
             if let Item::User(user) = item
                 && let Some(att) = user.prompt.attachments().find(|a| a.id == id)

@@ -1,13 +1,11 @@
 //! Paged checkout ref search and worktree base selection.
 
-use std::rc::Rc;
-
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::Placement;
 
 use crate::{
     app::Desktop,
-    model::git::{CARD_WIDTH, Popup},
+    model::git::{BranchChoice, BranchChoiceAction, CARD_WIDTH, Popup},
     theme::{S2, S4, S6, S8, S12, Theme},
     ui,
     update::GitMsg,
@@ -36,7 +34,7 @@ pub fn view(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> El {
         overlays.push(
             rune_kit::popover::anchored(
                 &t.overlay,
-                ui::popover_frame("git-branches", CARD_WIDTH, t).child(contents(s, current, t)),
+                ui::popover_frame("git-branches", CARD_WIDTH, t).child(contents(s, t)),
                 ANCHOR,
                 Placement::BottomEnd,
                 S4,
@@ -47,9 +45,9 @@ pub fn view(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> El {
     trigger
 }
 
-fn contents(s: &Desktop, current: Option<&str>, t: &'static Theme) -> El {
+fn contents(s: &Desktop, t: &'static Theme) -> El {
     let git = &s.model.git;
-    let choices = Rc::new(choices(s, current));
+    let choices = &git.branch_choices;
     let active = git
         .branch_highlight
         .as_ref()
@@ -68,20 +66,6 @@ fn contents(s: &Desktop, current: Option<&str>, t: &'static Theme) -> El {
         })
         .build(&t.k)
         .key("git-branch-search");
-    let version = (
-        git.branches.as_ref().map(|page| {
-            (
-                page.branches.len(),
-                page.next,
-                page.default.as_deref(),
-                page.branches.first().map(|branch| branch.name.as_str()),
-                page.branches.last().map(|branch| branch.name.as_str()),
-            )
-        }),
-        git.query.as_str(),
-        current,
-        git.new_worktree,
-    );
     let list = if choices.is_empty() {
         let label = if git.branches.is_some() {
             "No refs found"
@@ -93,7 +77,7 @@ fn contents(s: &Desktop, current: Option<&str>, t: &'static Theme) -> El {
             .color(t.muted)
             .padding(S12)
     } else {
-        branch_list(choices, version, t)
+        branch_list(choices.len(), git.branch_choices_rev, t)
     };
     let mut body = col()
         .w_full()
@@ -114,13 +98,7 @@ fn contents(s: &Desktop, current: Option<&str>, t: &'static Theme) -> El {
     body
 }
 
-fn branch_list(
-    choices: Rc<Vec<BranchChoice>>,
-    version: impl std::hash::Hash,
-    t: &'static Theme,
-) -> El {
-    let count = choices.len();
-    let keys = choices.clone();
+fn branch_list(count: usize, version: u64, t: &'static Theme) -> El {
     col()
         .key("git-branch-scroll")
         .w_full()
@@ -140,8 +118,21 @@ fn branch_list(
                 .virtual_rows(
                     count,
                     28.0,
-                    move |_: &Desktop, i| keys[i].key.clone().into(),
-                    move |s: &Desktop, i| branch_row(s, &choices[i], t),
+                    |s: &Desktop, i| {
+                        s.model
+                            .git
+                            .branch_choices
+                            .get(i)
+                            .map_or_else(|| format!("branch-missing-{i}"), |c| c.key.clone())
+                            .into()
+                    },
+                    move |s: &Desktop, i| {
+                        s.model
+                            .git
+                            .branch_choices
+                            .get(i)
+                            .map_or_else(rune::el, |choice| branch_row(s, choice, t))
+                    },
                 )
                 .virtual_rows_version(version)
                 .on_visible_rows(|s: &mut Desktop, visible| {
@@ -161,6 +152,21 @@ fn branch_list(
         )
 }
 
+fn choice_msg(action: &BranchChoiceAction) -> GitMsg {
+    match action {
+        BranchChoiceAction::Choose {
+            name,
+            upstream,
+            create,
+        } => GitMsg::ChooseBranch {
+            name: name.clone(),
+            upstream: upstream.clone(),
+            create: *create,
+        },
+        BranchChoiceAction::MoreBranches => GitMsg::MoreBranches,
+    }
+}
+
 fn branch_row(s: &Desktop, choice: &BranchChoice, t: &Theme) -> El {
     let mut row = ui::list_row(&choice.key, &choice.title)
         .density(ui::RowDensity::Compact)
@@ -171,78 +177,11 @@ fn branch_row(s: &Desktop, choice: &BranchChoice, t: &Theme) -> El {
     if choice.key == "create-git-branch" {
         row = row.leading_icon(&ui::GIT_BRANCH_PLUS);
     }
-    let msg = choice.message.clone();
+    let msg = choice_msg(&choice.action);
     row.on_press_tx(move |s: &mut Desktop, tx| {
         super::dispatch(s, msg.clone(), tx);
     })
     .build(t)
-}
-
-struct BranchChoice {
-    key: String,
-    title: String,
-    tag: &'static str,
-    disabled: bool,
-    message: GitMsg,
-}
-
-fn choices(s: &Desktop, current: Option<&str>) -> Vec<BranchChoice> {
-    let git = &s.model.git;
-    let Some(page) = &git.branches else {
-        return Vec::new();
-    };
-    let mut rows: Vec<_> = page
-        .branches
-        .iter()
-        .map(|branch| {
-            let tag = if current == Some(&branch.name) {
-                "current"
-            } else if branch.checked_out_elsewhere {
-                "worktree"
-            } else if branch.remote {
-                "remote"
-            } else if page.default.as_deref() == Some(&branch.name) {
-                "default"
-            } else {
-                ""
-            };
-            BranchChoice {
-                key: format!("branch-{}", branch.name),
-                title: branch.name.clone(),
-                tag,
-                disabled: tag == "current" && !git.new_worktree,
-                message: GitMsg::ChooseBranch {
-                    name: branch.name.clone(),
-                    upstream: branch.upstream.clone(),
-                    create: false,
-                },
-            }
-        })
-        .collect();
-    let name = git.query.split_whitespace().collect::<Vec<_>>().join("-");
-    if !name.is_empty() && !page.branches.iter().any(|branch| branch.name == name) {
-        rows.push(BranchChoice {
-            key: "create-git-branch".into(),
-            title: format!("Create branch {name}"),
-            tag: "",
-            disabled: false,
-            message: GitMsg::ChooseBranch {
-                name,
-                upstream: None,
-                create: true,
-            },
-        });
-    }
-    if page.next.is_some() {
-        rows.push(BranchChoice {
-            key: "git-branch-next".into(),
-            title: "Load more branches".into(),
-            tag: "",
-            disabled: false,
-            message: GitMsg::MoreBranches,
-        });
-    }
-    rows
 }
 
 fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -257,34 +196,33 @@ fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         return false;
     }
     let git = &s.model.git;
-    let current = git
-        .status
-        .as_ref()
-        .and_then(|status| status.branch.as_deref());
-    let choices: Vec<_> = choices(s, current)
-        .into_iter()
-        .filter(|choice| !choice.disabled)
-        .collect();
-    let active = choices
+    let enabled: Vec<usize> = git
+        .branch_choices
         .iter()
-        .position(|choice| git.branch_highlight.as_ref() == Some(&choice.key));
-    let count = choices.len();
+        .enumerate()
+        .filter_map(|(idx, choice)| (!choice.disabled).then_some(idx))
+        .collect();
+    let active = enabled
+        .iter()
+        .position(|&idx| git.branch_highlight.as_ref() == Some(&git.branch_choices[idx].key));
+    let count = enabled.len();
     if count == 0 {
         return false;
     }
-    let index = match event.key {
+    let pos = match event.key {
         Key::Down => active.map_or(0, |i| (i + 1).min(count - 1)),
         Key::Up => active.map_or(count - 1, |i| i.saturating_sub(1)),
         Key::Enter if !tx.key_repeat() => {
-            let Some(index) = active else {
+            let Some(pos) = active else {
                 return false;
             };
-            super::dispatch(s, choices[index].message.clone(), tx);
+            let msg = choice_msg(&git.branch_choices[enabled[pos]].action);
+            super::dispatch(s, msg, tx);
             return true;
         }
         _ => return false,
     };
-    let key = choices[index].key.clone();
+    let key = git.branch_choices[enabled[pos]].key.clone();
     super::dispatch(s, GitMsg::HighlightBranch(key.clone()), tx);
     tx.scroll_into_view(key);
     true
