@@ -19,7 +19,6 @@
 //! - Live row shimmer: [`shimmer_band`].
 //! - Shared-element move: [`shared_pill`], [`shared_surface`], [`launch_from`].
 //! - Panel slide: [`pane_motion`], [`stable_content`].
-//! - Drag settle: [`DragOrder`], [`drag_row`].
 
 mod fx;
 mod presence;
@@ -43,8 +42,8 @@ pub use self::{
         TITLE_PAIR, TRAVEL_DRAWER, TRAVEL_MICRO, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
     },
     widgets::{
-        DragOrder, chevron, drag_row, fold_container, fold_row, icon_morph, launch_from, pressable,
-        reflow, reflow_container, rolling_count, rolling_diff_stat, shared_pill, shared_surface,
+        chevron, fold_container, fold_row, icon_morph, launch_from, pressable, reflow,
+        reflow_container, rolling_count, rolling_diff_stat, shared_pill, shared_surface,
         shimmer_band, text_shimmer, toggle_anchored,
     },
 };

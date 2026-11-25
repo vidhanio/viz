@@ -84,25 +84,12 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
             .child(home::view(s, t, &mut overlays))
     } else {
         let dock = composer::composer(s, t, &mut overlays);
-        let approvals: Vec<El> = requests::approval_rows(s, t).collect();
-        let pending_requests = (!approvals.is_empty()).then(|| {
-            col()
-                .key("approval-rows")
-                .w_full()
-                .gap(theme::S8)
-                .children(approvals)
-        });
         let mut main = col()
             .key("main")
             .w_full()
             .h_full()
             .min_h(0.0)
-            .child(timeline::timeline(
-                s,
-                timeline::TimelineSlots { pending_requests },
-                t,
-                &mut overlays,
-            ));
+            .child(timeline::timeline(s, t, &mut overlays));
         if let Some(dock) = dock {
             main = main.child(dock);
         }

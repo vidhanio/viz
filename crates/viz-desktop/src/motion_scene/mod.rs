@@ -13,13 +13,13 @@ use rune_kit::{
 };
 
 use self::{
-    cards::{disclosure_card, reorder_card},
+    cards::{DragOrder, disclosure_card, reorder_card},
     panels::{diff_inspector, presence_card, undo_toast},
     shared::shared_morph_roll_card,
 };
 use crate::{
     app::Desktop,
-    motion::{self, DragOrder, Switch},
+    motion::{self, Switch},
     theme::{CARD_INSET, HAIRLINE, RADIUS_CARD, S6, S8, S12, Size, Theme},
     ui,
 };

@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use rune::{El, Tx, col, el, row, text};
 
-use super::{lane, work_log};
+use super::lane;
 use crate::{
     app::Desktop,
     model::{
@@ -17,9 +17,18 @@ use crate::{
     update::{Msg, TimelineMsg},
 };
 
-/// Appends the live Working header and real-time active work rows directly to
-/// the timeline's flat growth stack `list`.
-pub fn append_live_working(s: &Desktop, turn: &TurnView<'_>, t: &Theme, mut list: El) -> El {
+/// Whether a work-log entry is still actively streaming or running.
+pub const fn is_live_work_item(item: &Item, streaming: bool) -> bool {
+    streaming
+        || matches!(
+            item,
+            Item::Tool(tool) if matches!(tool.status, ToolStatus::Pending | ToolStatus::Running)
+        )
+}
+
+/// Renders the live Working header as a direct row of the timeline's flat
+/// growth stack.
+pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let now = s.model.disclosure.tool_clock;
     let compacting = turn.compaction == Some(viz_client::protocol::CompactionStatus::InProgress);
     let elapsed_ms = turn.elapsed_ms(now);
@@ -70,64 +79,30 @@ pub fn append_live_working(s: &Desktop, turn: &TurnView<'_>, t: &Theme, mut list
         .child(ui::radar(ICON_SMALL, t.accent, t))
         .child(label_el);
 
-    list = list.child(lane(
+    lane(
         col()
             .key(format!("{}-working", turn.key))
             .w_full()
             .pb(S6)
             .child(header_row)
             .child(ui::rule(t).key("working-rule")),
-    ));
-
-    if !turn.work.is_empty() {
-        let mut active_indices = Vec::new();
-        let mut settled_indices = Vec::new();
-        for (i, (item, streaming)) in turn.work.iter().enumerate() {
-            let is_live = *streaming
-                || matches!(
-                    item,
-                    Item::Tool(tool) if matches!(tool.status, ToolStatus::Pending | ToolStatus::Running)
-                );
-            if is_live {
-                active_indices.push(i);
-            } else {
-                settled_indices.push(i);
-            }
-        }
-
-        if settled_indices.len() > 3 {
-            let fold_key = format!("{}-live-earlier", turn.key);
-            let open = s.model.is_fold_open(&fold_key, false);
-            let settled_slice: Vec<(&Item, bool)> =
-                settled_indices.iter().map(|&i| turn.work[i]).collect();
-            list = append_live_earlier_fold(s, &fold_key, &settled_slice, open, t, list);
-        } else {
-            for i in settled_indices {
-                let (item, streaming) = turn.work[i];
-                list = work_log::append_entry_rows(s, item, streaming, false, t, list);
-            }
-        }
-
-        for i in active_indices {
-            let (item, streaming) = turn.work[i];
-            list = work_log::append_entry_rows(s, item, streaming, false, t, list);
-        }
-    }
-
-    list
+    )
 }
 
-fn append_live_earlier_fold(
-    s: &Desktop,
-    fold_key: &str,
-    settled: &[(&Item, bool)],
-    open: bool,
-    t: &Theme,
-    mut list: El,
-) -> El {
-    let summary = work_group_summary(settled);
+/// Renders the collapsible earlier-steps disclosure trigger for a live turn as
+/// a direct row of the timeline's flat growth stack.
+pub fn live_earlier_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
+    let fold_key = format!("{}-live-earlier", turn.key);
+    let open = s.model.is_fold_open(&fold_key, false);
+    let settled: Vec<(&Item, bool)> = turn
+        .work
+        .iter()
+        .copied()
+        .filter(|&(item, streaming)| !is_live_work_item(item, streaming))
+        .collect();
+    let summary = work_group_summary(&settled);
     let header_key = format!("{fold_key}-head");
-    let toggle_key = fold_key.to_owned();
+    let toggle_key = fold_key.clone();
     let anchor = header_key.clone();
     let trigger = row()
         .key(header_key)
@@ -172,25 +147,12 @@ fn append_live_earlier_fold(
                 .a11y_hidden(),
         );
 
-    list = list.child(lane(
-        col()
-            .key(fold_key.to_owned())
-            .w_full()
-            .pb(S2)
-            .child(trigger),
-    ));
-    if open {
-        for &(item, streaming) in settled {
-            list = work_log::append_entry_rows(s, item, streaming, true, t, list);
-        }
-    }
-    list
+    lane(col().key(fold_key).w_full().pb(S2).child(trigger))
 }
 
-/// Appends the hairline-underlined Completed Turn Fold (`"Worked for 5s >"`)
-/// and, when expanded, its flat `fold_glide` work rows directly onto the
-/// timeline's single growth stack `list`.
-pub fn append_completed_fold(s: &Desktop, turn: &TurnView<'_>, t: &Theme, mut list: El) -> El {
+/// Renders the hairline-underlined Completed Turn Fold (`"Worked for 5s >"`)
+/// header as a direct row of the timeline's flat growth stack.
+pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let m = &s.model;
     let fold_key = turn.fold_key();
     let default_open = turn.interrupted;
@@ -266,20 +228,14 @@ pub fn append_completed_fold(s: &Desktop, turn: &TurnView<'_>, t: &Theme, mut li
         );
     }
 
-    list = list.child(lane(
+    lane(
         col()
             .key(fold_key)
             .w_full()
             .pb(S6)
             .child(header)
             .child(ui::rule(t).key("fold-rule")),
-    ));
-
-    if open {
-        list = work_log::append_work_group(s, turn, t, list);
-    }
-
-    list
+    )
 }
 
 fn fold_label(turn: &TurnView<'_>) -> String {

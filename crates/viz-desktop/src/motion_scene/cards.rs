@@ -2,16 +2,153 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use rune::{El, ScrollSpec, col, icon, row, text};
+use rune::{Anim, Color, Drag, El, Phase, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, ScrollBar, ScrollBarStyle};
 
 use super::{DemoThread, MotionDemo, WorkbenchDemo, card, with_demo};
 use crate::{
     app::Desktop,
-    motion::{self, DragOrder},
+    motion,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CARD, RADIUS_CONTROL, S6, S8, S12, S16, Size, Theme},
     ui,
 };
+
+const DRAG_SLOP: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct DragOrder {
+    gap: f32,
+    lift: Option<DragLift>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DragLift {
+    Pressed {
+        index: usize,
+    },
+    Dragging {
+        from: usize,
+        to: usize,
+        dy: f32,
+        pitch: f32,
+    },
+}
+
+impl DragOrder {
+    pub(super) const fn new() -> Self {
+        Self {
+            gap: 0.0,
+            lift: None,
+        }
+    }
+
+    pub(super) const fn gap(mut self, points: f32) -> Self {
+        self.gap = if points > 0.0 { points } else { 0.0 };
+        self
+    }
+
+    const fn is_lifted(&self, index: usize) -> bool {
+        matches!(self.lift, Some(DragLift::Dragging { from, .. }) if from == index)
+    }
+
+    fn shift(&self, index: usize) -> f32 {
+        let Some(DragLift::Dragging {
+            from,
+            to,
+            dy,
+            pitch,
+        }) = self.lift
+        else {
+            return 0.0;
+        };
+        if index == from {
+            dy
+        } else if from < index && index <= to {
+            -pitch
+        } else if to <= index && index < from {
+            pitch
+        } else {
+            0.0
+        }
+    }
+
+    fn handle(&mut self, index: usize, count: usize, drag: &Drag) -> Option<(usize, usize)> {
+        match drag.phase {
+            Phase::Down => {
+                self.lift = Some(DragLift::Pressed { index });
+                None
+            }
+            Phase::Move => {
+                let (from, pitch) = match self.lift {
+                    Some(DragLift::Dragging { from, pitch, .. }) => (from, pitch),
+                    _ if drag.dy.abs() < DRAG_SLOP => return None,
+                    Some(DragLift::Pressed { index: pressed }) => {
+                        (pressed, (drag.h + self.gap).max(1.0))
+                    }
+                    None => (index, (drag.h + self.gap).max(1.0)),
+                };
+                let max_index = count.saturating_sub(1);
+                let delta = (drag.dy / pitch).round();
+                let to = shifted_index(from, delta, max_index);
+                self.lift = Some(DragLift::Dragging {
+                    from,
+                    to,
+                    dy: drag.dy,
+                    pitch,
+                });
+                None
+            }
+            Phase::Up => {
+                let lift = self.lift.take();
+                match lift {
+                    Some(DragLift::Dragging { from, to, .. })
+                        if !drag.cancelled() && from != to =>
+                    {
+                        Some((from, to))
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+fn drag_row<S: 'static>(
+    target: El,
+    order: DragOrder,
+    index: usize,
+    count: usize,
+    lifted_fill: Color,
+    lifted_border: Color,
+    on_drag: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static,
+) -> El {
+    let mut row_el = target
+        .position_in_set(index + 1, count)
+        .motion(motion::REFLOW)
+        .offset(0.0, order.shift(index))
+        .on_drag(on_drag);
+    if order.is_lifted(index) {
+        row_el = row_el
+            .raise()
+            .offset_motion(Anim::INSTANT)
+            .fill(lifted_fill)
+            .border(HAIRLINE, lifted_border);
+    }
+    row_el
+}
+
+fn shifted_index(from: usize, delta: f32, max_index: usize) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "drag displacement is clamped to a small list index range"
+    )]
+    let steps = delta.clamp(-10_000.0, 10_000.0) as isize;
+    if steps >= 0 {
+        from.saturating_add(steps.unsigned_abs()).min(max_index)
+    } else {
+        from.saturating_sub(steps.unsigned_abs())
+    }
+}
 
 pub(super) fn disclosure_card(demo: &WorkbenchDemo, t: &Theme) -> El {
     let mut inner = motion::fold_container(col().key("fold-timeline-inner").w_full().gap(S8))
@@ -298,7 +435,7 @@ fn draggable_thread_row(
         )
         .child(text(item.age).font(t.mono_micro).color(t.faint));
 
-    motion::drag_row(
+    drag_row(
         base,
         drag,
         index,

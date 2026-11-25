@@ -1,20 +1,18 @@
 //! Interactive motion primitives: reflow, fold, morph, rolling counters,
 //! shimmer, shared elements, and drag reorder.
 
-use rune::{
-    Anim, Color, Drag, El, GrowthSpec, Icon, Phase, TextStyle, Transition, Tx, el, icon, row,
-};
+use rune::{Color, El, GrowthSpec, Icon, TextStyle, Transition, Tx, el, icon, row};
 use rune_kit::{Kit, RollingText};
 
 use super::{
     fx::{SHIMMER_MARK, TEXT_SHIMMER_END, TEXT_SHIMMER_START},
     presence::fade,
     tokens::{
-        DRAG_SLOP, FOLD_FEATHER, GLIDE, MORPH_SCALE, PRESS_SCALE, QUICK, QUICK_PAIR, REFLOW,
-        REFLOW_PAIR, SETTLE, SNAP,
+        FOLD_FEATHER, GLIDE, MORPH_SCALE, PRESS_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR,
+        SETTLE, SNAP,
     },
 };
-use crate::theme::{HAIRLINE, S6, Theme};
+use crate::theme::{S6, Theme};
 
 /// Applies viz's standard tactile press scale (`0.97`, auto-disabled under
 /// Reduce Motion).
@@ -214,156 +212,4 @@ pub fn shared_surface(id: impl Into<String>, target: El) -> El {
 pub fn launch_from(tx: &mut Tx, source: impl Into<String>, dest: impl Into<String>) {
     tx.unclipped_flights();
     tx.launch(source, dest);
-}
-
-/// Pointer drag state for vertical list reordering with spring settle.
-///
-/// Tracks a `4pt` slop threshold before lifting; while held, the dragged row
-/// tracks the pointer `1:1` (`Anim::INSTANT`) and displaced siblings step aside
-/// on [`REFLOW`]. Releasing commits `(from, to)` or cancels cleanly back to
-/// rest.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct DragOrder {
-    gap: f32,
-    lift: Option<DragLift>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum DragLift {
-    Pressed {
-        index: usize,
-    },
-    Dragging {
-        from: usize,
-        to: usize,
-        dy: f32,
-        pitch: f32,
-    },
-}
-
-impl DragOrder {
-    /// Creates an idle drag reorder tracker with zero row gap.
-    pub const fn new() -> Self {
-        Self {
-            gap: 0.0,
-            lift: None,
-        }
-    }
-
-    /// Sets the vertical spacing between adjacent rows in points.
-    pub const fn gap(mut self, points: f32) -> Self {
-        self.gap = if points > 0.0 { points } else { 0.0 };
-        self
-    }
-
-    /// Whether row `index` is actively lifted and following the pointer.
-    pub const fn is_lifted(&self, index: usize) -> bool {
-        matches!(self.lift, Some(DragLift::Dragging { from, .. }) if from == index)
-    }
-
-    /// Vertical displacement in points for row `index` during an active drag.
-    pub fn shift(&self, index: usize) -> f32 {
-        let Some(DragLift::Dragging {
-            from,
-            to,
-            dy,
-            pitch,
-        }) = self.lift
-        else {
-            return 0.0;
-        };
-        if index == from {
-            dy
-        } else if from < index && index <= to {
-            -pitch
-        } else if to <= index && index < from {
-            pitch
-        } else {
-            0.0
-        }
-    }
-
-    /// Updates drag state from a row's pointer gesture, returning `Some((from,
-    /// to))` when a drop moves an item to a different index.
-    pub fn handle(&mut self, index: usize, count: usize, drag: &Drag) -> Option<(usize, usize)> {
-        match drag.phase {
-            Phase::Down => {
-                self.lift = Some(DragLift::Pressed { index });
-                None
-            }
-            Phase::Move => {
-                let (from, pitch) = match self.lift {
-                    Some(DragLift::Dragging { from, pitch, .. }) => (from, pitch),
-                    _ if drag.dy.abs() < DRAG_SLOP => return None,
-                    Some(DragLift::Pressed { index: pressed }) => {
-                        (pressed, (drag.h + self.gap).max(1.0))
-                    }
-                    None => (index, (drag.h + self.gap).max(1.0)),
-                };
-                let max_index = count.saturating_sub(1);
-                let delta = (drag.dy / pitch).round();
-                let to = shifted_index(from, delta, max_index);
-                self.lift = Some(DragLift::Dragging {
-                    from,
-                    to,
-                    dy: drag.dy,
-                    pitch,
-                });
-                None
-            }
-            Phase::Up => {
-                let lift = self.lift.take();
-                match lift {
-                    Some(DragLift::Dragging { from, to, .. })
-                        if !drag.cancelled() && from != to =>
-                    {
-                        Some((from, to))
-                    }
-                    _ => None,
-                }
-            }
-        }
-    }
-}
-
-/// Applies flat lifted styling and pointer/spring offsets to a reorderable row.
-///
-/// The lifted row rises above siblings with an opaque fill and `1px` hairline
-/// border (no drop shadow) while tracking `1:1`; siblings step aside and the
-/// dropped row settles on [`REFLOW`].
-pub fn drag_row<S: 'static>(
-    target: El,
-    order: DragOrder,
-    index: usize,
-    count: usize,
-    lifted_fill: Color,
-    lifted_border: Color,
-    on_drag: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static,
-) -> El {
-    let mut row_el = target
-        .position_in_set(index + 1, count)
-        .motion(REFLOW)
-        .offset(0.0, order.shift(index))
-        .on_drag(on_drag);
-    if order.is_lifted(index) {
-        row_el = row_el
-            .raise()
-            .offset_motion(Anim::INSTANT)
-            .fill(lifted_fill)
-            .border(HAIRLINE, lifted_border);
-    }
-    row_el
-}
-
-fn shifted_index(from: usize, delta: f32, max_index: usize) -> usize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "drag displacement is clamped to a small list index range"
-    )]
-    let steps = delta.clamp(-10_000.0, 10_000.0) as isize;
-    if steps >= 0 {
-        from.saturating_add(steps.unsigned_abs()).min(max_index)
-    } else {
-        from.saturating_sub(steps.unsigned_abs())
-    }
 }

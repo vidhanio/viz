@@ -20,11 +20,45 @@ use crate::{
     update::{Msg, TimelineMsg},
 };
 
-/// Appends the work group summary header followed by every work-log row and
-/// open inspector directly onto the timeline's flat growth stack `list` so
-/// opening the fold links all rows into one smooth glide and toggling a single
-/// tool inspector moves only that inspector without disturbing sibling rows.
-pub fn append_work_group(s: &Desktop, turn: &TurnView<'_>, t: &Theme, mut list: El) -> El {
+/// Expanded detail row paired beneath a work-log entry header in the flat
+/// timeline growth stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryDetail {
+    /// Fold-gliding tool or reasoning inspector row.
+    Inspector(String),
+    /// Compact streaming reasoning preview shown while the thought row is
+    /// collapsed.
+    ThoughtPreview(String),
+}
+
+/// Returns the optional detail row key for a work-log entry when its inspector
+/// is expanded or when a streaming thought shows its live preview.
+pub fn entry_detail(s: &Desktop, item: &Item, streaming: bool) -> Option<EntryDetail> {
+    match item {
+        Item::Thinking {
+            key, text: body, ..
+        } => {
+            let expandable = !body.trim().is_empty();
+            if expandable && s.model.is_fold_open(key, false) {
+                Some(EntryDetail::Inspector(format!("{key}-thought-detail")))
+            } else if streaming && expandable {
+                Some(EntryDetail::ThoughtPreview(format!("{key}-live-preview")))
+            } else {
+                None
+            }
+        }
+        Item::Tool(tool) => match subagent_call(tool) {
+            Some(call) if call != SubagentCall::Spawn && tool.status != ToolStatus::Failed => None,
+            _ => (inspector::has_inspector(tool) && s.model.is_fold_open(&tool.key, false))
+                .then(|| EntryDetail::Inspector(format!("{}-inspector", tool.key))),
+        },
+        _ => None,
+    }
+}
+
+/// Renders the work group summary header as a direct fold-gliding row of the
+/// timeline's flat growth stack.
+pub fn work_group_summary_row(turn: &TurnView<'_>, t: &Theme) -> El {
     let summary = work_group_summary(&turn.work);
     let clock = turn.ended_at.and_then(format_clock_hm);
     let mut header = row()
@@ -49,103 +83,104 @@ pub fn append_work_group(s: &Desktop, turn: &TurnView<'_>, t: &Theme, mut list: 
     if let Some(clock) = clock {
         header = header.child(text(clock).font(t.micro).color(t.faint));
     }
-
-    list = list.child(motion::fold_row(lane(header)));
-    for &(item, streaming) in &turn.work {
-        list = append_entry_rows(s, item, streaming, true, t, list);
-    }
-    list.child(motion::fold_row(lane(
-        el().key(format!("{}-workgroup-end", turn.key))
-            .h(S4)
-            .a11y_hidden(),
-    )))
+    motion::fold_row(lane(header))
 }
 
-/// Appends one `WorkLogRow` header and, when expanded, its inspector directly
-/// onto the timeline's flat growth stack `list`.
-pub fn append_entry_rows(
-    s: &Desktop,
-    item: &Item,
-    streaming: bool,
-    in_fold: bool,
-    t: &Theme,
-    list: El,
-) -> El {
-    match item {
+/// Renders the trailing spacer row at the end of an expanded work group.
+pub fn work_group_end_row(turn_key: &str) -> El {
+    motion::fold_row(lane(
+        el().key(format!("{turn_key}-workgroup-end"))
+            .h(S4)
+            .a11y_hidden(),
+    ))
+}
+
+/// Renders one `WorkLogRow` header as a direct row of the timeline's flat
+/// growth stack.
+pub fn entry_header_row(s: &Desktop, item: &Item, streaming: bool, in_fold: bool, t: &Theme) -> El {
+    let row_el = match item {
         Item::Thinking {
             key,
             text: body,
             ended_at,
             ..
-        } => append_thinking_rows(s, key, body, *ended_at, streaming, in_fold, t, list),
+        } => {
+            let trimmed = body.trim();
+            let expandable = !trimmed.is_empty();
+            let open = expandable && s.model.is_fold_open(key, false);
+            lane(
+                col()
+                    .key(key.to_owned())
+                    .w_full()
+                    .pb(S2)
+                    .child(thinking_header(
+                        key, trimmed, *ended_at, streaming, expandable, open, t,
+                    )),
+            )
+        }
         Item::Tool(tool) => match subagent_call(tool) {
-            Some(call) if call != SubagentCall::Spawn && tool.status != ToolStatus::Failed => {
-                let row_el = lane(
+            Some(call) if call != SubagentCall::Spawn && tool.status != ToolStatus::Failed => lane(
+                col()
+                    .key(tool.key.clone())
+                    .w_full()
+                    .pb(S2)
+                    .child(subagents::subagent_interaction_row(s, tool, call, t)),
+            ),
+            _ => {
+                let action = ToolAction::of(tool);
+                let expandable = inspector::has_inspector(tool);
+                let open = expandable && s.model.is_fold_open(&tool.key, false);
+                lane(
                     col()
                         .key(tool.key.clone())
                         .w_full()
                         .pb(S2)
-                        .child(subagents::subagent_interaction_row(s, tool, call, t)),
-                );
-                let row_el = if in_fold {
-                    motion::fold_row(row_el)
-                } else {
-                    row_el.arrives_whole()
-                };
-                list.child(row_el)
+                        .child(tool_header(s, tool, action, expandable, open, t)),
+                )
             }
-            _ => append_tool_rows(s, tool, in_fold, t, list),
         },
-        _ => list,
+        _ => unreachable!("only thinking and tool items have work-log rows"),
+    };
+    if in_fold {
+        motion::fold_row(row_el)
+    } else {
+        row_el.arrives_whole()
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders flat header and conditional fold inspector rows onto the timeline stack"
-)]
-fn append_thinking_rows(
-    s: &Desktop,
-    key: &str,
-    body: &str,
-    ended_at: Option<i64>,
-    streaming: bool,
-    in_fold: bool,
-    t: &Theme,
-    mut list: El,
-) -> El {
-    let trimmed = body.trim();
-    let expandable = !trimmed.is_empty();
-    let open = expandable && s.model.is_fold_open(key, false);
-    let head = lane(
-        col()
-            .key(key.to_owned())
-            .w_full()
-            .pb(S2)
-            .child(thinking_header(
-                key, trimmed, ended_at, streaming, expandable, open, t,
-            )),
-    );
-    list = list.child(if in_fold {
-        motion::fold_row(head)
-    } else {
-        head.arrives_whole()
-    });
-    if open {
-        list = list.child(motion::fold_row(lane(inspector::thought_inspector(
-            key, trimmed, streaming, t,
-        ))));
-    } else if streaming && expandable {
-        list = list.child(lane(
-            col()
-                .key(format!("{key}-live-preview"))
-                .w_full()
-                .pl(crate::theme::S28)
-                .pb(S4)
-                .child(inspector::thought_preview(trimmed, t)),
-        ));
+/// Renders an expanded tool or reasoning inspector as a direct fold-gliding
+/// row of the timeline's flat growth stack.
+pub fn entry_inspector_row(s: &Desktop, item: &Item, streaming: bool, t: &Theme) -> El {
+    match item {
+        Item::Thinking {
+            key, text: body, ..
+        } => motion::fold_row(lane(inspector::thought_inspector(
+            key,
+            body.trim(),
+            streaming,
+            t,
+        ))),
+        Item::Tool(tool) => motion::fold_row(lane(inspector::tool_inspector(s, tool, t))),
+        _ => unreachable!("only thinking and tool items have inspectors"),
     }
-    list
+}
+
+/// Renders the compact streaming preview row beneath a collapsed live thought.
+pub fn thought_live_preview_row(item: &Item, t: &Theme) -> El {
+    let Item::Thinking {
+        key, text: body, ..
+    } = item
+    else {
+        unreachable!("only thinking items have live previews");
+    };
+    lane(
+        col()
+            .key(format!("{key}-live-preview"))
+            .w_full()
+            .pl(crate::theme::S28)
+            .pb(S4)
+            .child(inspector::thought_preview(body.trim(), t)),
+    )
 }
 
 fn thinking_header(
@@ -230,31 +265,6 @@ fn thinking_header(
         head = make_foldable(head, key.to_owned(), header_key, label_text, open, t);
     }
     head
-}
-
-fn append_tool_rows(s: &Desktop, tool: &Tool, in_fold: bool, t: &Theme, mut list: El) -> El {
-    let m = &s.model;
-    let action = ToolAction::of(tool);
-    let expandable = inspector::has_inspector(tool);
-    let open = expandable && m.is_fold_open(&tool.key, false);
-    let head = lane(
-        col()
-            .key(tool.key.clone())
-            .w_full()
-            .pb(S2)
-            .child(tool_header(s, tool, action, expandable, open, t)),
-    );
-    list = list.child(if in_fold {
-        motion::fold_row(head)
-    } else {
-        head.arrives_whole()
-    });
-    if open {
-        list = list.child(motion::fold_row(lane(inspector::tool_inspector(
-            s, tool, t,
-        ))));
-    }
-    list
 }
 
 #[expect(

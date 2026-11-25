@@ -108,12 +108,17 @@ pub fn user_row(s: &Desktop, user: &User, pos: StackPos, t: &Theme) -> El {
         column = column.child(strip);
     }
 
-    row()
+    let row_el = row()
         .key(format!("{}-row", user.key))
         .w_full()
         .justify_end()
         .hover_group()
-        .child(column)
+        .child(column);
+    if collapsible {
+        motion::fold_row(row_el)
+    } else {
+        row_el.arrives_whole()
+    }
 }
 
 fn steer_header(t: &Theme) -> El {

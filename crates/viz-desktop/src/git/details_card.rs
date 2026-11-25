@@ -24,7 +24,7 @@ pub const ANCHOR: &str = "thread-details-trigger";
 
 /// Renders the persistent floating thread details card pinned to the top-right
 /// of the main chat area with [`S12`] padding, or `None` when closed.
-pub fn card(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
+pub fn card(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
     let id = s.model.selection.selected?;
     if !s.model.panels.details_open {
         return None;
@@ -108,7 +108,7 @@ fn version_control(
     s: &Desktop,
     id: viz_client::protocol::ThreadId,
     density: Density,
-    t: &Theme,
+    t: &'static Theme,
     layer: &mut Vec<El>,
 ) -> Option<El> {
     let project = s.model.project()?;

@@ -25,7 +25,7 @@ const PLAN_COLLAPSE_CHARS: usize = 1_000;
 
 /// Renders a checklist or proposed Markdown [`PlanCard`].
 pub fn plan_card(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
-    let menu_el = plan_menu(s, plan, t, &mut Vec::new(), false);
+    let menu_el = plan_menu_trigger(s, plan, t);
 
     let subtitle = plan_header_subtitle(s, plan, t);
     let header = row()
@@ -46,6 +46,10 @@ pub fn plan_card(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
         .child(el().grow(1.0).min_w(0.0).a11y_hidden())
         .child(menu_el);
 
+    let collapsible = matches!(
+        &plan.content,
+        PlanBody::Markdown { text: source, .. } if should_collapse_plan(source)
+    );
     let body = match &plan.content {
         PlanBody::Items(steps) => checklist_body(steps, t),
         PlanBody::Markdown { text: source, .. } => markdown_body(s, &plan.key, source, t),
@@ -68,7 +72,12 @@ pub fn plan_card(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
         .child(header)
         .child(ui::rule(t))
         .child(body);
-    col().key(plan.key.clone()).w_full().py(S6).child(card)
+    let row_el = col().key(plan.key.clone()).w_full().py(S6).child(card);
+    if collapsible {
+        motion::fold_row(row_el)
+    } else {
+        row_el
+    }
 }
 
 /// Mounts the selected plan's menu in the window overlay layer.
@@ -82,14 +91,37 @@ pub fn mount_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             .chain(&s.model.transcript().acp_partial)
             .find(|item| item.key() == key)
     {
-        drop(plan_menu(s, plan, t, layer, true));
+        let copy_text = serialize_plan(&plan.content);
+        let copy_id = format!("copy-{}", plan.key);
+        let _ = Menu::new(plan_menu_key(&plan.key))
+            .placement(Placement::BottomEnd)
+            .min_width(164.0)
+            .open(true)
+            .on_close(|s: &mut Desktop| s.dispatch_local(Msg::Timeline(TimelineMsg::ClosePlanMenu)))
+            .item(MenuItem::new("Copy plan").icon(&ui::COPY).on_select_tx(
+                move |s: &mut Desktop, tx: &mut Tx| {
+                    s.dispatch(Msg::Timeline(TimelineMsg::ClosePlanMenu), tx);
+                    s.dispatch(
+                        Msg::Timeline(TimelineMsg::CopyWithFeedback {
+                            key: copy_id.clone(),
+                            text: copy_text.clone(),
+                        }),
+                        tx,
+                    );
+                },
+            ))
+            .build(&t.overlay, layer);
     }
 }
 
-fn plan_menu(s: &Desktop, plan: &PlanCard, t: &Theme, layer: &mut Vec<El>, mount: bool) -> El {
+fn plan_menu_key(plan_key: &str) -> String {
+    format!("{plan_key}-plan-menu")
+}
+
+fn plan_menu_trigger(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
     let menu_open = s.model.timeline.open_plan_menu.as_deref() == Some(plan.key.as_str());
     let toggle_key = plan.key.clone();
-    let menu_trigger = rune_kit::IconButton::new(&ui::MORE)
+    rune_kit::IconButton::new(&ui::MORE)
         .help("Plan actions")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
@@ -99,31 +131,8 @@ fn plan_menu(s: &Desktop, plan: &PlanCard, t: &Theme, layer: &mut Vec<El>, mount
             )));
         })
         .build(&t.k)
-        .key(format!("{}-more", plan.key));
-
-    let mut menu = Menu::new(format!("{}-plan-menu", plan.key))
-        .placement(Placement::BottomEnd)
-        .min_width(164.0)
-        .open(mount && menu_open)
-        .on_close(|s: &mut Desktop| s.dispatch_local(Msg::Timeline(TimelineMsg::ClosePlanMenu)))
-        .trigger(menu_trigger);
-    if mount && menu_open {
-        let copy_text = serialize_plan(&plan.content);
-        let copy_id = format!("copy-{}", plan.key);
-        menu = menu.item(MenuItem::new("Copy plan").icon(&ui::COPY).on_select_tx(
-            move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(Msg::Timeline(TimelineMsg::ClosePlanMenu), tx);
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::CopyWithFeedback {
-                        key: copy_id.clone(),
-                        text: copy_text.clone(),
-                    }),
-                    tx,
-                );
-            },
-        ));
-    }
-    menu.build(&t.overlay, layer).expanded(menu_open)
+        .key(format!("{}-trigger", plan_menu_key(&plan.key)))
+        .expanded(menu_open)
 }
 
 fn plan_header_subtitle(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
@@ -238,6 +247,7 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
     }
 
     let toggle_key = fold_key;
+    let anchor_key = key.to_owned();
     let footer = row()
         .key("plan-toggle")
         .w_full()
@@ -262,7 +272,7 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
                     Msg::Timeline(TimelineMsg::ToggleFold {
                         key: toggle_key.clone(),
                         default_open: false,
-                        anchor: None,
+                        anchor: Some(anchor_key.clone()),
                     }),
                     tx,
                 );

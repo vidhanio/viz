@@ -81,7 +81,11 @@ pub fn compaction_divider(s: &Desktop, notice: &CompactionNotice, t: &Theme) -> 
             ),
         );
     }
-    block
+    if has_summary {
+        motion::fold_row(block)
+    } else {
+        block
+    }
 }
 
 fn compaction_content(notice: &CompactionNotice, t: &Theme) -> (El, &'static str) {

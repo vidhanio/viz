@@ -51,12 +51,12 @@ pub fn task_result(s: &Desktop, result: &TaskResult, t: &Theme) -> El {
         );
     }
 
-    col()
-        .key(result.key.clone())
-        .w_full()
-        .py(S4)
-        .arrives_whole()
-        .child(card)
+    let row_el = col().key(result.key.clone()).w_full().py(S4).child(card);
+    if has_detail {
+        motion::fold_row(row_el)
+    } else {
+        row_el.arrives_whole()
+    }
 }
 
 fn task_result_heading(

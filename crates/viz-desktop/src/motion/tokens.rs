@@ -86,6 +86,3 @@ pub(super) const PANE_MAX_DURATION: f32 = 0.30;
 pub(super) const PANE_FADE_TAIL: f32 = 0.15;
 /// Content fade duration for panes under Reduce Motion (seconds).
 pub(super) const PANE_REDUCED_FADE: f32 = 0.12;
-
-/// Pointer travel in points before a press on a reorderable row becomes a drag.
-pub(super) const DRAG_SLOP: f32 = 4.0;

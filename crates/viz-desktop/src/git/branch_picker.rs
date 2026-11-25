@@ -1,5 +1,7 @@
 //! Paged checkout ref search and worktree base selection.
 
+use std::rc::Rc;
+
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::Placement;
 
@@ -13,7 +15,7 @@ use crate::{
 
 const ANCHOR: &str = "git-branch-trigger";
 
-pub fn view(s: &Desktop, t: &Theme, overlays: &mut Vec<El>) -> El {
+pub fn view(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> El {
     let git = &s.model.git;
     let current = git
         .status
@@ -45,9 +47,9 @@ pub fn view(s: &Desktop, t: &Theme, overlays: &mut Vec<El>) -> El {
     trigger
 }
 
-fn contents(s: &Desktop, current: Option<&str>, t: &Theme) -> El {
+fn contents(s: &Desktop, current: Option<&str>, t: &'static Theme) -> El {
     let git = &s.model.git;
-    let choices = choices(s, current);
+    let choices = Rc::new(choices(s, current));
     let active = git
         .branch_highlight
         .as_ref()
@@ -66,25 +68,21 @@ fn contents(s: &Desktop, current: Option<&str>, t: &Theme) -> El {
         })
         .build(&t.k)
         .key("git-branch-search");
-    let rows: Vec<_> = choices
-        .into_iter()
-        .map(|choice| {
-            let mut row = ui::list_row(&choice.key, &choice.title)
-                .density(ui::RowDensity::Compact)
-                .detail(choice.tag)
-                .highlighted(git.branch_highlight.as_ref() == Some(&choice.key))
-                .selected(choice.tag == "current")
-                .disabled(choice.disabled);
-            if choice.key == "create-git-branch" {
-                row = row.leading_icon(&ui::GIT_BRANCH_PLUS);
-            }
-            row.on_press_tx(move |s: &mut Desktop, tx| {
-                super::dispatch(s, choice.message.clone(), tx);
-            })
-            .build(t)
-        })
-        .collect();
-    let list = if rows.is_empty() {
+    let version = (
+        git.branches.as_ref().map(|page| {
+            (
+                page.branches.len(),
+                page.next,
+                page.default.as_deref(),
+                page.branches.first().map(|branch| branch.name.as_str()),
+                page.branches.last().map(|branch| branch.name.as_str()),
+            )
+        }),
+        git.query.as_str(),
+        current,
+        git.new_worktree,
+    );
+    let list = if choices.is_empty() {
         let label = if git.branches.is_some() {
             "No refs found"
         } else {
@@ -95,39 +93,7 @@ fn contents(s: &Desktop, current: Option<&str>, t: &Theme) -> El {
             .color(t.muted)
             .padding(S12)
     } else {
-        col()
-            .key("git-branch-scroll")
-            .w_full()
-            .max_h(224.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_fade(rune::ScrollFade::strength(crate::theme::S16).linear())
-            .scroll_anchor()
-            .child(
-                col()
-                    .key("git-branch-list")
-                    .w_full()
-                    .padding(ui::MENU_INSET)
-                    .gap(S2)
-                    .growth(rune::GrowthSpec::default())
-                    .virtualize(28.0)
-                    .on_visible_rows(|s: &mut Desktop, visible| {
-                        let Some(page) = &s.model.git.branches else {
-                            return false;
-                        };
-                        if s.model.git.popup != Some(Popup::Branch)
-                            || !s.model.connected()
-                            || page.next.is_none()
-                            || visible.end < page.branches.len().div_ceil(2)
-                        {
-                            return false;
-                        }
-                        s.dispatch_local(crate::update::Msg::Git(GitMsg::MoreBranches));
-                        true
-                    })
-                    .children(rows),
-            )
+        branch_list(choices, version, t)
     };
     let mut body = col()
         .w_full()
@@ -146,6 +112,70 @@ fn contents(s: &Desktop, current: Option<&str>, t: &Theme) -> El {
         );
     }
     body
+}
+
+fn branch_list(
+    choices: Rc<Vec<BranchChoice>>,
+    version: impl std::hash::Hash,
+    t: &'static Theme,
+) -> El {
+    let count = choices.len();
+    let keys = choices.clone();
+    col()
+        .key("git-branch-scroll")
+        .w_full()
+        .max_h(224.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_fade(rune::ScrollFade::strength(crate::theme::S16).linear())
+        .scroll_anchor()
+        .child(
+            col()
+                .key("git-branch-list")
+                .w_full()
+                .padding(ui::MENU_INSET)
+                .gap(S2)
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    28.0,
+                    move |_: &Desktop, i| keys[i].key.clone().into(),
+                    move |s: &Desktop, i| branch_row(s, &choices[i], t),
+                )
+                .virtual_rows_version(version)
+                .on_visible_rows(|s: &mut Desktop, visible| {
+                    let Some(page) = &s.model.git.branches else {
+                        return false;
+                    };
+                    if s.model.git.popup != Some(Popup::Branch)
+                        || !s.model.connected()
+                        || page.next.is_none()
+                        || visible.end < page.branches.len().div_ceil(2)
+                    {
+                        return false;
+                    }
+                    s.dispatch_local(crate::update::Msg::Git(GitMsg::MoreBranches));
+                    true
+                }),
+        )
+}
+
+fn branch_row(s: &Desktop, choice: &BranchChoice, t: &Theme) -> El {
+    let mut row = ui::list_row(&choice.key, &choice.title)
+        .density(ui::RowDensity::Compact)
+        .detail(choice.tag)
+        .highlighted(s.model.git.branch_highlight.as_ref() == Some(&choice.key))
+        .selected(choice.tag == "current")
+        .disabled(choice.disabled);
+    if choice.key == "create-git-branch" {
+        row = row.leading_icon(&ui::GIT_BRANCH_PLUS);
+    }
+    let msg = choice.message.clone();
+    row.on_press_tx(move |s: &mut Desktop, tx| {
+        super::dispatch(s, msg.clone(), tx);
+    })
+    .build(t)
 }
 
 struct BranchChoice {

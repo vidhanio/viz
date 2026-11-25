@@ -47,12 +47,9 @@ pub(super) fn primary_shelves(
             .gap(S2),
     );
 
-    let mut draft_slot =
-        motion::fold_container(col().key("shelf-draft-slot").w_full().clip_rounded(0.0));
     if let Some(preview) = &outline.draft {
-        draft_slot = draft_slot.child(motion::fold_row(draft::draft_card(s, preview, t)));
+        stack = stack.child(motion::fold_row(draft::draft_card(s, preview, t)));
     }
-    stack = stack.child(draft_slot);
 
     if !outline.pinned.is_empty() || dragging_to_empty_pinned {
         stack = stack.child(
@@ -101,13 +98,17 @@ pub(super) fn primary_shelves(
             t,
         ));
         if open {
-            let body = motion::fold_row(
-                motion::reflow_container(col().key("shelf-working-body").w_full().gap(S2))
-                    .children(outline.working.iter().map(|thread| {
-                        card::thread_card(s, outline, thread, Shelf::Working, None, t, layer)
-                    })),
-            );
-            stack = stack.child(body);
+            for thread in &outline.working {
+                stack = stack.child(motion::fold_row(card::thread_card(
+                    s,
+                    outline,
+                    thread,
+                    Shelf::Working,
+                    None,
+                    t,
+                    layer,
+                )));
+            }
         }
         if !outline.active.is_empty() {
             stack = stack.child(shelf_divider("working-divider", t));
@@ -145,13 +146,17 @@ pub(super) fn primary_shelves(
             t,
         ));
         if open {
-            let body = motion::fold_row(
-                motion::reflow_container(col().key("shelf-snoozed-body").w_full().gap(S2))
-                    .children(outline.snoozed.iter().map(|thread| {
-                        card::thread_card(s, outline, thread, Shelf::Snoozed, None, t, layer)
-                    })),
-            );
-            stack = stack.child(body);
+            for thread in &outline.snoozed {
+                stack = stack.child(motion::fold_row(card::thread_card(
+                    s,
+                    outline,
+                    thread,
+                    Shelf::Snoozed,
+                    None,
+                    t,
+                    layer,
+                )));
+            }
         }
     }
 
@@ -201,7 +206,10 @@ fn reorderable_shelf(
         DragShelf::Active => ("shelf-active-list", &outline.active),
     };
     let target = s.model.sidebar.drag.as_ref().and_then(|drag| drag.target);
-    motion::reflow_container(col().key(key).w_full().gap(S2))
+    col()
+        .key(key)
+        .w_full()
+        .gap(S2)
         .children(
             threads.iter().map(|thread| {
                 card::thread_card(s, outline, thread, shelf, Some(drag_shelf), t, layer)
