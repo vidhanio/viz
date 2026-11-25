@@ -39,6 +39,8 @@ pub enum ServerMsg {
         harnesses: Vec<Harness>,
         /// Initial project list sorted for display.
         projects: Vec<Project>,
+        /// Unsent drafts.
+        drafts: Vec<viz_client::protocol::Draft>,
         /// Initial thread list sorted for display.
         threads: Vec<ThreadSummary>,
         /// Initial delegated task list.
@@ -61,6 +63,8 @@ pub enum ServerMsg {
         rev: u64,
         /// Projects sorted for display.
         projects: Vec<Project>,
+        /// Unsent drafts.
+        drafts: Vec<viz_client::protocol::Draft>,
         /// Threads sorted for display.
         threads: Vec<ThreadSummary>,
         /// Delegated tasks tracked in this environment.
@@ -129,7 +133,7 @@ pub enum ServerMsg {
     /// Fresh harness catalog for a local draft finished loading.
     DraftHarnessesLoaded {
         /// Local draft sequence id.
-        draft: u64,
+        draft: viz_client::protocol::DraftId,
         /// `None` when offline; `Some(result)` when queried from the server.
         result: Option<Result<Vec<Harness>, String>>,
     },
@@ -147,14 +151,14 @@ pub enum ServerMsg {
     /// First send on a local draft created a real server thread.
     ThreadCreated {
         /// Local draft sequence id.
-        draft: u64,
+        draft: viz_client::protocol::DraftId,
         /// New server thread id.
         thread: ThreadId,
     },
     /// Launching a local draft failed; restore prompt and attachments.
     LaunchFailed {
         /// Local draft sequence id.
-        draft: u64,
+        draft: viz_client::protocol::DraftId,
         /// Submitted editor state.
         recovery: Box<crate::model::DraftData>,
         /// Toast title.

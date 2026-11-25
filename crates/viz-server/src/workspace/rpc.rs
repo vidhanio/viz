@@ -9,17 +9,17 @@ use std::{
 use viz_fs::{FsError, LineWindowSpec, RelPath, Root, sniff_mime};
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, CancelClone, ConfigureThread, CreateFolder,
-    CreateProject, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, ForkThread,
-    GitActionRequest, GitDiffRequest, GitHubAuth, GitHubChecks, GitHubCreatePull, GitHubLaunch,
-    GitHubPullPage, GitHubRepositories, GitHubSearch, GitStatusRequest, HarnessList,
-    HarnessOptions, HarnessOptionsResult, ImportSession, InitRepository, LaunchThread,
-    ListBranches, ListEntries, ListHarnessSessions, ListHarnesses, ListProjects, ListThreads,
-    ListWorktrees, MoveThread, ProjectList, ProjectResult, PromoteThread, ReadClone, ReadFile,
-    ReadProject, ReadThreadState, RemoveProject, RemoveQueuedInput, RemoveWorktree,
-    RestoreCheckpoint, ResumeThread, RetitleThread, SearchFiles, SearchHits, SearchThreads,
-    SendInput, SetProjectAccess, SetThreadAccess, StartClone, StatBlob, SteerQueuedInput,
-    StopThread, ThreadList, ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput,
-    UpdateThread, WaitThread,
+    CreateProject, DeleteDraft, DeleteThread, DraftList, Empty, FileBody, FileContent, FileList,
+    FileRoot, ForkThread, GitActionRequest, GitDiffRequest, GitHubAuth, GitHubChecks,
+    GitHubCreatePull, GitHubLaunch, GitHubPullPage, GitHubRepositories, GitHubSearch,
+    GitStatusRequest, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession,
+    InitRepository, LaunchThread, ListBranches, ListDrafts, ListEntries, ListHarnessSessions,
+    ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread, ProjectList,
+    ProjectResult, PromoteThread, ReadClone, ReadFile, ReadProject, ReadThreadState, RemoveProject,
+    RemoveQueuedInput, RemoveWorktree, RestoreCheckpoint, ResumeThread, RetitleThread, SaveDraft,
+    SearchFiles, SearchHits, SearchThreads, SendInput, SetProjectAccess, SetThreadAccess,
+    StartClone, StatBlob, SteerQueuedInput, StopThread, ThreadList, ThreadStateResult,
+    TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
 };
 
 use super::{Workspace, runs, store};
@@ -73,6 +73,19 @@ handlers! {
         }
         StatBlob, |workspace, StatBlob { thread, id }| {
             workspace.stat_blob(thread, &id).await
+        }
+        ListDrafts, |workspace, _| {
+            let rev = workspace.revision();
+            let drafts = workspace.list_drafts().await?;
+            Ok(DraftList { rev, drafts })
+        }
+        SaveDraft, |workspace, SaveDraft { draft }| {
+            workspace.save_draft(draft).await?;
+            Ok(Empty {})
+        }
+        DeleteDraft, |workspace, DeleteDraft { draft }| {
+            workspace.delete_draft(draft).await?;
+            Ok(Empty {})
         }
         ListProjects, |workspace, _| {
             let rev = workspace.revision();

@@ -81,8 +81,10 @@ pub struct EnvState {
     pub harnesses: Vec<Harness>,
     /// Delegated tasks tracked in this environment.
     pub tasks: Vec<Task>,
-    /// Saved unsent composer drafts keyed by thread id.
+    /// Waiting composer drafts keyed by thread id.
     pub drafts: BTreeMap<ThreadId, DraftData>,
+    /// Waiting drafts of threads not yet launched.
+    pub launch_drafts: Vec<super::LaunchDraft>,
     /// Per-thread disclosure overrides (`true` = open, `false` = closed).
     pub folds: BTreeMap<ThreadId, HashMap<String, bool>>,
     /// Sent prompt recall history keyed by thread id.
@@ -91,8 +93,8 @@ pub struct EnvState {
 
 impl EnvState {
     /// Clears server-synchronized data when resetting or switching environments
-    /// while preserving client-owned drafts, fold overrides, and prompt
-    /// history.
+    /// while preserving drafts (until the server's list replaces them), fold
+    /// overrides, and prompt history.
     pub fn clear_server_data(&mut self) {
         self.rev = 0;
         self.projects.clear();

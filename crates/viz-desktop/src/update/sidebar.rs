@@ -2,12 +2,12 @@
 //! combobox, hover cards, inline rename, and routing into
 //! [`super::sidebar_triage`].
 
-use viz_client::protocol::{ThreadId, TriageAction, WorktreeTarget};
+use viz_client::protocol::{DraftId, ThreadId, TriageAction, WorktreeTarget};
 
 pub(super) use super::sidebar_triage::open_edit;
 use super::{
     NavKey,
-    selection::{clear_selection, prepare_draft, select_thread},
+    selection::{prepare_draft, select_thread},
     sidebar_triage::{
         apply_triage, commit_inline_rename, handle_filter_key, start_filtered_draft,
         start_inline_rename, submit_edit,
@@ -43,8 +43,10 @@ pub enum SidebarMsg {
         /// Optional branch name to base a new worktree on when non-default.
         branch: Option<String>,
     },
-    /// Discard the active unsent draft thread.
-    DiscardDraft,
+    /// Reopen a waiting unlaunched thread's draft.
+    OpenDraft(DraftId),
+    /// Discard an unlaunched thread's draft, open or waiting.
+    DiscardDraft(DraftId),
     /// Open or close the Project Filter Combobox.
     ToggleProjectFilter,
     /// Close the Project Filter Combobox.
@@ -187,7 +189,7 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
                 .as_deref()
                 .and_then(|path| model.cache().project(path))
                 .cloned();
-            let mut draft = NewThread::new(model.selection.next_draft, resolved.as_ref());
+            let mut draft = NewThread::new(resolved.as_ref());
             if let (Some(project), Some(branch)) = (&resolved, branch)
                 && project.git
                 && project.branch.as_deref() != Some(branch.as_str())
@@ -199,11 +201,8 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
             }
             prepare_draft(model, draft, &mut effects);
         }
-        SidebarMsg::DiscardDraft => {
-            if model.selection.new_thread.take().is_some() {
-                clear_selection(model, &mut effects);
-            }
-        }
+        SidebarMsg::OpenDraft(draft) => super::drafts::open(model, draft, &mut effects),
+        SidebarMsg::DiscardDraft(draft) => super::drafts::discard(model, draft, &mut effects),
         SidebarMsg::ToggleProjectFilter => {
             if model.sidebar.filter_open {
                 close_project_filter(model, &mut effects);

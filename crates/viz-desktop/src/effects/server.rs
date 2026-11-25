@@ -2,15 +2,16 @@
 //! watches the selected thread, and feeds typed [`crate::update::ServerMsg`]
 //! events back into the UI.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use rune::AppHandle;
 use tokio::{sync::mpsc, task::JoinSet};
 use viz_client::{
     Client, Connection, ContentClient, Endpoint, Error,
     protocol::{
-        CancelTask, ClientInfo, ClientKind, ConfigureThread, DeleteThread, ListEnvironments,
-        ListTasks, MoveThread, Notification, ThreadId,
+        CancelTask, ClientInfo, ClientKind, ConfigureThread, DeleteDraft, DeleteThread, Draft,
+        DraftId, ListDrafts, ListEnvironments, ListTasks, MoveThread, Notification, SaveDraft,
+        ThreadId,
     },
 };
 
@@ -245,6 +246,47 @@ pub(super) enum BackgroundReply {
 }
 
 /// Active WebSocket session state owned by the connection task.
+/// Draft saves waiting to go out: edits collect per draft and leave at most
+/// every [`DraftOutbox::INTERVAL`], so typing costs one request per interval.
+#[derive(Default)]
+struct DraftOutbox {
+    pending: HashMap<DraftId, Draft>,
+    due: Option<tokio::time::Instant>,
+}
+
+impl DraftOutbox {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
+
+    fn is_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    async fn due(&self) {
+        if let Some(due) = self.due {
+            tokio::time::sleep_until(due).await;
+        }
+    }
+
+    fn save(&mut self, draft: Draft) {
+        self.pending.insert(draft.id, draft);
+        self.due
+            .get_or_insert_with(|| tokio::time::Instant::now() + Self::INTERVAL);
+    }
+
+    async fn delete(&mut self, client: &Client, draft: DraftId) -> viz_client::Result<()> {
+        self.pending.remove(&draft);
+        client.request(&DeleteDraft { draft }).await.map(drop)
+    }
+
+    async fn flush(&mut self, client: &Client) -> viz_client::Result<()> {
+        self.due = None;
+        for (_, draft) in self.pending.drain() {
+            client.request(&SaveDraft { draft }).await?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Session<'a> {
     pub(super) id: SessionId,
     pub(super) ui: &'a AppHandle<Desktop>,
@@ -275,6 +317,7 @@ impl Session<'_> {
             viz_client::protocol::OptionValue,
         )> = std::collections::VecDeque::new();
         let mut configuring = false;
+        let mut drafts = DraftOutbox::default();
         loop {
             if !configuring && let Some((thread, option, value)) = configs.pop_front() {
                 configuring = true;
@@ -291,6 +334,9 @@ impl Session<'_> {
                 });
             }
             let result = tokio::select! {
+                () = drafts.due(), if drafts.is_pending() => {
+                    drafts.flush(&self.client).await
+                }
                 notification = notifications.recv() => match notification {
                     Some(notification) => self.on_notification(notification).await,
                     None => Err(Error::Closed),
@@ -324,8 +370,14 @@ impl Session<'_> {
                 },
                 command = commands.recv() => match command {
                     Some(ServerEffect::Environment { environment, thread }) => {
+                        let _ = drafts.flush(&self.client).await;
                         return Ended::Environment { target: environment, thread };
                     }
+                    Some(ServerEffect::SaveDraft(draft)) => {
+                        drafts.save(draft);
+                        Ok(())
+                    }
+                    Some(ServerEffect::DeleteDraft(draft)) => drafts.delete(&self.client, draft).await,
                     Some(ServerEffect::Git { request: git::Request::Watch(next), .. }) => self.watch_git(next).await,
                     Some(ServerEffect::Git { thread, serial, request }) => {
                         if self.watched == Some(thread) {
@@ -343,7 +395,10 @@ impl Session<'_> {
                         Ok(())
                     }
                     Some(command) => self.on_command(command, selected).await,
-                    None => return Ended::Quit,
+                    None => {
+                        let _ = drafts.flush(&self.client).await;
+                        return Ended::Quit;
+                    }
                 },
             };
             match result {
@@ -398,14 +453,19 @@ impl Session<'_> {
     ) -> viz_client::Result<()> {
         let list_tasks = ListTasks::default();
         let list_envs = ListEnvironments {};
-        let (thread_list, project_list, task_list, harnesses, environments) = tokio::try_join!(
+        let (thread_list, project_list, draft_list, task_list, harnesses, environments) = tokio::try_join!(
             self.client.list_threads_snapshot(),
             self.client.list_projects_snapshot(),
+            self.client.request(&ListDrafts {}),
             self.client.request(&list_tasks),
             self.client.list_harnesses(),
             self.client.request(&list_envs),
         )?;
-        let rev = thread_list.rev.min(project_list.rev).min(task_list.rev);
+        let rev = thread_list
+            .rev
+            .min(project_list.rev)
+            .min(draft_list.rev)
+            .min(task_list.rev);
         self.workspace_rev = rev;
         let mut projects = project_list.projects;
         projects.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
@@ -429,6 +489,7 @@ impl Session<'_> {
                 environments: environments.environments,
                 harnesses,
                 projects,
+                drafts: draft_list.drafts,
                 threads: thread_list.threads,
                 tasks: task_list.tasks,
                 watched: *selected,
@@ -557,6 +618,9 @@ impl Session<'_> {
                 let client = self.client.clone();
                 self.spawn_done(async move { client.stop_thread(id).await });
                 Ok(())
+            }
+            ServerEffect::SaveDraft(_) | ServerEffect::DeleteDraft(_) => {
+                unreachable!("the session loop sends drafts")
             }
             ServerEffect::Resume(thread) => {
                 let client = self.client.clone();

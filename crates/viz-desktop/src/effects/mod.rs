@@ -283,7 +283,7 @@ pub enum ServerEffect {
     /// Launch a new thread from a fresh draft and send its first prompt.
     Create {
         /// Local draft sequence id.
-        draft: u64,
+        draft: viz_client::protocol::DraftId,
         /// Launch parameters.
         params: Box<LaunchThread>,
         /// Submitted composer state retained until the RPC settles.
@@ -297,7 +297,7 @@ pub enum ServerEffect {
         model: String,
     },
     /// Refresh harness choices for a fresh draft.
-    LoadDraft(u64),
+    LoadDraft(viz_client::protocol::DraftId),
     /// Refresh the harness catalog in the background (model picker open).
     Harnesses,
     /// Choose a thread's access mode; `None` returns it to the project default.
@@ -355,6 +355,10 @@ pub enum ServerEffect {
     Abort(ThreadId),
     /// Ask the agent to continue where its last turn stopped.
     Resume(ThreadId),
+    /// Keep a draft on the server; saves are throttled per draft.
+    SaveDraft(viz_client::protocol::Draft),
+    /// Discard a draft's server copy.
+    DeleteDraft(viz_client::protocol::DraftId),
     /// Update a project pin.
     Project {
         /// Optional optimistic mutation id.

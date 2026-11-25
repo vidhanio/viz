@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use viz_client::protocol::{
-    AccessMode, EntryId, Environment, Harness, OptionValue, Project, ThreadId, ThreadSummary,
-    WorktreeTarget,
+    AccessMode, DraftId, EntryId, Environment, Harness, OptionValue, Project, ThreadId,
+    ThreadSummary, WorktreeTarget,
 };
 
 use super::{
@@ -231,8 +231,8 @@ impl ConnectionState {
 /// A local draft thread whose ACP session opens on its first send.
 #[derive(Debug, Clone)]
 pub struct NewThread {
-    /// Local monotonic draft id.
-    pub id: u64,
+    /// The draft's id, shared with its server copy.
+    pub id: DraftId,
     /// Chosen project path, if any.
     pub project: Option<String>,
     /// Which checkout of a Git project to run in; `None` is the project's own.
@@ -254,9 +254,9 @@ pub struct NewThread {
 impl NewThread {
     /// Starts a new local draft targeting `project`, if any.
     #[must_use]
-    pub fn new(id: u64, project: Option<&Project>) -> Self {
+    pub fn new(project: Option<&Project>) -> Self {
         Self {
-            id,
+            id: DraftId::new(),
             project: project.map(|project| project.path.clone()),
             worktree: None,
             remote_base: false,
@@ -295,8 +295,6 @@ pub struct SelectionState {
     pub new_thread: Option<NewThread>,
     /// How the most recent thread change moves the main pane and title.
     pub switch: PaneSwitch,
-    /// Next local draft sequence id.
-    pub next_draft: u64,
     /// Threads left by navigating, newest last, for back navigation.
     pub back: Vec<ThreadId>,
     /// Threads popped by going back, newest last, for forward navigation.

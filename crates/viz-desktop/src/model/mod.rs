@@ -10,6 +10,7 @@ pub mod chord;
 pub mod completion;
 mod completion_match;
 pub mod composer_state;
+pub mod drafts;
 pub mod filter;
 pub mod git;
 pub mod home;
@@ -54,6 +55,7 @@ pub use self::{
         DraftAttachment, DraftCursor, DraftData, PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT,
         PaletteChoice, PaletteCommand, PaletteSearch, PaletteState,
     },
+    drafts::LaunchDraft,
     home::{HomeProjectOption, draft_branch_options, home_project_options},
     model_list::{ListEmpty, ListItem, ModelRow, PickerList, picker_list},
     model_menu::{
@@ -497,51 +499,17 @@ impl Model {
         self.composer
             .favorite_models
             .clone_from(&prefs.favorite_models);
-        for (env, threads) in &prefs.drafts {
-            let env_map = &mut self.envs.entry(env.clone()).or_default().drafts;
-            for (thread_key, text) in threads {
-                if let Ok(id) = thread_key.parse::<ThreadId>()
-                    && !text.is_empty()
-                {
-                    env_map.entry(id).or_insert_with(|| DraftData {
-                        text: text.clone(),
-                        ..DraftData::default()
-                    });
-                }
-            }
-        }
     }
 
     /// Projects persistable client preferences from the current model state.
     #[must_use]
     pub fn to_prefs(&self) -> Prefs {
-        let mut drafts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        for (env, state) in &self.envs {
-            let mut env_drafts = BTreeMap::new();
-            for (id, draft) in &state.drafts {
-                if !draft.text.is_empty() {
-                    env_drafts.insert(id.to_string(), draft.text.clone());
-                }
-            }
-            if !env_drafts.is_empty() {
-                drafts.insert(env.clone(), env_drafts);
-            }
-        }
-        if let Some(id) = self.selection.selected
-            && !self.composer.draft.text.is_empty()
-        {
-            drafts
-                .entry(self.active_env_key().to_owned())
-                .or_default()
-                .insert(id.to_string(), self.composer.draft.text.clone());
-        }
         Prefs {
             version: prefs::PREFS_VERSION,
             sidebar_width: Some(self.panels.sidebar.width),
             sidebar_open: Some(self.panels.sidebar.open),
             collapsed_shelves: self.sidebar.collapsed_shelves.clone(),
             favorite_models: self.composer.favorite_models.clone(),
-            drafts,
             window: None,
         }
     }

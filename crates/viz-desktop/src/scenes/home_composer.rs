@@ -97,7 +97,7 @@ pub(super) fn home_no_project(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     seed_home_harnesses(s);
     s.model.selection.selected = None;
-    s.model.selection.new_thread = Some(NewThread::new(1, None));
+    s.model.selection.new_thread = Some(NewThread::new(None));
     s.model.composer.draft_focused = false;
     s.sync_widgets_from_model();
 }
@@ -141,7 +141,7 @@ pub(super) fn home_project(s: &mut Desktop) {
         },
     ];
     let project = s.model.cache().project("/work/workbench").cloned();
-    let mut draft = NewThread::new(2, project.as_ref());
+    let mut draft = NewThread::new(project.as_ref());
     draft.worktree = Some(WorktreeTarget::New {
         base: Some("main".into()),
         branch: None,

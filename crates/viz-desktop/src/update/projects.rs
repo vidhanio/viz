@@ -427,11 +427,7 @@ fn open_project(model: &mut Model, project: &Project, effects: &mut Vec<Effect>)
     if let Some(thread) = thread {
         select_thread(model, thread, effects);
     } else {
-        prepare_draft(
-            model,
-            NewThread::new(model.selection.next_draft, Some(project)),
-            effects,
-        );
+        prepare_draft(model, NewThread::new(Some(project)), effects);
     }
 }
 

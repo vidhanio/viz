@@ -26,7 +26,7 @@ pub(super) fn start_filtered_draft(model: &mut Model, effects: &mut Vec<Effect>)
         ProjectFilter::NoProject => None,
         ProjectFilter::All => model.project().cloned(),
     };
-    let draft = NewThread::new(model.selection.next_draft, seeded.as_ref());
+    let draft = NewThread::new(seeded.as_ref());
     prepare_draft(model, draft, effects);
 }
 

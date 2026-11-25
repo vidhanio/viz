@@ -334,6 +334,7 @@ struct EventBatch {
     resync: bool,
     threads: HashMap<ThreadId, bool>,
     projects: HashMap<String, bool>,
+    drafts: HashMap<viz_protocol::DraftId, bool>,
     tasks: HashMap<TaskId, bool>,
 }
 
@@ -367,6 +368,12 @@ impl EventBatch {
                     }
                     EntityChange::ProjectRemoved(path) => {
                         self.projects.insert(path, false);
+                    }
+                    EntityChange::DraftUpsert(id) => {
+                        self.drafts.insert(id, true);
+                    }
+                    EntityChange::DraftRemoved(id) => {
+                        self.drafts.insert(id, false);
                     }
                     EntityChange::TaskUpsert(id) => {
                         self.tasks.insert(id, true);
@@ -482,6 +489,17 @@ async fn resolve_entity_changes(
             changes.push(WorkspaceChange::ProjectRemoved {
                 project: path.clone(),
             });
+        }
+    }
+    for (&draft, &present) in &batch.drafts {
+        match present.then_some(draft) {
+            Some(draft) => match server.workspace.read_draft(draft).await? {
+                Some(saved) => changes.push(WorkspaceChange::DraftUpsert {
+                    draft: Box::new(saved),
+                }),
+                None => changes.push(WorkspaceChange::DraftRemoved { draft }),
+            },
+            None => changes.push(WorkspaceChange::DraftRemoved { draft }),
         }
     }
     for (&thread, &present) in &batch.threads {

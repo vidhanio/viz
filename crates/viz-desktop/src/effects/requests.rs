@@ -47,7 +47,7 @@ impl Session<'_> {
 
     pub(super) fn launch(
         &mut self,
-        draft: u64,
+        draft: viz_client::protocol::DraftId,
         mut params: LaunchThread,
         mut recovery: Box<crate::model::DraftData>,
     ) {
@@ -125,7 +125,7 @@ impl Session<'_> {
         });
     }
 
-    pub(super) fn load_draft(&mut self, draft: u64) {
+    pub(super) fn load_draft(&mut self, draft: viz_client::protocol::DraftId) {
         let client = self.client.clone();
         self.spawn_msg(async move {
             let result = client
@@ -378,12 +378,17 @@ impl Session<'_> {
 
     pub(super) async fn refresh_list(&mut self) -> Result<()> {
         let list_tasks = ListTasks::default();
-        let (thread_list, project_list, task_list) = tokio::try_join!(
+        let (thread_list, project_list, draft_list, task_list) = tokio::try_join!(
             self.client.list_threads_snapshot(),
             self.client.list_projects_snapshot(),
+            self.client.request(&viz_client::protocol::ListDrafts {}),
             self.client.request(&list_tasks),
         )?;
-        let rev = thread_list.rev.min(project_list.rev).min(task_list.rev);
+        let rev = thread_list
+            .rev
+            .min(project_list.rev)
+            .min(draft_list.rev)
+            .min(task_list.rev);
         self.workspace_rev = rev;
         let mut projects = project_list.projects;
         projects.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
@@ -391,6 +396,7 @@ impl Session<'_> {
             environment: self.environment.to_string(),
             rev,
             projects,
+            drafts: draft_list.drafts,
             threads: thread_list.threads,
             tasks: task_list.tasks,
         });

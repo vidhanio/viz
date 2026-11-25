@@ -4,9 +4,9 @@
 //! Server-shared state (pins, order, settle, snooze, project settings, unread)
 //! lives in the viz server database. This schema holds only client-local UI
 //! preferences: panel widths, sidebar open state, collapsed shelves, favorite
-//! models, window geometry, and unsent drafts.
+//! models, and window geometry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
@@ -44,8 +44,6 @@ pub struct Prefs {
     pub collapsed_shelves: BTreeSet<String>,
     /// User-starred model identifiers (`harness/model` or model id).
     pub favorite_models: Vec<String>,
-    /// Unsent draft text keyed by environment id then thread id string.
-    pub drafts: BTreeMap<String, BTreeMap<String, String>>,
     /// Last recorded window size.
     pub window: Option<WindowGeometry>,
 }
@@ -58,7 +56,6 @@ impl Default for Prefs {
             sidebar_open: None,
             collapsed_shelves: default_collapsed_shelves(),
             favorite_models: Vec::new(),
-            drafts: BTreeMap::new(),
             window: None,
         }
     }
@@ -91,7 +88,6 @@ impl Prefs {
                     .collect()
             });
         let favorite_models = string_vec(&root, "favoriteModels");
-        let drafts = parse_drafts(&root);
         let window = parse_window(&root);
         Self {
             version,
@@ -99,7 +95,6 @@ impl Prefs {
             sidebar_open,
             collapsed_shelves,
             favorite_models,
-            drafts,
             window,
         }
     }
@@ -121,9 +116,6 @@ impl Prefs {
         root.insert("collapsedShelves".into(), json!(collapsed_shelves));
         if !self.favorite_models.is_empty() {
             root.insert("favoriteModels".into(), json!(&self.favorite_models));
-        }
-        if !self.drafts.is_empty() {
-            root.insert("drafts".into(), json!(&self.drafts));
         }
         if let Some(window) = self.window.filter(|w| {
             w.width.is_finite() && w.height.is_finite() && w.width > 0.0 && w.height > 0.0
@@ -159,28 +151,6 @@ fn string_vec(root: &Map<String, Value>, key: &str) -> Vec<String> {
     {
         if seen.insert(item) {
             out.push(item.to_owned());
-        }
-    }
-    out
-}
-
-fn parse_drafts(root: &Map<String, Value>) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    let Some(Value::Object(envs)) = root.get("drafts") else {
-        return out;
-    };
-    for (env, value) in envs {
-        let Some(threads) = value.as_object() else {
-            continue;
-        };
-        let mut env_drafts = BTreeMap::new();
-        for (thread, text) in threads {
-            if let Some(text) = text.as_str().filter(|text| !text.is_empty()) {
-                env_drafts.insert(thread.clone(), text.to_owned());
-            }
-        }
-        if !env_drafts.is_empty() {
-            out.insert(env.clone(), env_drafts);
         }
     }
     out

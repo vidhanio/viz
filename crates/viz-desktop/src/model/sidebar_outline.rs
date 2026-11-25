@@ -7,11 +7,11 @@ use std::{
 };
 
 use viz_client::protocol::{
-    Attention, Project, Shelf, Standing, ThreadId, ThreadSummary, WorktreeTarget,
+    Attention, DraftId, Project, Shelf, Standing, ThreadId, ThreadSummary, WorktreeTarget,
 };
 
 use super::{
-    Model,
+    Model, NewThread,
     cache::EnvState,
     filter::FuzzyRanker,
     sidebar::{ProjectFilter, effective_shelf},
@@ -21,8 +21,10 @@ use super::{
 /// Preview card metadata for the active unsent draft thread at top of sidebar.
 #[derive(Debug, Clone)]
 pub struct DraftPreview<'a> {
-    /// Local draft sequence id.
-    pub id: u64,
+    /// The draft's id.
+    pub id: DraftId,
+    /// Whether it is open in the composer.
+    pub open: bool,
     /// Assigned project, if any.
     pub project: Option<&'a Project>,
     /// First non-empty line of the unsent prompt, or `"New thread"`.
@@ -84,8 +86,8 @@ impl ProjectFilterOption<'_> {
 pub struct SidebarOutline<'a> {
     /// Currently selected thread id (parent or delegated child).
     pub open: Option<ThreadId>,
-    /// Active unsent draft thread shown at the top of the list, if any.
-    pub draft: Option<DraftPreview<'a>>,
+    /// Unlaunched threads' drafts at the top of the list, newest first.
+    pub drafts: Vec<DraftPreview<'a>>,
     /// Running, waiting-on-children, or attention-awaiting top-level threads.
     pub working: Vec<&'a ThreadSummary>,
     /// Main unsettled triage queue, most recently used first.
@@ -112,7 +114,7 @@ impl<'a> SidebarOutline<'a> {
 
         let mut outline = Self {
             open: model.selection.selected,
-            draft: derive_draft(model, text, filter, &known_projects),
+            drafts: derive_drafts(model, text, filter, &known_projects),
             working: Vec::new(),
             active: Vec::new(),
             snoozed: Vec::new(),
@@ -151,30 +153,58 @@ impl<'a> SidebarOutline<'a> {
     /// Whether all primary shelves above Settled are empty.
     #[must_use]
     pub const fn primary_empty(&self) -> bool {
-        self.draft.is_none()
+        self.drafts.is_empty()
             && self.working.is_empty()
             && self.active.is_empty()
             && self.snoozed.is_empty()
     }
 }
 
-fn derive_draft<'a>(
+fn derive_drafts<'a>(
     model: &'a Model,
     text: &str,
     filter: &ProjectFilter,
     known_projects: &HashSet<&str>,
-) -> Option<DraftPreview<'a>> {
+) -> Vec<DraftPreview<'a>> {
+    let open = model
+        .selection
+        .new_thread
+        .as_ref()
+        .map(|thread| (thread, text, model.composer.draft.attachments.len(), true));
+    let waiting = model.cache().launch_drafts.iter().map(|waiting| {
+        (
+            &waiting.thread,
+            waiting.draft.text.as_str(),
+            waiting.draft.attachments.len(),
+            false,
+        )
+    });
+    let mut drafts: Vec<_> = open
+        .into_iter()
+        .chain(waiting)
+        .filter(|(thread, ..)| filter.accepts(thread.project.as_deref(), known_projects))
+        .map(|(thread, text, attachments, open)| {
+            draft_preview(model, thread, text, attachments, open)
+        })
+        .collect();
+    drafts.sort_by_key(|draft| Reverse(draft.id));
+    drafts
+}
+
+fn draft_preview<'a>(
+    model: &'a Model,
+    new_thread: &NewThread,
+    text: &str,
+    attachments: usize,
+    open: bool,
+) -> DraftPreview<'a> {
     let cache = model.cache();
-    let new_thread = model.selection.new_thread.as_ref()?;
-    if !filter.accepts(new_thread.project.as_deref(), known_projects) {
-        return None;
-    }
     let project = new_thread
         .project
         .as_deref()
         .and_then(|path| cache.project(path));
     let title = first_non_empty_line(text).map_or_else(
-        || match model.composer.draft.attachments.len() {
+        || match attachments {
             0 => "New thread".to_owned(),
             1 => "1 attachment".to_owned(),
             files => format!("{files} attachments"),
@@ -196,14 +226,15 @@ fn derive_draft<'a>(
         Some(WorktreeTarget::Local) | None => project.and_then(|p| p.branch.clone()),
     };
     let harness = new_thread.active_harness(model.harnesses());
-    Some(DraftPreview {
+    DraftPreview {
         id: new_thread.id,
+        open,
         project,
         title,
         branch,
         harness_id: harness.map(|h| h.id.as_str()),
         harness_name: harness.map(|h| h.name.as_str()),
-    })
+    }
 }
 
 fn sort_shelves(outline: &mut SidebarOutline<'_>) {

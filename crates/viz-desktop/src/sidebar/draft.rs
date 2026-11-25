@@ -1,4 +1,4 @@
-//! Active draft thread card and empty/loading primary shelf states.
+//! Unlaunched thread draft cards and empty/loading primary shelf states.
 
 use rune::{Align, El, col, icon, row, text};
 use rune_kit::IconButtonVariant;
@@ -11,12 +11,13 @@ use crate::{
     update::{Msg, SidebarMsg},
 };
 
-/// Dashed-border card at the top of the triage shelves representing an active
-/// unsent new-thread draft.
+/// Dashed-border card at the top of the triage shelves for an unlaunched
+/// thread's draft: filled while open in the composer, pressable otherwise.
 pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview<'_>, t: &Theme) -> El {
     let project_name = draft.project.map_or("No project", |p| p.name.as_str());
+    let id = draft.id;
     let mut card = col()
-        .key(format!("draft-{}", draft.id))
+        .key(format!("draft-{id}"))
         .role("treeitem")
         .label(format!("Draft: {}", draft.title))
         .w_full()
@@ -24,9 +25,14 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview<'_>, t: &Theme) -> El
         .py(S8)
         .gap(3.0)
         .radius(RADIUS_CARD)
-        .fill(t.selected)
+        .fill(if draft.open {
+            t.selected
+        } else {
+            rune::Color::TRANSPARENT
+        })
         .border(HAIRLINE, t.border_dashed)
         .border_dash(4.0, 3.0)
+        .hover_group()
         .child(
             row()
                 .w_full()
@@ -48,8 +54,8 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview<'_>, t: &Theme) -> El
                         .help("Discard draft")
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(Size::Tiny.kit())
-                        .on_press_tx(|s: &mut Desktop, tx| {
-                            s.dispatch(Msg::Sidebar(SidebarMsg::DiscardDraft), tx);
+                        .on_press_tx(move |s: &mut Desktop, tx| {
+                            s.dispatch(Msg::Sidebar(SidebarMsg::DiscardDraft(id)), tx);
                         })
                         .build(&t.k)
                         .key("discard-draft"),
@@ -92,6 +98,16 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview<'_>, t: &Theme) -> El
             meta = meta.child(icon(ui::harness_icon(id), ICON_MD).color(t.text).help(name));
         }
         card = card.child(meta);
+    }
+    if !draft.open {
+        card = card
+            .hover(t.hover_wash)
+            .press(t.pressed_wash)
+            .focusable(true)
+            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+            .on_press_tx(move |s: &mut Desktop, tx| {
+                s.dispatch(Msg::Sidebar(SidebarMsg::OpenDraft(id)), tx);
+            });
     }
     card
 }

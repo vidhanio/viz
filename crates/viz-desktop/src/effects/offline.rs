@@ -180,7 +180,9 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
         | ServerEffect::LoadCheckouts(_)
         | ServerEffect::HarnessOptions { .. }
         | ServerEffect::Harnesses
-        | ServerEffect::Git { .. } => Offline::Ignore,
+        | ServerEffect::Git { .. }
+        | ServerEffect::SaveDraft(_)
+        | ServerEffect::DeleteDraft(_) => Offline::Ignore,
         ServerEffect::CancelTask(_)
         | ServerEffect::Access { .. }
         | ServerEffect::Configure { .. }

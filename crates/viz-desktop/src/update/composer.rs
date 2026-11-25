@@ -154,8 +154,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
                 && model.connected()
                 && !model.composer.draft.text.is_empty()
             {
-                let draft = NewThread::new(model.selection.next_draft, None);
-                model.selection.next_draft += 1;
+                let draft = NewThread::new(None);
                 model.selection.new_thread = Some(draft);
             }
         }
@@ -190,8 +189,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
                 && model.selection.new_thread.is_none()
                 && model.connected()
             {
-                let draft = NewThread::new(model.selection.next_draft, None);
-                model.selection.next_draft += 1;
+                let draft = NewThread::new(None);
                 model.selection.new_thread = Some(draft);
             }
             model.composer.drag_over = false;

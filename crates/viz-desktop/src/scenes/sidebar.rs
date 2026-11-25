@@ -31,7 +31,7 @@ pub(super) fn triage(s: &mut Desktop) {
         [40, 38, 34, 29].map(ThreadId::from_u128).contains(&t.id)
             || t.id >= ThreadId::from_u128(100)
     });
-    let mut draft = NewThread::new(1, s.model.cache().project("/work/workbench"));
+    let mut draft = NewThread::new(s.model.cache().project("/work/workbench"));
     draft.worktree = Some(WorktreeTarget::New {
         base: Some("main".into()),
         branch: Some("viz/sidebar-polish".into()),

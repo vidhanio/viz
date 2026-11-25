@@ -22,7 +22,7 @@ use crate::{
 
 pub(super) fn new_agent(s: &mut Desktop) {
     seed_workspace(&mut s.model);
-    let draft = NewThread::new(0, s.model.project());
+    let draft = NewThread::new(s.model.project());
     s.model.selection.selected = None;
     s.model.selection.new_thread = Some(draft);
     s.model.cache_mut().harnesses = vec![

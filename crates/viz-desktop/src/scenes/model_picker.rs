@@ -276,7 +276,7 @@ fn on_thread(s: &mut Desktop) {
 fn on_draft(s: &mut Desktop, harness: &str) {
     seed_workspace(&mut s.model);
     s.model.cache_mut().harnesses = harnesses();
-    let mut draft = NewThread::new(0, s.model.project());
+    let mut draft = NewThread::new(s.model.project());
     draft.harness = Some(harness.into());
     s.model.selection.selected = None;
     s.model.selection.new_thread = Some(draft);

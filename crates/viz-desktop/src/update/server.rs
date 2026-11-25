@@ -45,6 +45,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             environments,
             harnesses,
             projects,
+            drafts,
             threads,
             tasks,
             watched,
@@ -72,6 +73,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 }
             }
             apply_workspace_sync(model, rev, projects, threads, tasks, &mut effects);
+            restore_drafts(model, drafts, &mut effects);
         }
         ServerMsg::RequestAnswered { request, result } => {
             return super::requests::update(
@@ -83,11 +85,13 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             environment,
             rev,
             projects,
+            drafts,
             threads,
             tasks,
         } if is_active_env(model, &environment) => {
             model.connection.environment.get_or_insert(environment);
             apply_workspace_sync(model, rev, projects, threads, tasks, &mut effects);
+            restore_drafts(model, drafts, &mut effects);
         }
         ServerMsg::WorkspaceDelta {
             environment,
@@ -548,5 +552,20 @@ fn retain_model_effort(target: &mut [ConfigOption], source: &[ConfigOption]) {
                 choice.thinking.clone_from(&prior.thinking);
             }
         }
+    }
+}
+
+fn restore_drafts(
+    model: &mut Model,
+    drafts: Vec<viz_client::protocol::Draft>,
+    effects: &mut Vec<Effect>,
+) {
+    if model.set_drafts(drafts) {
+        effects.push(Effect::SyncEdit(
+            crate::effects::EditSync::ReplaceDraftWithPills {
+                text: model.composer.draft.text.clone(),
+                pills: model.composer.draft.pills.clone(),
+            },
+        ));
     }
 }

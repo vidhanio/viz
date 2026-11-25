@@ -61,8 +61,7 @@ pub(super) fn send_input(
         return;
     }
     if model.selection.selected.is_none() && model.selection.new_thread.is_none() {
-        let draft = NewThread::new(model.selection.next_draft, None);
-        model.selection.next_draft += 1;
+        let draft = NewThread::new(None);
         model.selection.new_thread = Some(draft);
     }
     let submitted = mem::take(&mut model.composer.draft);
@@ -350,7 +349,7 @@ fn apply_completion_choice(
         }
         CompletionChoice::Builtin(BuiltinCommand::New) => {
             let project = model.project().cloned();
-            let draft = NewThread::new(model.selection.next_draft, project.as_ref());
+            let draft = NewThread::new(project.as_ref());
             prepare_draft(model, draft, effects);
         }
         CompletionChoice::Builtin(BuiltinCommand::Compact) => {

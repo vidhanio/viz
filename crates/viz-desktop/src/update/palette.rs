@@ -292,15 +292,11 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
         | PaletteCommand::Environments
         | PaletteCommand::Promote => {}
         PaletteCommand::NewThread => {
-            let draft = NewThread::new(model.selection.next_draft, model.project());
+            let draft = NewThread::new(model.project());
             prepare_draft(model, draft, effects);
         }
         PaletteCommand::Scratch => {
-            prepare_draft(
-                model,
-                NewThread::new(model.selection.next_draft, None),
-                effects,
-            );
+            prepare_draft(model, NewThread::new(None), effects);
         }
         PaletteCommand::Sidebar => {
             model.panels.sidebar.open = !model.panels.sidebar.open;

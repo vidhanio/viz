@@ -172,6 +172,8 @@ ids! {
     TaskId => "tsk_", "task";
     /// A project id.
     ProjectId => "prj_", "project";
+    /// An unsent draft's id.
+    DraftId => "drf_", "draft";
 }
 
 /// An application-specific fingerprint of a machine.

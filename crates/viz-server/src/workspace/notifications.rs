@@ -26,6 +26,8 @@ pub(crate) enum EntityChange {
     ThreadRemoved(ThreadId),
     ProjectUpsert(String),
     ProjectRemoved(String),
+    DraftUpsert(viz_protocol::DraftId),
+    DraftRemoved(viz_protocol::DraftId),
     TaskUpsert(TaskId),
     TaskRemoved(TaskId),
     Resync,

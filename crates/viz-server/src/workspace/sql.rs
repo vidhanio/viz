@@ -19,7 +19,7 @@ use rusqlite::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
-use viz_protocol::{EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
+use viz_protocol::{DraftId, EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
 
 use crate::error::Error;
 
@@ -289,7 +289,8 @@ sql_ids!(
     EntryId,
     HarnessRequestId,
     TaskId,
-    ProjectId
+    ProjectId,
+    DraftId
 );
 
 impl Value {

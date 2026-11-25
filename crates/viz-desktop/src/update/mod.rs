@@ -5,6 +5,7 @@
 
 mod composer;
 mod composer_actions;
+mod drafts;
 mod git;
 pub use git::GitMsg;
 mod home;
@@ -115,5 +116,6 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
     };
     git::reconcile(model, &mut effects);
     requests::reconcile(model);
+    drafts::sync(model, &mut effects);
     effects
 }

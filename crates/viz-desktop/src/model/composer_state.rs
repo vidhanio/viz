@@ -111,7 +111,7 @@ impl DraftData {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttachmentTarget {
     /// Unsent local draft thread.
-    Draft(u64),
+    Draft(viz_client::protocol::DraftId),
     /// Existing server thread.
     Thread(ThreadId),
 }
@@ -329,6 +329,8 @@ pub struct ComposerState {
     /// Active attachment state. Desktop lends the widget's live text and
     /// outline marks to the reducer for transitions that consume a draft.
     pub draft: DraftData,
+    /// What the server holds for the open draft.
+    pub synced: super::drafts::Synced,
     /// Whether the composer text field currently has keyboard focus.
     pub draft_focused: bool,
     /// True while files are being dragged over the composer drop zone.

@@ -40,6 +40,10 @@ pub enum WorkspaceChange {
     ProjectUpsert { project: Box<crate::Project> },
     /// A project was removed.
     ProjectRemoved { project: String },
+    /// A draft was saved.
+    DraftUpsert { draft: Box<crate::Draft> },
+    /// A draft was discarded or sent.
+    DraftRemoved { draft: crate::DraftId },
     /// A delegated task was created or updated.
     TaskUpsert { task: Box<Task> },
     /// A delegated task was dismissed or removed.

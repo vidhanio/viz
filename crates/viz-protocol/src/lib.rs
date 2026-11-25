@@ -6,6 +6,7 @@
 mod catalog;
 mod connections;
 pub mod content;
+mod drafts;
 mod folders;
 mod fork;
 mod form;
@@ -42,6 +43,7 @@ pub use content::{
     ContentResponse, ContentVariant, decode_content_frame, decode_content_frame_offset,
     encode_content_frame,
 };
+pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftList, DraftTarget, ListDrafts, SaveDraft};
 pub use folders::{
     BrowseFolders, CancelClone, CloneId, ClonePhase, CloneState, CloneStatus, CreateFolder,
     FolderCreated, FolderEntries, FolderEntry, FolderIssue, GitHubRepositories, GitHubRepository,
@@ -66,8 +68,8 @@ pub use history::{
     UpdateQueuedInput, UsageCost,
 };
 pub use ids::{
-    BlobDigest, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey, InvalidKey,
-    ProjectId, RunId, TaskId, ThreadId,
+    BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
+    InvalidKey, ProjectId, RunId, TaskId, ThreadId,
 };
 pub use interactions::{
     Access, AccessKind, AccessMode, AccessSource, AnswerRequest, AnsweredBy, FormValue,
@@ -234,6 +236,9 @@ methods! {
     StopThread => "thread.stop", Empty, OP_CONN_PEER;
     DeleteThread => "thread.delete", Empty, OP;
     ListProjects => "projects.list", ProjectList, OP_CONN_PEER;
+    ListDrafts => "drafts.list", DraftList, OP;
+    SaveDraft => "draft.save", Empty, OP;
+    DeleteDraft => "draft.delete", Empty, OP;
     CreateProject => "project.create", ProjectResult, OP_PEER;
     UpdateProject => "project.update", Empty, OP_PEER;
     BrowseFolders => "folders.browse", FolderEntries, OP;

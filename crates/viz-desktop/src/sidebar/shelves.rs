@@ -37,9 +37,12 @@ pub(super) fn primary_shelves(
             .gap(S2),
     );
 
-    if let Some(preview) = &outline.draft {
-        stack = stack.child(motion::fold_row(draft::draft_card(s, preview, t)));
-    }
+    stack = stack.children(
+        outline
+            .drafts
+            .iter()
+            .map(|preview| motion::fold_row(draft::draft_card(s, preview, t))),
+    );
 
     let mut card =
         |thread, shelf| motion::fold_row(card::thread_card(s, outline, thread, shelf, t, layer));

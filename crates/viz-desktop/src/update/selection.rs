@@ -1,15 +1,11 @@
 //! Pure transitions for selection, thread navigation, local drafts, and
 //! environment switching.
 
-use std::mem;
-
 use viz_client::protocol::{ThreadId, TriageAction, WorktreeTarget};
 
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
-    model::{
-        DraftData, Model, NewThread, OptimisticUndo, PaneSwitch, Status, apply_optimistic_triage,
-    },
+    model::{Model, NewThread, OptimisticUndo, PaneSwitch, Status, apply_optimistic_triage},
 };
 
 /// Messages governing the active thread, draft, checkout target, and
@@ -66,7 +62,7 @@ pub(super) fn update(model: &mut Model, msg: SelectionMsg) -> Vec<Effect> {
         SelectionMsg::GoBack => travel(model, true, &mut effects),
         SelectionMsg::GoForward => travel(model, false, &mut effects),
         SelectionMsg::CreateHere => {
-            let draft = NewThread::new(model.selection.next_draft, model.project());
+            let draft = NewThread::new(model.project());
             prepare_draft(model, draft, &mut effects);
         }
         SelectionMsg::ChooseDraftProject(path) => {
@@ -138,8 +134,7 @@ fn choose_draft_project(model: &mut Model, path: Option<&str>, effects: &mut Vec
     {
         thread.set_project(project.as_ref());
     } else if model.selection.selected.is_none() && model.connected() {
-        let mut draft = NewThread::new(model.selection.next_draft, project.as_ref());
-        model.selection.next_draft += 1;
+        let mut draft = NewThread::new(project.as_ref());
         draft.loading_choices = false;
         model.selection.new_thread = Some(draft);
     }
@@ -164,7 +159,7 @@ fn start_without_project(model: &mut Model, effects: &mut Vec<Effect>) {
     {
         thread.set_project(None);
     } else if model.connected() {
-        let draft = NewThread::new(model.selection.next_draft, None);
+        let draft = NewThread::new(None);
         prepare_draft(model, draft, effects);
         return;
     }
@@ -283,14 +278,14 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
             .selected
             .map_or(PaneSwitch::Cut, |from| model.switch_direction(from, thread))
     };
-    let draft_saved = save_draft(model);
-    model.selection.new_thread = None;
+    super::drafts::leave(model, effects);
     model.palette.message_jump = None;
     model.selection.selected = Some(thread);
     let restored = model.cache_mut().drafts.remove(&thread).unwrap_or_default();
     let text = restored.text.clone();
     let pills = restored.pills.clone();
     model.composer.draft = restored;
+    super::drafts::entered(model);
     reset_active_view(model);
     if model.cache().open_thread(thread).is_none() {
         model.cache_mut().open_thread_mut(thread).loading = true;
@@ -301,38 +296,14 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
         text,
         pills,
     }));
-    if draft_saved {
-        effects.push(Effect::SavePrefs(model.to_prefs()));
-    }
-}
-
-pub(super) fn save_draft(model: &mut Model) -> bool {
-    let draft = mem::take(&mut model.composer.draft);
-    let Some(id) = model.selection.selected.take() else {
-        return false;
-    };
-    if draft.is_empty() {
-        model.cache_mut().drafts.remove(&id).is_some()
-    } else {
-        let changed = model
-            .cache()
-            .drafts
-            .get(&id)
-            .is_none_or(|prev| prev.text != draft.text);
-        model.cache_mut().drafts.insert(id, draft);
-        changed
-    }
 }
 
 pub(super) fn clear_selection(model: &mut Model, effects: &mut Vec<Effect>) {
     let had_text = !model.composer.draft.text.is_empty();
-    let saved = save_draft(model);
+    super::drafts::leave(model, effects);
     reset_active_view(model);
     if had_text {
         effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::Draft)));
-    }
-    if saved {
-        effects.push(Effect::SavePrefs(model.to_prefs()));
     }
 }
 
@@ -351,10 +322,9 @@ pub(super) fn reset_active_view(model: &mut Model) {
 }
 
 pub(super) fn prepare_draft(model: &mut Model, mut thread: NewThread, effects: &mut Vec<Effect>) {
-    if !model.connected() || model.selection.new_thread.is_some() {
+    if !model.connected() {
         return;
     }
-    model.selection.next_draft += 1;
     thread.loading_choices = true;
     effects.push(Effect::Server(ServerEffect::LoadDraft(thread.id)));
     model.selection.switch = PaneSwitch::Fade;
@@ -377,16 +347,14 @@ pub(super) fn open_in_environment(
         }
         return;
     }
-    let saved = save_draft(model);
+    super::drafts::leave(model, effects);
     model.connection.reset_session(crate::model::SessionId(0));
     model.connection.status = Status::Connecting;
     model.connection.environment = Some(environment.clone());
     model.connection.epoch = model.connection.epoch.wrapping_add(1);
-    model.selection.new_thread = None;
     model.selection.switch = PaneSwitch::Cut;
     model.selection.back.clear();
     model.selection.forward.clear();
-    model.composer.draft = DraftData::default();
     model.optimistic.clear();
     model.cache_mut().clear_server_data();
     model.timeline.file_preview = None;
@@ -400,9 +368,6 @@ pub(super) fn open_in_environment(
         environment,
         thread,
     }));
-    if saved {
-        effects.push(Effect::SavePrefs(model.to_prefs()));
-    }
 }
 
 /// Applies a thread metadata/triage change optimistically to the cache,

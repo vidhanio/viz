@@ -7,6 +7,7 @@ mod blobs;
 mod checkouts;
 mod checkpoints;
 mod clones;
+mod drafts;
 mod folders;
 mod follow_ups;
 mod fork;

@@ -104,6 +104,7 @@ pub(super) fn apply_workspace_delta(
                     fallback = ancestor_fallback(model, thread);
                 }
                 model.cache_mut().remove_thread(thread);
+                model.cache_mut().drafts.remove(&thread);
                 model.optimistic.retire_thread(&env, thread, rev);
             }
             WorkspaceChange::ProjectUpsert { project } => {
@@ -125,6 +126,8 @@ pub(super) fn apply_workspace_delta(
                 model.cache_mut().project_icons.remove(&project);
                 model.optimistic.retire_project(&env, &project, rev);
             }
+            WorkspaceChange::DraftUpsert { draft } => model.upsert_draft(*draft),
+            WorkspaceChange::DraftRemoved { draft } => model.remove_draft(draft),
             WorkspaceChange::TaskUpsert { task } => {
                 model.cache_mut().upsert_task(*task);
             }
@@ -332,7 +335,7 @@ pub(super) fn apply_select_failed(
 
 pub(super) fn apply_thread_created(
     model: &mut Model,
-    draft: u64,
+    draft: viz_client::protocol::DraftId,
     thread: ThreadId,
     effects: &mut Vec<Effect>,
 ) {
@@ -426,7 +429,7 @@ pub(super) fn apply_project_icon_loaded(
 
 pub(super) fn apply_launch_failed(
     model: &mut Model,
-    draft: u64,
+    draft: viz_client::protocol::DraftId,
     recovery: DraftData,
     title: String,
     detail: Option<String>,
