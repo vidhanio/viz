@@ -1,11 +1,10 @@
 //! Interactive motion primitives: reflow, fold, morph, rolling counters,
-//! shimmer, shared elements, and drag reorder.
+//! shared elements, and drag reorder.
 
-use rune::{Color, El, GrowthSpec, Icon, TextStyle, Transition, Tx, el, icon, row};
+use rune::{Color, El, GrowthSpec, Icon, TextStyle, Transition, Tx, icon, row};
 use rune_kit::{Kit, RollingText};
 
 use super::{
-    fx::{SHIMMER_MARK, TEXT_SHIMMER_END, TEXT_SHIMMER_START},
     presence::fade,
     tokens::{
         FOLD_FEATHER, GLIDE, MORPH_SCALE, PRESS_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR,
@@ -137,62 +136,6 @@ pub fn rolling_diff_stat(key_prefix: &str, added: u32, removed: u32, t: &Theme) 
             true,
             &t.k,
         ))
-}
-
-/// Optional GPU shimmer overlay powered by `rune-fx` (`Fx::shimmer`) for
-/// rounded skeleton rows.
-///
-/// Returns `None` when `active` is `false` so no effect slot mounts and idle
-/// windows draw zero frames. Under Reduce Motion, `FxCompositor` holds the
-/// shimmer static and reports `animating() == false`.
-pub fn shimmer_band(key: impl Into<String>, active: bool, tint: Color, radius: f32) -> Option<El> {
-    if !active {
-        return None;
-    }
-    Some(
-        el().key(key)
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .radius(radius)
-            .effect(SHIMMER_MARK)
-            .effect_data([tint.r, tint.g, tint.b, radius])
-            .a11y_hidden(),
-    )
-}
-
-/// Wraps `content` in a glyph-masked GPU shimmer sweep (`ShimmerParams {
-/// use_mask: true }`) when `active` is `true`, leaving background pixels
-/// untouched.
-///
-/// When `active` is `false`, returns `content` unwrapped so no effect slots
-/// mount and idle windows draw zero frames.
-pub fn text_shimmer(
-    key: impl Into<String>,
-    active: bool,
-    content: El,
-    tint: Color,
-    intensity: f32,
-) -> El {
-    if !active {
-        return content;
-    }
-    row()
-        .key(key)
-        .shrink()
-        .min_w(0.0)
-        .child(
-            el().key("start")
-                .size(0.0, 0.0)
-                .effect(TEXT_SHIMMER_START)
-                .a11y_hidden(),
-        )
-        .child(content)
-        .child(
-            el().key("end")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .effect(TEXT_SHIMMER_END)
-                .effect_data([tint.r, tint.g, tint.b, intensity])
-                .a11y_hidden(),
-        )
 }
 
 /// Shared-element glide for compact indicators (provider rail pill, segmented

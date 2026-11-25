@@ -1,7 +1,7 @@
 //! Thread row metadata and the drag insertion indicator.
 
 use rune::{El, el, icon, row, text};
-use viz_client::protocol::{GitHubPull, GitHubPullState, Project, ThreadStatus, ThreadSummary};
+use viz_client::protocol::{GitHubPull, Project, ThreadStatus, ThreadSummary};
 
 use crate::{
     theme::{ICON_MD, ICON_SMALL, S2, S4, S6, Theme},
@@ -84,12 +84,8 @@ pub(super) fn metadata_row(
 }
 
 fn pr_badge(pr: &GitHubPull, t: &Theme) -> El {
-    let (glyph, color) = match pr.state {
-        GitHubPullState::Open if pr.draft => (&ui::PR_DRAFT, t.faint),
-        GitHubPullState::Open => (&ui::PR_OPEN, t.success),
-        GitHubPullState::Merged => (&ui::GIT_MERGE, t.delegated),
-        GitHubPullState::Closed => (&ui::PR_CLOSED, t.danger),
-    };
+    let (glyph, tone, _) = ui::pr_state(pr);
+    let color = tone.color(t);
     row()
         .gap(S2)
         .center_y()

@@ -20,10 +20,9 @@ use crate::{
     update::{Msg, TimelineMsg},
 };
 
-/// Horizontal-rule centered divider for a context compaction event, matching
-/// T3 Code's separator bar (shimmer while active, `before → after tokens` when
-/// known, destructive-tinted rules and inline error on failure) plus an
-/// expandable summary panel when the harness supplies one.
+/// Horizontal-rule centered divider for a context compaction event (`before →
+/// after tokens` when known, destructive-tinted rules and inline error on
+/// failure) plus an expandable summary panel when the harness supplies one.
 pub fn compaction_divider(s: &Desktop, notice: &CompactionNotice, t: &Theme) -> El {
     let fold_key = format!("{}-summary", notice.key);
     let has_summary = !notice.summary.trim().is_empty();
@@ -89,7 +88,6 @@ pub fn compaction_divider(s: &Desktop, notice: &CompactionNotice, t: &Theme) -> 
 }
 
 fn compaction_content(notice: &CompactionNotice, t: &Theme) -> (El, &'static str) {
-    let active = notice.status == CompactionStatus::InProgress;
     let failed = notice.status == CompactionStatus::Failed;
     let (glyph, label, color) = match notice.status {
         CompactionStatus::InProgress => (&ui::MINIMIZE2, "Compacting context…", t.muted),
@@ -140,14 +138,7 @@ fn compaction_content(notice: &CompactionNotice, t: &Theme) -> (El, &'static str
                 .min_w(0.0),
         );
     }
-    let content = motion::text_shimmer(
-        format!("{}-shimmer", notice.key),
-        active,
-        inner,
-        rune::Color::WHITE,
-        if t.k.dark { 0.9 } else { 0.62 },
-    );
-    (content, label)
+    (inner, label)
 }
 
 fn compaction_pill(

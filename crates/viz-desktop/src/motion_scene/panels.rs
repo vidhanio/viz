@@ -128,7 +128,7 @@ fn live_status_row(active: bool, t: &Theme) -> El {
                     text(if active {
                         "Read crates/viz-desktop/src/motion/mod.rs"
                     } else {
-                        "Shimmer unmounted cleanly"
+                        "Spinner unmounted cleanly"
                     })
                     .font(t.mono_micro)
                     .color(t.muted),

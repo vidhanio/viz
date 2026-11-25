@@ -8,27 +8,21 @@ use crate::{
     app::Desktop,
     effects::git::Request,
     model::git::{CARD_WIDTH, Popup, default_branch},
-    theme::{Size, Theme},
+    theme::{ICON, Size, Theme},
     ui,
     update::{GitMsg, Msg, TimelineMsg},
 };
 
 pub fn view(s: &Desktop, pr: &GitHubPull, t: &Theme, overlays: &mut Vec<El>) -> El {
-    let (state, variant) = match (pr.state, pr.draft) {
-        (GitHubPullState::Open, true) => ("Draft", rune_kit::BadgeVariant::Subtle),
-        (GitHubPullState::Open, false) => ("Open", rune_kit::BadgeVariant::Accent),
-        (GitHubPullState::Merged | GitHubPullState::Closed, _) => (
-            if pr.state == GitHubPullState::Merged {
-                "Merged"
-            } else {
-                "Closed"
-            },
-            rune_kit::BadgeVariant::Neutral,
-        ),
+    let (glyph, tone, state) = ui::pr_state(pr);
+    let variant = match pr.state {
+        GitHubPullState::Open if pr.draft => rune_kit::BadgeVariant::Subtle,
+        GitHubPullState::Open => rune_kit::BadgeVariant::Accent,
+        GitHubPullState::Merged | GitHubPullState::Closed => rune_kit::BadgeVariant::Neutral,
     };
     let url = pr.url.clone();
     let title = ui::list_row("git-pr", &pr.title)
-        .leading_icon(&ui::GIT_FORK)
+        .leading(rune::icon(glyph, ICON).color(tone.color(t)))
         .trailing(rune_kit::Badge::new(state).variant(variant).build(&t.k))
         .on_press_tx(move |s: &mut Desktop, tx| {
             s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(url.clone())), tx);

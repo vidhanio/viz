@@ -30,7 +30,6 @@ pub(super) struct GalleryOverlays {
 
 #[derive(Debug)]
 pub(super) struct GallerySwitches {
-    pub(super) shimmer: bool,
     pub(super) auto_scroll: bool,
     pub(super) plan_mode: bool,
 }
@@ -38,7 +37,6 @@ pub(super) struct GallerySwitches {
 impl Default for GallerySwitches {
     fn default() -> Self {
         Self {
-            shimmer: true,
             auto_scroll: true,
             plan_mode: false,
         }
@@ -203,25 +201,6 @@ fn gallery_toolbar(state: &GalleryState, reduced: bool, t: &Theme) -> El {
         )
         .child(mode_badge)
         .child(rune::spacer())
-        .child(
-            rune_kit::Button::new(if state.switches.shimmer {
-                "Shimmer: on"
-            } else {
-                "Shimmer: off"
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(Size::Small.kit())
-            .state(if state.switches.shimmer {
-                rune_kit::State::Pressed
-            } else {
-                rune_kit::State::Rest
-            })
-            .on_press(|s: &mut Desktop| {
-                with_gallery(s, |g| g.switches.shimmer = !g.switches.shimmer);
-            })
-            .build(&t.k)
-            .key("btn-gallery-shimmer"),
-        )
         .child(
             rune_kit::Button::new("Popover")
                 .variant(ButtonVariant::Outline)

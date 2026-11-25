@@ -711,13 +711,7 @@ fn bare_working(t: &Theme) -> El {
         .px(S4)
         .py(S8)
         .center_y()
-        .child(motion::text_shimmer(
-            "working-bare-shimmer",
-            true,
-            lead,
-            rune::Color::WHITE,
-            if t.k.dark { 0.9 } else { 0.62 },
-        ))
+        .child(lead)
 }
 
 /// Frosted floating jump-to-latest pill displayed when scrolled > `120pt` above

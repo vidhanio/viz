@@ -1,40 +1,33 @@
-//! Overhauled flat base16 completion surface anchored above the composer card
-//! for `@` files, `^` models & thinking levels, `&` threads & tasks, `/`
-//! commands, `$` skills, and `#` GitHub items.
+//! Flat base16 completion surface anchored above the composer card for `@`
+//! files, `^` models & thinking levels, `&` threads & tasks, `/` commands,
+//! `$` skills, and `#` GitHub items.
 
-use rune::{Color, El, ScrollFade, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Placement, ScrollBar, ScrollBarStyle};
+use rune::{Color, El, col, icon, row, spacer, text};
+use rune_kit::{Badge, BadgeVariant, Placement};
 use viz_client::protocol::{
-    Attention, FileSearchKind, FileSearchMatch, GitHubItemKind, Shelf, TaskStatus, ThreadStatus,
+    Attention, FileSearchKind, FileSearchMatch, Shelf, TaskStatus, ThreadStatus,
 };
 
 use crate::{
     app::Desktop,
     model::{
         CompletionKind, GitHubEntry, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
-        ThreadMentionKind, matching_commands, matching_files, matching_github, matching_models,
-        matching_skills, matching_threads_and_tasks,
+        ThreadMentionKind, matching_commands, matching_files, matching_github,
+        matching_models_counted, matching_skills, matching_threads_and_tasks,
     },
-    theme::{
-        HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_PILL, RADIUS_XS, S2, S4, S6, S8, S10, S12, S16, S24,
-        Theme,
-    },
+    theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme, relative_age},
     ui,
-    update::{ComposerMsg, Msg},
+    update::{COMPLETION_LIST, ComposerMsg, Msg},
 };
 
 /// Element key of the composer card the completion panel anchors to.
 const ANCHOR: &str = "composer-card";
-/// Element key of the completion list scroll viewport.
-const SCROLL_KEY: &str = "composer-completion-scroll";
 /// Nominal width of the completion panel in points.
 const WIDTH: f32 = 468.0;
 /// Maximum height of the scrollable result list in points.
 const MAX_LIST_HEIGHT: f32 = 316.0;
-
-const MINUTE_MS: i64 = 60_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
-const DAY_MS: i64 = 24 * HOUR_MS;
+/// Fixed height of the pinned `^` thinking-level bar in points.
+const THINKING_BAR_HEIGHT: f32 = 34.0;
 
 /// Mounts the completion surface into `layer` while the draft field holds an
 /// active `@`, `^`, `&`, `/`, `$`, or `#` token.
@@ -54,6 +47,8 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     };
 
     let mut thinking_hint = false;
+    let mut thinking_strip: Option<El> = None;
+    let mut total_matches: Option<usize> = None;
     let mut loading = false;
     let (sigil, sigil_color, title, rows, empty): (&str, Color, &str, Vec<El>, &str) =
         match token.kind {
@@ -76,11 +71,17 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                 ("@", t.info, "Files", rows, empty)
             }
             CompletionKind::Model => {
-                let models = matching_models(m, &token.query);
+                let (models, total) = matching_models_counted(m, &token.query);
+                total_matches = Some(total);
                 let active = completion.highlighted.min(models.len().saturating_sub(1));
-                thinking_hint = models
-                    .get(active)
-                    .is_some_and(|entry| !entry.thinking_levels.is_empty());
+                let any_thinking = models.iter().any(|entry| !entry.thinking_levels.is_empty());
+                if let Some(active_entry) = models.get(active) {
+                    thinking_hint = !active_entry.thinking_levels.is_empty();
+                    if any_thinking {
+                        let selected = active_entry.effective_thinking(completion.thinking_index);
+                        thinking_strip = Some(thinking_bar(active, active_entry, selected, t));
+                    }
+                }
                 let rows = models
                     .iter()
                     .enumerate()
@@ -173,41 +174,23 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
 
     let width = WIDTH.min((m.panels.window_width - S24).max(280.0));
     let count = rows.len();
+    let total = total_matches.unwrap_or(count);
 
-    let header = header_bar(sigil, sigil_color, title, count, loading, t);
-    let body = if rows.is_empty() {
-        empty_body(empty, loading, t)
-    } else {
-        let list = col()
-            .key("composer-completion-list")
-            .role("listbox")
-            .label(title)
-            .w_full()
-            .padding(ui::MENU_INSET)
-            .gap(S2)
-            .instant_changes()
-            .children(rows);
-        col()
-            .key(SCROLL_KEY)
-            .w_full()
-            .max_h(MAX_LIST_HEIGHT)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_fade(ScrollFade::strength(S16).linear())
-            .scroll_margin(S8)
-            .child(list)
-            .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.overlay))
-    };
-
+    let header = header_bar(sigil, sigil_color, title, count, total, loading, t);
     let footer = footer_hints(thinking_hint, token.kind == CompletionKind::Model, t);
-    let frame = ui::popover_frame("composer-completion", width, t)
-        .child(header)
-        .child(ui::rule(t))
-        .child(body)
-        .child(ui::rule(t))
-        .child(footer);
+    let mut shell = ui::combobox_shell(COMPLETION_LIST)
+        .width(width)
+        .max_height(MAX_LIST_HEIGHT)
+        .header(header)
+        .list_label(title)
+        .items(rows)
+        .empty(ui::list_status(empty, loading, t))
+        .footer_raw(footer);
+    if let Some(strip) = thinking_strip {
+        shell = shell.strip(strip);
+    }
 
+    let frame = shell.build(t).preserve_focus_on_press(true);
     layer.push(rune_kit::popover::anchored(
         &t.overlay,
         frame,
@@ -222,6 +205,7 @@ fn header_bar(
     sigil_color: Color,
     title: &str,
     count: usize,
+    total: usize,
     loading: bool,
     t: &Theme,
 ) -> El {
@@ -229,7 +213,7 @@ fn header_bar(
     let mut bar = row()
         .key("completion-header")
         .w_full()
-        .h(32.0)
+        .h(S32)
         .px(S10)
         .gap(S8)
         .center_y()
@@ -251,7 +235,9 @@ fn header_bar(
     if loading {
         bar = bar.child(ui::radar(ICON_SMALL, t.muted, t));
     } else if count > 0 {
-        let summary = if count == 1 {
+        let summary = if total > count {
+            format!("{count} of {total}")
+        } else if count == 1 {
             "1 match".to_owned()
         } else {
             format!("{count} matches")
@@ -261,71 +247,26 @@ fn header_bar(
     bar
 }
 
-fn empty_body(message: &str, loading: bool, t: &Theme) -> El {
-    let mut content = row()
-        .key("completion-empty")
-        .w_full()
-        .px(S12)
-        .py(S16)
-        .gap(S8)
-        .center();
-    if loading {
-        content = content.child(ui::radar(ICON_SMALL, t.muted, t));
-    }
-    content.child(text(message).font(t.small).color(t.muted))
-}
-
 fn footer_hints(show_thinking: bool, is_model_mode: bool, t: &Theme) -> El {
-    let mut bar = row()
-        .key("completion-footer")
-        .w_full()
-        .px(S10)
-        .py(S6)
-        .gap(S10)
-        .center_y()
-        .fill(t.surface_recessed)
-        .child(key_hint("↑↓", "navigate", t))
-        .child(key_hint("↵", "insert", t));
+    let mut hints: Vec<(&[&str], &str)> = vec![(&["↑", "↓"], "Navigate"), (&["↵"], "Insert")];
     if show_thinking {
-        bar = bar.child(key_hint("←→", "thinking", t));
+        hints.push((&["←", "→"], "Thinking"));
     } else if is_model_mode {
-        bar = bar.child(key_hint(":level", "thinking", t));
+        hints.push((&[], ":level thinking"));
     }
-    bar.child(spacer()).child(key_hint("Esc", "close", t))
+    ui::hint_bar(hints, Some((&["Esc"], "Close")), true, t).key("completion-footer")
 }
 
-fn key_hint(keys: &str, action: &str, t: &Theme) -> El {
-    row()
-        .gap(S4)
-        .center_y()
-        .child(
-            text(keys)
-                .font(t.mono_micro)
-                .color(t.text_secondary)
-                .px(S4)
-                .py(1.0)
-                .radius(RADIUS_XS)
-                .fill(t.chip_fill),
-        )
-        .child(text(action).font(t.micro).color(t.faint))
-}
-
-fn row_shell(index: usize, active: bool, accent: Color, content: El, t: &Theme) -> El {
-    let indicator = el()
-        .w(2.0)
-        .h(14.0)
-        .radius(RADIUS_PILL)
-        .fill(if active { accent } else { Color::TRANSPARENT })
-        .a11y_hidden();
-
-    row()
+fn row_shell(index: usize, active: bool, content: El, t: &Theme) -> El {
+    let mut item = row()
         .key(format!("completion-row-{index}"))
         .role("option")
         .w_full()
         .min_w(0.0)
-        .px(S6)
+        .min_h(S32)
+        .px(S8)
         .py(S6)
-        .gap(S6)
+        .gap(S8)
         .center_y()
         .radius(RADIUS_XS)
         .fill(if active {
@@ -333,10 +274,7 @@ fn row_shell(index: usize, active: bool, accent: Color, content: El, t: &Theme) 
         } else {
             Color::TRANSPARENT
         })
-        .hover(t.hover_wash)
-        .on_hover(move |s: &mut Desktop| {
-            s.dispatch_local(Msg::Composer(ComposerMsg::CompletionHover(index)));
-        })
+        .preserve_focus_on_press(true)
         .on_press_tx(move |s: &mut Desktop, tx| {
             let cursor = s.draft_cursor();
             s.dispatch(
@@ -344,8 +282,11 @@ fn row_shell(index: usize, active: bool, accent: Color, content: El, t: &Theme) 
                 tx,
             );
         })
-        .child(indicator)
-        .child(content)
+        .child(content);
+    if !active {
+        item = item.hover(t.hover_wash).press(t.pressed_wash);
+    }
+    item
 }
 
 fn file_row(index: usize, file: &FileSearchMatch, active: bool, t: &Theme) -> El {
@@ -389,15 +330,7 @@ fn file_row(index: usize, file: &FileSearchMatch, active: bool, t: &Theme) -> El
     } else {
         body = body.child(spacer());
     }
-    if is_dir {
-        body = body.child(
-            Badge::new("Dir")
-                .variant(BadgeVariant::Subtle)
-                .build(&t.k)
-                .a11y_hidden(),
-        );
-    }
-    row_shell(index, active, t.info, body, t)
+    row_shell(index, active, body, t)
 }
 
 fn model_row(
@@ -415,9 +348,10 @@ fn model_row(
         })
         .a11y_hidden();
 
-    let mut header = row()
+    let mut body = row()
         .w_full()
         .min_w(0.0)
+        .grow(1.0)
         .gap(S8)
         .center_y()
         .child(harness_glyph)
@@ -439,63 +373,83 @@ fn model_row(
         )
         .child(spacer());
 
-    if entry.is_current {
-        header = header.child(
-            Badge::new("Current")
-                .variant(BadgeVariant::Accent)
-                .build(&t.k)
-                .a11y_hidden(),
+    if !entry.thinking_levels.is_empty() {
+        let active_level = selected_thinking.and_then(|i| entry.thinking_levels.get(i));
+        let (label, fill, ink) = active_level.map_or_else(
+            || {
+                (
+                    format!("{} levels", entry.thinking_levels.len()),
+                    t.chip_fill,
+                    t.faint,
+                )
+            },
+            |level| (level.label.clone(), selected_chip_fill(t), t.delegated),
         );
-    }
-    if !active && !entry.thinking_levels.is_empty() {
-        let count_text = selected_thinking
-            .and_then(|i| entry.thinking_levels.get(i))
-            .map_or_else(
-                || format!("{} levels", entry.thinking_levels.len()),
-                |level| level.label.clone(),
-            );
-        header = header.child(
-            text(count_text)
-                .font(t.micro)
-                .color(t.faint)
-                .px(S6)
-                .py(S2)
-                .radius(RADIUS_XS)
-                .fill(t.chip_fill),
-        );
-    }
-
-    let mut content = col().w_full().min_w(0.0).grow(1.0).gap(S6).child(header);
-
-    if active && !entry.thinking_levels.is_empty() {
-        let mut chips = row()
-            .key(format!("completion-thinking-{index}"))
-            .w_full()
-            .pl(ICON_MD + S8)
-            .gap(S4)
-            .center_y()
-            .child(icon(&ui::BRAIN, ICON_SMALL).color(t.faint).a11y_hidden())
-            .child(thinking_chip(
-                index,
-                None,
-                "Default",
-                selected_thinking.is_none(),
-                t,
-            ));
-
-        for (level_idx, level) in entry.thinking_levels.iter().enumerate() {
-            chips = chips.child(thinking_chip(
-                index,
-                Some(level_idx),
-                &level.label,
-                selected_thinking == Some(level_idx),
-                t,
-            ));
+        let mut badge = row()
+            .key(format!("completion-levels-{index}"))
+            .px(S6)
+            .py(S2)
+            .radius(RADIUS_XS)
+            .fill(fill)
+            .preserve_focus_on_press(true)
+            .child(text(label).font(t.micro_medium).color(ink).a11y_hidden());
+        if !active {
+            badge = badge
+                .role("button")
+                .label(format!("Configure thinking for {}", entry.model_label))
+                .hover(t.hover_wash)
+                .on_press(move |s: &mut Desktop| {
+                    s.dispatch_local(Msg::Composer(ComposerMsg::CompletionHover(index)));
+                });
         }
-        content = content.child(chips);
+        body = body.child(badge);
     }
 
-    row_shell(index, active, t.delegated, content, t)
+    row_shell(index, active, body, t)
+}
+
+fn thinking_bar(
+    row_index: usize,
+    entry: &ModelEntry,
+    selected_thinking: Option<usize>,
+    t: &Theme,
+) -> El {
+    let mut bar = row()
+        .key("completion-thinking-bar")
+        .w_full()
+        .h(THINKING_BAR_HEIGHT)
+        .px(S10)
+        .gap(S4)
+        .center_y()
+        .fill(t.surface_recessed)
+        .child(icon(&ui::BRAIN, ICON_SMALL).color(t.faint).a11y_hidden());
+
+    if entry.thinking_levels.is_empty() {
+        return bar.child(text("No thinking levels").font(t.micro).color(t.faint));
+    }
+
+    bar = bar.child(thinking_chip(
+        row_index,
+        None,
+        "Default",
+        selected_thinking.is_none(),
+        t,
+    ));
+    for (level_idx, level) in entry.thinking_levels.iter().enumerate() {
+        bar = bar.child(thinking_chip(
+            row_index,
+            Some(level_idx),
+            &level.label,
+            selected_thinking == Some(level_idx),
+            t,
+        ));
+    }
+    bar
+}
+
+/// Tint behind the selected thinking level, shared by row badges and the bar.
+fn selected_chip_fill(t: &Theme) -> Color {
+    t.delegated.alpha(if t.k.dark { 0.22 } else { 0.14 })
 }
 
 fn thinking_chip(
@@ -506,21 +460,16 @@ fn thinking_chip(
     t: &Theme,
 ) -> El {
     let fill = if selected {
-        t.delegated.alpha(if t.k.dark { 0.22 } else { 0.15 })
+        selected_chip_fill(t)
     } else {
         t.chip_fill
     };
-    let border = if selected {
-        t.delegated.alpha(if t.k.dark { 0.50 } else { 0.40 })
-    } else {
-        t.hairline
-    };
     let ink = if selected { t.delegated } else { t.muted };
     let key = thinking.map_or_else(
-        || format!("thinking-chip-{row_index}-default"),
-        |idx| format!("thinking-chip-{row_index}-{idx}"),
+        || "thinking-chip-default".to_owned(),
+        |idx| format!("thinking-chip-{idx}"),
     );
-    row()
+    let mut chip = row()
         .key(key)
         .role("button")
         .label(format!("Thinking: {label}"))
@@ -528,8 +477,7 @@ fn thinking_chip(
         .py(S2)
         .radius(RADIUS_XS)
         .fill(fill)
-        .border(HAIRLINE, border)
-        .hover(t.hover_wash)
+        .preserve_focus_on_press(true)
         .on_press_tx(move |s: &mut Desktop, tx| {
             let cursor = s.draft_cursor();
             s.dispatch(
@@ -541,7 +489,11 @@ fn thinking_chip(
                 tx,
             );
         })
-        .child(text(label).font(t.micro_medium).color(ink).a11y_hidden())
+        .child(text(label).font(t.micro_medium).color(ink).a11y_hidden());
+    if !selected {
+        chip = chip.hover(t.hover_wash).press(t.pressed_wash);
+    }
+    chip
 }
 
 #[expect(
@@ -625,7 +577,9 @@ fn thread_mention_row(
         }
     };
 
-    let age = format_short_age(entry.updated_at(), now_ms);
+    let age = (now_ms > 0)
+        .then(|| relative_age(entry.updated_at(), now_ms))
+        .flatten();
     let mut meta = row().gap(S6).center_y();
     if let Some(sub) = subtitle {
         meta = meta.child(text(sub).font(t.micro).color(t.muted).truncate());
@@ -662,7 +616,7 @@ fn thread_mention_row(
         .children(badge_el)
         .children(age.map(|label| text(label).font(t.micro).color(t.faint)));
 
-    row_shell(index, active, t.accent, body, t)
+    row_shell(index, active, body, t)
 }
 
 fn slash_row(index: usize, entry: &SlashEntry, active: bool, t: &Theme) -> El {
@@ -712,7 +666,7 @@ fn slash_row(index: usize, entry: &SlashEntry, active: bool, t: &Theme) -> El {
                 .a11y_hidden(),
         );
     }
-    row_shell(index, active, t.text_secondary, body, t)
+    row_shell(index, active, body, t)
 }
 
 fn skill_row(index: usize, entry: &SkillEntry, active: bool, t: &Theme) -> El {
@@ -748,20 +702,13 @@ fn skill_row(index: usize, entry: &SkillEntry, active: bool, t: &Theme) -> El {
                 .build(&t.k)
                 .a11y_hidden(),
         );
-    row_shell(index, active, t.steer, body, t)
+    row_shell(index, active, body, t)
 }
 
 fn github_row(index: usize, entry: &GitHubEntry, active: bool, t: &Theme) -> El {
     let item = &entry.item;
-    let state_lower = item.state.to_ascii_lowercase();
-    let (mark, color) = match (item.kind, state_lower.as_str()) {
-        (GitHubItemKind::PullRequest, "merged") => (&ui::GIT_MERGE, t.delegated),
-        (GitHubItemKind::PullRequest, "draft") => (&ui::PR_DRAFT, t.muted),
-        (GitHubItemKind::PullRequest, "closed") => (&ui::PR_CLOSED, t.danger),
-        (GitHubItemKind::PullRequest, _) => (&ui::PR_OPEN, t.success),
-        (GitHubItemKind::Issue, "closed") => (&ui::CIRCLE_CHECK, t.delegated),
-        (GitHubItemKind::Issue, _) => (&ui::CIRCLE_DOT, t.success),
-    };
+    let (mark, tone) = ui::github_state(item.kind, &item.state);
+    let color = tone.color(t);
     let badge = if entry.linked {
         Badge::new("Linked").variant(BadgeVariant::Accent)
     } else {
@@ -789,21 +736,5 @@ fn github_row(index: usize, entry: &GitHubEntry, active: bool, t: &Theme) -> El 
                 .truncate(),
         )
         .child(badge.build(&t.k).a11y_hidden());
-    row_shell(index, active, color, body, t)
-}
-
-fn format_short_age(updated_at: i64, now_ms: i64) -> Option<String> {
-    if updated_at <= 0 || now_ms <= 0 {
-        return None;
-    }
-    let elapsed = now_ms.saturating_sub(updated_at).max(0);
-    Some(if elapsed < MINUTE_MS {
-        "now".to_owned()
-    } else if elapsed < HOUR_MS {
-        format!("{}m", elapsed / MINUTE_MS)
-    } else if elapsed < DAY_MS {
-        format!("{}h", elapsed / HOUR_MS)
-    } else {
-        format!("{}d", elapsed / DAY_MS)
-    })
+    row_shell(index, active, body, t)
 }

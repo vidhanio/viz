@@ -4,16 +4,15 @@
 //! remaining registered projects, and `"No project"`, with search filtering,
 //! thread counts, project monograms/icons, and keyboard navigation.
 
-use rune::{Align, El, Key, KeyEvent, Side, Tx, icon, text};
-use rune_kit::scrim;
+use rune::{El, KeyEvent, Tx, icon};
+use rune_kit::Placement;
 
 use crate::{
     app::Desktop,
     model::{ProjectFilter, ProjectFilterOption, project_filter_options},
-    motion,
-    theme::{ICON_MD, ICON_SMALL, S6, Theme},
+    theme::{ICON_MD, S6, Theme},
     ui::{self, RowDensity},
-    update::{Msg, NavKey, PROJECT_FILTER_INPUT, SidebarMsg},
+    update::{Msg, NavKey, PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST, SidebarMsg},
 };
 
 /// Element key of the Row 2 filter trigger button used as the combobox anchor.
@@ -72,29 +71,21 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
         .map(|(index, option)| filter_row(s, option, index == active_idx, t))
         .collect();
 
-    let empty = text("No matching projects")
-        .font(t.small)
-        .color(t.faint)
-        .role("status");
-
-    let shell = ui::combobox_shell("project-filter-combobox")
+    ui::combobox_shell(PROJECT_FILTER_LIST)
         .width(COMBOBOX_WIDTH)
         .max_height(280.0)
         .search(search)
         .items(items)
-        .empty(empty)
-        .build(t)
-        .role("dialog")
-        .label("Filter by project")
-        .focus_return(FILTER_TRIGGER_KEY)
-        .modal(true, close);
-
-    layer.push(scrim("project-filter-scrim", close));
-    layer.push(
-        shell
-            .anchored_fit(FILTER_TRIGGER_KEY, Side::Bottom, Align::Start, S6)
-            .transition(motion::fade(motion::QUICK_PAIR)),
-    );
+        .empty(ui::list_status("No matching projects", false, t))
+        .mount(
+            FILTER_TRIGGER_KEY,
+            Placement::BottomStart,
+            S6,
+            "Filter by project",
+            close,
+            t,
+            layer,
+        );
 }
 
 fn close(s: &mut Desktop) {
@@ -102,18 +93,9 @@ fn close(s: &mut Desktop) {
 }
 
 fn on_filter_key(s: &mut Desktop, ev: &KeyEvent, now: i64, tx: &mut Tx) -> bool {
-    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo {
+    let preedit = s.widgets.project_filter_query.preedit().is_some();
+    let Some(key) = ui::nav_key(ev, preedit, tx) else {
         return false;
-    }
-    if s.widgets.project_filter_query.preedit().is_some() {
-        return false;
-    }
-    let key = match ev.key {
-        Key::Down => NavKey::Down,
-        Key::Up => NavKey::Up,
-        Key::Enter => NavKey::Enter,
-        Key::Escape => NavKey::Escape,
-        _ => return false,
     };
     if key == NavKey::Enter {
         tx.instant();
@@ -163,13 +145,6 @@ fn filter_row(s: &Desktop, option: ProjectFilterOption<'_>, highlighted: bool, t
         });
     if count > 0 {
         row = row.detail(count.to_string());
-    }
-    if selected {
-        row = row.trailing(
-            icon(&ui::CHECK, ICON_SMALL)
-                .color(t.accent_text)
-                .a11y_hidden(),
-        );
     }
     row.build(t)
 }

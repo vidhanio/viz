@@ -7,13 +7,13 @@ use viz_client::protocol::{Position, ThreadId, TriageAction};
 use super::{
     NavKey,
     selection::{apply_thread_change, prepare_draft},
-    sidebar::{INLINE_RENAME_INPUT, close_project_filter},
+    sidebar::{INLINE_RENAME_INPUT, PROJECT_FILTER_LIST, close_project_filter},
 };
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
     model::{
         DragShelf, InlineRename, Model, NewThread, ProjectFilter, SidebarEdit, SidebarOutline,
-        UndoTriage, project_filter_options, thread_title,
+        UndoTriage, project_filter_options, step_index, thread_title,
     },
 };
 
@@ -39,20 +39,16 @@ pub(super) fn handle_filter_key(
     let options = project_filter_options(model, now);
     match key {
         NavKey::Escape => close_project_filter(model, effects),
-        NavKey::Down | NavKey::Up if !options.is_empty() => {
-            let count = options.len();
-            let current = model.sidebar.filter_active.min(count - 1);
-            let next = if key == NavKey::Up {
-                (current + count - 1) % count
-            } else {
-                (current + 1) % count
-            };
-            let item = options[next].key();
-            model.sidebar.filter_active = next;
-            effects.push(Effect::ScrollIntoView {
-                list: "project-filter-combobox-scroll",
-                item,
-            });
+        NavKey::Down | NavKey::Up => {
+            let current = Some(model.sidebar.filter_active);
+            if let Some(next) = step_index(current, options.len(), key == NavKey::Down) {
+                let item = options[next].key();
+                model.sidebar.filter_active = next;
+                effects.push(Effect::ScrollIntoView {
+                    list: PROJECT_FILTER_LIST,
+                    item,
+                });
+            }
         }
         NavKey::Enter => {
             let idx = model
@@ -64,7 +60,7 @@ pub(super) fn handle_filter_key(
                 close_project_filter(model, effects);
             }
         }
-        NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right | NavKey::Tab => {}
+        NavKey::Left | NavKey::Right | NavKey::Tab => {}
     }
 }
 

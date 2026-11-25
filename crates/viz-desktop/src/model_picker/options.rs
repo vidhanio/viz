@@ -290,13 +290,6 @@ pub(super) fn submenu(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> Opti
         if let Some(description) = &choice.description {
             entry = entry.subtitle(description);
         }
-        if checked {
-            entry = entry.trailing(
-                icon(&ui::CHECK, ICON_SMALL)
-                    .color(t.text_strong)
-                    .a11y_hidden(),
-            );
-        }
         items = items.child(entry.build(t).preserve_focus_on_press(true));
     }
     Some(

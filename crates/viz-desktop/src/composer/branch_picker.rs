@@ -1,17 +1,19 @@
 //! Searchable branch / base-ref combobox for the Home bottom Context Strip,
 //! reusing cached project checkouts.
 
-use rune::{El, Key, KeyEvent, Tx, icon, text};
-use rune_kit::{Placement, scrim};
+use rune::{El, KeyEvent, Tx};
+use rune_kit::Placement;
 use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
 use super::context_strip::{close_picker, strip_pill, worktree_branch_name};
 use crate::{
     app::Desktop,
     model::{NewThread, draft_branch_options},
-    theme::{ICON_SMALL, S6, Theme},
+    theme::{S6, Theme},
     ui::{self, RowDensity},
-    update::{ComposerMsg, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH, Msg, NavKey, SelectionMsg},
+    update::{
+        ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH, Msg, SelectionMsg,
+    },
 };
 
 const BRANCH_POPOVER_WIDTH: f32 = 280.0;
@@ -135,17 +137,18 @@ fn popover(
         .iter()
         .enumerate()
         .map(|(index, branch)| branch_row(branch, project, current, index == active_idx, t));
-    let empty_text = if s.model.checkouts(&project.path).is_some() {
-        "No matching refs."
-    } else {
+    let loading = s.model.checkouts(&project.path).is_none();
+    let empty_text = if loading {
         "Loading refs…"
+    } else {
+        "No matching refs"
     };
-    let mut shell = ui::combobox_shell("draft-branch-combobox")
+    let mut shell = ui::combobox_shell(DRAFT_BRANCH_LIST)
         .width(BRANCH_POPOVER_WIDTH)
         .max_height(224.0)
         .search(search)
         .items(rows)
-        .empty(text(empty_text).font(t.small).color(t.faint).role("status"));
+        .empty(ui::list_status(empty_text, loading, t));
     if is_new_worktree {
         shell = shell.footer(
             rune_kit::Switch::new(remote_base)
@@ -156,20 +159,15 @@ fn popover(
                 .build(&t.k),
         );
     }
-    let popover = shell
-        .build(t)
-        .role("dialog")
-        .label("Choose branch")
-        .focus_return(anchor)
-        .modal(true, close_picker);
-    layer.push(scrim("draft-branch-scrim", close_picker));
-    layer.push(rune_kit::popover::anchored(
-        &t.overlay,
-        popover,
+    shell.mount(
         anchor,
         Placement::TopStart,
         S6,
-    ));
+        "Choose branch",
+        close_picker,
+        t,
+        layer,
+    );
 }
 
 fn branch_row(
@@ -210,30 +208,13 @@ fn branch_row(
     if !tag.is_empty() {
         row = row.detail(tag);
     }
-    if selected {
-        row = row.trailing(
-            icon(&ui::CHECK, ICON_SMALL)
-                .color(t.accent_text)
-                .a11y_hidden(),
-        );
-    }
     row.build(t)
 }
 
 fn on_branch_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo {
+    let preedit = s.widgets.draft_branch_query.preedit().is_some();
+    let Some(key) = ui::nav_key(ev, preedit, tx) else {
         return false;
-    }
-    if s.widgets.draft_branch_query.preedit().is_some() {
-        return false;
-    }
-    let key = match ev.key {
-        Key::Down => NavKey::Down,
-        Key::Up => NavKey::Up,
-        Key::Enter if !tx.key_repeat() => NavKey::Enter,
-        Key::Enter => return true,
-        Key::Escape => NavKey::Escape,
-        _ => return false,
     };
     s.dispatch(Msg::Composer(ComposerMsg::DraftBranchKey(key)), tx);
     true

@@ -4,10 +4,6 @@
 
 use viz_client::protocol::{PromptRef, RunId, SendMode};
 
-pub use super::home::{
-    DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH, HOME_ENV_PICKER, HOME_PROJECT_PICKER,
-    HOME_PROJECT_SEARCH,
-};
 use super::{
     NavKey,
     composer_actions::{
@@ -19,6 +15,13 @@ use super::{
         toggle_draft_branch_picker, toggle_home_project_picker, toggle_project_pin,
     },
     selection::focus_draft,
+};
+pub use super::{
+    composer_actions::COMPLETION_LIST,
+    home::{
+        DRAFT_BRANCH_LIST, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH, HOME_ENV_PICKER,
+        HOME_PROJECT_LIST, HOME_PROJECT_PICKER, HOME_PROJECT_SEARCH,
+    },
 };
 use crate::{
     effects::{AttachmentSource, EditSync, Effect, ServerEffect},

@@ -72,13 +72,7 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
     let mut index = 0;
     for item in &list.items {
         content = content.child(match item {
-            ListItem::Header { key, label } => row()
-                .key(key)
-                .w_full()
-                .h(S24)
-                .px(S8)
-                .center_y()
-                .child(ui::section(label, t)),
+            ListItem::Header { key, label } => ui::list_header(key, label, t),
             ListItem::Model(model) => {
                 index += 1;
                 let highlighted = preview.as_ref() == Some(&model.model);
@@ -151,13 +145,6 @@ fn model_row(
 ) -> El {
     let key = model.model.row_key();
     let mut trailing = row().gap(S6).center_y();
-    if model.selected {
-        trailing = trailing.child(
-            icon(&ui::CHECK, ICON_SMALL)
-                .color(t.text_strong)
-                .a11y_hidden(),
-        );
-    }
     if model.disabled {
         trailing = trailing.child(rune_kit::Badge::new("Unavailable").build(&t.k));
     }
@@ -271,9 +258,7 @@ fn fold(key: &str, expanded: bool, hidden: usize, t: &Theme) -> El {
 
 fn empty_state(empty: ListEmpty, query: &str, t: &Theme) -> El {
     match empty {
-        ListEmpty::Loading => ui::skeleton_rows("model-skeleton", 5, S24, true, t)
-            .px(S8)
-            .py(S4),
+        ListEmpty::Loading => ui::skeleton_rows("model-skeleton", 5, S24, t).px(S8).py(S4),
         ListEmpty::NoFavorites => col()
             .key("model-empty")
             .w_full()

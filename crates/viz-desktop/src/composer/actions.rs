@@ -224,8 +224,6 @@ pub(super) struct PillPalette {
     accent_bg: Color,
     accent_text: Color,
     delegated_bg: Color,
-    info_bg: Color,
-    info: Color,
     steer: Color,
     text: Color,
     text_secondary: Color,
@@ -233,6 +231,7 @@ pub(super) struct PillPalette {
     success: Color,
     muted: Color,
     danger: Color,
+    warning: Color,
 }
 
 impl PillPalette {
@@ -244,8 +243,6 @@ impl PillPalette {
             accent_bg: t.accent.alpha(tint),
             accent_text: t.accent_text,
             delegated_bg: t.delegated.alpha(tint),
-            info_bg: t.info.alpha(tint),
-            info: t.info,
             steer: t.steer,
             text: t.text,
             text_secondary: t.text_secondary,
@@ -253,12 +250,24 @@ impl PillPalette {
             success: t.success,
             muted: t.muted,
             danger: t.danger,
+            warning: t.warning,
+        }
+    }
+
+    /// Resolves a [`ui::Tone`] against the captured palette.
+    const fn tone(&self, tone: ui::Tone) -> Color {
+        match tone {
+            ui::Tone::Neutral => self.muted,
+            ui::Tone::Success => self.success,
+            ui::Tone::Danger => self.danger,
+            ui::Tone::Warning => self.warning,
+            ui::Tone::Merged => self.delegated,
         }
     }
 
     /// Styles the typed target carried by the editor mark.
     pub(super) fn style(&self, mark: &str) -> PillStyle {
-        use viz_client::protocol::{GitHubItemKind, PromptRef};
+        use viz_client::protocol::PromptRef;
 
         let style = PillStyle::default().bg(self.pill_bg).fg(self.text);
         match super::codec::PillRef::from_mark(mark).map(|mark| mark.target) {
@@ -273,7 +282,10 @@ impl PillPalette {
                 .bg(self.accent_bg)
                 .fg(self.accent_text)
                 .icon(&ui::THREAD),
-            Some(PromptRef::Task { .. }) => style.bg(self.info_bg).fg(self.info).icon(&ui::BOT),
+            Some(PromptRef::Task { .. }) => style
+                .bg(self.delegated_bg)
+                .fg(self.delegated)
+                .icon(&ui::BOT),
             Some(PromptRef::Environment { .. }) => style.icon(&ui::SERVER),
             Some(PromptRef::Model { harness, .. }) => {
                 let glyph = harness.as_deref().map_or(&ui::CPU, ui::harness_icon);
@@ -282,15 +294,8 @@ impl PillPalette {
             Some(PromptRef::Skill { .. }) => style.fg(self.steer).icon(&ui::SPARKLES),
             Some(PromptRef::Attachment { name, .. }) => style.icon(rune_kit::file_icon(&name)),
             Some(PromptRef::GitHub { item }) => {
-                let (fg, glyph) = match (item.kind, item.state.to_ascii_lowercase().as_str()) {
-                    (GitHubItemKind::PullRequest, "merged") => (self.delegated, &ui::GIT_MERGE),
-                    (GitHubItemKind::PullRequest, "draft") => (self.muted, &ui::PR_DRAFT),
-                    (GitHubItemKind::PullRequest, "closed") => (self.danger, &ui::PR_CLOSED),
-                    (GitHubItemKind::PullRequest, _) => (self.success, &ui::PR_OPEN),
-                    (GitHubItemKind::Issue, "closed") => (self.delegated, &ui::CIRCLE_CHECK),
-                    (GitHubItemKind::Issue, _) => (self.success, &ui::CIRCLE_DOT),
-                };
-                style.fg(fg).icon(glyph)
+                let (glyph, tone) = ui::github_state(item.kind, &item.state);
+                style.fg(self.tone(tone)).icon(glyph)
             }
             _ => style.fg(self.text_secondary),
         }

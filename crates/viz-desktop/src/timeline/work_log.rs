@@ -234,13 +234,6 @@ fn thinking_header(
                 .min_w(0.0)
                 .truncate(),
         );
-    let lead = motion::text_shimmer(
-        format!("{key}-shimmer"),
-        streaming,
-        lead,
-        rune::Color::WHITE,
-        if t.k.dark { 0.9 } else { 0.62 },
-    );
 
     let mut head = row()
         .key(header_key.clone())
@@ -268,10 +261,6 @@ fn thinking_header(
     head
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "renders compact tool row header with icon, shimmer, diff stats, status, and click target"
-)]
 fn tool_header(
     s: &Desktop,
     tool: &Tool,
@@ -325,13 +314,6 @@ fn tool_header(
                 }),
         ))
         .child(label_el);
-    let lead = motion::text_shimmer(
-        format!("{}-shimmer", tool.key),
-        running,
-        lead,
-        rune::Color::WHITE,
-        if t.k.dark { 0.9 } else { 0.62 },
-    );
     let mut head = row()
         .key(header_key.clone())
         .w_full()

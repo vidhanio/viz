@@ -3,7 +3,8 @@
 
 use rune::{Color, El, Icon, Tx, col, icon, row, text};
 
-use crate::theme::{HAIRLINE, ICON, RADIUS_XS, S2, S8, Theme};
+use super::{CHECK, section};
+use crate::theme::{HAIRLINE, ICON, ICON_SMALL, RADIUS_XS, S2, S8, S24, Theme};
 
 type ElHook = Box<dyn FnOnce(El) -> El>;
 
@@ -42,6 +43,7 @@ pub struct ListRow {
     key: String,
     title: String,
     subtitle: Option<String>,
+    subtitle_el: Option<El>,
     density: RowDensity,
     leading: Option<El>,
     leading_icon: Option<&'static Icon>,
@@ -60,6 +62,7 @@ pub fn list_row(key: impl Into<String>, title: impl Into<String>) -> ListRow {
         key: key.into(),
         title: title.into(),
         subtitle: None,
+        subtitle_el: None,
         density: RowDensity::Default,
         leading: None,
         leading_icon: None,
@@ -73,11 +76,32 @@ pub fn list_row(key: impl Into<String>, title: impl Into<String>) -> ListRow {
     }
 }
 
+/// Standard `24pt` section header row for grouped listboxes and pickers.
+pub fn list_header(key: impl Into<String>, label: &str, t: &Theme) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(S24)
+        .px(S8)
+        .center_y()
+        .child(section(label, t))
+}
+
 impl ListRow {
     /// Adds a quiet truncated second line and switches density to
     /// [`RowDensity::Tall`] unless overridden.
     pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = Some(subtitle.into());
+        if self.density == RowDensity::Default {
+            self.density = RowDensity::Tall;
+        }
+        self
+    }
+
+    /// Adds a custom second-line element (e.g. a rich search snippet) and
+    /// switches density to [`RowDensity::Tall`] unless overridden.
+    pub fn subtitle_el(mut self, subtitle: El) -> Self {
+        self.subtitle_el = Some(subtitle);
         if self.density == RowDensity::Default {
             self.density = RowDensity::Tall;
         }
@@ -116,8 +140,8 @@ impl ListRow {
         self
     }
 
-    /// Marks the row as the chosen/active item (`t.selected_subtle` or
-    /// `t.selected` fill and strong ink).
+    /// Marks the row as the chosen/current item: `t.selected_subtle` fill,
+    /// strong ink, and the standard trailing check mark.
     pub const fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
@@ -155,16 +179,8 @@ impl ListRow {
         self
     }
 
-    /// Builds the list row element against `t`.
-    pub fn build(self, t: &Theme) -> El {
-        let active = self.selected || self.highlighted;
-        let fill = if self.highlighted {
-            t.selected
-        } else if self.selected {
-            t.selected_subtle
-        } else {
-            Color::TRANSPARENT
-        };
+    /// Title and optional subtitle column, taking any custom subtitle element.
+    fn labels(&mut self, active: bool, t: &Theme) -> El {
         let title_color = if self.disabled {
             t.faint
         } else if active {
@@ -172,8 +188,6 @@ impl ListRow {
         } else {
             t.text
         };
-        let icon_color = if active { t.text } else { t.icon_muted };
-
         let mut title = text(&self.title)
             .font(if self.density == RowDensity::Compact {
                 t.panel_row
@@ -189,7 +203,7 @@ impl ListRow {
             title = title.group_color(t.text_strong);
         }
 
-        let mut labels = col()
+        let labels = col()
             .min_w(0.0)
             .shrink()
             .grow(1.0)
@@ -197,14 +211,30 @@ impl ListRow {
             .a11y_hidden()
             .child(title);
         if let Some(subtitle) = &self.subtitle {
-            labels = labels.child(
+            labels.child(
                 text(subtitle)
                     .font(t.small)
                     .color(t.muted)
                     .truncate()
                     .help_when_truncated(subtitle),
-            );
+            )
+        } else {
+            labels.children(self.subtitle_el.take())
         }
+    }
+
+    /// Builds the list row element against `t`.
+    pub fn build(mut self, t: &Theme) -> El {
+        let active = self.selected || self.highlighted;
+        let fill = if self.highlighted {
+            t.selected
+        } else if self.selected {
+            t.selected_subtle
+        } else {
+            Color::TRANSPARENT
+        };
+        let icon_color = if active { t.text } else { t.icon_muted };
+        let labels = self.labels(active, t);
 
         let mut item = row()
             .key(&self.key)
@@ -229,6 +259,7 @@ impl ListRow {
                 item = item.hover(t.hover_wash).press(t.pressed_wash);
             }
             if let Some(input_key) = self.focus_for {
+                item = item.focusable(false).preserve_focus_on_press(true);
                 if self.highlighted {
                     item = item.focus_ring_for(input_key, HAIRLINE, -HAIRLINE, t.accent);
                 }
@@ -238,18 +269,22 @@ impl ListRow {
                     .focus_ring(HAIRLINE, -HAIRLINE, t.accent);
             }
         }
-        if let Some(leading) = self.leading {
-            item = item.child(leading.a11y_hidden());
-        } else if let Some(glyph) = self.leading_icon {
-            let mut mark = icon(glyph, ICON).color(icon_color).a11y_hidden();
-            if !self.disabled {
-                mark = mark.group_color(t.text);
-            }
-            item = item.child(mark);
-        }
-        item = item.child(labels);
+        let leading = self.leading.or_else(|| {
+            self.leading_icon.map(|glyph| {
+                let mark = icon(glyph, ICON).color(icon_color);
+                if self.disabled {
+                    mark
+                } else {
+                    mark.group_color(t.text)
+                }
+            })
+        });
+        item = item.children(leading.map(El::a11y_hidden)).child(labels);
         if let Some(detail) = self.detail {
             item = item.child(text(detail).font(t.mono_micro).color(t.faint).a11y_hidden());
+        }
+        if self.selected {
+            item = item.child(icon(&CHECK, ICON_SMALL).color(t.accent_text).a11y_hidden());
         }
         if let Some(trailing) = self.trailing {
             item = item.child(trailing);

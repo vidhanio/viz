@@ -4,14 +4,14 @@
 
 mod page;
 
-use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, Span, Tx, col, icon, rich, row, text};
+use rune::{El, Icon, KeyEvent, ScrollSpec, Span, Tx, col, icon, rich, row, text};
 use rune_kit::{Keybind, TextInput};
 
 use crate::{
     app::Desktop,
     model::{PaletteChoice, PaletteCommand, PaletteRow, PaletteSearch, palette_rows, thread_title},
     projects,
-    theme::{DIALOG_INSET, HAIRLINE, ICON, PALETTE_WIDTH, S4, S8, S16, S24, S32, Size, Theme},
+    theme::{DIALOG_INSET, ICON, PALETTE_WIDTH, S4, S8, S16, S32, Size, Theme},
     ui,
     update::{Msg, NavKey, PaletteMsg},
 };
@@ -39,22 +39,11 @@ const fn command_glyph(command: PaletteCommand) -> &'static Icon {
 }
 
 fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx, choices: &[PaletteChoice]) -> bool {
-    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo {
+    let preedit = s.widgets.palette_query.preedit().is_some();
+    let Some(key) = ui::nav_key(ev, preedit, tx).filter(|key| *key != NavKey::Escape) else {
         return false;
-    }
-    if s.widgets.palette_query.preedit().is_some() {
-        return false;
-    }
-    let key = match ev.key {
-        Key::Down => NavKey::Down,
-        Key::Up => NavKey::Up,
-        Key::Enter => NavKey::Enter,
-        _ => return false,
     };
     if choices.is_empty() {
-        return true;
-    }
-    if key == NavKey::Enter && tx.key_repeat() {
         return true;
     }
     s.dispatch(
@@ -95,74 +84,37 @@ fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> E
         PaletteRow::Thread(thread) => (ui::harness_icon(&thread.harness), thread_title(thread)),
         PaletteRow::Message(hit) => (&ui::SEARCH, m.title(hit.thread)),
     };
-    let label = text(title)
-        .font(if active { t.ui_medium } else { t.ui })
-        .color(if active { t.text } else { t.muted })
-        .group_color(t.text)
-        .truncate();
-    let labels = col().grow(1.0).shrink().min_w(0.0).child(label);
-    let labels = if let PaletteRow::Message(hit) = result {
-        labels.child(snippet(&hit.snippet, t))
-    } else {
-        labels
-    };
-    let mut item = row()
-        .key(choice.key())
-        .role("option")
-        .label(title)
-        .focus_selected(active)
-        .focusable(false)
-        .preserve_focus_on_press(true)
-        .w_full()
-        .min_h(S32)
-        .px(S8)
-        .py(S4)
-        .gap(S8)
-        .center_y()
-        .radius(Size::Default.radius())
-        .fill(if active {
-            t.selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_group();
-    if active {
-        item = item.focus_ring_for(FIELD, HAIRLINE, -HAIRLINE, t.accent);
-    }
     let mark = match result {
         PaletteRow::Project(_, project) => projects::mark(project, ICON, t),
         _ => icon(glyph, ICON)
             .color(if active { t.accent_text } else { t.muted })
-            .group_color(if active { t.accent_text } else { t.text })
-            .a11y_hidden(),
+            .group_color(if active { t.accent_text } else { t.text }),
     };
-    item = item
-        .child(mark)
-        .child(labels)
+    let mut item = ui::list_row(choice.key(), title)
+        .leading(mark)
+        .highlighted(active)
+        .focus_ring_for(FIELD)
         .on_press_tx(move |s: &mut Desktop, tx| {
             s.dispatch(Msg::Palette(PaletteMsg::Choose(choice)), tx);
         });
+    if let PaletteRow::Message(hit) = result {
+        item = item.subtitle_el(snippet(&hit.snippet, t));
+    }
     if let PaletteRow::Thread(thread) = result
         && let Some(project) = thread
             .project
             .as_deref()
             .and_then(|id| m.cache().project(id))
     {
-        item = item.child(
-            text(&project.name)
-                .font(t.small)
-                .color(t.muted)
-                .truncate()
-                .shrink()
-                .a11y_hidden(),
-        );
+        item = item.detail(&project.name);
     }
     if let PaletteRow::Command(command) = result
         && let Some(shortcut) = command.shortcut()
     {
-        item = item.child(rune_kit::Keybind::new(&[ui::COMMAND_KEY, shortcut]).build(&t.k));
+        item =
+            item.trailing(rune_kit::Keybind::new(&[ui::COMMAND_KEY, shortcut]).build(&t.overlay));
     }
-    item
+    item.build(t)
 }
 
 fn search_note(s: &Desktop, any_choices: bool, t: &Theme) -> Option<El> {
@@ -259,14 +211,7 @@ pub fn mount(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         let name = result.group(recent);
         if name != group {
             group = name;
-            list = list.child(
-                row()
-                    .key(name)
-                    .h(S24)
-                    .px(S8)
-                    .center_y()
-                    .child(ui::section(name, t)),
-            );
+            list = list.child(ui::list_header(name, name, t));
         }
         let choice = result.choice();
         choices.push(choice);

@@ -4,7 +4,7 @@
 
 use rune::{El, Icon, col, icon, row, text};
 use rune_kit::{HoverCard, Placement};
-use viz_client::protocol::{GitHubPull, GitHubPullState, ThreadStatus, ThreadSummary};
+use viz_client::protocol::{GitHubPull, ThreadStatus, ThreadSummary};
 
 use crate::{
     app::Desktop,
@@ -189,12 +189,8 @@ fn meta_row(glyph: &'static Icon, ink: rune::Color, label: &str, t: &Theme) -> E
 }
 
 fn pr_meta_row(pr: &GitHubPull, t: &Theme) -> El {
-    let (glyph, color) = match pr.state {
-        GitHubPullState::Open if pr.draft => (&ui::PR_DRAFT, t.faint),
-        GitHubPullState::Open => (&ui::PR_OPEN, t.success),
-        GitHubPullState::Merged => (&ui::GIT_MERGE, t.delegated),
-        GitHubPullState::Closed => (&ui::PR_CLOSED, t.danger),
-    };
+    let (glyph, tone, _) = ui::pr_state(pr);
+    let color = tone.color(t);
     let mut item = row()
         .w_full()
         .gap(S6)

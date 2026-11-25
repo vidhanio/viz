@@ -274,7 +274,7 @@ pub(super) fn composer_at(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
-/// Tucked `/` slash-command drawer with built-ins (`/model`, `/clear`,
+/// Tucked `/` slash-command drawer with built-ins (`/model`, `/new`,
 /// `/compact`) and ACP harness commands.
 pub(super) fn composer_slash(s: &mut Desktop) {
     seed_workspace(&mut s.model);

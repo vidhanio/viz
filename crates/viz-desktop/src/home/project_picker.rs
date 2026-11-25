@@ -2,8 +2,8 @@
 //! `combobox_shell` with pinned projects, hover/pinned pin toggles, remote
 //! environment badge, `"No project"`, and `"Add project"` footer).
 
-use rune::{El, Key, KeyEvent, Tx, icon, row, text};
-use rune_kit::{Placement, scrim};
+use rune::{El, KeyEvent, Tx, icon, row, text};
+use rune_kit::Placement;
 
 use super::PROJECT_TRIGGER_KEY;
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     model::{HomeProjectOption, home_project_options},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S4, S6, S8, Theme},
     ui::{self, RowDensity},
-    update::{ComposerMsg, HOME_PROJECT_SEARCH, Msg, NavKey, SelectionMsg},
+    update::{ComposerMsg, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH, Msg, SelectionMsg},
 };
 
 /// Width of the Home hero Project Picker combobox popup (`w-72` = `288pt`).
@@ -63,12 +63,6 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         })
         .collect();
 
-    let empty = text("No matching projects.")
-        .font(t.small)
-        .color(t.faint)
-        .py(S8)
-        .role("status");
-
     let footer = row()
         .key("home-project-add")
         .role("button")
@@ -106,27 +100,22 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                 .a11y_hidden(),
         );
 
-    let shell = ui::combobox_shell("home-project-picker")
+    ui::combobox_shell(HOME_PROJECT_LIST)
         .width(PROJECT_PICKER_WIDTH)
         .max_height(240.0)
         .search(search)
         .items(items)
-        .empty(empty)
+        .empty(ui::list_status("No matching projects", false, t))
         .footer(footer)
-        .build(t)
-        .role("dialog")
-        .label("Choose project")
-        .focus_return(PROJECT_TRIGGER_KEY)
-        .modal(true, close_project_picker);
-
-    layer.push(scrim("home-project-scrim", close_project_picker));
-    layer.push(rune_kit::popover::anchored(
-        &t.overlay,
-        shell,
-        PROJECT_TRIGGER_KEY,
-        Placement::Bottom,
-        S6,
-    ));
+        .mount(
+            PROJECT_TRIGGER_KEY,
+            Placement::Bottom,
+            S6,
+            "Choose project",
+            close_project_picker,
+            t,
+            layer,
+        );
 }
 
 fn picker_row(
@@ -140,7 +129,7 @@ fn picker_row(
     match option {
         HomeProjectOption::NoProject => {
             let selected = current_path.is_none();
-            let mut item = ui::list_row(option.key(), "No project")
+            ui::list_row(option.key(), "No project")
                 .density(RowDensity::Compact)
                 .leading(
                     icon(&ui::MESSAGE_SQUARE_DASHED, ICON_MD)
@@ -152,15 +141,8 @@ fn picker_row(
                 .focus_ring_for(HOME_PROJECT_SEARCH)
                 .on_press_tx(|s: &mut Desktop, tx| {
                     s.dispatch(Msg::Selection(SelectionMsg::ChooseDraftProject(None)), tx);
-                });
-            if selected {
-                item = item.trailing(
-                    icon(&ui::CHECK, ICON_SMALL)
-                        .color(t.accent_text)
-                        .a11y_hidden(),
-                );
-            }
-            item.build(t)
+                })
+                .build(t)
         }
         HomeProjectOption::Project(project) => {
             let selected = current_path == Some(project.path.as_str());
@@ -174,13 +156,6 @@ fn picker_row(
                     rune_kit::Badge::new(env)
                         .variant(rune_kit::BadgeVariant::Subtle)
                         .build(&t.k)
-                        .a11y_hidden(),
-                );
-            }
-            if selected {
-                trailing = trailing.child(
-                    icon(&ui::CHECK, ICON_SMALL)
-                        .color(t.accent_text)
                         .a11y_hidden(),
                 );
             }
@@ -240,18 +215,9 @@ fn close_project_picker(s: &mut Desktop) {
 }
 
 fn on_project_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo {
+    let preedit = s.widgets.home_project_query.preedit().is_some();
+    let Some(key) = ui::nav_key(ev, preedit, tx) else {
         return false;
-    }
-    if s.widgets.home_project_query.preedit().is_some() {
-        return false;
-    }
-    let key = match ev.key {
-        Key::Down => NavKey::Down,
-        Key::Up => NavKey::Up,
-        Key::Enter => NavKey::Enter,
-        Key::Escape => NavKey::Escape,
-        _ => return false,
     };
     s.dispatch(Msg::Composer(ComposerMsg::HomeProjectKey(key)), tx);
     true

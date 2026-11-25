@@ -318,7 +318,7 @@ pub fn commit_dialog(s: &Desktop, t: &Theme, overlays: &mut Vec<El>) {
         Some(
             ui::list_row(format!("commit-file-{path}"), &path)
                 .selected(selected)
-                .leading_icon(if selected { &ui::CHECK } else { &ui::FILE_DIFF })
+                .leading_icon(&ui::FILE_DIFF)
                 .trailing(super::diff_panel::stat(stat, t))
                 .disabled(git.busy)
                 .on_press_tx(move |s: &mut Desktop, tx| {

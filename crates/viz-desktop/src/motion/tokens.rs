@@ -1,4 +1,4 @@
-//! Spring, travel, scale, stagger, and shimmer constants for `viz-desktop`.
+//! Spring, travel, scale, and stagger constants for `viz-desktop`.
 
 use rune::{Spring, SpringPair};
 
@@ -71,10 +71,6 @@ pub const STAGGER_STEP: f32 = 0.025;
 pub const STAGGER_MAX_ITEMS: usize = 6;
 /// Row counts above this threshold skip per-row stagger and enter together.
 pub const STAGGER_BULK_LIMIT: usize = 12;
-
-/// Linear sweep period for live thinking and running tool shimmer bands
-/// (seconds).
-pub const SHIMMER_PERIOD: f32 = 1.8;
 
 /// Reference width for `PaneMotion::scale_with_width` (points).
 pub(super) const PANE_REF_WIDTH: f32 = 360.0;

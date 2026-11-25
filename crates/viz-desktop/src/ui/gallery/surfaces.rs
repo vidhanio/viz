@@ -331,17 +331,11 @@ pub(super) fn feedback_card(state: &GalleryState, reduced: bool, t: &Theme) -> E
                             } else {
                                 "Loading workspace…"
                             },
-                            Some("Linear shimmer freezes under Reduce Motion"),
+                            Some("Spinner pauses under Reduce Motion"),
                             LoadingDelay::Immediate,
                             t,
                         ))
-                        .child(ui::skeleton_rows(
-                            "gal-skel",
-                            3,
-                            18.0,
-                            state.switches.shimmer,
-                            t,
-                        )),
+                        .child(ui::skeleton_rows("gal-skel", 3, 18.0, t)),
                 ),
         );
     gallery_card(

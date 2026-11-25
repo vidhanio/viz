@@ -4,13 +4,17 @@
 use super::{NavKey, selection::focus_draft};
 use crate::{
     effects::{EditSync, EditTarget, Effect, ProjectChange, ServerEffect},
-    model::{Model, OptimisticUndo, draft_branch_options, home_project_options},
+    model::{Model, OptimisticUndo, draft_branch_options, home_project_options, step_index},
 };
 
 /// Element key of the Home hero Project Picker search input.
 pub const HOME_PROJECT_SEARCH: &str = "home-project-search";
 /// Element key of the Home context strip branch picker search input.
 pub const DRAFT_BRANCH_SEARCH: &str = "draft-branch-search";
+/// Scroll list key of the Home hero Project Picker combobox.
+pub const HOME_PROJECT_LIST: &str = "home-project-list";
+/// Scroll list key of the Home context strip branch picker combobox.
+pub const DRAFT_BRANCH_LIST: &str = "draft-branch-list";
 /// `open_picker` key for the Home hero Project Picker.
 pub const HOME_PROJECT_PICKER: &str = "draft-project";
 /// `open_picker` key for the Home context strip branch/base-ref picker.
@@ -59,17 +63,16 @@ pub(super) fn handle_home_project_key(model: &mut Model, key: NavKey, effects: &
             close_home_project_picker(model, effects);
             effects.push(focus_draft());
         }
-        NavKey::Down if !options.is_empty() => {
-            model.composer.home_project.highlighted =
-                (model.composer.home_project.highlighted + 1) % options.len();
-        }
-        NavKey::Up if !options.is_empty() => {
-            model.composer.home_project.highlighted = model
-                .composer
-                .home_project
-                .highlighted
-                .checked_sub(1)
-                .unwrap_or(options.len() - 1);
+        NavKey::Down | NavKey::Up => {
+            let current = Some(model.composer.home_project.highlighted);
+            if let Some(next) = step_index(current, options.len(), key == NavKey::Down) {
+                let item = options[next].key();
+                model.composer.home_project.highlighted = next;
+                effects.push(Effect::ScrollIntoView {
+                    list: HOME_PROJECT_LIST,
+                    item,
+                });
+            }
         }
         NavKey::Enter => {
             let idx = model
@@ -85,7 +88,7 @@ pub(super) fn handle_home_project_key(model: &mut Model, key: NavKey, effects: &
                 ));
             }
         }
-        NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right | NavKey::Tab => {}
+        NavKey::Left | NavKey::Right | NavKey::Tab => {}
     }
 }
 
@@ -167,20 +170,16 @@ pub(super) fn handle_draft_branch_key(model: &mut Model, key: NavKey, effects: &
             )));
             effects.push(focus_draft());
         }
-        NavKey::Down | NavKey::Up if !branches.is_empty() => {
-            let count = branches.len();
-            let current = model.composer.draft_branch.highlighted.min(count - 1);
-            let next = if key == NavKey::Up {
-                (current + count - 1) % count
-            } else {
-                (current + 1) % count
-            };
-            let item = format!("draft-branch-{}", branches[next].name);
-            model.composer.draft_branch.highlighted = next;
-            effects.push(Effect::ScrollIntoView {
-                list: "draft-branch-combobox-scroll",
-                item,
-            });
+        NavKey::Down | NavKey::Up => {
+            let current = Some(model.composer.draft_branch.highlighted);
+            if let Some(next) = step_index(current, branches.len(), key == NavKey::Down) {
+                let item = format!("draft-branch-{}", branches[next].name);
+                model.composer.draft_branch.highlighted = next;
+                effects.push(Effect::ScrollIntoView {
+                    list: DRAFT_BRANCH_LIST,
+                    item,
+                });
+            }
         }
         NavKey::Enter => {
             let idx = model
@@ -197,6 +196,6 @@ pub(super) fn handle_draft_branch_key(model: &mut Model, key: NavKey, effects: &
                 ));
             }
         }
-        NavKey::Up | NavKey::Down | NavKey::Left | NavKey::Right | NavKey::Tab => {}
+        NavKey::Left | NavKey::Right | NavKey::Tab => {}
     }
 }

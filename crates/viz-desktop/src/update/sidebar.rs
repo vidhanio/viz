@@ -23,6 +23,8 @@ use crate::{
     },
 };
 
+/// Scroll list key of the project filter combobox.
+pub const PROJECT_FILTER_LIST: &str = "project-filter-list";
 /// Element key of the project filter combobox search input.
 pub const PROJECT_FILTER_INPUT: &str = "project-filter-input";
 /// Element key of the inline thread title rename input.

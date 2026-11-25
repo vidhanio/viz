@@ -24,8 +24,8 @@ mod timeline;
 
 pub use self::{
     composer::{
-        ComposerMsg, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH, HOME_ENV_PICKER,
-        HOME_PROJECT_PICKER, HOME_PROJECT_SEARCH,
+        COMPLETION_LIST, ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH,
+        HOME_ENV_PICKER, HOME_PROJECT_LIST, HOME_PROJECT_PICKER, HOME_PROJECT_SEARCH,
     },
     model_picker::ModelPickerMsg,
     model_picker_keys::PickerKey,
@@ -33,7 +33,7 @@ pub use self::{
     selection::SelectionMsg,
     server::ServerMsg,
     shell::ShellMsg,
-    sidebar::{INLINE_RENAME_INPUT, PROJECT_FILTER_INPUT, SidebarMsg},
+    sidebar::{INLINE_RENAME_INPUT, PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST, SidebarMsg},
     timeline::TimelineMsg,
 };
 use crate::{effects::Effect, model::Model};

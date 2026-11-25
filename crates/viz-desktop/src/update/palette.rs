@@ -15,6 +15,7 @@ use crate::{
         Model, ModelMenuState, NewThread, PaletteChoice, PaletteCommand, PaletteSearch,
         SidebarEdit,
         projects::{Destination, ProjectAction, ProjectView},
+        step_index,
     },
 };
 
@@ -208,10 +209,8 @@ fn handle_key(
     match key {
         NavKey::Enter => choose(model, choices[active], effects),
         NavKey::Down | NavKey::Up => {
-            let next = if key == NavKey::Down {
-                (active + 1) % choices.len()
-            } else {
-                active.checked_sub(1).unwrap_or(choices.len() - 1)
+            let Some(next) = step_index(Some(active), choices.len(), key == NavKey::Down) else {
+                return;
             };
             let choice = choices[next];
             model.palette.active = Some(choice);

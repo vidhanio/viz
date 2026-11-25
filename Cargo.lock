@@ -4479,17 +4479,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rune-fx"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?branch=dev#761555829efe531efb83ff2a3ba60705262d69be"
-dependencies = [
- "bytemuck",
- "rune-motion",
- "rune-staging",
- "wgpu",
-]
-
-[[package]]
 name = "rune-gpu"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?branch=dev#761555829efe531efb83ff2a3ba60705262d69be"
@@ -6357,7 +6346,6 @@ dependencies = [
  "pulldown-cmark",
  "rfd 0.18.0",
  "rune",
- "rune-fx",
  "rune-kit",
  "rune-notify",
  "serde",
@@ -6374,7 +6362,6 @@ dependencies = [
  "viz-client",
  "viz-config",
  "viz-fs",
- "wgpu",
  "windows-sys 0.61.2",
 ]
 

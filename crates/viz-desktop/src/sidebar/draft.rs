@@ -106,7 +106,7 @@ pub(super) fn empty_primary_state(s: &Desktop, t: &Theme) -> El {
             .w_full()
             .px(S4)
             .py(S8)
-            .child(ui::skeleton_rows("sidebar-skeleton", 4, 56.0, true, t));
+            .child(ui::skeleton_rows("sidebar-skeleton", 4, 56.0, t));
     }
     if matches!(m.connection.status, Status::Error(_)) && m.cache().thread_count() == 0 {
         return col()

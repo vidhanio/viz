@@ -1,14 +1,17 @@
 //! Paged checkout ref search and worktree base selection.
 
-use rune::{El, ScrollSpec, col, row, text};
+use rune::{El, ScrollSpec, col};
 use rune_kit::Placement;
 
 use crate::{
     app::Desktop,
-    model::git::{BranchChoice, BranchChoiceAction, CARD_WIDTH, Popup},
-    theme::{S2, S4, S6, S8, S12, Theme},
+    model::{
+        git::{BranchChoice, BranchChoiceAction, CARD_WIDTH, Popup},
+        step_index,
+    },
+    theme::{S2, S4, Theme},
     ui,
-    update::GitMsg,
+    update::{GitMsg, NavKey},
 };
 
 const ANCHOR: &str = "git-branch-trigger";
@@ -31,21 +34,21 @@ pub fn view(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> El {
         })
         .build(t);
     if open {
-        overlays.push(
-            rune_kit::popover::anchored(
-                &t.overlay,
-                ui::popover_frame("git-branches", CARD_WIDTH, t).child(contents(s, t)),
-                ANCHOR,
-                Placement::BottomEnd,
-                S4,
-            )
-            .modal(true, super::close_popup),
+        picker(s, t).mount(
+            ANCHOR,
+            Placement::BottomEnd,
+            S4,
+            "Choose branch",
+            super::close_popup,
+            t,
+            overlays,
         );
     }
     trigger
 }
 
-fn contents(s: &Desktop, t: &'static Theme) -> El {
+/// Branch combobox: the shared shell around a virtualized, paginated ref list.
+fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
     let git = &s.model.git;
     let choices = &git.branch_choices;
     let active = git
@@ -66,36 +69,34 @@ fn contents(s: &Desktop, t: &'static Theme) -> El {
         })
         .build(&t.k)
         .key("git-branch-search");
-    let list = if choices.is_empty() {
-        let label = if git.branches.is_some() {
-            "No refs found"
-        } else {
+    let mut shell = ui::combobox_shell("git-branch-scroll")
+        .width(CARD_WIDTH)
+        .search(search);
+    shell = if choices.is_empty() {
+        let loading = git.branches.is_none() && git.error.is_none();
+        let label = if loading {
             "Loading refs…"
+        } else {
+            "No refs found"
         };
-        text(git.error.as_deref().unwrap_or(label))
-            .font(t.small)
-            .color(t.muted)
-            .padding(S12)
+        shell.empty(ui::list_status(
+            git.error.as_deref().unwrap_or(label),
+            loading,
+            t,
+        ))
     } else {
-        branch_list(choices.len(), git.branch_choices_rev, t)
+        shell.list(branch_list(choices.len(), git.branch_choices_rev, t))
     };
-    let mut body = col()
-        .w_full()
-        .child(row().w_full().px(S6).py(S4).child(search))
-        .child(ui::rule(t))
-        .child(list);
     if git.new_worktree {
-        body = body.child(ui::rule(t)).child(
-            row().w_full().px(S8).py(S6).child(
-                rune_kit::Switch::new(git.remote_base)
-                    .label("Start from remote")
-                    .description("Use the tracked remote branch or the matching branch on origin")
-                    .on_toggle_tx(|s: &mut Desktop, tx| super::dispatch(s, GitMsg::RemoteBase, tx))
-                    .build(&t.k),
-            ),
+        shell = shell.footer(
+            rune_kit::Switch::new(git.remote_base)
+                .label("Start from remote")
+                .description("Use the tracked remote branch or the matching branch on origin")
+                .on_toggle_tx(|s: &mut Desktop, tx| super::dispatch(s, GitMsg::RemoteBase, tx))
+                .build(&t.k),
         );
     }
-    body
+    shell
 }
 
 fn branch_list(count: usize, version: u64, t: &'static Theme) -> El {
@@ -185,16 +186,10 @@ fn branch_row(s: &Desktop, choice: &BranchChoice, t: &Theme) -> El {
 }
 
 fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-    use rune::Key;
-    if event.mods.ctrl
-        || event.mods.cmd
-        || event.mods.alt
-        || event.mods.shift
-        || event.mods.logo
-        || s.widgets.git_query.preedit().is_some()
-    {
+    let preedit = s.widgets.git_query.preedit().is_some();
+    let Some(key) = ui::nav_key(event, preedit, tx).filter(|key| *key != NavKey::Escape) else {
         return false;
-    }
+    };
     let git = &s.model.git;
     let enabled: Vec<usize> = git
         .branch_choices
@@ -209,10 +204,14 @@ fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if count == 0 {
         return false;
     }
-    let pos = match event.key {
-        Key::Down => active.map_or(0, |i| (i + 1).min(count - 1)),
-        Key::Up => active.map_or(count - 1, |i| i.saturating_sub(1)),
-        Key::Enter if !tx.key_repeat() => {
+    let pos = match key {
+        NavKey::Down | NavKey::Up => {
+            let Some(pos) = step_index(active, count, key == NavKey::Down) else {
+                return false;
+            };
+            pos
+        }
+        NavKey::Enter => {
             let Some(pos) = active else {
                 return false;
             };

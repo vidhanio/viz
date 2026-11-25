@@ -10,8 +10,8 @@ use viz_client::protocol::{
 };
 
 pub use super::completion_match::{
-    matching_commands, matching_files, matching_github, matching_models, matching_skills,
-    matching_threads_and_tasks,
+    matching_commands, matching_files, matching_github, matching_models, matching_models_counted,
+    matching_skills, matching_threads_and_tasks,
 };
 use super::{CompletionKind, CompletionToken, DraftCursor, DraftPill, Model};
 
@@ -20,8 +20,8 @@ use super::{CompletionKind, CompletionToken, DraftCursor, DraftPill, Model};
 pub enum BuiltinCommand {
     /// Open the Model Picker.
     Model,
-    /// Start a fresh session in the current project.
-    Clear,
+    /// Start a new thread in the current project.
+    New,
     /// Compact or summarize the conversation.
     Compact,
 }

@@ -16,11 +16,9 @@
 //! - In-place icon crossfade / morph: [`icon_morph`].
 //! - Number roll for counters and diff stats: [`rolling_count`],
 //!   [`rolling_diff_stat`].
-//! - Live row shimmer: [`shimmer_band`].
 //! - Shared-element move: [`shared_pill`], [`shared_surface`], [`launch_from`].
 //! - Panel slide: [`pane_motion`], [`stable_content`].
 
-mod fx;
 mod presence;
 mod tokens;
 mod widgets;
@@ -30,20 +28,19 @@ mod widgets;
     reason = "motion tokens and transitions form the shared desktop motion API"
 )]
 pub use self::{
-    fx::FxCompositor,
     presence::{
         Switch, chip_enter, dialog, fade, pane_motion, popover, row_enter, scrim, stable_content,
         stagger_delay, toast, tucked_deck, tucked_menu,
     },
     tokens::{
         FOLD_FEATHER, GLIDE, HOVER_OUT, INSTANT, LOADING_DELAY, MORPH_SCALE, OVERLAY_SCALE,
-        PRESS_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR, SETTLE, SETTLE_PAIR, SHIMMER_PERIOD,
-        SNAP, SNAP_PAIR, STAGGER_BULK_LIMIT, STAGGER_MAX_ITEMS, STAGGER_STEP, TITLE_ENTER_DELAY,
-        TITLE_PAIR, TRAVEL_DRAWER, TRAVEL_MICRO, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
+        PRESS_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR, SETTLE, SETTLE_PAIR, SNAP, SNAP_PAIR,
+        STAGGER_BULK_LIMIT, STAGGER_MAX_ITEMS, STAGGER_STEP, TITLE_ENTER_DELAY, TITLE_PAIR,
+        TRAVEL_DRAWER, TRAVEL_MICRO, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
     },
     widgets::{
         chevron, fold_container, fold_row, icon_morph, launch_from, pressable, reflow,
         reflow_container, rolling_count, rolling_diff_stat, shared_pill, shared_surface,
-        shimmer_band, text_shimmer, toggle_anchored,
+        toggle_anchored,
     },
 };

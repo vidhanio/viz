@@ -113,6 +113,5 @@ pub fn draft_branch_options<'a>(model: &'a Model, project: &'a Project) -> Vec<&
             }
             query.is_empty() || matches_filter(&branch.name, &query)
         })
-        .filter(|branch| query.is_empty() || matches_filter(&branch.name, &query))
         .collect()
 }

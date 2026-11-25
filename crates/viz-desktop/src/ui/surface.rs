@@ -1,15 +1,15 @@
 //! Cards, flat popovers, combobox shells, tucked drawers, scroll viewports,
 //! and inline pickers.
 
-use rune::{Align, El, ScrollFade, ScrollSpec, Side, col, row};
-use rune_kit::{Menu, MenuItem, ScrollBar, ScrollBarStyle};
+use rune::{Align, El, ScrollFade, ScrollSpec, Side, col, row, text};
+use rune_kit::{Keybind, Menu, MenuItem, Placement, ScrollBar, ScrollBarStyle, scrim};
 
 use super::rule;
 use crate::{
     motion,
     theme::{
-        CARD_INSET, COMPOSER_DRAWER_INSET, COMPOSER_DRAWER_OVERLAP, HAIRLINE, RADIUS_CARD,
-        RADIUS_CONTROL, RADIUS_XS, S4, S6, S8, S12, S16, Theme,
+        CARD_INSET, COMPOSER_DRAWER_INSET, COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, HAIRLINE,
+        RADIUS_CARD, RADIUS_CONTROL, RADIUS_XS, S2, S4, S6, S8, S10, S12, S16, Size, Theme,
     },
 };
 
@@ -104,29 +104,41 @@ pub fn anchored_popover(
         .motion_intent(rune::MotionIntent::CUT)
 }
 
-/// Reusable flat combobox / command-palette shell: optional plain search
-/// header, hairline rule, instant-update scrollable list with linear fades,
-/// empty or loading fallback, and optional footer.
+/// Reusable flat combobox / command-palette / completion shell: optional
+/// header or plain search input, hairline rules, instant-update scrollable
+/// list with linear fades (or a custom/virtual list viewport), empty or
+/// loading fallback, optional pinned strip, and optional footer.
 pub struct ComboboxShell {
     key: String,
     width: Option<f32>,
     max_height: f32,
+    header: Option<El>,
     search: Option<El>,
+    list_label: Option<String>,
+    list: Option<El>,
     items: Vec<El>,
     empty: Option<El>,
+    strip: Option<El>,
     footer: Option<El>,
+    footer_padded: bool,
 }
 
-/// Starts a flat [`ComboboxShell`] keyed by `key`.
+/// Starts a flat [`ComboboxShell`] whose scroll viewport is keyed `key`, so
+/// reducers can pass the same constant to `Effect::ScrollIntoView`.
 pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
     ComboboxShell {
         key: key.into(),
         width: Some(280.0),
         max_height: 280.0,
+        header: None,
         search: None,
+        list_label: None,
+        list: None,
         items: Vec::new(),
         empty: None,
+        strip: None,
         footer: None,
+        footer_padded: true,
     }
 }
 
@@ -149,10 +161,29 @@ impl ComboboxShell {
         self
     }
 
+    /// Sets a full-bleed top header bar separated by a hairline rule.
+    pub fn header(mut self, header: El) -> Self {
+        self.header = Some(header);
+        self
+    }
+
     /// Sets the top search input slot (typically `rune_kit::TextInput` with
     /// `.plain()`).
     pub fn search(mut self, input: El) -> Self {
         self.search = Some(input);
+        self
+    }
+
+    /// Sets the accessibility label on the built-in `listbox` container.
+    pub fn list_label(mut self, label: impl Into<String>) -> Self {
+        self.list_label = Some(label.into());
+        self
+    }
+
+    /// Supplies a custom scroll list viewport (for example virtual rows),
+    /// bypassing the built-in list wrapper when non-empty.
+    pub fn list(mut self, viewport: El) -> Self {
+        self.list = Some(viewport);
         self
     }
 
@@ -162,26 +193,48 @@ impl ComboboxShell {
         self
     }
 
-    /// Fallback content shown when `items` is empty.
+    /// Fallback content shown when `items` and `list` are both empty.
     pub fn empty(mut self, fallback: El) -> Self {
         self.empty = Some(fallback);
         self
     }
 
-    /// Optional sticky footer separated by a hairline (e.g., effort controls or
-    /// keybind hints).
+    /// Optional pinned strip rendered below the list and above the footer,
+    /// separated by hairline rules.
+    pub fn strip(mut self, strip: El) -> Self {
+        self.strip = Some(strip);
+        self
+    }
+
+    /// Optional sticky footer separated by a hairline and padded by `8×6pt`
+    /// (e.g., toggles or action buttons).
     pub fn footer(mut self, footer: El) -> Self {
         self.footer = Some(footer);
+        self.footer_padded = true;
+        self
+    }
+
+    /// Optional full-bleed sticky footer separated by a hairline (e.g.,
+    /// [`hint_bar`]).
+    pub fn footer_raw(mut self, footer: El) -> Self {
+        self.footer = Some(footer);
+        self.footer_padded = false;
         self
     }
 
     /// Builds the flat combobox shell against `t`.
     pub fn build(self, t: &Theme) -> El {
-        let mut shell = col().key(&self.key).clip_rounded(RADIUS_CONTROL);
+        let mut shell = col()
+            .key(format!("{}-shell", self.key))
+            .clip_rounded(RADIUS_CONTROL);
         shell = match self.width {
             Some(points) => shell.w(points),
             None => shell.w_full(),
         };
+
+        if let Some(header) = self.header {
+            shell = shell.child(header).child(rule(t));
+        }
 
         if let Some(search) = self.search {
             shell = shell
@@ -189,21 +242,26 @@ impl ComboboxShell {
                 .child(rule(t));
         }
 
-        if self.items.is_empty() {
+        if let Some(list) = self.list {
+            shell = shell.child(list);
+        } else if self.items.is_empty() {
             if let Some(empty) = self.empty {
                 shell = shell.child(row().w_full().padding(S12).center().child(empty));
             }
         } else {
-            let list = col()
+            let mut list = col()
                 .key(format!("{}-list", self.key))
                 .role("listbox")
                 .w_full()
                 .padding(MENU_INSET)
-                .gap(2.0)
+                .gap(S2)
                 .instant_changes()
                 .children(self.items);
+            if let Some(label) = self.list_label {
+                list = list.label(label);
+            }
             let viewport = col()
-                .key(format!("{}-scroll", self.key))
+                .key(&self.key)
                 .w_full()
                 .max_h(self.max_height)
                 .scroll(ScrollSpec {
@@ -216,13 +274,88 @@ impl ComboboxShell {
             shell = shell.child(viewport);
         }
 
+        if let Some(strip) = self.strip {
+            shell = shell.child(rule(t)).child(strip);
+        }
+
         if let Some(footer) = self.footer {
-            shell = shell
-                .child(rule(t))
-                .child(row().w_full().px(S8).py(S6).child(footer));
+            shell = shell.child(rule(t)).child(if self.footer_padded {
+                row().w_full().px(S8).py(S6).child(footer)
+            } else {
+                footer
+            });
         }
         rune_kit::popover::raised(&t.overlay, shell, RADIUS_CONTROL)
     }
+
+    /// Builds the combobox shell as a modal anchored dialog with a
+    /// click-outside scrim, focus return to `anchor`, and `Escape` dismissal.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "combines anchor placement, accessible label, dismiss handler, theme, and overlay layer"
+    )]
+    pub fn mount<S: 'static>(
+        self,
+        anchor: &str,
+        placement: Placement,
+        gap: f32,
+        a11y_label: &str,
+        close: fn(&mut S),
+        t: &Theme,
+        layer: &mut Vec<El>,
+    ) {
+        let scrim_key = format!("{}-scrim", self.key);
+        let dialog = self
+            .build(t)
+            .role("dialog")
+            .label(a11y_label)
+            .focus_return(anchor)
+            .modal(true, close);
+        layer.push(scrim(scrim_key, close));
+        layer.push(rune_kit::popover::anchored(
+            &t.overlay, dialog, anchor, placement, gap,
+        ));
+    }
+}
+
+/// Keyboard shortcut hint footer bar using `rune_kit::Keybind`.
+///
+/// Renders `hints` left-aligned; when `trailing` is `Some`, pushes that hint
+/// to the trailing edge with a flexible spacer.
+pub fn hint_bar<'a>(
+    hints: impl IntoIterator<Item = (&'a [&'a str], &'a str)>,
+    trailing: Option<(&'a [&'a str], &'a str)>,
+    compact: bool,
+    t: &Theme,
+) -> El {
+    let mut bar = row()
+        .w_full()
+        .px(if compact { S10 } else { DIALOG_INSET })
+        .gap(if compact { S10 } else { S16 })
+        .center_y();
+    bar = if compact {
+        bar.py(S6).fill(t.surface_recessed)
+    } else {
+        bar.h(Size::Large.height())
+    };
+    let font = if compact { t.micro } else { t.small };
+    for (keys, name) in hints {
+        bar = bar.child(hint_pair(keys, name, font, t));
+    }
+    if let Some((keys, name)) = trailing {
+        bar = bar
+            .child(rune::spacer())
+            .child(hint_pair(keys, name, font, t));
+    }
+    bar
+}
+
+fn hint_pair(keys: &[&str], name: &str, font: rune::TextStyle, t: &Theme) -> El {
+    let mut item = row().gap(S4).center_y();
+    if !keys.is_empty() {
+        item = item.child(Keybind::new(keys).build(&t.overlay));
+    }
+    item.child(text(name).font(font).color(t.faint))
 }
 
 /// Flat drawer tucked cleanly behind the composer's top border (`@`/`$`/`/`

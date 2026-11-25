@@ -2,6 +2,7 @@
 //! helpers.
 
 use rune::{Color, El, Icon, el, icon, row, text};
+use viz_client::protocol::{GitHubItemKind, GitHubPull, GitHubPullState};
 
 use crate::{
     motion,
@@ -20,6 +21,8 @@ pub enum Tone {
     Danger,
     /// Attention / warning / approval status (`base0A`).
     Warning,
+    /// Merged / completed status (`base0E`, delegated ink).
+    Merged,
 }
 
 impl Tone {
@@ -29,6 +32,7 @@ impl Tone {
             Self::Danger => &super::CIRCLE_ALERT,
             Self::Warning => &super::TRIANGLE_ALERT,
             Self::Success => &super::CIRCLE_CHECK,
+            Self::Merged => &super::GIT_MERGE,
             Self::Neutral => &super::INFO,
         }
     }
@@ -45,6 +49,7 @@ impl Tone {
             Self::Success => t.success,
             Self::Danger => t.danger,
             Self::Warning => t.warning,
+            Self::Merged => t.delegated,
         }
     }
 }
@@ -94,6 +99,29 @@ pub fn with_tooltip(target: El, label: &str, shortcut: Option<&str>) -> El {
         out = out.shortcut_hint(key);
     }
     out
+}
+
+/// Canonical icon and [`Tone`] for a GitHub pull request or issue state
+/// string (composer `#` completions and pills).
+pub fn github_state(kind: GitHubItemKind, state: &str) -> (&'static Icon, Tone) {
+    match (kind, state.to_ascii_lowercase().as_str()) {
+        (GitHubItemKind::PullRequest, "merged") => (&super::GIT_MERGE, Tone::Merged),
+        (GitHubItemKind::PullRequest, "draft") => (&super::PR_DRAFT, Tone::Neutral),
+        (GitHubItemKind::PullRequest, "closed") => (&super::PR_CLOSED, Tone::Danger),
+        (GitHubItemKind::PullRequest, _) => (&super::PR_OPEN, Tone::Success),
+        (GitHubItemKind::Issue, "closed") => (&super::CIRCLE_CHECK, Tone::Merged),
+        (GitHubItemKind::Issue, _) => (&super::CIRCLE_DOT, Tone::Success),
+    }
+}
+
+/// Canonical icon, [`Tone`], and badge label for a [`GitHubPull`].
+pub const fn pr_state(pr: &GitHubPull) -> (&'static Icon, Tone, &'static str) {
+    match pr.state {
+        GitHubPullState::Open if pr.draft => (&super::PR_DRAFT, Tone::Neutral, "Draft"),
+        GitHubPullState::Open => (&super::PR_OPEN, Tone::Success, "Open"),
+        GitHubPullState::Merged => (&super::GIT_MERGE, Tone::Merged, "Merged"),
+        GitHubPullState::Closed => (&super::PR_CLOSED, Tone::Danger, "Closed"),
+    }
 }
 
 /// A compact fixed-size dot indicator (`DOT × DOT`).

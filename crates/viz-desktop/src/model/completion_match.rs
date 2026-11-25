@@ -22,10 +22,15 @@ use super::{
 
 /// Maximum items returned for empty-query `&` thread and task lists.
 const MAX_THREAD_MENTIONS: usize = 32;
+/// Maximum ranked models rendered in the `^` inline completion list.
+const MAX_MODEL_RESULTS: usize = 40;
 
 /// Local single-pass fuzzy ranker backed by `nucleo-matcher`.
+///
+/// Defers constructing `Matcher` (and its internal DP buffers) until a
+/// non-empty query is actually scored.
 struct FuzzyRanker {
-    matcher: Matcher,
+    matcher: Option<Matcher>,
     pattern: Pattern,
     buf: Vec<char>,
     empty: bool,
@@ -34,16 +39,20 @@ struct FuzzyRanker {
 impl FuzzyRanker {
     fn new(query: &str, match_paths: bool) -> Self {
         let trimmed = query.trim();
-        let config = if match_paths {
-            Config::DEFAULT.match_paths()
-        } else {
-            Config::DEFAULT
-        };
+        let empty = trimmed.is_empty();
+        let matcher = (!empty).then(|| {
+            let config = if match_paths {
+                Config::DEFAULT.match_paths()
+            } else {
+                Config::DEFAULT
+            };
+            Matcher::new(config)
+        });
         Self {
-            matcher: Matcher::new(config),
+            matcher,
             pattern: Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart),
             buf: Vec::new(),
-            empty: trimmed.is_empty(),
+            empty,
         }
     }
 
@@ -52,12 +61,10 @@ impl FuzzyRanker {
     }
 
     fn score(&mut self, candidate: &str) -> Option<u32> {
-        if self.empty {
-            return Some(0);
-        }
+        let matcher = self.matcher.as_mut()?;
         self.buf.clear();
         let haystack = Utf32Str::new(candidate, &mut self.buf);
-        self.pattern.score(haystack, &mut self.matcher)
+        self.pattern.score(haystack, matcher)
     }
 }
 
@@ -76,9 +83,9 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
                 BuiltinCommand::Model,
             ),
             (
-                "clear",
-                "Start a fresh session; earlier messages stay visible",
-                BuiltinCommand::Clear,
+                "new",
+                "Start a new thread in the current project",
+                BuiltinCommand::New,
             ),
             (
                 "compact",
@@ -190,11 +197,18 @@ pub fn matching_files(model: &Model, query: &str) -> Vec<FileSearchMatch> {
 }
 
 /// Ranked `^` harness + model + optional thinking-level entries across every
-/// configured harness.
+/// configured harness, capped to [`MAX_MODEL_RESULTS`] items.
 ///
 /// Supports `^opus`, `^claude/opus`, and `^opus:high` / `^claude/opus:high`.
 #[must_use]
 pub fn matching_models(model: &Model, query: &str) -> Vec<ModelEntry> {
+    matching_models_counted(model, query).0
+}
+
+/// Ranked `^` model entries capped to [`MAX_MODEL_RESULTS`] paired with the
+/// total match count prior to truncation.
+#[must_use]
+pub fn matching_models_counted(model: &Model, query: &str) -> (Vec<ModelEntry>, usize) {
     let trimmed = query.trim();
     let (model_query, thinking_query) = split_model_query(trimmed);
     let mut model_ranker = FuzzyRanker::new(model_query, false);
@@ -261,7 +275,9 @@ pub fn matching_models(model: &Model, query: &str) -> Vec<ModelEntry> {
                 .then_with(|| a.harness_name.cmp(&b.harness_name))
         });
     }
-    out
+    let total = out.len();
+    out.truncate(MAX_MODEL_RESULTS);
+    (out, total)
 }
 
 #[expect(
@@ -300,9 +316,40 @@ fn collect_harness_models(
 
     for choice in &model_opt.choices {
         let label = model_name(choice);
-        let group = choice_group(choice).map(|g| provider_name(g).into_owned());
         let is_current =
             active_model.is_some_and(|cur| cur.harness == harness_id && cur.value == choice.value);
+
+        let mut base_score = if model_ranker.is_empty() {
+            let mut rank = 100u32;
+            if is_current {
+                rank += 40;
+            }
+            if own_harness {
+                rank += 20;
+            }
+            rank
+        } else {
+            let combined = format!("{harness_id}/{label} {harness_name} {}", choice.value);
+            let direct_label = model_ranker.score(label).map(|s| s.saturating_add(32));
+            let direct_value = model_ranker
+                .score(&choice.value)
+                .map(|s| s.saturating_add(16));
+            let full_score = model_ranker.score(&combined);
+            let Some(mut best) = direct_label
+                .into_iter()
+                .chain(direct_value)
+                .chain(full_score)
+                .max()
+            else {
+                continue;
+            };
+            if is_current {
+                best = best.saturating_add(12);
+            } else if own_harness {
+                best = best.saturating_add(6);
+            }
+            best
+        };
 
         let thinking_levels = resolve_thinking_levels(
             choice,
@@ -332,44 +379,12 @@ fn collect_harness_models(
             None
         };
 
-        let base_score = if model_ranker.is_empty() {
-            let mut rank = 100u32;
-            if is_current {
-                rank += 40;
-            }
-            if own_harness {
-                rank += 20;
-            }
-            if thinking_query.is_some() && !thinking_levels.is_empty() {
-                rank += 15;
-            }
-            rank
-        } else {
-            let combined = format!("{harness_id}/{label} {harness_name} {}", choice.value);
-            let direct_label = model_ranker.score(label).map(|s| s.saturating_add(32));
-            let direct_value = model_ranker
-                .score(&choice.value)
-                .map(|s| s.saturating_add(16));
-            let full_score = model_ranker.score(&combined);
-            let Some(mut best) = direct_label
-                .into_iter()
-                .chain(direct_value)
-                .chain(full_score)
-                .max()
-            else {
-                continue;
-            };
-            if is_current {
-                best = best.saturating_add(12);
-            } else if own_harness {
-                best = best.saturating_add(6);
-            }
-            if thinking_query.is_some() && !thinking_levels.is_empty() {
-                best = best.saturating_add(10);
-            }
-            best
-        };
+        if thinking_query.is_some() && !thinking_levels.is_empty() {
+            let bonus = if model_ranker.is_empty() { 15 } else { 10 };
+            base_score = base_score.saturating_add(bonus);
+        }
 
+        let group = choice_group(choice).map(|g| provider_name(g).into_owned());
         out.push(ModelEntry {
             harness_id: harness_id.to_owned(),
             harness_name: harness_name.to_owned(),

@@ -16,7 +16,7 @@ mod project_icon;
 mod row;
 mod surface;
 
-use rune::{Color, El, el, text};
+use rune::{Color, El, Key, KeyEvent, Tx, el, text};
 use rune_kit::Loader;
 
 #[expect(
@@ -24,9 +24,13 @@ use rune_kit::Loader;
     reason = "complete ui component API is exported for feature views and gallery"
 )]
 pub use self::{
-    badge::{Tone, diff_stat, diff_stat_rolling, dot, tooltip_text, with_tooltip},
+    badge::{
+        Tone, diff_stat, diff_stat_rolling, dot, github_state, pr_state, tooltip_text, with_tooltip,
+    },
     dialog::{DialogForm, dialog_actions, dialog_body, dialog_subject, sheet},
-    feedback::{EmptyState, LoadingDelay, empty, empty_state, loading_state, skeleton_rows},
+    feedback::{
+        EmptyState, LoadingDelay, empty, empty_state, list_status, loading_state, skeleton_rows,
+    },
     icons::{
         AGENT, ANTIGRAVITY, ARCHIVE, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT, ARROW_UP, BOT, BRAIN,
         CHECK, CHEVRON, CHEVRON_OPEN, CHEVRON_UP, CHEVRONS_UP_DOWN, CIRCLE_ALERT, CIRCLE_CHECK,
@@ -45,14 +49,17 @@ pub use self::{
         no_project_mark, project_color, project_color_index, project_icon, project_initials,
         project_mark, project_monogram,
     },
-    row::{ListRow, RowDensity, list_row},
+    row::{ListRow, RowDensity, list_header, list_row},
     surface::{
         Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode,
-        anchored_popover, combobox_shell, menu_items, popover_frame, scroll_viewport,
+        anchored_popover, combobox_shell, hint_bar, menu_items, popover_frame, scroll_viewport,
         tucked_drawer,
     },
 };
-use crate::theme::{ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme};
+use crate::{
+    theme::{ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme},
+    update::NavKey,
+};
 
 /// Platform command modifier display label (`⌘` on macOS, `Ctrl` elsewhere).
 pub const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
@@ -118,6 +125,36 @@ pub fn radar(size: f32, color: Color, t: &Theme) -> El {
 /// Accent circular spinner at [`ICON_SMALL`] size.
 pub fn spinner(t: &Theme) -> El {
     radar(ICON_SMALL, t.accent, t)
+}
+
+/// Decodes shared list-navigation keys (`Up`/`Down`, `Ctrl+N`/`Ctrl+P`,
+/// `Enter` with repeat guard, and `Escape`) for searchable pickers and
+/// comboboxes while ignoring IME preedit and unrelated modifiers.
+pub fn nav_key(ev: &KeyEvent, has_preedit: bool, tx: &Tx) -> Option<NavKey> {
+    if has_preedit || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo {
+        return None;
+    }
+    if ev.mods.ctrl {
+        return ctrl_nav_key(&ev.key);
+    }
+    match ev.key {
+        Key::Down => Some(NavKey::Down),
+        Key::Up => Some(NavKey::Up),
+        Key::Enter if !tx.key_repeat() => Some(NavKey::Enter),
+        Key::Escape => Some(NavKey::Escape),
+        _ => None,
+    }
+}
+
+/// Decodes Emacs-style `Ctrl+N` / `Ctrl+P` list navigation keys.
+pub fn ctrl_nav_key(key: &Key) -> Option<NavKey> {
+    match key {
+        Key::Text(t) if t.eq_ignore_ascii_case("n") => Some(NavKey::Down),
+        Key::Text(t) if t.eq_ignore_ascii_case("p") => Some(NavKey::Up),
+        Key::Command('n' | 'N') => Some(NavKey::Down),
+        Key::Command('p' | 'P') => Some(NavKey::Up),
+        _ => None,
+    }
 }
 
 /// Selectable wrapped monospace code block body.

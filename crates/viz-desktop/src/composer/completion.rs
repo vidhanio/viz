@@ -6,6 +6,7 @@ use rune::{Key, KeyEvent, Tx};
 use crate::{
     app::Desktop,
     model::{CompletionKind, completion_count, completion_token_at, matching_models},
+    ui,
     update::{ComposerMsg, Msg, NavKey},
 };
 
@@ -25,15 +26,19 @@ pub(super) fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     .filter(|token| s.model.composer.completion.matches(token)) else {
         return false;
     };
-    let count = completion_count(&s.model, &token);
-    let has_thinking = token.kind == CompletionKind::Model && count > 0 && {
+    let (count, has_thinking) = if token.kind == CompletionKind::Model {
         let list = matching_models(&s.model, &token.query);
-        let idx = s.model.composer.completion.highlighted.min(count - 1);
-        list.get(idx)
-            .is_some_and(|entry| !entry.thinking_levels.is_empty())
+        let count = list.len();
+        let has_thinking = count > 0
+            && list
+                .get(s.model.composer.completion.highlighted.min(count - 1))
+                .is_some_and(|entry| !entry.thinking_levels.is_empty());
+        (count, has_thinking)
+    } else {
+        (completion_count(&s.model, &token), false)
     };
     let key = if ev.mods.ctrl {
-        ctrl_nav(&ev.key, count)
+        (count > 0).then(|| ui::ctrl_nav_key(&ev.key)).flatten()
     } else {
         match ev.key {
             Key::Escape => Some(NavKey::Escape),
@@ -54,17 +59,4 @@ pub(super) fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx,
     );
     true
-}
-
-fn ctrl_nav(key: &Key, count: usize) -> Option<NavKey> {
-    if count == 0 {
-        return None;
-    }
-    match key {
-        Key::Text(t) if t.eq_ignore_ascii_case("n") => Some(NavKey::Down),
-        Key::Text(t) if t.eq_ignore_ascii_case("p") => Some(NavKey::Up),
-        Key::Command('n' | 'N') => Some(NavKey::Down),
-        Key::Command('p' | 'P') => Some(NavKey::Up),
-        _ => None,
-    }
 }

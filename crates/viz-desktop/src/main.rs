@@ -410,8 +410,7 @@ fn main() {
         }
         desktop
     })
-    .on_focus(Desktop::set_focus)
-    .compositor(motion::FxCompositor::default());
+    .on_focus(Desktop::set_focus);
     if let Some(detail) = theme_error {
         app.handle().update(move |s, tx| {
             s.dispatch(

@@ -6,6 +6,9 @@ use std::{mem, time::Duration};
 
 use viz_client::protocol::{FileRoot, LaunchThread, RunId, SendInput, SendMode};
 
+/// Scroll list key of the composer completion popup.
+pub const COMPLETION_LIST: &str = "composer-completion";
+
 use super::{
     NavKey,
     selection::{focus_draft, prepare_draft},
@@ -15,7 +18,7 @@ use crate::{
     model::{
         BuiltinCommand, CompletionChoice, CompletionKind, DraftCursor, Item, Model, NewThread,
         completion_choice_at, completion_count, completion_model_choice, completion_token_at,
-        matching_models,
+        matching_models, step_index,
     },
 };
 
@@ -248,21 +251,16 @@ pub(super) fn handle_completion_key(
             model.composer.completion.dismissed = true;
             model.composer.completion.due = None;
         }
-        NavKey::Down | NavKey::Up if count > 0 => {
-            let index = model.composer.completion.highlighted.min(count - 1);
-            let next = if key == NavKey::Down {
-                (index + 1) % count
-            } else if index == 0 {
-                count - 1
-            } else {
-                index - 1
-            };
-            model.composer.completion.highlighted = next;
-            model.composer.completion.thinking_index = None;
-            effects.push(Effect::ScrollIntoView {
-                list: "composer-completion-scroll",
-                item: format!("completion-row-{next}"),
-            });
+        NavKey::Down | NavKey::Up => {
+            let current = model.composer.completion.highlighted;
+            if let Some(next) = step_index(Some(current), count, key == NavKey::Down) {
+                model.composer.completion.highlighted = next;
+                model.composer.completion.thinking_index = None;
+                effects.push(Effect::ScrollIntoView {
+                    list: COMPLETION_LIST,
+                    item: format!("completion-row-{next}"),
+                });
+            }
         }
         NavKey::Left | NavKey::Right if token.kind == CompletionKind::Model && count > 0 => {
             let list = matching_models(model, &token.query);
@@ -350,7 +348,7 @@ fn apply_completion_choice(
                 super::ModelPickerMsg::Toggle,
             ));
         }
-        CompletionChoice::Builtin(BuiltinCommand::Clear) => {
+        CompletionChoice::Builtin(BuiltinCommand::New) => {
             let project = model.project().cloned();
             let draft = NewThread::new(model.selection.next_draft, project.as_ref());
             prepare_draft(model, draft, effects);

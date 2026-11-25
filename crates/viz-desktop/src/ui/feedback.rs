@@ -1,4 +1,4 @@
-//! Empty states, delayed loading captions, and shimmer skeleton rows.
+//! Empty states, delayed loading captions, and skeleton rows.
 
 use rune::{Align, El, Icon, col, el, icon, row, text};
 
@@ -189,9 +189,18 @@ pub fn loading_state(label: &str, detail: Option<&str>, delay: LoadingDelay, t: 
     stack
 }
 
-/// Flat placeholder skeleton rows with an optional [`motion::shimmer_band`]
-/// sweep (unmounts cleanly when `!active`; freezes under Reduce Motion).
-pub fn skeleton_rows(key: &str, count: usize, row_height: f32, active: bool, t: &Theme) -> El {
+/// Compact inline empty or loading status line for comboboxes, completion
+/// menus, and picker lists.
+pub fn list_status(message: &str, loading: bool, t: &Theme) -> El {
+    let mut line = row().gap(S8).center().role("status").label(message);
+    if loading {
+        line = line.child(radar(ICON_SMALL, t.muted, t));
+    }
+    line.child(text(message).font(t.small).color(t.faint).a11y_hidden())
+}
+
+/// Flat placeholder skeleton rows.
+pub fn skeleton_rows(key: &str, count: usize, row_height: f32, t: &Theme) -> El {
     const WIDTHS: [f32; 4] = [0.92, 0.76, 0.84, 0.62];
     let mut stack = col().key(key).w_full().gap(S6).a11y_hidden();
     for i in 0..count {
@@ -202,13 +211,7 @@ pub fn skeleton_rows(key: &str, count: usize, row_height: f32, active: bool, t: 
             .h(row_height)
             .radius(RADIUS_CONTROL)
             .fill(t.surface_recessed)
-            .border(HAIRLINE, t.hairline)
-            .children(motion::shimmer_band(
-                format!("{key}-shimmer-{i}"),
-                active,
-                rune::Color::WHITE,
-                RADIUS_CONTROL,
-            ));
+            .border(HAIRLINE, t.hairline);
         stack = stack.child(bar);
     }
     stack

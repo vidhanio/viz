@@ -43,7 +43,7 @@ pub use self::{
         BuiltinCommand, CompletionChoice, GitHubEntry, ModelEntry, SkillEntry, SlashEntry,
         ThreadMentionEntry, ThreadMentionKind, available_commands, completion_choice_at,
         completion_count, completion_model_choice, completion_token_at, matching_commands,
-        matching_files, matching_github, matching_models, matching_skills,
+        matching_files, matching_github, matching_models, matching_models_counted, matching_skills,
         matching_threads_and_tasks,
     },
     composer_state::{
@@ -105,6 +105,21 @@ pub use crate::composer::codec::DraftPill;
 /// Default key used in per-environment maps before the server reports an
 /// environment id in `hello`.
 pub const DEFAULT_ENV_KEY: &str = "local";
+
+/// Wraps a list highlight index one step forward (`down = true`) or backward
+/// across `len` items, returning `None` when the list is empty.
+#[must_use]
+pub const fn step_index(current: Option<usize>, len: usize, down: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        Some(idx) if down => (idx % len + 1) % len,
+        Some(idx) => (idx % len + len - 1) % len,
+        None if down => 0,
+        None => len - 1,
+    })
+}
 
 /// Complete pure state of the desktop workspace.
 #[derive(Debug)]
