@@ -234,7 +234,14 @@ fn user_markdown_body(
             && img.is_ready()
             && img.error().is_none()
         {
-            image_map.insert(format!("viz-attachment://{thread}/{}", att.id), img.clone());
+            image_map.insert(
+                VizUri::Attachment {
+                    thread,
+                    id: att.id.clone(),
+                }
+                .to_string(),
+                img.clone(),
+            );
         }
     }
 
@@ -351,7 +358,13 @@ fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option
                 image = mime.starts_with("image/")
                     && s.thread_attachment_image(thread, id)
                         .is_some_and(|img| img.is_ready() && img.error().is_none());
-                Some(format!("viz-attachment://{thread}/{id}"))
+                Some(
+                    VizUri::Attachment {
+                        thread,
+                        id: id.clone(),
+                    }
+                    .to_string(),
+                )
             }
             _ => None,
         };
@@ -383,8 +396,11 @@ fn context_file_url(path: &str, cwd: Option<&str>) -> String {
             return url;
         }
     }
-    let encoded = path.replace(' ', "%20");
-    format!("viz-file://{encoded}")
+    VizUri::File {
+        path: path.to_owned(),
+        lines: None,
+    }
+    .to_string()
 }
 
 fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {

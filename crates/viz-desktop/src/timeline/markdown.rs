@@ -1,7 +1,6 @@
-//! Shared `rune_kit::Markdown` linkification, pill styling (`file://`,
-//! `viz-file://`, `viz-attachment://`, and canonical `viz://` entity URIs),
-//! and click handlers used across user bubbles, assistant prose, plans, task
-//! results, and tool inspectors.
+//! Shared `rune_kit::Markdown` linkification, pill styling (`file://` and
+//! canonical `viz://` entity URIs), and click handlers used across user
+//! bubbles, assistant prose, plans, task results, and tool inspectors.
 
 use std::{borrow::Cow, collections::HashMap, fmt::Write as _, ops::Range};
 
@@ -83,9 +82,8 @@ pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> Cow<'a, st
     Cow::Owned(out)
 }
 
-/// Configures `md` with clickable `file://` / `viz-file://` /
-/// `viz-attachment://` and canonical `viz://` entity pills, routing every link
-/// click to [`TimelineMsg::OpenUrl`].
+/// Configures `md` with clickable `file://` and canonical `viz://` entity
+/// pills, routing every link click to [`TimelineMsg::OpenUrl`].
 pub fn with_entity_pills(
     md: Markdown,
     prepared: &str,
@@ -134,6 +132,16 @@ fn pill_style(url: &str, c: PillColors) -> Option<(Span, LinkPaint)> {
     let hover_alpha = if c.dark { 0.24 } else { 0.19 };
 
     if let Some(uri) = VizUri::parse(url) {
+        if matches!(uri, VizUri::File { .. } | VizUri::Attachment { .. }) {
+            let rest_bg = c.text.alpha(if c.dark { 0.08 } else { 0.06 });
+            let hover_bg = c.text.alpha(if c.dark { 0.14 } else { 0.11 });
+            let span = Span::new(0, 0)
+                .color(c.text_strong)
+                .weight(500.0)
+                .bg(rest_bg, 2.0);
+            let paint = LinkPaint::new().color(c.accent_text).bg(hover_bg);
+            return Some((span, paint));
+        }
         let (fg, rest_bg, hover_bg) = match uri {
             VizUri::Thread { .. } => (
                 c.accent_text,
@@ -149,6 +157,7 @@ fn pill_style(url: &str, c: PillColors) -> Option<(Span, LinkPaint)> {
             VizUri::Entry { .. }
             | VizUri::Run { .. }
             | VizUri::Request { .. }
+            | VizUri::File { .. }
             | VizUri::Attachment { .. } => (
                 c.text_strong,
                 c.text.alpha(if c.dark { 0.09 } else { 0.07 }),
@@ -160,10 +169,7 @@ fn pill_style(url: &str, c: PillColors) -> Option<(Span, LinkPaint)> {
         return Some((span, paint));
     }
 
-    if url.starts_with("file://")
-        || url.starts_with("viz-file://")
-        || url.starts_with("viz-attachment://")
-    {
+    if url.starts_with("file://") {
         let rest_bg = c.text.alpha(if c.dark { 0.08 } else { 0.06 });
         let hover_bg = c.text.alpha(if c.dark { 0.14 } else { 0.11 });
         let span = Span::new(0, 0)
@@ -189,16 +195,17 @@ fn pill_help(url: &str, cwd: Option<&str>, tooltips: &HashMap<String, String>) -
             .and_then(|rest| rest.strip_prefix('/'))
             .filter(|rest| !rest.is_empty())
             .unwrap_or(&path);
-        return Some(match lines {
-            Some((a, b)) if a == b => format!("Preview {rel} (L{a})"),
-            Some((a, b)) => format!("Preview {rel} (L{a}–L{b})"),
-            None => format!("Preview {rel}"),
-        });
-    }
-    if url.starts_with("viz-attachment://") {
-        return Some("Preview attachment".into());
+        return Some(format_file_preview_help(rel, lines));
     }
     None
+}
+
+fn format_file_preview_help(path: &str, lines: Option<(usize, usize)>) -> String {
+    match lines {
+        Some((a, b)) if a == b => format!("Preview {path} (L{a})"),
+        Some((a, b)) => format!("Preview {path} (L{a}–L{b})"),
+        None => format!("Preview {path}"),
+    }
 }
 
 fn might_contain_viz_entity(source: &str) -> bool {
@@ -356,6 +363,18 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
                 |level| format!("^ {display_model} · {}", thinking_label(level)),
             )
         }
+        VizUri::File { path, lines } => {
+            let short = path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(path);
+            match lines {
+                Some((a, b)) if a == b => format!("{short}:L{a}"),
+                Some((a, b)) => format!("{short}:L{a}–L{b}"),
+                None => truncate_label(short, MAX_PILL_LABEL_CHARS),
+            }
+        }
         VizUri::Attachment { id, .. } => truncate_label(id, MAX_PILL_LABEL_CHARS),
         VizUri::Run { run } => run.short(),
         VizUri::Request { request } => request.short(),
@@ -471,6 +490,7 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
                 (None, None) => display_model.to_owned(),
             }
         }
+        VizUri::File { path, lines } => format_file_preview_help(path, *lines),
         VizUri::Attachment { .. } => "Preview attachment".into(),
         VizUri::Run { run } => format!("Run {}", run.short()),
         VizUri::Request { request } => format!("Request {}", request.short()),
@@ -484,6 +504,7 @@ fn fallback_viz_tooltip(uri: &VizUri) -> String {
         VizUri::Task { .. } => "Open delegated task".into(),
         VizUri::Entry { .. } => "Jump to message".into(),
         VizUri::Project { .. } => "Filter by project".into(),
+        VizUri::File { path, lines } => format_file_preview_help(path, *lines),
         VizUri::Attachment { .. } => "Preview attachment".into(),
         VizUri::Model { .. } => "Model reference".into(),
         VizUri::Run { .. } => "Run reference".into(),

@@ -34,6 +34,12 @@ pub enum VizUri {
     Request { request: HarnessRequestId },
     /// `viz://project/<prj_…>`.
     Project { project: ProjectId },
+    /// `viz://file/<path>`, optionally anchored at `#L<start>` or
+    /// `#L<start>-L<end>`.
+    File {
+        path: String,
+        lines: Option<(usize, usize)>,
+    },
     /// `viz://attachment/<thr_…>/<id>`.
     Attachment { thread: ThreadId, id: String },
     /// `viz://model/<harness-or-_>/<model>`, optionally with
@@ -77,6 +83,28 @@ impl VizUri {
             "project" => Self::Project {
                 project: rest.parse().ok()?,
             },
+            "file" => {
+                let (path_part, frag) = match rest.split_once('#') {
+                    Some((path, frag)) => (path, Some(frag)),
+                    None => (rest, None),
+                };
+                if path_part.is_empty() {
+                    return None;
+                }
+                let mut decoded_segments = Vec::new();
+                for segment in path_part.split('/') {
+                    decoded_segments.push(decode(segment)?);
+                }
+                let path = decoded_segments.join("/");
+                if path.is_empty() {
+                    return None;
+                }
+                let lines = match frag {
+                    Some(frag) => Some(parse_line_fragment(frag)?),
+                    None => None,
+                };
+                Self::File { path, lines }
+            }
             "attachment" => {
                 let (thread, id) = rest.split_once('/')?;
                 Self::Attachment {
@@ -130,6 +158,23 @@ impl fmt::Display for VizUri {
             Self::Run { run } => write!(f, "run/{run}"),
             Self::Request { request } => write!(f, "request/{request}"),
             Self::Project { project } => write!(f, "project/{project}"),
+            Self::File { path, lines } => {
+                f.write_str("file/")?;
+                for (index, segment) in path.split('/').enumerate() {
+                    if index > 0 {
+                        f.write_str("/")?;
+                    }
+                    encode(f, segment)?;
+                }
+                if let Some((start, end)) = lines {
+                    if start == end {
+                        write!(f, "#L{start}")?;
+                    } else {
+                        write!(f, "#L{start}-L{end}")?;
+                    }
+                }
+                Ok(())
+            }
             Self::Attachment { thread, id } => {
                 write!(f, "attachment/{thread}/")?;
                 encode(f, id)
@@ -245,6 +290,31 @@ impl fmt::Display for EntityRef {
             Self::Request(id) => id.fmt(f),
             Self::Project(id) => id.fmt(f),
         }
+    }
+}
+
+/// Parses a `#L10`, `#L10-L25`, `#L10-25`, `#10`, or `#10-25` line fragment.
+fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
+    let trimmed = frag.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parse_num = |token: &str| {
+        token
+            .strip_prefix('L')
+            .or_else(|| token.strip_prefix('l'))
+            .unwrap_or(token)
+            .parse::<usize>()
+            .ok()
+            .filter(|&line| line > 0)
+    };
+    if let Some((start, end)) = trimmed.split_once('-') {
+        let a = parse_num(start)?;
+        let b = parse_num(end)?;
+        Some((a.min(b), a.max(b)))
+    } else {
+        let line = parse_num(trimmed)?;
+        Some((line, line))
     }
 }
 

@@ -94,8 +94,8 @@ pub enum TimelineMsg {
         /// Text placed on the clipboard.
         text: String,
     },
-    /// Open a link URL (`file://` and `viz-attachment://` open the in-app
-    /// preview modal; web URLs open externally).
+    /// Open a link URL (`file://` and canonical `viz://` URIs are handled
+    /// in-app; web URLs open externally).
     OpenUrl(String),
     /// Open the active workspace file in the OS handler.
     OpenLocalFile(u64),
@@ -363,11 +363,6 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             } else if let Some((path, lines)) = crate::timeline::file_preview::parse_file_link(&url)
             {
                 open_file_preview(model, path, lines, &mut effects);
-            } else if let Some((thread, id)) =
-                crate::timeline::file_preview::parse_attachment_link(&url)
-            {
-                let (name, mime) = lookup_attachment_meta(model, thread, &id);
-                open_attachment_preview(model, thread, id, name, &mime, &mut effects);
             } else {
                 effects.push(Effect::OpenUrl(url));
             }
@@ -528,6 +523,9 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
                     detail: Some(project.short()),
                 });
             }
+        }
+        VizUri::File { path, lines } => {
+            open_file_preview(model, path, lines, effects);
         }
         VizUri::Attachment { thread, id } => {
             let (name, mime) = lookup_attachment_meta(model, thread, &id);
