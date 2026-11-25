@@ -41,10 +41,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use tokio::{
-    sync::{Mutex, Notify},
-    time,
-};
+use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_core::{
     placement::Checkout,
@@ -96,7 +93,7 @@ pub(crate) struct Workspace {
     clones: clones::Clones,
     reservations: Arc<git::Reservations>,
     pull_due: Notify,
-    github: Mutex<BTreeMap<String, viz_github::GitHub>>,
+    github: std::sync::Mutex<BTreeMap<String, viz_github::GitHub>>,
     requests: Arc<Requests>,
     /// PTYs owned by threads: the commands agents run, and later the user's
     /// own shells.
@@ -173,7 +170,7 @@ impl Workspace {
             clones: clones::Clones::default(),
             reservations: Arc::new(git::Reservations::default()),
             pull_due: Notify::new(),
-            github: Mutex::default(),
+            github: std::sync::Mutex::default(),
             requests: Arc::new(Requests::default()),
             checks: harnesses::Checks::default(),
             mcp,
@@ -183,6 +180,7 @@ impl Workspace {
     }
 
     pub(crate) async fn resume(self: &Arc<Self>) -> Result<(), Error> {
+        self.release_worktrees().await?;
         let queued: Vec<ThreadId> = self
             .db
             .read(|conn| {
@@ -200,7 +198,6 @@ impl Workspace {
         }
         self.jobs.spawn(Arc::clone(self).keep_time());
         self.jobs.spawn(Arc::clone(self).poll_pulls());
-        self.jobs.spawn(Arc::clone(self).serve_requests());
         Ok(())
     }
 

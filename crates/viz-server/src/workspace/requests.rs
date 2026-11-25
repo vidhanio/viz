@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot};
 use viz_acp::{ClientEvents, ClientRequest, LocalIo, PermissionPolicy, TerminalAccess};
 use viz_core::{
@@ -27,28 +28,14 @@ use viz_protocol::{
 use super::{Workspace, sessions, sql, store};
 use crate::error::Error;
 
-type Incoming = (ThreadId, ClientRequest);
-
+#[derive(Default)]
 pub(super) struct Requests {
-    incoming: mpsc::UnboundedSender<Incoming>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<Incoming>>>,
     waiters: Mutex<HashMap<RequestId, Waiter>>,
 }
 
 struct Waiter {
     run: RunId,
     answer: oneshot::Sender<RequestAnswer>,
-}
-
-impl Default for Requests {
-    fn default() -> Self {
-        let (incoming, receiver) = mpsc::unbounded_channel();
-        Self {
-            incoming,
-            receiver: Mutex::new(Some(receiver)),
-            waiters: Mutex::default(),
-        }
-    }
 }
 
 impl Requests {
@@ -77,15 +64,25 @@ enum Waited {
 impl Workspace {
     /// The client services a thread's session uses: every request comes to
     /// this workspace, which applies the thread's access mode.
-    pub(super) fn client_events(&self, thread: ThreadId) -> ClientEvents {
+    pub(super) fn client_events(self: &Arc<Self>, thread: ThreadId) -> ClientEvents {
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let incoming = self.requests.incoming.clone();
-        tokio::spawn(async move {
-            while let Some(request) = receiver.recv().await {
-                if incoming.send((thread, request)).is_err() {
-                    break;
+        let workspace = Arc::downgrade(self);
+        let closing = self.closing.clone();
+        self.jobs.spawn(async move {
+            let mut requests = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    () = closing.cancelled() => break,
+                    Some(()) = requests.next(), if !requests.is_empty() => {},
+                    request = receiver.recv() => {
+                        let (Some(request), Some(workspace)) = (request, workspace.upgrade()) else {
+                            break;
+                        };
+                        requests.push(async move { workspace.serve(thread, request).await });
+                    }
                 }
             }
+            while requests.next().await.is_some() {}
         });
         ClientEvents {
             permissions: PermissionPolicy::Ask,
@@ -95,29 +92,6 @@ impl Workspace {
                 ..LocalIo::default()
             },
             ..ClientEvents::default()
-        }
-    }
-
-    /// Serves forwarded requests until the workspace closes.
-    pub(super) async fn serve_requests(self: Arc<Self>) {
-        let receiver = self
-            .requests
-            .receiver
-            .lock()
-            .expect("request receiver poisoned")
-            .take();
-        let Some(mut receiver) = receiver else {
-            return;
-        };
-        loop {
-            tokio::select! {
-                () = self.closing.cancelled() => break,
-                next = receiver.recv() => {
-                    let Some((thread, request)) = next else { break };
-                    let workspace = Arc::clone(&self);
-                    tokio::spawn(async move { workspace.serve(thread, request).await });
-                }
-            }
         }
     }
 

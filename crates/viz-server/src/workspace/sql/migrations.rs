@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0013_blobs.sql"),
     include_str!("../../../migrations/0014_performance_and_hydration.sql"),
     include_str!("../../../migrations/0015_prompts.sql"),
+    include_str!("../../../migrations/0016_resource_releases.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 

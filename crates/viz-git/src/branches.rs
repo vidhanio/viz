@@ -14,7 +14,7 @@ use crate::{
     command::{run, run_read},
     guard_checkout, path_bytes,
     repository::head_unborn,
-    status::{guard_conflicts, status_entries},
+    status::{guard_conflicts, require_clean},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,12 +336,7 @@ impl Repository {
             }
             let mut args = vec![OsStr::new("remove")];
             match mode {
-                WorktreeRemoval::Clean => {
-                    if !status_entries(&target, cancel)?.is_empty() {
-                        return Err(Error::Dirty);
-                    }
-                    guard_conflicts(&target)?;
-                }
+                WorktreeRemoval::Clean => require_clean(&target, cancel)?,
                 WorktreeRemoval::Discard => args.push(OsStr::new("--force")),
             }
             check(cancel)?;

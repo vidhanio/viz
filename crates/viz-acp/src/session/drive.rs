@@ -167,13 +167,13 @@ impl Session {
                 Action::Publish => {
                     drain_updates(&mut receiver, &mut pending);
                     if !pending.is_empty() {
-                        let mut entries = transcript.apply(mem::take(&mut pending));
-                        self.fill_terminals(&mut entries);
-                        let mut live = transcript.live();
-                        self.fill_live_terminals(&mut live);
-                        if let Err(error) = updates(entries, Some(live), self.take_snapshot()).await
+                        let entries = transcript.apply(mem::take(&mut pending));
+                        let publishing = self.publish_batch(entries, transcript.live(), updates);
+                        if let Err(error) = self
+                            .publish_during_turn(publishing, &input.cancel, &mut turn)
+                            .await
                         {
-                            break Err(Error::Publish(Box::new(error)));
+                            break Err(error);
                         }
                     }
                     if matches!(
@@ -216,6 +216,44 @@ impl Session {
             },
             settled,
         ))
+    }
+
+    fn publish_batch<Fut, E>(
+        &self,
+        mut entries: Vec<Output>,
+        mut live: LiveTurn,
+        updates: &mut impl FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut,
+    ) -> Fut
+    where
+        Fut: Future<Output = std::result::Result<(), E>>,
+    {
+        self.fill_terminals(&mut entries);
+        self.fill_live_terminals(&mut live);
+        updates(entries, Some(live), self.take_snapshot())
+    }
+
+    /// Keep the publication ordered while delivering cancellation to the
+    /// harness.
+    async fn publish_during_turn<E>(
+        &self,
+        publishing: impl Future<Output = std::result::Result<(), E>>,
+        cancel: &CancellationToken,
+        turn: &mut Turn,
+    ) -> Result<()>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        tokio::pin!(publishing);
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled(), if !turn.cancelling() => {
+                let _ = turn.advance(Signal::Cancel, Instant::now());
+                let _ = self.agent.cancel(&self.id);
+                publishing.await
+            }
+            result = &mut publishing => result,
+        };
+        result.map_err(|error| Error::Publish(Box::new(error)))
     }
 
     fn fill_live_terminals(&self, live: &mut LiveTurn) {

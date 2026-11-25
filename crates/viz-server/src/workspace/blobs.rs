@@ -8,7 +8,7 @@ use std::{
     io::{self, Write as _},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -30,27 +30,21 @@ pub(crate) struct BlobStore {
 
 /// Active content-plane upload streamed directly to a private temporary file on
 /// disk while hashing incrementally, avoiding 20 MiB per-upload RAM buffers.
-#[derive(Debug, Clone)]
-pub(crate) struct StagedUpload {
-    inner: Arc<Mutex<UploadInner>>,
-}
-
 #[derive(Debug)]
-struct UploadInner {
+pub(crate) struct StagedUpload {
     blobs_root: PathBuf,
     leases: Arc<ResourceLeases>,
-    temp_path: PathBuf,
-    file: Option<fs::File>,
+    temp_path: Option<PathBuf>,
+    file: Option<tokio::fs::File>,
     hasher: Sha256,
     written: u64,
-    finalized: bool,
 }
 
-impl Drop for UploadInner {
+impl Drop for StagedUpload {
     fn drop(&mut self) {
         self.file.take();
-        if !self.finalized {
-            let _ = fs::remove_file(&self.temp_path);
+        if let Some(path) = self.temp_path.take() {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -58,77 +52,51 @@ impl Drop for UploadInner {
 impl StagedUpload {
     /// Appends one contiguous chunk at `offset` directly to disk and advances
     /// the incremental SHA-256 digest.
-    pub(crate) async fn append(&self, offset: u64, payload: Bytes) -> Result<u64, Error> {
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            let mut state = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.finalized {
-                return Err(Error::invalid("upload already finished"));
-            }
-            if offset != state.written {
-                return Err(Error::invalid("out-of-order upload chunk offset"));
-            }
-            let next = state
-                .written
-                .checked_add(payload.len() as u64)
-                .ok_or_else(|| Error::invalid("attachment exceeds 20 MiB limit"))?;
-            if next > viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64 {
-                state.file.take();
-                let _ = fs::remove_file(&state.temp_path);
-                state.finalized = true;
-                return Err(Error::invalid("attachment exceeds 20 MiB limit"));
-            }
-            if let Some(file) = state.file.as_mut() {
-                file.write_all(&payload).map_err(|error| {
-                    Error::unavailable(format!("writing upload chunk: {error}"))
-                })?;
-            } else {
-                return Err(Error::invalid("upload handle closed"));
-            }
-            state.hasher.update(&payload);
-            state.written = next;
-            drop(state);
-            Ok(next)
-        })
-        .await
-        .map_err(|error| Error::unavailable(format!("upload writer failed: {error}")))?
+    pub(crate) async fn append(&mut self, offset: u64, payload: Bytes) -> Result<u64, Error> {
+        use tokio::io::AsyncWriteExt as _;
+
+        if offset != self.written {
+            return Err(Error::invalid("out-of-order upload chunk offset"));
+        }
+        let next = self
+            .written
+            .checked_add(payload.len() as u64)
+            .filter(|&size| size <= viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64)
+            .ok_or_else(|| Error::invalid("attachment exceeds 20 MiB limit"))?;
+        let file = self.file.as_mut().expect("open upload");
+        file.write_all(&payload)
+            .await
+            .map_err(|error| Error::unavailable(format!("writing upload chunk: {error}")))?;
+        self.hasher.update(&payload);
+        self.written = next;
+        Ok(next)
     }
 
-    /// Flushes and atomically moves the streamed temporary file into
-    /// `blobs/sha256/<ab>/<hex>`, returning `(blob_id, size, permit)`.
-    pub(crate) async fn finish(self) -> Result<(String, u64, BlobPermit), Error> {
-        let inner = self.inner;
+    /// Flushes and atomically adopts the streamed file under its SHA-256
+    /// digest.
+    pub(crate) async fn finish(mut self) -> Result<(String, u64, BlobPermit), Error> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut file = self.file.take().expect("open upload");
+        file.flush()
+            .await
+            .map_err(|error| Error::unavailable(format!("flushing upload: {error}")))?;
+        drop(file);
         tokio::task::spawn_blocking(move || {
-            let mut state = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.finalized {
-                return Err(Error::invalid("upload already finished"));
-            }
-            if let Some(mut file) = state.file.take() {
-                file.flush()
-                    .map_err(|error| Error::unavailable(format!("flushing upload: {error}")))?;
-            }
-            let digest = state.hasher.clone().finalize();
-            let blob_id = format_hex(&digest);
-            let size = state.written;
-            let permit = state.leases.lease_blob(&blob_id);
-            let shard_dir = state.blobs_root.join("sha256").join(&blob_id[..2]);
+            let blob_id = format_hex(&self.hasher.finalize_reset());
+            let permit = self.leases.lease_blob(&blob_id);
+            let shard_dir = self.blobs_root.join("sha256").join(&blob_id[..2]);
             ensure_private_dir(&shard_dir)
                 .map_err(|error| Error::unavailable(format!("creating blob shard dir: {error}")))?;
             let target = shard_dir.join(&blob_id);
-            if target.exists() {
-                let _ = fs::remove_file(&state.temp_path);
-            } else {
-                fs::rename(&state.temp_path, &target).map_err(|error| {
+            if !target.exists() {
+                let temp_path = self.temp_path.as_ref().expect("upload temp path");
+                fs::rename(temp_path, &target).map_err(|error| {
                     Error::unavailable(format!("committing blob file: {error}"))
                 })?;
+                self.temp_path = None;
             }
-            state.finalized = true;
-            drop(state);
-            Ok((blob_id, size, permit))
+            Ok((blob_id, self.written, permit))
         })
         .await
         .map_err(|error| Error::unavailable(format!("upload finalizer failed: {error}")))?
@@ -218,15 +186,12 @@ impl BlobStore {
                     Error::unavailable(format!("opening upload temp file: {error}"))
                 })?;
             Ok(StagedUpload {
-                inner: Arc::new(Mutex::new(UploadInner {
-                    blobs_root,
-                    leases,
-                    temp_path,
-                    file: Some(file),
-                    hasher: Sha256::new(),
-                    written: 0,
-                    finalized: false,
-                })),
+                blobs_root,
+                leases,
+                temp_path: Some(temp_path),
+                file: Some(tokio::fs::File::from_std(file)),
+                hasher: Sha256::new(),
+                written: 0,
             })
         })
         .await
@@ -239,15 +204,17 @@ impl BlobStore {
         let size = u64::try_from(bytes.len())
             .map_err(|_| Error::invalid("blob exceeds supported byte size"))?;
         let blob_id = sha256_hex(&bytes);
-        let permit = self.leases.lease_blob(&blob_id);
+        let leases = Arc::clone(&self.leases);
         let root_path = self.root.clone();
         let rel = blob_rel_path(&blob_id)?;
-        tokio::task::spawn_blocking(move || -> Result<(), FsError> {
+        let digest = blob_id.clone();
+        let permit = tokio::task::spawn_blocking(move || -> Result<_, FsError> {
+            let permit = leases.lease_blob(&digest);
             let root = Root::open(&root_path)?;
             if !root.exists(&rel) {
                 root.write_atomic_private(&rel, &bytes)?;
             }
-            Ok(())
+            Ok(permit)
         })
         .await
         .map_err(|error| Error::unavailable(format!("blob writer failed: {error}")))?

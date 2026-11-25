@@ -59,6 +59,7 @@ const RUNTIME_ENV: &[&str] = &[
 
 pub struct Harness {
     pub child: Child,
+    pub pgid: Option<u32>,
     pub stdin: tokio::process::ChildStdin,
     pub stdout: tokio::process::ChildStdout,
     pub stderr: tokio::process::ChildStderr,
@@ -81,6 +82,7 @@ pub fn spawn(config: &HarnessConfig, cwd: &Path) -> Result<Harness> {
             command: label.clone(),
             source,
         })?;
+    let pgid = child.id();
     let stdin = child
         .stdin
         .take()
@@ -95,6 +97,7 @@ pub fn spawn(config: &HarnessConfig, cwd: &Path) -> Result<Harness> {
         .ok_or_else(|| Error::MissingPipe(label.clone()))?;
     Ok(Harness {
         child,
+        pgid,
         stdin,
         stdout,
         stderr,
@@ -122,18 +125,25 @@ pub fn runtime_env() -> impl Iterator<Item = (String, String)> {
     })
 }
 
-pub async fn supervise(mut child: Child, shutdown: CancellationToken, label: String) {
+pub async fn supervise(
+    mut child: Child,
+    mut pgid: Option<u32>,
+    shutdown: CancellationToken,
+    label: String,
+) {
     let status = tokio::select! {
         status = child.wait() => status,
         () = shutdown.cancelled() => {
             if let Ok(status) = tokio::time::timeout(EXIT_GRACE, child.wait()).await {
                 status
             } else {
-                kill_group(&mut child);
+                kill_group(pgid.take());
+                let _ = child.start_kill();
                 child.wait().await
             }
         },
     };
+    kill_group(pgid);
     shutdown.cancel();
     tracing::debug!(reason = %match status {
         Ok(status) => format!("{label} exited with {status}"),

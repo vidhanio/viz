@@ -129,6 +129,12 @@ impl Session {
         self.changes.subscribe()
     }
 
+    /// Whether unsolicited transcript updates are buffered.
+    #[must_use]
+    pub fn has_idle_updates(&self) -> bool {
+        !self.idle.is_empty()
+    }
+
     pub fn idle_updates(&mut self) -> Vec<ObservedUpdate> {
         std::iter::from_fn(|| self.idle.try_recv().ok()).collect()
     }

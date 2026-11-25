@@ -356,7 +356,7 @@ impl Workspace {
         }
     }
 
-    async fn worker(&self, thread: ThreadId, driver: &Arc<Driver>, mut worker: Worker) {
+    async fn worker(self: &Arc<Self>, thread: ThreadId, driver: &Arc<Driver>, mut worker: Worker) {
         let mut ready = false;
         let mut retry = Retry::default();
         let mut idle_at = Instant::now() + IDLE_SESSION;
@@ -408,7 +408,7 @@ impl Workspace {
     }
 
     async fn handle_request(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         driver: &Driver,
         slot: &mut SessionSlot,
@@ -449,7 +449,7 @@ impl Workspace {
     }
 
     async fn step(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         driver: &Arc<Driver>,
         slot: &mut SessionSlot,

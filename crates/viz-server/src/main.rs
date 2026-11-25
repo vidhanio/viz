@@ -111,15 +111,16 @@ async fn run(config: Config, activation: daemon::Activated) -> Result<()> {
     let stop = CancellationToken::new();
     let signals = daemon::shutdown_signals(stop.clone())?;
     let peers = Arc::new(Peers::new(&config)?);
-    let mcp = Mcp::start(tools::definitions()).await?;
+    let (mcp, listener) = Mcp::bind(tools::definitions()).await?;
     let workspace = Workspace::open(&config, mcp.clone()).await?;
     let tasks = Tasks::new(Arc::clone(&workspace), Arc::clone(&peers));
-    let dispatch: Arc<dyn Dispatch> = Arc::new(Tools::new(
+    let tools = Arc::new(Tools::new(
         Arc::clone(&workspace),
         Arc::clone(&peers),
         Arc::clone(&tasks),
     ));
-    mcp.set_dispatch(&dispatch);
+    let dispatch: Arc<dyn Dispatch> = Arc::new(tools::ToolDispatch(Arc::downgrade(&tools)));
+    listener.serve(dispatch);
     let server = Arc::new(Server::new(
         &config,
         Arc::clone(&workspace),
@@ -127,18 +128,22 @@ async fn run(config: Config, activation: daemon::Activated) -> Result<()> {
         Arc::clone(&tasks),
         stop.clone(),
     ));
+    let mut supervisor = None;
     let result = async {
         workspace.resume().await?;
-        tasks.resume();
+        supervisor = Some(tasks.resume());
         server.run(&config, unix, tcp).await
     }
     .await;
     stop.cancel();
     signals.abort();
-    tasks.shutdown().await;
+    tasks.shutdown();
+    if let Some(supervisor) = supervisor {
+        let _ = supervisor.await;
+    }
     workspace.shutdown().await;
     mcp.stop();
-    drop(dispatch);
+    drop(tools);
     acp::drain_processes().await;
     result
 }

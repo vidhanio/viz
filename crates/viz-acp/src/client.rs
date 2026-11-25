@@ -76,6 +76,7 @@ impl Client {
         let host = Host::new(events.local_io.clone(), cwd, events.events.clone()).await?;
         let process::Harness {
             child,
+            pgid,
             stdin,
             stdout,
             stderr,
@@ -90,7 +91,12 @@ impl Client {
         ));
         let shutdown = Shutdown(CancellationToken::new());
         tokio::spawn(process::log(stderr, label.clone()));
-        PROCESSES.spawn(connection::write(stdin, lines, shutdown.0.clone()));
+        PROCESSES.spawn(connection::write(
+            stdin,
+            lines,
+            Arc::clone(&connection),
+            shutdown.0.clone(),
+        ));
         PROCESSES.spawn(connection::read(
             stdout,
             Arc::clone(&connection),
@@ -98,7 +104,12 @@ impl Client {
             notifications,
             shutdown.0.clone(),
         ));
-        PROCESSES.spawn(process::supervise(child, shutdown.0.clone(), label.clone()));
+        PROCESSES.spawn(process::supervise(
+            child,
+            pgid,
+            shutdown.0.clone(),
+            label.clone(),
+        ));
 
         let hello = connection
             .request(

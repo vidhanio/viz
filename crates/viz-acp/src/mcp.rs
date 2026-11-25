@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use axum::{
@@ -36,7 +36,7 @@ use rmcp::{
 use serde::Serialize;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 use viz_protocol::{RunId, ThreadId};
 
@@ -87,21 +87,21 @@ pub trait Dispatch: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct Mcp {
     inner: Arc<Inner>,
+    _lifetime: Arc<DropGuard>,
+}
+
+/// Bound loopback socket awaiting the caller's tool dispatcher.
+pub struct McpListener {
+    listener: TcpListener,
+    inner: Arc<Inner>,
 }
 
 struct Inner {
     url: String,
     tools: Arc<[Tool]>,
     grants: Mutex<HashMap<String, Arc<Grant>>>,
-    /// Held weakly: the dispatcher owns the workspace, which owns this server.
-    dispatch: OnceLock<Weak<dyn Dispatch>>,
+    dispatch: OnceLock<Arc<dyn Dispatch>>,
     shutdown: CancellationToken,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        self.shutdown.cancel();
-    }
 }
 
 /// What a token may do: act as its thread, during that thread's running turn.
@@ -117,12 +117,11 @@ struct Active {
 }
 
 impl Mcp {
-    /// Listens on a free loopback port. Tool calls fail until
-    /// [`Mcp::set_dispatch`].
+    /// Reserves a free loopback port for [`McpListener::serve`].
     ///
     /// # Errors
     /// Returns an error for an invalid tool schema or an unavailable listener.
-    pub async fn start(definitions: Vec<ToolDefinition>) -> Result<Self> {
+    pub async fn bind(definitions: Vec<ToolDefinition>) -> Result<(Self, McpListener)> {
         let tools: Arc<[Tool]> = definitions
             .into_iter()
             .map(|definition| {
@@ -150,49 +149,16 @@ impl Mcp {
         let shutdown = CancellationToken::new();
         let inner = Arc::new(Inner {
             url: format!("http://{address}{PATH}"),
-            tools: Arc::clone(&tools),
+            tools,
             grants: Mutex::default(),
             dispatch: OnceLock::new(),
             shutdown: shutdown.clone(),
         });
-        let handler = Handler {
-            tools,
-            inner: Arc::downgrade(&inner),
+        let mcp = Self {
+            inner: Arc::clone(&inner),
+            _lifetime: Arc::new(shutdown.drop_guard()),
         };
-        let config = StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_sse_keep_alive(None)
-            .enforce_origin_validation()
-            .with_cancellation_token(shutdown.child_token());
-        let service = StreamableHttpService::new(
-            move || Ok(handler.clone()),
-            Arc::new(NeverSessionManager::default()),
-            config,
-        );
-        let router =
-            Router::new()
-                .nest_service(PATH, service)
-                .layer(middleware::from_fn_with_state(
-                    Arc::downgrade(&inner),
-                    authenticate,
-                ));
-        tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
-            {
-                tracing::error!("MCP server: {error}");
-            }
-        });
-        Ok(Self { inner })
-    }
-
-    /// Routes tool calls to `dispatch`, held weakly; the caller keeps it alive.
-    pub fn set_dispatch(&self, dispatch: &Arc<dyn Dispatch>) {
-        if self.inner.dispatch.set(Arc::downgrade(dispatch)).is_err() {
-            tracing::warn!("MCP dispatch was already set");
-        }
+        Ok((mcp, McpListener { listener, inner }))
     }
 
     /// A new token acting as `thread`, revoked when the last clone of the
@@ -214,7 +180,7 @@ impl Mcp {
             .insert(token.clone(), Arc::clone(&grant));
         McpEndpoint {
             inner: Arc::new(Endpoint {
-                mcp: Arc::clone(&self.inner),
+                mcp: self.clone(),
                 token,
                 grant,
                 acp_id: McpServerAcpId::new(Uuid::new_v4().simple().to_string()),
@@ -228,6 +194,41 @@ impl Mcp {
     }
 }
 
+impl McpListener {
+    /// Installs the dispatcher for HTTP and ACP tool calls and serves until
+    /// the last handle drops or [`Mcp::stop`] is called.
+    pub fn serve(self, dispatch: Arc<dyn Dispatch>) {
+        let Self { listener, inner } = self;
+        let _ = inner.dispatch.set(dispatch);
+        let shutdown = inner.shutdown.clone();
+        let handler = Handler {
+            inner: Arc::clone(&inner),
+        };
+        let config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_sse_keep_alive(None)
+            .enforce_origin_validation()
+            .with_cancellation_token(shutdown.child_token());
+        let service = StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(NeverSessionManager::default()),
+            config,
+        );
+        let router = Router::new()
+            .nest_service(PATH, service)
+            .layer(middleware::from_fn_with_state(inner, authenticate));
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await
+            {
+                tracing::error!("MCP server: {error}");
+            }
+        });
+    }
+}
+
 /// One thread's MCP identity: the server URL and its bearer token.
 #[derive(Clone)]
 pub struct McpEndpoint {
@@ -235,7 +236,7 @@ pub struct McpEndpoint {
 }
 
 struct Endpoint {
-    mcp: Arc<Inner>,
+    mcp: Mcp,
     token: String,
     grant: Arc<Grant>,
     acp_id: McpServerAcpId,
@@ -244,6 +245,7 @@ struct Endpoint {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.mcp
+            .inner
             .grants
             .lock()
             .expect("MCP grants lock poisoned")
@@ -254,7 +256,7 @@ impl Drop for Endpoint {
 impl McpEndpoint {
     #[must_use]
     pub fn url(&self) -> &str {
-        &self.inner.mcp.url
+        &self.inner.mcp.inner.url
     }
 
     #[must_use]
@@ -286,7 +288,7 @@ impl McpEndpoint {
         if !self.owns_acp_request(request) {
             return Err(Error::invalid_params().data("unknown MCP server binding"));
         }
-        let inner = &self.inner.mcp;
+        let inner = &self.inner.mcp.inner;
         if inner.shutdown.is_cancelled() {
             return Err(Error::new(
                 ErrorCode::INTERNAL_ERROR,
@@ -358,12 +360,11 @@ impl Drop for ActiveTurn {
 }
 
 async fn authenticate(
-    State(inner): State<Weak<Inner>>,
+    State(inner): State<Arc<Inner>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let grant = inner.upgrade().and_then(|inner| {
-        let token = bearer(request.headers())?;
+    let grant = bearer(request.headers()).and_then(|token| {
         inner
             .grants
             .lock()
@@ -390,8 +391,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 #[derive(Clone)]
 struct Handler {
-    tools: Arc<[Tool]>,
-    inner: Weak<Inner>,
+    inner: Arc<Inner>,
 }
 
 impl ServerHandler for Handler {
@@ -404,7 +404,9 @@ impl ServerHandler for Handler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = std::result::Result<ListToolsResult, ErrorData>> + Send {
-        std::future::ready(Ok(ListToolsResult::with_all_items(self.tools.to_vec())))
+        std::future::ready(Ok(ListToolsResult::with_all_items(
+            self.inner.tools.to_vec(),
+        )))
     }
 
     async fn call_tool(
@@ -418,11 +420,8 @@ impl ServerHandler for Handler {
             .and_then(|parts| parts.extensions.get::<Arc<Grant>>())
             .cloned()
             .ok_or_else(|| ErrorData::invalid_request("Unauthenticated MCP request", None))?;
-        let Some(inner) = self.inner.upgrade() else {
-            return Ok(tools_unavailable().into());
-        };
         let result = tokio::select! {
-            result = call_tool(&inner, &grant, request) => result,
+            result = call_tool(&self.inner, &grant, request) => result,
             () = context.ct.cancelled() => CallToolResult::error(vec![ContentBlock::text("The MCP request was cancelled")]),
         };
         Ok(result.into())
@@ -443,8 +442,7 @@ async fn call_tool(inner: &Inner, grant: &Grant, request: CallToolRequestParams)
     let Some((run, cancel, receipts)) = active else {
         return CallToolResult::error(vec![ContentBlock::text("No active ACP turn")]);
     };
-    let dispatch = inner.dispatch.get().and_then(Weak::upgrade);
-    let Some(dispatch) = dispatch else {
+    let Some(dispatch) = inner.dispatch.get() else {
         return tools_unavailable();
     };
     let name = request.name.into_owned();
@@ -491,6 +489,14 @@ impl std::fmt::Debug for Mcp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mcp")
             .field("url", &self.inner.url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for McpListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpListener")
+            .field("listener", &self.listener)
             .finish_non_exhaustive()
     }
 }

@@ -1,11 +1,7 @@
 //! Disposable harness processes for learning a harness's options for new
 //! threads.
 
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
 use viz_protocol::{ConfigOption, OptionValue};
@@ -89,16 +85,12 @@ async fn probe(
     catalog: &mut Option<Catalog>,
 ) -> Result<bool> {
     let probing = async {
-        let reported: Arc<Mutex<Option<Vec<ConfigOption>>>> = Arc::default();
-        let sink = {
-            let reported = Arc::clone(&reported);
-            Arc::new(move |notification: SessionNotification, _| {
-                if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
-                    *reported.lock().expect("probe lock poisoned") =
-                        Some(normalize(update.config_options));
-                }
-            })
-        };
+        let (send, reported) = tokio::sync::watch::channel(None);
+        let sink = Arc::new(move |notification: SessionNotification, _| {
+            if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
+                send.send_replace(Some(update.config_options));
+            }
+        });
         let agent = Client::start(config, cwd, sink, ClientEvents::default()).await?;
         if model.is_none()
             && let Some(options) = agent.session_options(cwd).await?
@@ -114,13 +106,7 @@ async fn probe(
         let response = agent.new_session(&SessionSetup::new(cwd)).await?;
         let session = response.session_id.0.to_string();
         let options = response.config_options.map_or_else(
-            || {
-                reported
-                    .lock()
-                    .expect("probe lock poisoned")
-                    .take()
-                    .unwrap_or_default()
-            },
+            || reported.borrow().clone().map_or_else(Vec::new, normalize),
             normalize,
         );
         let options = with_legacy_modes(options, response.modes.as_ref());

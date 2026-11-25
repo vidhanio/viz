@@ -3,7 +3,11 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use tokio::{sync::broadcast, task::JoinHandle, time};
+use tokio::{
+    sync::{Semaphore, broadcast},
+    task::JoinHandle,
+    time,
+};
 use viz_core::{
     runs::is_open,
     tasks::{self as decisions, Command, Step},
@@ -20,9 +24,17 @@ use crate::{
 };
 
 const MAX_CONCURRENT_JOBS: usize = 64;
+/// Reserve capacity for stop and follow-up propagation even during a peer
+/// outage.
+const CONTROL_SLOTS: usize = 2;
 
 impl Tasks {
+    /// Tracks pending jobs across waits while limiting the concurrently due
+    /// actions. Stop and follow-up work each have their own share of the limit.
     pub(super) async fn supervise(self: Arc<Self>) {
+        let task_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS - 2 * CONTROL_SLOTS));
+        let stop_slots = Arc::new(Semaphore::new(CONTROL_SLOTS));
+        let follow_up_slots = Arc::new(Semaphore::new(CONTROL_SLOTS));
         let mut jobs: HashMap<Job, JoinHandle<()>> = HashMap::new();
         let mut poll = time::interval(POLL);
         loop {
@@ -32,17 +44,17 @@ impl Tasks {
                 () = self.scan.notified() => {},
             }
             jobs.retain(|_, worker| !worker.is_finished());
-            if jobs.len() >= MAX_CONCURRENT_JOBS {
-                continue;
-            }
             match self.pending_jobs().await {
                 Ok(pending) => {
                     for job in pending {
-                        if jobs.len() >= MAX_CONCURRENT_JOBS {
-                            break;
-                        }
-                        jobs.entry(job)
-                            .or_insert_with_key(|job| self.start_job(job));
+                        jobs.entry(job).or_insert_with_key(|job| {
+                            let slots = match job {
+                                Job::Task(_) => &task_slots,
+                                Job::Stop { .. } => &stop_slots,
+                                Job::FollowUp { .. } => &follow_up_slots,
+                            };
+                            self.start_job(job, Arc::clone(slots))
+                        });
                     }
                 }
                 Err(error) => tracing::error!(%error, "scanning durable tasks"),
@@ -90,7 +102,7 @@ impl Tasks {
             .await
     }
 
-    fn start_job(self: &Arc<Self>, job: &Job) -> JoinHandle<()> {
+    fn start_job(self: &Arc<Self>, job: &Job, slots: Arc<Semaphore>) -> JoinHandle<()> {
         let tasks = Arc::clone(self);
         match job {
             Job::Task(id) => {
@@ -98,7 +110,7 @@ impl Tasks {
                 tokio::spawn(async move {
                     tokio::select! {
                         () = tasks.shutdown.cancelled() => {},
-                        () = tasks.drive_task(&id) => {},
+                        () = tasks.drive_task(&id, &slots) => {},
                     }
                     tasks.scan.notify_one();
                 })
@@ -112,9 +124,18 @@ impl Tasks {
                 tokio::spawn(async move {
                     tokio::select! {
                         () = tasks.shutdown.cancelled() => {},
-                        result = tasks.send_follow_up(&environment, &task, run) => {
-                            if let Err(error) = result {
+                        result = async {
+                            let _slot = slots.acquire().await.expect("task slots stay open");
+                            tasks.send_follow_up(&environment, &task, run).await
+                        } => {
+                            if let Err(ref error) = result {
                                 tracing::debug!(%task, %run, %error, "delivering task follow-up");
+                            }
+                            if !matches!(result, Ok(true)) {
+                                tokio::select! {
+                                    () = tasks.shutdown.cancelled() => {},
+                                    () = time::sleep(POLL) => {},
+                                }
                             }
                         }
                     }
@@ -126,7 +147,7 @@ impl Tasks {
                 tokio::spawn(async move {
                     tokio::select! {
                         () = tasks.shutdown.cancelled() => {},
-                        () = tasks.drive_stop(thread, run) => {},
+                        () = tasks.drive_stop(thread, run, &slots) => {},
                     }
                     tasks.scan.notify_one();
                 })
@@ -134,9 +155,13 @@ impl Tasks {
         }
     }
 
-    async fn drive_task(&self, id: &TaskId) {
+    async fn drive_task(&self, id: &TaskId, slots: &Semaphore) {
         loop {
-            match self.advance(id).await {
+            let next = {
+                let _slot = slots.acquire().await.expect("task slots stay open");
+                self.advance(id).await
+            };
+            match next {
                 Ok(Advance::Done) => return,
                 Ok(Advance::Immediate) => {}
                 Ok(Advance::LocalPoll) => time::sleep(LOCAL_POLL).await,

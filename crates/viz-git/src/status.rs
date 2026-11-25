@@ -21,6 +21,15 @@ pub struct StatusEntry {
 }
 
 impl Repository {
+    /// Checks whether the checkout can be removed without discarding changes
+    /// or interrupting a Git operation.
+    ///
+    /// # Errors
+    /// Returns an error for a dirty checkout or an in-progress Git operation.
+    pub async fn require_clean(&self, cancel: &CancellationToken) -> Result<(), Error> {
+        self.read(cancel, require_clean).await
+    }
+
     /// Read the index and worktree changes, including untracked paths.
     ///
     /// # Errors
@@ -49,6 +58,13 @@ impl Repository {
         })
         .await
     }
+}
+
+pub fn require_clean(repo: &git2::Repository, cancel: &CancellationToken) -> Result<(), Error> {
+    if !status_entries(repo, cancel)?.is_empty() {
+        return Err(Error::Dirty);
+    }
+    guard_conflicts(repo)
 }
 
 pub fn guard_conflicts(repo: &git2::Repository) -> Result<(), Error> {

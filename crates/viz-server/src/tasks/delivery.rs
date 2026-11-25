@@ -75,7 +75,7 @@ impl Tasks {
         environment: &str,
         task: &TaskId,
         run: RunId,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let env_owned = environment.to_owned();
         let task_owned = task.clone();
         let Some((thread, text)) = self
@@ -92,7 +92,7 @@ impl Tasks {
             })
             .await?
         else {
-            return Ok(());
+            return Ok(true);
         };
         let request = FollowUp {
             source: self.peers.local.clone(),
@@ -119,11 +119,11 @@ impl Tasks {
                         "DELETE FROM task_follow_ups WHERE environment = ?1 AND task = ?2 AND run = ?3",
                         [env_owned.as_str().into(), (&task_owned).into(), run.into()],
                     )?;
-                    Ok(())
+                    Ok(acknowledged)
                 })
                 .await?;
         }
-        Ok(())
+        Ok(acknowledged)
     }
 
     /// Deliver the original result first. A stopped parent run can receive
@@ -216,9 +216,18 @@ impl Tasks {
         Ok(ProgressResult { run: run_progress })
     }
 
-    pub(super) async fn drive_stop(&self, thread: ThreadId, run: RunId) {
+    pub(super) async fn drive_stop(
+        &self,
+        thread: ThreadId,
+        run: RunId,
+        slots: &tokio::sync::Semaphore,
+    ) {
         loop {
-            match self.stop_family(thread, run).await {
+            let next = {
+                let _slot = slots.acquire().await.expect("task slots stay open");
+                self.stop_family(thread, run).await
+            };
+            match next {
                 Ok(true) => return,
                 Ok(false) => time::sleep(LOCAL_POLL).await,
                 Err(error) => {

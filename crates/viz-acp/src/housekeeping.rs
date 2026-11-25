@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -124,31 +124,22 @@ pub struct LoadedTurn {
 ///
 /// # Errors
 /// When the harness fails to start, refuses to load, or times out.
-///
-/// # Panics
-/// If the replay buffer's lock was poisoned by a panicking update sink.
 pub async fn load_history(
     config: &HarnessConfig,
     cwd: &Path,
     id: &str,
     turn_key: &str,
 ) -> Result<Option<Vec<LoadedTurn>>> {
-    let replayed: Arc<Mutex<Vec<ObservedUpdate>>> = Arc::default();
-    let sink = {
-        let replayed = Arc::clone(&replayed);
-        let id = id.to_owned();
-        Arc::new(move |notification: SessionNotification, observed_at: i64| {
-            if notification.session_id.0.as_ref() == id {
-                replayed
-                    .lock()
-                    .expect("load replay lock poisoned")
-                    .push(ObservedUpdate {
-                        update: notification.update,
-                        observed_at,
-                    });
-            }
-        })
-    };
+    let (send, mut replayed) = tokio::sync::mpsc::unbounded_channel();
+    let session = id.to_owned();
+    let sink = Arc::new(move |notification: SessionNotification, observed_at| {
+        if notification.session_id.0.as_ref() == session {
+            let _ = send.send(ObservedUpdate {
+                update: notification.update,
+                observed_at,
+            });
+        }
+    });
     let run = async {
         let agent = Client::start(config, cwd, sink, ClientEvents::default()).await?;
         if !agent.capabilities().load {
@@ -163,7 +154,7 @@ pub async fn load_history(
     if loaded.is_none() {
         return Ok(None);
     }
-    let updates = std::mem::take(&mut *replayed.lock().expect("load replay lock poisoned"));
+    let updates = std::iter::from_fn(|| replayed.try_recv().ok()).collect();
     Ok(Some(fold_history(updates, turn_key)))
 }
 

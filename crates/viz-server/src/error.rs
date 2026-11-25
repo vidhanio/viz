@@ -55,6 +55,11 @@ pub(crate) enum Error {
         code: i32,
         message: String,
     },
+    #[error("environment {environment}: {source}")]
+    PeerTransport {
+        environment: String,
+        source: crate::environments::PeerRpcError,
+    },
     #[error("workspace database: {0}")]
     Storage(#[from] rusqlite::Error),
     #[error("workspace SQLite writer stopped")]
@@ -135,7 +140,9 @@ impl Error {
             | Self::Placement(_)
             | Self::Invalid(_)
             | Self::Request(_) => Kind::Invalid,
-            Self::Unavailable(_) | Self::GitHub(_) => Kind::Unavailable,
+            Self::Unavailable(_) | Self::GitHub(_) | Self::PeerTransport { .. } => {
+                Kind::Unavailable
+            }
             Self::Peer { kind, .. } => *kind,
             Self::Storage(_)
             | Self::WriterStopped

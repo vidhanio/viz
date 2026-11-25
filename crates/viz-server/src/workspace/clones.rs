@@ -1,8 +1,13 @@
 //! Async project provisioning using the Git edge's cancellable clone.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{CloneId, ClonePhase, CloneState, CloneStatus, StartClone};
 
@@ -54,7 +59,7 @@ impl Workspace {
         };
         let (send, state) = watch::channel(initial.clone());
         let cancel = self.closing.child_token();
-        let mut operations = self.clones.0.lock().await;
+        let mut operations = self.clones.0.lock().expect("clone operations poisoned");
         if operations.len() >= 64 {
             let oldest = operations
                 .iter()
@@ -99,12 +104,12 @@ impl Workspace {
         Ok(CloneStatus { id, state: initial })
     }
 
-    pub(super) async fn clone_status(&self, id: CloneId) -> Result<CloneStatus, Error> {
-        self.clones.status(id, CloneRequest::Read).await
+    pub(super) fn clone_status(&self, id: CloneId) -> Result<CloneStatus, Error> {
+        self.clones.status(id, CloneRequest::Read)
     }
 
-    pub(super) async fn cancel_clone(&self, id: CloneId) -> Result<CloneStatus, Error> {
-        self.clones.status(id, CloneRequest::Cancel).await
+    pub(super) fn cancel_clone(&self, id: CloneId) -> Result<CloneStatus, Error> {
+        self.clones.status(id, CloneRequest::Cancel)
     }
 }
 
@@ -115,8 +120,8 @@ enum CloneRequest {
 }
 
 impl Clones {
-    async fn status(&self, id: CloneId, request: CloneRequest) -> Result<CloneStatus, Error> {
-        let operations = self.0.lock().await;
+    fn status(&self, id: CloneId, request: CloneRequest) -> Result<CloneStatus, Error> {
+        let operations = self.0.lock().expect("clone operations poisoned");
         let operation = operations
             .get(&id)
             .ok_or_else(|| Error::not_found("unknown clone operation"))?;

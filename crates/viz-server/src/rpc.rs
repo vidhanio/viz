@@ -188,6 +188,25 @@ macro_rules! handlers {
         crate::rpc::handlers!(@collect $routes, $context, [], $($body)+);
     };
     (@collect $routes:ident, $context:ty, [$($acc:ty),*],
+        $method:ty, sync |$receiver:ident, $pattern:pat_param| $body:block $($rest:tt)*
+    ) => {
+        impl crate::rpc::Handler<$method> for $context {
+            fn handle(
+                &self,
+                _ctx: &crate::rpc::CallCtx,
+                input: $method,
+            ) -> impl std::future::Future<Output = Result<
+                <$method as viz_protocol::Method>::Response,
+                crate::error::Error,
+            >> {
+                let $receiver = self;
+                let $pattern = input;
+                std::future::ready($body)
+            }
+        }
+        crate::rpc::handlers!(@collect $routes, $context, [$($acc,)* $method], $($rest)*);
+    };
+    (@collect $routes:ident, $context:ty, [$($acc:ty),*],
         $method:ty, |$receiver:ident, $ctx:ident, $pattern:pat_param| $body:block $($rest:tt)*
     ) => {
         impl crate::rpc::Handler<$method> for $context {

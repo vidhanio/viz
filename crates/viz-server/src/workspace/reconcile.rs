@@ -10,9 +10,8 @@
 //!   `threads.cwd` or promoted `projects.path`.
 //! - Deleted-thread Git checkpoint refs queued in `checkpoint_releases`.
 //!
-//! Managed Git worktrees are intentionally excluded from automatic sweeping so
-//! a worktree kept after thread deletion or holding uncommitted user edits is
-//! never discarded without an explicit user action.
+//! Managed worktrees are removed only for explicit deletion intents recorded
+//! in `worktree_releases` and only while Git permits clean removal.
 //!
 //! [`ResourceLeases`] protects in-flight creations (blobs being staged, peer
 //! blobs awaiting `task.receive`, and scratch directories prepared outside the
@@ -23,16 +22,18 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
+use rusqlite::OptionalExtension as _;
 use viz_fs::{FsError, Root};
 
 use super::{
     Workspace, blobs,
-    sql::{Database, exec, rows},
+    sql::{Database, exec, immediate, rows},
+    worktree,
 };
 use crate::error::Error;
 
@@ -43,10 +44,33 @@ const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
 /// external resources whose owning SQLite rows have not committed yet.
 #[derive(Debug, Default)]
 pub(crate) struct ResourceLeases {
-    blobs: Mutex<HashMap<String, usize>>,
-    peer_staged_blobs: Mutex<HashMap<String, Instant>>,
-    client_staged_blobs: Mutex<HashMap<(String, String), Instant>>,
-    scratch_dirs: Mutex<HashMap<PathBuf, usize>>,
+    state: Mutex<LeaseState>,
+}
+
+#[derive(Debug, Default)]
+struct LeaseState {
+    blobs: HashMap<String, usize>,
+    peer_staged_blobs: HashMap<String, Instant>,
+    client_staged_blobs: HashMap<(String, String), Instant>,
+    scratch_dirs: HashMap<PathBuf, usize>,
+}
+
+impl LeaseState {
+    fn expire_stages(&mut self) {
+        self.peer_staged_blobs
+            .retain(|_, when| when.elapsed() < PEER_STAGE_TTL);
+        self.client_staged_blobs
+            .retain(|_, when| when.elapsed() < CLIENT_STAGE_TTL);
+    }
+
+    fn active_blobs(&self) -> HashSet<&str> {
+        self.blobs
+            .keys()
+            .chain(self.peer_staged_blobs.keys())
+            .chain(self.client_staged_blobs.keys().map(|(_, blob)| blob))
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 /// RAII lease keeping a staged blob immune from garbage collection until its
@@ -59,11 +83,8 @@ pub(crate) struct BlobPermit {
 
 impl Drop for BlobPermit {
     fn drop(&mut self) {
-        let mut map = self
-            .leases
-            .blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.leases.lock();
+        let map = &mut state.blobs;
         if let Some(count) = map.get_mut(&self.blob) {
             if *count <= 1 {
                 map.remove(&self.blob);
@@ -71,7 +92,7 @@ impl Drop for BlobPermit {
                 *count -= 1;
             }
         }
-        drop(map);
+        drop(state);
     }
 }
 
@@ -85,11 +106,8 @@ pub(crate) struct ScratchPermit {
 
 impl Drop for ScratchPermit {
     fn drop(&mut self) {
-        let mut map = self
-            .leases
-            .scratch_dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.leases.lock();
+        let map = &mut state.scratch_dirs;
         if let Some(count) = map.get_mut(&self.path) {
             if *count <= 1 {
                 map.remove(&self.path);
@@ -97,145 +115,65 @@ impl Drop for ScratchPermit {
                 *count -= 1;
             }
         }
-        drop(map);
+        drop(state);
     }
 }
 
 impl ResourceLeases {
-    /// Acquires a GC-blocking write permit for `blob_id`.
+    fn lock(&self) -> MutexGuard<'_, LeaseState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Acquires a permit before checking for or publishing the digest on disk.
     pub(crate) fn lease_blob(self: &Arc<Self>, blob_id: &str) -> BlobPermit {
-        {
-            let mut map = self
-                .blobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *map.entry(blob_id.to_owned()).or_insert(0) += 1;
-        }
+        *self.lock().blobs.entry(blob_id.to_owned()).or_insert(0) += 1;
         BlobPermit {
             blob: blob_id.to_owned(),
             leases: Arc::clone(self),
         }
     }
 
-    /// Marks `blob_id` as recently pushed by a peer (`PUT /v2/blobs/{sha}`)
-    /// so background GC preserves it while `task.receive` links it.
+    /// Keeps a peer upload alive until task admission can claim it.
     pub(crate) fn mark_peer_staged(&self, blob_id: &str) {
-        let mut staged = self
+        let mut state = self.lock();
+        state.expire_stages();
+        state
             .peer_staged_blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        staged.retain(|_, when| when.elapsed() < PEER_STAGE_TTL);
-        staged.insert(blob_id.to_owned(), Instant::now());
+            .insert(blob_id.to_owned(), Instant::now());
     }
 
-    /// Marks `blob_id` as staged by an authenticated client principal via the
-    /// content WebSocket (`UploadStage`), keeping it alive for
-    /// `CLIENT_STAGE_TTL` until claimed by `thread.launch`, `thread.send`,
-    /// `task.delegate`, or `project.update`.
+    /// Keeps a content-plane stage alive for the authenticated principal.
     pub(crate) fn mark_client_staged(&self, principal_key: &str, blob_id: &str) {
-        let mut staged = self
-            .client_staged_blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        staged.retain(|_, when| when.elapsed() < CLIENT_STAGE_TTL);
-        staged.insert(
+        let mut state = self.lock();
+        state.expire_stages();
+        state.client_staged_blobs.insert(
             (principal_key.to_owned(), blob_id.to_owned()),
             Instant::now(),
         );
     }
 
-    /// Returns whether `principal_key` holds an unexpired content-plane stage
-    /// lease for `blob_id`.
+    /// Returns whether the principal holds an unexpired stage lease.
     pub(crate) fn has_client_stage(&self, principal_key: &str, blob_id: &str) -> bool {
-        let mut staged = self
+        let mut state = self.lock();
+        state.expire_stages();
+        state
             .client_staged_blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        staged.retain(|_, when| when.elapsed() < CLIENT_STAGE_TTL);
-        staged.contains_key(&(principal_key.to_owned(), blob_id.to_owned()))
+            .contains_key(&(principal_key.to_owned(), blob_id.to_owned()))
     }
 
-    /// Returns every blob identifier currently protected by an active write
-    /// permit or unexpired stage lease.
-    pub(crate) fn active_blobs(&self) -> HashSet<String> {
-        let mut active: HashSet<String> = self
-            .blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect();
-        {
-            let mut staged = self
-                .peer_staged_blobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            staged.retain(|_, when| when.elapsed() < PEER_STAGE_TTL);
-            active.extend(staged.keys().cloned());
-        }
-        {
-            let mut staged = self
-                .client_staged_blobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            staged.retain(|_, when| when.elapsed() < CLIENT_STAGE_TTL);
-            active.extend(staged.keys().map(|(_, blob)| blob.clone()));
-        }
-        active
-    }
-
-    /// Returns whether `blob_id` currently holds an in-flight write permit or
-    /// unexpired stage lease.
-    pub(crate) fn is_blob_active(&self, blob_id: &str) -> bool {
-        let in_flight = self
-            .blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(blob_id);
-        if in_flight {
-            return true;
-        }
-        {
-            let mut staged = self
-                .peer_staged_blobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            staged.retain(|_, when| when.elapsed() < PEER_STAGE_TTL);
-            if staged.contains_key(blob_id) {
-                return true;
-            }
-        }
-        let mut staged = self
-            .client_staged_blobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        staged.retain(|_, when| when.elapsed() < CLIENT_STAGE_TTL);
-        staged.keys().any(|(_, blob)| blob == blob_id)
-    }
-
-    /// Acquires an orphan-sweep lease for `path` before creating the scratch
-    /// directory on disk.
+    /// Acquires an orphan-sweep lease before creating a scratch directory.
     pub(crate) fn lease_scratch(self: &Arc<Self>, path: PathBuf) -> ScratchPermit {
-        {
-            let mut map = self
-                .scratch_dirs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *map.entry(path.clone()).or_insert(0) += 1;
-        }
+        *self.lock().scratch_dirs.entry(path.clone()).or_insert(0) += 1;
         ScratchPermit {
             path,
             leases: Arc::clone(self),
         }
     }
 
-    /// Returns whether `path` is currently leased by an in-flight scratch
-    /// creation.
-    pub(crate) fn is_scratch_leased(&self, path: &Path) -> bool {
-        self.scratch_dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(path)
+    fn is_scratch_leased(&self, path: &Path) -> bool {
+        self.lock().scratch_dirs.contains_key(path)
     }
 }
 
@@ -288,6 +226,9 @@ impl Workspace {
         if let Err(error) = self.release_checkpoints().await {
             tracing::warn!(%error, "releasing deleted thread checkpoints");
         }
+        if let Err(error) = self.release_worktrees().await {
+            tracing::warn!(%error, "releasing deleted thread worktrees");
+        }
         if let Err(error) = self.gc_blobs().await {
             tracing::warn!(%error, "collecting unreferenced attachment blobs");
         }
@@ -296,82 +237,159 @@ impl Workspace {
         }
     }
 
-    async fn gc_blobs(&self) -> Result<usize, Error> {
+    /// Holds the lease lock across metadata commit and unlink. A publisher
+    /// acquires its permit before adopting a file and retains it through
+    /// publication.
+    async fn gc_blobs(&self) -> Result<(), Error> {
         let leases = Arc::clone(&self.leases);
-        let removed: Vec<String> = self
-            .db
-            .write_tx(move |tx| {
-                let active = leases.active_blobs();
-                let mut deleted = Vec::new();
-                for _ in 0..2 {
-                    let candidates: Vec<String> = rows(
-                        tx,
-                        "SELECT id FROM blobs
-                         WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-                           AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
-                           AND NOT EXISTS (SELECT 1 FROM projects WHERE icon_blob = blobs.id OR json_extract(settings, '$.icon.blob') = blobs.id)",
-                        [],
-                    )?
-                    .map(|mut row| row.str(0))
-                    .collect::<Result<_, _>>()?;
-                    if candidates.is_empty() {
-                        break;
-                    }
-                    let mut pass_deleted = 0usize;
-                    for id in candidates {
-                        if active.contains(&id) {
-                            continue;
-                        }
-                        let count = exec(
-                            tx,
-                            "DELETE FROM blobs
-                             WHERE id = ?1
-                               AND NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-                               AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
-                               AND NOT EXISTS (SELECT 1 FROM projects WHERE icon_blob = blobs.id OR json_extract(settings, '$.icon.blob') = blobs.id)",
-                            [id.as_str().into()],
-                        )?;
-                        if count > 0 {
-                            deleted.push(id);
-                            pass_deleted += 1;
-                        }
-                    }
-                    if pass_deleted == 0 {
-                        break;
-                    }
-                }
-                Ok(deleted)
-            })
-            .await?;
-        if removed.is_empty() {
-            return Ok(0);
-        }
         let root_path = self.blobs.root().to_owned();
-        let leases = Arc::clone(&self.leases);
-        let unlinked = tokio::task::spawn_blocking(move || -> usize {
-            let Ok(root) = Root::open(&root_path) else {
-                return 0;
-            };
-            let mut count = 0usize;
-            for id in removed {
-                if leases.is_blob_active(&id) {
-                    continue;
-                }
-                if let Ok(rel) = blobs::blob_rel_path(&id) {
-                    match root.remove_file(&rel) {
-                        Ok(()) => count += 1,
-                        Err(FsError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            tracing::warn!(%id, %error, "unlinking garbage-collected blob");
-                        }
+        self.db.write(move |conn| {
+            let root = Root::open(&root_path)
+                .map_err(|error| Error::unavailable(format!("opening blob store: {error}")))?;
+            let mut state = leases.lock();
+            state.expire_stages();
+            let active = state.active_blobs();
+            let tx = immediate(conn)?;
+            for _ in 0..2 {
+                let candidates = tx.prepare_cached(
+                    "SELECT id FROM blobs
+                     WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
+                       AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
+                       AND NOT EXISTS (SELECT 1 FROM projects WHERE icon_blob = blobs.id OR json_extract(settings, '$.icon.blob') = blobs.id)",
+                )?.query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut deleted = 0;
+                for id in candidates {
+                    if active.contains(id.as_str()) {
+                        continue;
                     }
+                    exec(&tx, "DELETE FROM blobs WHERE id = ?1", [id.as_str().into()])?;
+                    exec(
+                        &tx,
+                        "INSERT OR IGNORE INTO blob_releases (id) VALUES (?1)",
+                        [id.into()],
+                    )?;
+                    deleted += 1;
+                }
+                if deleted == 0 {
+                    break;
                 }
             }
-            count
-        })
-        .await
-        .unwrap_or(0);
-        Ok(unlinked)
+            exec(&tx, "DELETE FROM blob_releases WHERE id IN (SELECT id FROM blobs)", [])?;
+            tx.commit()?;
+
+            let tx = immediate(conn)?;
+            for mut row in rows(&tx, "SELECT id FROM blob_releases", [])? {
+                let id = row.str(0)?;
+                if active.contains(id.as_str()) {
+                    continue;
+                }
+                let rel = blobs::blob_rel_path(&id)?;
+                match root.remove_file(&rel) {
+                    Ok(()) => {}
+                    Err(FsError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::warn!(%id, %error, "unlinking garbage-collected blob");
+                        continue;
+                    }
+                }
+                exec(&tx, "DELETE FROM blob_releases WHERE id = ?1", [id.into()])?;
+            }
+            drop(state);
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    /// Resumes explicit worktree removals left pending by interruption.
+    pub(super) async fn release_worktrees(&self) -> Result<(), Error> {
+        let paths = self
+            .db
+            .read(|conn| {
+                let mut statement = conn.prepare_cached("SELECT path FROM worktree_releases")?;
+                Ok(statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        for path in paths {
+            let reservation = self
+                .db
+                .write({
+                    let path = path.clone();
+                    let reservations = Arc::clone(&self.reservations);
+                    let updates = Arc::clone(&self.updates);
+                    let workers = Arc::clone(&self.workers);
+                    move |conn| {
+                        match Self::require_unused(conn, &path, None) {
+                            Ok(()) => {}
+                            Err(Error::Placement(viz_core::placement::Rejection::InUse {
+                                ..
+                            })) => {
+                                exec(
+                                    conn,
+                                    "DELETE FROM worktree_releases WHERE path = ?1",
+                                    [path.into()],
+                                )?;
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        Ok(Some(reservations.reserve(
+                            &updates,
+                            &workers,
+                            Path::new(&path),
+                            super::git::CheckoutAction::RemoveWorktree,
+                        )?))
+                    }
+                })
+                .await;
+            match reservation {
+                Ok(Some(_reservation)) => {
+                    if let Err(error) = self.remove_released_worktree(&path).await {
+                        tracing::warn!(%path, %error, "removing a deleted thread's worktree");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::debug!(%path, %error, "reserving a worktree for cleanup"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes an explicitly released worktree while the caller holds its
+    /// exclusive reservation. An already absent checkout completes the intent.
+    pub(super) async fn remove_released_worktree(&self, path: &str) -> Result<(), Error> {
+        let token = self
+            .db
+            .read({
+                let path = path.to_owned();
+                move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT token FROM worktree_releases WHERE path = ?1",
+                            [&path],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?)
+                }
+            })
+            .await?;
+        let Some(token) = token else {
+            return Ok(());
+        };
+        worktree::remove_released(&self.worktrees, path, &token).await?;
+        let path = path.to_owned();
+        self.db
+            .write(move |conn| {
+                exec(
+                    conn,
+                    "DELETE FROM worktree_releases WHERE path = ?1",
+                    [path.into()],
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     /// Reconciles `attachments/<thread>` and `scratch/<dir>` against SQLite.

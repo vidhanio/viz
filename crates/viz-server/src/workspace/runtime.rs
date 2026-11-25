@@ -44,30 +44,13 @@ impl Workspace {
         driver: &Arc<Driver>,
         session: &mut Session,
     ) -> Result<(), Error> {
-        let pending = session.idle_updates();
-        if pending.is_empty() || driver.lifetime.is_cancelled() {
+        if !session.has_idle_updates() || driver.lifetime.is_cancelled() {
             return Ok(());
         }
-        let root = self.turn_root(thread).await?;
-        let driver_for_write = Arc::clone(driver);
-        let reservations = Arc::clone(&self.reservations);
-        let Some((turn, entry, _occupancy)) = self
-            .db
-            .write(move |conn| {
-                if driver_for_write.lifetime.is_cancelled() {
-                    return Ok(None);
-                }
-                let occupancy = reservations.occupy(root.as_deref());
-                let tx = sql::immediate(conn)?;
-                let (run, entry) = runs::begin_unprompted(&tx, thread)?;
-                tx.commit()?;
-                let turn = driver_for_write.begin(run);
-                Ok(Some((turn, entry, occupancy)))
-            })
-            .await?
-        else {
+        let Some((turn, entry, _occupancy)) = self.begin_continuation(thread, driver).await? else {
             return Ok(());
         };
+        let pending = session.idle_updates();
         let run = turn.run;
         self.checkpoint(thread, run, CheckpointEdge::Before).await;
         let cancel = &turn.cancel;
@@ -144,6 +127,32 @@ impl Workspace {
         result
     }
 
+    /// Claims a run only while its checkout can be occupied.
+    async fn begin_continuation(
+        &self,
+        thread: ThreadId,
+        driver: &Arc<Driver>,
+    ) -> Result<Option<(Turn, viz_protocol::EntryId, super::git::Occupancy)>, Error> {
+        let root = self.turn_root(thread).await?;
+        let driver_for_write = Arc::clone(driver);
+        let reservations = Arc::clone(&self.reservations);
+        self.db
+            .write(move |conn| {
+                if driver_for_write.lifetime.is_cancelled() {
+                    return Ok(None);
+                }
+                let Some(occupancy) = reservations.occupy(root.as_deref()) else {
+                    return Ok(None);
+                };
+                let tx = sql::immediate(conn)?;
+                let (run, entry) = runs::begin_unprompted(&tx, thread)?;
+                tx.commit()?;
+                let turn = driver_for_write.begin(run);
+                Ok(Some((turn, entry, occupancy)))
+            })
+            .await
+    }
+
     /// Settle the turn's run unless something else already has. Either way
     /// the turn's live view and request waiters end with it.
     pub(super) async fn finish(
@@ -151,7 +160,7 @@ impl Workspace {
         thread: ThreadId,
         driver: &Arc<Driver>,
         turn: &Turn,
-        end: Result<TurnEnd, String>,
+        end: Result<TurnEnd, Error>,
     ) -> Result<(), Error> {
         let run = turn.run;
         self.checkpoint(thread, run, CheckpointEdge::After).await;
@@ -172,7 +181,10 @@ impl Workspace {
                     stopped: driver.stopping(run),
                     steered: steered.is_cancelled(),
                 };
-                let settlement = decisions::settle(signals, end);
+                let settlement = decisions::settle(
+                    signals,
+                    end.map_err(|error| format!("{:#}", anyhow::Error::new(error))),
+                );
                 let tx = sql::immediate(conn)?;
                 runs::settle(&tx, thread, run, settlement, updates.is_watched(thread))?;
                 tx.commit()?;
@@ -239,7 +251,7 @@ impl Workspace {
     }
 
     pub(super) async fn prompt(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         slot: &mut SessionSlot,
         claim: Claimed,
@@ -363,12 +375,12 @@ impl Workspace {
 }
 
 /// What the harness's answer to a prompt says about the turn.
-pub(super) fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, String> {
+pub(super) fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, Error> {
     let Outcome {
         answer,
         stop_reason,
         usage,
-    } = outcome.map_err(|error| error.to_string())?;
+    } = outcome?;
     Ok(TurnEnd {
         answer,
         stop: match stop_reason {

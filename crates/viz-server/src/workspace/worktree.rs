@@ -9,6 +9,7 @@ use viz_git::{Repository, WorktreeRemoval};
 use super::store;
 use crate::error::Error;
 
+const RELEASE_MARKER: &str = "viz-worktree-release";
 const OWNER_MARKER: &str = "viz-managed-checkout";
 
 pub(super) async fn head(path: &Path) -> Option<Option<String>> {
@@ -188,6 +189,36 @@ pub(super) async fn managed(root: &Path, path: &str) -> bool {
         && tokio::fs::read_to_string(repo.identity().git_dir.join(OWNER_MARKER))
             .await
             .is_ok_and(|owner| root.to_str() == Some(owner.as_str()))
+}
+
+/// Marks the exact checkout selected for removal so a retry cannot delete a
+/// different worktree created later at the same path.
+pub(super) async fn prepare_release(path: &str) -> Result<String, Error> {
+    let cancel = CancellationToken::new();
+    let repo = discover(Path::new(path), &cancel).await?;
+    repo.require_clean(&cancel).await?;
+    let token = uuid::Uuid::new_v4().to_string();
+    tokio::fs::write(repo.identity().git_dir.join(RELEASE_MARKER), &token).await?;
+    Ok(token)
+}
+
+/// Removes the marked instance if it still exists.
+pub(super) async fn remove_released(root: &Path, path: &str, token: &str) -> Result<(), Error> {
+    match tokio::fs::symlink_metadata(path).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let cancel = CancellationToken::new();
+    let repo = match discover(Path::new(path), &cancel).await {
+        Err(Error::Git(viz_git::Error::NotRepository)) => return Ok(()),
+        result => result?,
+    };
+    match tokio::fs::read_to_string(repo.identity().git_dir.join(RELEASE_MARKER)).await {
+        Ok(marker) if marker == token => remove(root, path, false).await,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 pub(super) async fn remove(root: &Path, path: &str, force: bool) -> Result<(), Error> {

@@ -182,11 +182,12 @@ impl Peers {
             .request::<M>(peer, params, RPC_TIMEOUT + extra_wait)
             .await;
         response.map_or_else(
-            |()| {
+            |error| {
                 peer.mark(false);
-                Err(Error::unavailable(format!(
-                    "no valid response from environment {id}"
-                )))
+                Err(Error::PeerTransport {
+                    environment: id.to_owned(),
+                    source: error,
+                })
             },
             |reply| {
                 peer.mark(true);
@@ -276,7 +277,7 @@ impl Peers {
         peer: &Peer,
         params: &(impl Serialize + Sync),
         timeout: Duration,
-    ) -> Result<Result<M::Response, Error>, ()> {
+    ) -> Result<Result<M::Response, Error>, PeerRpcError> {
         #[derive(Serialize)]
         struct Request<'a, P> {
             jsonrpc: TwoPointZero,
@@ -285,7 +286,7 @@ impl Peers {
             params: &'a P,
         }
 
-        let _permit = peer.permits.acquire().await.map_err(|_| ())?;
+        let _permit = peer.permits.acquire().await?;
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let mut response = self
             .client
@@ -300,27 +301,26 @@ impl Peers {
             })
             .timeout(timeout)
             .send()
-            .await
-            .map_err(|_| ())?;
+            .await?;
         if !response.status().is_success() {
-            return Err(());
+            return Err(PeerRpcError::Status(response.status()));
         }
         if response
             .content_length()
             .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
         {
-            return Err(());
+            return Err(PeerRpcError::TooLarge);
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        while let Some(chunk) = response.chunk().await? {
             if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(());
+                return Err(PeerRpcError::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let reply: Response<'_, M::Response> = serde_json::from_slice(&bytes).map_err(|_| ())?;
+        let reply: Response<'_, M::Response> = serde_json::from_slice(&bytes)?;
         if reply.jsonrpc.is_none() || reply.id != Id::Number(id) {
-            return Err(());
+            return Err(PeerRpcError::MismatchedReply);
         }
         Ok(match reply.payload {
             ResponsePayload::Success(value) => Ok(value.into_owned()),
@@ -329,6 +329,22 @@ impl Peers {
             }
         })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PeerRpcError {
+    #[error("peer concurrency closed")]
+    Closed(#[from] tokio::sync::AcquireError),
+    #[error("peer HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("peer returned HTTP {0}")]
+    Status(reqwest::StatusCode),
+    #[error("peer reply exceeded the size limit")]
+    TooLarge,
+    #[error("invalid peer reply: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("peer reply has the wrong JSON-RPC version or request ID")]
+    MismatchedReply,
 }
 
 impl Peer {

@@ -107,6 +107,7 @@ async fn capture(reader: Option<impl AsyncRead + Unpin>, output: &Mutex<Output>)
 
 pub(super) async fn run_terminal(
     mut child: Child,
+    mut pgid: Option<u32>,
     output: Arc<Mutex<Output>>,
     status: watch::Sender<Option<TerminalExitStatus>>,
     cancel: CancellationToken,
@@ -119,11 +120,16 @@ pub(super) async fn run_terminal(
     };
     tokio::pin!(streams);
     let exited = tokio::select! {
-        result = wait_child(&mut child, cancel.clone()) => {
+        result = wait_child(&mut child, &mut pgid, cancel.clone()) => {
+            kill_group(pgid);
             let _ = tokio::time::timeout(DRAIN_GRACE, &mut streams).await;
             result
         }
-        () = &mut streams => wait_child(&mut child, cancel).await,
+        () = &mut streams => {
+            let result = wait_child(&mut child, &mut pgid, cancel).await;
+            kill_group(pgid);
+            result
+        }
     };
     if let Ok(exited) = exited {
         let code = exited.code().and_then(|code| u32::try_from(code).ok());
@@ -134,23 +140,26 @@ pub(super) async fn run_terminal(
     }
 }
 
-async fn wait_child(child: &mut Child, cancel: CancellationToken) -> io::Result<ExitStatus> {
+async fn wait_child(
+    child: &mut Child,
+    pgid: &mut Option<u32>,
+    cancel: CancellationToken,
+) -> io::Result<ExitStatus> {
     tokio::select! {
         status = child.wait() => status,
         () = cancel.cancelled() => {
-            kill_group(child);
+            kill_group(pgid.take());
+            let _ = child.start_kill();
             child.wait().await
         },
     }
 }
 
-pub fn kill_group(child: &mut Child) {
-    if let Some(pid) = child
-        .id()
+pub fn kill_group(pgid: Option<u32>) {
+    if let Some(pid) = pgid
         .and_then(|id| i32::try_from(id).ok())
         .and_then(Pid::from_raw)
     {
         let _ = kill_process_group(pid, Signal::KILL);
     }
-    let _ = child.start_kill();
 }

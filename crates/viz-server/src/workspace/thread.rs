@@ -355,7 +355,7 @@ impl Workspace {
         thread: ThreadId,
         remove_worktree: bool,
     ) -> Result<(), Error> {
-        let reservation = if remove_worktree {
+        let reserved = if remove_worktree {
             let path = self
                 .db
                 .read(move |conn| {
@@ -391,11 +391,14 @@ impl Workspace {
             if let Some(driver) = idle_driver {
                 driver.close().await;
             }
-            worktree::remove(&self.worktrees, &path, false).await?;
-            Some(reservation)
+            let token = worktree::prepare_release(&path).await?;
+            Some((path, token, reservation))
         } else {
             None
         };
+        let release = reserved
+            .as_ref()
+            .map(|(path, token, _)| (path.clone(), token.clone()));
         let updates = Arc::clone(&self.updates);
         let workers = Arc::clone(&self.workers);
         let (driver, binding) = self
@@ -403,6 +406,19 @@ impl Workspace {
             .write(move |conn| {
                 let tx = sql::immediate(conn)?;
                 let binding = store::binding(&tx, thread)?;
+                if let Some((path, token)) = release {
+                    if binding.checkout.worktree.as_deref() != Some(path.as_str()) {
+                        return Err(threads::Rejection::Moved.into());
+                    }
+                    runs::idle(&tx, thread)?;
+                    Self::require_unused(&tx, &path, Some(thread))?;
+                    exec(
+                        &tx,
+                        "INSERT INTO worktree_releases (path, token) VALUES (?1, ?2)
+                         ON CONFLICT (path) DO UPDATE SET token = excluded.token",
+                        [path.into(), token.into()],
+                    )?;
+                }
                 tasks::store::release(&tx, thread)?;
                 super::checkpoints::queue_releases(&tx, thread)?;
                 let count = exec(&tx, "DELETE FROM threads WHERE id = ?1", [thread.into()])?;
@@ -415,7 +431,6 @@ impl Workspace {
                 Ok((driver, binding))
             })
             .await?;
-        drop(reservation);
         self.thread_removed(thread);
         self.due.notify_one();
         if let Some(driver) = driver {
@@ -429,8 +444,11 @@ impl Workspace {
                 tracing::warn!(%thread, %error, "removing materialized thread attachments");
             }
         }
-        if remove_worktree && let Some(project) = binding.project {
-            self.project_changed(project);
+        if let Some((path, _, _reservation)) = reserved {
+            self.remove_released_worktree(&path).await?;
+            if let Some(project) = binding.project {
+                self.project_changed(project);
+            }
         }
         Ok(())
     }

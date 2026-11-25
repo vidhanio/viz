@@ -4,7 +4,11 @@
 mod inputs;
 mod views;
 
-use std::{convert::identity, sync::Arc, time::Duration};
+use std::{
+    convert::identity,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use futures_util::future::BoxFuture;
 use schemars::{JsonSchema, schema_for};
@@ -489,15 +493,19 @@ fn spawn_models(harness: &crate::wire::Harness, search: Option<&str>) -> Result<
     )
 }
 
-impl Dispatch for Tools {
+/// The dispatcher upgrades per call so the listener does not own the workspace.
+pub(crate) struct ToolDispatch(pub(crate) Weak<Tools>);
+
+impl Dispatch for ToolDispatch {
     fn call(
         &self,
         scope: ToolScope,
         name: String,
         args: Value,
     ) -> BoxFuture<'static, Result<ToolResult, String>> {
-        let tools = self.clone();
+        let tools = self.0.upgrade();
         Box::pin(async move {
+            let tools = tools.ok_or_else(|| "The workspace is closing".to_owned())?;
             tools
                 .invoke(scope, &name, args)
                 .await

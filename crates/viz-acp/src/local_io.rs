@@ -236,6 +236,7 @@ impl Host {
             .kill_on_drop(true)
             .spawn()
             .map_err(Error::into_internal_error)?;
+        let pgid = child.id();
         let limit = request.output_byte_limit.unwrap_or(OUTPUT_DEFAULT);
         let limit = usize::try_from(limit)
             .unwrap_or(OUTPUT_LIMIT)
@@ -261,6 +262,7 @@ impl Host {
             .insert(id.clone(), terminal);
         PROCESSES.spawn(run_terminal(
             child,
+            pgid,
             output,
             status_sender,
             cancel,

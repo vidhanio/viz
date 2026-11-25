@@ -12,7 +12,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicI64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -59,7 +59,7 @@ pub struct Connection {
     pending: Mutex<HashMap<i64, Waiter>>,
     next_id: AtomicI64,
     pub closed: CancellationToken,
-    reason: Mutex<Option<String>>,
+    reason: OnceLock<String>,
     pub incoming: Arc<Incoming>,
     incoming_permits: Arc<Semaphore>,
 }
@@ -71,7 +71,7 @@ impl Connection {
             pending: Mutex::default(),
             next_id: AtomicI64::new(1),
             closed: CancellationToken::new(),
-            reason: Mutex::default(),
+            reason: OnceLock::new(),
             incoming: Arc::new(incoming),
             incoming_permits: Arc::new(Semaphore::new(MAX_INCOMING_REQUESTS)),
         }
@@ -84,10 +84,7 @@ impl Connection {
     }
 
     fn close(&self, reason: String) {
-        self.reason
-            .lock()
-            .expect("ACP close reason lock poisoned")
-            .get_or_insert(reason);
+        let _ = self.reason.set(reason);
         self.closed.cancel();
         let waiters = std::mem::take(&mut *self.pending.lock().expect("ACP pending lock poisoned"));
         for (_, waiter) in waiters {
@@ -97,9 +94,8 @@ impl Connection {
 
     pub fn reason(&self) -> String {
         self.reason
-            .lock()
-            .expect("ACP close reason lock poisoned")
-            .clone()
+            .get()
+            .cloned()
             .unwrap_or_else(|| "the harness closed its input".to_owned())
     }
 
@@ -346,23 +342,28 @@ async fn read_bounded_line(
 pub async fn write(
     mut stdin: ChildStdin,
     mut lines: mpsc::UnboundedReceiver<String>,
+    connection: Arc<Connection>,
     shutdown: CancellationToken,
 ) {
-    loop {
-        let line = tokio::select! {
-            line = lines.recv() => line,
-            () = shutdown.cancelled() => None,
-        };
-        let Some(line) = line else { break };
-        if write_line(&mut stdin, &line).await.is_err() {
-            return;
+    let result = async {
+        loop {
+            let line = tokio::select! {
+                line = lines.recv() => line,
+                () = shutdown.cancelled() => None,
+            };
+            let Some(line) = line else { break };
+            write_line(&mut stdin, &line).await?;
         }
+        lines.close();
+        while let Ok(line) = lines.try_recv() {
+            write_line(&mut stdin, &line).await?;
+        }
+        Ok::<(), std::io::Error>(())
     }
-    lines.close();
-    while let Ok(line) = lines.try_recv() {
-        if write_line(&mut stdin, &line).await.is_err() {
-            return;
-        }
+    .await;
+    if let Err(error) = result {
+        connection.close(format!("writing to the harness: {error}"));
+        shutdown.cancel();
     }
 }
 

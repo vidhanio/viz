@@ -111,8 +111,8 @@ handlers! {
         }
         InitRepository, |workspace, args| { workspace.init_repository(args).await }
         StartClone, |workspace, args| { workspace.start_clone(args).await }
-        ReadClone, |workspace, ReadClone { id }| { workspace.clone_status(id).await }
-        CancelClone, |workspace, CancelClone { id }| { workspace.cancel_clone(id).await }
+        ReadClone, sync |workspace, ReadClone { id }| { workspace.clone_status(id) }
+        CancelClone, sync |workspace, CancelClone { id }| { workspace.cancel_clone(id) }
         GitHubAuth, |workspace, args| { workspace.github_auth(args).await }
         GitHubSearch, |workspace, args| { workspace.github_search(args).await }
         GitHubChecks, |workspace, args| { workspace.github_checks(args).await }

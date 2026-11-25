@@ -11,17 +11,14 @@ use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinSet,
-};
+use tokio::{sync::mpsc, task::JoinSet};
 use viz_protocol::{
     ContentRequest, ContentResponse, MethodScope, decode_content_frame_offset,
     encode_content_frame, limits,
 };
 
 use super::Server;
-use crate::{error::Error, rpc::CallCtx, wire::error_code, workspace::StagedUpload};
+use crate::{error::Error, rpc::CallCtx, wire::error_code};
 
 const MAX_IN_FLIGHT: usize = 8;
 const MAX_CONCURRENT_UPLOADS: usize = 4;
@@ -46,7 +43,8 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
         }
     });
 
-    let uploads: Arc<Mutex<HashMap<u64, StagedUpload>>> = Arc::default();
+    let mut uploads: HashMap<u64, mpsc::Sender<UploadOp>> = HashMap::new();
+    let mut upload_jobs = JoinSet::new();
     let mut jobs = JoinSet::new();
 
     let result = async {
@@ -55,6 +53,9 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
                 () = server.stop.cancelled() => break,
                 () = outgoing.closed() => break,
                 _ = jobs.join_next(), if !jobs.is_empty() => {},
+                _ = upload_jobs.join_next(), if !upload_jobs.is_empty() => {
+                    uploads.retain(|_, sender| !sender.is_closed());
+                },
                 frame = read.next() => {
                     let Some(frame) = frame else { break };
                     let frame = frame?;
@@ -68,6 +69,21 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
                                     continue;
                                 }
                             };
+                            let (scope, method) = request_scope(&request);
+                            if let Err(error) = ctx.require(scope, method) {
+                                send_error(&outgoing, request.id(), &error).await?;
+                                continue;
+                            }
+                            let request = match UploadOp::from_request(request, payload) {
+                                Ok((upload, op)) => {
+                                    queue_upload(
+                                        &mut uploads, &mut upload_jobs, &server, &ctx, &outgoing,
+                                        upload, op,
+                                    ).await?;
+                                    continue;
+                                }
+                                Err(request) => request,
+                            };
                             if jobs.len() >= MAX_IN_FLIGHT {
                                 send_error(
                                     &outgoing,
@@ -79,11 +95,9 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
                             }
                             let server = Arc::clone(&server);
                             let outgoing = outgoing.clone();
-                            let uploads = Arc::clone(&uploads);
-                            let ctx = ctx.clone();
                             jobs.spawn(async move {
                                 if let Err(error) =
-                                    handle_request(&server, &ctx, &uploads, &outgoing, request, payload).await
+                                    handle_request(&server, &outgoing, request).await
                                 {
                                     tracing::debug!(%error, "content request ended");
                                 }
@@ -106,6 +120,7 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
     }
     .await;
 
+    upload_jobs.abort_all();
     jobs.abort_all();
     writer.abort();
     result
@@ -127,16 +142,9 @@ const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) 
 
 async fn handle_request(
     server: &Server,
-    ctx: &CallCtx,
-    uploads: &Mutex<HashMap<u64, StagedUpload>>,
     outgoing: &mpsc::Sender<Message>,
     request: ContentRequest,
-    payload: Bytes,
 ) -> Result<()> {
-    let (scope, method) = request_scope(&request);
-    if let Err(error) = ctx.require(scope, method) {
-        return send_error(outgoing, request.id(), &error).await;
-    }
     match request {
         ContentRequest::GetAttachment {
             id,
@@ -196,62 +204,207 @@ async fn handle_request(
         ContentRequest::UploadChunk { .. }
         | ContentRequest::UploadStage { .. }
         | ContentRequest::UploadFinish { .. }
-        | ContentRequest::UploadAbort { .. } => {
-            handle_upload_request(server, ctx, uploads, outgoing, request, payload).await?;
-        }
+        | ContentRequest::UploadAbort { .. } => unreachable!("uploads routed by the session"),
     }
     Ok(())
 }
 
-async fn handle_upload_request(
-    server: &Server,
+enum UploadOp {
+    Chunk {
+        id: u64,
+        offset: u64,
+        payload: Bytes,
+    },
+    Finish {
+        id: u64,
+        thread: Option<viz_protocol::ThreadId>,
+        name: String,
+        mime: String,
+    },
+    Abort {
+        id: u64,
+    },
+}
+
+impl UploadOp {
+    fn from_request(
+        request: ContentRequest,
+        payload: Bytes,
+    ) -> Result<(u64, Self), ContentRequest> {
+        Ok(match request {
+            ContentRequest::UploadChunk { id, upload, offset } => (
+                upload,
+                Self::Chunk {
+                    id,
+                    offset,
+                    payload,
+                },
+            ),
+            ContentRequest::UploadStage {
+                id,
+                upload,
+                name,
+                mime,
+            } => (
+                upload,
+                Self::Finish {
+                    id,
+                    thread: None,
+                    name,
+                    mime,
+                },
+            ),
+            ContentRequest::UploadFinish {
+                id,
+                upload,
+                thread,
+                name,
+                mime,
+            } => (
+                upload,
+                Self::Finish {
+                    id,
+                    thread: Some(thread),
+                    name,
+                    mime,
+                },
+            ),
+            ContentRequest::UploadAbort { id, upload } => (upload, Self::Abort { id }),
+            request => return Err(request),
+        })
+    }
+
+    const fn id(&self) -> u64 {
+        match self {
+            Self::Chunk { id, .. } | Self::Finish { id, .. } | Self::Abort { id } => *id,
+        }
+    }
+}
+
+async fn queue_upload(
+    uploads: &mut HashMap<u64, mpsc::Sender<UploadOp>>,
+    jobs: &mut JoinSet<()>,
+    server: &Arc<Server>,
     ctx: &CallCtx,
-    uploads: &Mutex<HashMap<u64, StagedUpload>>,
     outgoing: &mpsc::Sender<Message>,
-    request: ContentRequest,
-    payload: Bytes,
+    upload: u64,
+    op: UploadOp,
 ) -> Result<()> {
-    match request {
-        ContentRequest::UploadChunk { id, upload, offset } => {
-            match append_upload_chunk(server, uploads, upload, offset, payload).await {
-                Ok(received) => send_upload_ack(outgoing, id, upload, received).await?,
-                Err(error) => send_error(outgoing, id, &error).await?,
-            }
-        }
-        ContentRequest::UploadStage {
+    let id = op.id();
+    let append = matches!(op, UploadOp::Chunk { .. });
+    let sender = if append {
+        uploads
+            .get(&upload)
+            .filter(|sender| !sender.is_closed())
+            .cloned()
+    } else {
+        uploads.remove(&upload)
+    };
+    if let Some(sender) = sender {
+        return if sender.send(op).await.is_ok() {
+            Ok(())
+        } else {
+            send_error(outgoing, id, &Error::invalid("upload handle closed")).await
+        };
+    }
+    if matches!(op, UploadOp::Abort { .. }) {
+        return send_upload_ack(outgoing, id, upload, 0).await;
+    }
+    while jobs.try_join_next().is_some() {}
+    uploads.retain(|_, sender| !sender.is_closed());
+    if jobs.len() >= MAX_CONCURRENT_UPLOADS {
+        return send_error(
+            outgoing,
             id,
-            upload,
-            name,
-            mime,
-        } => {
-            let staged = uploads.lock().await.remove(&upload);
-            let reply = server
-                .workspace
-                .stage_committed_blob(&ctx.principal.key(), name, mime, staged)
-                .await;
-            send_uploaded_reply(outgoing, id, reply).await?;
+            &Error::unavailable("too many concurrent uploads"),
+        )
+        .await;
+    }
+    let (sender, receiver) = mpsc::channel(MAX_IN_FLIGHT);
+    let server = Arc::clone(server);
+    let principal = ctx.principal.key();
+    let outgoing = outgoing.clone();
+    jobs.spawn(async move {
+        if let Err(error) = run_upload(&server, &principal, &outgoing, upload, op, receiver).await {
+            tracing::debug!(%error, "content upload ended");
         }
-        ContentRequest::UploadFinish {
-            id,
-            upload,
-            thread,
-            name,
-            mime,
-        } => {
-            let staged = uploads.lock().await.remove(&upload);
-            let reply = server
-                .workspace
-                .store_committed_attachment(thread, name, mime, staged)
-                .await;
-            send_uploaded_reply(outgoing, id, reply).await?;
-        }
-        ContentRequest::UploadAbort { id, upload } => {
-            uploads.lock().await.remove(&upload);
-            send_upload_ack(outgoing, id, upload, 0).await?;
-        }
-        _ => {}
+    });
+    if append {
+        uploads.insert(upload, sender);
     }
     Ok(())
+}
+
+async fn run_upload(
+    server: &Server,
+    principal: &str,
+    outgoing: &mpsc::Sender<Message>,
+    upload: u64,
+    first: UploadOp,
+    mut inbox: mpsc::Receiver<UploadOp>,
+) -> Result<()> {
+    let mut staged = None;
+    let mut next = Some(first);
+    loop {
+        match next.take() {
+            Some(UploadOp::Chunk {
+                id,
+                offset,
+                payload,
+            }) => {
+                let result = async {
+                    if staged.is_none() {
+                        staged = Some(server.workspace.begin_upload().await?);
+                    }
+                    staged
+                        .as_mut()
+                        .expect("opened upload")
+                        .append(offset, payload)
+                        .await
+                }
+                .await;
+                match result {
+                    Ok(received) => send_upload_ack(outgoing, id, upload, received).await?,
+                    Err(error) => {
+                        inbox.close();
+                        send_error(outgoing, id, &error).await?;
+                        while let Some(op) = inbox.recv().await {
+                            send_error(outgoing, op.id(), &error).await?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            Some(UploadOp::Finish {
+                id,
+                thread,
+                name,
+                mime,
+            }) => {
+                let reply = match thread {
+                    Some(thread) => {
+                        server
+                            .workspace
+                            .store_committed_attachment(thread, name, mime, staged)
+                            .await
+                    }
+                    None => {
+                        server
+                            .workspace
+                            .stage_committed_blob(principal, name, mime, staged)
+                            .await
+                    }
+                };
+                return send_uploaded_reply(outgoing, id, reply).await;
+            }
+            Some(UploadOp::Abort { id }) => {
+                drop(staged);
+                return send_upload_ack(outgoing, id, upload, 0).await;
+            }
+            None => return Ok(()),
+        }
+        next = inbox.recv().await;
+    }
 }
 
 async fn send_upload_ack(
@@ -382,46 +535,6 @@ async fn send_chunk_reply(
         }
         Err(error) => send_error(outgoing, id, &error).await,
     }
-}
-
-async fn append_upload_chunk(
-    server: &Server,
-    uploads: &Mutex<HashMap<u64, StagedUpload>>,
-    upload: u64,
-    offset: u64,
-    payload: Bytes,
-) -> Result<u64, Error> {
-    let existing = {
-        let map = uploads.lock().await;
-        if let Some(handle) = map.get(&upload) {
-            Some(handle.clone())
-        } else if map.len() >= MAX_CONCURRENT_UPLOADS {
-            drop(map);
-            return Err(Error::unavailable("too many concurrent uploads"));
-        } else {
-            None
-        }
-    };
-    let handle = if let Some(handle) = existing {
-        handle
-    } else {
-        let created = server.workspace.begin_upload().await?;
-        let mut map = uploads.lock().await;
-        if let Some(existing) = map.get(&upload) {
-            existing.clone()
-        } else if map.len() >= MAX_CONCURRENT_UPLOADS {
-            drop(map);
-            return Err(Error::unavailable("too many concurrent uploads"));
-        } else {
-            map.insert(upload, created.clone());
-            created
-        }
-    };
-    let result = handle.append(offset, payload).await;
-    if result.is_err() {
-        uploads.lock().await.remove(&upload);
-    }
-    result
 }
 
 async fn send_error(outgoing: &mpsc::Sender<Message>, id: u64, error: &Error) -> Result<()> {

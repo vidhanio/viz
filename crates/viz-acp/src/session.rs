@@ -137,7 +137,11 @@ impl Session {
     pub async fn close(self) {
         if self.agent.capabilities().close
             && !self.agent.is_closed()
-            && let Err(error) = self.agent.close_session(&self.id).await
+            && let Ok(Err(error)) = tokio::time::timeout(
+                crate::process::EXIT_GRACE,
+                self.agent.close_session(&self.id),
+            )
+            .await
         {
             tracing::debug!(%error, session = %self.id, "closing an ACP session");
         }

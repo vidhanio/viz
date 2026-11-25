@@ -1,9 +1,6 @@
 //! Checkout identity and commit history.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-};
+use std::path::{Path, PathBuf};
 
 use git2::{ErrorCode, RepositoryOpenFlags};
 use tokio_util::sync::CancellationToken;
@@ -34,11 +31,10 @@ pub struct Commit {
     pub committed_at: i64,
 }
 
-/// A discovered repository. Clones serialize mutations through the same lock.
+/// A discovered repository. Callers coordinate concurrent checkout mutations.
 #[derive(Debug, Clone)]
 pub struct Repository {
     identity: Identity,
-    writes: Arc<Mutex<()>>,
 }
 
 impl Repository {
@@ -100,7 +96,6 @@ impl Repository {
                 main_checkout,
                 linked,
             },
-            writes: Arc::default(),
         })
     }
 
@@ -128,11 +123,7 @@ impl Repository {
         + Send
         + 'static,
     ) -> Result<T, Error> {
-        let writes = Arc::clone(&self.writes);
         self.read(cancel, move |repo, cancel| {
-            let _lock = writes
-                .lock()
-                .map_err(|_| Error::Invalid("repository mutation lock"))?;
             check(cancel)?;
             job(repo, repo.workdir().ok_or(Error::Bare)?, cancel)
         })

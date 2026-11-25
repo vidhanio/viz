@@ -46,24 +46,24 @@ pub(crate) struct Tasks {
     changed: broadcast::Sender<()>,
     scan: Notify,
     shutdown: CancellationToken,
-    supervisor: Mutex<Option<JoinHandle<()>>>,
     /// Serializes a cancellation's entry-only decision against delivery of its
     /// descendants.
     delivery: AsyncMutex<()>,
     /// Tasks whose delegating call is still waiting to see them admitted. A
     /// refusal the call itself reports is not delivered again.
-    awaited: Arc<Mutex<HashSet<TaskId>>>,
+    awaited: Mutex<HashSet<TaskId>>,
 }
 
 /// Keeps a task in [`Tasks::awaited`].
 struct Awaited {
-    awaited: Arc<Mutex<HashSet<TaskId>>>,
+    tasks: Arc<Tasks>,
     id: TaskId,
 }
 
 impl Drop for Awaited {
     fn drop(&mut self) {
-        self.awaited
+        self.tasks
+            .awaited
             .lock()
             .expect("awaited tasks lock poisoned")
             .remove(&self.id);
@@ -77,7 +77,7 @@ impl std::fmt::Debug for Tasks {
 }
 
 handlers! {
-    ROUTES for Tasks {
+    ROUTES for Arc<Tasks> {
         ListTasks, |tasks, ListTasks { parent }| {
             let rev = tasks.workspace.revision();
             Ok(TaskList { rev, tasks: tasks.list(parent).await? })
@@ -123,9 +123,8 @@ impl Tasks {
             changed: broadcast::channel(64).0,
             scan: Notify::new(),
             shutdown: CancellationToken::new(),
-            supervisor: Mutex::new(None),
             delivery: AsyncMutex::new(()),
-            awaited: Arc::new(Mutex::default()),
+            awaited: Mutex::default(),
         })
     }
 
@@ -133,27 +132,12 @@ impl Tasks {
         self.changed.subscribe()
     }
 
-    pub(crate) fn resume(self: &Arc<Self>) {
-        let mut supervisor = self
-            .supervisor
-            .lock()
-            .expect("task supervisor lock poisoned");
-        if supervisor.is_none() && !self.shutdown.is_cancelled() {
-            let tasks = Arc::clone(self);
-            *supervisor = Some(tokio::spawn(async move { tasks.supervise().await }));
-        }
+    pub(crate) fn resume(self: &Arc<Self>) -> JoinHandle<()> {
+        tokio::spawn(Arc::clone(self).supervise())
     }
 
-    pub(crate) async fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         self.shutdown.cancel();
-        let supervisor = self
-            .supervisor
-            .lock()
-            .expect("task supervisor lock poisoned")
-            .take();
-        if let Some(supervisor) = supervisor {
-            let _ = supervisor.await;
-        }
     }
 
     pub(crate) async fn list(&self, parent: Option<ThreadId>) -> Result<Vec<Task>, Error> {
@@ -166,7 +150,7 @@ impl Tasks {
     }
 
     pub(crate) async fn delegate(
-        &self,
+        self: &Arc<Self>,
         principal_key: &str,
         parent: ThreadId,
         turn: Option<RunId>,
@@ -201,7 +185,7 @@ impl Tasks {
             .await?;
 
         let local_env = self.peers.local.clone();
-        let awaited_set = Arc::clone(&self.awaited);
+        let tasks = Arc::clone(self);
         let (id, awaited, created) = self
             .workspace
             .db
@@ -251,7 +235,7 @@ impl Tasks {
                     },
                 )?;
                 tx.commit()?;
-                let awaited = turn.map(|_| hold_admission(&awaited_set, &id));
+                let awaited = turn.map(|_| hold_admission(&tasks, &id));
                 Ok((id, awaited, true))
             })
             .await?;
@@ -460,13 +444,14 @@ impl Tasks {
 }
 
 /// Hold back the task's delivery while its delegating call waits.
-fn hold_admission(awaited: &Arc<Mutex<HashSet<TaskId>>>, id: &TaskId) -> Awaited {
-    awaited
+fn hold_admission(tasks: &Arc<Tasks>, id: &TaskId) -> Awaited {
+    tasks
+        .awaited
         .lock()
         .expect("awaited tasks lock poisoned")
         .insert(id.clone());
     Awaited {
-        awaited: Arc::clone(awaited),
+        tasks: Arc::clone(tasks),
         id: id.clone(),
     }
 }

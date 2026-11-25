@@ -243,7 +243,7 @@ impl Workspace {
             }
             let names: Vec<_> = branches.keys().map(String::as_str).collect();
             let result = async {
-                let client = self.github(&remote.host).await?;
+                let client = self.github(&remote.host)?;
                 for names in names.chunks(20) {
                     for (name, pull) in client.pulls_for_branches(&remote, names).await? {
                         for thread in &branches[&name] {

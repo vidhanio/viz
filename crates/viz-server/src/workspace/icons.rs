@@ -355,7 +355,7 @@ impl Workspace {
         let Some(remote) = remote else {
             return Ok(None);
         };
-        let github = self.github(&remote.host).await?;
+        let github = self.github(&remote.host)?;
         let image = github.owner_image(&remote).await?;
         download_avatar(&self.icons.http, &remote.host, &image).await
     }

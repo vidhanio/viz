@@ -14,10 +14,10 @@ use std::{
 };
 
 use rusqlite::{
-    Transaction, TransactionBehavior, params_from_iter,
+    OptionalExtension as _, Transaction, TransactionBehavior, params_from_iter,
     types::{ToSql, ToSqlOutput, Value as SqlValue},
 };
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use viz_protocol::{EntryId, RequestId, RunId, TaskId, ThreadId};
 
 use crate::error::Error;
@@ -32,13 +32,14 @@ type WriteJob = Box<dyn FnOnce(&mut Conn) + Send>;
 
 #[derive(Debug)]
 struct ReadPool {
-    semaphore: Semaphore,
+    semaphore: Arc<Semaphore>,
     connections: Mutex<Vec<Conn>>,
 }
 
 struct PooledReader {
     pool: Arc<ReadPool>,
     conn: Option<Conn>,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl PooledReader {
@@ -111,7 +112,7 @@ impl Database {
         Ok(Self {
             writer,
             readers: Arc::new(ReadPool {
-                semaphore: Semaphore::new(READ_POOL_SIZE),
+                semaphore: Arc::new(Semaphore::new(READ_POOL_SIZE)),
                 connections: Mutex::new(reader_conns),
             }),
         })
@@ -122,22 +123,20 @@ impl Database {
         &self,
         operation: impl FnOnce(&mut Conn) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let _permit = self
-            .readers
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| Error::WriterStopped)?;
-        let conn = self
-            .readers
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-            .ok_or(Error::WriterStopped)?;
         let mut lease = PooledReader {
             pool: Arc::clone(&self.readers),
-            conn: Some(conn),
+            _permit: Arc::clone(&self.readers.semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::WriterStopped)?,
+            conn: Some(
+                self.readers
+                    .connections
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop()
+                    .ok_or(Error::WriterStopped)?,
+            ),
         };
         tokio::task::spawn_blocking(move || operation(lease.conn_mut()))
             .await
@@ -317,7 +316,16 @@ pub(crate) fn row<const N: usize>(
     query: &str,
     args: [Value; N],
 ) -> Result<Option<Row>, Error> {
-    Ok(rows(db, query, args)?.next())
+    let mut statement = db.prepare_cached(query)?;
+    let columns = statement.column_count();
+    Ok(statement
+        .query_row(params_from_iter(args), |row| {
+            (0..columns)
+                .map(|column| row.get(column))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map(Row)
+        })
+        .optional()?)
 }
 
 #[derive(Debug)]

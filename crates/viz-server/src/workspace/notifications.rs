@@ -7,10 +7,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use tokio::sync::broadcast;
@@ -73,7 +70,7 @@ struct Views {
 pub(super) struct Updates {
     changes: broadcast::Sender<Change>,
     views: Mutex<Views>,
-    rev: AtomicU64,
+    rev: Mutex<u64>,
 }
 
 impl Default for Updates {
@@ -81,7 +78,7 @@ impl Default for Updates {
         Self {
             changes: broadcast::channel(1024).0,
             views: Mutex::default(),
-            rev: AtomicU64::new(1),
+            rev: Mutex::new(1),
         }
     }
 }
@@ -150,7 +147,11 @@ impl Workspace {
     /// emits a delta with `rev > snapshot.rev` that clients replay
     /// idempotently rather than skipping.
     pub(crate) fn revision(&self) -> u64 {
-        self.updates.rev.load(Ordering::Acquire)
+        *self
+            .updates
+            .rev
+            .lock()
+            .expect("workspace revision poisoned")
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Change> {
@@ -158,10 +159,16 @@ impl Workspace {
     }
 
     pub(crate) fn emit_entity(&self, change: EntityChange) {
-        let base_rev = self.updates.rev.fetch_add(1, Ordering::AcqRel);
+        let mut rev = self
+            .updates
+            .rev
+            .lock()
+            .expect("workspace revision poisoned");
+        let base_rev = *rev;
+        *rev += 1;
         let _ = self.updates.changes.send(Change::Entity {
             base_rev,
-            rev: base_rev + 1,
+            rev: *rev,
             change,
         });
     }

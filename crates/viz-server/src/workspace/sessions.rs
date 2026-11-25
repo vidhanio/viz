@@ -1,7 +1,7 @@
 //! Open and configure the worker's ACP session and persist its latest view.
 //! Session notifications are read by the worker that owns the process.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -58,7 +58,7 @@ impl SessionSlot {
 
 impl Workspace {
     pub(super) async fn session<'slot>(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         slot: &'slot mut SessionSlot,
         cancel: &CancellationToken,
@@ -210,7 +210,7 @@ impl Workspace {
     }
 
     pub(super) async fn configure_session(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         slot: &mut SessionSlot,
         cancel: &CancellationToken,

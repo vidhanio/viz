@@ -14,8 +14,8 @@ use super::{Workspace, store};
 use crate::error::Error;
 
 impl Workspace {
-    pub(super) async fn github(&self, host: &str) -> Result<viz_github::GitHub, Error> {
-        let mut clients = self.github.lock().await;
+    pub(super) fn github(&self, host: &str) -> Result<viz_github::GitHub, Error> {
+        let mut clients = self.github.lock().expect("GitHub clients poisoned");
         if let Some(client) = clients.get(host) {
             return Ok(client.clone());
         }
@@ -29,9 +29,7 @@ impl Workspace {
         &self,
         args: GitHubRepositories,
     ) -> Result<GitHubRepositoryList, Error> {
-        let client = self
-            .github(args.host.as_deref().unwrap_or("github.com"))
-            .await?;
+        let client = self.github(args.host.as_deref().unwrap_or("github.com"))?;
         let repositories = client
             .repositories(args.query.as_deref(), args.page.unwrap_or(1))
             .await?
@@ -52,9 +50,7 @@ impl Workspace {
 
 impl Workspace {
     pub(super) async fn github_auth(&self, args: GitHubAuth) -> Result<GitHubAuthState, Error> {
-        let client = self
-            .github(args.host.as_deref().unwrap_or("github.com"))
-            .await?;
+        let client = self.github(args.host.as_deref().unwrap_or("github.com"))?;
         Ok(match client.auth_state().await? {
             viz_github::AuthState::Ready => GitHubAuthState::Ready,
             viz_github::AuthState::GhMissing => GitHubAuthState::GhMissing,
@@ -91,7 +87,7 @@ impl Workspace {
         args: GitHubSearch,
     ) -> Result<GitHubSearchResult, Error> {
         let remote = self.github_project(&args.project).await?;
-        let client = self.github(&remote.host).await?;
+        let client = self.github(&remote.host)?;
         let query = args.query.trim().trim_start_matches('#');
         let kind = match args.kind {
             GitHubItemKind::Issue => IssueKind::Issue,
@@ -126,7 +122,7 @@ impl Workspace {
             return Err(viz_git::Error::Invalid("attached branch with commits").into());
         };
         let remote = self.github_remote(&repo).await?;
-        let client = self.github(&remote.host).await?;
+        let client = self.github(&remote.host)?;
         let input = viz_github::CreatePullRequest {
             head: &name,
             base: args.base.as_deref(),
@@ -150,7 +146,7 @@ impl Workspace {
         let remote = self
             .github_remote(&self.git_repository(args.thread).await?)
             .await?;
-        let client = self.github(&remote.host).await?;
+        let client = self.github(&remote.host)?;
         Ok(client
             .check_runs(&remote, &args.commit, args.page.unwrap_or(1))
             .await?
@@ -172,7 +168,7 @@ impl Workspace {
         let remote = self
             .github_remote(&self.git_repository(args.thread).await?)
             .await?;
-        let client = self.github(&remote.host).await?;
+        let client = self.github(&remote.host)?;
         Ok(client
             .reviews(&remote, args.number, args.page.unwrap_or(1))
             .await?
@@ -199,7 +195,7 @@ impl Workspace {
             .as_deref()
             .ok_or_else(|| Error::invalid("GitHub thread requires a project"))?;
         let remote = self.github_project(project).await?;
-        let client = self.github(&remote.host).await?;
+        let client = self.github(&remote.host)?;
         let detail = client.issue(&remote, args.number).await?;
         let kind = if detail.is_pull() {
             "pull request"
