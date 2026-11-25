@@ -9,9 +9,7 @@ use crate::{
     checkout,
     model::{NewThread, Status},
     motion,
-    theme::{
-        EMPTY_TOP, EMPTY_WIDTH, HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S12, Size, Theme,
-    },
+    theme::{EMPTY_TOP, EMPTY_WIDTH, ICON_SMALL, S4, S8, S12, Size, Theme},
     ui,
     update::{ComposerMsg, Msg, SelectionMsg, SidebarMsg},
 };
@@ -213,45 +211,32 @@ fn draft_project_trigger(
     disabled: bool,
     t: &Theme,
 ) -> El {
-    row()
-        .key(format!("{DRAFT_PROJECT}-trigger"))
-        .role("combobox")
-        .label(format!("Project: {current}"))
-        .expanded(open)
-        .focusable(!disabled)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .hover_group()
-        .h(Size::Default.height())
-        .px(S8)
-        .gap(S6)
-        .center_y()
-        .radius(RADIUS_CONTROL)
-        .fill(t.surface)
-        .border(HAIRLINE, t.hairline)
-        .min_w(0.0)
-        .max_w(ui::MODEL_TRIGGER_MAX)
-        .child(
-            icon(&ui::FOLDER, ICON_SMALL)
-                .color(if has_project { t.text } else { t.muted })
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
-        .child(
-            text(current)
-                .font(t.ui_medium)
-                .color(if has_project { t.text } else { t.muted })
-                .group_color(t.text)
-                .min_w(0.0)
-                .shrink()
-                .truncate()
-                .a11y_hidden(),
-        )
-        .child(
-            icon(&ui::CHEVRON_OPEN, ICON_SMALL)
-                .key("chevron")
-                .icon_rotation(if open { std::f32::consts::PI } else { 0.0 })
-                .color(t.muted)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+    let ink = if has_project { t.text } else { t.muted };
+    ui::picker_trigger(
+        format!("{DRAFT_PROJECT}-trigger"),
+        open,
+        Size::Default,
+        ui::TriggerStyle::Bordered,
+        t,
+    )
+    .label(format!("Project: {current}"))
+    .focusable(!disabled)
+    .max_w(ui::MODEL_TRIGGER_MAX)
+    .child(
+        icon(&ui::FOLDER, ICON_SMALL)
+            .color(ink)
+            .group_color(t.text)
+            .a11y_hidden(),
+    )
+    .child(
+        text(current)
+            .font(t.ui_medium)
+            .color(ink)
+            .group_color(t.text)
+            .min_w(0.0)
+            .shrink()
+            .truncate()
+            .a11y_hidden(),
+    )
+    .child(ui::picker_chevron(open, t))
 }

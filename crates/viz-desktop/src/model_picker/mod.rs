@@ -33,7 +33,7 @@ use crate::{
     },
     theme::{
         HAIRLINE, ICON_SMALL, MODEL_PICKER_BODY_HEIGHT, MODEL_PICKER_OPTIONS_WIDTH,
-        MODEL_PICKER_RAIL_WIDTH, RADIUS_CONTROL, RADIUS_XS, S4, S6, S8, S12, S16, Theme,
+        MODEL_PICKER_RAIL_WIDTH, RADIUS_XS, S4, S8, S12, S16, Theme,
     },
     ui,
     update::{ModelPickerMsg, Msg, PickerKey},
@@ -49,8 +49,6 @@ const MODELS_WIDTH: f32 = 316.0;
 const FOOTER_HEIGHT: f32 = 44.0;
 /// Header row height shared by the search field and the options header.
 const HEADER_HEIGHT: f32 = 33.0;
-/// Trigger height.
-const TRIGGER_HEIGHT: f32 = 28.0;
 /// Widest model name in the trigger.
 const TRIGGER_NAME_MAX: f32 = 224.0;
 
@@ -95,45 +93,33 @@ pub fn trigger_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El>
     let label = picker
         .as_ref()
         .map_or_else(|| name.to_owned(), |picker| picker.label().into_owned());
-    let mut trigger = row()
-        .key(TRIGGER)
-        .role("combobox")
-        .label("Model")
-        .a11y_value(label)
-        .expanded(open)
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .hover_group()
-        .h(TRIGGER_HEIGHT)
-        .px(S8)
-        .gap(S6)
-        .center_y()
-        .min_w(0.0)
-        .shrink()
-        .radius(RADIUS_CONTROL)
-        .fill(if open {
-            t.selected
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover(t.hover_wash)
-        .on_press_tx(send(ModelPickerMsg::Toggle))
-        .child(
-            icon(ui::harness_icon(scope.harness), ICON_SMALL + S4)
-                .color(t.text)
-                .a11y_hidden(),
-        )
-        .child(
-            text(name)
-                .font(t.ui_medium)
-                .color(t.text_strong)
-                .max_w(TRIGGER_NAME_MAX)
-                .min_w(0.0)
-                .shrink()
-                .truncate()
-                .help_when_truncated(name)
-                .a11y_hidden(),
-        );
+    let mut trigger = ui::picker_trigger(
+        TRIGGER,
+        open,
+        crate::theme::Size::Compact,
+        ui::TriggerStyle::Ghost,
+        t,
+    )
+    .label("Model")
+    .a11y_value(label)
+    .shrink()
+    .on_press_tx(send(ModelPickerMsg::Toggle))
+    .child(
+        icon(ui::harness_icon(scope.harness), ICON_SMALL + S4)
+            .color(t.text)
+            .a11y_hidden(),
+    )
+    .child(
+        text(name)
+            .font(t.ui_medium)
+            .color(t.text_strong)
+            .max_w(TRIGGER_NAME_MAX)
+            .min_w(0.0)
+            .shrink()
+            .truncate()
+            .help_when_truncated(name)
+            .a11y_hidden(),
+    );
     if let Some((_, level)) = picker
         .as_ref()
         .and_then(crate::model::ModelPicker::level_selection)

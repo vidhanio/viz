@@ -1,6 +1,6 @@
 //! Pending permission cards with the offered ACP choices.
 
-use rune::{El, Key, ScrollSpec, Tx, icon, row, text};
+use rune::{El, ScrollSpec, Tx, icon, row, text};
 use rune_kit::ButtonVariant;
 use viz_client::protocol::{PermissionKind, RequestAnswer, RequestBody, RunRequest};
 
@@ -31,7 +31,6 @@ fn card(app: &Desktop, request: &RunRequest, t: &Theme) -> Option<El> {
     let detail = detail(app, call, title);
     let shortcut_options = options
         .iter()
-        .take(9)
         .map(|option| option.id.clone())
         .collect::<Vec<_>>();
     Some(
@@ -69,36 +68,29 @@ fn card(app: &Desktop, request: &RunRequest, t: &Theme) -> Option<El> {
                     .scroll_anchor()
                     .child(rune::col().padding(S8).child(ui::code(&detail, t)))
             }))
-            .child(row().gap(S4).wrap().children(options.iter().map(|option| {
-                let option_id = option.id.clone();
-                rune_kit::Button::new(&option.label)
-                    .variant(if matches!(option.kind, PermissionKind::AllowOnce) {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .control_size(Size::Compact.kit())
-                    .disabled(disabled)
-                    .on_press_tx(move |app: &mut Desktop, tx| {
-                        choose(app, id, option_id.clone(), tx);
-                    })
-                    .build(&t.k)
-            })))
+            .child(
+                row()
+                    .gap(S4)
+                    .wrap()
+                    .children(options.iter().enumerate().map(|(index, option)| {
+                        let option_id = option.id.clone();
+                        super::choice_button(&option.label, index, disabled)
+                            .variant(if matches!(option.kind, PermissionKind::AllowOnce) {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .control_size(Size::Compact.kit())
+                            .on_press_tx(move |app: &mut Desktop, tx| {
+                                choose(app, id, option_id.clone(), tx);
+                            })
+                            .build(&t.k)
+                    })),
+            )
             .on_key(move |app: &mut Desktop, event, tx| {
-                let Key::Text(value) = &event.key else {
-                    return false;
-                };
-                let Some(index) = value
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|digit| digit.checked_sub(1))
-                else {
-                    return false;
-                };
-                if disabled || event.mods.cmd || event.mods.ctrl || event.mods.alt {
-                    return false;
-                }
-                if let Some(option) = shortcut_options.get(index) {
+                if !disabled
+                    && let Some(option) = super::numeric_choice(event, shortcut_options.iter())
+                {
                     choose(app, id, option.clone(), tx);
                     return true;
                 }

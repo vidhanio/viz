@@ -16,8 +16,7 @@ use crate::{
     app::Desktop,
     model::{ACCESS_PICKER, access_summary, access_view},
     theme::{
-        HAIRLINE, ICON, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S8, S10, S12, S24, S32,
-        Theme,
+        HAIRLINE, ICON, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S10, S12, S32, Theme,
     },
     ui,
     update::{ModelPickerMsg, Msg},
@@ -53,29 +52,15 @@ const fn kind_name(kind: AccessKind) -> &'static str {
     }
 }
 
-fn trigger(key: &str, mode: &AccessMode, open: bool, height: f32, pad: f32, t: &Theme) -> El {
+fn trigger(key: &str, mode: &AccessMode, open: bool, size: crate::theme::Size, t: &Theme) -> El {
     let ink = if open { t.text } else { t.muted };
-    row()
-        .key(key)
+    ui::picker_trigger(key, open, size, ui::TriggerStyle::Ghost, t)
         .role("button")
         .label("Access mode")
         .a11y_value(&mode.label)
-        .expanded(open)
         .help(format!("Access: {}", mode.label))
         .focusable(false)
         .preserve_focus_on_press(true)
-        .h(height)
-        .px(pad)
-        .gap(S6)
-        .center_y()
-        .radius(RADIUS_CONTROL)
-        .fill(if open {
-            t.hover_wash
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(t.hover_wash)
-        .hover_group()
         .on_press_tx(send(ModelPickerMsg::ToggleAccess))
         .child(
             icon(access_icon(mode.kind), ICON_SMALL)
@@ -91,19 +76,20 @@ fn trigger(key: &str, mode: &AccessMode, open: bool, height: f32, pad: f32, t: &
                 .truncate()
                 .a11y_hidden(),
         )
-        .child(
-            crate::motion::chevron(&ui::CHEVRON_UP, ICON_SMALL, open, std::f32::consts::PI)
-                .color(t.faint)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+        .child(ui::picker_chevron(open, t))
 }
 
 /// The model picker footer's access trigger, when the harness offers modes.
 pub(super) fn footer_trigger(s: &Desktop, t: &Theme) -> Option<El> {
     let view = access_view(&s.model)?;
     let open = s.model.composer.model_menu.access_open;
-    Some(trigger(FOOTER_TRIGGER, view.current, open, 28.0, S8, t))
+    Some(trigger(
+        FOOTER_TRIGGER,
+        view.current,
+        open,
+        crate::theme::Size::Compact,
+        t,
+    ))
 }
 
 /// A standalone access-mode pill (Home context strip): `24pt` ghost trigger
@@ -114,7 +100,13 @@ pub fn access_trigger(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El>
     if open {
         layer.extend(popover(s, STRIP_TRIGGER, t));
     }
-    Some(trigger(STRIP_TRIGGER, view.current, open, S24, S6, t))
+    Some(trigger(
+        STRIP_TRIGGER,
+        view.current,
+        open,
+        crate::theme::Size::Small,
+        t,
+    ))
 }
 
 /// Standalone thread chip for an explicit access override.

@@ -54,9 +54,9 @@ pub use self::{
     },
     row::{ListRow, RowDensity, list_header, list_row},
     surface::{
-        Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode,
-        anchored_popover, combobox_shell, hint_bar, menu_items, popover_frame, scroll_viewport,
-        tucked_drawer,
+        Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode, TriggerStyle,
+        anchored_popover, combobox_shell, hint_bar, menu_items, picker_chevron, picker_trigger,
+        popover_frame, scroll_viewport, tucked_drawer,
     },
 };
 use crate::{

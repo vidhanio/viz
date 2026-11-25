@@ -4,14 +4,14 @@
 
 use std::path::Path;
 
-use rune::{El, Icon, Tx, icon, row, text};
+use rune::{El, Icon, Tx, icon, text};
 use rune_kit::{Menu, MenuItem, Placement};
 use viz_client::protocol::{Project, ThreadId, WorktreeTarget};
 
 use crate::{
     app::Desktop,
     model::{Checkouts, NewThread},
-    theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S6, S8, Size, Theme},
+    theme::{ICON_SMALL, Size, Theme},
     ui,
     update::{ComposerMsg, Msg, SelectionMsg},
 };
@@ -295,8 +295,8 @@ fn toggle(key: &'static str, project: &str) -> impl Fn(&mut Desktop, &mut Tx) + 
     }
 }
 
-/// A picker trigger: bordered beside a draft's project picker, ghost in the
-/// toolbar.
+/// A checkout picker trigger: bordered beside a draft's project picker, ghost
+/// in the toolbar.
 fn trigger(
     key: &str,
     label: &str,
@@ -306,26 +306,16 @@ fn trigger(
     bordered: bool,
     t: &Theme,
 ) -> El {
-    let mut trigger = row()
-        .key(format!("{key}-trigger"))
-        .role("combobox")
-        .label(format!("Checkout: {label}"))
-        .expanded(open)
-        .focusable(!disabled)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .hover_group()
-        .h(Size::Default.height())
-        .px(S8)
-        .gap(S6)
-        .center_y()
-        .radius(RADIUS_CONTROL)
-        .min_w(0.0)
-        .max_w(ui::MODEL_TRIGGER_MAX);
-    if bordered {
-        trigger = trigger.fill(t.surface).border(HAIRLINE, t.hairline);
-    }
+    let style = if bordered {
+        ui::TriggerStyle::Bordered
+    } else {
+        ui::TriggerStyle::Ghost
+    };
     let ink = if bordered { t.text } else { t.muted };
-    trigger
+    ui::picker_trigger(format!("{key}-trigger"), open, Size::Default, style, t)
+        .label(format!("Checkout: {label}"))
+        .focusable(!disabled)
+        .max_w(ui::MODEL_TRIGGER_MAX)
         .child(
             icon(glyph, ICON_SMALL)
                 .color(ink)
@@ -342,12 +332,5 @@ fn trigger(
                 .truncate()
                 .a11y_hidden(),
         )
-        .child(
-            icon(&ui::CHEVRON_OPEN, ICON_SMALL)
-                .key("chevron")
-                .icon_rotation(if open { std::f32::consts::PI } else { 0.0 })
-                .color(t.muted)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+        .child(ui::picker_chevron(open, t))
 }

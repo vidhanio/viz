@@ -9,7 +9,8 @@ use crate::{
     motion,
     theme::{
         CARD_INSET, COMPOSER_DRAWER_INSET, COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, HAIRLINE,
-        RADIUS_CARD, RADIUS_CONTROL, RADIUS_XS, S2, S4, S6, S8, S10, S12, S16, Size, Theme,
+        ICON_SMALL, RADIUS_CARD, RADIUS_CONTROL, RADIUS_XS, S2, S4, S6, S8, S10, S12, S16, S28,
+        Size, Theme,
     },
 };
 
@@ -19,6 +20,58 @@ pub const MODEL_TRIGGER_MAX: f32 = 240.0;
 pub const MENU_INSET: f32 = RADIUS_CONTROL - RADIUS_XS;
 /// A menu's narrowest width.
 pub const MENU_WIDTH: f32 = 196.0;
+
+/// How a [`picker_trigger`] sits against its surroundings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerStyle {
+    /// Raised surface with a hairline, beside other bordered controls.
+    Bordered,
+    /// No chrome until hovered or open, in toolbars and composer footers.
+    Ghost,
+}
+
+/// The shell every picker trigger shares: a combobox row of `size` height
+/// that washes while hovered or open. Callers add the glyph, label, and
+/// [`picker_chevron`].
+pub fn picker_trigger(
+    key: impl Into<String>,
+    open: bool,
+    size: Size,
+    style: TriggerStyle,
+    t: &Theme,
+) -> El {
+    let trigger = row()
+        .key(key)
+        .role("combobox")
+        .expanded(open)
+        .focusable(true)
+        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .hover_group()
+        .h(size.height())
+        .px(if size.height() < S28 { S6 } else { S8 })
+        .gap(S6)
+        .center_y()
+        .min_w(0.0)
+        .radius(RADIUS_CONTROL)
+        .hover(t.hover_wash);
+    match style {
+        TriggerStyle::Bordered => trigger.fill(t.surface).border(HAIRLINE, t.hairline),
+        TriggerStyle::Ghost => trigger.fill(if open {
+            t.hover_wash
+        } else {
+            rune::Color::TRANSPARENT
+        }),
+    }
+}
+
+/// A [`picker_trigger`]'s trailing chevron, turned while its popover is open.
+pub fn picker_chevron(open: bool, t: &Theme) -> El {
+    motion::chevron(&super::CHEVRON_OPEN, ICON_SMALL, open, std::f32::consts::PI)
+        .key("chevron")
+        .color(t.muted)
+        .group_color(t.text)
+        .a11y_hidden()
+}
 
 /// Flat base16 container card variants (zero blur, zero drop shadows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

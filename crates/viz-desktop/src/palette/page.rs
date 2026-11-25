@@ -219,24 +219,19 @@ fn grouped_option_cards(
     let mut out = Vec::with_capacity(groups.len());
     for (g, (section, items)) in groups.into_iter().enumerate() {
         let len = items.len();
-        let mut card = col()
+        let mut card = ui::Card::Surface
+            .frame(t)
             .key(format!("settings-card-{g}"))
-            .w_full()
-            .padding(crate::theme::S4)
-            .radius(crate::theme::RADIUS_CARD)
-            .fill(t.surface)
-            .border(crate::theme::HAIRLINE, t.hairline);
+            .padding(crate::theme::S4);
         for (pos, (index, option)) in items.into_iter().enumerate() {
             card = card.child(option.build(index, Some(index) == active, t));
             if pos + 1 < len {
                 card = card.child(
-                    rune::el()
+                    rune::row()
                         .key(format!("settings-sep-{g}-{pos}"))
-                        .h(0.5)
-                        .ml(crate::theme::S12)
-                        .mr(crate::theme::S12)
-                        .fill(t.hairline)
-                        .a11y_hidden(),
+                        .w_full()
+                        .px(crate::theme::S12)
+                        .child(ui::rule(t)),
                 );
             }
         }

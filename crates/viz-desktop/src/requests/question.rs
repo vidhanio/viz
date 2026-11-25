@@ -1,12 +1,13 @@
 //! Composer-attached editor for an ACP elicitation form.
 
-use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
+use rune::{El, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, IconButtonVariant, Markdown};
 use viz_client::protocol::{
     FieldKind, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
     question_fields,
 };
 
+use super::{choice_button, numeric_choice};
 use crate::{
     app::Desktop,
     model::requests::question,
@@ -81,20 +82,6 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
         };
         dispatch(app, RequestMsg::Choose(id, selection, true), tx);
     }
-}
-
-fn numeric_choice<'a>(
-    event: &KeyEvent,
-    mut options: impl Iterator<Item = &'a str>,
-) -> Option<&'a str> {
-    let Key::Text(text) = &event.key else {
-        return None;
-    };
-    if event.mods.cmd || event.mods.alt || event.mods.ctrl || text.len() != 1 {
-        return None;
-    }
-    let index = text.parse::<usize>().ok()?.checked_sub(1)?;
-    options.nth(index)
 }
 
 pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -202,11 +189,10 @@ fn editor(
                     .center_y()
                     .gap(S8)
                     .child(
-                        rune_kit::Button::new(label)
+                        choice_button(label, index, disabled)
                             .variant(ButtonVariant::Ghost)
                             .control_size(Size::Small.kit())
                             .expanded(active)
-                            .disabled(disabled)
                             .on_press_tx(move |app: &mut Desktop, tx| {
                                 select(app, id, kind, &value, tx);
                             })
@@ -214,11 +200,6 @@ fn editor(
                     )
                     .children(
                         description.map(|hint| text(hint).font(t.small).color(t.muted).grow(1.0)),
-                    )
-                    .children(
-                        (index < 9).then(|| {
-                            rune_kit::Keybind::new(&[(index + 1).to_string()]).build(&t.k)
-                        }),
                     )
             },
         ))
