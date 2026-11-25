@@ -15,8 +15,6 @@ pub enum Chord {
     NewThread,
     /// Start a new thread without a project.
     NewThreadWithoutProject,
-    /// Toggle the diff pane.
-    Diff,
     /// Stop the running turn.
     Stop,
     /// Toggle the model picker.
@@ -38,7 +36,6 @@ impl Chord {
             Self::Sidebar => "mod+b",
             Self::NewThread => "mod+n",
             Self::NewThreadWithoutProject => "mod+alt+n",
-            Self::Diff => "mod+d",
             Self::Stop => "mod+.",
             Self::ModelPicker => "mod+/",
             Self::Queue => "mod+enter",

@@ -3,10 +3,9 @@
 use viz_client::{
     Client, Error,
     protocol::{
-        BranchList, CheckpointEdge, GitAction, GitActionRequest, GitDiff, GitDiffRequest,
-        GitDiffTarget, GitFailure, GitHubCheck, GitHubChecks, GitHubCreatePull, GitHubPullPage,
-        GitHubReview, InitRepository, ListBranches, RestoreCheckpoint, RunId, ThreadId, UnwatchGit,
-        WatchGit,
+        BranchList, EntryId, GitAction, GitActionRequest, GitDiff, GitDiffRequest, GitDiffTarget,
+        GitFailure, GitHubCheck, GitHubChecks, GitHubCreatePull, GitHubPullPage, GitHubReview,
+        InitRepository, ListBranches, RestoreCheckpoint, ThreadId, UnwatchGit, WatchGit,
     },
 };
 
@@ -21,7 +20,6 @@ pub enum Request {
         query: String,
         offset: Option<usize>,
     },
-    Diff(GitDiffTarget),
     Preview,
     Action(GitAction),
     CreateCheckout {
@@ -37,16 +35,12 @@ pub enum Request {
         draft: bool,
         base: Option<String>,
     },
-    Restore {
-        run: RunId,
-        expected_run: RunId,
-    },
+    Restore(EntryId),
 }
 
 #[derive(Debug, Clone)]
 pub enum Reply {
     Branches { page: BranchList, append: bool },
-    Diff(GitDiff),
     Preview(GitDiff),
     Checks(Vec<GitHubCheck>),
     Reviews(Vec<GitHubReview>),
@@ -127,9 +121,6 @@ async fn git_request(
                 .await?,
             append: offset.is_some(),
         },
-        Request::Diff(target) => {
-            Reply::Diff(client.request(&GitDiffRequest { thread, target }).await?)
-        }
         Request::Preview => Reply::Preview(
             client
                 .request(&GitDiffRequest {
@@ -184,15 +175,8 @@ async fn git_request(
                 .await?;
             Reply::Done
         }
-        Request::Restore { run, expected_run } => {
-            client
-                .request(&RestoreCheckpoint {
-                    thread,
-                    run,
-                    expected_run,
-                    edge: CheckpointEdge::Before,
-                })
-                .await?;
+        Request::Restore(entry) => {
+            client.request(&RestoreCheckpoint { thread, entry }).await?;
             Reply::Done
         }
     })

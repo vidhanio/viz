@@ -78,10 +78,6 @@ pub(super) fn update(model: &mut Model, msg: ShellMsg) -> Vec<Effect> {
                 open: Some(model.panels.sidebar.open),
                 width: Some(model.panels.sidebar.width),
             });
-            effects.push(Effect::SyncDiffPane {
-                open: Some(model.panels.diff.open),
-                width: Some(model.panels.diff.width),
-            });
         }
         ShellMsg::ShowToast { title, detail } => {
             effects.push(Effect::Toast { title, detail });

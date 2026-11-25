@@ -73,11 +73,6 @@ pub enum TimelineMsg {
     ReplyTo(String),
     /// Restore a Git checkpoint prior to a user prompt.
     RestoreCheckpoint(EntryId),
-    /// Open the docked Diff panel, optionally focused on `path`.
-    OpenDiff {
-        /// Optional relative file path to reveal in the Diff panel.
-        path: Option<String>,
-    },
     /// Open a delegated child or parent thread (local or remote).
     OpenThreadLink {
         /// Target thread id.
@@ -313,33 +308,17 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                 effects.push(focus_draft());
             }
         }
-        TimelineMsg::RestoreCheckpoint(_entry) => {
+        TimelineMsg::RestoreCheckpoint(entry) => {
             if model.git.status.is_some() {
                 effects.extend(super::git::update(
                     model,
-                    super::GitMsg::Dialog(Some(crate::model::git::Dialog::Restore)),
+                    super::GitMsg::Dialog(Some(crate::model::git::Dialog::Restore(entry))),
                 ));
             } else {
                 effects.push(Effect::Toast {
                     title: "Checkpoint restore requires a Git repository".into(),
                     detail: None,
                 });
-            }
-        }
-        TimelineMsg::OpenDiff { path } => {
-            model.timeline.selected_diff_file.clone_from(&path);
-            model.panels.diff.open = true;
-            model.panels.details_open = false;
-            model.git.popup = None;
-            effects.push(Effect::SyncDiffPane {
-                open: Some(true),
-                width: None,
-            });
-            if model.git.status.is_some() {
-                effects.extend(super::git::update(model, super::GitMsg::RefreshDiff));
-            }
-            if let Some(path) = path {
-                effects.push(Effect::RevealDiffFile(path));
             }
         }
         TimelineMsg::OpenThreadLink {

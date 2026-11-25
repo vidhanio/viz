@@ -1,5 +1,5 @@
 //! Window shell layout with explicit slots for `sidebar`, `toolbar`, `main`,
-//! `diff`, and `overlays`.
+//! and `overlays`.
 
 use std::time::Duration;
 
@@ -30,8 +30,6 @@ pub struct ShellSlots {
     pub toolbar: Toolbar,
     /// Primary thread or home content (timeline + composer).
     pub main: El,
-    /// Optional resizable right-hand diff inspector slot.
-    pub diff: Option<El>,
     /// Popovers, menus, dialogs, palette, and sheets rendered above the shell.
     pub overlays: Vec<El>,
 }
@@ -43,7 +41,6 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
         sidebar,
         toolbar,
         main,
-        diff,
         mut overlays,
     } = slots;
     let main = motion::stable_content(
@@ -74,19 +71,12 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
                 .a11y_hidden(),
         );
     }
-    let mut split = SplitView::new(main).sidebar(
-        &s.widgets.sidebar_pane,
-        |s: &mut Desktop| &mut s.widgets.sidebar_pane,
-        sidebar,
-    );
-    if let Some(diff) = diff {
-        split = split.inspector(
-            &s.widgets.diff_pane,
-            |s: &mut Desktop| &mut s.widgets.diff_pane,
-            diff,
-        );
-    }
-    let split = split
+    let split = SplitView::new(main)
+        .sidebar(
+            &s.widgets.sidebar_pane,
+            |s: &mut Desktop| &mut s.widgets.sidebar_pane,
+            sidebar,
+        )
         .toolbar(toolbar)
         .titlebar_inset(titlebar_inset)
         .frame_inset(0.0)

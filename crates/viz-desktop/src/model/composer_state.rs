@@ -376,7 +376,6 @@ pub enum PaletteCommand {
     Import,
     Promote,
     Environments,
-    Diff,
     Scratch,
     /// Show or hide the sidebar.
     Sidebar,

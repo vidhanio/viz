@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{RunId, ThreadId};
+use crate::{EntryId, RunId, ThreadId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitStatusRequest {
@@ -166,11 +166,11 @@ pub enum CheckpointEdge {
     After,
 }
 
-/// Restore worktree files only if they still match the end of the expected run.
+/// Restore worktree files to how they were before the run a prompt started,
+/// only if they still match the end of the thread's latest checkpointed run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RestoreCheckpoint {
     pub thread: ThreadId,
-    pub run: RunId,
-    pub edge: CheckpointEdge,
-    pub expected_run: RunId,
+    /// The prompt entry whose run to rewind to the start of.
+    pub entry: EntryId,
 }

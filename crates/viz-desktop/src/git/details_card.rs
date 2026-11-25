@@ -142,17 +142,6 @@ fn version_control(
         {
             rows.push(super::actions::view(s, status, t, layer));
         }
-        if git::dirty(status) || !s.model.transcript().items.is_empty() {
-            rows.push(
-                ui::list_row("git-changes", "Changes")
-                    .leading_icon(&ui::FILE_DIFF)
-                    .trailing(super::diff_panel::stat(status.stats, t))
-                    .on_press_tx(|s: &mut Desktop, tx| {
-                        super::dispatch(s, GitMsg::ToggleDiff, tx);
-                    })
-                    .build(t),
-            );
-        }
     } else {
         rows.push(
             text("Waiting for Git status…")

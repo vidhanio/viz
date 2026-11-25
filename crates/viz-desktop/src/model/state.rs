@@ -23,12 +23,6 @@ pub const SIDEBAR_DEFAULT_WIDTH: f32 = 264.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 /// Maximum resizable sidebar width in points.
 pub const SIDEBAR_MAX_WIDTH: f32 = 440.0;
-/// Default docked diff inspector width in points.
-pub const DIFF_DEFAULT_WIDTH: f32 = 480.0;
-/// Minimum docked diff inspector width in points.
-pub const DIFF_MIN_WIDTH: f32 = 320.0;
-/// Maximum docked diff inspector width in points.
-pub const DIFF_MAX_WIDTH: f32 = 840.0;
 /// The server connection status shown in the sidebar footer and empty state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -322,7 +316,7 @@ pub struct PaneLayout {
     pub max: f32,
 }
 
-/// Visibility and sizing of the sidebar, details, and diff panes, plus the
+/// Visibility and sizing of the sidebar and details panes, plus the
 /// current window dimensions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PanelsState {
@@ -330,8 +324,6 @@ pub struct PanelsState {
     pub sidebar: PaneLayout,
     /// Whether the header thread-details popover is currently open.
     pub details_open: bool,
-    /// Trailing docked diff inspector slot.
-    pub diff: PaneLayout,
     /// Last drawn window width in points, used for responsive layout choices.
     pub window_width: f32,
     pub window_height: f32,
@@ -354,12 +346,6 @@ impl Default for PanelsState {
                 max: SIDEBAR_MAX_WIDTH,
             },
             details_open: false,
-            diff: PaneLayout {
-                open: false,
-                width: DIFF_DEFAULT_WIDTH,
-                min: DIFF_MIN_WIDTH,
-                max: DIFF_MAX_WIDTH,
-            },
             window_width: WINDOW_SIZE.0,
             window_height: WINDOW_SIZE.1,
         }

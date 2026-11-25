@@ -1,7 +1,7 @@
 //! Git workspace state and responsive details layout.
 
 use viz_client::protocol::{
-    BranchList, GitDiff, GitDiffTarget, GitHubCheck, GitHubReview, GitStatus, ThreadId,
+    BranchList, EntryId, GitDiff, GitHubCheck, GitHubReview, GitStatus, ThreadId,
 };
 
 use super::Model;
@@ -21,7 +21,6 @@ pub enum Popup {
     Actions,
     Checks,
     Reviews,
-    Scope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +28,8 @@ pub enum Dialog {
     Commit,
     Push,
     PullRequest,
-    Restore,
+    /// Rewind the checkout to before the run this prompt entry started.
+    Restore(EntryId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub struct BranchChoice {
     pub action: BranchChoiceAction,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GitState {
     pub watch: Option<(ThreadId, String)>,
     pub status: Option<GitStatus>,
@@ -65,10 +65,6 @@ pub struct GitState {
     pub default_branch: Option<String>,
     pub new_worktree: bool,
     pub remote_base: bool,
-    pub target: GitDiffTarget,
-    pub diff: Option<GitDiff>,
-    pub diff_rev: u64,
-    pub diff_error: Option<String>,
     pub preview: Option<GitDiff>,
     pub checks: Option<Vec<GitHubCheck>>,
     pub reviews: Option<Vec<GitHubReview>>,
@@ -77,53 +73,11 @@ pub struct GitState {
     pub busy: bool,
     pub serial: u64,
     pub branch_request: u64,
-    pub diff_request: u64,
     pub overlay_request: u64,
     pub mutation_request: u64,
 }
 
-impl Default for GitState {
-    fn default() -> Self {
-        Self {
-            watch: None,
-            status: None,
-            popup: None,
-            dialog: None,
-            query: String::new(),
-            branch_highlight: None,
-            branches: None,
-            branch_choices: Vec::new(),
-            branch_choices_rev: 0,
-            default_branch: None,
-            new_worktree: false,
-            remote_base: false,
-            target: GitDiffTarget::Working,
-            diff: None,
-            diff_rev: 0,
-            diff_error: None,
-            preview: None,
-            checks: None,
-            reviews: None,
-            excluded: std::collections::BTreeSet::new(),
-            error: None,
-            busy: false,
-            serial: 0,
-            branch_request: 0,
-            diff_request: 0,
-            overlay_request: 0,
-            mutation_request: 0,
-        }
-    }
-}
-
 impl GitState {
-    /// Updates [`Self::diff`] and bumps [`Self::diff_rev`] so the docked diff
-    /// viewer reconciles only on actual diff transitions.
-    pub fn set_diff(&mut self, diff: Option<GitDiff>) {
-        self.diff = diff;
-        self.diff_rev = self.diff_rev.wrapping_add(1);
-    }
-
     /// Rebuilds [`Self::branch_choices`] from the current branch page, active
     /// checkout branch, search query, and worktree creation toggle.
     pub fn sync_branch_choices(&mut self) {

@@ -6934,27 +6934,20 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "RestoreCheckpoint",
-        "description": "Restore worktree files only if they still match the end of the expected run.",
+        "description": "Restore worktree files to how they were before the run a prompt started,\nonly if they still match the end of the thread's latest checkpointed run.",
         "type": "object",
         "properties": {
           "thread": {
             "$ref": "#/$defs/ThreadId"
           },
-          "run": {
-            "$ref": "#/$defs/RunId"
-          },
-          "edge": {
-            "$ref": "#/$defs/CheckpointEdge"
-          },
-          "expected_run": {
-            "$ref": "#/$defs/RunId"
+          "entry": {
+            "description": "The prompt entry whose run to rewind to the start of.",
+            "$ref": "#/$defs/EntryId"
           }
         },
         "required": [
           "thread",
-          "run",
-          "edge",
-          "expected_run"
+          "entry"
         ],
         "$defs": {
           "ThreadId": {
@@ -6962,18 +6955,10 @@
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+          "EntryId": {
+            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "CheckpointEdge": {
-            "description": "The worktree state at the start or end of a run.",
-            "type": "string",
-            "enum": [
-              "before",
-              "after"
-            ]
+            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },

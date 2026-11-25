@@ -161,16 +161,6 @@ pub enum Effect {
         /// Set width in points when `Some`.
         width: Option<f32>,
     },
-    /// Synchronize the shell-owned diff inspector
-    /// [`rune_kit::shell::PaneState`].
-    SyncDiffPane {
-        /// Set open/closed state when `Some`.
-        open: Option<bool>,
-        /// Set width in points when `Some`.
-        width: Option<f32>,
-    },
-    /// Expand and scroll to `path` inside the docked Diff panel.
-    RevealDiffFile(String),
 }
 
 /// Which shell-owned [`rune::TextEdit`] widget to synchronize.

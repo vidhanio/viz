@@ -80,10 +80,9 @@ pub use self::{
         project_filter_options, sidebar_positions,
     },
     state::{
-        ConnectionState, ContextMenu, DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH,
-        DisclosureState, NewThread, OptimisticLedger, OptimisticUndo, PaneSwitch, PanelsState,
-        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState, SessionId,
-        SidebarEdit, SidebarState, Status, WINDOW_SIZE,
+        ConnectionState, ContextMenu, DisclosureState, NewThread, OptimisticLedger, OptimisticUndo,
+        PaneSwitch, PanelsState, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+        SelectionState, SessionId, SidebarEdit, SidebarState, Status, WINDOW_SIZE,
     },
     subagents::{
         AgentStanding, SubagentCall, child_link, delegated_task, local_child, spawned_subagent,
@@ -495,11 +494,6 @@ impl Model {
         if let Some(open) = prefs.sidebar_open {
             self.panels.sidebar.open = open;
         }
-        if let Some(width) = prefs.diff_width {
-            self.panels.diff.width = width
-                .round()
-                .clamp(self.panels.diff.min, self.panels.diff.max);
-        }
         self.composer
             .favorite_models
             .clone_from(&prefs.favorite_models);
@@ -545,10 +539,6 @@ impl Model {
             version: prefs::PREFS_VERSION,
             sidebar_width: Some(self.panels.sidebar.width),
             sidebar_open: Some(self.panels.sidebar.open),
-            diff_width: (self.panels.diff.width - DIFF_DEFAULT_WIDTH)
-                .abs()
-                .ge(&1.0)
-                .then_some(self.panels.diff.width),
             collapsed_shelves: self.sidebar.collapsed_shelves.clone(),
             favorite_models: self.composer.favorite_models.clone(),
             drafts,

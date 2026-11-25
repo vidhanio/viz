@@ -2,7 +2,7 @@
 
 use rune::{El, col, row, text};
 use rune_kit::{ButtonVariant, IconButtonVariant, Menu, MenuItem, Placement};
-use viz_client::protocol::{GitAction, GitDiffFile, GitStatus};
+use viz_client::protocol::{EntryId, GitAction, GitDiffFile, GitStatus};
 
 use crate::{
     app::Desktop,
@@ -315,7 +315,7 @@ pub fn commit_dialog(s: &Desktop, t: &Theme, overlays: &mut Vec<El>) {
             ui::list_row(format!("commit-file-{path}"), &path)
                 .selected(selected)
                 .leading_icon(&ui::FILE_DIFF)
-                .trailing(super::diff_panel::stat(stat, t))
+                .trailing(super::stat(stat, t))
                 .disabled(git.busy)
                 .on_press_tx(move |s: &mut Desktop, tx| {
                     super::dispatch(s, GitMsg::Exclude(path.clone()), tx);
@@ -392,4 +392,28 @@ pub(super) fn error(s: &Desktop, t: &Theme) -> Option<El> {
             .w_full()
             .wrap_anywhere()
     })
+}
+
+/// Confirms rewinding the checkout to before the run `entry` started.
+pub fn restore_dialog(s: &Desktop, entry: EntryId, t: &Theme, layer: &mut Vec<El>) {
+    let footer = ui::dialog_actions([
+        ui::dialog_cancel(super::close_dialog, t),
+        rune_kit::Button::new("Restore")
+            .variant(ButtonVariant::Danger)
+            .control_size(Size::Default.kit())
+            .disabled(s.model.git.busy || s.model.busy())
+            .on_press_tx(move |s: &mut Desktop, tx| {
+                super::dispatch(s, GitMsg::Request(Request::Restore(entry)), tx);
+            })
+            .build(&t.k),
+    ]);
+    rune_kit::Dialog::new("restore-checkpoint", "Restore checkpoint?")
+        .open(true)
+        .fit()
+        .on_close(super::close_dialog)
+        .description(
+            "Files go back to how they were before this message. Changes made since are discarded.",
+        )
+        .child(ui::dialog_body(error(s, t), footer))
+        .build(&t.overlay, layer);
 }

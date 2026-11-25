@@ -10,7 +10,7 @@ const RECENT_LIMIT: usize = 12;
 const CHAT_LIMIT: usize = 24;
 
 /// All local commands in palette display order.
-pub const PALETTE_COMMANDS: [PaletteCommand; 13] = [
+pub const PALETTE_COMMANDS: [PaletteCommand; 12] = [
     PaletteCommand::NewThread,
     PaletteCommand::AddProject,
     PaletteCommand::Projects,
@@ -18,7 +18,6 @@ pub const PALETTE_COMMANDS: [PaletteCommand; 13] = [
     PaletteCommand::Import,
     PaletteCommand::Promote,
     PaletteCommand::Environments,
-    PaletteCommand::Diff,
     PaletteCommand::Scratch,
     PaletteCommand::Sidebar,
     PaletteCommand::Archive,
@@ -39,7 +38,6 @@ impl PaletteCommand {
             Self::Import => "Import harness session",
             Self::Promote => "Turn scratch thread into project",
             Self::Environments => "Switch environment",
-            Self::Diff => "Toggle diff",
             Self::Scratch => "New thread without a project",
             Self::Sidebar => "Toggle sidebar",
             Self::Archive if thread.is_some_and(|thread| thread.lifecycle.archived) => {
@@ -59,7 +57,6 @@ impl PaletteCommand {
             Self::NewThread => Some(Chord::NewThread),
             Self::Sidebar => Some(Chord::Sidebar),
             Self::Stop => Some(Chord::Stop),
-            Self::Diff => Some(Chord::Diff),
             Self::Scratch => Some(Chord::NewThreadWithoutProject),
             _ => None,
         }
@@ -77,7 +74,7 @@ impl PaletteCommand {
         let thread = model.selection.selected.and_then(|id| model.summary(id));
         match self {
             Self::NewThread => model.selection.new_thread.is_none(),
-            Self::AddProject | Self::Sidebar | Self::Diff | Self::Scratch => true,
+            Self::AddProject | Self::Sidebar | Self::Scratch => true,
             Self::Settings => model.project().is_some(),
             Self::Projects => model.cache().has_projects(),
             Self::Import => !model.harnesses().is_empty(),

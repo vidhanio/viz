@@ -40,8 +40,6 @@ pub struct Prefs {
     pub sidebar_width: Option<f32>,
     /// Whether the sidebar is open.
     pub sidebar_open: Option<bool>,
-    /// Saved docked diff panel width in points.
-    pub diff_width: Option<f32>,
     /// Shelf names collapsed in the sidebar triage view.
     pub collapsed_shelves: BTreeSet<String>,
     /// User-starred model identifiers (`harness/model` or model id).
@@ -58,7 +56,6 @@ impl Default for Prefs {
             version: PREFS_VERSION,
             sidebar_width: None,
             sidebar_open: None,
-            diff_width: None,
             collapsed_shelves: default_collapsed_shelves(),
             favorite_models: Vec::new(),
             drafts: BTreeMap::new(),
@@ -83,7 +80,6 @@ impl Prefs {
             .unwrap_or(PREFS_VERSION);
         let sidebar_width = positive_f32(&root, "sidebarWidth");
         let sidebar_open = root.get("sidebarOpen").and_then(Value::as_bool);
-        let diff_width = positive_f32(&root, "diffWidth");
         let collapsed_shelves = root
             .get("collapsedShelves")
             .and_then(Value::as_array)
@@ -101,7 +97,6 @@ impl Prefs {
             version,
             sidebar_width,
             sidebar_open,
-            diff_width,
             collapsed_shelves,
             favorite_models,
             drafts,
@@ -120,9 +115,6 @@ impl Prefs {
         }
         if let Some(open) = self.sidebar_open {
             root.insert("sidebarOpen".into(), json!(open));
-        }
-        if let Some(width) = self.diff_width.filter(|w| w.is_finite() && *w > 0.0) {
-            root.insert("diffWidth".into(), json!(width));
         }
         let collapsed_shelves: Vec<&str> =
             self.collapsed_shelves.iter().map(String::as_str).collect();

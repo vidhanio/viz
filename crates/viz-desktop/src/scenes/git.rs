@@ -1,6 +1,5 @@
 //! Deterministic source-control surfaces for headless visual review.
 
-use rune_kit::diff::DiffMode;
 use viz_client::protocol::{
     BranchList, ContextUsage, GitBranch, GitDiff, GitDiffFile, GitDiffLine, GitFileKind,
     GitHubCheck, GitHubPull, GitHubPullState, GitHunk, GitLineStats, GitStatus,
@@ -138,21 +137,6 @@ pub fn checks(s: &mut Desktop) {
             url: None,
         },
     ]);
-}
-
-pub fn unified(s: &mut Desktop) {
-    full(s);
-    s.model.panels.details_open = false;
-    s.model.panels.diff.open = true;
-    s.model.panels.diff.width = 550.0;
-    s.model.git.set_diff(Some(example_diff()));
-    s.widgets.git_tree_open = true;
-    s.sync_widgets_from_model();
-}
-
-pub fn split(s: &mut Desktop) {
-    unified(s);
-    s.widgets.git_diff.set_mode(DiffMode::Split);
 }
 
 fn example_diff() -> GitDiff {

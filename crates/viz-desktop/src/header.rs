@@ -64,22 +64,10 @@ pub fn toolbar(s: &Desktop, t: &Theme) -> Toolbar {
     if m.selection.selected.is_none() && m.project_path().is_none() {
         return toolbar;
     }
-    if let Some(status) = &m.git.status {
-        let diff = row()
-            .center_y()
-            .gap(S2)
-            .children(
-                (status.stats.added > 0 || status.stats.removed > 0)
-                    .then(|| git::diff_panel::stat(status.stats, t)),
-            )
-            .child(header_button(
-                &ui::FILE_DIFF,
-                "Diff",
-                m.panels.diff.open,
-                crate::update::GitMsg::ToggleDiff,
-                t,
-            ));
-        toolbar = toolbar.trailing(diff);
+    if let Some(status) = &m.git.status
+        && (status.stats.added > 0 || status.stats.removed > 0)
+    {
+        toolbar = toolbar.trailing(git::stat(status.stats, t));
     }
     if m.selection.selected.is_some() {
         toolbar = toolbar.trailing(

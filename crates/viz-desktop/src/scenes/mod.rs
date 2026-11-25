@@ -27,8 +27,6 @@ pub const SCENES: &[Scene] = &[
     ("git-actions", git::actions),
     ("git-commit", git::commit),
     ("git-checks", git::checks),
-    ("git-diff", git::unified),
-    ("git-diff-split", git::split),
     ("components", components),
     ("components-reduced", components_reduced),
     ("request-approval", requests::approval),

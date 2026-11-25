@@ -171,15 +171,27 @@ impl Workspace {
         let (target, expected) = self
             .db
             .read_snapshot(move |tx| {
-                let target = snapshot(tx, request.thread, request.run, request.edge, &git_dir)?;
-                let expected = snapshot(
+                let mut saved = row(
                     tx,
-                    request.thread,
-                    request.expected_run,
-                    CheckpointEdge::After,
-                    &git_dir,
-                )?;
-                Ok((target, expected))
+                    "SELECT (
+                        SELECT c.before_ref FROM run_checkpoints c JOIN runs r ON r.id = c.run
+                        WHERE r.thread = ?1 AND r.prompt_entry = ?2 AND c.git_dir = ?3
+                    ), (
+                        SELECT c.after_ref FROM run_checkpoints c JOIN runs r ON r.id = c.run
+                        WHERE r.thread = ?1 AND c.git_dir = ?3 AND c.after_ref IS NOT NULL
+                        ORDER BY r.id DESC LIMIT 1
+                    )",
+                    [
+                        request.thread.into(),
+                        request.entry.into(),
+                        git_dir.as_str().into(),
+                    ],
+                )?
+                .ok_or_else(missing_checkpoint)?;
+                Ok((
+                    parse_snapshot(saved.opt_str(0)?)?,
+                    parse_snapshot(saved.opt_str(1)?)?,
+                ))
             })
             .await?;
         let reservation = self.reserve(

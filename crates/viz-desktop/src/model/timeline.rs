@@ -181,8 +181,6 @@ pub struct TimelineState {
     pub open_plan_menu: Option<String>,
     /// Dismissed inline error banner keys.
     pub dismissed_errors: HashSet<String>,
-    /// File selected in the diff inspector.
-    pub selected_diff_file: Option<String>,
     /// Explicit actions waiting for an entry download in the active thread.
     pub entry_actions: HashMap<(ThreadId, EntryId), EntryAction>,
     /// Open file or attachment preview overlay, if any.

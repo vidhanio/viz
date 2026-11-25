@@ -169,7 +169,6 @@ lucide! {
     /// Options / harness sliders.
     /// Unified diff view.
     /// Split diff view.
-    COLUMNS2 = Columns2;
     /// Queue follow-up message.
     LIST_PLUS = ListPlus;
     /// Run / execute.

@@ -11,8 +11,8 @@ use crate::{
     composer::markdown::DraftOutline,
     effects::{self, ServerEffect},
     model::{
-        DIFF_DEFAULT_WIDTH, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, DraftCursor, DraftPill, Model,
-        PaneSwitch, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+        DraftCursor, DraftPill, Model, PaneSwitch, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
+        SIDEBAR_MIN_WIDTH,
     },
     motion::Switch,
     motion_scene::MotionDemo,
@@ -52,14 +52,6 @@ pub struct ShellWidgets {
     pub git_query: TextEdit,
     pub git_message: TextEdit,
     pub git_body: TextEdit,
-    pub git_diff: rune_kit::diff::DiffState,
-    pub git_diff_tree: rune_kit::TreeModel<rune_kit::FileNode<(usize, u32, u32)>>,
-    pub git_diff_rev: u64,
-    pub git_diff_scope: Option<(
-        Option<(viz_client::protocol::ThreadId, String)>,
-        viz_client::protocol::GitDiffTarget,
-    )>,
-    pub git_tree_open: bool,
     pub subagent_hover: Option<String>,
     /// Main composer text editor.
     pub draft: TextEdit,
@@ -81,8 +73,6 @@ pub struct ShellWidgets {
     pub image_zoom: ImageZoom,
     /// Resizable, collapsible sidebar pane state.
     pub sidebar_pane: PaneState,
-    /// Resizable, collapsible docked diff inspector pane state.
-    pub diff_pane: PaneState,
     /// Coalesced toast stack with hover and hidden-window timer pause.
     pub toasts: ToastStack<ToastContent>,
     /// Toasts whose close button was pressed, dismissed on the next poll
@@ -111,7 +101,6 @@ impl std::fmt::Debug for ShellWidgets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShellWidgets")
             .field("sidebar_pane", &self.sidebar_pane)
-            .field("diff_pane", &self.diff_pane)
             .field("images_ready", &self.images.is_some())
             .field("project_icons", &self.project_icons.len())
             .finish_non_exhaustive()
@@ -128,11 +117,6 @@ impl Default for ShellWidgets {
             git_query: TextEdit::new(""),
             git_message: TextEdit::new(""),
             git_body: TextEdit::new(""),
-            git_diff: rune_kit::diff::DiffState::new(Vec::new()),
-            git_diff_tree: rune_kit::TreeModel::new(),
-            git_diff_rev: 0,
-            git_diff_scope: None,
-            git_tree_open: false,
             subagent_hover: None,
             draft,
             project_filter_query: TextEdit::new(""),
@@ -145,9 +129,6 @@ impl Default for ShellWidgets {
             image_zoom: ImageZoom::new(),
             sidebar_pane: PaneState::new(SIDEBAR_DEFAULT_WIDTH)
                 .range(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
-            diff_pane: PaneState::new(DIFF_DEFAULT_WIDTH)
-                .range(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH)
-                .collapsed(),
             toasts: ToastStack::default(),
             closed_toasts: Vec::new(),
             images: None,
@@ -233,7 +214,6 @@ impl Desktop {
             effects::platform::clear_thread_notification(id);
         }
         self.sync_open_thread_media();
-        crate::git::diff_panel::sync(self);
         crate::requests::sync(self);
         self.decode_draft_attachments();
         crate::timeline::sync_rows(self);
@@ -270,7 +250,6 @@ impl Desktop {
     pub fn sync_widgets_from_model(&mut self) {
         self.model.git.sync_branch_choices();
         self.sync_open_thread_media();
-        crate::git::diff_panel::sync(self);
         crate::requests::sync(self);
         self.widgets.git_query = TextEdit::new(&self.model.git.query);
         let draft = &mut self.model.composer.draft;
@@ -320,10 +299,6 @@ impl Desktop {
         self.widgets
             .sidebar_pane
             .set_open(self.model.panels.sidebar.open);
-        self.widgets
-            .diff_pane
-            .set_width(self.model.panels.diff.width);
-        self.widgets.diff_pane.set_open(self.model.panels.diff.open);
         crate::timeline::sync_rows(self);
     }
 

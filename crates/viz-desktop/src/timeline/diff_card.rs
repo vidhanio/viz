@@ -150,20 +150,21 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
         )
         .child(ui::diff_stat(diff.added, diff.removed, t))
         .child(
-            rune_kit::Button::new("Open diff")
+            rune_kit::Button::new("Open file")
                 .variant(rune_kit::ButtonVariant::GhostMuted)
                 .control_size(crate::theme::Size::Micro.kit())
-                .icon(&ui::FILE_DIFF)
+                .icon(&ui::FILE)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                     s.dispatch(
-                        Msg::Timeline(TimelineMsg::OpenDiff {
-                            path: Some(open_path.clone()),
+                        Msg::Timeline(TimelineMsg::OpenFilePreview {
+                            path: open_path.clone(),
+                            lines: None,
                         }),
                         tx,
                     );
                 })
                 .build(&t.k)
-                .key("open-diff"),
+                .key("open-file"),
         )
         .child(
             rune_kit::IconButton::new(&ui::COPY)

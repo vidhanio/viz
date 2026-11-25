@@ -1,6 +1,6 @@
 //! Pure Git interaction and request coordination.
 
-use viz_client::protocol::{GitAction, GitDiffTarget, GitStatus, ThreadId, WorktreeTarget};
+use viz_client::protocol::{GitAction, GitStatus, ThreadId, WorktreeTarget};
 
 use crate::{
     effects::{
@@ -16,9 +16,6 @@ use crate::{
 #[derive(Debug, Clone)]
 pub enum GitMsg {
     ToggleDetails,
-    RefreshDiff,
-    ToggleDiff,
-    PaneWidth(f32),
     Popup(Option<Popup>),
     Search(String),
     MoreBranches,
@@ -32,7 +29,6 @@ pub enum GitMsg {
     },
     Dialog(Option<Dialog>),
     Exclude(String),
-    Scope(GitDiffTarget),
     Request(Request),
     Status(ThreadId, Option<GitStatus>),
     Reply {
@@ -70,12 +66,10 @@ pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
         .or(model.git.watch.as_ref())
         .map(|(id, _)| *id);
     let serial = model.git.serial + 1;
-    let diff_rev = model.git.diff_rev.wrapping_add(1);
     let branch_choices_rev = model.git.branch_choices_rev.wrapping_add(1);
     model.git = GitState {
         watch: next,
         serial,
-        diff_rev,
         branch_choices_rev,
         ..GitState::default()
     };
@@ -86,13 +80,6 @@ pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
             request: Request::Watch(model.git.watch.as_ref().map(|(id, _)| *id)),
         }));
     }
-    if model.panels.diff.open && model.git.watch.is_none() {
-        model.panels.diff.open = false;
-        effects.push(Effect::SyncDiffPane {
-            open: Some(false),
-            width: None,
-        });
-    }
 }
 
 fn send(model: &mut Model, request: Request, effects: &mut Vec<Effect>) {
@@ -102,7 +89,6 @@ fn send(model: &mut Model, request: Request, effects: &mut Vec<Effect>) {
     let serial = model.git.serial + 1;
     match &request {
         Request::Branches { .. } => model.git.branch_request = serial,
-        Request::Diff(_) => model.git.diff_request = serial,
         Request::Action(_)
         | Request::CreateCheckout { .. }
         | Request::Init(_)
@@ -136,12 +122,6 @@ fn branches(model: &mut Model, offset: Option<usize>, effects: &mut Vec<Effect>)
             },
             effects,
         );
-    }
-}
-
-fn refresh_diff(model: &mut Model, effects: &mut Vec<Effect>) {
-    if model.panels.diff.open && model.git.status.is_some() {
-        send(model, Request::Diff(model.git.target.clone()), effects);
     }
 }
 
@@ -258,7 +238,6 @@ fn accept_reply(
 ) {
     let current = [
         model.git.branch_request,
-        model.git.diff_request,
         model.git.overlay_request,
         model.git.mutation_request,
     ];
@@ -280,13 +259,6 @@ fn accept_reply(
             model.git.branches = Some(page);
             model.git.sync_branch_choices();
         }
-        Ok(Reply::Diff(diff)) => {
-            model.git.set_diff(Some(diff));
-            model.git.diff_error = None;
-            if let Some(path) = model.timeline.selected_diff_file.clone() {
-                effects.push(Effect::RevealDiffFile(path));
-            }
-        }
         Ok(Reply::Preview(diff)) => model.git.preview = Some(diff),
         Ok(Reply::Checks(checks)) => model.git.checks = Some(checks),
         Ok(Reply::Reviews(reviews)) => model.git.reviews = Some(reviews),
@@ -297,9 +269,7 @@ fn accept_reply(
                 title: "Git action completed".into(),
                 detail: None,
             });
-            refresh_diff(model, effects);
         }
-        Err(error) if serial == model.git.diff_request => model.git.diff_error = Some(error),
         Err(error) => {
             model.git.error = Some(error.clone());
             effects.push(Effect::Toast {
@@ -310,32 +280,12 @@ fn accept_reply(
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "typed workspace event dispatch")]
 pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
     let mut effects = Vec::new();
     match msg {
-        GitMsg::RefreshDiff => refresh_diff(model, &mut effects),
         GitMsg::ToggleDetails => {
             model.panels.details_open = !model.panels.details_open;
             model.git.popup = None;
-        }
-        GitMsg::ToggleDiff => {
-            model.panels.diff.open = !model.panels.diff.open;
-            if model.panels.diff.open {
-                model.panels.details_open = false;
-            }
-            model.git.popup = None;
-            effects.push(Effect::SyncDiffPane {
-                open: Some(model.panels.diff.open),
-                width: None,
-            });
-            refresh_diff(model, &mut effects);
-        }
-        GitMsg::PaneWidth(width) => {
-            model.panels.diff.width = width
-                .clamp(model.panels.diff.min, model.panels.diff.max)
-                .round();
-            effects.push(Effect::SavePrefs(model.to_prefs()));
         }
         GitMsg::Popup(popup) => {
             model.git.popup = popup;
@@ -400,13 +350,6 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 model.git.excluded.insert(path);
             }
         }
-        GitMsg::Scope(target) => {
-            model.git.target = target;
-            model.git.set_diff(None);
-            model.git.diff_error = None;
-            model.git.popup = None;
-            refresh_diff(model, &mut effects);
-        }
         GitMsg::Request(request) => send(model, request, &mut effects),
         GitMsg::Status(thread, status)
             if model
@@ -415,7 +358,6 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 .as_ref()
                 .is_some_and(|(id, _)| *id == thread) =>
         {
-            let changed = model.git.status != status;
             let initial = model.git.status.is_none() && status.is_some();
             model.git.status = status;
             model.git.sync_branch_choices();
@@ -426,18 +368,6 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                         project.path.clone(),
                     )));
                 }
-            }
-            if model.git.status.is_none() {
-                model.git.set_diff(None);
-                model.git.diff_request = 0;
-            }
-            if changed
-                && matches!(
-                    model.git.target,
-                    GitDiffTarget::Working | GitDiffTarget::Staged | GitDiffTarget::Base { .. }
-                )
-            {
-                refresh_diff(model, &mut effects);
             }
         }
         GitMsg::Reply {

@@ -1,6 +1,6 @@
 //! Turn-level `ChangedFilesTree` card with compacted folders
 //! (`rune-kit::FileTree`), file icons, per-file `+N -M` diff stats,
-//! expand/collapse-all, and `"Open diff"` actions.
+//! expand/collapse-all, and file previews on click.
 
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{FileNode, FileTree, TreeModel, file_icon};
@@ -123,17 +123,7 @@ fn changed_files_header(
         );
     }
 
-    header.child(
-        rune_kit::Button::new("Open diff")
-            .variant(rune_kit::ButtonVariant::GhostMuted)
-            .control_size(crate::theme::Size::Micro.kit())
-            .icon(&ui::COLUMNS2)
-            .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(Msg::Timeline(TimelineMsg::OpenDiff { path: None }), tx);
-            })
-            .build(&t.k)
-            .key("open-all-diffs"),
-    )
+    header
 }
 
 fn collect_folder_keys(
@@ -180,8 +170,7 @@ fn render_branch(
                 render_branch(s, tree, Some(id), depth + 1, prefix, out, t);
             }
         } else if let Some(file) = &node.data {
-            let selected = m.timeline.selected_diff_file.as_deref() == Some(node.path.as_str());
-            out.push(file_row(node, file, prefix, selected, indent, t));
+            out.push(file_row(node, file, prefix, indent, t));
         }
     }
 }
@@ -231,15 +220,14 @@ fn file_row(
     node: &FileNode<ChangedFile>,
     file: &ChangedFile,
     prefix: &str,
-    selected: bool,
     indent: f32,
     t: &Theme,
 ) -> El {
     let open_path = node.path.clone();
-    let mut row_el = row()
+    row()
         .key(format!("{prefix}-file-{}", node.path))
         .role("button")
-        .label(format!("Open diff for {}", node.path))
+        .label(format!("Preview {}", node.path))
         .w_full()
         .min_h(S24)
         .pl(indent + S12)
@@ -254,8 +242,9 @@ fn file_row(
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
             s.dispatch(
-                Msg::Timeline(TimelineMsg::OpenDiff {
-                    path: Some(open_path.clone()),
+                Msg::Timeline(TimelineMsg::OpenFilePreview {
+                    path: open_path.clone(),
+                    lines: None,
                 }),
                 tx,
             );
@@ -276,9 +265,5 @@ fn file_row(
                 .truncate()
                 .help(&node.path),
         )
-        .child(ui::diff_stat(file.added, file.removed, t));
-    if selected {
-        row_el = row_el.fill(t.selected_subtle);
-    }
-    row_el
+        .child(ui::diff_stat(file.added, file.removed, t))
 }

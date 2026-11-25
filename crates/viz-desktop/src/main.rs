@@ -100,8 +100,6 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     };
     let sidebar = sidebar::sidebar(s, cx.titlebar_inset(), t, &mut overlays);
     let toolbar = header::toolbar(s, t);
-    let diff = (s.model.git.status.is_some() || s.model.panels.diff.open)
-        .then(|| git::diff_panel::view(s, t, &mut overlays));
     git::dialogs(s, t, &mut overlays);
     sidebar::overlays(s, t, &mut overlays);
     palette::mount(s, t, &mut overlays);
@@ -111,7 +109,6 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         sidebar,
         toolbar,
         main,
-        diff,
         overlays,
     };
     shell::build(s, slots, cx.titlebar_inset(), reduced, t)
@@ -138,10 +135,6 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.mods.shift || ev.mods.alt {
         return false;
-    }
-    if ev.is_command('d') && s.model.git.status.is_some() {
-        git::dispatch(s, update::GitMsg::ToggleDiff, tx);
-        return true;
     }
     if ev.is_command('b') {
         s.dispatch(Msg::Sidebar(SidebarMsg::TogglePane), tx);
@@ -200,12 +193,6 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     let pane_changed = sync_sidebar_pane(s, tx);
-    let diff_width = s.widgets.diff_pane.width();
-    let diff_resized =
-        !s.widgets.diff_pane.is_resizing() && (s.model.panels.diff.width - diff_width).abs() >= 0.5;
-    if diff_resized {
-        git::dispatch(s, update::GitMsg::PaneWidth(diff_width), tx);
-    }
     let zoom = s.widgets.image_zoom.poll(clock, tx);
     let math = s.widgets.math.changed();
     let draft_marks_changed = s.refresh_draft_marks();
@@ -238,7 +225,6 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     };
     s.expire_toasts(clock, tx)
         || pane_changed
-        || diff_resized
         || zoom
         || math
         || draft_marks_changed
