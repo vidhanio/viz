@@ -26,7 +26,6 @@ pulldown-cmark.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
-rusqlite.workspace = true
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 schemars.workspace = true
 sd-notify.workspace = true

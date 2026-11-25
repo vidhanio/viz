@@ -5,8 +5,9 @@ use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits};
 
 use super::{
     super::sql::{Conn, Row, exec, row, rows},
-    entry_wire::preview,
-    json, require, tool_storage,
+    entry_payload::{self, Payload},
+    entry_wire::{preview, serialized_len},
+    require, tool_storage,
 };
 use crate::{
     acp::Output,
@@ -27,11 +28,11 @@ pub(in crate::workspace) fn publish(
             let report_order = report.order;
             let previous = row(
                 db,
-                "SELECT id, data, rowid FROM entries WHERE thread = ?1 AND tool_session = ?2
+                "SELECT id, data, payload_blob, payload_bytes, rowid FROM entries WHERE thread = ?1 AND tool_session = ?2
                  AND tool_call = ?3 ORDER BY id DESC LIMIT 1",
                 [thread.into(), session.into(), report.id.as_str().into()],
             )?
-            .map(|row| Ok::<_, Error>((row.i64(2)?, decode_raw_entry(row)?)))
+            .map(|row| Ok::<_, Error>((row.i64(4)?, decode_raw_entry(db, row)?)))
             .transpose()?;
             if let Some((
                 rowid,
@@ -50,10 +51,17 @@ pub(in crate::workspace) fn publish(
                 }
                 let title_changed = updated.title != record.title;
                 **record = updated.clone();
+                let payload = Payload::store(db, &NewEntry::Transcript(original))?;
                 exec(
                     db,
-                    "UPDATE entries SET data = ?2, rev = rev + 1 WHERE id = ?1",
-                    [id.into(), json(&NewEntry::Transcript(original))?.into()],
+                    "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
+                     rev = rev + 1 WHERE id = ?1",
+                    [
+                        id.into(),
+                        payload.data.into(),
+                        payload.blob.into(),
+                        payload.bytes.into(),
+                    ],
                 )?;
                 if title_changed {
                     exec(
@@ -119,17 +127,20 @@ pub(super) fn insert(
         _ => None,
     };
     let id = EntryId::new();
+    let payload = Payload::store(db, data)?;
     let rowid = row(
         db,
-        "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING rowid",
+        "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob, payload_bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING rowid",
         [
             id.into(),
             thread.into(),
-            json(data)?.into(),
+            payload.data.into(),
             kind.into(),
             session.filter(|_| tool.is_some()).into(),
             tool.into(),
+            payload.blob.into(),
+            payload.bytes.into(),
         ],
     )?
     .expect("entry INSERT RETURNING yielded one row")
@@ -201,10 +212,10 @@ pub(in crate::workspace) fn read_entry_raw(
 ) -> Result<Entry, Error> {
     row(
         db,
-        "SELECT id, data FROM entries WHERE thread = ?1 AND id = ?2",
+        "SELECT id, data, payload_blob, payload_bytes FROM entries WHERE thread = ?1 AND id = ?2",
         [thread.into(), entry.into()],
     )?
-    .map(decode_raw_entry)
+    .map(|row| decode_raw_entry(db, row))
     .transpose()?
     .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))
 }
@@ -238,7 +249,7 @@ fn page_backward(
     let fetched = if let Some(before) = before {
         rows(
             db,
-            "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
              WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
              ORDER BY id DESC LIMIT ?3",
             [thread.into(), before.into(), (limit + 1).into()],
@@ -248,7 +259,7 @@ fn page_backward(
     } else {
         rows(
             db,
-            "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
              WHERE thread = ?1 AND kind != 'tool_update'
              ORDER BY id DESC LIMIT ?2",
             [thread.into(), (limit + 1).into()],
@@ -261,7 +272,7 @@ fn page_backward(
     let mut bytes = 0usize;
     let mut has_older = fetched.len() > limit;
     for (mut entry, stored_bytes) in fetched.into_iter().take(limit) {
-        let size = preview(&mut entry, stored_bytes);
+        let size = projected_size(&mut entry, stored_bytes);
         let needed = size.saturating_add(usize::from(!entries.is_empty()));
         if !entries.is_empty() && bytes.saturating_add(needed) > budget {
             has_older = true;
@@ -308,7 +319,7 @@ fn page_forward(
 ) -> Result<EntryPage, Error> {
     let fetched = rows(
         db,
-        "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+        "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
          WHERE thread = ?1 AND id > ?2 AND kind != 'tool_update'
          ORDER BY id ASC LIMIT ?3",
         [thread.into(), after.into(), (limit + 1).into()],
@@ -320,7 +331,7 @@ fn page_forward(
     let mut bytes = 0usize;
     let mut has_newer = fetched.len() > limit;
     for (mut entry, stored_bytes) in fetched.into_iter().take(limit) {
-        let size = preview(&mut entry, stored_bytes);
+        let size = projected_size(&mut entry, stored_bytes);
         let needed = size.saturating_add(usize::from(!entries.is_empty()));
         if !entries.is_empty() && bytes.saturating_add(needed) > budget {
             has_newer = true;
@@ -370,7 +381,7 @@ fn page_around(
 
     let back_fetched = rows(
         db,
-        "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+        "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
          WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
          ORDER BY id DESC LIMIT ?3",
         [thread.into(), target.into(), (half_limit + 1).into()],
@@ -382,7 +393,7 @@ fn page_around(
     let mut back_bytes = 0usize;
     let mut has_older = back_fetched.len() > half_limit;
     for (mut entry, stored_bytes) in back_fetched.into_iter().take(half_limit) {
-        let size = preview(&mut entry, stored_bytes);
+        let size = projected_size(&mut entry, stored_bytes);
         let needed = size.saturating_add(usize::from(!back.is_empty()));
         let must_include_turn = turn_start.is_some_and(|start| entry.id >= start);
         if !back.is_empty() && !must_include_turn && back_bytes.saturating_add(needed) > half_budget
@@ -409,7 +420,7 @@ fn page_around(
     let fwd_budget = budget.saturating_sub(back_bytes);
     let fwd_fetched = rows(
         db,
-        "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+        "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
          WHERE thread = ?1 AND id >= ?2 AND kind != 'tool_update'
          ORDER BY id ASC LIMIT ?3",
         [thread.into(), target.into(), (fwd_limit + 1).into()],
@@ -421,7 +432,7 @@ fn page_around(
     let mut fwd_bytes = 0usize;
     let mut has_newer = fwd_fetched.len() > fwd_limit;
     for (mut entry, stored_bytes) in fwd_fetched.into_iter().take(fwd_limit) {
-        let size = preview(&mut entry, stored_bytes);
+        let size = projected_size(&mut entry, stored_bytes);
         let needed = size.saturating_add(usize::from(!forward.is_empty() || !back.is_empty()));
         if !forward.is_empty() && fwd_bytes.saturating_add(needed) > fwd_budget {
             has_newer = true;
@@ -496,14 +507,14 @@ pub(in crate::workspace) fn entries_after(
     let fetched = if let Some(after) = after {
         rows(
             db,
-            "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
              WHERE thread = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
             [thread.into(), after.into(), (limit + 1).into()],
         )?
     } else {
         rows(
             db,
-            "SELECT id, data, length(CAST(data AS BLOB)) FROM entries
+            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
              WHERE thread = ?1 ORDER BY id LIMIT ?2",
             [thread.into(), (limit + 1).into()],
         )?
@@ -514,7 +525,7 @@ pub(in crate::workspace) fn entries_after(
     let mut bytes = 0usize;
     let mut has_more = fetched.len() > limit;
     for (mut entry, stored_bytes) in fetched.into_iter().take(limit) {
-        let size = preview(&mut entry, stored_bytes);
+        let size = projected_size(&mut entry, stored_bytes);
         let needed = size.saturating_add(usize::from(!entries.is_empty()));
         if !entries.is_empty() && bytes.saturating_add(needed) > PAGE_BUDGET {
             has_more = true;
@@ -526,11 +537,11 @@ pub(in crate::workspace) fn entries_after(
     Ok((entries, has_more))
 }
 
-fn decode_raw_entry(mut row: Row) -> Result<Entry, Error> {
+fn decode_raw_entry(db: &Conn, mut row: Row) -> Result<Entry, Error> {
     Ok(Entry {
         id: row.id(0)?,
         full: None,
-        data: tool_storage::decode(&row.str(1)?)?,
+        data: entry_payload::decode(db, &row.str(1)?, row.opt_str(2)?, row.opt_u64(3)?)?,
     })
 }
 
@@ -541,11 +552,19 @@ fn decode_sized_entry(mut row: Row) -> Result<(Entry, u64), Error> {
     Ok((
         Entry {
             id,
-            full: None,
+            full: row.opt_u64(3)?,
             data,
         },
         stored_bytes,
     ))
+}
+
+fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
+    if entry.full.is_some() {
+        serialized_len(entry)
+    } else {
+        preview(entry, stored_bytes)
+    }
 }
 
 pub(in crate::workspace) fn search(

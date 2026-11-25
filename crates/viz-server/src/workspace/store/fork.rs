@@ -7,7 +7,7 @@ use viz_protocol::{EntryId, Prompt, RunId, ThreadId};
 
 use super::{
     super::sql::{Conn, exec, row, rows},
-    from_json, tool_storage, transcript,
+    entry_payload, transcript,
 };
 use crate::{error::Error, wire::NewEntry};
 
@@ -65,16 +65,18 @@ pub(in crate::workspace) fn fork_prompt(
 ) -> Result<Option<Prompt>, Error> {
     let Some(mut row) = row(
         db,
-        "SELECT data FROM entries WHERE thread = ?1 AND id = ?2",
+        "SELECT data, payload_blob, payload_bytes FROM entries WHERE thread = ?1 AND id = ?2 AND kind = 'prompt'",
         [thread.into(), entry.into()],
     )?
     else {
         return Ok(None);
     };
-    Ok(match from_json(&row.str(0)?)? {
-        NewEntry::Prompt { prompt, .. } => Some(prompt),
-        _ => None,
-    })
+    Ok(
+        match entry_payload::decode(db, &row.str(0)?, row.opt_str(1)?, row.opt_u64(2)?)? {
+            NewEntry::Prompt { prompt, .. } => Some(prompt),
+            _ => None,
+        },
+    )
 }
 
 /// Copy the entries, runs and attachments of a cut, and return the last entry
@@ -92,10 +94,11 @@ pub(in crate::workspace) fn copy_history(
     let mut copies = HashMap::new();
     for mut entry in rows(
         db,
-        "SELECT id, data FROM entries WHERE thread = ?1 AND id <= ?2 ORDER BY id",
+        "SELECT id, data, payload_blob, payload_bytes FROM entries WHERE thread = ?1 AND id <= ?2 ORDER BY id",
         [source.into(), through.into()],
     )? {
-        let mut data = tool_storage::decode(&entry.str(1)?)?;
+        let mut data =
+            entry_payload::decode(db, &entry.str(1)?, entry.opt_str(2)?, entry.opt_u64(3)?)?;
         if let NewEntry::ToolUpdate { entry, .. } = &mut data
             && let Some(copy) = copies.get(entry)
         {

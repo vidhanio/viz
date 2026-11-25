@@ -60,7 +60,6 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false }
 rmcp = "3.11"
 rfd = { version = "0.18", default-features = false }
-rusqlite = { version = "0.40", features = ["blob", "bundled"] }
 toasty = { git = "https://github.com/tokio-rs/toasty", branch = "main", default-features = false, features = [
   "migration",
 ] }

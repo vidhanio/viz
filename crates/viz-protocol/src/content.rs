@@ -111,7 +111,7 @@ pub enum ContentRequest {
         len: u32,
     },
     /// Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a stored transcript
-    /// entry's raw JSON row via incremental SQLite blob I/O.
+    /// entry's serialized payload.
     GetEntry {
         /// Caller-assigned request id echoed on the reply.
         id: u64,

@@ -22,6 +22,11 @@ const MIGRATIONS: MigrationSet = MigrationSet::new(&[
         "0020_entry_metadata",
         include_str!("../../../migrations/0020_entry_metadata.sql"),
     ),
+    MigrationFile::new(
+        21,
+        "0021_entry_payloads",
+        include_str!("../../../migrations/0021_entry_payloads.sql"),
+    ),
 ]);
 
 pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {

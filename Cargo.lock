@@ -6691,7 +6691,6 @@ dependencies = [
  "mime_guess",
  "pulldown-cmark",
  "reqwest",
- "rusqlite",
  "rustls",
  "schemars 1.2.3",
  "sd-notify",

@@ -22,17 +22,16 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard},
     time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
-use rusqlite::OptionalExtension as _;
 use viz_fs::{FsError, Root};
 
 use super::{
     Workspace, blobs,
-    sql::{Database, exec, immediate, rows},
+    sql::{Database, exec, immediate, row, rows},
     worktree,
 };
 use crate::error::Error;
@@ -44,6 +43,7 @@ const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
 #[derive(Debug, Default)]
 pub(crate) struct ResourceLeases {
     state: Mutex<LeaseState>,
+    blob_files: RwLock<()>,
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +118,14 @@ impl ResourceLeases {
     fn lock(&self) -> MutexGuard<'_, LeaseState> {
         self.state
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps files reachable from a transcript snapshot openable until the
+    /// snapshot's reader has finished using them.
+    pub(super) fn read_blob_files(&self) -> RwLockReadGuard<'_, ()> {
+        self.blob_files
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -237,15 +245,18 @@ impl Workspace {
             let active = state.active_blobs();
             let tx = immediate(conn)?;
             for _ in 0..2 {
-                let candidates = tx.prepare_cached(
+                let candidates = rows(
+                    &tx,
                     "SELECT id FROM blobs
                      WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
                        AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
+                       AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
                        AND NOT EXISTS (SELECT 1 FROM projects WHERE icon_blob = blobs.id OR json_extract(settings, '$.icon.blob') = blobs.id)",
-                )?.query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                    [],
+                )?;
                 let mut deleted = 0;
-                for id in candidates {
+                for mut candidate in candidates {
+                    let id = candidate.str(0)?;
                     if active.contains(id.as_str()) {
                         continue;
                     }
@@ -264,6 +275,10 @@ impl Workspace {
             exec(&tx, "DELETE FROM blob_releases WHERE id IN (SELECT id FROM blobs)", [])?;
             tx.commit()?;
 
+            let _files = leases
+                .blob_files
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tx = immediate(conn)?;
             for mut row in rows(&tx, "SELECT id FROM blob_releases", [])? {
                 let id = row.str(0)?;
@@ -292,10 +307,9 @@ impl Workspace {
         let paths = self
             .db
             .read(|conn| {
-                let mut statement = conn.prepare_cached("SELECT path FROM worktree_releases")?;
-                Ok(statement
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
+                rows(conn, "SELECT path FROM worktree_releases", [])?
+                    .map(|mut row| row.str(0))
+                    .collect::<Result<Vec<_>, _>>()
             })
             .await?;
         for path in paths {
@@ -351,13 +365,13 @@ impl Workspace {
             .read({
                 let path = path.to_owned();
                 move |conn| {
-                    Ok(conn
-                        .query_row(
-                            "SELECT token FROM worktree_releases WHERE path = ?1",
-                            [&path],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()?)
+                    row(
+                        conn,
+                        "SELECT token FROM worktree_releases WHERE path = ?1",
+                        [path.into()],
+                    )?
+                    .map(|mut row| row.str(0))
+                    .transpose()
                 }
             })
             .await?;

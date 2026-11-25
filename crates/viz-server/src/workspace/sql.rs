@@ -1,34 +1,83 @@
-//! Synchronous SQLite writer actor paired with a bounded WAL read pool.
+//! Workspace database access through the Toasty SQLite driver.
 //!
-//! One dedicated OS thread owns the sole read/write SQLite connection so every
-//! write closure runs synchronously to completion without ever holding a
-//! transaction across an `.await`. Concurrent read queries run on a small pool
-//! of `SQLITE_OPEN_READ_ONLY` WAL connections.
+//! One dedicated thread serializes writes and their post-commit side effects.
+//! A bounded pool serves independent read snapshots on blocking threads.
+//! Raw SQL covers SQLite-specific operations such as FTS and recursive CTEs
+//! while normal typed operations can use the same database's Toasty models.
 
 mod migrations;
 
 pub(super) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 use std::{
-    path::PathBuf,
+    cell::RefCell,
+    ops::Deref,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
 };
 
 use anyhow::Context as _;
-use rusqlite::{
-    OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior, params_from_iter,
-    types::{ToSql, ToSqlOutput, Value as SqlValue},
+use toasty_core::{
+    Schema,
+    driver::{
+        ConnectContext, Connection, Driver, Rows,
+        operation::{
+            Operation, RawSql, RawSqlRet, Transaction as DriverTransaction, TransactionMode,
+            TypedValue,
+        },
+    },
+    schema::db::Type,
+    stmt::Value as SqlValue,
 };
+use toasty_driver_sqlite::{Sqlite, Synchronous};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
 use viz_protocol::{EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
 
 use crate::error::Error;
 
-/// Underlying synchronous `rusqlite` connection passed to read and write
-/// closures (and dereferenced from `rusqlite::Transaction`).
-pub(crate) type Conn = rusqlite::Connection;
+/// Runs the SQLite driver's synchronous I/O inline on its owning worker,
+/// including for raw statements inside a multi-operation transaction.
+#[derive(Debug)]
+pub(crate) struct Conn {
+    connection: RefCell<Box<dyn Connection>>,
+    schema: Arc<Schema>,
+    path: PathBuf,
+}
+
+impl Conn {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn run(&self, operation: Operation) -> Result<Rows, Error> {
+        let mut connection = self.connection.borrow_mut();
+        let result =
+            tokio::runtime::Handle::current().block_on(connection.exec(&self.schema, operation))?;
+        Ok(result.values)
+    }
+
+    fn raw<const N: usize>(
+        &self,
+        sql: &str,
+        args: [Value; N],
+        ret: RawSqlRet,
+    ) -> Result<Rows, Error> {
+        let params = args
+            .into_iter()
+            .map(Value::parameter)
+            .collect::<Result<_, _>>()?;
+        self.run(
+            RawSql {
+                sql: sql.to_owned(),
+                params,
+                ret,
+            }
+            .into(),
+        )
+    }
+}
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -81,12 +130,13 @@ impl Database {
         let (writer, mut inbox) = mpsc::unbounded_channel::<WriteJob>();
         let (ready, initialized) = oneshot::channel();
         let writer_path = path.clone();
+        let writer_schema = Arc::clone(orm.schema());
         let runtime = tokio::runtime::Handle::current();
         thread::Builder::new()
             .name("viz-sqlite".into())
             .spawn(move || {
                 let _runtime = runtime.enter();
-                let mut db = match open_connection(&writer_path, false) {
+                let mut db = match open_connection(writer_path, writer_schema, false) {
                     Ok(db) => {
                         if ready.send(Ok(())).is_err() {
                             return;
@@ -100,18 +150,13 @@ impl Database {
                 };
                 while let Some(job) = inbox.blocking_recv() {
                     job(&mut db);
-                    if !db.is_autocommit()
-                        && let Err(error) = db.execute_batch("ROLLBACK")
-                    {
-                        tracing::error!(%error, "rolling back leaked workspace transaction");
-                        break;
-                    }
                 }
             })?;
         initialized.await??;
+        let read_schema = Arc::clone(orm.schema());
         let reader_conns = tokio::task::spawn_blocking(move || {
             (0..READ_POOL_SIZE)
-                .map(|_| open_connection(&path, true))
+                .map(|_| open_connection(path.clone(), Arc::clone(&read_schema), true))
                 .collect::<anyhow::Result<Vec<_>>>()
         })
         .await??;
@@ -178,7 +223,7 @@ impl Database {
         operation: impl FnOnce(&Transaction<'_>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         self.read(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let tx = Transaction::start(conn, TransactionMode::Deferred)?;
             operation(&tx)
         })
         .await
@@ -217,25 +262,74 @@ impl Database {
     }
 }
 
-/// Opens a connection for existing synchronous workspace queries.
-fn open_connection(path: &std::path::Path, read_only: bool) -> anyhow::Result<Conn> {
-    let access = if read_only {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    };
-    let db = Conn::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+/// Opens a driver connection whose operations run on the workspace's workers.
+fn open_connection(path: PathBuf, schema: Arc<Schema>, read_only: bool) -> anyhow::Result<Conn> {
+    let mut driver = Sqlite::open(&path)
+        .busy_timeout(BUSY_TIMEOUT)
+        .foreign_keys(true)
+        .synchronous(Synchronous::Normal);
+    if read_only {
+        driver = driver.pragma("query_only", "ON");
+    }
+    let connection = tokio::runtime::Handle::current()
+        .block_on(driver.connect(&ConnectContext::default()))
         .with_context(|| format!("opening {}", path.display()))?;
-    db.busy_timeout(BUSY_TIMEOUT)?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    db.pragma_update(None, "synchronous", "NORMAL")?;
-    Ok(db)
+    Ok(Conn {
+        connection: RefCell::new(connection),
+        schema,
+        path,
+    })
 }
 
-/// Starts an `IMMEDIATE` write transaction inside a [`Database::write`]
-/// closure.
+/// Transaction guard for workspace operations running on the worker.
+pub(crate) struct Transaction<'a> {
+    conn: &'a mut Conn,
+    committed: bool,
+}
+
+impl<'a> Transaction<'a> {
+    fn start(conn: &'a mut Conn, mode: TransactionMode) -> Result<Self, Error> {
+        conn.run(
+            DriverTransaction::Start {
+                isolation: None,
+                read_only: false,
+                mode,
+            }
+            .into(),
+        )?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn commit(mut self) -> Result<(), Error> {
+        self.conn.run(DriverTransaction::Commit.into())?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Deref for Transaction<'_> {
+    type Target = Conn;
+
+    fn deref(&self) -> &Conn {
+        self.conn
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Err(error) = self.conn.run(DriverTransaction::Rollback.into())
+        {
+            tracing::error!(%error, "rolling back workspace transaction");
+        }
+    }
+}
+
 pub(crate) fn immediate(conn: &mut Conn) -> Result<Transaction<'_>, Error> {
-    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+    Transaction::start(conn, TransactionMode::Immediate)
 }
 
 #[derive(Debug)]
@@ -244,14 +338,21 @@ pub(crate) enum Value {
     Unsigned(u64),
 }
 
-impl ToSql for Value {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        match self {
-            Self::Sql(value) => value.to_sql(),
-            Self::Unsigned(value) => i64::try_from(*value)
-                .map(|value| ToSqlOutput::Owned(SqlValue::Integer(value)))
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
-        }
+impl Value {
+    fn parameter(self) -> Result<TypedValue, Error> {
+        let value = match self {
+            Self::Sql(value) => value,
+            Self::Unsigned(value) => SqlValue::I64(
+                i64::try_from(value).map_err(|error| Error::invalid(error.to_string()))?,
+            ),
+        };
+        let ty = match value {
+            SqlValue::Null | SqlValue::String(_) => Type::Text,
+            SqlValue::I64(_) => Type::Integer(8),
+            SqlValue::Bytes(_) => Type::Blob,
+            _ => return Err(Error::corrupt("unsupported workspace SQL parameter type")),
+        };
+        Ok(TypedValue { value, ty })
     }
 }
 
@@ -266,10 +367,10 @@ macro_rules! sql_values {
 }
 
 sql_values! {
-    bool => Integer, i64::from;
-    i64 => Integer, std::convert::identity;
-    String => Text, std::convert::identity;
-    &str => Text, str::to_owned;
+    bool => I64, i64::from;
+    i64 => I64, std::convert::identity;
+    String => String, std::convert::identity;
+    &str => String, str::to_owned;
 }
 
 impl From<u64> for Value {
@@ -293,7 +394,7 @@ pub(crate) fn id_array<'a, T: Id + 'a>(ids: impl IntoIterator<Item = &'a T>) -> 
         .into_iter()
         .map(|id| id.uuid().simple().to_string())
         .collect();
-    Value::Sql(SqlValue::Text(
+    Value::Sql(SqlValue::String(
         serde_json::to_string(&hex).expect("hex strings serialize"),
     ))
 }
@@ -312,7 +413,7 @@ macro_rules! sql_ids {
 
         impl From<$id> for Value {
             fn from(id: $id) -> Self {
-                Self::Sql(SqlValue::Blob(id.as_uuid().as_bytes().to_vec()))
+                Self::Sql(SqlValue::Bytes(id.as_uuid().as_bytes().to_vec()))
             }
         }
 
@@ -337,7 +438,7 @@ impl Value {
     /// A wake's `task_wakes.sequence` key: the empty blob for a task's result,
     /// which sorts before every continuation run's id.
     pub(crate) fn wake_sequence(run: Option<RunId>) -> Self {
-        run.map_or_else(|| Self::Sql(SqlValue::Blob(Vec::new())), Into::into)
+        run.map_or_else(|| Self::Sql(SqlValue::Bytes(Vec::new())), Into::into)
     }
 }
 
@@ -358,9 +459,10 @@ pub(crate) fn exec<const N: usize>(
     statement: &str,
     args: [Value; N],
 ) -> Result<usize, Error> {
-    Ok(db
-        .prepare_cached(statement)?
-        .execute(params_from_iter(args))?)
+    let Rows::Count(count) = db.raw(statement, args, RawSqlRet::None)? else {
+        return Err(Error::corrupt("workspace statement returned rows"));
+    };
+    usize::try_from(count).map_err(Error::corrupt)
 }
 
 pub(crate) fn rows<const N: usize>(
@@ -368,17 +470,18 @@ pub(crate) fn rows<const N: usize>(
     query: &str,
     args: [Value; N],
 ) -> Result<std::vec::IntoIter<Row>, Error> {
-    let mut statement = db.prepare_cached(query)?;
-    let columns = statement.column_count();
-    let collected = statement
-        .query_map(params_from_iter(args), |row| {
-            (0..columns)
-                .map(|column| row.get(column))
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map(Row)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(collected.into_iter())
+    let Rows::Stream(stream) = db.raw(query, args, RawSqlRet::Infer)? else {
+        return Err(Error::corrupt("workspace query did not return rows"));
+    };
+    let values = tokio::runtime::Handle::current().block_on(stream.collect())?;
+    values
+        .into_iter()
+        .map(|value| match value {
+            SqlValue::Record(row) => Ok(Row(row.fields)),
+            _ => Err(Error::corrupt("workspace query returned an invalid row")),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Vec::into_iter)
 }
 
 pub(crate) fn row<const N: usize>(
@@ -386,16 +489,7 @@ pub(crate) fn row<const N: usize>(
     query: &str,
     args: [Value; N],
 ) -> Result<Option<Row>, Error> {
-    let mut statement = db.prepare_cached(query)?;
-    let columns = statement.column_count();
-    Ok(statement
-        .query_row(params_from_iter(args), |row| {
-            (0..columns)
-                .map(|column| row.get(column))
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map(Row)
-        })
-        .optional()?)
+    Ok(rows(db, query, args)?.next())
 }
 
 #[derive(Debug)]
@@ -412,7 +506,7 @@ impl Row {
 
     pub(crate) fn opt_str(&mut self, col: usize) -> Result<Option<String>, Error> {
         match self.take(col) {
-            SqlValue::Text(value) => Ok(Some(value)),
+            SqlValue::String(value) => Ok(Some(value)),
             SqlValue::Null => Ok(None),
             _ => Err(invalid_column(col)),
         }
@@ -424,7 +518,7 @@ impl Row {
 
     pub(crate) fn opt_i64(&self, col: usize) -> Result<Option<i64>, Error> {
         match self.0[col] {
-            SqlValue::Integer(value) => Ok(Some(value)),
+            SqlValue::I64(value) => Ok(Some(value)),
             SqlValue::Null => Ok(None),
             _ => Err(invalid_column(col)),
         }
@@ -436,7 +530,7 @@ impl Row {
 
     pub(crate) fn opt_u64(&self, col: usize) -> Result<Option<u64>, Error> {
         match self.0[col] {
-            SqlValue::Integer(value) => u64::try_from(value)
+            SqlValue::I64(value) => u64::try_from(value)
                 .map(Some)
                 .map_err(|_| invalid_column(col)),
             SqlValue::Null => Ok(None),
@@ -450,7 +544,7 @@ impl Row {
 
     pub(crate) fn opt_id<T: Id>(&self, col: usize) -> Result<Option<T>, Error> {
         match &self.0[col] {
-            SqlValue::Blob(bytes) => Uuid::from_slice(bytes)
+            SqlValue::Bytes(bytes) => Uuid::from_slice(bytes)
                 .map(|uuid| Some(T::from_uuid(uuid)))
                 .map_err(|_| invalid_column(col)),
             SqlValue::Null => Ok(None),

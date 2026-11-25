@@ -1,10 +1,8 @@
 //! Per-kind wire projection for transcript entries (never omitting entire
-//! cards) and zero-cache `O(chunk)` stored entry reads via SQLite incremental
-//! blob I/O.
+//! cards) and range reads for entries kept in the blob store.
 
-use std::io;
+use std::{io, sync::Arc};
 
-use rusqlite::MAIN_DB;
 use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
@@ -14,7 +12,7 @@ use viz_protocol::{
 
 use super::{
     super::{Workspace, sql::row},
-    tool_storage,
+    entry_payload, tool_storage,
 };
 use crate::error::Error;
 
@@ -54,8 +52,21 @@ fn fits(value: &impl Serialize, budget: usize) -> bool {
 /// user-visible content was shortened. Returns the projected JSON byte length.
 pub(in crate::workspace) fn preview(entry: &mut Entry, stored_bytes: u64) -> usize {
     let over_budget = !fits(&entry.data, ENTRY_BUDGET);
-    let trimmed = match &mut entry.data {
-        EntryData::Transcript(segment) => segment_preview(segment),
+    if shorten(&mut entry.data, over_budget) {
+        entry.full = Some(stored_bytes);
+    }
+    serialized_len(entry)
+}
+
+/// Applies the control-plane projection to an entry's body.
+pub(super) fn shorten(data: &mut EntryData, over_budget: bool) -> bool {
+    match data {
+        EntryData::Transcript(segment) => match &mut segment.body {
+            Body::Text(text) | Body::Thought(text) if over_budget => {
+                truncate_head(&mut text.text, TEXT_CAP)
+            }
+            _ => segment_preview(segment),
+        },
         EntryData::ToolUpdate { record, .. } => tool_preview(record),
         EntryData::Prompt { prompt, .. } => {
             if over_budget {
@@ -74,11 +85,30 @@ pub(in crate::workspace) fn preview(entry: &mut Entry, stored_bytes: u64) -> usi
                     .is_some_and(|answer| truncate_head(answer, TEXT_CAP))
         }
         EntryData::Continued | EntryData::Resumed => false,
-    };
-    if trimmed {
-        entry.full = Some(stored_bytes);
     }
-    serialized_len(entry)
+}
+
+/// Caps combined tool content in a stored projection. The full tool record
+/// remains available through the content socket.
+pub(super) fn bound_tool_content(data: &mut EntryData) {
+    let mut size = serialized_len(data);
+    if size <= ENTRY_BUDGET {
+        return;
+    }
+    let (EntryData::Transcript(TranscriptEntry {
+        body: Body::Tool(tool),
+        ..
+    })
+    | EntryData::ToolUpdate { record: tool, .. }) = data
+    else {
+        return;
+    };
+    let mut keep = tool.content.len();
+    while size > ENTRY_BUDGET && keep != 0 {
+        keep -= 1;
+        size -= serialized_len(&tool.content[keep]);
+    }
+    tool.content.truncate(keep);
 }
 
 /// Projects an in-progress live turn for streaming watchers in place.
@@ -247,10 +277,9 @@ fn truncate_tail(text: &mut String, limit: usize) -> bool {
     true
 }
 
-/// Reads one binary byte range `[offset, offset + len)` directly from the
-/// stored JSON column in SQLite using incremental blob I/O (`blob_open` +
-/// `read_at`), returning `(bytes, total_size, rev)` in `O(chunk)` time and
-/// memory with zero caching.
+/// Reads a byte range from one immutable payload at the requested revision.
+/// Inline entries are bounded, and oversized entries are read directly from
+/// disk.
 pub(in crate::workspace) async fn read_entry_chunk(
     workspace: &Workspace,
     thread: ThreadId,
@@ -259,57 +288,44 @@ pub(in crate::workspace) async fn read_entry_chunk(
     offset: u64,
     len: usize,
 ) -> Result<(Vec<u8>, u64, u64), Error> {
+    let leases = Arc::clone(&workspace.leases);
     workspace
         .db
-        .read_snapshot(move |tx| {
-            let meta = row(
-                tx,
-                "SELECT rev, length(CAST(data AS BLOB)), rowid FROM entries WHERE thread = ?1 AND id = ?2",
+        .read(move |db| {
+            let _files = leases.read_blob_files();
+            let mut stored = row(
+                db,
+                "SELECT rev, payload_blob, CASE WHEN payload_blob IS NULL THEN data END
+                 FROM entries WHERE thread = ?1 AND id = ?2",
                 [thread.into(), entry.into()],
             )?
             .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
-            let rev = meta.u64(0)?;
-            let total_size = meta.u64(1)?;
+            let rev = stored.u64(0)?;
             if expected_rev.is_some_and(|wanted| wanted != rev) {
                 return Err(Error::unavailable(
                     "entry changed between reads; restart at offset zero",
                 ));
             }
-            let rowid = meta.i64(2)?;
-            let blob = tx.blob_open(MAIN_DB, "entries", "data", rowid, true)?;
-            let mut prefix = [0; 512];
-            let read = blob.read_at(&mut prefix, 0)?;
-            if tool_storage::may_need_normalization(&prefix[..read]) {
-                let stored = row(tx, "SELECT data FROM entries WHERE id = ?1", [entry.into()])?
-                    .ok_or_else(|| {
-                        Error::not_found(format!("no entry {entry} in thread {thread}"))
-                    })?
-                    .str(0)?;
-                let data = tool_storage::decode(&stored)?;
-                let projected = serde_json::to_vec(&data)?;
-                let total_size = u64::try_from(projected.len()).unwrap_or(u64::MAX);
-                let start = usize::try_from(offset)
-                    .ok()
-                    .filter(|start| *start <= projected.len())
-                    .ok_or_else(|| Error::invalid("entry offset is past end of row"))?;
-                let end = start.saturating_add(len).min(projected.len());
-                return Ok((projected[start..end].to_vec(), total_size, rev));
-            }
+            let (chunk, total_size) = if let Some(blob) = stored.opt_str(1)? {
+                entry_payload::read_range(db, &blob, offset, len)?
+            } else {
+                let inline = stored.str(2)?;
+                let bytes = if tool_storage::may_need_normalization(inline.as_bytes()) {
+                    serde_json::to_vec(&tool_storage::decode(&inline)?)?
+                } else {
+                    inline.into_bytes()
+                };
+                let total = bytes.len() as u64;
+                let from = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
+                let through = from.saturating_add(len).min(bytes.len());
+                (bytes[from..through].to_vec(), total)
+            };
             if offset > total_size {
                 return Err(Error::invalid("entry offset is past end of row"));
             }
-            if offset == total_size || len == 0 {
-                return Ok((Vec::new(), total_size, rev));
-            }
-            let start = usize::try_from(offset)
-                .map_err(|_| Error::invalid("entry offset exceeds address space"))?;
-            let remaining = usize::try_from(total_size - offset)
-                .unwrap_or(usize::MAX)
-                .min(len);
-            let mut buf = vec![0u8; remaining];
-            let read = blob.read_at(&mut buf, start)?;
-            buf.truncate(read);
-            Ok((buf, total_size, rev))
+            Ok((chunk, total_size, rev))
         })
         .await
 }

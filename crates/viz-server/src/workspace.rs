@@ -152,6 +152,7 @@ impl Workspace {
         let leases = Arc::new(ResourceLeases::default());
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
         let db = Database::open(dir.join("workspace.sqlite3")).await?;
+        store::move_large_entries(&db).await?;
         reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
         db.write_tx(|tx| runs::recover(tx)).await?;
         Ok(Arc::new(Self {
@@ -334,13 +335,16 @@ impl Workspace {
         thread: ThreadId,
         entry: EntryId,
     ) -> Result<Entry, Error> {
+        let leases = Arc::clone(&self.leases);
         self.db
-            .read(move |conn| store::read_entry_raw(conn, thread, entry))
+            .read(move |conn| {
+                let _files = leases.read_blob_files();
+                store::read_entry_raw(conn, thread, entry)
+            })
             .await
     }
 
-    /// Reads one binary chunk of a stored transcript entry directly via SQLite
-    /// incremental blob I/O.
+    /// Reads one binary chunk of a stored transcript entry.
     pub(crate) async fn read_entry_chunk(
         &self,
         thread: ThreadId,

@@ -1,5 +1,6 @@
 //! Shared persistence helpers and aggregate-specific stores.
 
+mod entry_payload;
 mod entry_wire;
 mod fork;
 mod lifecycle;
@@ -11,6 +12,7 @@ mod transcript;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) use entry_payload::move_large_entries;
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) use self::{

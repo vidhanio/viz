@@ -61,8 +61,6 @@ pub(crate) enum Error {
         source: crate::environments::PeerRpcError,
     },
     #[error("workspace database: {0}")]
-    Storage(#[from] rusqlite::Error),
-    #[error("workspace database: {0}")]
     Toasty(#[from] toasty::Error),
     #[error("workspace SQLite writer stopped")]
     WriterStopped,
@@ -146,8 +144,7 @@ impl Error {
                 Kind::Unavailable
             }
             Self::Peer { kind, .. } => *kind,
-            Self::Storage(_)
-            | Self::Toasty(_)
+            Self::Toasty(_)
             | Self::WriterStopped
             | Self::Corrupt(_)
             | Self::Json(_)
