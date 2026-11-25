@@ -5,7 +5,7 @@
 use std::{borrow::Cow, collections::HashMap, fmt::Write as _, ops::Range};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use rune::{Color, LinkPaint, Span, Tx};
+use rune::{LinkPaint, Span, Tx};
 use rune_kit::Markdown;
 use viz_client::protocol::{EntityRef, OptionKind, TaskStatus, VizUri};
 
@@ -91,95 +91,37 @@ pub fn with_entity_pills(
     cwd: Option<&str>,
     t: &Theme,
 ) -> Markdown {
-    let palette = PillColors::from_theme(t);
+    let palette = crate::ui::EntityPalette::from_theme(t);
     let cwd_owned = cwd.map(|p| p.trim_end_matches('/').to_owned());
     let tooltips = collect_viz_tooltips(prepared, model);
 
     md.on_link_tx(|s: &mut Desktop, url: &str, tx: &mut Tx| {
         s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(url.to_owned())), tx);
     })
-    .link_style(move |url| pill_style(url, palette))
+    .link_style(move |url| pill_style(url, &palette))
     .link_help(move |url| pill_help(url, cwd_owned.as_deref(), &tooltips))
 }
 
-#[derive(Clone, Copy)]
-struct PillColors {
-    text: Color,
-    text_strong: Color,
-    accent: Color,
-    accent_text: Color,
-    delegated: Color,
-    info: Color,
-    dark: bool,
-}
-
-impl PillColors {
-    const fn from_theme(t: &Theme) -> Self {
-        Self {
-            text: t.text,
-            text_strong: t.text_strong,
-            accent: t.accent,
-            accent_text: t.accent_text,
-            delegated: t.delegated,
-            info: t.info,
-            dark: t.k.dark,
+fn pill_style(url: &str, palette: &crate::ui::EntityPalette) -> Option<(Span, LinkPaint)> {
+    let (kind, radius) = match VizUri::parse(url) {
+        Some(VizUri::Thread { .. }) => (crate::ui::EntityKind::Thread, 3.0),
+        Some(VizUri::Task { .. } | VizUri::Model { .. }) => (crate::ui::EntityKind::Delegated, 3.0),
+        Some(VizUri::Project { .. }) => (crate::ui::EntityKind::Project, 3.0),
+        Some(VizUri::File { .. } | VizUri::Attachment { .. }) => {
+            (crate::ui::EntityKind::Neutral, 2.0)
         }
-    }
-}
-
-fn pill_style(url: &str, c: PillColors) -> Option<(Span, LinkPaint)> {
-    let rest_alpha = if c.dark { 0.15 } else { 0.11 };
-    let hover_alpha = if c.dark { 0.24 } else { 0.19 };
-
-    if let Some(uri) = VizUri::parse(url) {
-        if matches!(uri, VizUri::File { .. } | VizUri::Attachment { .. }) {
-            let rest_bg = c.text.alpha(if c.dark { 0.08 } else { 0.06 });
-            let hover_bg = c.text.alpha(if c.dark { 0.14 } else { 0.11 });
-            let span = Span::new(0, 0)
-                .color(c.text_strong)
-                .weight(500.0)
-                .bg(rest_bg, 2.0);
-            let paint = LinkPaint::new().color(c.accent_text).bg(hover_bg);
-            return Some((span, paint));
+        Some(VizUri::Entry { .. } | VizUri::Run { .. } | VizUri::Request { .. }) => {
+            (crate::ui::EntityKind::Neutral, 3.0)
         }
-        let (fg, rest_bg, hover_bg) = match uri {
-            VizUri::Thread { .. } => (
-                c.accent_text,
-                c.accent.alpha(rest_alpha),
-                c.accent.alpha(hover_alpha),
-            ),
-            VizUri::Task { .. } | VizUri::Model { .. } => (
-                c.delegated,
-                c.delegated.alpha(rest_alpha),
-                c.delegated.alpha(hover_alpha),
-            ),
-            VizUri::Project { .. } => (c.info, c.info.alpha(rest_alpha), c.info.alpha(hover_alpha)),
-            VizUri::Entry { .. }
-            | VizUri::Run { .. }
-            | VizUri::Request { .. }
-            | VizUri::File { .. }
-            | VizUri::Attachment { .. } => (
-                c.text_strong,
-                c.text.alpha(if c.dark { 0.09 } else { 0.07 }),
-                c.text.alpha(if c.dark { 0.16 } else { 0.13 }),
-            ),
-        };
-        let span = Span::new(0, 0).color(fg).weight(500.0).bg(rest_bg, 3.0);
-        let paint = LinkPaint::new().color(fg).bg(hover_bg);
-        return Some((span, paint));
-    }
-
-    if url.starts_with("file://") {
-        let rest_bg = c.text.alpha(if c.dark { 0.08 } else { 0.06 });
-        let hover_bg = c.text.alpha(if c.dark { 0.14 } else { 0.11 });
-        let span = Span::new(0, 0)
-            .color(c.text_strong)
-            .weight(500.0)
-            .bg(rest_bg, 2.0);
-        let paint = LinkPaint::new().color(c.accent_text).bg(hover_bg);
-        return Some((span, paint));
-    }
-    None
+        None if url.starts_with("file://") => (crate::ui::EntityKind::Neutral, 2.0),
+        None => return None,
+    };
+    let ink = palette.ink(kind);
+    let span = Span::new(0, 0)
+        .color(ink.fg)
+        .weight(500.0)
+        .bg(ink.rest, radius);
+    Some((span, LinkPaint::new().color(ink.hover_fg).bg(ink.hover)))
 }
 
 fn pill_help(url: &str, cwd: Option<&str>, tooltips: &HashMap<String, String>) -> Option<String> {

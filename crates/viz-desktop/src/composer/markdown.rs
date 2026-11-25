@@ -502,8 +502,9 @@ fn style_image(text: &str, range: Range<usize>, t: &Theme, out: &mut Decorations
     }
 }
 
+/// Resting background of neutral (file and image) markdown pills.
 fn flat_pill_bg(t: &Theme) -> Color {
-    t.text.alpha(if t.k.dark { 0.08 } else { 0.06 })
+    crate::ui::EntityInk::neutral(t).rest
 }
 
 struct Fence {

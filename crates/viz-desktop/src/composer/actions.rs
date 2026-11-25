@@ -216,60 +216,29 @@ fn circle_action(
     button
 }
 
-/// Captures theme colors so the `pill_style` closure stays `'static` and
-/// zero-alloc.
+/// Captures resolved pill inks so the `pill_style` closure stays `'static`
+/// and zero-alloc.
 #[derive(Clone, Copy)]
-pub(super) struct PillPalette {
-    pill_bg: Color,
-    accent_bg: Color,
-    accent_text: Color,
-    delegated_bg: Color,
-    steer: Color,
-    text: Color,
-    text_secondary: Color,
-    delegated: Color,
-    success: Color,
-    muted: Color,
-    danger: Color,
-    warning: Color,
-}
+pub(super) struct PillPalette(ui::EntityPalette);
 
 impl PillPalette {
-    /// Extracts flat base16 pill tokens from the active [`Theme`].
+    /// Resolves the shared [`ui::EntityPalette`] from the active [`Theme`].
     pub(super) fn from_theme(t: &Theme) -> Self {
-        let tint = if t.k.dark { 0.14 } else { 0.10 };
-        Self {
-            pill_bg: t.text.alpha(if t.k.dark { 0.08 } else { 0.06 }),
-            accent_bg: t.accent.alpha(tint),
-            accent_text: t.accent_text,
-            delegated_bg: t.delegated.alpha(tint),
-            steer: t.steer,
-            text: t.text,
-            text_secondary: t.text_secondary,
-            delegated: t.delegated,
-            success: t.success,
-            muted: t.muted,
-            danger: t.danger,
-            warning: t.warning,
-        }
-    }
-
-    /// Resolves a [`ui::Tone`] against the captured palette.
-    const fn tone(&self, tone: ui::Tone) -> Color {
-        match tone {
-            ui::Tone::Neutral => self.muted,
-            ui::Tone::Success => self.success,
-            ui::Tone::Danger => self.danger,
-            ui::Tone::Warning => self.warning,
-            ui::Tone::Merged => self.delegated,
-        }
+        Self(ui::EntityPalette::from_theme(t))
     }
 
     /// Styles the typed target carried by the editor mark.
     pub(super) fn style(&self, mark: &str) -> PillStyle {
         use viz_client::protocol::PromptRef;
 
-        let style = PillStyle::default().bg(self.pill_bg).fg(self.text);
+        let p = &self.0;
+        let tinted = |kind| {
+            let ink = p.ink(kind);
+            PillStyle::default().bg(ink.rest).fg(ink.fg)
+        };
+        let style = PillStyle::default()
+            .bg(p.ink(ui::EntityKind::Neutral).rest)
+            .fg(p.text);
         match super::codec::PillRef::from_mark(mark).map(|mark| mark.target) {
             Some(PromptRef::File {
                 path,
@@ -278,26 +247,20 @@ impl PillPalette {
             Some(PromptRef::File {
                 directory: true, ..
             }) => style.icon(&ui::FOLDER),
-            Some(PromptRef::Thread { .. }) => style
-                .bg(self.accent_bg)
-                .fg(self.accent_text)
-                .icon(&ui::THREAD),
-            Some(PromptRef::Task { .. }) => style
-                .bg(self.delegated_bg)
-                .fg(self.delegated)
-                .icon(&ui::BOT),
+            Some(PromptRef::Thread { .. }) => tinted(ui::EntityKind::Thread).icon(&ui::THREAD),
+            Some(PromptRef::Task { .. }) => tinted(ui::EntityKind::Delegated).icon(&ui::BOT),
             Some(PromptRef::Environment { .. }) => style.icon(&ui::SERVER),
             Some(PromptRef::Model { harness, .. }) => {
                 let glyph = harness.as_deref().map_or(&ui::CPU, ui::harness_icon);
-                style.bg(self.delegated_bg).fg(self.delegated).icon(glyph)
+                tinted(ui::EntityKind::Delegated).icon(glyph)
             }
-            Some(PromptRef::Skill { .. }) => style.fg(self.steer).icon(&ui::SPARKLES),
+            Some(PromptRef::Skill { .. }) => style.fg(p.steer).icon(&ui::SPARKLES),
             Some(PromptRef::Attachment { name, .. }) => style.icon(rune_kit::file_icon(&name)),
             Some(PromptRef::GitHub { item }) => {
                 let (glyph, tone) = ui::github_state(item.kind, &item.state);
-                style.fg(self.tone(tone)).icon(glyph)
+                style.fg(p.tone(tone)).icon(glyph)
             }
-            _ => style.fg(self.text_secondary),
+            _ => style.fg(p.text_secondary),
         }
     }
 }

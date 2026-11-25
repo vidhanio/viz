@@ -11,6 +11,7 @@ mod dialog;
 mod feedback;
 pub mod gallery;
 
+mod entity;
 mod icons;
 mod project_icon;
 mod row;
@@ -28,6 +29,7 @@ pub use self::{
         Tone, diff_stat, diff_stat_rolling, dot, github_state, pr_state, tooltip_text, with_tooltip,
     },
     dialog::{DialogForm, dialog_actions, dialog_body, dialog_cancel, dialog_subject, sheet},
+    entity::{EntityInk, EntityKind, EntityPalette},
     feedback::{
         EmptyState, LoadingDelay, empty, empty_state, list_status, loading_state, skeleton_rows,
     },
