@@ -15,60 +15,41 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{FormValue, PermissionKind, PermissionOption, RequestAnswer, RequestBody};
 
 use crate::{
-    local_io::{Host, LocalIo, TerminalAccess},
+    local_io::{Host, TerminalAccess},
     mcp::McpEndpoint,
     schema::{
         AgentRequest, BooleanConfigOptionCapabilities, ClientCapabilities,
         ClientSessionCapabilities, CompactionCapabilities, CreateElicitationRequest,
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
-        ElicitationMode, ElicitationScope, MessageMcpRequest, MessageMcpResponse,
-        PermissionOptionId, PermissionOptionKind, PlanCapabilities, PromptSuggestionsCapabilities,
+        ElicitationMode, ElicitationScope, MessageMcpRequest, PermissionOptionId,
+        PermissionOptionKind, PlanCapabilities, PromptSuggestionsCapabilities,
         RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
         SelectedPermissionOutcome, SessionConfigOptionsCapabilities, SessionId,
         SubagentCapabilities,
     },
 };
 
-/// Whether the client answers permission requests itself or asks its caller.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionPolicy {
-    #[default]
-    FullAccess,
-    Ask,
-}
-
 /// Optional client-side services and the channel that receives their requests.
 #[derive(Debug, Default, Clone)]
 pub struct ClientEvents {
-    pub permissions: PermissionPolicy,
-    pub local_io: LocalIo,
-    pub events: Option<mpsc::UnboundedSender<crate::ClientEvent>>,
+    pub terminals: TerminalAccess,
     pub requests: Option<mpsc::UnboundedSender<ClientRequest>>,
 }
 
 /// A request from the harness with a typed, single-use response channel.
 /// Dropping `reply` cancels the request.
 #[derive(Debug)]
-pub enum ClientRequest {
-    /// An approval or a question for the caller to answer.
-    Interaction {
-        session: SessionId,
-        body: RequestBody,
-        reply: oneshot::Sender<RequestAnswer>,
-    },
-    Mcp {
-        request: MessageMcpRequest,
-        reply: oneshot::Sender<Result<MessageMcpResponse, Error>>,
-    },
+pub struct ClientRequest {
+    pub body: RequestBody,
+    pub reply: oneshot::Sender<RequestAnswer>,
 }
 
 impl ClientEvents {
     #[must_use]
     pub fn capabilities(&self) -> ClientCapabilities {
         let caps = ClientCapabilities::new()
-            .fs(self.local_io.file_capabilities())
-            .terminal(self.local_io.terminals == TerminalAccess::Local)
+            .terminal(self.terminals == TerminalAccess::Local)
             .plan(PlanCapabilities::new())
             .subagents(SubagentCapabilities::new())
             .session(
@@ -230,9 +211,7 @@ impl Work {
                 Ok(Self::Elicitation(Box::new(request)))
             }
             AgentRequest::MessageMcpRequest(request) => Ok(Self::Mcp(request)),
-            request @ (AgentRequest::ReadTextFileRequest(_)
-            | AgentRequest::WriteTextFileRequest(_)
-            | AgentRequest::CreateTerminalRequest(_)
+            request @ (AgentRequest::CreateTerminalRequest(_)
             | AgentRequest::TerminalOutputRequest(_)
             | AgentRequest::WaitForTerminalExitRequest(_)
             | AgentRequest::KillTerminalRequest(_)
@@ -270,24 +249,19 @@ impl Work {
         let events = &incoming.events;
         match self {
             Self::Permission(request) => {
-                let choice = if events.permissions == PermissionPolicy::FullAccess {
-                    auto_allow(request)
-                } else {
-                    ask(events, |reply| ClientRequest::Interaction {
-                        session: request.session_id.clone(),
-                        body: permission_body(request),
-                        reply,
-                    })
-                    .await
-                    .and_then(|answer| match answer {
-                        RequestAnswer::Permission { option } => request
-                            .options
-                            .iter()
-                            .find(|offered| *offered.option_id.0 == *option)
-                            .map(|offered| offered.option_id.clone()),
-                        RequestAnswer::Accept { .. } | RequestAnswer::Decline => None,
-                    })
-                };
+                let choice = ask(events, |reply| ClientRequest {
+                    body: permission_body(request),
+                    reply,
+                })
+                .await
+                .and_then(|answer| match answer {
+                    RequestAnswer::Permission { option } => request
+                        .options
+                        .iter()
+                        .find(|offered| *offered.option_id.0 == *option)
+                        .map(|offered| offered.option_id.clone()),
+                    RequestAnswer::Accept { .. } | RequestAnswer::Decline => None,
+                });
                 permission_response(choice).into_json(method)
             }
             Self::Elicitation(request) => {
@@ -296,8 +270,7 @@ impl Work {
                 };
                 let schema = serde_json::to_value(&form.requested_schema)
                     .map_err(Error::into_internal_error)?;
-                let action = ask(events, |reply| ClientRequest::Interaction {
-                    session: self.session().unwrap_or_else(|| SessionId::new("")),
+                let action = ask(events, |reply| ClientRequest {
                     body: RequestBody::Question {
                         message: request.message.clone(),
                         schema,
@@ -320,22 +293,16 @@ impl Work {
                     .ok_or_else(Error::method_not_found)?;
                 endpoint.call_acp(request).await?.into_json(method)
             }
-            Self::Mcp(request) => ask(events, |reply| ClientRequest::Mcp {
-                request: request.clone(),
-                reply,
-            })
-            .await
-            .ok_or_else(Error::method_not_found)??
-            .into_json(method),
+            Self::Mcp(_) => Err(Error::method_not_found()),
             Self::Host(request) => incoming.host.handle(request, method).await,
         }
     }
 }
 
-async fn ask<T>(
+async fn ask(
     events: &ClientEvents,
-    request: impl FnOnce(oneshot::Sender<T>) -> ClientRequest,
-) -> Option<T> {
+    request: impl FnOnce(oneshot::Sender<RequestAnswer>) -> ClientRequest,
+) -> Option<RequestAnswer> {
     let sender = events.requests.as_ref()?;
     let (reply, answer) = oneshot::channel();
     sender.send(request(reply)).ok()?;
@@ -399,22 +366,8 @@ fn permission_response(choice: Option<PermissionOptionId>) -> RequestPermissionR
     }))
 }
 
-fn auto_allow(request: &RequestPermissionRequest) -> Option<PermissionOptionId> {
-    [
-        PermissionOptionKind::AllowOnce,
-        PermissionOptionKind::AllowAlways,
-        PermissionOptionKind::RejectOnce,
-        PermissionOptionKind::RejectAlways,
-    ]
-    .iter()
-    .find_map(|kind| request.options.iter().find(|option| &option.kind == kind))
-    .map(|option| option.option_id.clone())
-}
-
 const fn host_session(request: &AgentRequest) -> Option<&SessionId> {
     match request {
-        AgentRequest::ReadTextFileRequest(request) => Some(&request.session_id),
-        AgentRequest::WriteTextFileRequest(request) => Some(&request.session_id),
         AgentRequest::CreateTerminalRequest(request) => Some(&request.session_id),
         AgentRequest::TerminalOutputRequest(request) => Some(&request.session_id),
         AgentRequest::WaitForTerminalExitRequest(request) => Some(&request.session_id),

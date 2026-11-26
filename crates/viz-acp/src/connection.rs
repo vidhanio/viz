@@ -31,7 +31,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ClientEvent, Error,
+    Error,
     error::Result,
     interaction::Incoming,
     process::EXIT_GRACE,
@@ -183,7 +183,6 @@ pub async fn read(
     stdout: ChildStdout,
     connection: Arc<Connection>,
     updates: UpdateSink,
-    notifications: Option<mpsc::UnboundedSender<ClientEvent>>,
     shutdown: CancellationToken,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -191,7 +190,7 @@ pub async fn read(
     let drain = async {
         while let Some(line) = read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES).await? {
             if !line.trim().is_empty() {
-                dispatch(&connection, &updates, notifications.as_ref(), &line);
+                dispatch(&connection, &updates, &line);
             }
         }
         Ok::<(), std::io::Error>(())
@@ -210,12 +209,7 @@ pub async fn read(
     shutdown.cancel();
 }
 
-fn dispatch(
-    connection: &Arc<Connection>,
-    updates: &UpdateSink,
-    events: Option<&mpsc::UnboundedSender<ClientEvent>>,
-    line: &str,
-) {
+fn dispatch(connection: &Arc<Connection>, updates: &UpdateSink, line: &str) {
     match serde_json::from_str::<RawJsonRpcMessage>(line) {
         Ok(RawJsonRpcMessage::Notification(notification)) => {
             let params = notification
@@ -231,10 +225,6 @@ fn dispatch(
             } else if AgentNotification::matches_method(method) {
                 match AgentNotification::parse_message(method, &params) {
                     Ok(notification) => {
-                        if let Some(events) = events {
-                            let _ = events
-                                .send(ClientEvent::Notification(Box::new(notification.clone())));
-                        }
                         if let AgentNotification::SessionNotification(update) = notification {
                             let elapsed = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)

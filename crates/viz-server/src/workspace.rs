@@ -152,7 +152,6 @@ impl Workspace {
         let leases = Arc::new(ResourceLeases::default());
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
         let db = Database::open(dir.join("workspace.sqlite3")).await?;
-        store::move_large_entries(&db).await?;
         reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
         db.write_tx(|tx| runs::recover(tx)).await?;
         Ok(Arc::new(Self {

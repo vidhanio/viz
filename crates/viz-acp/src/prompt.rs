@@ -9,7 +9,6 @@ use viz_protocol::{Prompt, PromptRef, VizUri};
 use crate::{
     Capabilities, Error,
     error::Result,
-    lifecycle::require,
     schema::{AudioContent, ContentBlock, ImageContent, ResourceLink, TextContent},
 };
 
@@ -108,20 +107,6 @@ pub fn build_prompt(
         }
     }
     Ok(blocks)
-}
-
-pub fn validate_context(context: &[ContentBlock], capabilities: &Capabilities) -> Result<()> {
-    for block in context {
-        match block {
-            ContentBlock::Image(_) => require(capabilities.image, "image prompts")?,
-            ContentBlock::Audio(_) => require(capabilities.audio, "audio prompts")?,
-            ContentBlock::Resource(_) => {
-                require(capabilities.embedded_context, "embedded context")?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn file_uri(path: &Path) -> Result<Url> {

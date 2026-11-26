@@ -34,6 +34,7 @@ const RUNTIME_ENV: &[&str] = &[
     "USER",
     "LOGNAME",
     "SHELL",
+    "SSH_AUTH_SOCK",
     "TMPDIR",
     "TMP",
     "TEMP",

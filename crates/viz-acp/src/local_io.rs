@@ -1,12 +1,10 @@
-//! Opt-in ACP filesystem and process operations on the client's host.
+//! Opt-in ACP terminal operations on the client's host.
 
-mod files;
 mod terminals;
 
 use std::{
     collections::HashMap,
-    io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
 };
@@ -14,39 +12,24 @@ use std::{
 use agent_client_protocol::{Error, JsonRpcResponse as _};
 use serde_json::Value;
 pub use terminals::kill_group;
-use tokio::{
-    process::Command,
-    sync::{mpsc, watch},
-};
+use tokio::{process::Command, sync::watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use self::{
-    files::{read_text_file, write_text_file},
-    terminals::{Completion, Output, Terminal, TerminalHistory, run_terminal, terminal_snapshot},
+use self::terminals::{
+    Completion, Output, Terminal, TerminalHistory, run_terminal, terminal_snapshot,
 };
 use crate::{
-    ClientEvent,
     process::{PROCESSES, runtime_env},
     schema::{
-        AgentRequest, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities,
-        KillTerminalResponse, ReadTextFileResponse, ReleaseTerminalResponse, SessionId, TerminalId,
-        TerminalOutputResponse, WaitForTerminalExitResponse, WriteTextFileResponse,
+        AgentRequest, CreateTerminalRequest, CreateTerminalResponse, KillTerminalResponse,
+        ReleaseTerminalResponse, SessionId, TerminalId, TerminalOutputResponse,
+        WaitForTerminalExitResponse,
     },
 };
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const OUTPUT_DEFAULT: u64 = 64 * 1024;
-
-/// File access exposed over ACP. Files must be within an explicitly granted
-/// root.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum FileAccess {
-    #[default]
-    Disabled,
-    ReadOnly,
-    ReadWrite,
-}
 
 /// Whether to execute agent-supplied commands on the client's host.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -58,100 +41,50 @@ pub enum TerminalAccess {
     Local,
 }
 
-/// Configuration for optional host-side ACP filesystem and terminal operations.
-#[derive(Debug, Default, Clone)]
-pub struct LocalIo {
-    /// Absolute roots. The harness working directory is used when empty.
-    pub roots: Vec<PathBuf>,
-    pub files: FileAccess,
-    pub terminals: TerminalAccess,
-}
-
-impl LocalIo {
-    #[must_use]
-    pub fn file_capabilities(&self) -> FileSystemCapabilities {
-        FileSystemCapabilities::new()
-            .read_text_file(self.files != FileAccess::Disabled)
-            .write_text_file(self.files == FileAccess::ReadWrite)
-    }
-}
-
 pub struct Host {
-    policy: LocalIo,
+    access: TerminalAccess,
     cwd: PathBuf,
-    roots: Vec<PathBuf>,
+    root: Option<PathBuf>,
     terminals: Mutex<HashMap<TerminalId, Terminal>>,
     history: Arc<TerminalHistory>,
     shutdown: CancellationToken,
 }
 
 impl Host {
-    pub async fn new(
-        policy: LocalIo,
-        cwd: &Path,
-        events: Option<mpsc::UnboundedSender<ClientEvent>>,
-    ) -> crate::error::Result<Self> {
-        let mut roots = Vec::new();
-        if policy.files != FileAccess::Disabled || policy.terminals == TerminalAccess::Local {
-            let configured = if policy.roots.is_empty() {
-                std::slice::from_ref(&cwd)
-            } else {
-                &[]
-            };
-            for path in configured
-                .iter()
-                .copied()
-                .chain(policy.roots.iter().map(PathBuf::as_path))
-            {
-                if !path.is_absolute() {
-                    return Err(crate::Error::Path(path.to_owned()));
-                }
-                let root =
-                    tokio::fs::canonicalize(path)
-                        .await
-                        .map_err(|source| crate::Error::Io {
-                            operation: "resolving an ACP client root",
-                            source,
-                        })?;
-                if !root.is_dir() {
-                    return Err(crate::Error::Path(root));
-                }
-                roots.push(root);
+    pub async fn new(access: TerminalAccess, cwd: &Path) -> crate::error::Result<Self> {
+        let root = if access == TerminalAccess::Local {
+            if !cwd.is_absolute() {
+                return Err(crate::Error::Path(cwd.to_owned()));
             }
-        }
+            let root = tokio::fs::canonicalize(cwd)
+                .await
+                .map_err(|source| crate::Error::Io {
+                    operation: "resolving an ACP terminal root",
+                    source,
+                })?;
+            if !root.is_dir() {
+                return Err(crate::Error::Path(root));
+            }
+            Some(root)
+        } else {
+            None
+        };
         Ok(Self {
-            policy,
+            access,
             cwd: cwd.to_owned(),
-            roots,
+            root,
             terminals: Mutex::default(),
             shutdown: CancellationToken::new(),
             history: Arc::new(TerminalHistory {
                 recent: Mutex::default(),
-                events,
             }),
         })
     }
 
     pub async fn handle(&self, request: &AgentRequest, method: &str) -> Result<Value, Error> {
         match request {
-            AgentRequest::ReadTextFileRequest(request)
-                if self.policy.files != FileAccess::Disabled =>
-            {
-                let (root, path) = self.relative(&request.path)?;
-                let request = request.clone();
-                let text = blocking(move || read_text_file(&root, &path, &request)).await?;
-                ReadTextFileResponse::new(text).into_json(method)
-            }
-            AgentRequest::WriteTextFileRequest(request)
-                if self.policy.files == FileAccess::ReadWrite =>
-            {
-                let (root, path) = self.relative(&request.path)?;
-                let content = request.content.clone();
-                blocking(move || write_text_file(&root, &path, &content)).await?;
-                WriteTextFileResponse::new().into_json(method)
-            }
             AgentRequest::CreateTerminalRequest(request)
-                if self.policy.terminals == TerminalAccess::Local =>
+                if self.access == TerminalAccess::Local =>
             {
                 CreateTerminalResponse::new(self.create(request.clone()).await?).into_json(method)
             }
@@ -194,30 +127,16 @@ impl Host {
         }
     }
 
-    fn relative(&self, path: &Path) -> Result<(PathBuf, PathBuf), Error> {
-        self.roots
-            .iter()
-            .find_map(|root| {
-                path.strip_prefix(root)
-                    .ok()
-                    .map(|relative| (root.clone(), relative.to_owned()))
-            })
-            .filter(|(_, relative)| {
-                relative
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_)))
-            })
-            .ok_or_else(|| {
-                Error::invalid_params().data("path must be inside a client workspace root")
-            })
-    }
-
     async fn create(&self, request: CreateTerminalRequest) -> Result<TerminalId, Error> {
         let cwd = request.cwd.as_deref().unwrap_or(&self.cwd);
         let cwd = tokio::fs::canonicalize(cwd)
             .await
             .map_err(Error::into_internal_error)?;
-        self.relative(&cwd)?;
+        if !self.root.as_ref().is_some_and(|root| cwd.starts_with(root)) {
+            return Err(
+                Error::invalid_params().data("path must be inside the client workspace root")
+            );
+        }
         let child = Command::new(&request.command)
             .args(request.args)
             .current_dir(cwd)
@@ -337,13 +256,4 @@ impl Host {
 
 fn unknown_terminal() -> Error {
     Error::invalid_params().data("unknown terminal for this session")
-}
-
-async fn blocking<T: Send + 'static>(
-    action: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> Result<T, Error> {
-    tokio::task::spawn_blocking(action)
-        .await
-        .map_err(Error::into_internal_error)?
-        .map_err(Error::into_internal_error)
 }

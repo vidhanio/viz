@@ -6527,7 +6527,6 @@ dependencies = [
  "url",
  "uuid",
  "viz-config",
- "viz-fs",
  "viz-protocol",
 ]
 

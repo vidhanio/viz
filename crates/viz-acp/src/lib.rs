@@ -3,10 +3,10 @@
 //!
 //! RPCs use the SDK's v1 request, response, notification, and envelope types.
 //! The internal process module documents the transport and shutdown contract.
-//! [`Client`] exposes typed lifecycle commands. [`Session`] binds a single
+//! [`Session`] binds a single
 //! session to a process, filters load history, and folds observed updates into
 //! entries, tool patches, and a live tail. [`ClientEvents`] supplies the
-//! caller's permission policy, typed response channels and optional host I/O.
+//! caller's request channel and optional host terminals.
 //! Bound MCP tools share one turn scope across HTTP, stdio relay, and ACP.
 //!
 //! # Fallback decisions
@@ -15,7 +15,6 @@
 //! | --- | --- | --- |
 //! | Fork | `session/fork` when advertised | Create a new session and insert the caller's rendered transcript as context in the next prompt. |
 //! | Restore | `session/resume`, then `session/load` with content replay filtered from the bound session | Create a new session with the same context handoff as fork. |
-//! | Steer | Submit to `_session/steering` when advertised. A `promptRequired` response means the caller sends a normal prompt. | The caller can queue the new input and signal the current turn to cancel after open tools finish. |
 //! | Title | `session/set_title` when advertised | Return a local title for the caller to persist. |
 //! | Options | `session/options` when advertised | A prompt-free session reports options. Select the requested model there to discover dependent choices. Delete the disposable session when supported. |
 //!
@@ -58,9 +57,7 @@
 //!
 //! Standard skill blocks and skill command metadata belong to the
 //! [ACP v2 draft](https://github.com/agentclientprotocol/agent-client-protocol/commit/281608f).
-//! This v1 client accepts skills presented as slash commands and preserves
-//! recognized v1 command extensions. The native steering extension uses
-//! [host-owned prompt fallback](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/examples/steering.ts).
+//! This v1 client accepts skills presented as slash commands.
 //! Rich reports remain on the library boundary until a caller maps them into
 //! its own storage or UI.
 
@@ -83,24 +80,23 @@ mod prompt;
 mod receipts;
 mod session;
 mod settings;
-mod steering;
 mod tool;
 mod transcript;
 mod turn;
 
 pub use agent_client_protocol::v1::schema::{self, StopReason};
 pub use capabilities::Capabilities;
-pub use client::Client;
+use client::Client;
 pub use config::HarnessConfig;
-pub use connection::UpdateSink;
+use connection::UpdateSink;
 pub use error::Error;
 pub use failure::{TurnFailure, availability};
 pub use housekeeping::{
     Housekeeping, LoadedTurn, SavedSession, housekeep, load_history, saved_sessions,
 };
-pub use interaction::{ClientEvents, ClientRequest, PermissionPolicy};
-pub use lifecycle::{OpenSession, OpenedSession, SessionSetup};
-pub use local_io::{FileAccess, LocalIo, TerminalAccess};
+pub use interaction::{ClientEvents, ClientRequest};
+pub use lifecycle::{OpenSession, SessionSetup};
+pub use local_io::TerminalAccess;
 pub use mcp::Mcp;
 pub use options::{Catalog, Desired, Selection};
 pub use probe::{catalog, refresh};
@@ -109,26 +105,12 @@ pub use prompt::{StoredAttachment, build_prompt};
 pub use receipts::Receipts;
 pub use session::{Outcome, Prompt, Session, SessionSnapshot, stop_reason_name};
 pub use settings::{Command, Skill};
-pub use steering::{SteerOutcome, Steering};
-pub use tool::{ToolPatch, normalize_stored_tool};
+pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};
 pub use viz_protocol::{
     Body, Compaction, CompactionStatus, LiveTurn, Media, Plan, PlanContent, PlanEntry,
     PlanPriority, PlanStatus, Segment, TextKind, ToolCall, TranscriptEntry as Entry, VizLink,
 };
-
-/// An unsolicited harness notification or a local terminal completion.
-#[derive(Debug, Clone)]
-pub enum ClientEvent {
-    Notification(Box<schema::AgentNotification>),
-
-    /// Final output for a terminal after its process and output streams settle.
-    Terminal {
-        session: schema::SessionId,
-        terminal: schema::TerminalId,
-        output: Box<schema::TerminalOutputResponse>,
-    },
-}
 
 /// One update and the wall-clock observation time supplied to the pure fold.
 #[derive(Debug, Clone)]

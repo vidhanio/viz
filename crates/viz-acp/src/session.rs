@@ -51,20 +51,6 @@ impl Session {
     /// Returns handshake or session request errors.
     pub async fn open(
         config: &HarnessConfig,
-        setup: SessionSetup,
-        operation: OpenSession<'_>,
-        mcp: Option<&McpEndpoint>,
-        events: ClientEvents,
-    ) -> Result<Self> {
-        Self::open_with(config, setup, operation, mcp, events).await
-    }
-
-    /// Starts a process and opens, restores, or forks a session.
-    ///
-    /// # Errors
-    /// Returns handshake, setup, or session request errors.
-    pub async fn open_with(
-        config: &HarnessConfig,
         mut setup: SessionSetup,
         operation: OpenSession<'_>,
         mcp: Option<&McpEndpoint>,
@@ -104,12 +90,6 @@ impl Session {
             broken: false,
             handoff: opened.handoff,
         })
-    }
-
-    /// The low-level client for operations outside the turn driver.
-    #[must_use]
-    pub const fn client(&self) -> &Client {
-        &self.agent
     }
 
     /// Whether stopping the harness now loses nothing: the harness can

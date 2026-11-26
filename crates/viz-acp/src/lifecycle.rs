@@ -12,14 +12,12 @@ use crate::{
     Client, Error,
     error::Result,
     schema::{
-        ArchiveSessionRequest, ArchiveSessionResponse, AuthStatusRequest, AuthStatusResponse,
-        CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest, DeleteSessionResponse,
-        ForkSessionRequest, ForkSessionResponse, InitialSessionConfigOption, ListProvidersRequest,
-        ListProvidersResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-        LoadSessionResponse, LogoutRequest, LogoutResponse, McpServer, MessageMcpNotification,
-        NewSessionRequest, NewSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
-        SessionConfigOption, SessionConfigOptionValue, SessionId, SessionModeState,
-        SessionOptionsRequest, SessionOptionsResponse, SessionStatusRequest, SessionStatusResponse,
+        ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
+        DeleteSessionRequest, DeleteSessionResponse, ForkSessionRequest, ForkSessionResponse,
+        InitialSessionConfigOption, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+        LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse,
+        ResumeSessionRequest, ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue,
+        SessionId, SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
         SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
         SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt,
         SystemPromptMode, UnarchiveSessionRequest, UnarchiveSessionResponse,
@@ -310,42 +308,6 @@ impl Client {
         }
     }
 
-    /// Lists configured model providers.
-    ///
-    /// # Errors
-    /// Returns capability or ACP request errors.
-    pub async fn providers(&self) -> Result<ListProvidersResponse> {
-        require(self.capabilities().providers, "providers/list")?;
-        self.request(ListProvidersRequest::new()).await
-    }
-
-    /// Reads the harness's current authentication state.
-    ///
-    /// # Errors
-    /// Returns capability or ACP request errors.
-    pub async fn auth_status(&self) -> Result<AuthStatusResponse> {
-        require(self.capabilities().auth_status, "auth/status")?;
-        self.request(AuthStatusRequest::new()).await
-    }
-
-    /// Clears the active harness login.
-    ///
-    /// # Errors
-    /// Returns capability or ACP request errors.
-    pub async fn logout(&self) -> Result<LogoutResponse> {
-        require(self.capabilities().logout, "auth/logout")?;
-        self.request(LogoutRequest::new()).await
-    }
-
-    /// Emits an MCP-over-ACP notification correlated with an MCP request.
-    ///
-    /// # Errors
-    /// Returns capability or transport errors.
-    pub fn notify_mcp(&self, notification: &MessageMcpNotification) -> Result<()> {
-        require(self.capabilities().mcp_acp, "MCP over ACP")?;
-        self.notify(notification)
-    }
-
     fn validate_setup(&self, setup: &SessionSetup) -> Result<()> {
         let caps = self.capabilities();
         validate_path(&setup.cwd)?;
@@ -373,7 +335,7 @@ impl Client {
                 McpServer::Sse(_) => require(caps.mcp_sse, "SSE MCP")?,
                 McpServer::Acp(_) => {
                     require(caps.mcp_acp, "MCP over ACP")?;
-                    require(self.accepts_client_requests(), "caller MCP dispatcher")?;
+                    require(self.has_mcp_endpoint(), "client MCP endpoint")?;
                 }
                 _ => {}
             }
@@ -402,7 +364,6 @@ session_command! {
     delete_session, delete, "session/delete", DeleteSessionRequest, DeleteSessionResponse;
     archive_session, archive, "session/archive", ArchiveSessionRequest, ArchiveSessionResponse;
     unarchive_session, archive, "session/unarchive", UnarchiveSessionRequest, UnarchiveSessionResponse;
-    session_status, status, "session/status", SessionStatusRequest, SessionStatusResponse;
 }
 
 fn restored(

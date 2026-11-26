@@ -1,5 +1,5 @@
-//! Root-confined, nonblocking filesystem access shared across `viz-server`,
-//! `viz-acp`, and `viz-git`.
+//! Root-confined, nonblocking filesystem access shared by `viz-server` and
+//! `viz-git`.
 //!
 //! Every operation resolves a validated [`RelPath`] inside a
 //! [`cap_std::fs::Dir`] capability root, opens files with `O_NONBLOCK |
@@ -117,12 +117,6 @@ impl RelPath {
         &self.0
     }
 
-    /// Return the path as UTF-8 when valid.
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        self.0.to_str()
-    }
-
     fn split_parent_leaf(&self) -> (Option<&Path>, &OsStr) {
         let leaf = self
             .0
@@ -182,46 +176,24 @@ impl Root {
     /// Opens a regular file inside this root without following symlinks at any
     /// path component.
     ///
-    /// When `write` is `true`, creates the file if missing without truncating
-    /// until `fstat` verifies it is a regular file.
-    ///
     /// # Errors
     ///
     /// Returns [`FsError::Symlink`] if any component is a symlink,
     /// [`FsError::NotRegularFile`] if the opened target is not a regular file,
     /// or [`FsError::Io`] on I/O error.
-    pub fn open_regular_nofollow(
-        &self,
-        rel: &RelPath,
-        write: bool,
-    ) -> Result<RegularFile, FsError> {
+    pub fn open_regular_nofollow(&self, rel: &RelPath) -> Result<RegularFile, FsError> {
         let (parent, leaf) = rel.split_parent_leaf();
         let parent_dir = match parent {
             Some(parent_rel) => self.open_dir_nofollow(parent_rel)?,
             None => self.dir.try_clone()?,
         };
         let mut options = OpenOptions::new();
-        if write {
-            options.write(true).create(true);
-        } else {
-            options.read(true);
-        }
+        options.read(true);
         apply_nonblock(&mut options, true);
         let file = parent_dir
             .open_with(leaf, &options)
             .map_err(map_nofollow_err)?;
         RegularFile::from_opened(file)
-    }
-
-    /// Atomically writes `bytes` to `rel` inside this root using a unique
-    /// sibling temporary file, `sync_all`, and directory-confined rename.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FsError::Io`] if creating parent directories, writing,
-    /// syncing, or renaming fails.
-    pub fn write_atomic(&self, rel: &RelPath, bytes: &[u8]) -> Result<(), FsError> {
-        self.write_atomic_inner(rel, bytes, false)
     }
 
     /// Atomically writes `bytes` to `rel` inside this root with owner-only
@@ -232,7 +204,37 @@ impl Root {
     /// Returns [`FsError::Io`] if creating parent directories, writing,
     /// syncing, or renaming fails.
     pub fn write_atomic_private(&self, rel: &RelPath, bytes: &[u8]) -> Result<(), FsError> {
-        self.write_atomic_inner(rel, bytes, true)
+        let (parent, leaf) = rel.split_parent_leaf();
+        let parent_dir = match parent {
+            Some(parent_rel) => {
+                self.dir.create_dir_all(parent_rel)?;
+                self.dir.open_dir(parent_rel)?
+            }
+            None => self.dir.try_clone()?,
+        };
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_name = format!(".viz-tmp-{pid}-{seq}");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        apply_nonblock(&mut options, true);
+        apply_mode(&mut options, 0o600);
+        let mut file = parent_dir.open_with(&tmp_name, &options)?;
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(error) = write_result {
+            let _ = parent_dir.remove_file(&tmp_name);
+            return Err(error.into());
+        }
+        if let Err(error) = parent_dir.rename(&tmp_name, &parent_dir, leaf) {
+            let _ = parent_dir.remove_file(&tmp_name);
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Returns whether `rel` exists within this root without following a
@@ -249,47 +251,6 @@ impl Root {
     /// Returns [`FsError::Io`] if unlinking fails.
     pub fn remove_file(&self, rel: &RelPath) -> Result<(), FsError> {
         self.dir.remove_file(rel.as_path())?;
-        Ok(())
-    }
-
-    fn write_atomic_inner(
-        &self,
-        rel: &RelPath,
-        bytes: &[u8],
-        private: bool,
-    ) -> Result<(), FsError> {
-        let (parent, leaf) = rel.split_parent_leaf();
-        let parent_dir = match parent {
-            Some(parent_rel) => {
-                self.dir.create_dir_all(parent_rel)?;
-                self.dir.open_dir(parent_rel)?
-            }
-            None => self.dir.try_clone()?,
-        };
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_name = format!(".viz-tmp-{pid}-{seq}");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        apply_nonblock(&mut options, true);
-        if private {
-            apply_mode(&mut options, 0o600);
-        }
-        let mut file = parent_dir.open_with(&tmp_name, &options)?;
-        let write_result = (|| -> io::Result<()> {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(file);
-        if let Err(error) = write_result {
-            let _ = parent_dir.remove_file(&tmp_name);
-            return Err(error.into());
-        }
-        if let Err(error) = parent_dir.rename(&tmp_name, &parent_dir, leaf) {
-            let _ = parent_dir.remove_file(&tmp_name);
-            return Err(error.into());
-        }
         Ok(())
     }
 
@@ -321,17 +282,6 @@ impl fmt::Debug for RegularFile {
             .field("size", &self.size)
             .finish_non_exhaustive()
     }
-}
-
-/// Result of a bounded byte read from a [`RegularFile`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoundedRead {
-    /// Bytes read, at most the caller's byte limit.
-    pub bytes: Vec<u8>,
-    /// Whether additional bytes remained after the limit.
-    pub truncated: bool,
-    /// File length reported by `fstat` at open time.
-    pub size: u64,
 }
 
 /// Parameters for [`RegularFile::read_line_window`].
@@ -386,30 +336,6 @@ impl RegularFile {
         self.size == 0
     }
 
-    /// Reads up to `limit` bytes, reporting truncation without failing on
-    /// oversized files.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FsError::Io`] on read failure.
-    pub fn read_bounded(self, limit: usize) -> Result<BoundedRead, FsError> {
-        let cap = usize::try_from(self.size)
-            .unwrap_or(limit)
-            .min(limit.saturating_add(1));
-        let mut bytes = Vec::with_capacity(cap);
-        let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-        self.file.take(take_limit).read_to_end(&mut bytes)?;
-        let truncated = bytes.len() > limit;
-        if truncated {
-            bytes.truncate(limit);
-        }
-        Ok(BoundedRead {
-            bytes,
-            truncated,
-            size: self.size,
-        })
-    }
-
     /// Reads at most `len` bytes starting at `offset`, returning `(bytes,
     /// total_size)`.
     ///
@@ -449,17 +375,6 @@ impl RegularFile {
             return Err(FsError::TooLarge { limit });
         }
         Ok(bytes)
-    }
-
-    /// Truncates this verified regular file to zero length and writes `bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FsError::Io`] if truncating or writing fails.
-    pub fn write_all_truncated(mut self, bytes: &[u8]) -> Result<(), FsError> {
-        self.file.set_len(0)?;
-        self.file.write_all(bytes)?;
-        Ok(())
     }
 
     /// Reads a 1-based line window, bounding the response bytes and stopping
@@ -535,7 +450,7 @@ impl RegularFile {
 /// character when `truncated` is `true` while still rejecting invalid UTF-8
 /// elsewhere.
 #[must_use]
-pub fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
+fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
     match std::str::from_utf8(bytes) {
         Ok(valid) => Some(valid.to_owned()),
         Err(error) if truncated && error.error_len().is_none() => {

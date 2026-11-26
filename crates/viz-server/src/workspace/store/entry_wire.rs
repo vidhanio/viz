@@ -12,7 +12,7 @@ use viz_protocol::{
 
 use super::{
     super::{Workspace, sql::row},
-    entry_payload, tool_storage,
+    entry_payload,
 };
 use crate::error::Error;
 
@@ -309,12 +309,7 @@ pub(in crate::workspace) async fn read_entry_chunk(
             let (chunk, total_size) = if let Some(blob) = stored.opt_str(1)? {
                 entry_payload::read_range(db, &blob, offset, len)?
             } else {
-                let inline = stored.str(2)?;
-                let bytes = if tool_storage::may_need_normalization(inline.as_bytes()) {
-                    serde_json::to_vec(&tool_storage::decode(&inline)?)?
-                } else {
-                    inline.into_bytes()
-                };
+                let bytes = stored.str(2)?.into_bytes();
                 let total = bytes.len() as u64;
                 let from = usize::try_from(offset)
                     .unwrap_or(usize::MAX)

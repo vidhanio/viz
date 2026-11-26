@@ -15,7 +15,7 @@ use std::{
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot};
-use viz_acp::{ClientEvents, ClientRequest, LocalIo, PermissionPolicy, TerminalAccess};
+use viz_acp::{ClientEvents, ClientRequest, TerminalAccess};
 use viz_core::{
     lifecycle,
     requests::{self, Admission, Asker, Command},
@@ -85,23 +85,13 @@ impl Workspace {
             while requests.next().await.is_some() {}
         });
         ClientEvents {
-            permissions: PermissionPolicy::Ask,
             requests: Some(sender),
-            local_io: LocalIo {
-                terminals: TerminalAccess::Local,
-                ..LocalIo::default()
-            },
-            ..ClientEvents::default()
+            terminals: TerminalAccess::Local,
         }
     }
 
     async fn serve(&self, thread: ThreadId, request: ClientRequest) {
-        let ClientRequest::Interaction {
-            body, mut reply, ..
-        } = request
-        else {
-            return;
-        };
+        let ClientRequest { body, mut reply } = request;
         let admitted = match self.admit(thread, body).await {
             Ok(admitted) => admitted,
             Err(error) => {

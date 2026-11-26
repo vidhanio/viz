@@ -423,11 +423,3 @@ pub struct Review {
     pub authorization: Option<String>,
     pub rationale: Option<String>,
 }
-
-impl ToolCall {
-    /// Whether this is a review with nothing to tell: pending or approved.
-    #[must_use]
-    pub fn is_routine_review(&self) -> bool {
-        self.review.is_some() && self.status != ToolCallStatus::Failed
-    }
-}

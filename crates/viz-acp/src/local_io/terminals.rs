@@ -13,14 +13,11 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     process::Child,
-    sync::{mpsc, watch},
+    sync::watch,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    ClientEvent,
-    schema::{SessionId, TerminalExitStatus, TerminalId, TerminalOutputResponse},
-};
+use crate::schema::{SessionId, TerminalExitStatus, TerminalId, TerminalOutputResponse};
 
 const TERMINAL_HISTORY: usize = 16;
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
@@ -40,7 +37,6 @@ impl Drop for Terminal {
 
 pub(super) struct TerminalHistory {
     pub(super) recent: Mutex<VecDeque<(SessionId, TerminalId, TerminalOutputResponse)>>,
-    pub(super) events: Option<mpsc::UnboundedSender<ClientEvent>>,
 }
 
 pub(super) struct Completion {
@@ -56,17 +52,9 @@ impl Completion {
             .recent
             .lock()
             .expect("ACP terminal history lock poisoned");
-        recent.push_back((self.session.clone(), self.id.clone(), output.clone()));
+        recent.push_back((self.session, self.id, output));
         if recent.len() > TERMINAL_HISTORY {
             recent.pop_front();
-        }
-        drop(recent);
-        if let Some(events) = &self.history.events {
-            let _ = events.send(ClientEvent::Terminal {
-                session: self.session,
-                terminal: self.id,
-                output: Box::new(output),
-            });
         }
     }
 }

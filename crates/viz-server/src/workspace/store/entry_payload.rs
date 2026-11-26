@@ -4,15 +4,15 @@
 //! unreferenced files after interrupted writes, replacement, or deletion.
 
 use viz_fs::Root;
-use viz_protocol::{EntryData, EntryId, limits};
+use viz_protocol::{EntryData, limits};
 
 use super::{
     super::{
         blobs::{blob_rel_path, sha256_hex},
-        sql::{Conn, Database, exec, rows},
+        sql::{Conn, exec},
     },
     entry_wire::{bound_tool_content, shorten},
-    now, tool_storage,
+    from_json, now,
 };
 use crate::error::Error;
 
@@ -73,7 +73,7 @@ pub(super) fn read_range(
     len: usize,
 ) -> Result<(Vec<u8>, u64), Error> {
     root(db)?
-        .open_regular_nofollow(&blob_rel_path(blob)?, false)
+        .open_regular_nofollow(&blob_rel_path(blob)?)
         .and_then(|file| file.read_range(offset, len))
         .map_err(|error| Error::unavailable(format!("reading entry payload: {error}")))
 }
@@ -87,48 +87,12 @@ pub(super) fn decode(
     match (blob, bytes) {
         (Some(blob), Some(bytes)) => {
             let body = root(db)?
-                .open_regular_nofollow(&blob_rel_path(&blob)?, false)
+                .open_regular_nofollow(&blob_rel_path(&blob)?)
                 .and_then(|file| file.read_exact_bounded(bytes))
                 .map_err(|error| Error::unavailable(format!("reading entry payload: {error}")))?;
             serde_json::from_slice(&body).map_err(Error::corrupt)
         }
-        (None, None) => tool_storage::decode(inline),
+        (None, None) => from_json(inline),
         _ => Err(Error::corrupt("incomplete transcript payload reference")),
-    }
-}
-
-/// Moves already-stored oversized entries in bounded transactions before the
-/// workspace starts serving. Committed rows disappear from the partial index,
-/// so an interrupted conversion resumes with the next unprocessed entries.
-pub(in crate::workspace) async fn move_large_entries(db: &Database) -> Result<(), Error> {
-    debug_assert_eq!(limits::ENTRY_WIRE_BUDGET, 65536);
-    loop {
-        let moved = db
-            .write_tx(|tx| {
-                let pending = rows(
-                    tx,
-                    "SELECT id, data FROM entries
-                     WHERE payload_blob IS NULL AND length(CAST(data AS BLOB)) > 65536
-                     ORDER BY seq LIMIT 4",
-                    [],
-                )?;
-                let count = pending.len();
-                for mut row in pending {
-                    let id: EntryId = row.id(0)?;
-                    let data = row.str(1)?;
-                    let normalized = tool_storage::decode(&data)?;
-                    let payload = Payload::store(tx, &normalized)?;
-                    exec(
-                        tx,
-                        "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4 WHERE id = ?1",
-                        [id.into(), payload.data.into(), payload.blob.into(), payload.bytes.into()],
-                    )?;
-                }
-                Ok(count)
-            })
-            .await?;
-        if moved == 0 {
-            return Ok(());
-        }
     }
 }

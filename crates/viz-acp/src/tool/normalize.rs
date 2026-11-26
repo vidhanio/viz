@@ -472,16 +472,6 @@ fn json_text(value: Value) -> Option<String> {
     }
 }
 
-/// Derives the current tool shape from a historical stored record before
-/// projection.
-pub fn normalize_stored_tool(call: &mut ToolCall) {
-    for target in &mut call.locations {
-        target.location = location(target.location.line, target.location.end_line);
-    }
-    normalize_input(call);
-    normalize_output(call);
-}
-
 /// Readable text from ACP `rawOutput`, whose shape is runner-specific: a
 /// string, text content blocks, a known text field, or `stdout`/`stderr`;
 /// `None` for anything else.

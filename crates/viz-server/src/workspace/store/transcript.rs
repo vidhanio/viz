@@ -7,7 +7,7 @@ use super::{
     super::sql::{Conn, Row, exec, row, rows},
     entry_payload::{self, Payload},
     entry_wire::{preview, serialized_len},
-    require, tool_storage,
+    from_json, require,
 };
 use crate::{
     acp::Output,
@@ -547,7 +547,7 @@ fn decode_raw_entry(db: &Conn, mut row: Row) -> Result<Entry, Error> {
 
 fn decode_sized_entry(mut row: Row) -> Result<(Entry, u64), Error> {
     let id = row.id(0)?;
-    let data = tool_storage::decode(&row.str(1)?)?;
+    let data = from_json(&row.str(1)?)?;
     let stored_bytes = row.u64(2)?;
     Ok((
         Entry {

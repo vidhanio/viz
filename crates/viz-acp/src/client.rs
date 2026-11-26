@@ -1,8 +1,8 @@
-//! Public ACP client handle and initialization handshake.
+//! ACP client handle and initialization handshake.
 
 use std::{fmt, future::Future, path::Path, sync::Arc};
 
-use agent_client_protocol::{JsonRpcNotification, JsonRpcRequest, schema::ProtocolVersion};
+use agent_client_protocol::{JsonRpcRequest, schema::ProtocolVersion};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +15,7 @@ use crate::{
     local_io::Host,
     mcp::McpEndpoint,
     process::{self, PROCESSES},
-    schema::{CancelNotification, Implementation, InitializeRequest, InitializeResponse},
+    schema::{CancelNotification, Implementation, InitializeRequest},
 };
 
 /// Cancelled when the client drops: closes the harness's stdin.
@@ -30,10 +30,9 @@ impl Drop for Shutdown {
 /// A running, initialized ACP harness. Dropping it shuts the process down.
 pub struct Client {
     connection: Arc<Connection>,
-    hello: InitializeResponse,
     capabilities: Capabilities,
     label: String,
-    accepts_client_requests: bool,
+    has_mcp_endpoint: bool,
     _shutdown: Shutdown,
 }
 
@@ -73,7 +72,7 @@ impl Client {
         endpoint: Option<McpEndpoint>,
     ) -> Result<Self> {
         let label = config.command.clone();
-        let host = Host::new(events.local_io.clone(), cwd, events.events.clone()).await?;
+        let host = Host::new(events.terminals, cwd).await?;
         let process::Harness {
             child,
             pgid,
@@ -83,8 +82,7 @@ impl Client {
         } = process::spawn(config, cwd)?;
         let (outgoing, lines) = mpsc::unbounded_channel();
         let capabilities = events.capabilities();
-        let accepts_client_requests = events.requests.is_some() || endpoint.is_some();
-        let notifications = events.events.clone();
+        let has_mcp_endpoint = endpoint.is_some();
         let connection = Arc::new(Connection::new(
             outgoing,
             interaction::Incoming::new(events, host, endpoint),
@@ -101,7 +99,6 @@ impl Client {
             stdout,
             Arc::clone(&connection),
             updates,
-            notifications,
             shutdown.0.clone(),
         ));
         PROCESSES.spawn(process::supervise(
@@ -127,34 +124,17 @@ impl Client {
         let capabilities = Capabilities::from(&hello);
         Ok(Self {
             connection,
-            hello,
             capabilities,
             label,
-            accepts_client_requests,
+            has_mcp_endpoint,
             _shutdown: shutdown,
         })
-    }
-
-    /// The negotiated capabilities and agent identity.
-    #[must_use]
-    pub const fn initialize_response(&self) -> &InitializeResponse {
-        &self.hello
     }
 
     /// Capability decisions for optional methods and content.
     #[must_use]
     pub const fn capabilities(&self) -> &Capabilities {
         &self.capabilities
-    }
-
-    /// Clones a handle for native steering during a bound session's active
-    /// turn.
-    #[must_use]
-    pub fn steering(&self) -> crate::Steering {
-        crate::Steering {
-            connection: Arc::clone(&self.connection),
-            capabilities: self.capabilities.clone(),
-        }
     }
 
     /// The harness command, for messages.
@@ -207,12 +187,8 @@ impl Client {
         self.connection.incoming.host.tool_output(session, terminal)
     }
 
-    pub(super) const fn accepts_client_requests(&self) -> bool {
-        self.accepts_client_requests
-    }
-
-    pub(super) fn notify(&self, notification: &impl JsonRpcNotification) -> Result<()> {
-        self.connection.notify(notification)
+    pub(super) const fn has_mcp_endpoint(&self) -> bool {
+        self.has_mcp_endpoint
     }
 
     /// Cancels the active turn and pending permission requests for that

@@ -198,7 +198,7 @@ impl BlobStore {
         let root_path = self.root.clone();
         tokio::task::spawn_blocking(move || {
             let root = Root::open(&root_path)?;
-            let file = root.open_regular_nofollow(&rel, false)?;
+            let file = root.open_regular_nofollow(&rel)?;
             file.read_range(offset, len)
         })
         .await
@@ -218,7 +218,7 @@ impl BlobStore {
         let root_path = self.root.clone();
         tokio::task::spawn_blocking(move || {
             let root = Root::open(&root_path)?;
-            let file = root.open_regular_nofollow(&rel, false)?;
+            let file = root.open_regular_nofollow(&rel)?;
             file.read_exact_bounded(max_bytes)
         })
         .await
