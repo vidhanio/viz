@@ -1,14 +1,14 @@
 //! Thread row metadata.
 
 use rune::{El, icon, row, text};
-use viz_client::protocol::{GitHubPull, Project, ThreadStatus, ThreadSummary};
+use viz_client::protocol::{Project, ThreadStatus, ThreadSummary};
 
 use crate::{
-    theme::{ICON_MD, ICON_SMALL, S2, S4, S6, Theme},
+    theme::{ICON_MD, ICON_SMALL, S4, S6, Theme},
     ui,
 };
 
-/// Branch, pull request and harness metadata.
+/// Branch and harness metadata.
 pub(super) fn metadata_row(
     thread: &ThreadSummary,
     project: Option<&Project>,
@@ -41,9 +41,6 @@ pub(super) fn metadata_row(
                 .min_w(0.0),
         );
     }
-    if let Some(pr) = &thread.pull_request {
-        left = left.child(pr_badge(pr, t));
-    }
     let mut right = row().gap(S4).center_y();
     if thread.status == ThreadStatus::Failed {
         right = right.child(
@@ -67,18 +64,4 @@ pub(super) fn metadata_row(
         .center_y()
         .child(left)
         .child(right)
-}
-
-fn pr_badge(pr: &GitHubPull, t: &Theme) -> El {
-    let (glyph, tone, _) = ui::pr_state(pr);
-    let color = tone.color(t);
-    row()
-        .gap(S2)
-        .center_y()
-        .child(icon(glyph, 11.0).color(color))
-        .child(
-            text(format!("#{}", pr.number))
-                .font(t.mono_micro)
-                .color(color),
-        )
 }

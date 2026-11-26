@@ -175,8 +175,6 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
             body,
         },
         ServerEffect::SearchFiles { .. }
-        | ServerEffect::SearchGitHub { .. }
-        | ServerEffect::ReadProjectIcon { .. }
         | ServerEffect::LoadCheckouts(_)
         | ServerEffect::HarnessOptions { .. }
         | ServerEffect::Harnesses

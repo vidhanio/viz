@@ -5,9 +5,9 @@
 
 use rune::TextEdit;
 use viz_client::protocol::{
-    Attention, GitHubPull, GitHubPullState, Harness, HarnessStatus, Lifecycle, Project,
-    ProjectIcon, ProjectId, ProjectSettings, SettledBy, Shelf, Standing, Task, TaskId, TaskStatus,
-    ThreadId, ThreadStatus, ThreadSummary, ThreadWorktree, WorktreeTarget,
+    Attention, Harness, HarnessStatus, Lifecycle, Project, ProjectIcon, ProjectId, ProjectSettings,
+    SettledBy, Shelf, Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary,
+    ThreadWorktree, WorktreeTarget,
 };
 
 use super::{
@@ -174,7 +174,6 @@ fn seed_triage_workspace(m: &mut Model) {
 
     let mut threads = vec![
         ThreadSummary {
-            pull_request: Some(sample_pr(214, GitHubPullState::Open, false)),
             worktree: Some(sample_wt("viz-sidebar", "feat/triage-sidebar")),
             model: Some("Claude Opus 4.7".into()),
             thinking: Some("high".into()),
@@ -205,7 +204,6 @@ fn seed_triage_workspace(m: &mut Model) {
             )
         },
         ThreadSummary {
-            pull_request: Some(sample_pr(218, GitHubPullState::Open, true)),
             worktree: Some(sample_wt("viz-migration", "viz/migration-0014")),
             model: Some("Claude Sonnet 4.6".into()),
             thinking: Some("high".into()),
@@ -248,7 +246,6 @@ fn seed_triage_workspace(m: &mut Model) {
             )
         },
         ThreadSummary {
-            pull_request: Some(sample_pr(209, GitHubPullState::Open, false)),
             worktree: Some(sample_wt("viz-trim", "viz/trim-export-whitespace")),
             model: Some("Claude Opus 4.7".into()),
             thinking: Some("high".into()),
@@ -287,7 +284,6 @@ fn seed_triage_workspace(m: &mut Model) {
             )
         },
         ThreadSummary {
-            pull_request: Some(sample_pr(198, GitHubPullState::Merged, false)),
             lifecycle: Lifecycle {
                 unread: true,
                 ..Lifecycle::default()
@@ -302,7 +298,6 @@ fn seed_triage_workspace(m: &mut Model) {
             )
         },
         ThreadSummary {
-            pull_request: Some(sample_pr(191, GitHubPullState::Closed, false)),
             status: ThreadStatus::Failed,
             lifecycle: Lifecycle {
                 unread: true,
@@ -421,7 +416,6 @@ fn base_thread(
         parent: None,
         parent_environment: None,
         project: project.map(str::to_owned),
-        pull_request: None,
         worktree: None,
         harness: harness.into(),
         harness_name: harness_name.into(),
@@ -457,30 +451,5 @@ fn sample_task(id: u128, parent: u64, thread: u64, status: TaskStatus, title: &s
         title: title.into(),
         result: (status == TaskStatus::Completed).then(|| "Completed cleanly.".into()),
         error: None,
-    }
-}
-
-fn sample_pr(number: u64, state: GitHubPullState, draft: bool) -> GitHubPull {
-    let title = match number {
-        214 => "Unified triage sidebar layout",
-        218 => "Add thread lifecycle migration 0014",
-        209 => "Trim trailing export whitespace",
-        198 => "Audit CLI error message formatting",
-        _ => "Update reference documentation links",
-    };
-    GitHubPull {
-        number,
-        title: title.into(),
-        url: format!("https://github.com/viz/workbench/pull/{number}"),
-        state,
-        draft,
-        head: "feat/branch".into(),
-        head_commit: "deadbeef".into(),
-        base: "main".into(),
-        additions: 120,
-        deletions: 34,
-        mergeable: "MERGEABLE".into(),
-        checks: Some("SUCCESS".into()),
-        review: None,
     }
 }

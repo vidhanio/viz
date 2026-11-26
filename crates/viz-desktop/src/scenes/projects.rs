@@ -2,7 +2,7 @@
 
 use viz_client::protocol::{
     CloneId, ClonePhase, CloneState, CloneStatus, FolderEntries, FolderEntry, FolderIssue,
-    GitHubRepository, HarnessSession, HarnessSessions, ThreadId,
+    HarnessSession, HarnessSessions, ThreadId,
 };
 
 use crate::{
@@ -64,24 +64,6 @@ pub(super) fn new_folder(s: &mut Desktop) {
         .stack
         .push(ProjectPage::new(ProjectView::NewFolder, "prototype".into()));
     s.sync_widgets_from_model();
-}
-
-pub(super) fn repositories(s: &mut Desktop) {
-    let repositories = ["platform", "prototypes", "workbench"].map(|name| GitHubRepository {
-        name: name.into(),
-        full_name: format!("studio/{name}"),
-        default_branch: "main".into(),
-        clone_url: format!("https://github.com/studio/{name}.git"),
-        ssh_url: String::new(),
-        avatar_url: String::new(),
-        private: name == "workbench",
-    });
-    preview(
-        s,
-        ProjectView::Repositories,
-        "studio",
-        Some(ProjectReply::Repositories(repositories.into())),
-    );
 }
 
 pub(super) fn cloning(s: &mut Desktop) {

@@ -3,7 +3,6 @@
 
 use rune::Color;
 
-use super::Tone;
 use crate::theme::Theme;
 
 /// What an inline pill points at, for picking its [`EntityInk`].
@@ -59,7 +58,6 @@ pub struct EntityPalette {
     pub text_secondary: Color,
     /// Skill pill ink.
     pub steer: Color,
-    tones: [Color; 5],
 }
 
 impl EntityPalette {
@@ -80,13 +78,6 @@ impl EntityPalette {
             text: t.text,
             text_secondary: t.text_secondary,
             steer: t.steer,
-            tones: [
-                Tone::Neutral.color(t),
-                Tone::Success.color(t),
-                Tone::Danger.color(t),
-                Tone::Warning.color(t),
-                Tone::Merged.color(t),
-            ],
         }
     }
 
@@ -98,16 +89,5 @@ impl EntityPalette {
             EntityKind::Project => self.project,
             EntityKind::Neutral => self.neutral,
         }
-    }
-
-    /// A [`Tone`]'s ink, for status-tinted pills such as GitHub items.
-    pub const fn tone(&self, tone: Tone) -> Color {
-        self.tones[match tone {
-            Tone::Neutral => 0,
-            Tone::Success => 1,
-            Tone::Danger => 2,
-            Tone::Warning => 3,
-            Tone::Merged => 4,
-        }]
     }
 }

@@ -1887,22 +1887,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -2017,42 +2001,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "ThreadId": {
@@ -3822,7 +3770,7 @@
             }
           },
           "ProjectIcon": {
-            "description": "Icon selection advertised in project summaries. Image bytes are read\nseparately.",
+            "description": "Icon selection advertised in project summaries.",
             "oneOf": [
               {
                 "type": "object",
@@ -3830,18 +3778,6 @@
                   "kind": {
                     "type": "string",
                     "const": "automatic"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "ownerAvatar"
                   }
                 },
                 "required": [
@@ -3883,33 +3819,8 @@
                   "kind",
                   "emoji"
                 ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "uploaded"
-                  },
-                  "mediaType": {
-                    "type": "string"
-                  },
-                  "blob": {
-                    "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "$ref": "#/$defs/BlobDigest"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "mediaType",
-                  "blob"
-                ]
               }
             ]
-          },
-          "BlobDigest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -4126,22 +4037,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -4256,42 +4151,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "TaskId": {
@@ -4420,17 +4279,6 @@
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ThreadWorktree"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "pullRequest": {
-                "description": "The most recently observed pull request for this checkout branch.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GitHubPull"
                   },
                   {
                     "type": "null"
@@ -4568,83 +4416,6 @@
               "path"
             ]
           },
-          "GitHubPull": {
-            "type": "object",
-            "properties": {
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "$ref": "#/$defs/GitHubPullState"
-              },
-              "draft": {
-                "type": "boolean"
-              },
-              "head": {
-                "type": "string"
-              },
-              "head_commit": {
-                "type": "string"
-              },
-              "base": {
-                "type": "string"
-              },
-              "additions": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "deletions": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "mergeable": {
-                "type": "string"
-              },
-              "checks": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "review": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "number",
-              "title",
-              "url",
-              "state",
-              "draft",
-              "head",
-              "head_commit",
-              "base",
-              "additions",
-              "deletions",
-              "mergeable"
-            ]
-          },
-          "GitHubPullState": {
-            "type": "string",
-            "enum": [
-              "open",
-              "closed",
-              "merged"
-            ]
-          },
           "ThreadStatus": {
             "description": "Availability of a thread.",
             "oneOf": [
@@ -4755,19 +4526,10 @@
           },
           "SettledBy": {
             "description": "What settled a thread.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "user",
-                  "inactivity"
-                ]
-              },
-              {
-                "description": "Its pull request was merged or closed.",
-                "type": "string",
-                "const": "pullRequest"
-              }
+            "type": "string",
+            "enum": [
+              "user",
+              "inactivity"
             ]
           },
           "AutoSettle": {
@@ -5240,19 +5002,10 @@
           },
           "SettledBy": {
             "description": "What settled a thread.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "user",
-                  "inactivity"
-                ]
-              },
-              {
-                "description": "Its pull request was merged or closed.",
-                "type": "string",
-                "const": "pullRequest"
-              }
+            "type": "string",
+            "enum": [
+              "user",
+              "inactivity"
             ]
           }
         }
@@ -5366,19 +5119,10 @@
           },
           "SettledBy": {
             "description": "What settled a thread.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "user",
-                  "inactivity"
-                ]
-              },
-              {
-                "description": "Its pull request was merged or closed.",
-                "type": "string",
-                "const": "pullRequest"
-              }
+            "type": "string",
+            "enum": [
+              "user",
+              "inactivity"
             ]
           },
           "AutoSettle": {
@@ -5715,7 +5459,7 @@
             }
           },
           "ProjectIcon": {
-            "description": "Icon selection advertised in project summaries. Image bytes are read\nseparately.",
+            "description": "Icon selection advertised in project summaries.",
             "oneOf": [
               {
                 "type": "object",
@@ -5723,18 +5467,6 @@
                   "kind": {
                     "type": "string",
                     "const": "automatic"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "ownerAvatar"
                   }
                 },
                 "required": [
@@ -5776,33 +5508,8 @@
                   "kind",
                   "emoji"
                 ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "uploaded"
-                  },
-                  "mediaType": {
-                    "type": "string"
-                  },
-                  "blob": {
-                    "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "$ref": "#/$defs/BlobDigest"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "mediaType",
-                  "blob"
-                ]
               }
             ]
-          },
-          "BlobDigest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -6245,22 +5952,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -6375,42 +6066,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "TaskId": {
@@ -6788,22 +6443,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -6918,42 +6557,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "TaskId": {
@@ -7181,7 +6784,7 @@
             }
           },
           "ProjectIcon": {
-            "description": "Icon selection advertised in project summaries. Image bytes are read\nseparately.",
+            "description": "Icon selection advertised in project summaries.",
             "oneOf": [
               {
                 "type": "object",
@@ -7189,18 +6792,6 @@
                   "kind": {
                     "type": "string",
                     "const": "automatic"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "ownerAvatar"
                   }
                 },
                 "required": [
@@ -7242,33 +6833,8 @@
                   "kind",
                   "emoji"
                 ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "uploaded"
-                  },
-                  "mediaType": {
-                    "type": "string"
-                  },
-                  "blob": {
-                    "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "$ref": "#/$defs/BlobDigest"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "mediaType",
-                  "blob"
-                ]
               }
             ]
-          },
-          "BlobDigest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -7465,18 +7031,6 @@
                 "properties": {
                   "kind": {
                     "type": "string",
-                    "const": "ownerAvatar"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
                     "const": "lucide"
                   },
                   "name": {
@@ -7507,33 +7061,8 @@
                   "kind",
                   "emoji"
                 ]
-              },
-              {
-                "description": "Content-addressed image blob staged via the content WebSocket.",
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "uploaded"
-                  },
-                  "mediaType": {
-                    "type": "string"
-                  },
-                  "blob": {
-                    "$ref": "#/$defs/BlobDigest"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "mediaType",
-                  "blob"
-                ]
               }
             ]
-          },
-          "BlobDigest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
           },
           "Nullable_int64": {
             "type": [
@@ -7822,69 +7351,37 @@
               "null"
             ]
           },
-          "commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "upstream": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "ahead": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "behind": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "staged": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "unstaged": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "untracked": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "conflicted": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "stats": {
-            "$ref": "#/$defs/GitLineStats"
-          },
-          "operation": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "changes": {
+            "$ref": "#/$defs/GitChanges"
           }
         },
         "required": [
           "checkout",
-          "ahead",
-          "behind",
-          "staged",
-          "unstaged",
-          "untracked",
-          "conflicted",
-          "stats"
+          "changes"
         ],
         "$defs": {
+          "GitChanges": {
+            "type": "object",
+            "properties": {
+              "stats": {
+                "$ref": "#/$defs/GitLineStats"
+              },
+              "incomplete": {
+                "type": "boolean"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/GitChangesFile"
+                }
+              }
+            },
+            "required": [
+              "stats",
+              "incomplete",
+              "files"
+            ]
+          },
           "GitLineStats": {
             "type": "object",
             "properties": {
@@ -7903,348 +7400,106 @@
               "added",
               "removed"
             ]
-          }
-        }
-      }
-    },
-    "git.action": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitActionRequest",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
           },
-          "action": {
-            "$ref": "#/$defs/GitAction"
-          }
-        },
-        "required": [
-          "thread",
-          "action"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "GitAction": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "create_branch"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "start": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name",
-                  "start"
+          "GitChangesFile": {
+            "type": "object",
+            "properties": {
+              "old_path": {
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "switch_branch"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
+              "new_path": {
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "commit"
-                  },
-                  "paths": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "message": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "paths",
-                  "message"
-                ]
+              "kind": {
+                "$ref": "#/$defs/GitFileKind"
               },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "push"
-                  },
-                  "remote": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "remote"
-                ]
+              "incomplete": {
+                "type": "boolean"
               },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "fetch"
+              "stats": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GitLineStats"
                   },
-                  "remote": {
-                    "type": "string"
+                  {
+                    "type": "null"
                   }
-                },
-                "required": [
-                  "kind",
-                  "remote"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "pull"
-                  }
-                },
-                "required": [
-                  "kind"
                 ]
               }
+            },
+            "required": [
+              "kind",
+              "incomplete"
             ]
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitActionResult",
-        "type": "object",
-        "properties": {
-          "commit": {
-            "description": "The new commit ID for a commit action.",
-            "type": [
-              "string",
-              "null"
+          },
+          "GitFileKind": {
+            "type": "string",
+            "enum": [
+              "added",
+              "deleted",
+              "modified",
+              "renamed",
+              "copied",
+              "type_changed",
+              "conflicted",
+              "untracked",
+              "other"
             ]
           }
         }
       }
     },
-    "git.restoreCheckpoint": {
+    "git.changes": {
       "scopes": [
         "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "RestoreCheckpoint",
-        "description": "Restore worktree files to how they were before the run a prompt started,\nonly if they still match the end of the thread's latest checkpointed run.",
+        "title": "GitChangesRequest",
         "type": "object",
         "properties": {
           "thread": {
             "$ref": "#/$defs/ThreadId"
-          },
-          "entry": {
-            "description": "The prompt entry whose run to rewind to the start of.",
-            "$ref": "#/$defs/EntryId"
           }
         },
         "required": [
-          "thread",
-          "entry"
+          "thread"
         ],
         "$defs": {
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "EntryId": {
-            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
-      }
-    },
-    "git.diff": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitDiffRequest",
+        "title": "GitChanges",
         "type": "object",
         "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "target": {
-            "$ref": "#/$defs/GitDiffTarget"
-          }
-        },
-        "required": [
-          "thread",
-          "target"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "GitDiffTarget": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "working"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "staged"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "base"
-                  },
-                  "revision": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "revision"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "commit"
-                  },
-                  "revision": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "revision"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "turn"
-                  },
-                  "run": {
-                    "$ref": "#/$defs/RunId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "run"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "thread"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              }
-            ]
-          },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitDiff",
-        "type": "object",
-        "properties": {
-          "revision": {
-            "type": "string"
-          },
           "stats": {
             "$ref": "#/$defs/GitLineStats"
           },
-          "truncated": {
+          "incomplete": {
             "type": "boolean"
           },
           "files": {
             "type": "array",
             "items": {
-              "$ref": "#/$defs/GitDiffFile"
+              "$ref": "#/$defs/GitChangesFile"
             }
           }
         },
         "required": [
-          "revision",
           "stats",
-          "truncated",
+          "incomplete",
           "files"
         ],
         "$defs": {
@@ -8267,7 +7522,7 @@
               "removed"
             ]
           },
-          "GitDiffFile": {
+          "GitChangesFile": {
             "type": "object",
             "properties": {
               "old_path": {
@@ -8285,10 +7540,7 @@
               "kind": {
                 "$ref": "#/$defs/GitFileKind"
               },
-              "binary": {
-                "type": "boolean"
-              },
-              "truncated": {
+              "incomplete": {
                 "type": "boolean"
               },
               "stats": {
@@ -8300,19 +7552,11 @@
                     "type": "null"
                   }
                 ]
-              },
-              "hunks": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/GitHunk"
-                }
               }
             },
             "required": [
               "kind",
-              "binary",
-              "truncated",
-              "hunks"
+              "incomplete"
             ]
           },
           "GitFileKind": {
@@ -8327,81 +7571,6 @@
               "conflicted",
               "untracked",
               "other"
-            ]
-          },
-          "GitHunk": {
-            "type": "object",
-            "properties": {
-              "old_start": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              },
-              "old_lines": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              },
-              "new_start": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              },
-              "new_lines": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              },
-              "header": {
-                "type": "string"
-              },
-              "lines": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/GitDiffLine"
-                }
-              }
-            },
-            "required": [
-              "old_start",
-              "old_lines",
-              "new_start",
-              "new_lines",
-              "header",
-              "lines"
-            ]
-          },
-          "GitDiffLine": {
-            "type": "object",
-            "properties": {
-              "origin": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 1
-              },
-              "old_line": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "uint32",
-                "minimum": 0
-              },
-              "new_line": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "uint32",
-                "minimum": 0
-              },
-              "content": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "origin",
-              "content"
             ]
           }
         }
@@ -8446,69 +7615,37 @@
               "null"
             ]
           },
-          "commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "upstream": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "ahead": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "behind": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "staged": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "unstaged": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "untracked": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "conflicted": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "stats": {
-            "$ref": "#/$defs/GitLineStats"
-          },
-          "operation": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "changes": {
+            "$ref": "#/$defs/GitChanges"
           }
         },
         "required": [
           "checkout",
-          "ahead",
-          "behind",
-          "staged",
-          "unstaged",
-          "untracked",
-          "conflicted",
-          "stats"
+          "changes"
         ],
         "$defs": {
+          "GitChanges": {
+            "type": "object",
+            "properties": {
+              "stats": {
+                "$ref": "#/$defs/GitLineStats"
+              },
+              "incomplete": {
+                "type": "boolean"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/GitChangesFile"
+                }
+              }
+            },
+            "required": [
+              "stats",
+              "incomplete",
+              "files"
+            ]
+          },
           "GitLineStats": {
             "type": "object",
             "properties": {
@@ -8526,6 +7663,57 @@
             "required": [
               "added",
               "removed"
+            ]
+          },
+          "GitChangesFile": {
+            "type": "object",
+            "properties": {
+              "old_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "new_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/GitFileKind"
+              },
+              "incomplete": {
+                "type": "boolean"
+              },
+              "stats": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GitLineStats"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "incomplete"
+            ]
+          },
+          "GitFileKind": {
+            "type": "string",
+            "enum": [
+              "added",
+              "deleted",
+              "modified",
+              "renamed",
+              "copied",
+              "type_changed",
+              "conflicted",
+              "untracked",
+              "other"
             ]
           }
         }
@@ -8962,1021 +8150,6 @@
               "receiving",
               "resolving",
               "checkingOut"
-            ]
-          }
-        }
-      }
-    },
-    "github.auth": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubAuth",
-        "type": "object",
-        "properties": {
-          "host": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubAuthState",
-        "type": "string",
-        "enum": [
-          "ready",
-          "gh_missing",
-          "logged_out"
-        ]
-      }
-    },
-    "github.search": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubSearch",
-        "type": "object",
-        "properties": {
-          "project": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/$defs/GitHubItemKind"
-          },
-          "query": {
-            "type": "string"
-          },
-          "page": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
-          }
-        },
-        "required": [
-          "project",
-          "kind",
-          "query"
-        ],
-        "$defs": {
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
-            ]
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubSearchResult",
-        "type": "object",
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/GitHubItem"
-            }
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "$defs": {
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
-            ]
-          }
-        }
-      }
-    },
-    "github.checks": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubChecks",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "commit": {
-            "type": "string"
-          },
-          "page": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
-          }
-        },
-        "required": [
-          "thread",
-          "commit"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Array_of_GitHubCheck",
-        "type": "array",
-        "items": {
-          "$ref": "#/$defs/GitHubCheck"
-        },
-        "$defs": {
-          "GitHubCheck": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "name": {
-                "type": "string"
-              },
-              "status": {
-                "type": "string"
-              },
-              "conclusion": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "name",
-              "status"
-            ]
-          }
-        }
-      }
-    },
-    "github.reviews": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubPullPage",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "number": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "page": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
-          }
-        },
-        "required": [
-          "thread",
-          "number"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Array_of_GitHubReview",
-        "type": "array",
-        "items": {
-          "$ref": "#/$defs/GitHubReview"
-        },
-        "$defs": {
-          "GitHubReview": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "author": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "state": {
-                "type": "string"
-              },
-              "body": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "url": {
-                "type": "string"
-              },
-              "submitted_at": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "state",
-              "url"
-            ]
-          }
-        }
-      }
-    },
-    "github.createPull": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubCreatePull",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "base": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "title": {
-            "type": "string"
-          },
-          "body": {
-            "type": "string"
-          },
-          "draft": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "thread",
-          "title",
-          "body",
-          "draft"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubItem",
-        "type": "object",
-        "properties": {
-          "kind": {
-            "$ref": "#/$defs/GitHubItemKind"
-          },
-          "number": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "title": {
-            "type": "string"
-          },
-          "url": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "number",
-          "title",
-          "url",
-          "state"
-        ],
-        "$defs": {
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
-            ]
-          }
-        }
-      }
-    },
-    "github.launch": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubLaunch",
-        "type": "object",
-        "properties": {
-          "number": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "launch": {
-            "$ref": "#/$defs/LaunchThread"
-          }
-        },
-        "required": [
-          "number",
-          "launch"
-        ],
-        "$defs": {
-          "LaunchThread": {
-            "description": "`thread.launch` params.",
-            "type": "object",
-            "properties": {
-              "title": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "prompt": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Prompt"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "requestId": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/IdempotencyKey"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "project": {
-                "description": "Registered project directory, if specified.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "worktree": {
-                "description": "Checkout selection. Omit to use the workspace default.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorktreeTarget"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "harness": {
-                "description": "Configured runner. Omit to use the workspace or project default.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "model": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "thinking": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "access": {
-                "description": "Access override applied before the first input runs.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/AccessMode"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "options": {
-                "description": "Initial configuration by option id.",
-                "type": "object",
-                "additionalProperties": {
-                  "$ref": "#/$defs/OptionValue"
-                }
-              }
-            }
-          },
-          "Prompt": {
-            "description": "Markdown with inline links into an ordered list of typed targets.",
-            "type": "object",
-            "properties": {
-              "text": {
-                "type": "string"
-              },
-              "refs": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/PromptRef"
-                }
-              }
-            },
-            "required": [
-              "text",
-              "refs"
-            ]
-          },
-          "PromptRef": {
-            "description": "A target addressed by a `ref:N` link.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "file"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "directory": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "type",
-                  "path",
-                  "directory"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "attachment"
-                  },
-                  "id": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "mime": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "id",
-                  "name",
-                  "mime"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "link"
-                  },
-                  "uri": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "uri",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "thread"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "thread"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "task"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "task"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "skill"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "environment"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "description": "A model, optionally pinned to a harness and thinking level.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "model"
-                  },
-                  "harness": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "thinking": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "model"
-                ]
-              }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
-            ]
-          },
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "IdempotencyKey": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256
-          },
-          "WorktreeTarget": {
-            "description": "Where in a project's Git repository a thread runs.",
-            "oneOf": [
-              {
-                "description": "The project's own checkout.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "local"
-                  }
-                },
-                "required": [
-                  "mode"
-                ]
-              },
-              {
-                "description": "A new linked worktree on a new branch.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "new"
-                  },
-                  "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "branch": {
-                    "description": "New branch name; defaults to `viz/` and a slug of the thread title.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "mode"
-                ]
-              },
-              {
-                "description": "An existing linked worktree of the project's repository.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "existing"
-                  },
-                  "path": {
-                    "description": "Absolute path of the worktree root.",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "mode",
-                  "path"
-                ]
-              }
-            ]
-          },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
-            ]
-          },
-          "OptionValue": {
-            "description": "Config option value, stored as a string choice or a boolean.",
-            "anyOf": [
-              {
-                "description": "A named choice.",
-                "type": "string"
-              },
-              {
-                "description": "On or off.",
-                "type": "boolean"
-              }
-            ]
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Launched",
-        "description": "`thread.launch` result.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "description": "The new thread.",
-            "$ref": "#/$defs/ThreadId"
-          },
-          "run": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "thread"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      }
-    },
-    "github.repositories": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubRepositories",
-        "type": "object",
-        "properties": {
-          "host": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "query": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "page": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "uint32",
-            "minimum": 0
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitHubRepositoryList",
-        "type": "object",
-        "properties": {
-          "repositories": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/GitHubRepository"
-            }
-          }
-        },
-        "required": [
-          "repositories"
-        ],
-        "$defs": {
-          "GitHubRepository": {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string"
-              },
-              "fullName": {
-                "type": "string"
-              },
-              "defaultBranch": {
-                "type": "string"
-              },
-              "cloneUrl": {
-                "type": "string"
-              },
-              "sshUrl": {
-                "type": "string"
-              },
-              "avatarUrl": {
-                "type": "string"
-              },
-              "private": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "name",
-              "fullName",
-              "defaultBranch",
-              "cloneUrl",
-              "sshUrl",
-              "avatarUrl",
-              "private"
             ]
           }
         }
@@ -11533,22 +9706,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -11663,42 +9820,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "ThreadId": {
@@ -12200,22 +10321,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -12330,42 +10435,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "TaskId": {
@@ -12504,22 +10573,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -12634,42 +10687,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "TaskId": {
@@ -13299,22 +11316,6 @@
                 "properties": {
                   "type": {
                     "type": "string",
-                    "const": "git_hub"
-                  },
-                  "item": {
-                    "$ref": "#/$defs/GitHubItem"
-                  }
-                },
-                "required": [
-                  "type",
-                  "item"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
                     "const": "link"
                   },
                   "uri": {
@@ -13429,42 +11430,6 @@
                   "model"
                 ]
               }
-            ]
-          },
-          "GitHubItem": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/GitHubItemKind"
-              },
-              "number": {
-                "type": "integer",
-                "format": "uint64",
-                "minimum": 0
-              },
-              "title": {
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "number",
-              "title",
-              "url",
-              "state"
-            ]
-          },
-          "GitHubItemKind": {
-            "type": "string",
-            "enum": [
-              "issue",
-              "pull_request"
             ]
           },
           "ThreadId": {
@@ -16009,7 +13974,7 @@
             }
           },
           "ProjectIcon": {
-            "description": "Icon selection advertised in project summaries. Image bytes are read\nseparately.",
+            "description": "Icon selection advertised in project summaries.",
             "oneOf": [
               {
                 "type": "object",
@@ -16017,18 +13982,6 @@
                   "kind": {
                     "type": "string",
                     "const": "automatic"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "ownerAvatar"
                   }
                 },
                 "required": [
@@ -16070,33 +14023,8 @@
                   "kind",
                   "emoji"
                 ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "uploaded"
-                  },
-                  "mediaType": {
-                    "type": "string"
-                  },
-                  "blob": {
-                    "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                    "$ref": "#/$defs/BlobDigest"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "mediaType",
-                  "blob"
-                ]
               }
             ]
-          },
-          "BlobDigest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
@@ -16606,22 +14534,6 @@
             "properties": {
               "type": {
                 "type": "string",
-                "const": "git_hub"
-              },
-              "item": {
-                "$ref": "#/$defs/GitHubItem"
-              }
-            },
-            "required": [
-              "type",
-              "item"
-            ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
                 "const": "link"
               },
               "uri": {
@@ -16736,42 +14648,6 @@
               "model"
             ]
           }
-        ]
-      },
-      "GitHubItem": {
-        "type": "object",
-        "properties": {
-          "kind": {
-            "$ref": "#/$defs/GitHubItemKind"
-          },
-          "number": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "title": {
-            "type": "string"
-          },
-          "url": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "number",
-          "title",
-          "url",
-          "state"
-        ]
-      },
-      "GitHubItemKind": {
-        "type": "string",
-        "enum": [
-          "issue",
-          "pull_request"
         ]
       },
       "TaskId": {
@@ -18910,67 +16786,35 @@
               "null"
             ]
           },
-          "commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "upstream": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "ahead": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "behind": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "staged": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "unstaged": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "untracked": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "conflicted": {
-            "type": "integer",
-            "format": "uint",
-            "minimum": 0
-          },
-          "stats": {
-            "$ref": "#/$defs/GitLineStats"
-          },
-          "operation": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "changes": {
+            "$ref": "#/$defs/GitChanges"
           }
         },
         "required": [
           "checkout",
-          "ahead",
-          "behind",
-          "staged",
-          "unstaged",
-          "untracked",
-          "conflicted",
-          "stats"
+          "changes"
+        ]
+      },
+      "GitChanges": {
+        "type": "object",
+        "properties": {
+          "stats": {
+            "$ref": "#/$defs/GitLineStats"
+          },
+          "incomplete": {
+            "type": "boolean"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/GitChangesFile"
+            }
+          }
+        },
+        "required": [
+          "stats",
+          "incomplete",
+          "files"
         ]
       },
       "GitLineStats": {
@@ -18990,6 +16834,57 @@
         "required": [
           "added",
           "removed"
+        ]
+      },
+      "GitChangesFile": {
+        "type": "object",
+        "properties": {
+          "old_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/GitFileKind"
+          },
+          "incomplete": {
+            "type": "boolean"
+          },
+          "stats": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GitLineStats"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "incomplete"
+        ]
+      },
+      "GitFileKind": {
+        "type": "string",
+        "enum": [
+          "added",
+          "deleted",
+          "modified",
+          "renamed",
+          "copied",
+          "type_changed",
+          "conflicted",
+          "untracked",
+          "other"
         ]
       },
       "LiveDelta": {
@@ -19232,17 +17127,6 @@
               }
             ]
           },
-          "pullRequest": {
-            "description": "The most recently observed pull request for this checkout branch.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/GitHubPull"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "harness": {
             "description": "Configuration key of the ACP harness.",
             "type": "string"
@@ -19344,83 +17228,6 @@
           "thread"
         ]
       },
-      "GitHubPull": {
-        "type": "object",
-        "properties": {
-          "number": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "title": {
-            "type": "string"
-          },
-          "url": {
-            "type": "string"
-          },
-          "state": {
-            "$ref": "#/$defs/GitHubPullState"
-          },
-          "draft": {
-            "type": "boolean"
-          },
-          "head": {
-            "type": "string"
-          },
-          "head_commit": {
-            "type": "string"
-          },
-          "base": {
-            "type": "string"
-          },
-          "additions": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "deletions": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "mergeable": {
-            "type": "string"
-          },
-          "checks": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "review": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "number",
-          "title",
-          "url",
-          "state",
-          "draft",
-          "head",
-          "head_commit",
-          "base",
-          "additions",
-          "deletions",
-          "mergeable"
-        ]
-      },
-      "GitHubPullState": {
-        "type": "string",
-        "enum": [
-          "open",
-          "closed",
-          "merged"
-        ]
-      },
       "Lifecycle": {
         "description": "A thread's place in triage. Every change returns the lifecycle before it,\nwhich [`TriageAction::Restore`] puts back.",
         "type": "object",
@@ -19511,19 +17318,10 @@
       },
       "SettledBy": {
         "description": "What settled a thread.",
-        "oneOf": [
-          {
-            "type": "string",
-            "enum": [
-              "user",
-              "inactivity"
-            ]
-          },
-          {
-            "description": "Its pull request was merged or closed.",
-            "type": "string",
-            "const": "pullRequest"
-          }
+        "type": "string",
+        "enum": [
+          "user",
+          "inactivity"
         ]
       },
       "AutoSettle": {
@@ -19723,7 +17521,7 @@
         }
       },
       "ProjectIcon": {
-        "description": "Icon selection advertised in project summaries. Image bytes are read\nseparately.",
+        "description": "Icon selection advertised in project summaries.",
         "oneOf": [
           {
             "type": "object",
@@ -19731,18 +17529,6 @@
               "kind": {
                 "type": "string",
                 "const": "automatic"
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "const": "ownerAvatar"
               }
             },
             "required": [
@@ -19784,33 +17570,8 @@
               "kind",
               "emoji"
             ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "const": "uploaded"
-              },
-              "mediaType": {
-                "type": "string"
-              },
-              "blob": {
-                "description": "Lowercase SHA-256 hex digest stored in the workspace blob store.",
-                "$ref": "#/$defs/BlobDigest"
-              }
-            },
-            "required": [
-              "kind",
-              "mediaType",
-              "blob"
-            ]
           }
         ]
-      },
-      "BlobDigest": {
-        "type": "string",
-        "pattern": "^[0-9a-f]{64}$"
       },
       "DefaultCheckout": {
         "type": "string",
@@ -20130,16 +17891,8 @@
       "cancelled",
       "not_repository",
       "invalid",
-      "stale_checkpoint",
-      "checkpoint_obstruction",
-      "non_fast_forward",
       "authentication",
       "host_key",
-      "hook_rejected",
-      "nothing_to_commit",
-      "missing_upstream",
-      "missing_identity",
-      "branch_already_exists",
       "command",
       "unavailable"
     ]

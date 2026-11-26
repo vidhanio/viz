@@ -136,7 +136,7 @@ fn draft_label(thread: &NewThread, checkouts: Option<&Checkouts>) -> (String, &'
 
 /// The open thread's branch in the toolbar, for a Git project; its menu
 /// moves the thread between the project checkout and worktrees.
-pub fn thread(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
+pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
     let id = m.selection.selected?;
     let thread = m.summary(id)?;
@@ -196,6 +196,7 @@ pub fn thread(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     if open {
         menu = move_items(menu, s, id, project, worktree.map(|w| w.path.as_str()));
     }
+    super::branch_picker::mount(s, "thread-checkout-trigger", t, layer);
     Some(menu.build(&t.overlay, layer).min_w(0.0).shrink())
 }
 

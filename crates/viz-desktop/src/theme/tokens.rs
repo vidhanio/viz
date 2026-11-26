@@ -57,7 +57,7 @@ pub const RADIUS_SURFACE: f32 = S16;
 pub const RADIUS_PILL: f32 = 9999.0;
 
 /// Squircle corner radius (`25%` of `side`, rounded to whole points) for
-/// project monogram tiles and favicons.
+/// project monogram tiles.
 pub fn squircle_radius(side: f32) -> f32 {
     (side * 0.25).round()
 }

@@ -8,7 +8,6 @@
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<dir>`), owned by
 //!   `threads.cwd` or promoted `projects.path`.
-//! - Deleted-thread Git checkpoint refs queued in `checkpoint_releases`.
 //!
 //! Managed worktrees are removed only for explicit deletion intents recorded
 //! in `worktree_releases` and only while Git permits clean removal.
@@ -214,12 +213,9 @@ pub(super) async fn reconcile_startup(
 
 impl Workspace {
     /// Runs every convergent external-resource cleanup pass in one cycle:
-    /// deleted-thread checkpoint refs, unreferenced blobs, orphaned
+    /// unreferenced blobs, orphaned
     /// materialized attachment directories, and orphaned scratch directories.
     pub(super) async fn reconcile_periodic(&self) {
-        if let Err(error) = self.release_checkpoints().await {
-            tracing::warn!(%error, "releasing deleted thread checkpoints");
-        }
         if let Err(error) = self.release_worktrees().await {
             tracing::warn!(%error, "releasing deleted thread worktrees");
         }
@@ -250,8 +246,7 @@ impl Workspace {
                     "SELECT id FROM blobs
                      WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
                        AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
-                       AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
-                       AND NOT EXISTS (SELECT 1 FROM projects WHERE icon_blob = blobs.id OR json_extract(settings, '$.icon.blob') = blobs.id)",
+                       AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)",
                     [],
                 )?;
                 let mut deleted = 0;
@@ -318,7 +313,6 @@ impl Workspace {
                 .write({
                     let path = path.clone();
                     let reservations = Arc::clone(&self.reservations);
-                    let updates = Arc::clone(&self.updates);
                     let workers = Arc::clone(&self.workers);
                     move |conn| {
                         match Self::require_unused(conn, &path, None) {
@@ -335,12 +329,7 @@ impl Workspace {
                             }
                             Err(error) => return Err(error),
                         }
-                        Ok(Some(reservations.reserve(
-                            &updates,
-                            &workers,
-                            Path::new(&path),
-                            super::git::CheckoutAction::RemoveWorktree,
-                        )?))
+                        Ok(Some(reservations.reserve(&workers, Path::new(&path))?))
                     }
                 })
                 .await;

@@ -1,8 +1,7 @@
 //! View stack and server results for project workflows.
 
 use viz_client::protocol::{
-    CloneStatus, FolderEntries, GitHubRepository, HarnessSessions, Project, ProjectSettingsPatch,
-    ThreadId,
+    CloneStatus, FolderEntries, HarnessSessions, Project, ProjectSettingsPatch, ThreadId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +46,6 @@ pub enum ProjectView {
     NewFolder,
     NewProject(String),
     CloneUrl,
-    Repositories,
     Cloning,
     Projects,
     Settings(String),
@@ -80,7 +78,6 @@ impl ProjectView {
             Self::NewFolder => "New folder",
             Self::NewProject(_) => "New project",
             Self::CloneUrl => "Clone from Git URL",
-            Self::Repositories => "GitHub repositories",
             Self::Cloning => "Clone progress",
             Self::Projects => "Projects",
             Self::Settings(_) => "Project settings",
@@ -99,7 +96,7 @@ impl ProjectView {
             Self::Folders(_) => "Server directory path",
             Self::NewFolder => "Folder name",
             Self::NewProject(_) => "Project name",
-            Self::CloneUrl => "https://github.com/owner/repo.git",
+            Self::CloneUrl => "https://example.com/owner/repo.git",
             Self::Edit { field, .. } => field.label(),
             _ => "Filter…",
         }
@@ -109,7 +106,6 @@ impl ProjectView {
 #[derive(Debug, Clone)]
 pub enum ProjectReply {
     Folders(FolderEntries),
-    Repositories(Vec<GitHubRepository>),
     Sessions(HarnessSessions),
     Clone(CloneStatus),
     Directory(String),
@@ -121,7 +117,6 @@ pub enum ProjectReply {
         threads: Vec<ThreadId>,
     },
     Imported(ThreadId),
-    UploadCancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -177,7 +172,6 @@ pub enum ProjectAction {
     CancelClone,
     MoreSessions,
     Switch(String),
-    UploadIcon(String),
 }
 
 pub fn clone_destination(url: String) -> Option<ProjectAction> {

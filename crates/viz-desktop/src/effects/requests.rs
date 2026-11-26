@@ -4,7 +4,7 @@ use std::io;
 
 use sha2::{Digest, Sha256};
 use viz_client::{
-    ContentClient, Error, ProjectIconFetch, Result,
+    ContentClient, Error, Result,
     protocol::{
         EntryAnchor, HarnessOptions, LaunchThread, ListBranches, ListEntries, ListTasks,
         ListWorktrees, Patch, ProjectSettingsPatch, Prompt, PromptRef, RetitleThread,
@@ -201,32 +201,6 @@ impl Session<'_> {
                 ),
                 Err(error) => (None, Err(error)),
             }
-        });
-    }
-
-    pub(super) fn read_project_icon(&mut self, project: String, etag: Option<String>) {
-        let content = self.content.clone();
-        let environment = self.environment.to_string();
-        self.spawn_opt_msg(async move {
-            let Ok(reply) = content
-                .get_project_icon(&project, etag.as_deref(), 1024 * 1024)
-                .await
-            else {
-                return None;
-            };
-            let payload = match reply {
-                ProjectIconFetch::None => Some((None, None)),
-                ProjectIconFetch::Unchanged { .. } => None,
-                ProjectIconFetch::Image { etag, mime, bytes } => {
-                    Some((Some(etag), Some((mime, bytes))))
-                }
-            };
-            payload.map(|(etag, image)| ServerMsg::ProjectIconLoaded {
-                environment,
-                project,
-                etag,
-                image,
-            })
         });
     }
 

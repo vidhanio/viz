@@ -51,7 +51,6 @@ pub(crate) enum Change {
         rev: u64,
         change: EntityChange,
     },
-    GitActivity,
     Harnesses,
 }
 
@@ -153,10 +152,6 @@ impl Updates {
             .expect("thread views poisoned")
             .watches
             .contains_key(&thread)
-    }
-
-    pub(super) fn git_activity(&self) {
-        let _ = self.changes.send(Change::GitActivity);
     }
 }
 
@@ -265,7 +260,6 @@ impl Workspace {
                     [thread.into()],
                 )?;
                 let lease = Arc::clone(&workspace.updates).open_watch(thread);
-                workspace.pull_due.notify_one();
                 if cleared != 0 {
                     workspace.relist(thread);
                 }

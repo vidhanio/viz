@@ -1,6 +1,6 @@
 //! Flat base16 completion surface anchored above the composer card for `@`
 //! files, `^` models & thinking levels, `&` threads & tasks, `/` commands,
-//! `$` skills, and `#` GitHub items.
+//! and `$` skills.
 
 use rune::{Color, El, col, icon, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Placement};
@@ -11,9 +11,9 @@ use viz_client::protocol::{
 use crate::{
     app::Desktop,
     model::{
-        CompletionKind, GitHubEntry, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
-        ThreadMentionKind, matching_commands, matching_files, matching_github,
-        matching_models_counted, matching_skills, matching_threads_and_tasks,
+        CompletionKind, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry, ThreadMentionKind,
+        matching_commands, matching_files, matching_models_counted, matching_skills,
+        matching_threads_and_tasks,
     },
     theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme},
     ui,
@@ -151,24 +151,6 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                     rows,
                     "No skills found. Try / to browse commands.",
                 )
-            }
-            CompletionKind::PullRequest => {
-                let items = matching_github(m, &token.query);
-                let active = completion.highlighted.min(items.len().saturating_sub(1));
-                let empty = match &completion.github {
-                    None if m.project().is_some_and(|p| p.git) => {
-                        loading = true;
-                        "Searching pull requests & issues…"
-                    }
-                    Some(Err(_)) => "GitHub search unavailable.",
-                    _ => "No matching pull requests or issues.",
-                };
-                let rows = items
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, entry)| github_row(idx, entry, idx == active, t))
-                    .collect();
-                ("#", t.success, "GitHub", rows, empty)
             }
         };
 
@@ -685,39 +667,5 @@ fn skill_row(index: usize, entry: &SkillEntry, active: bool, t: &Theme) -> El {
                 .build(&t.k)
                 .a11y_hidden(),
         );
-    row_shell(index, active, body, t)
-}
-
-fn github_row(index: usize, entry: &GitHubEntry, active: bool, t: &Theme) -> El {
-    let item = &entry.item;
-    let (mark, tone) = ui::github_state(item.kind, &item.state);
-    let color = tone.color(t);
-    let badge = if entry.linked {
-        Badge::new("Linked").variant(BadgeVariant::Accent)
-    } else {
-        Badge::new(item.state.as_str()).variant(BadgeVariant::Subtle)
-    };
-    let body = row()
-        .w_full()
-        .min_w(0.0)
-        .grow(1.0)
-        .gap(S8)
-        .center_y()
-        .child(icon(mark, ICON_MD).color(color).a11y_hidden())
-        .child(
-            text(format!("#{}", item.number))
-                .font(t.mono_small)
-                .color(t.muted),
-        )
-        .child(
-            text(&item.title)
-                .font(t.ui_medium)
-                .color(t.text_strong)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(badge.build(&t.k).a11y_hidden());
     row_shell(index, active, body, t)
 }

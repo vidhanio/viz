@@ -10,16 +10,14 @@ use viz_fs::{FsError, LineWindowSpec, RelPath, Root, sniff_mime};
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, CancelClone, ConfigureThread, CreateFolder,
     CreateProject, DeleteDraft, DeleteThread, DraftList, Empty, FileBody, FileContent, FileList,
-    FileRoot, ForkThread, GitActionRequest, GitDiffRequest, GitHubAuth, GitHubChecks,
-    GitHubCreatePull, GitHubLaunch, GitHubPullPage, GitHubRepositories, GitHubSearch,
-    GitStatusRequest, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession,
-    InitRepository, LaunchThread, ListBranches, ListDrafts, ListEntries, ListHarnessSessions,
-    ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread, ProjectList,
-    ProjectResult, PromoteThread, ReadClone, ReadFile, ReadProject, ReadThreadState, RemoveProject,
-    RemoveQueuedInput, RemoveWorktree, RestoreCheckpoint, ResumeThread, RetitleThread, SaveDraft,
-    SearchFiles, SearchHits, SearchThreads, SendInput, SetProjectAccess, SetThreadAccess,
-    StartClone, StatBlob, SteerQueuedInput, StopThread, ThreadList, ThreadStateResult,
-    TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
+    FileRoot, ForkThread, GitChangesRequest, GitStatusRequest, HarnessList, HarnessOptions,
+    HarnessOptionsResult, ImportSession, InitRepository, LaunchThread, ListBranches, ListDrafts,
+    ListEntries, ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees,
+    MoveThread, ProjectList, ProjectResult, PromoteThread, ReadClone, ReadFile, ReadProject,
+    ReadThreadState, RemoveProject, RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread,
+    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, SetProjectAccess,
+    SetThreadAccess, StartClone, StatBlob, SteerQueuedInput, StopThread, ThreadList,
+    ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
 };
 
 use super::{Workspace, runs, store};
@@ -99,9 +97,9 @@ handlers! {
         CreateProject, |workspace, CreateProject { path, name }| {
             Ok(ProjectResult { project: workspace.create_project(&path, name).await? })
         }
-        UpdateProject, |workspace, ctx, UpdateProject { project, name, changes }| {
+        UpdateProject, |workspace, UpdateProject { project, name, changes }| {
             workspace
-                .update_project(&ctx.principal.key(), &project, name, changes.unwrap_or_default())
+                .update_project(&project, name, changes.unwrap_or_default())
                 .await?;
             Ok(Empty {})
         }
@@ -111,27 +109,13 @@ handlers! {
             let repo = workspace.git_repository(args.thread).await?;
             workspace.git_status(&repo).await
         }
-        GitActionRequest, |workspace, args| {
-            workspace.git_action(args).await
-        }
-        RestoreCheckpoint, |workspace, args| {
-            workspace.restore_checkpoint(args).await?;
-            Ok(Empty {})
-        }
-        GitDiffRequest, |workspace, args| {
-            workspace.git_diff(args).await
+        GitChangesRequest, |workspace, args| {
+            workspace.git_changes(args).await
         }
         InitRepository, |workspace, args| { workspace.init_repository(args).await }
         StartClone, |workspace, args| { workspace.start_clone(args).await }
         ReadClone, sync |workspace, ReadClone { id }| { workspace.clone_status(id) }
         CancelClone, sync |workspace, CancelClone { id }| { workspace.cancel_clone(id) }
-        GitHubAuth, |workspace, args| { workspace.github_auth(args).await }
-        GitHubSearch, |workspace, args| { workspace.github_search(args).await }
-        GitHubChecks, |workspace, args| { workspace.github_checks(args).await }
-        GitHubPullPage, |workspace, args| { workspace.github_reviews(args).await }
-        GitHubCreatePull, |workspace, args| { workspace.github_create_pull(args).await }
-        GitHubLaunch, |workspace, ctx, args| { workspace.github_launch(ctx.principal.key(), args).await }
-        GitHubRepositories, |workspace, args| { workspace.github_repositories(args).await }
         PromoteThread, |workspace, args| { workspace.promote_thread(args).await }
         RemoveProject, |workspace, RemoveProject { project }| {
             workspace.remove_project(&project).await?;

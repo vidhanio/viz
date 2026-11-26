@@ -14,37 +14,18 @@ use crate::{
     update::{GitMsg, NavKey},
 };
 
-const ANCHOR: &str = "git-branch-trigger";
-
-pub fn view(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> El {
-    let git = &s.model.git;
-    let current = git
-        .status
-        .as_ref()
-        .and_then(|status| status.branch.as_deref());
-    let open = git.popup == Some(Popup::Branch);
-    let trigger = ui::list_row(ANCHOR, current.unwrap_or("Detached HEAD"))
-        .leading_icon(&ui::GIT_BRANCH)
-        .detail("Branch")
-        .disabled(!s.model.connected() || s.model.busy() || git.busy)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.widgets.git_query = rune::TextEdit::new("");
-            super::toggle_popup(s, Popup::Branch, tx);
-            tx.focus_when_shown("git-branch-search", false);
-        })
-        .build(t);
-    if open {
+pub(super) fn mount(s: &Desktop, anchor: &str, t: &'static Theme, overlays: &mut Vec<El>) {
+    if s.model.git.popup == Some(Popup::Branch) {
         picker(s, t).mount(
-            ANCHOR,
+            anchor,
             Placement::BottomEnd,
             S4,
-            "Choose branch",
+            "New worktree from branch",
             super::close_popup,
             t,
             overlays,
         );
     }
-    trigger
 }
 
 /// Branch combobox: the shared shell around a virtualized, paginated ref list.
@@ -87,15 +68,12 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
     } else {
         shell.list(branch_list(choices.len(), git.branch_choices_rev, t))
     };
-    if git.new_worktree {
-        shell = shell.footer(
-            rune_kit::Switch::new(git.remote_base)
-                .label("Start from remote")
-                .description("Use the tracked remote branch or the matching branch on origin")
-                .on_toggle_tx(|s: &mut Desktop, tx| super::dispatch(s, GitMsg::RemoteBase, tx))
-                .build(&t.k),
-        );
-    }
+    shell = shell.footer(
+        rune_kit::Switch::new(git.remote_base)
+            .label("Start from remote")
+            .on_toggle_tx(|s: &mut Desktop, tx| super::dispatch(s, GitMsg::RemoteBase, tx))
+            .build(&t.k),
+    );
     shell
 }
 

@@ -1,6 +1,6 @@
 //! Establish the workspace schema and apply pending Toasty migrations.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use toasty::{
     Db,
@@ -8,7 +8,7 @@ use toasty::{
 };
 use toasty_driver_sqlite::{Sqlite, Synchronous};
 
-use super::{BUSY_TIMEOUT, READ_POOL_SIZE};
+use super::{BUSY_TIMEOUT, READ_POOL_SIZE, open_connection};
 use crate::workspace::drafts::StoredDraft;
 
 const MIGRATIONS: MigrationSet = MigrationSet::new(&[
@@ -39,6 +39,12 @@ const MIGRATIONS: MigrationSet = MigrationSet::new(&[
     ),
 ]);
 
+const REMOVE_INTEGRATIONS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+    24,
+    "0024_remove_integrations",
+    include_str!("../../../migrations/0024_remove_integrations.sql"),
+)]);
+
 pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
     let driver = Sqlite::open(path)
         .foreign_keys(true)
@@ -50,6 +56,23 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
         .build(driver)
         .await?;
     MIGRATIONS.apply(&db).await?;
+    if !toasty::sql::query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'thread_pulls'",
+    )
+    .exec(&mut db)
+    .await?
+    .is_empty()
+    {
+        let schema = Arc::clone(db.schema());
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = open_connection(path, schema, false)?;
+            crate::workspace::store::migrate_prompt_links(&mut conn)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    }
+    REMOVE_INTEGRATIONS.apply(&db).await?;
     toasty::sql::query("PRAGMA journal_mode = WAL")
         .exec(&mut db)
         .await?;

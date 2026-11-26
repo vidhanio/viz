@@ -329,7 +329,6 @@ fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option
         let target = match anchor.target {
             PromptRef::File { path, .. } => Some(context_file_url(path, cwd)),
             PromptRef::Link { uri, .. } => Some(uri.clone()),
-            PromptRef::GitHub { item } => Some(item.url.clone()),
             PromptRef::Thread { thread } => Some(
                 VizUri::Thread {
                     thread: *thread,
@@ -404,7 +403,6 @@ fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {
         return None;
     }
     let connected = s.model.connected();
-    let has_git = s.model.project().is_some_and(|project| project.git);
     let copy_key = format!("copy-{}", user.key);
     let copied = s.model.timeline.copied_key.as_deref() == Some(copy_key.as_str());
 
@@ -417,20 +415,6 @@ fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {
         .group_opacity(0.0, 1.0);
 
     if let Some(entry) = user.entry_id {
-        if has_git {
-            actions = actions.child(
-                rune_kit::IconButton::new(&ui::ROTATE_CCW)
-                    .help("Restore checkpoint")
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(Size::Small.kit())
-                    .disabled(!connected)
-                    .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                        s.dispatch(Msg::Timeline(TimelineMsg::RestoreCheckpoint(entry)), tx);
-                    })
-                    .build(&t.k)
-                    .key("restore"),
-            );
-        }
         actions = actions.child(
             rune_kit::IconButton::new(&ui::GIT_FORK)
                 .help("Fork from here")

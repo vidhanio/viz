@@ -41,7 +41,7 @@ pub(super) fn primary_shelves(
         outline
             .drafts
             .iter()
-            .map(|preview| motion::fold_row(draft::draft_card(s, preview, t))),
+            .map(|preview| motion::fold_row(draft::draft_card(preview, t))),
     );
 
     let mut card =

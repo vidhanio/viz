@@ -73,8 +73,6 @@ pub(crate) enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Git(#[from] viz_git::Error),
-    #[error(transparent)]
-    GitHub(#[from] viz_github::Error),
     /// A harness operation failed.
     #[error(transparent)]
     Harness(#[from] viz_acp::Error),
@@ -140,9 +138,7 @@ impl Error {
             | Self::Placement(_)
             | Self::Invalid(_)
             | Self::Request(_) => Kind::Invalid,
-            Self::Unavailable(_) | Self::GitHub(_) | Self::PeerTransport { .. } => {
-                Kind::Unavailable
-            }
+            Self::Unavailable(_) | Self::PeerTransport { .. } => Kind::Unavailable,
             Self::Peer { kind, .. } => *kind,
             Self::Toasty(_)
             | Self::WriterStopped

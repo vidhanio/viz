@@ -1,4 +1,4 @@
-//! Checkout identity and commit history.
+//! Checkout identity and repository discovery.
 
 use std::path::{Path, PathBuf};
 
@@ -14,21 +14,6 @@ pub struct Identity {
     pub common_dir: PathBuf,
     pub main_checkout: Option<PathBuf>,
     pub linked: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Head {
-    Branch { name: String, commit: String },
-    Detached { commit: String },
-    Unborn { name: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Commit {
-    pub id: String,
-    pub subject: String,
-    pub author: String,
-    pub committed_at: i64,
 }
 
 /// A discovered repository. Callers coordinate concurrent checkout mutations.
@@ -126,46 +111,6 @@ impl Repository {
         self.read(cancel, move |repo, cancel| {
             check(cancel)?;
             job(repo, repo.workdir().ok_or(Error::Bare)?, cancel)
-        })
-        .await
-    }
-
-    /// Read recent commits from the supplied revision or HEAD.
-    ///
-    /// # Errors
-    /// Returns an error when the revision or commit history cannot be read.
-    pub async fn log(
-        &self,
-        revision: Option<&str>,
-        limit: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Commit>, Error> {
-        let revision = revision.map(str::to_owned);
-        self.read(cancel, move |repo, cancel| {
-            let mut walk = repo.revwalk()?;
-            walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)?;
-            if let Some(revision) = revision {
-                walk.push(repo.revparse_single(&revision)?.peel_to_commit()?.id())?;
-            } else if head_unborn(repo)? {
-                return Ok(Vec::new());
-            } else {
-                walk.push_head()?;
-            }
-            walk.take(limit)
-                .map(|id| {
-                    check(cancel)?;
-                    let commit = repo.find_commit(id?)?;
-                    Ok(Commit {
-                        id: commit.id().to_string(),
-                        subject: String::from_utf8_lossy(
-                            commit.summary_bytes().unwrap_or_default(),
-                        )
-                        .into_owned(),
-                        author: String::from_utf8_lossy(commit.author().name_bytes()).into_owned(),
-                        committed_at: commit.time().seconds(),
-                    })
-                })
-                .collect()
         })
         .await
     }

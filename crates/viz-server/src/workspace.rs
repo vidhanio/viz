@@ -5,20 +5,16 @@ mod admission;
 mod attachments;
 mod blobs;
 mod checkouts;
-mod checkpoints;
 mod clones;
 mod drafts;
 mod folders;
 mod follow_ups;
 mod fork;
 mod git;
-mod github;
 mod harnesses;
-mod icons;
 mod import;
 mod notifications;
 mod projects;
-mod pulls;
 mod reconcile;
 mod requests;
 pub(crate) mod rpc;
@@ -52,7 +48,6 @@ use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
 
 pub(crate) use self::{
     blobs::StagedUpload,
-    icons::ProjectIconChunk,
     notifications::{Change, EntityChange, WatchLease},
     rpc::ROUTES,
     runs::{active_run_from, run_from},
@@ -90,11 +85,8 @@ pub(crate) struct Workspace {
     /// Asks [`Self::keep_time`] for a new look at the clock.
     due: Notify,
     workers: Arc<Workers>,
-    icons: icons::Icons,
     clones: clones::Clones,
     reservations: Arc<git::Reservations>,
-    pull_due: Notify,
-    github: std::sync::Mutex<BTreeMap<String, viz_github::GitHub>>,
     requests: Arc<Requests>,
     /// PTYs owned by threads: the commands agents run, and later the user's
     /// own shells.
@@ -168,11 +160,8 @@ impl Workspace {
             updates: Arc::new(Updates::default()),
             due: Notify::new(),
             workers: Arc::new(Workers::default()),
-            icons: icons::Icons::default(),
             clones: clones::Clones::default(),
             reservations: Arc::new(git::Reservations::default()),
-            pull_due: Notify::new(),
-            github: std::sync::Mutex::default(),
             requests: Arc::new(Requests::default()),
             checks: harnesses::Checks::default(),
             mcp,
@@ -200,7 +189,6 @@ impl Workspace {
             self.kick(thread, false);
         }
         self.jobs.spawn(Arc::clone(self).keep_time());
-        self.jobs.spawn(Arc::clone(self).poll_pulls());
         Ok(())
     }
 

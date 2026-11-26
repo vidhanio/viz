@@ -1,6 +1,6 @@
 //! Apply triage decisions, and let time pass for threads nobody touches.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use tokio::time;
 use viz_core::{lifecycle, threads};
@@ -72,7 +72,7 @@ impl Workspace {
     }
 
     /// Wake and settle threads as their time comes, running convergent
-    /// reconciliation for checkpoints, blobs, and orphaned directories each
+    /// reconciliation for blobs, and orphaned directories each
     /// cycle.
     pub(super) async fn keep_time(self: Arc<Self>) {
         loop {
@@ -92,30 +92,16 @@ impl Workspace {
         }
     }
 
-    /// Finished pull requests are checked against each checkout's `HEAD`
-    /// before entering the SQLite writer; the decisions use the standings read
-    /// inside the write transaction.
     async fn pass_time(&self) -> Result<Duration, Error> {
-        let candidates = self.db.read(|conn| store::standings(conn)).await?;
-        let mut pulls = HashMap::new();
-        for thread in candidates {
-            if let Some(pull) = self.finished_pull(thread.thread, &thread.cwd).await {
-                pulls.insert(thread.thread, (thread.cwd, pull));
-            }
-        }
         let (wait, changed) = self
             .db
             .write_tx(move |tx| {
                 let now = store::now();
                 let mut wait = LOOK;
                 let mut changed = Vec::new();
-                for mut thread in store::standings(tx)? {
+                for thread in store::standings(tx)? {
                     let policy = lifecycle::project_policy(thread.auto_settle);
                     let current = &thread.lifecycle;
-                    thread.activity.pull_request = pulls
-                        .remove(&thread.thread)
-                        .filter(|(cwd, _)| *cwd == thread.cwd)
-                        .map(|(_, pull)| pull);
                     if let Some(next) = lifecycle::on_time(current, &thread.activity, policy, now) {
                         store::save_lifecycle(tx, thread.thread, &next)?;
                         changed.push(thread.thread);

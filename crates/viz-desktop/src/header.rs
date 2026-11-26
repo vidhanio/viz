@@ -22,7 +22,7 @@ pub const CHAT_HEADER_HEIGHT: f32 = 44.0;
 
 /// The toolbar. Its title is keyed per thread inside its own clip, so it
 /// moves with the transcript when the thread changes.
-pub fn toolbar(s: &Desktop, t: &Theme) -> Toolbar {
+pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolbar {
     let m = &s.model;
     let switch = motion_switch(m.selection.switch);
     let mut toolbar = Toolbar::new().center(ui::drag_guard("toolbar-drag-guard").pin(
@@ -64,10 +64,13 @@ pub fn toolbar(s: &Desktop, t: &Theme) -> Toolbar {
     if m.selection.selected.is_none() && m.project_path().is_none() {
         return toolbar;
     }
+    if let Some(checkout) = git::toolbar::thread(s, t, overlays) {
+        toolbar = toolbar.trailing(checkout);
+    }
     if let Some(status) = &m.git.status
-        && (status.stats.added > 0 || status.stats.removed > 0)
+        && (status.changes.stats.added > 0 || status.changes.stats.removed > 0)
     {
-        toolbar = toolbar.trailing(git::stat(status.stats, t));
+        toolbar = toolbar.trailing(git::stat(status.changes.stats, t));
     }
     if m.selection.selected.is_some() {
         toolbar = toolbar.trailing(
@@ -101,11 +104,11 @@ fn header_button(
         .a11y_value(if selected { "Open" } else { "Closed" })
 }
 
-fn project_mark(s: &Desktop, project: &viz_client::protocol::Project, t: &Theme) -> El {
+fn project_mark(project: &viz_client::protocol::Project, t: &Theme) -> El {
     row()
         .center_y()
         .gap(S8)
-        .child(ui::project_mark(s, Some(project), 18.0, t))
+        .child(ui::project_mark(Some(project), 18.0, t))
         .child(
             text(&project.name)
                 .font(t.ui_medium)
@@ -149,7 +152,7 @@ fn title(s: &Desktop, t: &Theme) -> El {
         );
     };
     let thread = m.summary(id);
-    let mark = m.project().map(|project| project_mark(s, project, t));
+    let mark = m.project().map(|project| project_mark(project, t));
     let harness = ui::harness_mark(
         thread.map(|thread| (thread.harness.as_str(), thread.harness_name.as_str())),
         false,

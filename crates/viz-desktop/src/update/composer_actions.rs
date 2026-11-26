@@ -24,8 +24,6 @@ use crate::{
 
 /// Debounce delay before firing `@` file search RPCs while typing a query.
 const FILE_DELAY: Duration = Duration::from_millis(35);
-/// Debounce delay before firing `#` GitHub search RPCs.
-const GITHUB_DELAY: Duration = Duration::from_millis(100);
 
 pub(super) fn send_input(
     model: &mut Model,
@@ -172,10 +170,6 @@ pub(super) fn poll_completion(
                     effects.push(Effect::WakeAfter(FILE_DELAY));
                 }
             }
-            CompletionKind::PullRequest if model.project().is_some_and(|p| p.git) => {
-                model.composer.completion.due = Some(clock + GITHUB_DELAY.as_secs_f64());
-                effects.push(Effect::WakeAfter(GITHUB_DELAY));
-            }
             _ => {}
         }
         return;
@@ -187,18 +181,8 @@ pub(super) fn poll_completion(
         .is_some_and(|due| clock >= due)
     {
         model.composer.completion.due = None;
-        let request = model.composer.completion.request;
         match token.kind {
             CompletionKind::File => dispatch_file_search(model, token.query, effects),
-            CompletionKind::PullRequest => {
-                if let Some(project) = model.project().filter(|p| p.git) {
-                    effects.push(Effect::Server(ServerEffect::SearchGitHub {
-                        project: project.path.clone(),
-                        request,
-                        query: token.query,
-                    }));
-                }
-            }
             CompletionKind::Slash
             | CompletionKind::Model
             | CompletionKind::Thread

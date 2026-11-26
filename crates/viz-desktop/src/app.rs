@@ -49,8 +49,6 @@ pub struct ShellWidgets {
     pub request_edit: TextEdit,
     pub request_step: Option<(viz_client::protocol::HarnessRequestId, usize)>,
     pub git_query: TextEdit,
-    pub git_message: TextEdit,
-    pub git_body: TextEdit,
     pub subagent_hover: Option<String>,
     /// Main composer text editor.
     pub draft: TextEdit,
@@ -82,8 +80,6 @@ pub struct ShellWidgets {
     /// Background LaTeX math render client wired in `AppSpec::setup` and
     /// polled for completed renders.
     pub math: rune_kit::math::Client,
-    /// Decoded project icon images keyed by `(environment, project_path)`.
-    pub project_icons: HashMap<(String, String), Image>,
     /// Decoded image currently shown in the file/attachment preview lightbox.
     pub preview_image: Option<Image>,
     /// Decoded inline attachment images scoped strictly to the active open
@@ -101,7 +97,6 @@ impl std::fmt::Debug for ShellWidgets {
         f.debug_struct("ShellWidgets")
             .field("sidebar_pane", &self.sidebar_pane)
             .field("images_ready", &self.images.is_some())
-            .field("project_icons", &self.project_icons.len())
             .finish_non_exhaustive()
     }
 }
@@ -114,8 +109,6 @@ impl Default for ShellWidgets {
             request_edit: TextEdit::new(""),
             request_step: None,
             git_query: TextEdit::new(""),
-            git_message: TextEdit::new(""),
-            git_body: TextEdit::new(""),
             subagent_hover: None,
             draft,
             project_filter_query: TextEdit::new(""),
@@ -132,7 +125,6 @@ impl Default for ShellWidgets {
             closed_toasts: Vec::new(),
             images: None,
             math: rune_kit::math::Client::default(),
-            project_icons: HashMap::new(),
             preview_image: None,
             open_thread_media: OpenThreadMedia::default(),
             attachment_images: crate::attachments::DraftImages::default(),
@@ -293,33 +285,6 @@ impl Desktop {
             .sidebar_pane
             .set_open(self.model.panels.sidebar.open);
         crate::timeline::sync_rows(self);
-    }
-
-    /// Returns the decoded image handle for `project` in the active
-    /// environment, if loaded.
-    #[must_use]
-    pub fn project_icon_image(&self, project: &str) -> Option<&Image> {
-        self.widgets
-            .project_icons
-            .get(&(self.model.active_env_key().to_owned(), project.to_owned()))
-    }
-
-    /// Decodes fetched project icon bytes on the image cache worker pool.
-    pub(crate) fn decode_project_icon(
-        &mut self,
-        environment: &str,
-        project: &str,
-        media_type: &str,
-        bytes: Vec<u8>,
-    ) {
-        let cache = self
-            .widgets
-            .images
-            .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
-        let image = cache.load_mime(bytes, media_type, 24.0, 2.0);
-        self.widgets
-            .project_icons
-            .insert((environment.to_owned(), project.to_owned()), image);
     }
 
     /// Returns the decoded image for the open file/attachment preview overlay.

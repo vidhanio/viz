@@ -219,9 +219,8 @@ pub(in crate::workspace) fn thread_rows(
 ) -> Result<Vec<ThreadRecord>, Error> {
     let query = format!(
         "SELECT t.id, t.title, t.parent, t.parent_environment, t.project, t.harness,
-            t.model, t.thinking, t.worktree, t.forked_from, t.forked_at, tp.pull_json, {}
+            t.model, t.thinking, t.worktree, t.forked_from, t.forked_at, {}
         FROM threads AS t
-        LEFT JOIN thread_pulls AS tp ON tp.thread = t.id AND tp.cwd = t.cwd
         WHERE (?1 IS NULL OR t.archived = ?1) AND (?2 IS NULL OR t.project = ?2)",
         lifecycle::COLUMNS
     );
@@ -239,9 +238,8 @@ pub(in crate::workspace) fn thread_row(
 ) -> Result<Option<ThreadRecord>, Error> {
     let query = format!(
         "SELECT t.id, t.title, t.parent, t.parent_environment, t.project, t.harness,
-            t.model, t.thinking, t.worktree, t.forked_from, t.forked_at, tp.pull_json, {}
+            t.model, t.thinking, t.worktree, t.forked_from, t.forked_at, {}
         FROM threads AS t
-        LEFT JOIN thread_pulls AS tp ON tp.thread = t.id AND tp.cwd = t.cwd
         WHERE t.id = ?1",
         lifecycle::COLUMNS
     );
@@ -253,11 +251,10 @@ pub(in crate::workspace) fn thread_row(
 
 fn decode_thread_record(mut row: super::super::sql::Row, now: i64) -> Result<ThreadRecord, Error> {
     let harness = row.str(5)?;
-    let (lifecycle, activity, status) = lifecycle::decode(&mut row, 12)?;
+    let (lifecycle, activity, status) = lifecycle::decode(&mut row, 11)?;
     let id = row.id(0)?;
     let shelf = triage::shelf(&lifecycle, &activity, now);
     let worktree_path = row.opt_str(8)?;
-    let pull_request = row.opt_str(11)?.and_then(|json| from_json(&json).ok());
     let summary = ThreadSummary {
         id,
         title: row.str(1)?,
@@ -274,7 +271,6 @@ fn decode_thread_record(mut row: super::super::sql::Row, now: i64) -> Result<Thr
             .transpose()?,
         project: row.opt_str(4)?,
         worktree: None,
-        pull_request,
         harness_name: String::new(),
         harness,
         status,

@@ -10,11 +10,10 @@ use git2::{BranchType, ErrorCode};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CheckoutActivity, Error, Head, Repository, check,
+    Error, Repository, check,
     command::{run, run_read},
-    guard_checkout, path_bytes,
-    repository::head_unborn,
-    status::{guard_conflicts, require_clean},
+    path_bytes,
+    status::require_clean,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,36 +52,6 @@ pub enum WorktreeRemoval {
 }
 
 impl Repository {
-    /// Inspect the attached, detached, or unborn HEAD.
-    ///
-    /// # Errors
-    /// Returns an error if HEAD cannot be read or resolved.
-    pub async fn head(&self, cancel: &CancellationToken) -> Result<Head, Error> {
-        self.read(cancel, |repo, _| {
-            if head_unborn(repo)? {
-                return Ok(Head::Unborn {
-                    name: repo
-                        .find_reference("HEAD")?
-                        .symbolic_target()?
-                        .and_then(|name| name.strip_prefix("refs/heads/"))
-                        .ok_or(Error::Invalid("unborn HEAD"))?
-                        .to_owned(),
-                });
-            }
-            let head = repo.head()?;
-            let commit = head.peel_to_commit()?.id().to_string();
-            if repo.head_detached()? {
-                Ok(Head::Detached { commit })
-            } else {
-                Ok(Head::Branch {
-                    name: head.shorthand()?.to_owned(),
-                    commit,
-                })
-            }
-        })
-        .await
-    }
-
     /// List local and remote-tracking branches with upstream and checkout
     /// information.
     ///
@@ -150,51 +119,6 @@ impl Repository {
                     .then_some(name)
             });
             Ok(Branches { entries, default })
-        })
-        .await
-    }
-
-    /// Create a local branch from a commit, tag or branch revision.
-    ///
-    /// # Errors
-    /// Returns an error on conflicts, invalid names, missing start commits, or
-    /// an existing branch.
-    pub async fn create_branch(
-        &self,
-        name: &str,
-        start: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        let (name, start) = (name.to_owned(), start.to_owned());
-        self.write(cancel, move |repo, cwd, _| {
-            guard_conflicts(repo)?;
-            validate_branch(&name)?;
-            let commit = repo.revparse_single(&start)?.peel_to_commit()?;
-            run(cwd, "branch", ["--", &name, &commit.id().to_string()])?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// Switch to an existing local branch using Git’s safe checkout.
-    ///
-    /// # Errors
-    /// Returns an error on active threads, conflicts, missing branches or
-    /// checkout failure.
-    pub async fn switch_branch(
-        &self,
-        name: &str,
-        activity: CheckoutActivity,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        guard_checkout(activity)?;
-        let name = name.to_owned();
-        self.write(cancel, move |repo, cwd, _| {
-            guard_conflicts(repo)?;
-            validate_branch(&name)?;
-            repo.find_branch(&name, BranchType::Local)?;
-            run(cwd, "switch", ["--no-guess", "--", &name])?;
-            Ok(())
         })
         .await
     }

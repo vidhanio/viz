@@ -412,7 +412,6 @@ impl EventBatch {
                 self.dirty_watches.insert(id);
             }
             Change::Harnesses => self.harnesses_dirty = true,
-            Change::GitActivity => {}
             Change::Entity {
                 base_rev,
                 rev,
@@ -653,12 +652,6 @@ async fn watch_checkout(
             },
             event = changes.recv() => {
                 match event {
-                    Ok(Change::GitActivity) => {
-                        if !push_git_status(&server, &outgoing, thread, &repo, &mut previous).await {
-                            break;
-                        }
-                        continue;
-                    }
                     Ok(Change::Thread(id) | Change::Settled(id)) if id == thread => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,

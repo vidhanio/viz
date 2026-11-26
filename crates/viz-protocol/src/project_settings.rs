@@ -65,8 +65,7 @@ pub enum ProjectAutoSettle {
     AfterDays { days: u16 },
 }
 
-/// Icon selection advertised in project summaries. Image bytes are read
-/// separately.
+/// Icon selection advertised in project summaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
@@ -76,18 +75,12 @@ pub enum ProjectAutoSettle {
 pub enum ProjectIcon {
     #[default]
     Automatic,
-    OwnerAvatar,
     Lucide {
         name: String,
         color: String,
     },
     Emoji {
         emoji: String,
-    },
-    Uploaded {
-        media_type: String,
-        /// Lowercase SHA-256 hex digest stored in the workspace blob store.
-        blob: crate::BlobDigest,
     },
 }
 
@@ -99,17 +92,6 @@ pub enum ProjectIcon {
 )]
 pub enum ProjectIconChange {
     Automatic,
-    OwnerAvatar,
-    Lucide {
-        name: String,
-        color: String,
-    },
-    Emoji {
-        emoji: String,
-    },
-    /// Content-addressed image blob staged via the content WebSocket.
-    Uploaded {
-        media_type: String,
-        blob: crate::BlobDigest,
-    },
+    Lucide { name: String, color: String },
+    Emoji { emoji: String },
 }

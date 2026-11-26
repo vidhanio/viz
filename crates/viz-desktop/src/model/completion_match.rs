@@ -2,15 +2,14 @@
 //! `^`, `&`, `$`, and `#` completion drawers.
 
 use viz_client::protocol::{
-    CommandSource, ConfigOption, FileSearchMatch, GitHubItem, GitHubItemKind, GitHubPullState,
-    OptionKind, OptionValue, TaskStatus, ThreadStatus,
+    CommandSource, ConfigOption, FileSearchMatch, OptionKind, OptionValue, TaskStatus, ThreadStatus,
 };
 
 use super::{
     Model, ModelLevels, OptionRole, choice_group,
     completion::{
-        BuiltinCommand, GitHubEntry, ModelEntry, ModelThinkingChoice, SkillEntry, SkillOrigin,
-        SlashEntry, ThreadMentionEntry, ThreadMentionKind, available_commands,
+        BuiltinCommand, ModelEntry, ModelThinkingChoice, SkillEntry, SkillOrigin, SlashEntry,
+        ThreadMentionEntry, ThreadMentionKind, available_commands,
     },
     filter::FuzzyRanker,
     model_menu::rail_harnesses,
@@ -527,62 +526,6 @@ pub fn matching_threads_and_tasks(model: &Model, query: &str) -> Vec<ThreadMenti
     });
     if ranker.is_empty() {
         out.truncate(MAX_THREAD_MENTIONS);
-    }
-    out
-}
-
-/// Ranked `#` GitHub pull requests and issues, placing any PR linked to the
-/// active thread first.
-#[must_use]
-pub fn matching_github(model: &Model, query: &str) -> Vec<GitHubEntry> {
-    let mut out = Vec::new();
-    let trimmed = query.trim().trim_start_matches('#');
-    let mut ranker = FuzzyRanker::new(trimmed, false);
-
-    if let Some(pr) = model
-        .selection
-        .selected
-        .and_then(|id| model.summary(id))
-        .and_then(|summary| summary.pull_request.as_ref())
-    {
-        let number_str = pr.number.to_string();
-        let matched = ranker.is_empty()
-            || ranker.score(&number_str).is_some()
-            || ranker.score(&pr.title).is_some();
-        if matched {
-            let state = if pr.draft {
-                "draft"
-            } else {
-                match pr.state {
-                    GitHubPullState::Open => "open",
-                    GitHubPullState::Merged => "merged",
-                    GitHubPullState::Closed => "closed",
-                }
-            };
-            out.push(GitHubEntry {
-                item: GitHubItem {
-                    kind: GitHubItemKind::PullRequest,
-                    number: pr.number,
-                    title: pr.title.clone(),
-                    url: pr.url.clone(),
-                    state: state.to_owned(),
-                },
-                linked: true,
-            });
-        }
-    }
-    if let Some(Ok(items)) = &model.composer.completion.github {
-        for item in items {
-            if out.iter().any(|existing| {
-                existing.item.number == item.number && existing.item.kind == item.kind
-            }) {
-                continue;
-            }
-            out.push(GitHubEntry {
-                item: item.clone(),
-                linked: false,
-            });
-        }
     }
     out
 }

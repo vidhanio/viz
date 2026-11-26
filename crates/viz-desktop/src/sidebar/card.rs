@@ -60,7 +60,7 @@ pub(super) fn thread_card(
         .w_full()
         .gap(S6)
         .center_y()
-        .child(ui::project_mark(s, project, ICON_MD, t))
+        .child(ui::project_mark(project, ICON_MD, t))
         .child(title.grow(1.0).shrink().min_w(0.0))
         .children(status);
     let row3 = card_meta::metadata_row(thread, project, selected, t);

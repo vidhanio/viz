@@ -8,7 +8,7 @@ pub const MIB: usize = 1024 * 1024;
 
 /// Maximum single WebSocket frame or message size (`2 MiB`).
 ///
-/// Bulk attachments, previews, icons, and full entries travel as 256 KiB binary
+/// Bulk attachments, previews, and full entries travel as 256 KiB binary
 /// chunks on the dedicated content WebSocket.
 pub const MAX_WS_FRAME: usize = 2 * MIB;
 

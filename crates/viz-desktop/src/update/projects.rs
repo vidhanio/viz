@@ -6,8 +6,7 @@ use std::{path::Path, time::Duration};
 
 pub(super) use reply::reply;
 use viz_client::protocol::{
-    BrowseFolders, CloneState, GitHubRepositories, ListHarnessSessions, Project,
-    ProjectSettingsPatch, StartClone,
+    BrowseFolders, CloneState, ListHarnessSessions, Project, ProjectSettingsPatch, StartClone,
 };
 
 use super::{
@@ -85,7 +84,6 @@ fn send(model: &mut Model, command: ProjectRequest, effects: &mut Vec<Effect>) {
         page.write_pending = !matches!(
             command,
             ProjectRequest::Browse(_)
-                | ProjectRequest::Repositories(_)
                 | ProjectRequest::Sessions(_)
                 | ProjectRequest::CloneStatus(_)
         );
@@ -103,10 +101,7 @@ pub(super) fn query(model: &mut Model, text: String, clock: f64, effects: &mut V
     };
     current.query = text;
     current.active = None;
-    if matches!(
-        current.view,
-        ProjectView::Folders(_) | ProjectView::Repositories
-    ) {
+    if matches!(current.view, ProjectView::Folders(_)) {
         current.request = 0;
         current.data = None;
         current.error = None;
@@ -152,11 +147,6 @@ fn refresh(model: &mut Model, effects: &mut Vec<Effect>) {
                 _ => None,
             },
             show_hidden: current.show_hidden,
-        }),
-        ProjectView::Repositories => ProjectRequest::Repositories(GitHubRepositories {
-            host: None,
-            query: (!current.query.trim().is_empty()).then(|| current.query.trim().to_owned()),
-            page: None,
         }),
         ProjectView::Sessions { harness, project } => {
             ProjectRequest::Sessions(ListHarnessSessions {
@@ -245,9 +235,6 @@ pub(super) fn action(model: &mut Model, action: ProjectAction, effects: &mut Vec
         ProjectAction::Switch(environment) => {
             palette::close(model, effects);
             open_in_environment(model, environment, None, effects);
-        }
-        ProjectAction::UploadIcon(project) => {
-            send(model, ProjectRequest::UploadIcon(project), effects);
         }
     }
 }

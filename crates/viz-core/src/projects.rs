@@ -53,7 +53,6 @@ pub fn edit(
     if let Some(icon) = patch.icon {
         current.settings.icon = match icon {
             ProjectIconChange::Automatic => ProjectIcon::Automatic,
-            ProjectIconChange::OwnerAvatar => ProjectIcon::OwnerAvatar,
             ProjectIconChange::Lucide { name, color }
                 if !name.is_empty() && name.len() <= 80 && color.len() <= 32 =>
             {
@@ -61,9 +60,6 @@ pub fn edit(
             }
             ProjectIconChange::Emoji { emoji } if !emoji.trim().is_empty() && emoji.len() <= 64 => {
                 ProjectIcon::Emoji { emoji }
-            }
-            ProjectIconChange::Uploaded { media_type, blob } => {
-                ProjectIcon::Uploaded { media_type, blob }
             }
             ProjectIconChange::Lucide { .. } | ProjectIconChange::Emoji { .. } => {
                 return Err(Rejection::Icon);

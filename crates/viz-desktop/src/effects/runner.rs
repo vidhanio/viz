@@ -68,14 +68,6 @@ impl Desktop {
                         self.show_undo_toast(tx, title, detail, undo, secs);
                     }
                 }
-                Effect::DecodeProjectIcon {
-                    environment,
-                    project,
-                    media_type,
-                    bytes,
-                } => {
-                    self.decode_project_icon(&environment, &project, &media_type, bytes);
-                }
                 Effect::DecodePreviewImage { media_type, bytes } => {
                     self.decode_preview_image(&media_type, bytes);
                 }

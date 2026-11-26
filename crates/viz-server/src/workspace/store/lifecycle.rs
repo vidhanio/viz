@@ -25,7 +25,6 @@ pub(super) const COLUMNS: &str = "t.settled_at, t.settled_by, t.kept, t.snoozed_
 #[derive(Debug)]
 pub(in crate::workspace) struct Standings {
     pub(in crate::workspace) thread: ThreadId,
-    pub(in crate::workspace) cwd: String,
     pub(in crate::workspace) lifecycle: Lifecycle,
     pub(in crate::workspace) activity: Activity,
     pub(in crate::workspace) auto_settle: Option<viz_protocol::ProjectAutoSettle>,
@@ -42,7 +41,6 @@ pub(super) fn decode(
             by: match by.as_str() {
                 "user" => SettledBy::User,
                 "inactivity" => SettledBy::Inactivity,
-                "pull_request" => SettledBy::PullRequest,
                 by => return Err(Error::corrupt(format_args!("settled by {by}"))),
             },
         },
@@ -78,7 +76,6 @@ pub(super) fn decode(
         waiting_on: u32::try_from(row.u64(first + 12)?).unwrap_or(u32::MAX),
         updated_at: row.i64(first + 7)?,
         last_input_at: row.opt_i64(first + 8)?,
-        pull_request: None,
     };
     Ok((lifecycle, activity, status))
 }
@@ -96,15 +93,14 @@ pub(in crate::workspace) fn lifecycle(
 /// Every thread that is not archived.
 pub(in crate::workspace) fn standings(db: &Conn) -> Result<Vec<Standings>, Error> {
     let query = format!(
-        "SELECT t.id, json_extract(p.settings, '$.autoSettle'), t.cwd, {COLUMNS}
+        "SELECT t.id, json_extract(p.settings, '$.autoSettle'), {COLUMNS}
         FROM threads AS t LEFT JOIN projects AS p ON p.path = t.project WHERE t.archived = 0"
     );
     rows(db, &query, [])?
         .map(|mut row| {
-            let (lifecycle, activity, _) = decode(&mut row, 3)?;
+            let (lifecycle, activity, _) = decode(&mut row, 2)?;
             Ok(Standings {
                 thread: row.id(0)?,
-                cwd: row.str(2)?,
                 auto_settle: row
                     .opt_str(1)?
                     .as_deref()
@@ -129,7 +125,6 @@ pub(in crate::workspace) fn save_lifecycle(
             let by = match by {
                 SettledBy::User => "user",
                 SettledBy::Inactivity => "inactivity",
-                SettledBy::PullRequest => "pull_request",
             };
             (Some(at), Some(by), false)
         }

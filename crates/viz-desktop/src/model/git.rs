@@ -1,10 +1,6 @@
 //! Git workspace state and responsive details layout.
 
-use viz_client::protocol::{
-    BranchList, EntryId, GitDiff, GitHubCheck, GitHubReview, GitStatus, ThreadId,
-};
-
-use super::Model;
+use viz_client::protocol::{BranchList, GitStatus, ThreadId};
 
 pub const CARD_WIDTH: f32 = 280.0;
 
@@ -18,18 +14,6 @@ pub enum Density {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popup {
     Branch,
-    Actions,
-    Checks,
-    Reviews,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dialog {
-    Commit,
-    Push,
-    PullRequest,
-    /// Rewind the checkout to before the run this prompt entry started.
-    Restore(EntryId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,24 +40,16 @@ pub struct GitState {
     pub watch: Option<(ThreadId, String)>,
     pub status: Option<GitStatus>,
     pub popup: Option<Popup>,
-    pub dialog: Option<Dialog>,
     pub query: String,
     pub branch_highlight: Option<String>,
     pub branches: Option<BranchList>,
     pub branch_choices: Vec<BranchChoice>,
     pub branch_choices_rev: u64,
-    pub default_branch: Option<String>,
-    pub new_worktree: bool,
     pub remote_base: bool,
-    pub preview: Option<GitDiff>,
-    pub checks: Option<Vec<GitHubCheck>>,
-    pub reviews: Option<Vec<GitHubReview>>,
-    pub excluded: std::collections::BTreeSet<String>,
     pub error: Option<String>,
     pub busy: bool,
     pub serial: u64,
     pub branch_request: u64,
-    pub overlay_request: u64,
     pub mutation_request: u64,
 }
 
@@ -100,7 +76,7 @@ impl GitState {
                     key: format!("branch-{}", branch.name),
                     title: branch.name.clone(),
                     tag,
-                    disabled: tag == "current" && !self.new_worktree,
+                    disabled: false,
                     action: BranchChoiceAction::Choose {
                         name: branch.name.clone(),
                         upstream: branch.upstream.clone(),
@@ -147,21 +123,4 @@ pub fn density(height: f32) -> Density {
     } else {
         Density::Essential
     }
-}
-
-pub const fn dirty(status: &GitStatus) -> bool {
-    status.staged + status.unstaged + status.untracked + status.conflicted > 0
-}
-
-pub fn default_branch(model: &Model) -> &str {
-    model
-        .git
-        .default_branch
-        .as_deref()
-        .or_else(|| {
-            model
-                .project()
-                .and_then(|p| p.settings.base_branch.as_deref())
-        })
-        .unwrap_or("main")
 }

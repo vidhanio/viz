@@ -32,21 +32,6 @@ pub struct DownloadedContent {
     pub total_size: u64,
 }
 
-/// Outcome of fetching a project's image icon over the content plane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProjectIconFetch {
-    /// The project has no raster or SVG image icon.
-    None,
-    /// The cached `ETag` still matches the current icon.
-    Unchanged { etag: String },
-    /// Raw icon bytes and metadata.
-    Image {
-        etag: String,
-        mime: String,
-        bytes: Vec<u8>,
-    },
-}
-
 /// Dedicated bulk-content WebSocket handle. Cheap to clone; pull requests may
 /// run concurrently without blocking control-plane RPCs.
 #[derive(Debug, Clone)]
@@ -372,98 +357,6 @@ impl ContentClient {
             mime: mime.to_owned(),
         };
         self.finish_upload(&finish, "content.upload_finish").await
-    }
-
-    /// Pulls a project's image icon over the content plane, honoring `etag` to
-    /// skip unchanged payloads and pipelining remaining chunks when
-    /// multi-chunk.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
-    /// content socket disconnects.
-    pub async fn get_project_icon(
-        &self,
-        project: &str,
-        etag: Option<&str>,
-        max_bytes: usize,
-    ) -> Result<ProjectIconFetch> {
-        let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
-        let first_id = self.transport.next_id();
-        let first_req = ContentRequest::GetProjectIcon {
-            id: first_id,
-            project: project.to_owned(),
-            etag: etag.map(str::to_owned),
-            offset: 0,
-            len: chunk_len,
-        };
-        let (resp, payload) = self
-            .call("content.get_project_icon", &first_req, &[])
-            .await?;
-        let (total_size, mime, resolved_etag, eof) = match resp {
-            ContentResponse::Empty { .. } => return Ok(ProjectIconFetch::None),
-            ContentResponse::NotModified { etag, .. } => {
-                return Ok(ProjectIconFetch::Unchanged { etag });
-            }
-            ContentResponse::Chunk {
-                total_size,
-                mime,
-                offset,
-                eof,
-                etag,
-                ..
-            } => {
-                if offset != 0 {
-                    return Err(Error::Rpc {
-                        method: "content.get_project_icon",
-                        code: ErrorCode::INTERNAL,
-                        message: "out-of-order icon chunk offset".into(),
-                        git_failure: None,
-                    });
-                }
-                if total_size > max_bytes as u64 || payload.len() > max_bytes {
-                    return Err(Error::Rpc {
-                        method: "content.get_project_icon",
-                        code: ErrorCode::INVALID_PARAMS,
-                        message: format!("icon exceeds {max_bytes}-byte client limit"),
-                        git_failure: None,
-                    });
-                }
-                (total_size, mime, etag.unwrap_or_default(), eof)
-            }
-            _ => {
-                return Err(Error::Rpc {
-                    method: "content.get_project_icon",
-                    code: ErrorCode::INTERNAL,
-                    message: "unexpected project icon response".into(),
-                    git_failure: None,
-                });
-            }
-        };
-        let reserve = usize::try_from(total_size).unwrap_or(0).min(max_bytes);
-        let mut bytes = Vec::with_capacity(reserve);
-        bytes.extend_from_slice(&payload);
-        if !eof && !payload.is_empty() && (bytes.len() as u64) < total_size {
-            self.pull_remaining(
-                "content.get_project_icon",
-                total_size,
-                (max_bytes as u64, bytes.len() as u64),
-                &mut bytes,
-                |id, offset, len| ContentRequest::GetProjectIcon {
-                    id,
-                    project: project.to_owned(),
-                    etag: None,
-                    offset,
-                    len,
-                },
-            )
-            .await?;
-        }
-        Ok(ProjectIconFetch::Image {
-            etag: resolved_etag,
-            mime,
-            bytes,
-        })
     }
 
     async fn stream_upload_chunks(&self, bytes: &[u8]) -> Result<u64> {

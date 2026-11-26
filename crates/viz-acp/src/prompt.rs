@@ -62,9 +62,6 @@ pub fn build_prompt(
             PromptRef::Link { uri, name, title } => {
                 Some(ResourceLink::new(name, uri).title(title.clone()))
             }
-            PromptRef::GitHub { item } => {
-                Some(ResourceLink::new(&anchor.label, &item.url).title(item.title.clone()))
-            }
             PromptRef::Attachment { id, name, .. } => attachments
                 .iter()
                 .find(|(item, _)| &item.id == id && &item.name == name)

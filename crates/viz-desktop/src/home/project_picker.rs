@@ -58,9 +58,7 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     let items: Vec<El> = options
         .into_iter()
         .enumerate()
-        .map(|(index, option)| {
-            picker_row(s, option, current_path, remote_env, index == active_idx, t)
-        })
+        .map(|(index, option)| picker_row(option, current_path, remote_env, index == active_idx, t))
         .collect();
 
     let footer = row()
@@ -119,7 +117,6 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
 }
 
 fn picker_row(
-    s: &Desktop,
     option: HomeProjectOption<'_>,
     current_path: Option<&str>,
     remote_env: Option<&str>,
@@ -194,7 +191,7 @@ fn picker_row(
 
             ui::list_row(option.key(), &project.name)
                 .density(RowDensity::Compact)
-                .leading(ui::project_mark(s, Some(project), 16.0, t))
+                .leading(ui::project_mark(Some(project), 16.0, t))
                 .selected(selected)
                 .highlighted(highlighted)
                 .focus_ring_for(HOME_PROJECT_SEARCH)

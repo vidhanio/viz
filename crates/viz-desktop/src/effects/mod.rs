@@ -76,17 +76,6 @@ pub enum Effect {
         /// Auto-dismiss lifetime in seconds.
         secs: f64,
     },
-    /// Decode fetched project icon image bytes in the shell's image cache.
-    DecodeProjectIcon {
-        /// Environment id owning this project.
-        environment: String,
-        /// Project path id.
-        project: String,
-        /// MIME media type (raster or `image/svg+xml`).
-        media_type: String,
-        /// Decoded raw image bytes.
-        bytes: Vec<u8>,
-    },
     /// Decode fetched file/attachment preview image bytes into the lightbox
     /// handle.
     DecodePreviewImage {
@@ -319,13 +308,6 @@ pub enum ServerEffect {
     },
     /// Regenerate a thread's title from the harness or conversation.
     Retitle(ThreadId),
-    /// Read a project's image icon if its `ETag` changed.
-    ReadProjectIcon {
-        /// Project path id.
-        project: String,
-        /// Previously cached `ETag`, if any.
-        etag: Option<String>,
-    },
     /// Delete a thread and optionally its managed worktree.
     Delete {
         /// Target thread id.
@@ -373,15 +355,6 @@ pub enum ServerEffect {
         /// Monotonic completion request id.
         request: u64,
         /// File query string.
-        query: String,
-    },
-    /// Search GitHub issues and pull requests for `#` completion.
-    SearchGitHub {
-        /// Active project path.
-        project: String,
-        /// Monotonic completion request id.
-        request: u64,
-        /// Issue/PR query string.
         query: String,
     },
     /// Promote a queued input to steer immediately.

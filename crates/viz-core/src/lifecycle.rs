@@ -28,7 +28,6 @@ pub struct Activity {
     pub updated_at: i64,
     /// The user's latest input.
     pub last_input_at: Option<i64>,
-    pub pull_request: Option<PullRequest>,
 }
 
 /// What the agent awaits from the user.
@@ -38,29 +37,17 @@ pub enum Awaiting {
     Question,
 }
 
-/// The pull request of a thread's branch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PullRequest {
-    /// Merged or closed.
-    pub finished: bool,
-    /// When it got that way.
-    pub changed_at: i64,
-}
-
 /// The rules that settle threads by themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     /// After this many milliseconds without activity.
     pub idle: Option<i64>,
-    /// When the pull request is merged or closed.
-    pub finished_pull_request: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
         Self {
             idle: Some(7 * DAY),
-            finished_pull_request: true,
         }
     }
 }
@@ -70,13 +57,9 @@ impl Default for Policy {
 pub fn project_policy(override_: Option<viz_protocol::ProjectAutoSettle>) -> Policy {
     match override_ {
         None => Policy::default(),
-        Some(viz_protocol::ProjectAutoSettle::Never) => Policy {
-            idle: None,
-            finished_pull_request: false,
-        },
+        Some(viz_protocol::ProjectAutoSettle::Never) => Policy { idle: None },
         Some(viz_protocol::ProjectAutoSettle::AfterDays { days }) => Policy {
             idle: Some(i64::from(days) * DAY),
-            ..Policy::default()
         },
     }
 }
@@ -247,13 +230,6 @@ fn settle_due(
         return None;
     }
     let last_input = activity.last_input_at.unwrap_or(i64::MIN);
-    if policy.finished_pull_request
-        && activity
-            .pull_request
-            .is_some_and(|pr| pr.finished && pr.changed_at >= last_input)
-    {
-        return Some(SettledBy::PullRequest);
-    }
     let idle = now.saturating_sub(activity.updated_at.max(last_input));
     policy
         .idle
@@ -311,10 +287,4 @@ pub fn sort_key(
         Shelf::Working | Shelf::Active | Shelf::Archived => -activity.updated_at,
     };
     (shelf, rank, Reverse(thread))
-}
-
-/// Poll visible threads and threads still in the active triage shelves.
-#[must_use]
-pub const fn poll_pull_request(visible: bool, archived: bool, settled: bool) -> bool {
-    visible || (!archived && !settled)
 }

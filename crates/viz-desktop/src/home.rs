@@ -182,9 +182,9 @@ fn state_b_hero(
     let inline_fit = !narrow && estimated_w <= lane_width - 16.0;
 
     let heading = if inline_fit {
-        state_b_inline_heading(s, project, open, t)
+        state_b_inline_heading(project, open, t)
     } else {
-        state_b_stacked_heading(s, project, lane_width, narrow, open, t)
+        state_b_stacked_heading(project, lane_width, narrow, open, t)
     };
 
     if open {
@@ -228,7 +228,7 @@ fn state_b_hero(
         .child(row().mt(S8).h(S24).center().child(without))
 }
 
-fn state_b_inline_heading(s: &Desktop, project: &Project, open: bool, t: &Theme) -> El {
+fn state_b_inline_heading(project: &Project, open: bool, t: &Theme) -> El {
     let project_font = TextStyle {
         weight: 520.0,
         ..t.hero
@@ -255,7 +255,7 @@ fn state_b_inline_heading(s: &Desktop, project: &Project, open: bool, t: &Theme)
                     row()
                         .center_y()
                         .gap(S8)
-                        .child(ui::project_mark(s, Some(project), 22.0, t))
+                        .child(ui::project_mark(Some(project), 22.0, t))
                         .child(text(&project.name).font(project_font).color(t.text_strong)),
                 )
                 .child(hover_underline(open, t.text_strong, t.muted)),
@@ -273,7 +273,6 @@ fn state_b_inline_heading(s: &Desktop, project: &Project, open: bool, t: &Theme)
 }
 
 fn state_b_stacked_heading(
-    s: &Desktop,
     project: &Project,
     lane_width: f32,
     narrow: bool,
@@ -310,7 +309,7 @@ fn state_b_stacked_heading(
                     row()
                         .center_y()
                         .gap(S6)
-                        .child(ui::project_mark(s, Some(project), 16.0, t))
+                        .child(ui::project_mark(Some(project), 16.0, t))
                         .child(
                             text(&project.name)
                                 .font(trigger_font)

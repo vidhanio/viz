@@ -25,7 +25,6 @@ image.workspace = true
 pulldown-cmark.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
-reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 schemars.workspace = true
 sd-notify.workspace = true
@@ -50,13 +49,11 @@ tokio-tungstenite.workspace = true
 tokio-util = { workspace = true, features = ["compat", "rt"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 viz-acp.workspace = true
 viz-core.workspace = true
 viz-fs.workspace = true
 viz-git.workspace = true
-viz-github.workspace = true
 viz-protocol.workspace = true
 viz-config.workspace = true
 

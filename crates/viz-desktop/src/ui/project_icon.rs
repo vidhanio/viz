@@ -1,14 +1,11 @@
 //! Deterministic project colour hashing, squircle monograms, and custom project
 //! icon tiles.
 
-use rune::{Color, El, Icon, SurfaceFit, TextStyle, el, icon, row, text};
+use rune::{Color, El, Icon, TextStyle, icon, row, text};
 use viz_client::protocol::{Project, ProjectIcon};
 
 use super::icons::MESSAGE_SQUARE_DASHED;
-use crate::{
-    app::Desktop,
-    theme::{Theme, squircle_radius},
-};
+use crate::theme::{Theme, squircle_radius};
 
 /// Stable hash mapping a project name onto one of the nine `project_palette`
 /// slots (`(h * 31 + cp) % 9`).
@@ -102,25 +99,12 @@ pub fn no_project_mark(size: f32, t: &Theme) -> El {
 
 /// Renders a project's `size × size` squircle icon tile, or
 /// [`no_project_mark`] when `project` is `None`.
-pub fn project_mark(s: &Desktop, project: Option<&Project>, size: f32, t: &Theme) -> El {
+pub fn project_mark(project: Option<&Project>, size: f32, t: &Theme) -> El {
     let Some(project) = project else {
         return no_project_mark(size, t);
     };
     match &project.settings.icon {
-        ProjectIcon::Automatic | ProjectIcon::OwnerAvatar | ProjectIcon::Uploaded { .. } => {
-            if let Some(image) = s
-                .project_icon_image(&project.path)
-                .filter(|image| image.is_ready() && image.error().is_none())
-            {
-                return el()
-                    .size(size, size)
-                    .radius(squircle_radius(size))
-                    .clip_rounded(squircle_radius(size))
-                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                    .a11y_hidden();
-            }
-            project_monogram(&project.name, size, None, t)
-        }
+        ProjectIcon::Automatic => project_monogram(&project.name, size, None, t),
         ProjectIcon::Lucide { name, color } => {
             let glyph = lucide_by_name(name);
             let color_idx = palette_index(color);

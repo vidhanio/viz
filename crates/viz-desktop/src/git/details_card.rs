@@ -35,7 +35,7 @@ pub fn card(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
         workspace(s, density, t),
         subagents(s, id, t, layer),
         usage(s, t),
-        version_control(s, id, density, t, layer),
+        changed_files(s, t),
     ];
     let mut body = col().w_full();
     for (i, item) in sections.into_iter().flatten().enumerate() {
@@ -104,53 +104,54 @@ fn workspace(s: &Desktop, density: Density, t: &Theme) -> Option<El> {
     ))
 }
 
-fn version_control(
-    s: &Desktop,
-    id: viz_client::protocol::ThreadId,
-    density: Density,
-    t: &'static Theme,
-    layer: &mut Vec<El>,
-) -> Option<El> {
+fn changed_files(s: &Desktop, t: &Theme) -> Option<El> {
     let project = s.model.project()?;
-    let mut rows = Vec::new();
     if !project.git {
         let path = project.path.clone();
-        rows.push(
-            ui::list_row("initialize-git", "Initialize Git")
+        return Some(section(
+            "Workspace setup",
+            [ui::list_row("initialize-git", "Initialize Git")
                 .leading_icon(&ui::GIT_BRANCH_PLUS)
                 .disabled(!s.model.connected() || s.model.busy() || s.model.git.busy)
                 .on_press_tx(move |s: &mut Desktop, tx| {
                     super::dispatch(s, GitMsg::Request(Request::Init(path.clone())), tx);
                 })
-                .build(t),
-        );
-    } else if let Some(status) = &s.model.git.status {
-        if density != Density::Essential {
-            rows.extend(super::toolbar::thread(s, t, layer));
-        }
-        rows.push(super::branch_picker::view(s, t, layer));
-        if let Some(pr) = s
-            .model
-            .summary(id)
-            .and_then(|summary| summary.pull_request.as_ref())
-            .filter(|pr| status.branch.as_deref() == Some(&pr.head))
-        {
-            rows.push(super::pr_row::view(s, pr, t, layer));
-        }
-        if density == Density::Full
-            || (density == Density::Compact && (git::dirty(status) || s.model.git.busy))
-        {
-            rows.push(super::actions::view(s, status, t, layer));
-        }
-    } else {
-        rows.push(
-            text("Waiting for Git status…")
-                .font(t.small)
-                .color(t.muted)
-                .padding(8.0),
-        );
+                .build(t)],
+            t,
+        ));
     }
-    Some(section("Version Control", rows, t))
+    let changes = &s.model.git.status.as_ref()?.changes;
+    let rows = changes
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            let path = file.new_path.as_ref().or(file.old_path.as_ref())?;
+            let mut row = ui::list_row(format!("changed-file-{index}"), path);
+            let previous = file.old_path.as_ref().filter(|old| *old != path);
+            if let Some(old) = previous {
+                row = row.subtitle(format!("From {old}"));
+            }
+            if let Some(stats) = file.stats {
+                let added = u32::try_from(stats.added).unwrap_or(u32::MAX);
+                let removed = u32::try_from(stats.removed).unwrap_or(u32::MAX);
+                row = row.trailing(ui::diff_stat(added, removed, t));
+            }
+            let label = previous.map_or_else(|| path.clone(), |old| format!("{old} → {path}"));
+            Some(ui::with_tooltip(row.build(t), &label, None))
+        });
+    let notice = if changes.incomplete {
+        Some("Some files or line counts were omitted")
+    } else if changes.files.is_empty() {
+        Some("No changes")
+    } else {
+        None
+    };
+    Some(section(
+        "Changed Files",
+        rows.chain(notice.map(|notice| text(notice).font(t.small).color(t.muted).padding(8.0))),
+        t,
+    ))
 }
 
 #[expect(

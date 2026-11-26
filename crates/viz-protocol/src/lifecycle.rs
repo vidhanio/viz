@@ -46,8 +46,6 @@ pub enum Standing {
 pub enum SettledBy {
     User,
     Inactivity,
-    /// Its pull request was merged or closed.
-    PullRequest,
 }
 
 /// A thread's say in automatic settlement.

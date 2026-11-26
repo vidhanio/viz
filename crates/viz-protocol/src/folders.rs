@@ -115,27 +115,3 @@ pub struct CloneStatus {
     pub id: CloneId,
     pub state: CloneState,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct GitHubRepositories {
-    pub host: Option<String>,
-    pub query: Option<String>,
-    pub page: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubRepository {
-    pub name: String,
-    pub full_name: String,
-    pub default_branch: String,
-    pub clone_url: String,
-    pub ssh_url: String,
-    pub avatar_url: String,
-    pub private: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct GitHubRepositoryList {
-    pub repositories: Vec<GitHubRepository>,
-}

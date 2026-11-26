@@ -7,10 +7,10 @@ pub use super::server_msg::ServerMsg;
 use super::{
     selection::{clear_selection, focus_draft, show_thread},
     server_sync::{
-        apply_attachments_loaded, apply_history_loaded, apply_launch_failed,
-        apply_project_icon_loaded, apply_select_failed, apply_send_failed, apply_thread_created,
-        apply_thread_state, apply_thread_triaged, apply_thread_view, apply_workspace_delta,
-        apply_workspace_sync, is_active_env, rollback_optimistic,
+        apply_attachments_loaded, apply_history_loaded, apply_launch_failed, apply_select_failed,
+        apply_send_failed, apply_thread_created, apply_thread_state, apply_thread_triaged,
+        apply_thread_view, apply_workspace_delta, apply_workspace_sync, is_active_env,
+        rollback_optimistic,
     },
     timeline::{apply_entry_loaded, apply_thread_forked},
 };
@@ -277,11 +277,6 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 model.composer.completion.files = Some(result);
             }
         }
-        ServerMsg::GitHubSearchResult { request, result } => {
-            if model.composer.completion.request == request {
-                model.composer.completion.github = Some(result);
-            }
-        }
         ServerMsg::ThreadSearchResult { request, result } => {
             if model.palette.open
                 && model.palette.request == request
@@ -307,14 +302,6 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             if let Some(summary) = model.cache_mut().summary_mut(thread) {
                 summary.title = title;
             }
-        }
-        ServerMsg::ProjectIconLoaded {
-            environment,
-            project,
-            etag,
-            image,
-        } => {
-            apply_project_icon_loaded(model, &environment, &project, etag, image, &mut effects);
         }
         ServerMsg::MutationFailed {
             op_id,

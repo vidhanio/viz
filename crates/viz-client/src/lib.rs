@@ -8,7 +8,7 @@ pub use viz_protocol as protocol;
 
 pub use crate::{
     client::{Client, Connection},
-    content::{ContentClient, DownloadedContent, ProjectIconFetch},
+    content::{ContentClient, DownloadedContent},
     endpoint::{Endpoint, ResolveEndpointError},
     error::{Error, Result},
 };

@@ -105,7 +105,6 @@ const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) 
     match request {
         ContentRequest::GetAttachment { .. } => (attachment, "content.getAttachment"),
         ContentRequest::GetFile { .. } => (MethodScope::OPERATOR, "content.getFile"),
-        ContentRequest::GetProjectIcon { .. } => (MethodScope::OPERATOR, "content.getProjectIcon"),
         ContentRequest::GetEntry { .. } => (attachment, "content.getEntry"),
         ContentRequest::UploadChunk { .. } => (stage, "content.uploadChunk"),
         ContentRequest::UploadStage { .. } => (stage, "content.uploadStage"),
@@ -147,19 +146,6 @@ async fn handle_request(
                 .read_file_chunk(root, &path, variant, offset, clamp_chunk_len(len))
                 .await;
             send_chunk_reply(outgoing, id, offset, reply).await?;
-        }
-        ContentRequest::GetProjectIcon {
-            id,
-            project,
-            etag,
-            offset,
-            len,
-        } => {
-            let reply = server
-                .workspace
-                .read_project_icon_chunk(&project, etag.as_deref(), offset, clamp_chunk_len(len))
-                .await;
-            send_project_icon_reply(outgoing, id, offset, reply).await?;
         }
         ContentRequest::GetEntry {
             id,
@@ -416,45 +402,6 @@ async fn send_uploaded_reply(
     }
 }
 
-async fn send_project_icon_reply(
-    outgoing: &mpsc::Sender<Message>,
-    id: u64,
-    offset: u64,
-    reply: Result<crate::workspace::ProjectIconChunk, Error>,
-) -> Result<()> {
-    match reply {
-        Ok(crate::workspace::ProjectIconChunk::Chunk {
-            bytes,
-            total_size,
-            mime,
-            etag,
-        }) => {
-            let eof = offset.saturating_add(bytes.len() as u64) >= total_size;
-            send_frame(
-                outgoing,
-                &ContentResponse::Chunk {
-                    id,
-                    total_size,
-                    mime,
-                    etag: Some(etag),
-                    rev: None,
-                    offset,
-                    eof,
-                },
-                &bytes,
-            )
-            .await
-        }
-        Ok(crate::workspace::ProjectIconChunk::NotModified { etag }) => {
-            send_frame(outgoing, &ContentResponse::NotModified { id, etag }, &[]).await
-        }
-        Ok(crate::workspace::ProjectIconChunk::Empty) => {
-            send_frame(outgoing, &ContentResponse::Empty { id }, &[]).await
-        }
-        Err(error) => send_error(outgoing, id, &error).await,
-    }
-}
-
 async fn send_entry_chunk_reply(
     outgoing: &mpsc::Sender<Message>,
     id: u64,
@@ -470,7 +417,6 @@ async fn send_entry_chunk_reply(
                     id,
                     total_size,
                     mime: "application/json".to_owned(),
-                    etag: None,
                     rev: Some(rev),
                     offset,
                     eof,
@@ -498,7 +444,6 @@ async fn send_chunk_reply(
                     id,
                     total_size,
                     mime,
-                    etag: None,
                     rev: None,
                     offset,
                     eof,

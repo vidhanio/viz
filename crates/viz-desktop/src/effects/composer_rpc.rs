@@ -1,9 +1,7 @@
-//! Asynchronous composer RPC helpers: ranked file search, GitHub `#`
-//! pull-request/issue search, queued-input mutations.
+//! Asynchronous composer RPC helpers for ranked file search and queued inputs.
 
 use viz_client::protocol::{
-    GitHubItemKind, GitHubSearch, Patch, RemoveQueuedInput, RunId, SearchFiles, SteerQueuedInput,
-    ThreadId, UpdateQueuedInput,
+    Patch, RemoveQueuedInput, RunId, SearchFiles, SteerQueuedInput, ThreadId, UpdateQueuedInput,
 };
 
 use super::server::Session;
@@ -29,37 +27,6 @@ impl Session<'_> {
                 .await
                 .map_err(|error| error.to_string());
             ServerMsg::FileSearchResult { request, result }
-        });
-    }
-
-    /// Searches GitHub pull requests and issues for a project's `#` mention
-    /// drawer, placing pull requests ahead of issues.
-    pub(super) fn search_github(&mut self, project: String, request: u64, query: String) {
-        let client = self.client.clone();
-        self.spawn_msg(async move {
-            let pr_req = GitHubSearch {
-                project: project.clone(),
-                kind: GitHubItemKind::PullRequest,
-                query: query.clone(),
-                page: Some(1),
-            };
-            let issue_req = GitHubSearch {
-                project,
-                kind: GitHubItemKind::Issue,
-                query,
-                page: Some(1),
-            };
-            let (prs, issues) = tokio::join!(client.request(&pr_req), client.request(&issue_req));
-            let result = match (prs, issues) {
-                (Ok(mut pr_list), Ok(issue_list)) => {
-                    pr_list.items.extend(issue_list.items);
-                    Ok(pr_list.items)
-                }
-                (Ok(pr_list), Err(_)) => Ok(pr_list.items),
-                (Err(_), Ok(issue_list)) => Ok(issue_list.items),
-                (Err(error), Err(_)) => Err(error.to_string()),
-            };
-            ServerMsg::GitHubSearchResult { request, result }
         });
     }
 

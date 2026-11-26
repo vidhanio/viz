@@ -11,7 +11,6 @@ mod folders;
 mod fork;
 mod form;
 mod git;
-mod github;
 mod history;
 mod ids;
 mod interactions;
@@ -46,20 +45,13 @@ pub use content::{
 pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftList, DraftTarget, ListDrafts, SaveDraft};
 pub use folders::{
     BrowseFolders, CancelClone, CloneId, ClonePhase, CloneState, CloneStatus, CreateFolder,
-    FolderCreated, FolderEntries, FolderEntry, FolderIssue, GitHubRepositories, GitHubRepository,
-    GitHubRepositoryList, InitRepository, ReadClone, StartClone,
+    FolderCreated, FolderEntries, FolderEntry, FolderIssue, InitRepository, ReadClone, StartClone,
 };
 pub use fork::{ForkPoint, ForkSource, ForkThread, Forked};
 pub use form::{FieldKind, QuestionField, question_fields};
 pub use git::{
-    CheckpointEdge, GitAction, GitActionRequest, GitActionResult, GitDiff, GitDiffFile,
-    GitDiffLine, GitDiffRequest, GitDiffTarget, GitFailure, GitFileKind, GitHunk, GitLineStats,
-    GitStatus, GitStatusRequest, RestoreCheckpoint, UnwatchGit, WatchGit,
-};
-pub use github::{
-    GitHubAuth, GitHubAuthState, GitHubCheck, GitHubChecks, GitHubCreatePull, GitHubItem,
-    GitHubItemKind, GitHubLaunch, GitHubPull, GitHubPullPage, GitHubPullState, GitHubReview,
-    GitHubSearch, GitHubSearchResult,
+    GitChanges, GitChangesFile, GitChangesRequest, GitFailure, GitFileKind, GitLineStats,
+    GitStatus, GitStatusRequest, UnwatchGit, WatchGit,
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, ListEntries,
@@ -239,22 +231,13 @@ methods! {
     BrowseFolders => "folders.browse", FolderEntries, OP;
     CreateFolder => "folder.create", FolderCreated, OP;
     GitStatusRequest => "git.status", GitStatus, OP;
-    GitActionRequest => "git.action", GitActionResult, OP;
-    RestoreCheckpoint => "git.restoreCheckpoint", Empty, OP;
-    GitDiffRequest => "git.diff", GitDiff, OP;
+    GitChangesRequest => "git.changes", GitChanges, OP;
     WatchGit => "git.watch", GitStatus, OP;
     UnwatchGit => "git.unwatch", Empty, OP;
     InitRepository => "git.init", FolderCreated, OP;
     StartClone => "project.clone", CloneStatus, OP;
     ReadClone => "project.cloneStatus", CloneStatus, OP;
     CancelClone => "project.cancelClone", CloneStatus, OP;
-    GitHubAuth => "github.auth", GitHubAuthState, OP;
-    GitHubSearch => "github.search", GitHubSearchResult, OP;
-    GitHubChecks => "github.checks", Vec<GitHubCheck>, OP;
-    GitHubPullPage => "github.reviews", Vec<GitHubReview>, OP;
-    GitHubCreatePull => "github.createPull", GitHubItem, OP;
-    GitHubLaunch => "github.launch", Launched, OP;
-    GitHubRepositories => "github.repositories", GitHubRepositoryList, OP;
     RemoveProject => "project.remove", Empty, OP_PEER;
     ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
     HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;

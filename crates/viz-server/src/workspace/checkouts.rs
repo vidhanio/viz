@@ -14,9 +14,7 @@ use viz_core::{
 use viz_protocol::{MoveThread, Moved, ThreadId, Worktree, WorktreeList, WorktreeTarget};
 
 use super::{
-    Workspace,
-    git::CheckoutAction,
-    runs,
+    Workspace, runs,
     sql::{Conn, exec, row, rows},
     store::{self, Handoff},
     worktree::{self, Placement},
@@ -178,7 +176,7 @@ impl Workspace {
                     .db
                     .write(move |conn| {
                         Self::require_unused(conn, &path_for_write, None)?;
-                        ws.reserve(Path::new(&path_for_write), CheckoutAction::RemoveWorktree)
+                        ws.reserve(Path::new(&path_for_write))
                     })
                     .await?;
                 let result = worktree::remove(&workspace.worktrees, &path, force).await;

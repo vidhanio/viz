@@ -9,7 +9,7 @@ use viz_core::{
     handoff::{self, Reason},
     runs::{self as decisions, Settlement, Signals, Stop, TurnEnd},
 };
-use viz_protocol::{CheckpointEdge, ThreadId, Withdrawal};
+use viz_protocol::{ThreadId, Withdrawal};
 
 use super::{
     Workspace, attachments,
@@ -63,7 +63,7 @@ impl Workspace {
     /// finish. Content racing the next prompt is folded into that prompt's
     /// transcript, with patches still applied to the original tool entries.
     /// The harness acts on its own, so the continuation occupies its checkout
-    /// only when no exclusive Git action already holds it.
+    /// only when the worktree is not being removed.
     pub(super) async fn continue_idle(
         &self,
         thread: ThreadId,
@@ -78,7 +78,6 @@ impl Workspace {
         };
         let pending = session.idle_updates();
         let run = turn.run;
-        self.checkpoint(thread, run, CheckpointEdge::Before).await;
         let cancel = &turn.cancel;
         let mut transcript = Transcript::new(entry.to_string(), Arc::default());
         let result = driver
@@ -204,7 +203,6 @@ impl Workspace {
         end: Result<TurnEnd, Error>,
     ) -> Result<(), Error> {
         let run = turn.run;
-        self.checkpoint(thread, run, CheckpointEdge::After).await;
         let driver = Arc::clone(driver);
         let closing = self.closing.clone();
         let steered = turn.steer.clone();

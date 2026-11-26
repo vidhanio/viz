@@ -2,18 +2,17 @@
 //! runs.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use viz_git::{CheckoutActivity, DiffTarget, Head, Repository};
+use viz_git::Repository;
 use viz_protocol::{
-    GitAction, GitActionRequest, GitActionResult, GitDiff, GitDiffFile, GitDiffLine,
-    GitDiffRequest, GitDiffTarget, GitFileKind, GitHunk, GitLineStats, GitStatus, ThreadId,
+    GitChanges, GitChangesFile, GitChangesRequest, GitFileKind, GitLineStats, GitStatus, ThreadId,
 };
 
-use super::{Workspace, notifications::Updates, store, worker::Workers};
+use super::{Workspace, store, worker::Workers};
 use crate::error::Error;
 
 impl Workspace {
@@ -27,89 +26,20 @@ impl Workspace {
 
     pub(crate) async fn git_status(&self, repo: &Repository) -> Result<GitStatus, Error> {
         let checkout = checkout_path(repo)?;
-        let cancel = &self.closing;
-        let (head, entries, tracking, diff, operation) = tokio::try_join!(
-            repo.head(cancel),
-            repo.status(cancel),
-            repo.ahead_behind(cancel),
-            repo.diff(DiffTarget::Uncommitted, cancel),
-            repo.operation(cancel),
-        )?;
-        let (branch, commit) = match head {
-            Head::Branch { name, commit } => (Some(name), Some(commit)),
-            Head::Detached { commit } => (None, Some(commit)),
-            Head::Unborn { name } => (Some(name), None),
-        };
-        let (upstream, ahead, behind) = tracking.map_or((None, 0, 0), |tracking| {
-            (Some(tracking.upstream), tracking.ahead, tracking.behind)
-        });
-        let operation = self
-            .reservations
-            .lock()
-            .actions
-            .get(checkout)
-            .map(|action| action.label().to_owned())
-            .or(operation);
+        let (branch, changes) =
+            tokio::try_join!(repo.branch(&self.closing), repo.changes(&self.closing),)?;
         Ok(GitStatus {
             checkout: store::path_text(checkout)?.to_owned(),
             branch,
-            commit,
-            upstream,
-            ahead,
-            behind,
-            staged: entries.iter().filter(|entry| entry.staged).count(),
-            unstaged: entries.iter().filter(|entry| entry.unstaged).count(),
-            untracked: entries.iter().filter(|entry| entry.untracked).count(),
-            conflicted: entries.iter().filter(|entry| entry.conflicted).count(),
-            stats: line_stats(diff.stats),
-            operation,
+            changes: wire_changes(changes),
         })
-    }
-
-    pub(super) async fn git_action(
-        self: &Arc<Self>,
-        request: GitActionRequest,
-    ) -> Result<GitActionResult, Error> {
-        let workspace = Arc::clone(self);
-        self.jobs
-            .spawn(async move { workspace.apply_git_action(request).await })
-            .await
-            .map_err(viz_git::Error::from)?
-    }
-
-    /// Reserves the thread's checkout, then runs the action with the database
-    /// free. Actions that move `HEAD` or rewrite the working tree also exclude
-    /// turns in that checkout; see [`Reservations`].
-    async fn apply_git_action(&self, request: GitActionRequest) -> Result<GitActionResult, Error> {
-        let GitActionRequest { thread, action } = request;
-        let repo = self.git_repository(thread).await?;
-        let checkout = checkout_path(&repo)?.to_owned();
-        let exclusive = matches!(action, GitAction::SwitchBranch { .. } | GitAction::Pull);
-        let reservation = self.reserve(
-            &checkout,
-            CheckoutAction::Git {
-                label: action_name(&action),
-                exclusive,
-            },
-        )?;
-        let result = run_action(&repo, action, &self.closing).await;
-        drop(reservation);
-        if exclusive && result.is_ok() {
-            self.invalidate_checkout_pulls(&checkout).await;
-        }
-        result.map(|commit| GitActionResult { commit })
     }
 
     /// Claims `root` for `action`, failing with [`viz_git::Error::Busy`] while
     /// another action holds it or, for an exclusive action, while a turn runs
     /// in it. The claim lasts until the returned guard drops.
-    pub(super) fn reserve(
-        &self,
-        root: &Path,
-        action: CheckoutAction,
-    ) -> Result<Reservation, Error> {
-        self.reservations
-            .reserve(&self.updates, &self.workers, root, action)
+    pub(super) fn reserve(&self, root: &Path) -> Result<Reservation, Error> {
+        self.reservations.reserve(&self.workers, root)
     }
 
     /// The checkout root a thread's turns occupy, if it runs in a repository.
@@ -121,39 +51,24 @@ impl Workspace {
         }
     }
 
-    pub(super) async fn git_diff(&self, request: GitDiffRequest) -> Result<GitDiff, Error> {
+    pub(super) async fn git_changes(
+        &self,
+        request: GitChangesRequest,
+    ) -> Result<GitChanges, Error> {
         let repo = self.git_repository(request.thread).await?;
-        let target = match &request.target {
-            GitDiffTarget::Working => DiffTarget::Uncommitted,
-            GitDiffTarget::Staged => DiffTarget::Staged,
-            GitDiffTarget::Base { revision } => DiffTarget::Base(revision),
-            GitDiffTarget::Commit { revision } => DiffTarget::Commit(revision),
-            GitDiffTarget::Turn { run } => {
-                return self
-                    .checkpoint_diff(&repo, request.thread, Some(*run))
-                    .await;
-            }
-            GitDiffTarget::Thread => {
-                return self.checkpoint_diff(&repo, request.thread, None).await;
-            }
-        };
-        Ok(wire_diff(repo.diff(target, &self.closing).await?))
+        Ok(wire_changes(repo.changes(&self.closing).await?))
     }
 }
 
 /// Exclusive operations on checkouts and the turns running in them.
 ///
-/// Git work runs with the database free, so this registry, not the write
-/// lease, keeps a pull, branch switch, checkpoint restore, or worktree removal
-/// from overlapping a turn in the same checkout. Workers register a turn
-/// under the write lease as they claim it and skip the claim while an
-/// exclusive action holds the checkout; releasing that action wakes them.
+/// Worktree removal excludes turns in that checkout until its guard drops.
 #[derive(Default)]
 pub(super) struct Reservations(std::sync::Mutex<Held>);
 
 #[derive(Default)]
 pub(super) struct Held {
-    actions: HashMap<PathBuf, CheckoutAction>,
+    removals: HashSet<PathBuf>,
     /// Turns under way per checkout root.
     turns: HashMap<PathBuf, usize>,
 }
@@ -179,41 +94,29 @@ impl Reservations {
 
     /// Whether `path` lies in a worktree being removed.
     pub(super) fn removing(&self, path: &Path) -> bool {
-        self.lock().actions.iter().any(|(root, action)| {
-            matches!(action, CheckoutAction::RemoveWorktree) && path.starts_with(root)
-        })
+        self.lock().excludes(path)
     }
 
     pub(super) fn reserve(
         self: &Arc<Self>,
-        updates: &Arc<Updates>,
         workers: &Arc<Workers>,
         root: &Path,
-        action: CheckoutAction,
     ) -> Result<Reservation, Error> {
         let mut held = self.lock();
-        let covers = |other: &Path| match action {
-            CheckoutAction::RemoveWorktree => other.starts_with(root),
-            CheckoutAction::Git { .. } => other == root,
-        };
-        let busy = held.actions.contains_key(root)
-            || held.actions.iter().any(|(other, held)| {
-                matches!(held, CheckoutAction::RemoveWorktree) && root.starts_with(other)
-            })
-            || (action.excludes_turns() && held.turns.keys().any(|turn| covers(turn)));
+        let busy = held
+            .removals
+            .iter()
+            .any(|other| root.starts_with(other) || other.starts_with(root))
+            || held.turns.keys().any(|turn| turn.starts_with(root));
         if busy {
             return Err(viz_git::Error::Busy.into());
         }
-        let exclusive = action.excludes_turns();
-        held.actions.insert(root.to_owned(), action);
+        held.removals.insert(root.to_owned());
         drop(held);
-        updates.git_activity();
         Ok(Reservation {
             reservations: Arc::clone(self),
-            updates: Arc::clone(updates),
             workers: Arc::clone(workers),
             root: root.to_owned(),
-            exclusive,
         })
     }
 
@@ -239,55 +142,21 @@ impl Reservations {
 
 impl Held {
     fn excludes(&self, root: &Path) -> bool {
-        self.actions.iter().any(|(held, action)| match action {
-            CheckoutAction::RemoveWorktree => root.starts_with(held),
-            CheckoutAction::Git { exclusive, .. } => *exclusive && held == root,
-        })
-    }
-}
-
-/// An operation holding a checkout.
-pub(super) enum CheckoutAction {
-    Git {
-        label: &'static str,
-        /// Moves `HEAD` or rewrites the working tree, so no turn may run.
-        exclusive: bool,
-    },
-    RemoveWorktree,
-}
-
-impl CheckoutAction {
-    const fn label(&self) -> &'static str {
-        match self {
-            Self::Git { label, .. } => label,
-            Self::RemoveWorktree => "remove_worktree",
-        }
-    }
-
-    const fn excludes_turns(&self) -> bool {
-        match self {
-            Self::Git { exclusive, .. } => *exclusive,
-            Self::RemoveWorktree => true,
-        }
+        self.removals.iter().any(|held| root.starts_with(held))
     }
 }
 
 /// Holds a checkout for an action until dropped.
 pub(super) struct Reservation {
     reservations: Arc<Reservations>,
-    updates: Arc<Updates>,
     workers: Arc<Workers>,
     root: PathBuf,
-    exclusive: bool,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.reservations.lock().actions.remove(&self.root);
-        self.updates.git_activity();
-        if self.exclusive {
-            self.workers.wake_all();
-        }
+        self.reservations.lock().removals.remove(&self.root);
+        self.workers.wake_all();
     }
 }
 
@@ -319,57 +188,21 @@ pub(super) fn checkout_path(repo: &Repository) -> Result<&Path, viz_git::Error> 
         .ok_or(viz_git::Error::Bare)
 }
 
-async fn run_action(
-    repo: &Repository,
-    action: GitAction,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Option<String>, Error> {
-    match action {
-        GitAction::CreateBranch { name, start } => {
-            repo.create_branch(&name, &start, cancel).await?;
-        }
-        GitAction::SwitchBranch { name } => {
-            repo.switch_branch(&name, CheckoutActivity::Idle, cancel)
-                .await?;
-        }
-        GitAction::Commit { paths, message } => {
-            let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-            return Ok(Some(repo.commit(&paths, &message, cancel).await?));
-        }
-        GitAction::Push { remote } => repo.push(&remote, cancel).await?,
-        GitAction::Fetch { remote } => repo.fetch(&remote, cancel).await?,
-        GitAction::Pull => repo.pull(CheckoutActivity::Idle, cancel).await?,
-    }
-    Ok(None)
-}
-
-const fn action_name(action: &GitAction) -> &'static str {
-    match action {
-        GitAction::CreateBranch { .. } => "create_branch",
-        GitAction::SwitchBranch { .. } => "switch_branch",
-        GitAction::Commit { .. } => "commit",
-        GitAction::Push { .. } => "push",
-        GitAction::Fetch { .. } => "fetch",
-        GitAction::Pull => "pull",
-    }
-}
-
-pub(super) const fn line_stats(stats: viz_git::LineStats) -> GitLineStats {
+const fn line_stats(stats: viz_git::LineStats) -> GitLineStats {
     GitLineStats {
         added: stats.added,
         removed: stats.removed,
     }
 }
 
-pub(super) fn wire_diff(diff: viz_git::Diff) -> GitDiff {
-    GitDiff {
-        revision: diff.revision.to_string(),
+fn wire_changes(diff: viz_git::Changes) -> GitChanges {
+    GitChanges {
         stats: line_stats(diff.stats),
-        truncated: diff.truncated,
+        incomplete: diff.incomplete,
         files: diff
             .files
             .into_iter()
-            .map(|file| GitDiffFile {
+            .map(|file| GitChangesFile {
                 old_path: file
                     .old_path
                     .map(|path| path.to_string_lossy().into_owned()),
@@ -387,30 +220,8 @@ pub(super) fn wire_diff(diff: viz_git::Diff) -> GitDiff {
                     viz_git::FileKind::Untracked => GitFileKind::Untracked,
                     viz_git::FileKind::Other => GitFileKind::Other,
                 },
-                binary: file.binary,
-                truncated: file.truncated,
+                incomplete: file.incomplete,
                 stats: file.stats.map(line_stats),
-                hunks: file
-                    .hunks
-                    .into_iter()
-                    .map(|hunk| GitHunk {
-                        old_start: hunk.old_start,
-                        old_lines: hunk.old_lines,
-                        new_start: hunk.new_start,
-                        new_lines: hunk.new_lines,
-                        header: String::from_utf8_lossy(&hunk.header).into_owned(),
-                        lines: hunk
-                            .lines
-                            .into_iter()
-                            .map(|line| GitDiffLine {
-                                origin: line.origin,
-                                old_line: line.old_line,
-                                new_line: line.new_line,
-                                content: String::from_utf8_lossy(&line.content).into_owned(),
-                            })
-                            .collect(),
-                    })
-                    .collect(),
             })
             .collect(),
     }

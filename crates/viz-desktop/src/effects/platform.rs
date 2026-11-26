@@ -19,8 +19,6 @@ use crate::{
 
 /// Maximum raw attachment size matching the server's prompt budget.
 const FILE_LIMIT: usize = viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES;
-/// Maximum uploaded project icon size matching the server's 1 MiB cap.
-const ICON_LIMIT: usize = 1024 * 1024;
 
 /// Loads attachments synchronously from `source` (intended for the blocking
 /// thread pool).
@@ -169,21 +167,6 @@ pub fn spawn_notify(thread: ThreadId, title: &str, body: &'static str) {
         .body(body)
         .info("thread", thread.to_string());
     _ = rune_notify::post(&note);
-}
-
-/// Read a user-selected icon file on the blocking pool.
-pub(super) fn pick_project_icon() -> io::Result<Option<DraftAttachment>> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Choose project icon")
-        .add_filter(
-            "Images",
-            &["png", "jpg", "jpeg", "gif", "webp", "ico", "svg"],
-        )
-        .pick_file()
-    else {
-        return Ok(None);
-    };
-    read_file(&path, ICON_LIMIT, "exceeds 1 MiB").map(Some)
 }
 
 /// Checks that a preview path still points to a regular file in the workspace

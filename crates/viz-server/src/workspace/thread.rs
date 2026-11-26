@@ -420,10 +420,7 @@ impl Workspace {
                     }
                     runs::idle(conn, thread)?;
                     Self::require_unused(conn, &path_for_write, Some(thread))?;
-                    let reservation = ws.reserve(
-                        Path::new(&path_for_write),
-                        super::git::CheckoutAction::RemoveWorktree,
-                    )?;
+                    let reservation = ws.reserve(Path::new(&path_for_write))?;
                     let driver = ws.workers.remove(thread);
                     Ok((reservation, driver))
                 })
@@ -439,8 +436,8 @@ impl Workspace {
         let release = reserved
             .as_ref()
             .map(|(path, token, _)| (path.clone(), token.clone()));
-        let updates = Arc::clone(&self.updates);
         let workers = Arc::clone(&self.workers);
+        let updates = Arc::clone(&self.updates);
         let (driver, binding) = self
             .db
             .write(move |conn| {
@@ -460,7 +457,6 @@ impl Workspace {
                     )?;
                 }
                 tasks::store::release(&tx, thread)?;
-                super::checkpoints::queue_releases(&tx, thread)?;
                 let count = exec(&tx, "DELETE FROM threads WHERE id = ?1", [thread.into()])?;
                 if count == 0 {
                     return Err(Error::NoThread(thread));

@@ -1,12 +1,8 @@
-//! Typed Git and GitHub requests on the active session.
+//! Typed Git requests on the active session.
 
 use viz_client::{
-    Client, Error,
-    protocol::{
-        BranchList, EntryId, GitAction, GitActionRequest, GitDiff, GitDiffRequest, GitDiffTarget,
-        GitFailure, GitHubCheck, GitHubChecks, GitHubCreatePull, GitHubPullPage, GitHubReview,
-        InitRepository, ListBranches, RestoreCheckpoint, ThreadId, UnwatchGit, WatchGit,
-    },
+    Client,
+    protocol::{BranchList, InitRepository, ListBranches, ThreadId, UnwatchGit, WatchGit},
 };
 
 use super::server::Session;
@@ -20,30 +16,12 @@ pub enum Request {
         query: String,
         offset: Option<usize>,
     },
-    Preview,
-    Action(GitAction),
-    CreateCheckout {
-        name: String,
-        start: String,
-    },
     Init(String),
-    Checks(String),
-    Reviews(u64),
-    CreatePull {
-        title: String,
-        body: String,
-        draft: bool,
-        base: Option<String>,
-    },
-    Restore(EntryId),
 }
 
 #[derive(Debug, Clone)]
 pub enum Reply {
     Branches { page: BranchList, append: bool },
-    Preview(GitDiff),
-    Checks(Vec<GitHubCheck>),
-    Reviews(Vec<GitHubReview>),
     Done,
 }
 
@@ -69,29 +47,9 @@ pub(super) async fn execute(
     serial: u64,
     request: Request,
 ) -> ServerMsg {
-    let result = git_request(&client, thread, request).await;
-    let result = result.map_err(|error| {
-        let hint = match &error {
-            Error::Rpc {
-                git_failure: Some(GitFailure::Busy),
-                ..
-            } => "The checkout is busy.",
-            Error::Rpc {
-                git_failure: Some(GitFailure::Conflicted),
-                ..
-            } => "Resolve checkout conflicts first.",
-            Error::Rpc {
-                git_failure: Some(GitFailure::HookRejected),
-                ..
-            } => "A Git hook rejected this change.",
-            Error::Rpc {
-                git_failure: Some(GitFailure::Authentication),
-                ..
-            } => "Git authentication failed.",
-            _ => return error.to_string(),
-        };
-        format!("{hint} {error}")
-    });
+    let result = git_request(&client, request)
+        .await
+        .map_err(|error| error.to_string());
     ServerMsg::Git(GitMsg::Reply {
         thread,
         serial,
@@ -99,11 +57,7 @@ pub(super) async fn execute(
     })
 }
 
-async fn git_request(
-    client: &Client,
-    thread: ThreadId,
-    request: Request,
-) -> viz_client::Result<Reply> {
+async fn git_request(client: &Client, request: Request) -> viz_client::Result<Reply> {
     Ok(match request {
         Request::Watch(_) => unreachable!("watch is handled by the session"),
         Request::Branches {
@@ -121,87 +75,9 @@ async fn git_request(
                 .await?,
             append: offset.is_some(),
         },
-        Request::Preview => Reply::Preview(
-            client
-                .request(&GitDiffRequest {
-                    thread,
-                    target: GitDiffTarget::Working,
-                })
-                .await?,
-        ),
-        Request::Checks(commit) => Reply::Checks(
-            client
-                .request(&GitHubChecks {
-                    thread,
-                    commit,
-                    page: None,
-                })
-                .await?,
-        ),
-        Request::Reviews(number) => Reply::Reviews(
-            client
-                .request(&GitHubPullPage {
-                    thread,
-                    number,
-                    page: None,
-                })
-                .await?,
-        ),
-        Request::Action(action) => {
-            client.request(&GitActionRequest { thread, action }).await?;
-            Reply::Done
-        }
-        Request::CreateCheckout { name, start } => {
-            create_checkout(client, thread, name, start).await?
-        }
         Request::Init(path) => {
             client.request(&InitRepository { path }).await?;
             Reply::Done
         }
-        Request::CreatePull {
-            title,
-            body,
-            draft,
-            base,
-        } => {
-            client
-                .request(&GitHubCreatePull {
-                    thread,
-                    base,
-                    title,
-                    body,
-                    draft,
-                })
-                .await?;
-            Reply::Done
-        }
-        Request::Restore(entry) => {
-            client.request(&RestoreCheckpoint { thread, entry }).await?;
-            Reply::Done
-        }
     })
-}
-
-async fn create_checkout(
-    client: &Client,
-    thread: ThreadId,
-    name: String,
-    start: String,
-) -> viz_client::Result<Reply> {
-    client
-        .request(&GitActionRequest {
-            thread,
-            action: GitAction::CreateBranch {
-                name: name.clone(),
-                start,
-            },
-        })
-        .await?;
-    client
-        .request(&GitActionRequest {
-            thread,
-            action: GitAction::SwitchBranch { name },
-        })
-        .await?;
-    Ok(Reply::Done)
 }

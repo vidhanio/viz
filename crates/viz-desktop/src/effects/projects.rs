@@ -2,12 +2,11 @@
 
 use anyhow::Context as _;
 use viz_client::{
-    Client, ContentClient,
+    Client,
     protocol::{
         BrowseFolders, CancelClone, CloneId, CloneState, CreateFolder, CreateProject,
-        GitHubRepositories, ImportSession, InitRepository, ListHarnessSessions, ProjectIconChange,
-        ProjectSettingsPatch, PromoteThread, ReadClone, ReadProject, RemoveProject, StartClone,
-        UpdateProject,
+        ImportSession, InitRepository, ListHarnessSessions, ProjectSettingsPatch, PromoteThread,
+        ReadClone, ReadProject, RemoveProject, StartClone, UpdateProject,
     },
 };
 
@@ -17,7 +16,6 @@ use crate::{model::projects::ProjectReply, update::ServerMsg};
 #[derive(Debug)]
 pub enum ProjectRequest {
     Browse(BrowseFolders),
-    Repositories(GitHubRepositories),
     Sessions(ListHarnessSessions),
     Import(ImportSession),
     Clone(StartClone),
@@ -34,16 +32,14 @@ pub enum ProjectRequest {
     },
     Remove(String),
     Promote(PromoteThread),
-    UploadIcon(String),
 }
 
 impl Session<'_> {
     pub(super) fn project_palette(&mut self, request: u64, command: ProjectRequest) {
         let client = self.client.clone();
-        let content = self.content.clone();
         let environment = self.environment.to_string();
         self.spawn_msg(async move {
-            let result = execute(&client, &content, command)
+            let result = execute(&client, command)
                 .await
                 .map_err(|error| error.to_string());
             ServerMsg::ProjectPalette {
@@ -55,16 +51,9 @@ impl Session<'_> {
     }
 }
 
-async fn execute(
-    client: &Client,
-    content: &ContentClient,
-    command: ProjectRequest,
-) -> anyhow::Result<ProjectReply> {
+async fn execute(client: &Client, command: ProjectRequest) -> anyhow::Result<ProjectReply> {
     let reply = match command {
         ProjectRequest::Browse(args) => ProjectReply::Folders(client.browse_folders(&args).await?),
-        ProjectRequest::Repositories(args) => {
-            ProjectReply::Repositories(client.github_repositories(&args).await?.repositories)
-        }
         ProjectRequest::Sessions(args) => ProjectReply::Sessions(client.request(&args).await?),
         ProjectRequest::Import(args) => ProjectReply::Imported(client.request(&args).await?.thread),
         ProjectRequest::Clone(args) => ProjectReply::Clone(client.start_clone(&args).await?),
@@ -105,31 +94,6 @@ async fn execute(
                 project: reply.project,
                 threads: reply.threads,
             }
-        }
-        ProjectRequest::UploadIcon(project) => {
-            let file = tokio::task::spawn_blocking(super::platform::pick_project_icon)
-                .await
-                .map_err(std::io::Error::other)??;
-            let Some(file) = file else {
-                return Ok(ProjectReply::UploadCancelled);
-            };
-            let staged = content
-                .stage_blob(&file.name, &file.mime, &file.bytes)
-                .await?;
-            let icon = ProjectIconChange::Uploaded {
-                media_type: file.mime,
-                blob: staged.reference.blob,
-            };
-            save(
-                client,
-                &project,
-                None,
-                ProjectSettingsPatch {
-                    icon: Some(icon),
-                    ..Default::default()
-                },
-            )
-            .await?
         }
     };
     if let ProjectReply::Clone(status) = &reply

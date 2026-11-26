@@ -11,6 +11,7 @@ mod transcript;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) use entry_payload::migrate_prompt_links;
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) use self::{

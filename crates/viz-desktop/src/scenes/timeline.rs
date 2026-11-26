@@ -244,7 +244,7 @@ pub(super) fn entities(s: &mut Desktop) {
     }];
 
     let assistant_prose = format!(
-        "I reviewed the prior context in viz://thread/{other_thread} and the specific checkpoint at viz://thread/{other_thread}#{entry_id}.\n\n\
+        "I reviewed the prior context in viz://thread/{other_thread} and the specific entry at viz://thread/{other_thread}#{entry_id}.\n\n\
          The delegated check {task_id} finished cleanly for project `{project_id}` while matching the spec in [markdown.rs](file:///work/workbench/crates/export/src/markdown.rs#L12-L24).\n\n\
          You can also jump directly to `{other_thread}` or compare with viz://model/claude/claude-opus-4-7?thinking=high.\n\n\
          ```rust\n\

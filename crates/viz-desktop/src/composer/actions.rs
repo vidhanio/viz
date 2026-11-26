@@ -257,10 +257,6 @@ impl PillPalette {
             }
             Some(PromptRef::Skill { .. }) => style.fg(p.steer).icon(&ui::SPARKLES),
             Some(PromptRef::Attachment { name, .. }) => style.icon(rune_kit::file_icon(&name)),
-            Some(PromptRef::GitHub { item }) => {
-                let (glyph, tone) = ui::github_state(item.kind, &item.state);
-                style.fg(p.tone(tone)).icon(glyph)
-            }
             _ => style.fg(p.text_secondary),
         }
     }

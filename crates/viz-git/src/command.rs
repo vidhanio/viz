@@ -1,10 +1,8 @@
 //! Run Git and retain bounded, sanitized diagnostics.
 
 use std::{
-    collections::HashSet,
     ffi::OsStr,
-    fs::File,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufReader, Read},
     path::Path,
     process::{Command, Stdio},
     sync::LazyLock,
@@ -12,28 +10,19 @@ use std::{
 };
 
 use regex::Regex;
-use serde_json::Value;
-use tempfile::NamedTempFile;
 
 use crate::Error;
 
 const DIAGNOSTIC_LIMIT: usize = 8 * 1024;
 const STDOUT_LIMIT: usize = 32 * 1024 * 1024;
-const TRACE_LIMIT: u64 = 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const WAIT_POLL: Duration = Duration::from_millis(15);
 
 /// Failure classes a caller can use to present a recovery action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandFailure {
-    NonFastForward,
     Authentication,
     HostKey,
-    HookRejected,
-    NothingToCommit,
-    MissingUpstream,
-    MissingIdentity,
-    BranchAlreadyExists,
     Other,
 }
 
@@ -88,14 +77,6 @@ pub fn run_read(
 }
 
 pub fn output(command: &mut Command, operation: &'static str) -> Result<Vec<u8>, Error> {
-    let trace = matches!(operation, "commit" | "push" | "fetch" | "switch" | "pull")
-        .then(NamedTempFile::new)
-        .transpose()?;
-    if let Some(trace) = &trace {
-        command
-            .env("GIT_TRACE2_EVENT", trace.path())
-            .env("GIT_TRACE2_EVENT_NESTING", "1");
-    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -126,9 +107,6 @@ pub fn output(command: &mut Command, operation: &'static str) -> Result<Vec<u8>,
         return Ok(stdout);
     }
     let stderr = stderr?;
-    let hook_rejected = trace
-        .as_ref()
-        .is_some_and(|trace| hook_rejected(trace.as_file()).unwrap_or(false));
     let stdout = diagnostic_prefix(&stdout);
     let message = if stderr.trim().is_empty() {
         &stdout
@@ -140,7 +118,6 @@ pub fn output(command: &mut Command, operation: &'static str) -> Result<Vec<u8>,
         status,
         &format!("{stderr}\n{stdout}"),
         message,
-        hook_rejected,
     ))
 }
 
@@ -176,7 +153,7 @@ fn bounded_stdout(pipe: impl Read) -> Result<Vec<u8>, Error> {
 }
 
 pub fn clone_failure(status: std::process::ExitStatus, message: &str) -> Error {
-    command_error("clone", status, message, message, false)
+    command_error("clone", status, message, message)
 }
 
 fn command_error(
@@ -184,15 +161,9 @@ fn command_error(
     status: std::process::ExitStatus,
     diagnostic: &str,
     message: &str,
-    hook_rejected: bool,
 ) -> Error {
-    let kind = classify(operation, diagnostic, hook_rejected);
+    let kind = classify(diagnostic);
     let message = sanitize(message);
-    let message = if message.is_empty() && hook_rejected {
-        "Git hook exited unsuccessfully".to_owned()
-    } else {
-        message
-    };
     Error::Command {
         operation,
         status,
@@ -213,21 +184,6 @@ fn bounded_diagnostic(pipe: impl Read) -> io::Result<String> {
     Ok(diagnostic_prefix(&kept))
 }
 
-/// Whether a hook exited unsuccessfully, which a silent hook reports nowhere
-/// else. The trace goes to a private file because hooks inherit its setting
-/// and may capture their own commands' stderr; it can hold command arguments,
-/// so it never reaches diagnostics.
-fn hook_rejected(trace: &File) -> io::Result<bool> {
-    let mut hooks = HookTrace::default();
-    let mut lines = BufReader::new(trace.take(TRACE_LIMIT));
-    let mut line = Vec::new();
-    while lines.read_until(b'\n', &mut line)? != 0 {
-        hooks.record(&line);
-        line.clear();
-    }
-    Ok(hooks.rejected)
-}
-
 fn diagnostic_prefix(bytes: &[u8]) -> String {
     let bytes = if bytes.len() > DIAGNOSTIC_LIMIT {
         let prefix = &bytes[..DIAGNOSTIC_LIMIT];
@@ -238,41 +194,10 @@ fn diagnostic_prefix(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-#[derive(Default)]
-struct HookTrace {
-    children: HashSet<u64>,
-    rejected: bool,
-}
-
-impl HookTrace {
-    fn record(&mut self, line: &[u8]) {
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            return;
-        };
-        let Some(id) = event["child_id"].as_u64() else {
-            return;
-        };
-        match event["event"].as_str() {
-            Some("child_start") if event["child_class"] == "hook" => {
-                self.children.insert(id);
-            }
-            Some("child_exit")
-                if self.children.remove(&id)
-                    && event["code"].as_i64().is_some_and(|code| code != 0) =>
-            {
-                self.rejected = true;
-            }
-            _ => {}
-        }
-    }
-}
-
-fn classify(operation: &str, message: &str, hook_rejected: bool) -> CommandFailure {
+fn classify(message: &str) -> CommandFailure {
     let message = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| message.contains(needle));
-    if hook_rejected || has(&["hook declined", "hook rejected", "hook failed"]) {
-        CommandFailure::HookRejected
-    } else if has(&[
+    if has(&[
         "host key verification failed",
         "remote host identification has changed",
         "no host key is known",
@@ -288,41 +213,6 @@ fn classify(operation: &str, message: &str, hook_rejected: bool) -> CommandFailu
         "returned error: 403",
     ]) {
         CommandFailure::Authentication
-    } else if has(&[
-        "non-fast-forward",
-        "(fetch first)",
-        "(stale info)",
-        "not possible to fast-forward",
-    ]) {
-        CommandFailure::NonFastForward
-    } else if operation == "pull"
-        && has(&[
-            "there is no tracking information",
-            "no upstream configured",
-            "no such ref was fetched",
-            "you are not currently on a branch",
-        ])
-    {
-        CommandFailure::MissingUpstream
-    } else if operation == "branch" && has(&["already exists"]) {
-        CommandFailure::BranchAlreadyExists
-    } else if operation == "commit"
-        && has(&[
-            "identity unknown",
-            "unable to auto-detect email",
-            "empty ident name",
-            "please tell me who you are",
-        ])
-    {
-        CommandFailure::MissingIdentity
-    } else if operation == "commit"
-        && has(&[
-            "nothing to commit",
-            "no changes added to commit",
-            "nothing added to commit",
-        ])
-    {
-        CommandFailure::NothingToCommit
     } else {
         CommandFailure::Other
     }

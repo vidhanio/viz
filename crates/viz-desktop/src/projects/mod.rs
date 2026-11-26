@@ -167,24 +167,6 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
             })
             .collect(),
         View::Sessions { harness, project } => session_options(page, harness, project.as_deref()),
-        View::Repositories => match &page.data {
-            Some(ProjectReply::Repositories(repos)) => repos
-                .iter()
-                .filter_map(|repo| {
-                    let action = clone_destination(repo.clone_url.clone())?;
-                    Some(
-                        OptionRow::new(&repo.full_name, &ui::FOLDER_GIT2, action)
-                            .detail(&repo.default_branch)
-                            .badges(if repo.private {
-                                vec!["Private"]
-                            } else {
-                                Vec::new()
-                            }),
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
-        },
         View::Settings(project) => model
             .cache()
             .project(project)
@@ -193,7 +175,7 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
         View::Color { project, glyph } => settings::colors(project, glyph),
         _ => Vec::new(),
     };
-    if !matches!(page.view, View::Folders(_) | View::Repositories) {
+    if !matches!(page.view, View::Folders(_)) {
         let mut ranker = FuzzyRanker::new(&page.query, false);
         let mut scored: Vec<_> = options
             .into_iter()
@@ -210,10 +192,6 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
         options = scored.into_iter().map(|(_, item)| item).collect();
     }
     options
-}
-
-pub fn clone_destination(url: String) -> Option<Action> {
-    crate::model::projects::clone_destination(url)
 }
 
 fn folder_options(page: &ProjectPage) -> Vec<OptionRow> {
@@ -402,14 +380,13 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
         }
         (View::Settings(project) | View::Icon(project), _) => {
             if let Some(project) = s.model.cache().project(project) {
-                body = body.child(settings::preview(project, s.project_icon_image(project.path.as_str()), t));
+                body = body.child(settings::preview(project, t));
             }
         }
         (View::NewProject(parent), _) => body = body.child(status(&format!("Create in {parent}"), t)),
         (View::Remove(project), _) => body = body.child(status(&format!("Remove {project} from viz? The folder remains on disk."), t)),
         (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if !result.supported => body = body.child(status("This harness cannot list saved sessions.", t)),
         (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if result.sessions.is_empty() => body = body.child(status("No saved sessions", t)),
-        (View::Repositories, Some(ProjectReply::Repositories(repos))) if repos.is_empty() => body = body.child(status("No matching repositories", t)),
         (View::Edit { field: crate::model::projects::Field::Options, .. }, _) => body = body.child(status("Use a JSON object with option IDs and string or boolean values. Clear the field to use harness defaults.", t)),
         _ => {}
     }
@@ -442,11 +419,5 @@ fn sources() -> Vec<OptionRow> {
         .detail("Browse folders on the connected environment"),
         OptionRow::new("Git URL", &ui::GIT_BRANCH, push(View::CloneUrl))
             .detail("Clone a repository from a URL"),
-        OptionRow::new(
-            "GitHub repository",
-            &ui::FOLDER_GIT2,
-            push(View::Repositories),
-        )
-        .detail("Search repositories available to your GitHub account"),
     ]
 }

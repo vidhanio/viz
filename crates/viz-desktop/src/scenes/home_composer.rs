@@ -5,10 +5,9 @@
 
 use viz_client::protocol::{
     Access, AccessKind, AccessMode, AccessSource, CommandSource, ConfigOption, DependentChoice,
-    DependentOption, Environment, EnvironmentStatus, FileSearchKind, FileSearchMatch, GitHubItem,
-    GitHubItemKind, GitHubPull, GitHubPullState, Harness, HarnessStatus, OptionChoice, OptionKind,
-    OptionValue, Project, ProjectSettings, QueuedInput, RunId, SlashCommand, Task, TaskId,
-    TaskStatus, ThreadId, ThreadStatus, WorktreeTarget,
+    DependentOption, Environment, EnvironmentStatus, FileSearchKind, FileSearchMatch, Harness,
+    HarnessStatus, OptionChoice, OptionKind, OptionValue, Project, ProjectSettings, QueuedInput,
+    RunId, SlashCommand, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, WorktreeTarget,
 };
 
 use super::{
@@ -165,20 +164,13 @@ pub(super) fn home_empty(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
-/// Active thread composer showcasing inline atomic `@file`, `$skill`, and `#pr`
+/// Active thread composer showcasing inline atomic `@file` and `$skill`
 /// `Mark::Pill` chips plus Row A `64×64` media thumbnails and Row B `28px` file
 /// attachment rows.
 pub(super) fn composer_chips(s: &mut Desktop) {
     seed_workspace(&mut s.model);
-    let pr = GitHubItem {
-        kind: GitHubItemKind::PullRequest,
-        number: 142,
-        title: "Preserve final newline in markdown export".into(),
-        url: "https://github.com/acme/workbench/pull/142".into(),
-        state: "open".into(),
-    };
     s.model.composer.draft = crate::composer::codec::decode(&viz_client::protocol::Prompt {
-        text: "Inspect [@markdown.rs](ref:0) using [^Claude Opus 4.7 · High](ref:1) from [&Preserve final newline](ref:2) with [$rust-review](ref:3) for [#142](ref:4).".into(),
+        text: "Inspect [@markdown.rs](ref:0) using [^Claude Opus 4.7 · High](ref:1) from [&Preserve final newline](ref:2) with [$rust-review](ref:3).".into(),
         refs: vec![
             viz_client::protocol::PromptRef::File { path: "src/export/markdown.rs".into(), directory: false },
             viz_client::protocol::PromptRef::Model {
@@ -188,7 +180,6 @@ pub(super) fn composer_chips(s: &mut Desktop) {
             },
             viz_client::protocol::PromptRef::Thread { thread: THREAD },
             viz_client::protocol::PromptRef::Skill { name: "rust-review".into() },
-            viz_client::protocol::PromptRef::GitHub { item: pr },
         ],
     });
     s.model.composer.draft.attachments = vec![
@@ -335,59 +326,6 @@ pub(super) fn composer_dollar(s: &mut Desktop) {
     s.model.composer.draft.text = "$".into();
     s.model.composer.draft_focused = true;
     s.model.composer.completion.preview_skills("", 0);
-    s.sync_widgets_from_model();
-}
-
-/// Tucked `#` pull-request and issue mention drawer showing linked PR first
-/// followed by repo PRs and issues.
-pub(super) fn composer_hash(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    if let Some(summary) = s.model.cache_mut().summary_mut(THREAD) {
-        summary.pull_request = Some(GitHubPull {
-            number: 142,
-            title: "Preserve final newline in markdown export".into(),
-            url: "https://github.com/acme/workbench/pull/142".into(),
-            state: GitHubPullState::Open,
-            draft: false,
-            head: "fix/final-newline".into(),
-            head_commit: "abc1234".into(),
-            base: "main".into(),
-            additions: 24,
-            deletions: 6,
-            mergeable: "mergeable".into(),
-            checks: Some("passing".into()),
-            review: Some("approved".into()),
-        });
-    }
-    s.model.composer.draft.text = "#".into();
-    s.model.composer.draft_focused = true;
-    s.model.composer.completion.preview_github(
-        "",
-        vec![
-            GitHubItem {
-                kind: GitHubItemKind::PullRequest,
-                number: 139,
-                title: "Add CRLF line-ending preservation for Windows exports".into(),
-                url: "https://github.com/acme/workbench/pull/139".into(),
-                state: "draft".into(),
-            },
-            GitHubItem {
-                kind: GitHubItemKind::PullRequest,
-                number: 131,
-                title: "Refactor markdown block joiner".into(),
-                url: "https://github.com/acme/workbench/pull/131".into(),
-                state: "merged".into(),
-            },
-            GitHubItem {
-                kind: GitHubItemKind::Issue,
-                number: 128,
-                title: "Export strips trailing newline when last block is fenced code".into(),
-                url: "https://github.com/acme/workbench/issues/128".into(),
-                state: "open".into(),
-            },
-        ],
-        0,
-    );
     s.sync_widgets_from_model();
 }
 

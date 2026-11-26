@@ -290,17 +290,6 @@ impl Client {
         self.request(args).await
     }
 
-    /// List or search repositories the authenticated GitHub viewer owns.
-    ///
-    /// # Errors
-    /// See [`Client::send`].
-    pub async fn github_repositories(
-        &self,
-        args: &viz_protocol::GitHubRepositories,
-    ) -> Result<viz_protocol::GitHubRepositoryList> {
-        self.request(args).await
-    }
-
     /// File a projectless thread and its scratch directory under a new project.
     ///
     /// # Errors

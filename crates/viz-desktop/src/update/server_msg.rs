@@ -3,8 +3,8 @@
 
 use viz_client::protocol::{
     ConfigOption, Entry, EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileContent,
-    FileSearchMatch, Forked, GitHubItem, Harness, HarnessRequestId, Lifecycle, LiveDelta, Project,
-    SearchHit, Task, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
+    FileSearchMatch, Forked, Harness, HarnessRequestId, Lifecycle, LiveDelta, Project, SearchHit,
+    Task, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
 };
 
 use crate::{
@@ -200,13 +200,6 @@ pub enum ServerMsg {
         /// Matching ranked file results or error string.
         result: Result<Vec<FileSearchMatch>, String>,
     },
-    /// `#` GitHub pull-request and issue search finished.
-    GitHubSearchResult {
-        /// Monotonic completion request id.
-        request: u64,
-        /// Matching GitHub items or error string.
-        result: Result<Vec<GitHubItem>, String>,
-    },
     /// Palette full-text transcript search finished.
     ThreadSearchResult {
         /// Monotonic palette request id.
@@ -243,17 +236,6 @@ pub enum ServerMsg {
         thread: ThreadId,
         /// Regenerated title.
         title: String,
-    },
-    /// Server returned project icon bytes or confirmed no image exists.
-    ProjectIconLoaded {
-        /// Environment id.
-        environment: String,
-        /// Project path id.
-        project: String,
-        /// Updated `ETag` when an image exists.
-        etag: Option<String>,
-        /// `(media_type, raw_bytes)` when image data arrived.
-        image: Option<(String, Vec<u8>)>,
     },
     /// Optimistic mutation failed on the server; roll back local cache and
     /// toast.

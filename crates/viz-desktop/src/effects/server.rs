@@ -382,7 +382,7 @@ impl Session<'_> {
                     Some(ServerEffect::Git { thread, serial, request }) => {
                         if self.watched == Some(thread) {
                             let client = self.client.clone();
-                            let refresh = matches!(&request, git::Request::Init(_) | git::Request::CreatePull { .. });
+                            let refresh = matches!(&request, git::Request::Init(_));
                             self.jobs.spawn(async move {
                                 let reply = git::execute(client, thread, serial, request).await;
                                 BackgroundReply::Git { reply, refresh }
@@ -581,10 +581,6 @@ impl Session<'_> {
                 self.retitle_thread(thread);
                 Ok(())
             }
-            ServerEffect::ReadProjectIcon { project, etag } => {
-                self.read_project_icon(project, etag);
-                Ok(())
-            }
             ServerEffect::Delete {
                 thread,
                 remove_worktree,
@@ -646,14 +642,6 @@ impl Session<'_> {
             }
             ServerEffect::ProjectPalette(request, command) => {
                 self.project_palette(request, command);
-                Ok(())
-            }
-            ServerEffect::SearchGitHub {
-                project,
-                request,
-                query,
-            } => {
-                self.search_github(project, request, query);
                 Ok(())
             }
             ServerEffect::SteerQueued { thread, run } => {

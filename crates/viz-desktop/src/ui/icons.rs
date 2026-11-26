@@ -67,18 +67,8 @@ lucide! {
     GIT_BRANCH = GitBranch;
     /// New Git worktree.
     GIT_BRANCH_PLUS = GitBranchPlus;
-    /// Git commit.
-    GIT_COMMIT = GitCommitHorizontal;
-    /// Git merge / merged pull request.
-    GIT_MERGE = GitMerge;
     /// Fork / delegated branch.
     GIT_FORK = GitFork;
-    /// Open pull request.
-    PR_OPEN = GitPullRequest;
-    /// Draft pull request.
-    PR_DRAFT = GitPullRequestDraft;
-    /// Closed pull request.
-    PR_CLOSED = GitPullRequestClosed;
     /// Add item or thread.
     PLUS = Plus;
     /// Local environment indicator.
@@ -145,8 +135,6 @@ lucide! {
     FILE_READ = FileText;
     /// File creation operation.
     /// File edit operation.
-    /// Diff file summary.
-    FILE_DIFF = FileDiff;
     /// File search operation.
     /// Content grep search operation.
     /// Generic tool call.
@@ -197,16 +185,11 @@ lucide! {
     DOWNLOAD = Download;
     /// Open external link.
     EXTERNAL_LINK = ExternalLink;
-    /// Push branch to remote.
-    /// Upload / stage changes.
-    UPLOAD = Upload;
     /// Soft wrap toggle.
     TEXT_WRAP = TextWrap;
     /// Whitespace / formatting markers.
     /// Empty / no tests mark.
     /// Plan step not started yet.
-    /// Active plan step.
-    CIRCLE_DOT = CircleDot;
     /// Skipped / cancelled step.
     /// Pending / draft circle.
     CIRCLE_DASHED = CircleDashed;

@@ -11,13 +11,10 @@ workspace = true
 
 [dependencies]
 git2.workspace = true
-hex.workspace = true
 ignore.workspace = true
 notify.workspace = true
 nucleo-matcher.workspace = true
 regex.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
@@ -30,6 +27,3 @@ tokio = { workspace = true, features = [
   "fs",
 ] }
 tokio-util = { workspace = true, features = ["rt"] }
-url.workspace = true
-uuid = { workspace = true, features = ["v4"] }
-viz-fs.workspace = true

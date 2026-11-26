@@ -254,22 +254,11 @@ pub(super) fn icons(project: &str) -> Vec<OptionRow> {
             "Automatic",
             &ui::FOLDER,
             icon(project, ProjectIconChange::Automatic),
-        )
-        .detail("Repository icon when available"),
-        OptionRow::new(
-            "Owner avatar",
-            &ui::AGENT,
-            icon(project, ProjectIconChange::OwnerAvatar),
         ),
         OptionRow::new(
             "Emoji",
             &ui::FLAME,
             edit(project, Field::Emoji, String::new()),
-        ),
-        OptionRow::new(
-            "Upload image",
-            &ui::FOLDER_PLUS,
-            Action::UploadIcon(project.into()),
         ),
     ];
     rows.extend(GLYPHS.iter().map(|&(name, glyph)| {
@@ -328,21 +317,12 @@ pub fn mark(project: &Project, size: f32, t: &Theme) -> El {
             color.parse().ok(),
             t,
         ),
-        _ => ui::project_monogram(&project.name, size, None, t),
+        ProjectIcon::Automatic => ui::project_monogram(&project.name, size, None, t),
     }
 }
 
-pub(super) fn preview(project: &Project, image: Option<&rune::Image>, t: &Theme) -> El {
-    let icon = image
-        .filter(|image| image.is_ready() && image.error().is_none())
-        .map_or_else(
-            || mark(project, S24, t),
-            |image| {
-                rune::el()
-                    .size(S24, S24)
-                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
-            },
-        );
+pub(super) fn preview(project: &Project, t: &Theme) -> El {
+    let icon = mark(project, S24, t);
     row()
         .center_y()
         .gap(S8)

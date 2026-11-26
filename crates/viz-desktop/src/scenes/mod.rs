@@ -24,9 +24,6 @@ pub const SCENES: &[Scene] = &[
     ("git-details-compact", git::compact),
     ("git-details-essential", git::essential),
     ("git-branches", git::branch),
-    ("git-actions", git::actions),
-    ("git-commit", git::commit),
-    ("git-checks", git::checks),
     ("request-approval", requests::approval),
     ("request-question", requests::question),
     ("request-multi-step", requests::multi_step),
@@ -64,7 +61,6 @@ pub const SCENES: &[Scene] = &[
     ("project-sources", projects::sources),
     ("project-folders", projects::folders),
     ("project-new-folder", projects::new_folder),
-    ("project-repositories", projects::repositories),
     ("project-cloning", projects::cloning),
     ("project-settings", projects::settings),
     ("project-icon", projects::icon),
@@ -105,7 +101,6 @@ pub const SCENES: &[Scene] = &[
     ("composer-amp", home_composer::composer_amp),
     ("composer-slash", home_composer::composer_slash),
     ("composer-dollar", home_composer::composer_dollar),
-    ("composer-hash", home_composer::composer_hash),
     ("composer-queued", home_composer::composer_queued),
 ];
 

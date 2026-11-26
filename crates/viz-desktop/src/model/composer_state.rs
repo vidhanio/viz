@@ -3,9 +3,7 @@
 
 use std::ops::Range;
 
-use viz_client::protocol::{
-    EntryId, FileSearchMatch, GitHubItem, PromptRef, RunId, SearchHit, ThreadId,
-};
+use viz_client::protocol::{EntryId, FileSearchMatch, PromptRef, RunId, SearchHit, ThreadId};
 
 use crate::composer::codec::{DraftPill, PillRef, RefId};
 
@@ -129,8 +127,6 @@ pub enum CompletionKind {
     Thread,
     /// `$` skill completion (ignoring numeric currency like `$100`).
     Skill,
-    /// `#` GitHub issue and pull request mention completion.
-    PullRequest,
 }
 
 /// Parsed inline completion token at the composer caret.
@@ -160,7 +156,7 @@ pub struct DraftCursor {
 pub struct CompletionState {
     /// Currently tracked token at the caret.
     pub token: Option<CompletionToken>,
-    /// Monotonic request id matching asynchronous file and GitHub search
+    /// Monotonic request id matching asynchronous file search
     /// replies.
     pub request: u64,
     /// Clock deadline for debounced server search.
@@ -170,8 +166,6 @@ pub struct CompletionState {
     /// Query string that produced [`Self::files`], used to keep instant
     /// client-side filtered results visible while a fresh search runs.
     pub files_query: Option<String>,
-    /// Latest GitHub issue/PR search outcome for `request`.
-    pub github: Option<Result<Vec<GitHubItem>, String>>,
     /// Highlighted row index.
     pub highlighted: usize,
     /// Explicitly chosen thinking-level index for the highlighted `^` model
@@ -189,7 +183,6 @@ impl CompletionState {
         self.due = None;
         self.files = None;
         self.files_query = None;
-        self.github = None;
         self.highlighted = 0;
         self.thinking_index = None;
         self.dismissed = false;
@@ -280,18 +273,6 @@ impl CompletionState {
             range: 0..query.len() + 1,
             query: query.to_owned(),
         });
-        self.highlighted = highlighted;
-    }
-
-    /// Seeds a `#` GitHub PR/issue completion state for preview scenes.
-    pub fn preview_github(&mut self, query: &str, items: Vec<GitHubItem>, highlighted: usize) {
-        self.reset();
-        self.token = Some(CompletionToken {
-            kind: CompletionKind::PullRequest,
-            range: 0..query.len() + 1,
-            query: query.to_owned(),
-        });
-        self.github = Some(Ok(items));
         self.highlighted = highlighted;
     }
 }

@@ -67,7 +67,6 @@ pub(super) fn list() -> Vec<ThreadSummary> {
         parent: parent.map(|id: u64| ThreadId::from_u128(u128::from(id))),
         parent_environment: None,
         project: project.map(str::to_owned),
-        pull_request: None,
         worktree: (id == 10).then(|| ThreadWorktree {
             path: WORKTREE.into(),
             branch: Some("viz/trim-export-whitespace".into()),

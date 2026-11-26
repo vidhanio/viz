@@ -1,17 +1,17 @@
 //! Pure inline composer completion types, token parsing, and choice mapping
 //! for `@` files, `^` models & thinking levels, `&` threads & tasks, `/`
-//! commands, `$` skills, and `#` GitHub items.
+//! commands and `$` skills.
 
 use std::ops::Range;
 
 use viz_client::protocol::{
-    Attention, FileSearchKind, FileSearchMatch, GitHubItem, PromptRef, Shelf, SlashCommand, TaskId,
-    TaskStatus, ThreadId, ThreadStatus,
+    Attention, FileSearchKind, FileSearchMatch, PromptRef, Shelf, SlashCommand, TaskId, TaskStatus,
+    ThreadId, ThreadStatus,
 };
 
 pub use super::completion_match::{
-    matching_commands, matching_files, matching_github, matching_models, matching_models_counted,
-    matching_skills, matching_threads_and_tasks,
+    matching_commands, matching_files, matching_models, matching_models_counted, matching_skills,
+    matching_threads_and_tasks,
 };
 use super::{CompletionKind, CompletionToken, DraftCursor, DraftPill, Model};
 
@@ -208,15 +208,6 @@ pub struct SkillEntry {
     pub score: u32,
 }
 
-/// One selectable item in the `#` pull-request / issue completion panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitHubEntry {
-    /// Underlying GitHub item.
-    pub item: GitHubItem,
-    /// Whether this PR is linked to the active thread's branch.
-    pub linked: bool,
-}
-
 /// Unified accepted completion action returned when pressing Enter/Tab or
 /// clicking a completion row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,7 +261,6 @@ pub fn completion_token_at(
         '^' => CompletionKind::Model,
         '&' => CompletionKind::Thread,
         '$' if !query.starts_with(|c: char| c.is_ascii_digit()) => CompletionKind::Skill,
-        '#' => CompletionKind::PullRequest,
         _ => return None,
     };
     Some(CompletionToken {
@@ -311,7 +301,6 @@ pub fn completion_count(model: &Model, token: &CompletionToken) -> usize {
         CompletionKind::Model => matching_models(model, &token.query).len(),
         CompletionKind::Thread => matching_threads_and_tasks(model, &token.query).len(),
         CompletionKind::Skill => matching_skills(model, &token.query).len(),
-        CompletionKind::PullRequest => matching_github(model, &token.query).len(),
     }
 }
 
@@ -361,16 +350,6 @@ pub fn completion_choice_at(
                     name: entry.name.clone(),
                 },
                 label: format!("${}", entry.name),
-            })
-        }
-        CompletionKind::PullRequest => {
-            let list = matching_github(model, &token.query);
-            let entry = list.get(index)?;
-            Some(CompletionChoice::Pill {
-                target: PromptRef::GitHub {
-                    item: entry.item.clone(),
-                },
-                label: format!("#{}", entry.item.number),
             })
         }
     }

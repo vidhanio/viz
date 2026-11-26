@@ -2,8 +2,8 @@
 //! send recovery, attachment ingestion, and optimistic rollback.
 
 use viz_client::protocol::{
-    Entry, EntryAnchor, EntryData, EntryId, EntryPage, Lifecycle, Project, ProjectIcon, Task,
-    ThreadId, ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange,
+    Entry, EntryAnchor, EntryData, EntryId, EntryPage, Lifecycle, Project, Task, ThreadId,
+    ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange,
 };
 
 use super::selection::{clear_selection, focus_draft, select_thread, show_thread};
@@ -58,10 +58,6 @@ pub(super) fn apply_workspace_sync(
     cache.set_projects(projects);
     cache.set_threads(threads);
     cache.tasks = tasks;
-    let icon_targets: Vec<Project> = model.cache().projects().cloned().collect();
-    for project in &icon_targets {
-        queue_project_icon(model, project, effects);
-    }
     if model.connected()
         && model.selection.new_thread.is_none()
         && model
@@ -110,20 +106,11 @@ pub(super) fn apply_workspace_delta(
             WorkspaceChange::ProjectUpsert { project } => {
                 let project = *project;
                 let path = project.path.clone();
-                let icon_changed = model
-                    .cache()
-                    .project(&path)
-                    .is_some_and(|old| old.settings.icon != project.settings.icon);
-                model.cache_mut().upsert_project(project.clone());
-                if icon_changed && let Some(icon) = model.cache_mut().project_icons.get_mut(&path) {
-                    icon.requested = false;
-                }
-                queue_project_icon(model, &project, effects);
+                model.cache_mut().upsert_project(project);
                 model.optimistic.retire_project(&env, &path, rev);
             }
             WorkspaceChange::ProjectRemoved { project } => {
                 model.cache_mut().remove_project(&project);
-                model.cache_mut().project_icons.remove(&project);
                 model.optimistic.retire_project(&env, &project, rev);
             }
             WorkspaceChange::DraftUpsert { draft } => model.upsert_draft(*draft),
@@ -372,58 +359,6 @@ pub(super) fn apply_thread_triaged(
     if let Some(summary) = model.cache_mut().summary_mut(thread) {
         summary.lifecycle = lifecycle;
         sync_summary_derived(summary, now);
-    }
-}
-
-pub(super) fn queue_project_icon(model: &mut Model, project: &Project, effects: &mut Vec<Effect>) {
-    let needs_fetch = matches!(
-        project.settings.icon,
-        ProjectIcon::Automatic | ProjectIcon::OwnerAvatar | ProjectIcon::Uploaded { .. }
-    );
-    if !needs_fetch {
-        return;
-    }
-    let entry = model
-        .cache_mut()
-        .project_icons
-        .entry(project.path.clone())
-        .or_default();
-    if entry.requested {
-        return;
-    }
-    entry.requested = true;
-    let etag = entry.etag.clone();
-    effects.push(Effect::Server(ServerEffect::ReadProjectIcon {
-        project: project.path.clone(),
-        etag,
-    }));
-}
-
-pub(super) fn apply_project_icon_loaded(
-    model: &mut Model,
-    environment: &str,
-    project: &str,
-    etag: Option<String>,
-    image: Option<(String, Vec<u8>)>,
-    effects: &mut Vec<Effect>,
-) {
-    if model.active_env_key() != environment {
-        return;
-    }
-    let entry = model
-        .cache_mut()
-        .project_icons
-        .entry(project.to_owned())
-        .or_default();
-    entry.etag = etag;
-    entry.has_image = image.is_some();
-    if let Some((media_type, bytes)) = image {
-        effects.push(Effect::DecodeProjectIcon {
-            environment: environment.to_owned(),
-            project: project.to_owned(),
-            media_type,
-            bytes,
-        });
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
 
 /// Dashed-border card at the top of the triage shelves for an unlaunched
 /// thread's draft: filled while open in the composer, pressable otherwise.
-pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview<'_>, t: &Theme) -> El {
+pub(super) fn draft_card(draft: &DraftPreview<'_>, t: &Theme) -> El {
     let project_name = draft.project.map_or("No project", |p| p.name.as_str());
     let id = draft.id;
     let mut card = col()
@@ -39,7 +39,7 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview<'_>, t: &Theme) -> El
                 .h(18.0)
                 .gap(S6)
                 .center_y()
-                .child(ui::project_mark(s, draft.project, ICON_MD, t))
+                .child(ui::project_mark(draft.project, ICON_MD, t))
                 .child(
                     text(project_name)
                         .font(t.small)

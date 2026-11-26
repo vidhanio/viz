@@ -91,8 +91,7 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         main
     };
     let sidebar = sidebar::sidebar(s, cx.titlebar_inset(), t, &mut overlays);
-    let toolbar = header::toolbar(s, t);
-    git::dialogs(s, t, &mut overlays);
+    let toolbar = header::toolbar(s, t, &mut overlays);
     sidebar::overlays(s, t, &mut overlays);
     palette::mount(s, t, &mut overlays);
     composer::attachments::lightbox(s, reduced, t, &mut overlays);

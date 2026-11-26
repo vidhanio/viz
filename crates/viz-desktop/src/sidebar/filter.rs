@@ -119,7 +119,7 @@ fn filter_row(s: &Desktop, option: ProjectFilterOption<'_>, highlighted: bool, t
         ProjectFilterOption::Project { project, count } => (
             project.name.as_str(),
             count,
-            ui::project_mark(s, Some(project), 16.0, t),
+            ui::project_mark(Some(project), 16.0, t),
         ),
         ProjectFilterOption::NoProject { count } => (
             "No project",
@@ -154,11 +154,11 @@ fn filter_row(s: &Desktop, option: ProjectFilterOption<'_>, highlighted: bool, t
 pub(super) fn active_chip_parts<'a>(s: &'a Desktop, t: &Theme) -> Option<(El, &'a str)> {
     match &s.model.sidebar.project_filter {
         ProjectFilter::All => None,
-        ProjectFilter::NoProject => Some((ui::project_mark(s, None, ICON_MD, t), "No project")),
+        ProjectFilter::NoProject => Some((ui::project_mark(None, ICON_MD, t), "No project")),
         ProjectFilter::Project(path) => {
             let project = s.model.cache().project(path);
             let name = project.map_or(path.as_str(), |p| p.name.as_str());
-            Some((ui::project_mark(s, project, ICON_MD, t), name))
+            Some((ui::project_mark(project, ICON_MD, t), name))
         }
     }
 }

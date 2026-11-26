@@ -1,6 +1,6 @@
 //! Pure Git interaction and request coordination.
 
-use viz_client::protocol::{GitAction, GitStatus, ThreadId, WorktreeTarget};
+use viz_client::protocol::{GitStatus, ThreadId, WorktreeTarget};
 
 use crate::{
     effects::{
@@ -9,7 +9,7 @@ use crate::{
     },
     model::{
         Model,
-        git::{Dialog, GitState, Popup},
+        git::{GitState, Popup},
     },
 };
 
@@ -27,8 +27,6 @@ pub enum GitMsg {
         upstream: Option<String>,
         create: bool,
     },
-    Dialog(Option<Dialog>),
-    Exclude(String),
     Request(Request),
     Status(ThreadId, Option<GitStatus>),
     Reply {
@@ -88,12 +86,9 @@ fn send(model: &mut Model, request: Request, effects: &mut Vec<Effect>) {
     };
     let serial = model.git.serial + 1;
     match &request {
+        Request::Watch(_) => unreachable!("watch is reconciled separately"),
         Request::Branches { .. } => model.git.branch_request = serial,
-        Request::Action(_)
-        | Request::CreateCheckout { .. }
-        | Request::Init(_)
-        | Request::CreatePull { .. }
-        | Request::Restore { .. } => {
+        Request::Init(_) => {
             if model.busy() || model.git.busy {
                 return;
             }
@@ -101,7 +96,6 @@ fn send(model: &mut Model, request: Request, effects: &mut Vec<Effect>) {
             model.git.mutation_request = serial;
             model.git.error = None;
         }
-        _ => model.git.overlay_request = serial,
     }
     model.git.serial = serial;
     effects.push(Effect::Server(ServerEffect::Git {
@@ -140,94 +134,37 @@ fn choose_branch(
         return;
     };
     let remote_base = model.git.remote_base;
-    let new_worktree = std::mem::take(&mut model.git.new_worktree);
     model.git.popup = None;
-    if new_worktree {
-        let base = if create {
-            model
-                .git
-                .status
-                .as_ref()
-                .and_then(|status| status.branch.clone())
-        } else if remote_base {
-            Some(upstream.unwrap_or_else(|| {
-                if name.contains('/')
-                    && model.git.branches.as_ref().is_some_and(|page| {
-                        page.branches
-                            .iter()
-                            .any(|branch| branch.name == name && branch.remote)
-                    })
-                {
-                    name.clone()
-                } else {
-                    format!("origin/{name}")
-                }
-            }))
-        } else {
-            Some(name.clone())
-        };
-        effects.push(Effect::Server(ServerEffect::Move {
-            thread,
-            worktree: WorktreeTarget::New {
-                base,
-                branch: create.then_some(name),
-            },
-        }));
-    } else if create {
-        send(
-            model,
-            Request::CreateCheckout {
-                name,
-                start: "HEAD".into(),
-            },
-            effects,
-        );
-    } else if model.git.branches.as_ref().is_some_and(|page| {
-        page.branches
-            .iter()
-            .any(|branch| branch.name == name && branch.remote)
-    }) {
-        if let Some((_, local)) = name.split_once('/') {
-            send(
-                model,
-                Request::CreateCheckout {
-                    name: local.to_owned(),
-                    start: name,
-                },
-                effects,
-            );
-        }
-    } else if let Some(path) = model
-        .project()
-        .and_then(|project| model.checkouts(&project.path))
-        .and_then(|checkouts| {
-            checkouts
-                .worktrees
-                .iter()
-                .find(|w| w.branch.as_deref() == Some(&name))
-        })
-        .map(|w| w.path.clone())
-        .filter(|path| {
-            model
-                .git
-                .status
-                .as_ref()
-                .is_some_and(|s| s.checkout != *path)
-        })
-    {
-        let worktree = if model.project_path() == Some(&path) {
-            WorktreeTarget::Local
-        } else {
-            WorktreeTarget::Existing { path }
-        };
-        effects.push(Effect::Server(ServerEffect::Move { thread, worktree }));
+    let base = if create {
+        model
+            .git
+            .status
+            .as_ref()
+            .and_then(|status| status.branch.clone())
+    } else if remote_base {
+        Some(upstream.unwrap_or_else(|| {
+            if name.contains('/')
+                && model.git.branches.as_ref().is_some_and(|page| {
+                    page.branches
+                        .iter()
+                        .any(|branch| branch.name == name && branch.remote)
+                })
+            {
+                name.clone()
+            } else {
+                format!("origin/{name}")
+            }
+        }))
     } else {
-        send(
-            model,
-            Request::Action(GitAction::SwitchBranch { name }),
-            effects,
-        );
-    }
+        Some(name.clone())
+    };
+    effects.push(Effect::Server(ServerEffect::Move {
+        thread,
+        worktree: WorktreeTarget::New {
+            base,
+            branch: create.then_some(name),
+        },
+    }));
 }
 
 fn accept_reply(
@@ -236,11 +173,7 @@ fn accept_reply(
     result: Result<Reply, String>,
     effects: &mut Vec<Effect>,
 ) {
-    let current = [
-        model.git.branch_request,
-        model.git.overlay_request,
-        model.git.mutation_request,
-    ];
+    let current = [model.git.branch_request, model.git.mutation_request];
     if !current.contains(&serial) {
         return;
     }
@@ -255,18 +188,13 @@ fn accept_reply(
                 all.append(&mut page.branches);
                 page.branches = all;
             }
-            model.git.default_branch.clone_from(&page.default);
             model.git.branches = Some(page);
             model.git.sync_branch_choices();
         }
-        Ok(Reply::Preview(diff)) => model.git.preview = Some(diff),
-        Ok(Reply::Checks(checks)) => model.git.checks = Some(checks),
-        Ok(Reply::Reviews(reviews)) => model.git.reviews = Some(reviews),
         Ok(Reply::Done) => {
             model.git.error = None;
-            model.git.dialog = None;
             effects.push(Effect::Toast {
-                title: "Git action completed".into(),
+                title: "Git repository initialized".into(),
                 detail: None,
             });
         }
@@ -297,7 +225,6 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 model.git.sync_branch_choices();
                 branches(model, None, &mut effects);
             } else {
-                model.git.new_worktree = false;
                 model.git.sync_branch_choices();
             }
         }
@@ -321,7 +248,6 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             }
         }
         GitMsg::NewWorktree => {
-            model.git.new_worktree = true;
             model.git.popup = Some(Popup::Branch);
             model.git.query.clear();
             model.git.branch_highlight = None;
@@ -335,21 +261,6 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             upstream,
             create,
         } => choose_branch(model, name, upstream, create, &mut effects),
-        GitMsg::Dialog(dialog) => {
-            model.git.popup = None;
-            model.git.dialog = dialog;
-            model.git.error = None;
-            if dialog == Some(Dialog::Commit) {
-                model.git.excluded.clear();
-                model.git.preview = None;
-                send(model, Request::Preview, &mut effects);
-            }
-        }
-        GitMsg::Exclude(path) => {
-            if !model.git.excluded.remove(&path) {
-                model.git.excluded.insert(path);
-            }
-        }
         GitMsg::Request(request) => send(model, request, &mut effects),
         GitMsg::Status(thread, status)
             if model

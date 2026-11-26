@@ -9,7 +9,7 @@ use crate::{
         Model,
         projects::{Destination, ProjectReply, ProjectView},
     },
-    update::{palette, selection::select_thread, server_sync::queue_project_icon},
+    update::{palette, selection::select_thread},
 };
 
 pub(in crate::update) fn reply(
@@ -44,7 +44,6 @@ pub(in crate::update) fn reply(
     };
     match result {
         ProjectReply::Added(project) => {
-            queue_project_icon(model, &project, effects);
             model.cache_mut().insert_project_sorted(project.clone());
             if valid {
                 if model.palette.open {
@@ -55,7 +54,6 @@ pub(in crate::update) fn reply(
             }
         }
         ProjectReply::Updated(project) => {
-            refresh_icon(model, &project, effects);
             model.cache_mut().insert_project_sorted(project.clone());
             if valid {
                 match page(model).map(|page| &page.view) {
@@ -79,7 +77,6 @@ pub(in crate::update) fn reply(
         }
         ProjectReply::Promoted { project, threads } => {
             model.cache_mut().insert_project_sorted(project.clone());
-            queue_project_icon(model, &project, effects);
             for id in threads {
                 if let Some(thread) = model.cache_mut().summary_mut(id) {
                     thread.project = Some(project.path.clone());
@@ -111,7 +108,7 @@ pub(in crate::update) fn reply(
             }
         }
         ProjectReply::Sessions(reply) => merge_sessions(model, reply),
-        result => {
+        result @ ProjectReply::Folders(_) => {
             if let Some(page) = page_mut(model) {
                 page.data = Some(result);
             }
@@ -130,24 +127,5 @@ fn merge_sessions(model: &mut Model, mut reply: viz_client::protocol::HarnessSes
         } else {
             page.data = Some(ProjectReply::Sessions(reply));
         }
-    }
-}
-
-fn refresh_icon(
-    model: &mut Model,
-    project: &viz_client::protocol::Project,
-    effects: &mut Vec<Effect>,
-) {
-    if model
-        .cache()
-        .project(&project.path)
-        .is_none_or(|previous| previous.settings.icon != project.settings.icon)
-        || matches!(
-            project.settings.icon,
-            viz_client::protocol::ProjectIcon::Uploaded { .. }
-        )
-    {
-        model.cache_mut().project_icons.remove(&project.path);
-        queue_project_icon(model, project, effects);
     }
 }

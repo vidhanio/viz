@@ -4,12 +4,12 @@
 
 use rune::{El, Icon, col, icon, row, text};
 use rune_kit::{HoverCard, Placement};
-use viz_client::protocol::{GitHubPull, ThreadStatus, ThreadSummary};
+use viz_client::protocol::{ThreadStatus, ThreadSummary};
 
 use crate::{
     app::Desktop,
     model::{format_wake_label, thread_title},
-    theme::{ICON_MD, ICON_SMALL, S4, S6, S8, S12, Theme},
+    theme::{ICON_MD, S4, S6, S8, S12, Theme},
     ui,
 };
 
@@ -108,7 +108,7 @@ fn hover_metadata(
             .w_full()
             .gap(S6)
             .center_y()
-            .child(ui::project_mark(s, project, ICON_MD, t))
+            .child(ui::project_mark(project, ICON_MD, t))
             .child(
                 text(project.map_or("No project", |p| p.name.as_str()))
                     .font(t.small)
@@ -139,9 +139,6 @@ fn hover_metadata(
         &model_label,
         t,
     ));
-    if let Some(pr) = &thread.pull_request {
-        meta = meta.child(pr_meta_row(pr, t));
-    }
     if thread.waiting_on > 0 {
         let label = if thread.waiting_on == 1 {
             "1 delegated task running".to_owned()
@@ -175,43 +172,6 @@ fn meta_row(glyph: &'static Icon, ink: rune::Color, label: &str, t: &Theme) -> E
                 .shrink()
                 .min_w(0.0),
         )
-}
-
-fn pr_meta_row(pr: &GitHubPull, t: &Theme) -> El {
-    let (glyph, tone, _) = ui::pr_state(pr);
-    let color = tone.color(t);
-    let mut item = row()
-        .w_full()
-        .gap(S6)
-        .center_y()
-        .child(icon(glyph, ICON_SMALL).color(color).a11y_hidden())
-        .child(
-            text(format!("#{} {}", pr.number, pr.title))
-                .font(t.small)
-                .color(t.muted)
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
-    if pr.additions > 0 || pr.deletions > 0 {
-        item = item.child(
-            row()
-                .gap(S4)
-                .center_y()
-                .child(
-                    text(format!("+{}", pr.additions))
-                        .font(t.mono_micro)
-                        .color(t.success),
-                )
-                .child(
-                    text(format!("-{}", pr.deletions))
-                        .font(t.mono_micro)
-                        .color(t.danger),
-                ),
-        );
-    }
-    item
 }
 
 fn model_summary(thread: &ThreadSummary) -> String {

@@ -71,8 +71,6 @@ pub enum TimelineMsg {
     ForkThrough(EntryId),
     /// Quote an assistant response excerpt into the composer draft.
     ReplyTo(String),
-    /// Restore a Git checkpoint prior to a user prompt.
-    RestoreCheckpoint(EntryId),
     /// Open a delegated child or parent thread (local or remote).
     OpenThreadLink {
         /// Target thread id.
@@ -306,19 +304,6 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                     pills: draft.pills.clone(),
                 }));
                 effects.push(focus_draft());
-            }
-        }
-        TimelineMsg::RestoreCheckpoint(entry) => {
-            if model.git.status.is_some() {
-                effects.extend(super::git::update(
-                    model,
-                    super::GitMsg::Dialog(Some(crate::model::git::Dialog::Restore(entry))),
-                ));
-            } else {
-                effects.push(Effect::Toast {
-                    title: "Checkpoint restore requires a Git repository".into(),
-                    detail: None,
-                });
             }
         }
         TimelineMsg::OpenThreadLink {
