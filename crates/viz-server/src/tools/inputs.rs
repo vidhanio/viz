@@ -1,5 +1,5 @@
 //! MCP input projections for typed workspace methods. Some tools expose a
-//! subset of the underlying request, such as sends without connector origin.
+//! subset of the underlying request, such as text-only sends.
 
 use std::time::Duration;
 
@@ -130,7 +130,6 @@ impl From<SendText> for SendInput {
             prompt: viz_protocol::Prompt::new(input.text),
             mode: input.mode,
             request_id: input.request_id,
-            origin: None,
         }
     }
 }

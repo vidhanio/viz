@@ -150,7 +150,6 @@ pub(super) fn transcript(attachments: &[&str]) -> Transcript {
         [
             EntryData::Prompt {
                 prompt,
-                origin: None,
             },
             response(
                 "The export drops the final newline when it joins blocks. I’ll fix that at the boundary.",
@@ -314,7 +313,6 @@ pub(super) fn preview_thread(
 pub(super) fn prompt(text: &str) -> EntryData {
     EntryData::Prompt {
         prompt: viz_client::protocol::Prompt::new(text),
-        origin: None,
     }
 }
 

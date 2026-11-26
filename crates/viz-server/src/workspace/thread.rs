@@ -244,7 +244,6 @@ impl Workspace {
                     &tx,
                     thread,
                     NewRun {
-                        origin: args.origin.as_ref(),
                         request_id: args
                             .request_id
                             .as_ref()

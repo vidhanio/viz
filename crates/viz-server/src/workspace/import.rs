@@ -144,7 +144,6 @@ fn persist_turns(
             thread,
             &NewEntry::Prompt {
                 prompt: viz_protocol::Prompt::new(turn.prompt.clone()),
-                origin: None,
             },
         )?;
         for entry in turn.entries {

@@ -22,9 +22,9 @@ nix run .#viz -- send --thread 42 "hello"
 
 One file configures everything: see [`config.example.toml`](config.example.toml). The server reads `[server]`; the desktop and CLI read the shared `[client]`, and the desktop also reads `[desktop]`; override the path with `VIZ_SERVER_CONFIG`, `VIZ_DESKTOP_CONFIG`, or `VIZ_CLI_CONFIG`.
 
-All clients use a base URL, defaulting to `http://127.0.0.1:7420`. To connect across hosts, use an HTTPS reverse proxy and a bearer token. Link environments in both directions in their server configs. No VPN is required.
+Clients default to a private Unix socket. To connect across hosts, configure an OpenSSH destination. Link peer environments in both directions in their server configs.
 
-The server runs in the foreground, supports `Type=notify`, and shuts down on SIGTERM. A systemd TCP activation unit can pass in one `ListenStream` matching `server.listen`; without one the daemon binds the address itself. Configuration changes take effect on restart.
+The server runs in the foreground, supports `Type=notify`, and shuts down on SIGTERM. A systemd socket activation unit can pass in one Unix listener with mode `0600`. Otherwise, the server binds and secures its socket itself. Configuration changes take effect on restart.
 
 With Home Manager, import `inputs.viz.homeModules.default`. Set `programs.viz.enable = true` and translate the example into `programs.viz.settings`. See [`nix/home-module.nix`](nix/home-module.nix) for the module's options and examples.
 

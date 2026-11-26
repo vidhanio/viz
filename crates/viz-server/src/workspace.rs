@@ -69,7 +69,7 @@ use crate::{
     acp::Mcp,
     config::{Config, HarnessConfig},
     error::Error,
-    wire::{Entry, EntryPage, NewEntry, Origin, ThreadState, WaitResult},
+    wire::{Entry, EntryPage, NewEntry, ThreadState, WaitResult},
 };
 
 pub(crate) struct Workspace {
@@ -413,16 +413,6 @@ impl Workspace {
             None => None,
         };
         Ok((entries, state))
-    }
-
-    pub(crate) async fn run_origin(
-        &self,
-        thread: ThreadId,
-        run: RunId,
-    ) -> Result<Option<Origin>, Error> {
-        self.db
-            .read(move |conn| runs::origin(conn, thread, run))
-            .await
     }
 
     pub(crate) async fn wait_run(

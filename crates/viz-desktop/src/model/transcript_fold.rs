@@ -509,10 +509,9 @@ impl Transcript {
                 }
                 Body::Text(_) | Body::Thought(_) | Body::Media(_) => {}
             },
-            EntryData::Prompt { prompt, origin } => {
+            EntryData::Prompt { prompt } => {
                 if let Some(Item::User(user)) = indexed.and_then(|i| self.items.get_mut(i)) {
                     user.prompt = prompt;
-                    user.origin = origin;
                     user.full = None;
                     changed = true;
                 }
@@ -556,7 +555,7 @@ impl Transcript {
 
         let Entry { id, full, data } = entry;
         match data {
-            EntryData::Prompt { prompt, origin } => {
+            EntryData::Prompt { prompt } => {
                 let steered = self.acp_turn.is_some() && !self.ended_run;
                 if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
                     self.message_rows.insert(*id, format!("e{id}-0-row"));
@@ -566,7 +565,6 @@ impl Transcript {
                         entry_id: Some(*id),
                         full: *full,
                         prompt: prompt.clone(),
-                        origin: origin.clone(),
                         steered,
                     }));
                 }

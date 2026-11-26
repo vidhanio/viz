@@ -3,20 +3,14 @@
 
 use std::{
     collections::BTreeMap,
-    env, fmt,
-    net::SocketAddr,
+    env,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
-use axum::http::HeaderValue;
 use serde::Deserialize;
 use viz_client::Endpoint;
-use viz_config::{
-    Component, Connection, ExposeSecret as _, Paths, Secret, SecretString, default_socket,
-    validate_socket_path,
-};
+use viz_config::{Component, Connection, Paths, default_socket, validate_socket_path};
 
 #[derive(Debug)]
 pub(crate) struct Config {
@@ -24,28 +18,12 @@ pub(crate) struct Config {
     pub(crate) cwd: PathBuf,
     pub(crate) state_dir: PathBuf,
     pub(crate) socket: PathBuf,
-    pub(crate) listen: Option<SocketAddr>,
-    pub(crate) token: Option<Arc<SecretString>>,
     pub(crate) default_harness: Option<String>,
     pub(crate) harnesses: BTreeMap<String, HarnessConfig>,
-    pub(crate) environments: BTreeMap<String, PeerConfig>,
+    pub(crate) environments: BTreeMap<String, Endpoint>,
 }
 
 pub(crate) use viz_acp::HarnessConfig;
-
-pub(crate) struct PeerConfig {
-    pub(crate) endpoint: Endpoint,
-    pub(crate) accept: Option<Arc<SecretString>>,
-}
-
-impl fmt::Debug for PeerConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PeerConfig")
-            .field("endpoint", &self.endpoint)
-            .field("accept", &self.accept.is_some())
-            .finish_non_exhaustive()
-    }
-}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -54,8 +32,6 @@ struct Server {
     cwd: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
-    listen: Option<SocketAddr>,
-    token: Option<Secret>,
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
     peers: BTreeMap<String, PeerFile>,
@@ -64,11 +40,8 @@ struct Server {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PeerFile {
-    url: Option<String>,
-    token: Option<Secret>,
     ssh: Option<String>,
     command: Option<String>,
-    accept: Option<Secret>,
 }
 
 impl Config {
@@ -83,12 +56,6 @@ impl Config {
             "invalid environment ID {environment:?}"
         );
         let socket = resolve_socket(server.socket)?;
-        let token = server
-            .token
-            .as_ref()
-            .map(resolve_bearer)
-            .transpose()
-            .context("invalid server.token")?;
         for (id, harness) in &server.harnesses {
             ensure!(valid_name(id), "invalid harness ID {id:?}");
             ensure!(
@@ -114,26 +81,13 @@ impl Config {
             None if server.harnesses.len() == 1 => server.harnesses.keys().next().cloned(),
             None => None,
         };
-        let (environments, has_peer_accept) = load_peers(
-            server.peers,
-            &environment,
-            server.listen.is_some(),
-            token.as_ref(),
-        )?;
-        if server.listen.is_some() {
-            ensure!(
-                token.is_some() || has_peer_accept,
-                "server.listen requires server.token or at least one peer accept credential"
-            );
-        }
+        let environments = load_peers(server.peers, &environment)?;
         let cwd = working_directory(server.cwd)?;
         Ok(Self {
             environment,
             cwd,
             state_dir: server.state_dir.unwrap_or(paths.state_dir),
             socket,
-            listen: server.listen,
-            token,
             default_harness,
             harnesses: server.harnesses,
             environments,
@@ -164,56 +118,23 @@ fn resolve_socket(socket: Option<PathBuf>) -> Result<PathBuf> {
 fn load_peers(
     raw: BTreeMap<String, PeerFile>,
     local_env: &str,
-    has_tcp: bool,
-    client_token: Option<&Arc<SecretString>>,
-) -> Result<(BTreeMap<String, PeerConfig>, bool)> {
+) -> Result<BTreeMap<String, Endpoint>> {
     let mut environments = BTreeMap::new();
-    let mut inbound: Vec<Arc<SecretString>> = client_token.cloned().into_iter().collect();
-    let mut has_peer_accept = false;
     for (name, peer) in raw {
         ensure!(
             valid_name(&name) && name != local_env,
             "invalid peer environment ID {name:?}"
         );
-        let endpoint = Endpoint::from_peer_connection(&Connection {
-            url: peer.url,
-            token: peer.token,
+        ensure!(peer.ssh.is_some(), "peer {name} requires ssh");
+        let endpoint = Endpoint::from_connection(&Connection {
             ssh: peer.ssh,
             command: peer.command,
             ..Connection::default()
         })
         .with_context(|| format!("invalid connection for peer {name}"))?;
-        let accept = peer
-            .accept
-            .as_ref()
-            .map(resolve_bearer)
-            .transpose()
-            .with_context(|| format!("invalid accept token for peer {name}"))?;
-        if let Some(accept_token) = &accept {
-            ensure!(has_tcp, "peer {name}.accept requires server.listen");
-            ensure!(
-                !inbound
-                    .iter()
-                    .any(|existing| existing.expose_secret() == accept_token.expose_secret()),
-                "peer {name}.accept must be distinct from server.token and other peers"
-            );
-            inbound.push(Arc::clone(accept_token));
-            has_peer_accept = true;
-        }
-        environments.insert(name, PeerConfig { endpoint, accept });
+        environments.insert(name, endpoint);
     }
-    Ok((environments, has_peer_accept))
-}
-
-fn resolve_bearer(secret: &Secret) -> Result<Arc<SecretString>> {
-    let value = secret.resolve()?;
-    ensure!(
-        !value.expose_secret().trim().is_empty(),
-        "bearer token must not be empty"
-    );
-    HeaderValue::from_str(&format!("Bearer {}", value.expose_secret()))
-        .context("bearer token contains invalid HTTP header characters")?;
-    Ok(Arc::from(value))
+    Ok(environments)
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {

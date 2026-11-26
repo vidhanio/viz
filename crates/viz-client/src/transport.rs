@@ -5,7 +5,7 @@ use std::{
     fmt,
     hash::Hash,
     sync::{
-        Arc, Mutex, Once,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -14,34 +14,28 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpStream, UnixStream},
+    net::UnixStream,
     sync::{mpsc, oneshot},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
+    WebSocketStream,
     tungstenite::{
-        Message,
-        client::IntoClientRequest,
-        http::{HeaderValue, Uri},
-        protocol::WebSocketConfig,
+        Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
     },
 };
-use viz_config::ExposeSecret as _;
 use viz_protocol::{
-    Hello, HelloParams, Method, PROTOCOL_VERSION,
+    Hello, HelloParams, Method, PROTOCOL_VERSION, RPC_PATH,
     rpc::{Id, Request, Response, RpcError},
 };
 
 use crate::{Endpoint, Error, Result, ssh::SshStream};
-
-const RPC_PATH: &str = "/v2/rpc";
 
 /// Async byte stream underlying an upgraded viz WebSocket.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Raw WebSocket used by the server gateway.
-pub type Socket = WebSocketStream<MaybeTlsStream<Box<dyn Io>>>;
+pub type Socket = WebSocketStream<Box<dyn Io>>;
 
 /// Identity and mode for a server-to-server WebSocket.
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +59,6 @@ pub async fn dial(
     peer: Option<PeerIdentity<'_>>,
     frame_limit: usize,
 ) -> Result<Socket> {
-    static TLS: Once = Once::new();
     let connect_error = |source: Box<dyn std::error::Error + Send + Sync>| Error::Connect {
         endpoint: endpoint.to_string(),
         source,
@@ -74,57 +67,23 @@ pub async fn dial(
         .max_message_size(Some(frame_limit))
         .max_frame_size(Some(frame_limit));
     let mut ssh = None;
-    let (mut request, stream): (_, Box<dyn Io>) = match endpoint {
+    let mut request = format!("ws://localhost{RPC_PATH}")
+        .into_client_request()
+        .map_err(|error| connect_error(error.into()))?;
+    let stream: Box<dyn Io> = match endpoint {
         Endpoint::Unix { path } => {
-            let request = format!("ws://localhost{RPC_PATH}")
-                .into_client_request()
-                .map_err(|error| connect_error(error.into()))?;
             let stream = UnixStream::connect(path)
                 .await
                 .map_err(|error| connect_error(error.into()))?;
-            (request, Box::new(stream))
+            Box::new(stream)
         }
         Endpoint::Ssh {
             destination,
             command,
         } => {
-            let request = format!("ws://localhost{RPC_PATH}")
-                .into_client_request()
-                .map_err(|error| connect_error(error.into()))?;
             let (stream, process) = SshStream::spawn(destination, command.as_deref())?;
             ssh = Some((destination, process));
-            (request, Box::new(stream))
-        }
-        Endpoint::Http { url, token } => {
-            let uri: Uri = url
-                .parse()
-                .map_err(|error| connect_error(Box::new(error)))?;
-            let (scheme, default_port) = match uri.scheme_str() {
-                Some("http") => ("ws", 80),
-                Some("https") => ("wss", 443),
-                _ => return Err(connect_error("expected an HTTP(S) origin".into())),
-            };
-            let authority = uri
-                .authority()
-                .ok_or_else(|| connect_error("expected an HTTP(S) authority".into()))?;
-            let mut request = format!(
-                "{scheme}://{authority}{}{RPC_PATH}",
-                uri.path().trim_end_matches('/')
-            )
-            .into_client_request()
-            .map_err(|error| connect_error(error.into()))?;
-            let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
-                .map_err(|error| connect_error(error.into()))?;
-            auth.set_sensitive(true);
-            request.headers_mut().insert("authorization", auth);
-            TLS.call_once(|| {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            });
-            let host = authority.host().trim_matches(['[', ']']);
-            let stream = TcpStream::connect((host, authority.port_u16().unwrap_or(default_port)))
-                .await
-                .map_err(|error| connect_error(error.into()))?;
-            (request, Box::new(stream))
+            Box::new(stream)
         }
     };
     if let Some(PeerIdentity {
@@ -141,15 +100,12 @@ pub async fn dial(
         if delegation {
             headers.insert("x-viz-peer-rpc", HeaderValue::from_static("1"));
         }
-        if !matches!(endpoint, Endpoint::Http { .. }) {
-            headers.insert(
-                "x-viz-peer",
-                HeaderValue::from_str(source).map_err(|error| connect_error(error.into()))?,
-            );
-        }
+        headers.insert(
+            "x-viz-peer",
+            HeaderValue::from_str(source).map_err(|error| connect_error(error.into()))?,
+        );
     }
-    let upgrading =
-        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None);
+    let upgrading = tokio_tungstenite::client_async_with_config(request, stream, Some(config));
     let result = tokio::time::timeout(std::time::Duration::from_secs(15), upgrading).await;
     match (result, ssh) {
         (Ok(Ok((socket, _))), _) => Ok(socket),

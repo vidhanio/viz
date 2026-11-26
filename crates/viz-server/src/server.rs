@@ -1,5 +1,4 @@
-//! Authenticated peer calls and incremental WebSocket sessions over
-//! local Unix domain sockets and optional authenticated TCP listeners.
+//! Peer calls and incremental WebSocket sessions over private Unix sockets.
 
 mod content;
 mod peer_rpc;
@@ -9,22 +8,17 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::{
-    Extension, Json, Router,
+    Extension, Router,
     extract::{Request as HttpRequest, State, WebSocketUpgrade},
-    http::{
-        HeaderMap, StatusCode,
-        header::{AUTHORIZATION, ORIGIN},
-    },
+    http::{StatusCode, header::ORIGIN},
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
     routing::get,
 };
-use serde_json::{json, value::RawValue};
-use subtle::ConstantTimeEq;
-use tokio::net::{TcpListener, UnixListener};
+use serde_json::value::RawValue;
+use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
-use viz_config::{ExposeSecret as _, SecretString};
-use viz_protocol::{EnvironmentList, HostId, ListEnvironments};
+use viz_protocol::{EnvironmentList, HostId, ListEnvironments, RPC_PATH};
 
 use crate::{
     config::Config,
@@ -32,7 +26,7 @@ use crate::{
     error::{Error, RequestError},
     rpc::{self, CallCtx, Principal, Route, handlers},
     tasks::{self, Tasks},
-    wire::{HEALTH_PATH, Hello, HelloParams, Id, PROTOCOL_VERSION, RPC_PATH, Request},
+    wire::{Hello, HelloParams, Id, PROTOCOL_VERSION, Request},
     workspace::{self, Workspace},
 };
 
@@ -48,76 +42,8 @@ pub(crate) struct Server {
     stop: CancellationToken,
 }
 
-#[derive(Clone)]
-struct TcpAuth {
-    client_token: Option<Arc<SecretString>>,
-    peer_tokens: Arc<[(Arc<str>, Arc<SecretString>)]>,
-}
-
-impl TcpAuth {
-    fn from_config(config: &Config) -> Self {
-        let peer_tokens = config
-            .environments
-            .iter()
-            .filter_map(|(id, peer)| {
-                peer.accept
-                    .as_ref()
-                    .map(|token| (Arc::<str>::from(id.as_str()), Arc::clone(token)))
-            })
-            .collect();
-        Self {
-            client_token: config.token.clone(),
-            peer_tokens,
-        }
-    }
-
-    /// Evaluates every configured credential in constant time without
-    /// short-circuiting so token comparisons do not leak slot order.
-    fn authenticate(&self, headers: &HeaderMap) -> Option<Principal> {
-        let given = headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))?
-            .as_bytes();
-        let mut matched = self
-            .client_token
-            .as_ref()
-            .filter(|token| bool::from(given.ct_eq(token.expose_secret().as_bytes())))
-            .map(|_| Principal::Client);
-        for (env_id, token) in self.peer_tokens.iter() {
-            if bool::from(given.ct_eq(token.expose_secret().as_bytes())) {
-                matched = Some(Principal::Peer(Arc::clone(env_id)));
-            }
-        }
-        matched
-    }
-}
-
-#[derive(Clone)]
-enum Transport {
-    Unix,
-    Tcp(TcpAuth),
-}
-
-#[derive(Clone)]
-struct Listener {
-    server: Arc<Server>,
-    transport: Transport,
-}
-
-impl Listener {
-    fn router(self) -> Router {
-        let guard_state = self.clone();
-        Router::new()
-            .route(HEALTH_PATH, get(health))
-            .route(RPC_PATH, get(upgrade))
-            .layer(middleware::from_fn_with_state(guard_state, guard))
-            .with_state(self)
-    }
-}
-
 async fn guard(
-    State(listener): State<Listener>,
+    State(server): State<Arc<Server>>,
     mut request: HttpRequest,
     next: Next,
 ) -> HttpResponse {
@@ -127,24 +53,18 @@ async fn guard(
     }
     if headers
         .get("x-viz-environment")
-        .is_some_and(|value| value.as_bytes() != listener.server.environment.as_bytes())
+        .is_some_and(|value| value.as_bytes() != server.environment.as_bytes())
     {
         return (StatusCode::BAD_REQUEST, "environment identity mismatch").into_response();
     }
-    let principal = match &listener.transport {
-        Transport::Unix => match headers.get("x-viz-peer") {
-            Some(value) => match value.to_str() {
-                Ok(id) if crate::config::valid_name(id) && id != listener.server.environment => {
-                    Principal::Peer(Arc::from(id))
-                }
-                _ => return (StatusCode::BAD_REQUEST, "invalid peer identity").into_response(),
-            },
-            None => Principal::Local,
+    let principal = match headers.get("x-viz-peer") {
+        Some(value) => match value.to_str() {
+            Ok(id) if crate::config::valid_name(id) && id != server.environment => {
+                Principal::Peer(Arc::from(id))
+            }
+            _ => return (StatusCode::BAD_REQUEST, "invalid peer identity").into_response(),
         },
-        Transport::Tcp(auth) => match auth.authenticate(headers) {
-            Some(principal) => principal,
-            None => return StatusCode::UNAUTHORIZED.into_response(),
-        },
+        None => Principal::Local,
     };
     let delegation = headers.contains_key("x-viz-peer-rpc");
     if delegation && !matches!(principal, Principal::Peer(_)) {
@@ -179,56 +99,21 @@ impl Server {
         }
     }
 
-    pub(crate) async fn run(
-        self: &Arc<Self>,
-        config: &Config,
-        unix: UnixListener,
-        tcp: Option<TcpListener>,
-    ) -> Result<()> {
-        let unix_state = Listener {
-            server: Arc::clone(self),
-            transport: Transport::Unix,
-        };
-        let status = if let Some(tcp_listener) = &tcp {
-            let addr = tcp_listener.local_addr()?;
-            tracing::info!(
-                environment = %self.environment,
-                socket = %config.socket.display(),
-                address = %addr,
-                "viz listening"
-            );
-            format!("Listening on unix://{} and {addr}", config.socket.display())
-        } else {
-            tracing::info!(
-                environment = %self.environment,
-                socket = %config.socket.display(),
-                "viz listening"
-            );
-            format!("Listening on unix://{}", config.socket.display())
-        };
-        crate::daemon::ready(&status)?;
-        let serve_unix = async {
-            axum::serve(unix, unix_state.router())
-                .with_graceful_shutdown(self.stop.clone().cancelled_owned())
-                .await
-                .context("serving viz Unix RPC")
-        };
-        if let Some(tcp_listener) = tcp {
-            let tcp_state = Listener {
-                server: Arc::clone(self),
-                transport: Transport::Tcp(TcpAuth::from_config(config)),
-            };
-            let serve_tcp = async {
-                axum::serve(tcp_listener, tcp_state.router())
-                    .with_graceful_shutdown(self.stop.clone().cancelled_owned())
-                    .await
-                    .context("serving viz TCP RPC")
-            };
-            tokio::try_join!(serve_unix, serve_tcp)?;
-            Ok(())
-        } else {
-            serve_unix.await
-        }
+    pub(crate) async fn run(self: &Arc<Self>, config: &Config, unix: UnixListener) -> Result<()> {
+        let router = Router::new()
+            .route(RPC_PATH, get(upgrade))
+            .layer(middleware::from_fn_with_state(Arc::clone(self), guard))
+            .with_state(Arc::clone(self));
+        tracing::info!(
+            environment = %self.environment,
+            socket = %config.socket.display(),
+            "viz listening"
+        );
+        crate::daemon::ready(&format!("Listening on unix://{}", config.socket.display()))?;
+        axum::serve(unix, router)
+            .with_graceful_shutdown(self.stop.clone().cancelled_owned())
+            .await
+            .context("serving viz Unix RPC")
     }
 
     async fn call(&self, ctx: &CallCtx, method: &str, raw: &str) -> Result<Box<RawValue>, Error> {
@@ -268,21 +153,8 @@ handlers! {
     }
 }
 
-async fn health(
-    State(listener): State<Listener>,
-    Extension(_principal): Extension<Principal>,
-) -> HttpResponse {
-    Json(json!({
-        "ok": true,
-        "version": VERSION,
-        "protocol": PROTOCOL_VERSION,
-        "environment": listener.server.environment,
-    }))
-    .into_response()
-}
-
 async fn upgrade(
-    State(listener): State<Listener>,
+    State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Extension(PeerRpc(delegation)): Extension<PeerRpc>,
     ws: WebSocketUpgrade,
@@ -290,9 +162,7 @@ async fn upgrade(
     ws.max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |socket| async move {
-            if let Err(error) =
-                socket::connect(socket, listener.server, principal, delegation).await
-            {
+            if let Err(error) = socket::connect(socket, server, principal, delegation).await {
                 tracing::debug!(%error, "client disconnected");
             }
         })

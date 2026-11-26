@@ -829,7 +829,6 @@ impl Session<'_> {
                 }
                 Ok(())
             }
-            Notification::Reply { .. } => Ok(()),
         }
     }
 

@@ -1,4 +1,4 @@
-//! WebSocket hello, connector replies, peer proxying, and incremental watches.
+//! WebSocket hello, peer proxying, and incremental watches.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,14 +19,14 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    ConnectionChannel, Empty, ListEnvironments, Method, RunState, SendInput, TaskId, Unwatch,
-    UnwatchGit, Watch, WatchGit, Watching, WorkspaceChange,
+    ConnectionChannel, Empty, ListEnvironments, Method, TaskId, Unwatch, UnwatchGit, Watch,
+    WatchGit, Watching, WorkspaceChange,
 };
 
 use super::{Server, parse_request};
 use crate::{
     error::{Error, RequestError},
-    rpc::{self, CallCtx, Principal},
+    rpc::{CallCtx, Principal},
     wire::{
         ClientKind, EntryId, Hello, HelloParams, Id, Notification, PROTOCOL_VERSION, Request,
         Response, ThreadId, ThreadState, params, raw_params,
@@ -691,64 +691,10 @@ async fn client_call(
     outgoing: &mpsc::Sender<Message>,
 ) -> Result<()> {
     let result = server.call(ctx, method, raw).await;
-    let route_reply = if method == SendInput::NAME
-        && let Some(connector) = ctx.connector()
-        && let Ok(ref value) = result
-        && let Ok(sent) = serde_json::from_str::<viz_protocol::Sent>(value.get())
-        && let Ok(input) = rpc::parse::<SendInput>(raw)
-        && input.origin.is_some()
-    {
-        Some((input.thread, sent.run, connector.to_owned()))
-    } else {
-        None
-    };
     outgoing
         .send(json_message(&Response::new(id, result))?)
         .await?;
-    let Some((thread, run, connector)) = route_reply else {
-        return Ok(());
-    };
-    let Some(origin) = server.workspace.run_origin(thread, run).await? else {
-        return Ok(());
-    };
-    if origin.connector != connector {
-        return Ok(());
-    }
-    loop {
-        let waiting = server
-            .workspace
-            .wait_run(thread, Some(run), Duration::from_secs(30));
-        let status = tokio::select! {
-            () = outgoing.closed() => return Ok(()),
-            () = server.stop.cancelled() => return Ok(()),
-            result = waiting => result?,
-        };
-        let Some(result) = status.run else {
-            return Ok(());
-        };
-
-        let status = result.state.status();
-        let (text, error) = match result.state {
-            RunState::Completed { answer } => (answer, None),
-            RunState::Failed { error } | RunState::Interrupted { error } => (
-                None,
-                Some(error.unwrap_or_else(|| format!("run ended ({status:?})"))),
-            ),
-            RunState::Cancelled => (None, Some(format!("run ended ({status:?})"))),
-            RunState::Queued | RunState::Running => continue,
-        };
-        return send_note(
-            outgoing,
-            Notification::Reply {
-                origin,
-                thread,
-                run,
-                text,
-                error,
-            },
-        )
-        .await;
-    }
+    Ok(())
 }
 
 async fn proxy(

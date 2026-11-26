@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{BlobRef, Empty, Entry, EntryId, Origin, RunId, TaskId, ThreadId, ThreadState};
+use super::{BlobRef, Empty, Entry, EntryId, RunId, TaskId, ThreadId, ThreadState};
 
 /// `thread.watch` params: start receiving
 /// [`Notification::ThreadView`] for a thread.
@@ -57,16 +57,6 @@ pub enum WorkspaceChange {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "method", content = "params")]
 pub enum Notification {
-    #[serde(rename = "reply")]
-    Reply {
-        origin: Origin,
-        thread: ThreadId,
-        run: RunId,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
     #[serde(rename = "thread.view")]
     ThreadView {
         thread: ThreadId,

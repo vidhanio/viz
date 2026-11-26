@@ -85,7 +85,7 @@ pub fn user_row(s: &Desktop, user: &User, pos: StackPos, t: &Theme) -> El {
         column = column.child(steer_header(t));
     }
 
-    if !user.prompt.text.is_empty() || user.origin.is_some() {
+    if !user.prompt.text.is_empty() {
         let card = bubble(s, user, pos, collapsible, expanded, &fold_key, t);
         if side_actions && let Some(strip) = actions {
             column = column.child(
@@ -156,10 +156,6 @@ fn bubble(
         .fill(t.mine);
     if !t.k.dark {
         card = card.border(HAIRLINE, t.hairline);
-    }
-
-    if let Some(origin) = &user.origin {
-        card = card.child(rune_kit::Badge::new(format!("via {}", origin.connector)).build(&t.k));
     }
 
     if !prepared_md.is_empty() {

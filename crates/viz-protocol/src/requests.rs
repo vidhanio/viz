@@ -6,8 +6,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    ConfigOption, Harness, OptionValue, Origin, Project, RunId, ThreadId, ThreadWorktree,
-    WorktreeTarget,
+    ConfigOption, Harness, OptionValue, Project, RunId, ThreadId, ThreadWorktree, WorktreeTarget,
 };
 
 /// A tri-state field patch: omit to keep, `null` to clear, or a value to set.
@@ -449,9 +448,6 @@ pub struct SendInput {
     /// Idempotency key: a retry with the same id returns the same run.
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
-    /// Where the input came from.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub origin: Option<Origin>,
 }
 
 /// Ask the agent to pick up where its last turn stopped.

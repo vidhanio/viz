@@ -44,11 +44,11 @@ impl Peers {
         let entries = config
             .environments
             .iter()
-            .map(|(id, spec)| {
+            .map(|(id, endpoint)| {
                 (
                     id.clone(),
                     Peer {
-                        endpoint: spec.endpoint.clone(),
+                        endpoint: endpoint.clone(),
                         control: Mutex::new(None),
                         content: Mutex::new(None),
                         reachable: AtomicBool::new(false),

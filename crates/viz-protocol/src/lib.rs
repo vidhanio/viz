@@ -111,7 +111,10 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
+
+/// WebSocket upgrade path on the Unix socket.
+pub const RPC_PATH: &str = "/v2/rpc";
 
 /// Capability bitmask declaring which authenticated caller classes may invoke
 /// a protocol method.
@@ -119,12 +122,9 @@ pub const PROTOCOL_VERSION: u32 = 5;
 pub struct MethodScope(u8);
 
 impl MethodScope {
-    /// Chat/messaging connector WebSocket (`ClientKind::Connector`).
-    pub const CONNECTOR: Self = Self(1 << 1);
     /// Initial connection handshake (`hello`).
     pub const HANDSHAKE: Self = Self(1 << 4);
-    /// Full operator session (local Unix socket, authenticated TCP client, or
-    /// peer-proxied desktop/CLI WebSocket).
+    /// Full operator session (direct or peer-proxied desktop/CLI WebSocket).
     pub const OPERATOR: Self = Self(1 << 0);
     /// Server-to-server durable delegation RPC over an authenticated peer
     /// WebSocket.
@@ -155,9 +155,6 @@ impl MethodScope {
         if self.intersects(Self::OPERATOR) {
             out.push("operator");
         }
-        if self.intersects(Self::CONNECTOR) {
-            out.push("connector");
-        }
         if self.intersects(Self::PEER_TOOL) {
             out.push("peer_tool");
         }
@@ -185,9 +182,7 @@ mod private {
 }
 
 const OP: MethodScope = MethodScope::OPERATOR;
-const OP_CONN: MethodScope = MethodScope::OPERATOR.union(MethodScope::CONNECTOR);
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER_TOOL);
-const OP_CONN_PEER: MethodScope = OP_CONN.union(MethodScope::PEER_TOOL);
 
 macro_rules! methods {
     ($($params:ty => $name:literal, $response:ty, $scope:expr;)*) => {
@@ -223,19 +218,19 @@ methods! {
     DelegateTask => "task.delegate", TaskResult, OP;
     DeleteTask => "task.delete", Empty, OP;
     ClearTasks => "tasks.clear", Cleared, OP;
-    WaitThread => "thread.wait", WaitResult, OP_CONN_PEER;
-    ReadThreadState => "thread.state", ThreadStateResult, OP_CONN_PEER;
+    WaitThread => "thread.wait", WaitResult, OP_PEER;
+    ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
     ReadProject => "project.read", ProjectResult, OP;
     SteerQueuedInput => "queue.steer", Empty, OP;
     UpdateQueuedInput => "queue.update", Empty, OP;
-    ListThreads => "threads.list", ThreadList, OP_CONN_PEER;
+    ListThreads => "threads.list", ThreadList, OP_PEER;
     UpdateThread => "thread.update", ThreadUpdated, OP_PEER;
     RetitleThread => "thread.retitle", ThreadUpdated, OP_PEER;
     TriageThread => "thread.triage", Triaged, OP_PEER;
     ConfigureThread => "thread.configure", Empty, OP;
-    StopThread => "thread.stop", Empty, OP_CONN_PEER;
+    StopThread => "thread.stop", Empty, OP_PEER;
     DeleteThread => "thread.delete", Empty, OP;
-    ListProjects => "projects.list", ProjectList, OP_CONN_PEER;
+    ListProjects => "projects.list", ProjectList, OP_PEER;
     ListDrafts => "drafts.list", DraftList, OP;
     SaveDraft => "draft.save", Empty, OP;
     DeleteDraft => "draft.delete", Empty, OP;
@@ -261,21 +256,21 @@ methods! {
     GitHubLaunch => "github.launch", Launched, OP;
     GitHubRepositories => "github.repositories", GitHubRepositoryList, OP;
     RemoveProject => "project.remove", Empty, OP_PEER;
-    ListHarnesses => "harnesses.list", HarnessList, OP_CONN_PEER;
+    ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
     HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;
     ListHarnessSessions => "harness.sessions", HarnessSessions, OP;
     ImportSession => "thread.import", Launched, OP;
     SearchFiles => "files.search", FileList, OP;
     ReadFile => "files.read", FileContent, OP;
-    StatBlob => "blob.stat", BlobInfo, OP_CONN;
-    LaunchThread => "thread.launch", Launched, OP_CONN_PEER;
+    StatBlob => "blob.stat", BlobInfo, OP;
+    LaunchThread => "thread.launch", Launched, OP_PEER;
     ForkThread => "thread.fork", Forked, OP_PEER;
-    SendInput => "thread.send", Sent, OP_CONN_PEER;
-    ResumeThread => "thread.resume", Sent, OP_CONN_PEER;
-    Watch => "thread.watch", Watching, OP_CONN;
-    Unwatch => "thread.unwatch", Watching, OP_CONN;
+    SendInput => "thread.send", Sent, OP_PEER;
+    ResumeThread => "thread.resume", Sent, OP_PEER;
+    Watch => "thread.watch", Watching, OP;
+    Unwatch => "thread.unwatch", Watching, OP;
     SearchThreads => "threads.search", SearchHits, OP_PEER;
-    ListEntries => "thread.entries", EntryPage, OP_CONN_PEER;
+    ListEntries => "thread.entries", EntryPage, OP_PEER;
     AnswerRequest => "thread.answer", RunRequest, OP;
     SetThreadAccess => "thread.access", Empty, OP;
     SetProjectAccess => "project.access", Empty, OP;
@@ -293,9 +288,6 @@ methods! {
 pub enum ClientKind {
     /// Full UI (desktop, mobile): watches whole threads.
     App,
-    /// Connector (Discord, iMessage, ...): receives replies to its own inputs
-    /// only.
-    Connector,
     /// One-off command-line client.
     Cli,
 }
@@ -305,26 +297,8 @@ pub enum ClientKind {
 pub struct ClientInfo {
     /// Client kind.
     pub kind: ClientKind,
-    /// Client name; for connectors, the name inputs' [`Origin::connector`] use.
+    /// Client name.
     pub name: String,
-}
-
-/// Where an input came from, so its reply is routed back there.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Origin {
-    /// Connector name, matching its `hello` name.
-    pub connector: String,
-    /// Connector-specific channel/chat id the reply goes to.
-    pub channel: String,
-    /// Connector-specific thread id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread: Option<String>,
-    /// Connector-specific id of the message being answered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    /// Human-readable author, shown to the model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
 }
 
 /// `hello` params: the first request on a connection.

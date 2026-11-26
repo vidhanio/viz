@@ -16,13 +16,12 @@ use super::{
 };
 use crate::{
     error::Error,
-    wire::{EntryId, NewEntry, Origin, Run, RunId, RunKind, RunStatus, ThreadId},
+    wire::{EntryId, NewEntry, Run, RunId, RunKind, RunStatus, ThreadId},
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
-    pub(super) origin: Option<&'a Origin>,
     pub(super) request_id: Option<&'a str>,
     /// An entry already appended that stands in for the prompt, such as a
     /// task's result or a resume marker.
@@ -37,7 +36,6 @@ impl<'a> NewRun<'a> {
     pub(super) const fn new(prompt: &'a Prompt) -> Self {
         Self {
             prompt,
-            origin: None,
             request_id: None,
             existing_entry: None,
             by_agent: false,
@@ -47,17 +45,15 @@ impl<'a> NewRun<'a> {
 }
 
 pub(super) fn enqueue(db: &Conn, thread: ThreadId, new: NewRun<'_>) -> Result<RunId, Error> {
-    let origin = new.origin.map(store::json).transpose()?;
     let position = queue_position(db, thread, new.place)?;
     let run = row(
         db,
-        "INSERT INTO runs (id, thread, status, position, prompt, origin, request_id, prompt_entry)
-        VALUES (?7, ?1, 'queued', ?2, ?3, ?4, ?5, ?6) RETURNING id",
+        "INSERT INTO runs (id, thread, status, position, prompt, request_id, prompt_entry)
+        VALUES (?6, ?1, 'queued', ?2, ?3, ?4, ?5) RETURNING id",
         [
             thread.into(),
             position.into(),
             store::json(new.prompt)?.into(),
-            origin.into(),
             new.request_id.into(),
             new.existing_entry.into(),
             RunId::new().into(),
@@ -102,18 +98,6 @@ pub(super) fn by_request(
     )?
     .map(|row| row.id(0))
     .transpose()
-}
-
-pub(super) fn origin(db: &Conn, thread: ThreadId, run: RunId) -> Result<Option<Origin>, Error> {
-    let Some(mut row) = row(
-        db,
-        "SELECT origin FROM runs WHERE thread = ?1 AND id = ?2",
-        [thread.into(), run.into()],
-    )?
-    else {
-        return Ok(None);
-    };
-    row.opt_str(0)?.as_deref().map(store::from_json).transpose()
 }
 
 pub(crate) fn run_from(db: &Conn, thread: ThreadId, run: RunId) -> Result<Option<Run>, Error> {
@@ -247,7 +231,6 @@ pub(super) struct Claimed {
     pub(super) id: RunId,
     pub(super) entry: EntryId,
     pub(super) prompt: Prompt,
-    pub(super) origin: Option<Origin>,
 }
 
 /// What a worker found to do.
@@ -288,17 +271,12 @@ fn start(db: &Conn, thread: ThreadId, id: RunId) -> Result<Claimed, Error> {
     let mut row = row(
         db,
         "UPDATE runs SET status = 'running' WHERE id = ?1
-        RETURNING prompt, origin, prompt_entry",
+        RETURNING prompt, prompt_entry",
         [id.into()],
     )?
     .expect("claimed run exists under the write transaction");
     let prompt: Prompt = store::from_json(&row.str(0)?)?;
-    let origin: Option<Origin> = row
-        .opt_str(1)?
-        .as_deref()
-        .map(store::from_json)
-        .transpose()?;
-    let entry = if let Some(entry) = row.opt_id(2)? {
+    let entry = if let Some(entry) = row.opt_id(1)? {
         entry
     } else {
         let entry = store::append(
@@ -306,7 +284,6 @@ fn start(db: &Conn, thread: ThreadId, id: RunId) -> Result<Claimed, Error> {
             thread,
             &NewEntry::Prompt {
                 prompt: prompt.clone(),
-                origin: origin.clone(),
             },
         )?;
         exec(
@@ -316,12 +293,7 @@ fn start(db: &Conn, thread: ThreadId, id: RunId) -> Result<Claimed, Error> {
         )?;
         entry
     };
-    Ok(Claimed {
-        id,
-        entry,
-        prompt,
-        origin,
-    })
+    Ok(Claimed { id, entry, prompt })
 }
 
 /// Starts an unprompted run: the agent sent transcript content with no turn

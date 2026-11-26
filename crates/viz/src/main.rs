@@ -76,35 +76,16 @@ fn print_config(explicit: Option<&Path>, server: &Connection) -> anyhow::Result<
         );
         return Ok(());
     }
-    if let Some(url) = server.url.as_deref() {
-        println!(
-            "url: {}",
-            if url.contains(['@', '?', '#']) {
-                "<invalid origin>"
-            } else {
-                url
-            }
-        );
-    } else {
-        let socket = server.socket.as_ref().map_or_else(
-            || {
-                default_socket().map_or_else(
-                    |e| format!("<unavailable: {e}>"),
-                    |path| path.display().to_string(),
-                )
-            },
-            |path| path.display().to_string(),
-        );
-        println!("socket: {socket}");
-    }
-    println!(
-        "token: {}",
-        if server.token.is_some() {
-            "<configured>"
-        } else {
-            "<not configured>"
-        }
+    let socket = server.socket.as_ref().map_or_else(
+        || {
+            default_socket().map_or_else(
+                |e| format!("<unavailable: {e}>"),
+                |path| path.display().to_string(),
+            )
+        },
+        |path| path.display().to_string(),
     );
+    println!("socket: {socket}");
     Ok(())
 }
 
@@ -138,7 +119,6 @@ async fn send(endpoint: &Endpoint, thread: ThreadId, text: String) -> anyhow::Re
         .send(&SendInput {
             thread,
             prompt: viz_client::protocol::Prompt::new(text),
-            origin: None,
             request_id: None,
             mode: None,
         })

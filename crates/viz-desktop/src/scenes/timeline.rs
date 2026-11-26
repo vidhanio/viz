@@ -138,7 +138,6 @@ pub(super) fn user_markdown(s: &mut Desktop) {
     let entries = vec![
         EntryData::Prompt {
             prompt: viz_client::protocol::Prompt::new("continue"),
-            origin: None,
         },
         timed_text(
             "1:1",
@@ -157,7 +156,6 @@ pub(super) fn user_markdown(s: &mut Desktop) {
                     PromptRef::Attachment { id: "demo-img-1".into(), name: "Clipboard.png".into(), mime: "image/svg+xml".into() },
                 ],
             },
-            origin: None,
         },
         timed_text(
             "2:1",
@@ -272,7 +270,6 @@ pub(super) fn entities(s: &mut Desktop) {
                     },
                 ],
             },
-            origin: None,
         },
         timed_text("1:1", &assistant_prose, false, BASE_TS, BASE_TS + 2_400),
         run_end(Some("end_turn"), Some(usage(3_120, 480, 0.04)), None),
@@ -309,7 +306,6 @@ fn populated_turn_one() -> Vec<EntryData> {
     vec![
         EntryData::Prompt {
             prompt: viz_client::protocol::Prompt::new(long_prompt),
-            origin: None,
         },
         timed_tool(
             "cmd-check",
@@ -356,7 +352,6 @@ fn populated_turn_two() -> Vec<EntryData> {
                     PromptRef::Attachment { id: "att-1".into(), name: "export-spec.pdf".into(), mime: "application/pdf".into() },
                 ],
             },
-            origin: None,
         },
         prompt("Keep the public `join_blocks` signature unchanged if possible."),
         timed_tool(

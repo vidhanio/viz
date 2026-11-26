@@ -1,5 +1,5 @@
 {
-  "protocol": 5,
+  "protocol": 6,
   "methods": {
     "hello": {
       "scopes": [
@@ -46,7 +46,7 @@
                 "$ref": "#/$defs/ClientKind"
               },
               "name": {
-                "description": "Client name; for connectors, the name inputs' [`Origin::connector`] use.",
+                "description": "Client name.",
                 "type": "string"
               }
             },
@@ -62,11 +62,6 @@
                 "description": "Full UI (desktop, mobile): watches whole threads.",
                 "type": "string",
                 "const": "app"
-              },
-              {
-                "description": "Connector (Discord, iMessage, ...): receives replies to its own inputs\nonly.",
-                "type": "string",
-                "const": "connector"
               },
               {
                 "description": "One-off command-line client.",
@@ -1041,7 +1036,6 @@
     "thread.wait": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -1388,7 +1382,6 @@
     "thread.state": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -4328,7 +4321,6 @@
     "threads.list": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -5467,7 +5459,6 @@
     "thread.stop": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -5554,7 +5545,6 @@
     "projects.list": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -10022,7 +10012,6 @@
     "harnesses.list": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -11306,8 +11295,7 @@
     },
     "blob.stat": {
       "scopes": [
-        "operator",
-        "connector"
+        "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -11383,7 +11371,6 @@
     "thread.launch": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -12392,7 +12379,6 @@
     "thread.send": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -12422,17 +12408,6 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/IdempotencyKey"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "origin": {
-            "description": "Where the input came from.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Origin"
               },
               {
                 "type": "null"
@@ -12706,45 +12681,6 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 256
-          },
-          "Origin": {
-            "description": "Where an input came from, so its reply is routed back there.",
-            "type": "object",
-            "properties": {
-              "connector": {
-                "description": "Connector name, matching its `hello` name.",
-                "type": "string"
-              },
-              "channel": {
-                "description": "Connector-specific channel/chat id the reply goes to.",
-                "type": "string"
-              },
-              "thread": {
-                "description": "Connector-specific thread id.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "message": {
-                "description": "Connector-specific id of the message being answered.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "author": {
-                "description": "Human-readable author, shown to the model.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "connector",
-              "channel"
-            ]
           }
         }
       },
@@ -12774,7 +12710,6 @@
     "thread.resume": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -12823,8 +12758,7 @@
     },
     "thread.watch": {
       "scopes": [
-        "operator",
-        "connector"
+        "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -12866,8 +12800,7 @@
     },
     "thread.unwatch": {
       "scopes": [
-        "operator",
-        "connector"
+        "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -12989,7 +12922,6 @@
     "thread.entries": {
       "scopes": [
         "operator",
-        "connector",
         "peer_tool"
       ],
       "params": {
@@ -13162,16 +13094,6 @@
                     "properties": {
                       "prompt": {
                         "$ref": "#/$defs/Prompt"
-                      },
-                      "origin": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/$defs/Origin"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
                       }
                     },
                     "required": [
@@ -13554,45 +13476,6 @@
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "Origin": {
-            "description": "Where an input came from, so its reply is routed back there.",
-            "type": "object",
-            "properties": {
-              "connector": {
-                "description": "Connector name, matching its `hello` name.",
-                "type": "string"
-              },
-              "channel": {
-                "description": "Connector-specific channel/chat id the reply goes to.",
-                "type": "string"
-              },
-              "thread": {
-                "description": "Connector-specific thread id.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "message": {
-                "description": "Connector-specific id of the message being answered.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "author": {
-                "description": "Human-readable author, shown to the model.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "connector",
-              "channel"
-            ]
           },
           "TranscriptEntry": {
             "description": "One part of a turn's output.",
@@ -16289,50 +16172,6 @@
         "properties": {
           "method": {
             "type": "string",
-            "const": "reply"
-          },
-          "params": {
-            "type": "object",
-            "properties": {
-              "origin": {
-                "$ref": "#/$defs/Origin"
-              },
-              "thread": {
-                "$ref": "#/$defs/ThreadId"
-              },
-              "run": {
-                "$ref": "#/$defs/RunId"
-              },
-              "text": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "origin",
-              "thread",
-              "run"
-            ]
-          }
-        },
-        "required": [
-          "method",
-          "params"
-        ]
-      },
-      {
-        "type": "object",
-        "properties": {
-          "method": {
-            "type": "string",
             "const": "thread.view"
           },
           "params": {
@@ -16525,54 +16364,10 @@
       }
     ],
     "$defs": {
-      "Origin": {
-        "description": "Where an input came from, so its reply is routed back there.",
-        "type": "object",
-        "properties": {
-          "connector": {
-            "description": "Connector name, matching its `hello` name.",
-            "type": "string"
-          },
-          "channel": {
-            "description": "Connector-specific channel/chat id the reply goes to.",
-            "type": "string"
-          },
-          "thread": {
-            "description": "Connector-specific thread id.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "message": {
-            "description": "Connector-specific id of the message being answered.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "author": {
-            "description": "Human-readable author, shown to the model.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "connector",
-          "channel"
-        ]
-      },
       "ThreadId": {
         "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
         "type": "string",
         "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-      },
-      "RunId": {
-        "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-        "type": "string",
-        "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "Entry": {
         "type": "object",
@@ -16606,16 +16401,6 @@
                 "properties": {
                   "prompt": {
                     "$ref": "#/$defs/Prompt"
-                  },
-                  "origin": {
-                    "anyOf": [
-                      {
-                        "$ref": "#/$defs/Origin"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
                   }
                 },
                 "required": [
@@ -18634,6 +18419,11 @@
           "run",
           "prompt"
         ]
+      },
+      "RunId": {
+        "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "AttachmentCapabilities": {
         "description": "Attachment capabilities of a thread's runner.",

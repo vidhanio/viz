@@ -102,7 +102,6 @@ pub(super) fn send_input(
                 thread,
                 prompt,
                 request_id: None,
-                origin: None,
                 mode,
             },
         }
@@ -361,7 +360,6 @@ fn apply_completion_choice(
                         thread,
                         prompt: viz_client::protocol::Prompt::new("/compact"),
                         request_id: None,
-                        origin: None,
                         mode: None,
                     },
                 }));

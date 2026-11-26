@@ -9,22 +9,19 @@ use std::{future::Future, sync::Arc};
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
-use viz_protocol::{ClientInfo, ClientKind, Method, MethodScope};
+use viz_protocol::{ClientInfo, Method, MethodScope};
 
 use crate::{
     error::{Error, RequestError},
     wire::encode,
 };
 
-/// Authenticated transport principal injected by the Unix/TCP HTTP guard.
+/// Authenticated transport principal injected by the Unix socket upgrade guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Principal {
     /// Local user connected over the `0600` Unix domain socket.
     Local,
-    /// Remote operator authenticated with `server.token` over TCP.
-    Client,
-    /// Peer authenticated by a TCP accept credential or the private Unix
-    /// socket.
+    /// Peer environment asserted by a caller on the private Unix socket.
     Peer(Arc<str>),
 }
 
@@ -33,7 +30,6 @@ impl Principal {
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Local => "local".to_owned(),
-            Self::Client => "client".to_owned(),
             Self::Peer(id) => format!("peer:{id}"),
         }
     }
@@ -51,13 +47,9 @@ pub(crate) struct CallCtx {
 impl CallCtx {
     /// Context for an authenticated WebSocket session after `hello`.
     pub(crate) const fn websocket(principal: Principal, client: ClientInfo) -> Self {
-        let scope = match client.kind {
-            ClientKind::Connector => MethodScope::CONNECTOR,
-            ClientKind::App | ClientKind::Cli => MethodScope::OPERATOR,
-        };
         Self {
             principal,
-            scope,
+            scope: MethodScope::OPERATOR,
             client: Some(client),
         }
     }
@@ -80,21 +72,11 @@ impl CallCtx {
         }
     }
 
-    /// Connector name if this session authenticated as a
-    /// [`ClientKind::Connector`].
-    pub(crate) fn connector(&self) -> Option<&str> {
-        self.client
-            .as_ref()
-            .filter(|client| client.kind == ClientKind::Connector)
-            .map(|client| client.name.as_str())
-    }
-
-    /// Authenticated peer environment ID if this caller authenticated with a
-    /// per-peer `accept` credential.
+    /// Peer environment ID asserted on the private Unix socket.
     pub(crate) fn peer(&self) -> Option<&str> {
         match &self.principal {
             Principal::Peer(source) => Some(source),
-            Principal::Local | Principal::Client => None,
+            Principal::Local => None,
         }
     }
 

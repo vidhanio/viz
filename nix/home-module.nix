@@ -56,8 +56,6 @@ in
         {
           server = {
             environment = "workstation";
-            listen = "127.0.0.1:7420";
-            token.file = config.sops.secrets."viz/token".path;
             default_harness = "claude";
           };
           server.harnesses.claude = {

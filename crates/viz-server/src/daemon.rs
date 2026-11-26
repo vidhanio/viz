@@ -4,7 +4,6 @@
 use std::{
     fs::{self, DirBuilder, Permissions},
     io::ErrorKind,
-    net::SocketAddr,
     os::unix::{
         fs::{DirBuilderExt as _, FileTypeExt as _, PermissionsExt as _},
         net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
@@ -15,17 +14,10 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use sd_notify::NotifyState;
 use tokio::{
-    net::{TcpListener, UnixListener},
+    net::UnixListener,
     signal::unix::{SignalKind, signal},
 };
 use tokio_util::sync::CancellationToken;
-
-/// Socket-activated listeners inherited from systemd before Tokio starts.
-#[derive(Default)]
-pub(crate) struct Activated {
-    pub(crate) unix: Option<StdUnixListener>,
-    pub(crate) tcp: Option<std::net::TcpListener>,
-}
 
 /// Removes a server-bound Unix socket path when the listener shuts down.
 pub(crate) struct SocketGuard(Option<PathBuf>);
@@ -39,51 +31,23 @@ impl Drop for SocketGuard {
 }
 
 /// Read the activation environment before creating the multithreaded runtime.
-pub(crate) fn activated_listeners(listen: Option<SocketAddr>) -> Result<Activated> {
+pub(crate) fn activated_listener() -> Result<Option<StdUnixListener>> {
     let mut activation = listenfd::ListenFd::from_env();
     let count = activation.len();
     ensure!(
-        count <= 2,
-        "viz accepts at most two activation listeners (Unix and TCP)"
+        count <= 1,
+        "viz accepts at most one Unix activation listener"
     );
-    let mut activated = Activated::default();
-    for index in 0..count {
-        match activation.take_unix_listener(index) {
-            Ok(Some(listener)) => {
-                ensure!(
-                    activated.unix.is_none(),
-                    "viz accepts at most one Unix activation listener"
-                );
-                listener.set_nonblocking(true)?;
-                activated.unix = Some(listener);
-            }
-            Ok(None) => {}
-            Err(unix_err) => match activation.take_tcp_listener(index) {
-                Ok(Some(listener)) => {
-                    ensure!(
-                        activated.tcp.is_none(),
-                        "viz accepts at most one TCP activation listener"
-                    );
-                    let expected =
-                        listen.context("received a systemd TCP listener without server.listen")?;
-                    let actual = listener.local_addr()?;
-                    ensure!(
-                        actual == expected,
-                        "activation address {actual} does not match server.listen {expected}"
-                    );
-                    listener.set_nonblocking(true)?;
-                    activated.tcp = Some(listener);
-                }
-                Ok(None) => {}
-                Err(tcp_err) => {
-                    bail!(
-                        "activation fd {index} is neither a Unix listener ({unix_err}) nor a TCP listener ({tcp_err})"
-                    );
-                }
-            },
-        }
+    if count == 0 {
+        return Ok(None);
     }
-    Ok(activated)
+    let listener = activation
+        .take_unix_listener(0)
+        .context("adopting systemd Unix listener")?;
+    if let Some(listener) = &listener {
+        listener.set_nonblocking(true)?;
+    }
+    Ok(listener)
 }
 
 /// Adopt an activated Unix listener or bind a fresh `0600` socket inside a
@@ -153,18 +117,6 @@ pub(crate) fn unix_listener(
     fs::set_permissions(path, Permissions::from_mode(0o600))
         .with_context(|| format!("setting permissions on Unix socket {}", path.display()))?;
     Ok((listener, SocketGuard(Some(path.to_owned()))))
-}
-
-pub(crate) async fn tcp_listener(
-    address: SocketAddr,
-    activated: Option<std::net::TcpListener>,
-) -> Result<TcpListener> {
-    match activated {
-        Some(listener) => TcpListener::from_std(listener).context("adopting systemd TCP listener"),
-        None => TcpListener::bind(address)
-            .await
-            .with_context(|| format!("listening on {address}")),
-    }
 }
 
 pub(crate) fn ready(status: &str) -> Result<()> {

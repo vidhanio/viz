@@ -2,23 +2,18 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
+pub(crate) use viz_acp::StoredAttachment;
 use viz_protocol::rpc::{ErrorCode, Response as JsonResponse, RpcError};
 pub(crate) use viz_protocol::{
     AttachmentCapabilities, ClientKind, ConfigOption, ContextUsage as Usage, Entry,
     EntryData as NewEntry, EntryId, EntryPage, Environment, EnvironmentStatus, Harness, Hello,
-    HelloParams, LiveTurn, Notification, OptionValue, Origin, PROTOCOL_VERSION, Project,
-    PromptAttachment, QueuedInput, Run, RunId, RunKind, RunStatus, SearchHit,
-    SlashCommand as Command, Task, TaskStatus, ThreadId, ThreadState, ThreadSummary,
-    ThreadWorktree, ToolCallStatus, WaitResult,
+    HelloParams, LiveTurn, Notification, OptionValue, PROTOCOL_VERSION, Project, PromptAttachment,
+    QueuedInput, Run, RunId, RunKind, RunStatus, SearchHit, SlashCommand as Command, Task,
+    TaskStatus, ThreadId, ThreadState, ThreadSummary, ThreadWorktree, ToolCallStatus, WaitResult,
     rpc::{Id, IncomingRequest as Request},
 };
 
 use crate::error::{Error, Kind, RequestError};
-
-pub(crate) const RPC_PATH: &str = "/v2/rpc";
-pub(crate) const HEALTH_PATH: &str = "/v2/health";
-
-pub(crate) use viz_acp::StoredAttachment;
 
 /// Keep the peer's code and message while classifying what its answer means.
 pub(crate) fn peer_error(code: ErrorCode, message: &str) -> Error {

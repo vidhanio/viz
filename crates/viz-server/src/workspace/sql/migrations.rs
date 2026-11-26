@@ -32,6 +32,11 @@ const MIGRATIONS: MigrationSet = MigrationSet::new(&[
         "0022_drop_entries_inline_large",
         include_str!("../../../migrations/0022_drop_entries_inline_large.sql"),
     ),
+    MigrationFile::new(
+        23,
+        "0023_drop_run_origin",
+        include_str!("../../../migrations/0023_drop_run_origin.sql"),
+    ),
 ]);
 
 pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {

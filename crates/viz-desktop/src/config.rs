@@ -1,6 +1,6 @@
 //! The `[desktop]` table of the shared config file: the server connection
 //! (shared `[client.server]`) and the theme. The table is optional; without it
-//! the desktop uses the default HTTP origin in the default schemes.
+//! the desktop uses the default local Unix socket.
 
 use serde::Deserialize;
 

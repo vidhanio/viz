@@ -121,8 +121,8 @@ pub(in crate::workspace) fn copy_history(
         let target = |entry: Option<EntryId>| entry.and_then(|entry| copies.get(&entry).copied());
         exec(
             db,
-            "INSERT INTO runs (id, thread, kind, status, position, prompt, origin, prompt_entry, end_entry, answer, error, usage)
-             SELECT ?5, ?1, kind, status, 0, prompt, origin, ?3, ?4, answer, error, usage FROM runs WHERE id = ?2",
+            "INSERT INTO runs (id, thread, kind, status, position, prompt, prompt_entry, end_entry, answer, error, usage)
+             SELECT ?5, ?1, kind, status, 0, prompt, ?3, ?4, answer, error, usage FROM runs WHERE id = ?2",
             [
                 fork.into(),
                 run.into(),

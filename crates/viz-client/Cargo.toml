@@ -24,8 +24,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 viz-config.workspace = true
 viz-protocol.workspace = true

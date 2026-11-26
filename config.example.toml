@@ -13,13 +13,9 @@
 # falling back to /run/user/<uid>/viz/rpc.sock on Linux when available,
 # $TMPDIR/viz/rpc.sock on macOS, or <state_dir>/rpc.sock).
 # socket = "/run/user/1000/viz/rpc.sock"
-# For TCP servers, set url (mutually exclusive with socket) and a bearer token.
-# Non-loopback URLs must use HTTPS.
-# url = "https://viz.example.com"
-# token = { file = "/run/secrets/viz-token" }
 
 # For SSH, use a destination or host alias from your OpenSSH config.
-# Leave socket, url, and token unset when using ssh.
+# Leave socket unset when using ssh.
 # ssh = "user@workstation"
 # command = "/path/to/viz-server" # Optional remote executable. Defaults to viz-server.
 
@@ -27,11 +23,6 @@
 # Local clients connect over a private 0600 Unix socket by default
 # (same runtime-directory fallbacks as [client.server]).
 # socket = "/run/user/1000/viz/rpc.sock"
-# Optional TCP listener for remote clients or peer environments. Put an HTTPS
-# reverse proxy in front of this listener for remote hosts. Always requires
-# server.token and/or per-peer accept credentials.
-# listen = "127.0.0.1:7420"
-# token = { file = "/run/secrets/viz-token" }
 # State storage: $STATE_DIRECTORY under systemd, otherwise $XDG_STATE_HOME/viz
 # (default ~/.local/state/viz).
 # state_dir = "/var/lib/viz"
@@ -45,15 +36,7 @@
 # default_harness = "claude"
 
 # Configure peers in both directions for remote delegation.
-# - `token` is the outbound bearer token sent to the peer (matching that peer's `accept`).
-# - `accept` is the unique inbound bearer token accepted from this peer (requires `listen`).
-# [server.peers.lab]
-# url = "https://lab.example.com"
-# token = { file = "/run/secrets/viz-lab-outbound" }
-# accept = { file = "/run/secrets/viz-lab-inbound" }
-
 # SSH peers use the same private Unix socket bridge as SSH clients.
-# Set ssh and optional command in place of url and token.
 # [server.peers.studio]
 # ssh = "user@studio"
 # command = "/path/to/viz-server"

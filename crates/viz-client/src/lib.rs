@@ -1,5 +1,4 @@
-//! Client for the viz server: JSON-RPC 2.0 over a WebSocket, with an optional
-//! bearer token.
+//! JSON-RPC client over the private Unix socket or its OpenSSH bridge.
 
 mod client;
 mod content;

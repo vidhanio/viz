@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{EntryId, Origin, Patch, RunId, TaskId, ThreadId, ToolCall, TranscriptEntry};
+use super::{EntryId, Patch, RunId, TaskId, ThreadId, ToolCall, TranscriptEntry};
 
 /// Content digest and presentation metadata for a named attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -133,7 +133,6 @@ pub struct Entry {
 pub enum EntryData {
     Prompt {
         prompt: crate::Prompt,
-        origin: Option<Origin>,
     },
     Transcript(TranscriptEntry),
     /// Replaces a tool record at its original transcript position.

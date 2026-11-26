@@ -262,13 +262,6 @@ impl Workspace {
             attachments::materialize(self, thread, claim.id, claim.prompt.attachments().collect())
                 .await?;
         let mut prompt = claim.prompt;
-        if let Some(author) = claim
-            .origin
-            .as_ref()
-            .and_then(|origin| origin.author.as_deref())
-        {
-            prompt.text.insert_str(0, &format!("{author}: "));
-        }
         let (cwd, handoff) = self
             .db
             .read_snapshot(move |tx| {

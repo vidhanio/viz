@@ -127,7 +127,7 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
 }
 
 const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) {
-    let attachment = MethodScope::OPERATOR.union(MethodScope::CONNECTOR);
+    let attachment = MethodScope::OPERATOR;
     let stage = attachment.union(MethodScope::PEER_DELEGATION);
     match request {
         ContentRequest::GetAttachment { .. } => (attachment, "content.getAttachment"),

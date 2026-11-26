@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use viz_client::protocol::{
-    Compaction, CompactionStatus, ContentBlock, Entry, EntryId, Origin, Plan, PlanContent,
-    PlanPriority, PlanStatus, Review, Segment, TaskId, ThreadId, ToolDiff, TurnUsage,
+    Compaction, CompactionStatus, ContentBlock, Entry, EntryId, Plan, PlanContent, PlanPriority,
+    PlanStatus, Review, Segment, TaskId, ThreadId, ToolDiff, TurnUsage,
 };
 
 /// Metadata paired 1:1 with each live item in [`Transcript::acp_partial`] so
@@ -239,8 +239,6 @@ pub struct User {
     /// hydrated over the content plane.
     pub full: Option<u64>,
     pub prompt: viz_client::protocol::Prompt,
-    /// External connector origin when sent outside desktop.
-    pub origin: Option<Origin>,
     /// Whether this prompt arrived while a prior run was active (steer).
     pub steered: bool,
 }

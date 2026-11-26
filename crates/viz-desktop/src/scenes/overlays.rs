@@ -256,10 +256,10 @@ pub(super) fn environments(s: &mut Desktop) {
 
 pub(super) fn offline(s: &mut Desktop) {
     s.model.connection.status = Status::Error(
-        "connection refused (os error 111): could not reach viz-server at ws://127.0.0.1:7420/ws"
+        "connection refused (os error 111): could not reach viz-server at unix:///run/user/1000/viz/rpc.sock"
             .into(),
     );
-    s.model.connection.endpoint = Some("http://127.0.0.1:7420".into());
+    s.model.connection.endpoint = Some("unix:///run/user/1000/viz/rpc.sock".into());
     s.sync_widgets_from_model();
 }
 
