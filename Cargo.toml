@@ -53,7 +53,6 @@ octocrab = { version = "0.54", default-features = false, features = [
   "rustls",
   "rustls-ring",
 ] }
-notify-rust = { version = "4", default-features = false }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"

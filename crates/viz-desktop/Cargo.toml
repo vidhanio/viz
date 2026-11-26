@@ -36,9 +36,6 @@ viz-client.workspace = true
 viz-config.workspace = true
 viz-fs.workspace = true
 
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-notify-rust = { workspace = true, features = ["z-with-tokio"] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_UI_Shell",

@@ -142,6 +142,9 @@ pub fn install_notifications(ui: AppHandle<Desktop>) {
         let thread = click
             .get("thread")
             .and_then(|value| value.parse::<ThreadId>().ok());
+        if let Some(token) = click.activation_token() {
+            ui.activate(token);
+        }
         ui.update(move |s, tx| {
             rune_notify::bring_to_front();
             if let Some(id) = thread {
@@ -157,9 +160,7 @@ pub fn clear_thread_notification(thread: ThreadId) {
     rune_notify::remove(&[id.as_str()]);
 }
 
-/// Shows a desktop notification via `rune-notify` (macOS
-/// `UNUserNotificationCenter` and Windows toasts), falling back to freedesktop
-/// D-Bus on Linux where `rune-notify` is unavailable.
+/// Shows a desktop notification when viz is in the background.
 pub fn spawn_notify(thread: ThreadId, title: &str, body: &'static str) {
     if rune_notify::app_focused() {
         return;
@@ -167,17 +168,7 @@ pub fn spawn_notify(thread: ThreadId, title: &str, body: &'static str) {
     let note = rune_notify::Notification::new(thread_notification_id(thread), title)
         .body(body)
         .info("thread", thread.to_string());
-    if rune_notify::post(&note) {
-        return;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut notification = notify_rust::Notification::new();
-        notification.appname("viz").summary(title).body(body);
-        tokio::spawn(async move {
-            _ = notification.show_async().await;
-        });
-    }
+    _ = rune_notify::post(&note);
 }
 
 /// Read a user-selected icon file on the blocking pool.
