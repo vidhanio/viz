@@ -30,7 +30,6 @@ mod home;
 mod model;
 mod model_picker;
 mod motion;
-mod motion_scene;
 mod palette;
 mod projects;
 mod requests;
@@ -64,16 +63,9 @@ use crate::{
 const HEADLESS_CONNECT_WAIT: Duration = Duration::from_secs(5);
 
 fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
-    if let Some(reduced) = s.reduced_motion {
-        cx.reduced_motion(reduced);
-    }
     let reduced = cx.is_reduced_motion();
     let t = Theme::get(cx.system_dark());
     cx.help_look(t.help_look());
-    if let Some(demo) = &s.motion_demo {
-        return motion_scene::view(demo, reduced, s.model.panels.viewport(), t)
-            .on_layout_tx(shell::window_resized);
-    }
     let mut overlays = Vec::new();
     let main = if home::is_active(&s.model) {
         col()

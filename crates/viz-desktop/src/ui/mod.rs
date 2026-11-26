@@ -9,7 +9,6 @@
 mod badge;
 mod dialog;
 mod feedback;
-pub mod gallery;
 
 mod entity;
 mod icons;
@@ -20,39 +19,29 @@ mod surface;
 use rune::{Color, El, Key, KeyEvent, Tx, el, text};
 use rune_kit::Loader;
 
-#[expect(
-    unused_imports,
-    reason = "complete ui component API is exported for feature views and gallery"
-)]
 pub use self::{
     badge::{
         Tone, diff_stat, diff_stat_rolling, dot, github_state, pr_state, toggle_chip, toggle_tint,
-        tooltip_text, with_tooltip,
+        with_tooltip,
     },
     dialog::{DialogForm, dialog_actions, dialog_body, dialog_cancel, dialog_subject, sheet},
     entity::{EntityInk, EntityKind, EntityPalette},
-    feedback::{
-        EmptyState, LoadingDelay, empty, empty_state, list_status, loading_state, skeleton_rows,
-    },
+    feedback::{empty, list_status, skeleton_rows},
     icons::{
-        AGENT, ANTIGRAVITY, ARCHIVE, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT, ARROW_UP, BOT, BRAIN,
-        CHECK, CHEVRON, CHEVRON_OPEN, CHEVRON_UP, CHEVRONS_UP_DOWN, CIRCLE_ALERT, CIRCLE_CHECK,
-        CIRCLE_DASHED, CIRCLE_DOT, CIRCLE_STOP, CIRCLE_X, CLAUDE, CLOCK, CLOSE, CODEX, COMPOSE,
-        COPY, CORNER_UP_RIGHT, CPU, DOWNLOAD, EXTERNAL_LINK, EYE, EYE_OFF, FILE, FILE_DIFF,
-        FILE_EDIT, FILE_READ, FLAME, FOLDER, FOLDER_CODE, FOLDER_GIT2, FOLDER_OPEN, FOLDER_PLUS,
-        FOLDER_TREE, GIT_BRANCH, GIT_BRANCH_PLUS, GIT_COMMIT, GIT_FORK, GIT_MERGE, GLOBE, HARNESS,
-        INBOX, INFO, LAPTOP, LAYERS, LINK, LIST_FILTER, LIST_PLUS, LOCK, MAIL, MAIL_OPEN,
-        MESSAGE_SQUARE_DASHED, MINIMIZE2, MINUS, MONITOR, MORE, OMP, PAPERCLIP, PENCIL, PI, PIN,
-        PLUS, PR_CLOSED, PR_DRAFT, PR_OPEN, REDO2, REFRESH_CW, REPLY, ROTATE_CCW, ROTATE_CW,
-        SEARCH, SERVER, SETTINGS, SHIELD, SHIELD_CHECK, SIDEBAR, SPARKLES, SQUARE_MENU, STAR,
-        STAR_FILLED, STOP, TERMINAL, TEXT_WRAP, THREAD, TIMER, TRASH, TRIANGLE_ALERT, UNLOCK,
-        UPLOAD, WRENCH, ZAP, harness_glyph, harness_icon, harness_mark, kit_glyphs, swap_kit_icon,
+        AGENT, ARCHIVE, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT, ARROW_UP, BOT, BRAIN, CHECK, CHEVRON,
+        CHEVRON_OPEN, CHEVRON_UP, CHEVRONS_UP_DOWN, CIRCLE_ALERT, CIRCLE_CHECK, CIRCLE_DASHED,
+        CIRCLE_DOT, CIRCLE_STOP, CLOCK, CLOSE, COMPOSE, COPY, CORNER_UP_RIGHT, CPU, DOWNLOAD,
+        EXTERNAL_LINK, EYE, FILE, FILE_DIFF, FILE_READ, FLAME, FOLDER, FOLDER_CODE, FOLDER_GIT2,
+        FOLDER_OPEN, FOLDER_PLUS, FOLDER_TREE, GIT_BRANCH, GIT_BRANCH_PLUS, GIT_COMMIT, GIT_FORK,
+        GIT_MERGE, GLOBE, INBOX, INFO, LAPTOP, LINK, LIST_FILTER, LIST_PLUS, MAIL, MAIL_OPEN,
+        MESSAGE_SQUARE_DASHED, MINIMIZE2, MINUS, MONITOR, MORE, PAPERCLIP, PENCIL, PIN, PLUS,
+        PR_CLOSED, PR_DRAFT, PR_OPEN, REDO2, REFRESH_CW, REPLY, ROTATE_CCW, ROTATE_CW, SEARCH,
+        SERVER, SETTINGS, SHIELD, SHIELD_CHECK, SIDEBAR, SPARKLES, SQUARE_MENU, STAR, STAR_FILLED,
+        STOP, TERMINAL, TEXT_WRAP, THREAD, TIMER, TRASH, TRIANGLE_ALERT, UNLOCK, UPLOAD, WRENCH,
+        ZAP, harness_icon, harness_mark, kit_glyphs, swap_kit_icon,
     },
-    project_icon::{
-        no_project_mark, project_color, project_color_index, project_icon, project_initials,
-        project_mark, project_monogram,
-    },
-    row::{ListRow, RowDensity, list_header, list_row},
+    project_icon::{project_icon, project_mark, project_monogram},
+    row::{RowDensity, list_header, list_row},
     surface::{
         Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode, TriggerStyle,
         anchored_popover, combobox_shell, hint_bar, menu_items, picker_chevron, picker_trigger,

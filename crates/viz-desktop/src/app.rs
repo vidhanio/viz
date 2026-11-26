@@ -15,7 +15,6 @@ use crate::{
         SIDEBAR_MIN_WIDTH,
     },
     motion::Switch,
-    motion_scene::MotionDemo,
     update::{self, Msg, ShellMsg},
 };
 
@@ -153,10 +152,6 @@ pub struct Desktop {
     commands: mpsc::UnboundedSender<ServerEffect>,
     prefs_saver: Option<effects::prefs::PrefsSaver>,
     last_window_title: Option<&'static str>,
-    /// Scene-only override for Reduce Motion in headless verification.
-    pub reduced_motion: Option<bool>,
-    /// Interactive motion workbench or component gallery scene state.
-    pub motion_demo: Option<MotionDemo>,
 }
 
 impl Desktop {
@@ -169,8 +164,6 @@ impl Desktop {
             commands,
             prefs_saver: None,
             last_window_title: None,
-            reduced_motion: None,
-            motion_demo: None,
         }
     }
 

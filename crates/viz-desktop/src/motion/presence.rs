@@ -5,8 +5,7 @@ use rune_kit::shell::PaneMotion;
 
 use super::tokens::{
     GLIDE, OVERLAY_SCALE, PANE_FADE_TAIL, PANE_MAX_DURATION, PANE_MIN_DURATION, PANE_REDUCED_FADE,
-    PANE_REF_WIDTH, QUICK_PAIR, REFLOW_PAIR, SETTLE_PAIR, SNAP_PAIR, STAGGER_BULK_LIMIT,
-    STAGGER_MAX_ITEMS, STAGGER_STEP, TITLE_PAIR, TRAVEL_DRAWER, TRAVEL_SMALL,
+    PANE_REF_WIDTH, QUICK_PAIR, SETTLE_PAIR, SNAP_PAIR, TITLE_PAIR, TRAVEL_DRAWER, TRAVEL_SMALL,
 };
 
 /// Which way a pane or view stack moves when selection changes.
@@ -137,35 +136,11 @@ pub fn tucked_menu() -> Transition {
         .springs(QUICK_PAIR)
 }
 
-/// Bounded upward slide and fade for toasts and undo notifications.
-pub fn toast() -> Transition {
-    Transition::offset(0.0, TRAVEL_SMALL)
-        .combined(Transition::opacity())
-        .springs(SETTLE_PAIR)
-}
-
-/// Presence transition for an entering list row or timeline card.
-pub fn row_enter(offset_y: f32) -> Transition {
-    Transition::offset(0.0, offset_y)
-        .combined(Transition::opacity())
-        .springs(REFLOW_PAIR)
-}
-
 /// Compact scale-and-fade entrance for attachment and filter chips.
 pub fn chip_enter() -> Transition {
     Transition::scale(0.92)
         .combined(Transition::opacity())
         .springs(QUICK_PAIR)
-}
-
-/// Capped entrance stagger for small list insertions; returns `0.0` for bulk
-/// updates.
-pub fn stagger_delay(index: usize, total: usize) -> f32 {
-    if total > STAGGER_BULK_LIMIT {
-        return 0.0;
-    }
-    let rank = u16::try_from(index.min(STAGGER_MAX_ITEMS)).unwrap_or(u16::MAX);
-    STAGGER_STEP * f32::from(rank)
 }
 
 /// Width-scaled `SplitView` motion for sidebars, diff panels, and inspectors.

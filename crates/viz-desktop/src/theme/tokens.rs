@@ -86,8 +86,6 @@ pub const PALETTE_MAX_WIDTH: f32 = 576.0;
 /// Existing palette sheet width alias.
 pub const PALETTE_WIDTH: f32 = PALETTE_MAX_WIDTH;
 
-/// Standard modal dialog width (512pt).
-pub const DIALOG_MAX_WIDTH: f32 = 512.0;
 /// Padding inside dialogs.
 pub const DIALOG_INSET: f32 = S16;
 

@@ -34,8 +34,6 @@ pub const SETTLE_PAIR: SpringPair = SpringPair::new(SETTLE, Spring::new(0.18, 0.
 /// Asymmetric enter/exit pair for entering/exiting list rows.
 pub const REFLOW_PAIR: SpringPair = SpringPair::new(REFLOW, SNAP);
 
-/// Micro travel distance for popovers, menus, and tooltips (points).
-pub const TRAVEL_MICRO: f32 = 4.0;
 /// Short upward emergence distance for tucked `@`/`$`/`/` completion menus
 /// (points).
 pub const TRAVEL_DRAWER: f32 = 6.0;
@@ -65,13 +63,6 @@ pub const TITLE_ENTER_DELAY: f32 = 0.08;
 /// Delay before showing a thread loading caption so fast local loads never
 /// flash a spinner.
 pub const LOADING_DELAY: f32 = 0.40;
-/// Per-item stagger interval for small list additions (seconds).
-pub const STAGGER_STEP: f32 = 0.025;
-/// Maximum staggered item rank (`150ms` total cap).
-pub const STAGGER_MAX_ITEMS: usize = 6;
-/// Row counts above this threshold skip per-row stagger and enter together.
-pub const STAGGER_BULK_LIMIT: usize = 12;
-
 /// Reference width for `PaneMotion::scale_with_width` (points).
 pub(super) const PANE_REF_WIDTH: f32 = 360.0;
 /// Shortest width-scaled pane spring duration (seconds).

@@ -167,12 +167,6 @@ impl ListRow {
         self
     }
 
-    /// Registers a click/activation callback.
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.press = Some(Box::new(move |el| el.on_press(f)));
-        self
-    }
-
     /// Registers a transaction-aware click/activation callback.
     pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.press = Some(Box::new(move |el| el.on_press_tx(f)));

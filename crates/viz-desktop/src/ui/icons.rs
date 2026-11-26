@@ -145,7 +145,6 @@ lucide! {
     FILE_READ = FileText;
     /// File creation operation.
     /// File edit operation.
-    FILE_EDIT = FilePenLine;
     /// Diff file summary.
     FILE_DIFF = FileDiff;
     /// File search operation.
@@ -303,13 +302,6 @@ pub fn harness_mark(harness: Option<(&str, &str)>, active: bool, t: &Theme) -> E
         Some((_, name)) => glyph.help(name),
         None => glyph.a11y_hidden(),
     }
-}
-
-/// A flat monochrome harness mark at an explicit `size` with a tooltip.
-pub fn harness_glyph(id: &str, name: &str, size: f32, active: bool, t: &Theme) -> El {
-    icon(harness_icon(id), size)
-        .color(if active { t.text } else { t.muted })
-        .help(name)
 }
 
 /// Maps `rune-kit`'s internal glyphs onto Lucide icons.

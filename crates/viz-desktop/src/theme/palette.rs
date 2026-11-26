@@ -144,7 +144,6 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
 
     let surfaces = [
         bg,
-        sidebar_bg,
         surface,
         surface_recessed,
         mine,
@@ -368,7 +367,6 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         shell,
         overlay,
         canvas: bg,
-        sidebar_bg,
         surface,
         surface_recessed,
         surface_raised: overlay_fill,
@@ -410,8 +408,6 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         syntax,
         hero: ty.hero,
         hero_narrow: ty.hero_narrow,
-        dialog_title: ty.dialog_title,
-        section_heading: ty.section_heading,
         title: ty.title,
         body: ty.body,
         ui: ty.ui,
@@ -421,7 +417,6 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         small_medium: ty.small_medium,
         micro: ty.micro,
         micro_medium: ty.micro_medium,
-        nano: ty.nano,
         mono: ty.mono,
         mono_small: ty.mono_small,
         mono_micro: ty.mono_micro,

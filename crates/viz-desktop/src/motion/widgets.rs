@@ -7,17 +7,10 @@ use rune_kit::{Kit, RollingText};
 use super::{
     presence::fade,
     tokens::{
-        FOLD_FEATHER, GLIDE, MORPH_SCALE, PRESS_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR,
-        SETTLE, SNAP,
+        FOLD_FEATHER, GLIDE, MORPH_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR, SETTLE, SNAP,
     },
 };
 use crate::theme::{S6, Theme};
-
-/// Applies viz's standard tactile press scale (`0.97`, auto-disabled under
-/// Reduce Motion).
-pub fn pressable(target: El) -> El {
-    target.press_scale(PRESS_SCALE)
-}
 
 /// Attaches zero-bounce FLIP layout reflow motion to a keyed list row.
 pub fn reflow(target: El) -> El {
@@ -148,11 +141,4 @@ pub fn shared_pill(id: impl Into<String>, target: El) -> El {
 /// aspect changes.
 pub fn shared_surface(id: impl Into<String>, target: El) -> El {
     target.matched(id).matched_crop().motion(GLIDE)
-}
-
-/// Launches an element from `source` to `dest` across container clips (e.g.
-/// composer -> timeline).
-pub fn launch_from(tx: &mut Tx, source: impl Into<String>, dest: impl Into<String>) {
-    tx.unclipped_flights();
-    tx.launch(source, dest);
 }

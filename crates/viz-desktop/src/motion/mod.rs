@@ -8,39 +8,33 @@
 //!
 //! Surfaces map onto these primitives directly:
 //! - Presence enter/exit: [`fade`], [`popover`], [`anchored_popover`],
-//!   [`dialog`], [`scrim`], [`tucked_deck`], [`tucked_menu`], [`toast`],
-//!   [`row_enter`], [`chip_enter`], [`stagger_delay`], [`Switch`].
+//!   [`dialog`], [`scrim`], [`tucked_deck`], [`tucked_menu`], [`chip_enter`],
+//!   [`Switch`].
 //! - List reorder / FLIP: [`reflow`], [`reflow_container`].
 //! - Height disclosure with scroll anchoring: [`fold_container`], [`fold_row`],
 //!   [`toggle_anchored`], [`chevron`].
 //! - In-place icon crossfade / morph: [`icon_morph`].
 //! - Number roll for counters and diff stats: [`rolling_count`],
 //!   [`rolling_diff_stat`].
-//! - Shared-element move: [`shared_pill`], [`shared_surface`], [`launch_from`].
+//! - Shared-element move: [`shared_pill`], [`shared_surface`].
 //! - Panel slide: [`pane_motion`], [`stable_content`].
 
 mod presence;
 mod tokens;
 mod widgets;
 
-#[expect(
-    unused_imports,
-    reason = "motion tokens and transitions form the shared desktop motion API"
-)]
 pub use self::{
     presence::{
-        Switch, chip_enter, dialog, fade, pane_motion, popover, row_enter, scrim, stable_content,
-        stagger_delay, toast, tucked_deck, tucked_menu,
+        Switch, chip_enter, dialog, fade, pane_motion, popover, scrim, stable_content, tucked_deck,
+        tucked_menu,
     },
     tokens::{
-        FOLD_FEATHER, GLIDE, HOVER_OUT, INSTANT, LOADING_DELAY, MORPH_SCALE, OVERLAY_SCALE,
-        PRESS_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR, SETTLE, SETTLE_PAIR, SNAP, SNAP_PAIR,
-        STAGGER_BULK_LIMIT, STAGGER_MAX_ITEMS, STAGGER_STEP, TITLE_ENTER_DELAY, TITLE_PAIR,
-        TRAVEL_DRAWER, TRAVEL_MICRO, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
+        HOVER_OUT, INSTANT, LOADING_DELAY, PRESS_SCALE, QUICK, QUICK_PAIR, SETTLE, SETTLE_PAIR,
+        SNAP, TITLE_ENTER_DELAY, TITLE_PAIR, TRAVEL_DRAWER, TRAVEL_PANE, TRAVEL_SMALL,
+        TRAVEL_TITLE,
     },
     widgets::{
-        chevron, fold_container, fold_row, icon_morph, launch_from, pressable, reflow,
-        reflow_container, rolling_count, rolling_diff_stat, shared_pill, shared_surface,
-        toggle_anchored,
+        chevron, fold_container, fold_row, icon_morph, reflow, reflow_container, rolling_count,
+        rolling_diff_stat, shared_pill, shared_surface, toggle_anchored,
     },
 };

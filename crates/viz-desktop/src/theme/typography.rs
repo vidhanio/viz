@@ -8,12 +8,10 @@ use rune_kit::{
 
 use super::palette::legible;
 
-/// Complete 17-slot typography scale.
+/// Complete 14-slot typography scale.
 pub(super) struct Typography {
     pub(super) hero: TextStyle,
     pub(super) hero_narrow: TextStyle,
-    pub(super) dialog_title: TextStyle,
-    pub(super) section_heading: TextStyle,
     pub(super) title: TextStyle,
     pub(super) body: TextStyle,
     pub(super) ui: TextStyle,
@@ -23,7 +21,6 @@ pub(super) struct Typography {
     pub(super) small_medium: TextStyle,
     pub(super) micro: TextStyle,
     pub(super) micro_medium: TextStyle,
-    pub(super) nano: TextStyle,
     pub(super) mono: TextStyle,
     pub(super) mono_small: TextStyle,
     pub(super) mono_micro: TextStyle,
@@ -117,8 +114,6 @@ pub(super) fn build_typography(k: &mut Kit) -> Typography {
     Typography {
         hero: TextStyle::new(30.0, 400.0).lh(36.0).tracking(-0.75),
         hero_narrow: TextStyle::new(24.0, 400.0).lh(32.0).tracking(-0.60),
-        dialog_title: TextStyle::new(20.0, 600.0).lh(26.0).tracking(-0.20),
-        section_heading: TextStyle::new(16.0, 600.0).lh(24.0),
         title: TextStyle::new(14.0, 600.0).lh(20.0).tracking(-0.18),
         body,
         ui,
@@ -128,7 +123,6 @@ pub(super) fn build_typography(k: &mut Kit) -> Typography {
         small_medium,
         micro,
         micro_medium,
-        nano: TextStyle::new(10.0, 500.0).lh(12.0),
         mono,
         mono_small,
         mono_micro,

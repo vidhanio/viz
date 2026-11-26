@@ -78,14 +78,8 @@ pub fn picker_chevron(open: bool, t: &Theme) -> El {
 pub enum Card {
     /// Elevated surface with a hairline: tool output, composer shell, panels.
     Surface,
-    /// Hairline-only container: plans, subagents, compact callouts.
-    Outline,
-    /// Quiet wash behind user messages.
-    Message,
     /// Quiet inset well: filter wells, provider rails, preview mats.
     Recessed,
-    /// Dashed outline for queued messages or empty drop slots.
-    Dashed,
 }
 
 impl Card {
@@ -97,22 +91,11 @@ impl Card {
                 .radius(RADIUS_CARD)
                 .fill(t.surface)
                 .border(HAIRLINE, t.hairline),
-            Self::Outline => col()
-                .w_full()
-                .radius(RADIUS_CARD)
-                .border(HAIRLINE, t.hairline),
-            Self::Message => col().w_full().radius(RADIUS_CARD).fill(t.mine),
             Self::Recessed => col()
                 .w_full()
                 .radius(RADIUS_CARD)
                 .fill(t.surface_recessed)
                 .border(HAIRLINE, t.hairline),
-            Self::Dashed => col()
-                .w_full()
-                .radius(RADIUS_CARD)
-                .fill(t.surface_recessed)
-                .border(HAIRLINE, t.border_dashed)
-                .border_dash(4.0, 3.0),
         }
     }
 
@@ -163,7 +146,7 @@ pub fn anchored_popover(
 /// loading fallback, optional pinned strip, and optional footer.
 pub struct ComboboxShell {
     key: String,
-    width: Option<f32>,
+    width: f32,
     max_height: f32,
     header: Option<El>,
     search: Option<El>,
@@ -181,7 +164,7 @@ pub struct ComboboxShell {
 pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
     ComboboxShell {
         key: key.into(),
-        width: Some(280.0),
+        width: 280.0,
         max_height: 280.0,
         header: None,
         search: None,
@@ -198,13 +181,7 @@ pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
 impl ComboboxShell {
     /// Sets the shell's fixed width in points (default `280pt`).
     pub const fn width(mut self, points: f32) -> Self {
-        self.width = Some(points);
-        self
-    }
-
-    /// Stretches the shell to fill its parent container width.
-    pub const fn fill_width(mut self) -> Self {
-        self.width = None;
+        self.width = points;
         self
     }
 
@@ -279,11 +256,8 @@ impl ComboboxShell {
     pub fn build(self, t: &Theme) -> El {
         let mut shell = col()
             .key(format!("{}-shell", self.key))
-            .clip_rounded(RADIUS_CONTROL);
-        shell = match self.width {
-            Some(points) => shell.w(points),
-            None => shell.w_full(),
-        };
+            .clip_rounded(RADIUS_CONTROL)
+            .w(self.width);
 
         if let Some(header) = self.header {
             shell = shell.child(header).child(rule(t));

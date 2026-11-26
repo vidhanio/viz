@@ -24,12 +24,12 @@ use self::scheme::{DEFAULT_DARK, DEFAULT_LIGHT, Scheme};
 )]
 pub use self::tokens::{
     CARD_INSET, CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, COMPOSER_DRAWER_INSET,
-    COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, DIALOG_MAX_WIDTH, DOT, EMPTY_TOP, EMPTY_WIDTH, HAIRLINE,
-    ICON, ICON_MD, ICON_SMALL, MODEL_PICKER_BODY_HEIGHT, MODEL_PICKER_OPTIONS_WIDTH,
-    MODEL_PICKER_RAIL_WIDTH, PALETTE_MAX_WIDTH, PALETTE_WIDTH, RADIUS_CARD, RADIUS_CONTROL,
-    RADIUS_PILL, RADIUS_SM, RADIUS_SURFACE, RADIUS_XS, READING_INSET, READING_WIDTH, S2, S4, S6,
-    S8, S10, S12, S14, S16, S20, S24, S28, S32, S40, S44, SIDEBAR_INSET, SIDEBAR_PAD, Size,
-    TOOLBAR_HEIGHT, TOOLBAR_PAD, squircle_radius,
+    COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, DOT, EMPTY_TOP, EMPTY_WIDTH, HAIRLINE, ICON, ICON_MD,
+    ICON_SMALL, MODEL_PICKER_BODY_HEIGHT, MODEL_PICKER_OPTIONS_WIDTH, MODEL_PICKER_RAIL_WIDTH,
+    PALETTE_MAX_WIDTH, PALETTE_WIDTH, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, RADIUS_SM,
+    RADIUS_SURFACE, RADIUS_XS, READING_INSET, READING_WIDTH, S2, S4, S6, S8, S10, S12, S14, S16,
+    S20, S24, S28, S32, S40, S44, SIDEBAR_INSET, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, TOOLBAR_PAD,
+    squircle_radius,
 };
 
 /// `AppSpec::families`: platform UI sans plus `"ui-monospace"`, nothing
@@ -61,9 +61,6 @@ pub struct Theme {
     pub overlay: Kit,
     /// Main timeline and home backdrop (`base00`).
     pub canvas: Color,
-    /// Left sidebar ground (`base01`, or darkened slightly when `base01 >
-    /// base00`).
-    pub sidebar_bg: Color,
     /// Cards, composer shell, code blocks, and changed-files frames (`base01`).
     pub surface: Color,
     /// Quiet inset well for provider rail, segmented tracks, and filter wells.
@@ -149,10 +146,6 @@ pub struct Theme {
     pub hero: TextStyle,
     /// Narrow viewport hero headline (`24/32`, weight `400`).
     pub hero_narrow: TextStyle,
-    /// Modal dialog title (`20/26`, weight `600`).
-    pub dialog_title: TextStyle,
-    /// Settings and panel section heading (`16/24`, weight `600`).
-    pub section_heading: TextStyle,
     /// Header breadcrumb, card, and active row title (`14/20`, weight `600`).
     pub title: TextStyle,
     /// Assistant prose, user messages, and composer text (`14/22.75`, weight
@@ -176,8 +169,6 @@ pub struct Theme {
     pub micro: TextStyle,
     /// Emphasized micro labels (`11/15`, weight `500`).
     pub micro_medium: TextStyle,
-    /// Tiny status tags and ref badges (`10/12`, weight `500`).
-    pub nano: TextStyle,
     /// Code blocks, diffs, and inline code (`12/18`, tabular numerals).
     pub mono: TextStyle,
     /// Tool inspector output and diff stat counts (`11/16`, tabular numerals).

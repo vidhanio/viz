@@ -13,7 +13,7 @@ mod sidebar;
 mod timeline;
 mod timeline_cards;
 
-use crate::{app::Desktop, motion_scene::MotionDemo};
+use crate::app::Desktop;
 
 type Scene = (&'static str, fn(&mut Desktop));
 
@@ -27,13 +27,9 @@ pub const SCENES: &[Scene] = &[
     ("git-actions", git::actions),
     ("git-commit", git::commit),
     ("git-checks", git::checks),
-    ("components", components),
-    ("components-reduced", components_reduced),
     ("request-approval", requests::approval),
     ("request-question", requests::question),
     ("request-multi-step", requests::multi_step),
-    ("motion", motion),
-    ("motion-reduced", motion_reduced),
     ("activity", activity),
     ("worklog", worklog),
     ("timeline-populated", timeline::populated),
@@ -112,24 +108,6 @@ pub const SCENES: &[Scene] = &[
     ("composer-hash", home_composer::composer_hash),
     ("composer-queued", home_composer::composer_queued),
 ];
-
-fn components(s: &mut Desktop) {
-    s.motion_demo = Some(MotionDemo::components());
-}
-
-fn components_reduced(s: &mut Desktop) {
-    s.reduced_motion = Some(true);
-    s.motion_demo = Some(MotionDemo::components());
-}
-
-fn motion(s: &mut Desktop) {
-    s.motion_demo = Some(MotionDemo::default());
-}
-
-fn motion_reduced(s: &mut Desktop) {
-    s.reduced_motion = Some(true);
-    s.motion_demo = Some(MotionDemo::default());
-}
 
 fn workspace(s: &mut Desktop) {
     fixtures::seed_workspace(&mut s.model);
