@@ -2,8 +2,6 @@
 //! numbers, `#Lstart-Lend` accent highlight + auto-scroll, and zoomable image
 //! lightbox for images), plus `file://` link parsing.
 
-use std::path::Path;
-
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, rich, row, text};
 use rune_kit::{IconButtonVariant, Preview, ScrollBar, ScrollBarStyle, file_icon};
 
@@ -618,40 +616,6 @@ fn error_body(message: &str, t: &Theme) -> El {
                 .wrap()
                 .max_w(480.0),
         )
-}
-
-pub fn language_for_path(path: &str) -> Option<&'static str> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    Some(match ext.as_str() {
-        "rs" => "rust",
-        "ts" | "mts" | "cts" => "ts",
-        "tsx" => "tsx",
-        "js" | "mjs" | "cjs" => "js",
-        "jsx" => "jsx",
-        "py" | "pyi" => "python",
-        "json" | "jsonc" => "json",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        "md" | "mdx" => "markdown",
-        "sh" | "bash" | "zsh" => "bash",
-        "nix" => "nix",
-        "go" => "go",
-        "c" | "h" => "c",
-        "cc" | "cpp" | "cxx" | "hpp" => "cpp",
-        "css" | "scss" => "css",
-        "html" | "htm" | "xml" | "svg" => "html",
-        "sql" => "sql",
-        "lua" | "luau" => "lua",
-        "rb" => "ruby",
-        "java" => "java",
-        "kt" | "kts" => "kotlin",
-        "swift" => "swift",
-        "zig" => "zig",
-        _ => return None,
-    })
 }
 
 /// Renders a subtle inline preview icon cue on clickable non-expandable file

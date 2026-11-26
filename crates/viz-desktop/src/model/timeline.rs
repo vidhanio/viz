@@ -53,7 +53,7 @@ impl PreviewLines {
     /// Tokenizes a received window and assigns theme-independent spans to
     /// lines.
     pub fn new(path: &str, text: &str, start: usize, count: usize) -> Self {
-        let language = crate::timeline::file_preview::language_for_path(path);
+        let language = rune_kit::syntax::lang_for_path(path);
         let highlights = rune_kit::syntax::builtin(language, text);
         let mut highlights = highlights.iter().peekable();
         let mut offset = 0;

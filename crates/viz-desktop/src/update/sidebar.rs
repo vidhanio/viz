@@ -95,7 +95,7 @@ pub enum SidebarMsg {
     /// Close any open row context menu.
     CloseRowMenu,
     /// Expand or collapse a submenu inside the open thread context menu.
-    ToggleSubmenu(ContextSubmenu),
+    SetSubmenu(ContextSubmenu, bool),
     /// Apply a lifecycle triage action optimistically with optional 5s undo
     /// toast.
     Triage {
@@ -278,13 +278,13 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
             }
         }
         SidebarMsg::CloseRowMenu => model.sidebar.menu = None,
-        SidebarMsg::ToggleSubmenu(sub) => {
+        SidebarMsg::SetSubmenu(sub, open) => {
             if let Some(menu) = &mut model.sidebar.menu {
-                menu.submenu = if menu.submenu == Some(sub) {
-                    None
-                } else {
-                    Some(sub)
-                };
+                if open {
+                    menu.submenu = Some(sub);
+                } else if menu.submenu == Some(sub) {
+                    menu.submenu = None;
+                }
             }
         }
         SidebarMsg::Triage {

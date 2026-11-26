@@ -1,5 +1,5 @@
 //! Thread context menu (used from both sidebar cards and the top chat title)
-//! on `rune_kit::Menu`, with click-opened nested submenus (Snooze,
+//! on `rune_kit::Menu`, with nested submenus (Snooze,
 //! Auto-settle behavior, Move to project, Copy).
 
 use rune::{El, Icon};
@@ -44,7 +44,7 @@ fn action(label: impl Into<String>, msg: impl Fn() -> SidebarMsg + 'static) -> M
         .on_select_tx(move |s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(msg()), tx))
 }
 
-/// A row that opens `kind`'s nested `entries` when pressed.
+/// A row that manages the open state of `kind`'s nested `entries`.
 fn submenu(
     label: &str,
     glyph: &'static Icon,
@@ -55,8 +55,8 @@ fn submenu(
     MenuItem::new(label)
         .icon(glyph)
         .submenu(entries, open == Some(kind))
-        .on_select(move |s: &mut Desktop| {
-            s.dispatch_local(Msg::Sidebar(SidebarMsg::ToggleSubmenu(kind)));
+        .on_submenu(move |s: &mut Desktop, open| {
+            s.dispatch_local(Msg::Sidebar(SidebarMsg::SetSubmenu(kind, open)));
         })
 }
 
