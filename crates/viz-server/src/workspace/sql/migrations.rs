@@ -11,6 +11,7 @@ use toasty_driver_sqlite::{Sqlite, Synchronous};
 use super::{BUSY_TIMEOUT, READ_POOL_SIZE, open_connection};
 use crate::workspace::{
     drafts::StoredDraft,
+    runs::StoredRun,
     store::{StoredProject, StoredThread},
 };
 
@@ -54,7 +55,12 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
         .busy_timeout(BUSY_TIMEOUT)
         .synchronous(Synchronous::Normal);
     let mut db = Db::builder()
-        .models(toasty::models!(StoredDraft, StoredProject, StoredThread))
+        .models(toasty::models!(
+            StoredDraft,
+            StoredProject,
+            StoredThread,
+            StoredRun
+        ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)
         .await?;

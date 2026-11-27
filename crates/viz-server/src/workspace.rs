@@ -434,12 +434,7 @@ impl Workspace {
         loop {
             let run = self
                 .db
-                .read(move |conn| {
-                    id.map_or_else(
-                        || runs::latest(conn, thread),
-                        |id| runs::run_from(conn, thread, id),
-                    )
-                })
+                .orm_read(async move |db| runs::read_run(db, thread, id).await)
                 .await?;
             let Some(run) = run else {
                 return Ok(WaitResult {

@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
-use viz_protocol::Prompt;
+use toasty::{Embed, Executor, Json, Model};
+use viz_protocol::{Prompt, RunState, TurnUsage};
 
 use super::{
     sql::{Conn, Row, exec, id_array, row, rows},
-    store,
+    store::{self, StoredThread},
 };
 use crate::{
     error::Error,
@@ -18,6 +19,101 @@ use crate::{
         titles,
     },
 };
+
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(super) enum StoredRunKind {
+    Prompt,
+    Unprompted,
+}
+
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(super) enum StoredRunStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl From<StoredRunStatus> for RunStatus {
+    fn from(status: StoredRunStatus) -> Self {
+        match status {
+            StoredRunStatus::Queued => Self::Queued,
+            StoredRunStatus::Running => Self::Running,
+            StoredRunStatus::Completed => Self::Completed,
+            StoredRunStatus::Failed => Self::Failed,
+            StoredRunStatus::Cancelled => Self::Cancelled,
+            StoredRunStatus::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+#[derive(Debug, Model)]
+#[table = "runs"]
+pub(super) struct StoredRun {
+    #[key]
+    id: Vec<u8>,
+    thread: Vec<u8>,
+    kind: StoredRunKind,
+    status: StoredRunStatus,
+    position: i64,
+    request_id: Option<String>,
+    #[column(type = text)]
+    prompt: Json<Prompt>,
+    prompt_entry: Option<Vec<u8>>,
+    end_entry: Option<Vec<u8>>,
+    answer: Option<String>,
+    error: Option<String>,
+    #[column(type = text)]
+    usage: Option<Json<TurnUsage>>,
+}
+
+pub(super) async fn read_run(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: Option<RunId>,
+) -> Result<Option<Run>, Error> {
+    let key = thread.as_uuid().as_bytes().to_vec();
+    let fields = StoredRun::fields();
+    let mut query = StoredRun::filter(fields.thread().eq(key.clone()));
+    if let Some(run) = run {
+        query = query.filter(fields.id().eq(run.as_uuid().as_bytes().to_vec()));
+    } else {
+        if StoredThread::filter_by_id(key).count().exec(db).await? == 0 {
+            return Err(Error::NoThread(thread));
+        }
+        query = query.order_by(fields.id().desc());
+    }
+    let record = query
+        .select((
+            fields.id(),
+            fields.kind(),
+            fields.status(),
+            fields.answer(),
+            fields.error(),
+            fields.usage(),
+        ))
+        .first()
+        .exec(db)
+        .await?;
+    record
+        .map(|(id, kind, status, answer, error, usage)| {
+            Ok(Run {
+                id: RunId::from_uuid(uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?),
+                thread,
+                kind: match kind {
+                    StoredRunKind::Prompt => RunKind::Prompt,
+                    StoredRunKind::Unprompted => RunKind::Unprompted,
+                },
+                state: run_state(status.into(), answer, error),
+                usage: usage.map(|value| value.0),
+            })
+        })
+        .transpose()
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct NewRun<'a> {
@@ -128,17 +224,6 @@ pub(crate) fn by_ids(
     .collect()
 }
 
-pub(super) fn latest(db: &Conn, thread: ThreadId) -> Result<Option<Run>, Error> {
-    store::require(db, thread)?;
-    row(
-        db,
-        "SELECT id, status, answer, error, kind, usage FROM runs WHERE thread = ?1 ORDER BY id DESC LIMIT 1",
-        [thread.into()],
-    )?
-    .map(|row| decode_run(thread, row))
-    .transpose()
-}
-
 pub(crate) fn active_run_from(db: &Conn, thread: ThreadId) -> Result<Option<RunId>, Error> {
     store::require(db, thread)?;
     active(db, thread)
@@ -155,23 +240,9 @@ pub(super) fn active(db: &Conn, thread: ThreadId) -> Result<Option<RunId>, Error
 }
 
 fn decode_run(thread: ThreadId, mut row: Row) -> Result<Run, Error> {
-    use viz_protocol::RunState;
-
     let id = row.id(0)?;
-    let state = match decode_status(&row.str(1)?)? {
-        RunStatus::Queued => RunState::Queued,
-        RunStatus::Running => RunState::Running,
-        RunStatus::Completed => RunState::Completed {
-            answer: row.opt_str(2)?,
-        },
-        RunStatus::Failed => RunState::Failed {
-            error: row.opt_str(3)?,
-        },
-        RunStatus::Cancelled => RunState::Cancelled,
-        RunStatus::Interrupted => RunState::Interrupted {
-            error: row.opt_str(3)?,
-        },
-    };
+    let status = decode_status(&row.str(1)?)?;
+    let state = run_state(status, row.opt_str(2)?, row.opt_str(3)?);
     Ok(Run {
         id,
         thread,
@@ -187,6 +258,17 @@ fn decode_run(thread: ThreadId, mut row: Row) -> Result<Run, Error> {
             .map(store::from_json)
             .transpose()?,
     })
+}
+
+fn run_state(status: RunStatus, answer: Option<String>, error: Option<String>) -> RunState {
+    match status {
+        RunStatus::Queued => RunState::Queued,
+        RunStatus::Running => RunState::Running,
+        RunStatus::Completed => RunState::Completed { answer },
+        RunStatus::Failed => RunState::Failed { error },
+        RunStatus::Cancelled => RunState::Cancelled,
+        RunStatus::Interrupted => RunState::Interrupted { error },
+    }
 }
 
 pub(super) fn status(db: &Conn, thread: ThreadId, run: RunId) -> Result<Option<RunStatus>, Error> {
