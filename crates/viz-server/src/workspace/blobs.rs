@@ -81,9 +81,9 @@ impl StagedUpload {
             .await
             .map_err(|error| Error::unavailable(format!("flushing upload: {error}")))?;
         drop(file);
+        let blob_id = hex::encode(self.hasher.finalize_reset());
+        let permit = self.leases.lease_blob(&blob_id).await;
         tokio::task::spawn_blocking(move || {
-            let blob_id = hex::encode(self.hasher.finalize_reset());
-            let permit = self.leases.lease_blob(&blob_id);
             let shard_dir = self.blobs_root.join("sha256").join(&blob_id[..2]);
             ensure_private_dir(&shard_dir)
                 .map_err(|error| Error::unavailable(format!("creating blob shard dir: {error}")))?;
@@ -167,12 +167,10 @@ impl BlobStore {
         let size = u64::try_from(bytes.len())
             .map_err(|_| Error::invalid("blob exceeds supported byte size"))?;
         let blob_id = sha256_hex(&bytes);
-        let leases = Arc::clone(&self.leases);
         let root_path = self.root.clone();
         let rel = blob_rel_path(&blob_id)?;
-        let digest = blob_id.clone();
+        let permit = self.leases.lease_blob(&blob_id).await;
         let permit = tokio::task::spawn_blocking(move || -> Result<_, FsError> {
-            let permit = leases.lease_blob(&digest);
             let root = Root::open(&root_path)?;
             if !root.exists(&rel) {
                 root.write_atomic_private(&rel, &bytes)?;

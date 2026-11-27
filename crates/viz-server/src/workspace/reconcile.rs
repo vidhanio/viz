@@ -26,13 +26,16 @@ use std::{
 };
 
 use anyhow::Context as _;
-use toasty::Model;
+use toasty::{Executor, Model};
 use tokio::sync::{RwLock, RwLockReadGuard};
 use viz_fs::{FsError, Root};
 
 use super::{
-    Workspace, blobs,
-    sql::{Database, exec, immediate, rows},
+    Workspace,
+    attachments::StoredBlob,
+    blobs,
+    sql::{self, Database},
+    store::{StoredProject, StoredThread},
     worktree,
 };
 use crate::error::Error;
@@ -46,6 +49,93 @@ pub(super) struct StoredWorktreeRelease {
 }
 
 const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Model)]
+#[table = "blob_releases"]
+pub(super) struct StoredBlobRelease {
+    #[key]
+    id: String,
+}
+
+async fn collect_blob_metadata(
+    tx: &mut dyn Executor,
+    active: &HashSet<String>,
+) -> Result<(), Error> {
+    for _ in 0..2 {
+        let candidates = orphaned_blobs(tx).await?;
+        let mut deleted = 0;
+        for StoredBlobRelease { id } in candidates
+            .into_iter()
+            .filter(|row| !active.contains(&row.id))
+        {
+            StoredBlob::delete_by_id(tx, &id).await?;
+            if StoredBlobRelease::filter_by_id(&id)
+                .count()
+                .exec(tx)
+                .await?
+                == 0
+            {
+                StoredBlobRelease::create().id(id).exec(tx).await?;
+            }
+            deleted += 1;
+        }
+        if deleted == 0 {
+            break;
+        }
+    }
+    let existing = StoredBlob::all().select(StoredBlob::fields().id());
+    StoredBlobRelease::filter(StoredBlobRelease::fields().id().in_query(existing))
+        .delete()
+        .exec(tx)
+        .await?;
+    Ok(())
+}
+
+/// Toasty 29e06a6 can drop sibling negated subqueries from a conjunction.
+async fn orphaned_blobs(db: &mut dyn Executor) -> Result<Vec<StoredBlobRelease>, Error> {
+    use toasty::stmt::Value;
+
+    toasty::sql::query(
+        "SELECT id FROM blobs
+         WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
+           AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
+           AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)",
+    )
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let Value::Record(row) = row else {
+            return Err(Error::corrupt("expected a blob candidate record"));
+        };
+        let [Value::String(id)] = <[Value; 1]>::try_from(row.fields)
+            .map_err(|_| Error::corrupt("unexpected blob candidate width"))?
+        else {
+            return Err(Error::corrupt("unexpected blob candidate type"));
+        };
+        Ok(StoredBlobRelease { id })
+    })
+    .collect()
+}
+
+fn unlink_blobs(root: &Path, candidates: Vec<String>) -> Result<Vec<String>, Error> {
+    let root = Root::open(root)
+        .map_err(|error| Error::unavailable(format!("opening blob store: {error}")))?;
+    let mut removed = Vec::with_capacity(candidates.len());
+    for id in candidates {
+        let rel = blobs::blob_rel_path(&id)?;
+        match root.remove_file(&rel) {
+            Ok(()) => {}
+            Err(FsError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%id, %error, "unlinking garbage-collected blob");
+                continue;
+            }
+        }
+        removed.push(id);
+    }
+    Ok(removed)
+}
 
 /// In-memory lease registry preventing background reconciliation from removing
 /// external resources whose owning SQLite rows have not committed yet.
@@ -137,7 +227,8 @@ impl ResourceLeases {
     }
 
     /// Acquires a permit before checking for or publishing the digest on disk.
-    pub(crate) fn lease_blob(self: &Arc<Self>, blob_id: &str) -> BlobPermit {
+    pub(crate) async fn lease_blob(self: &Arc<Self>, blob_id: &str) -> BlobPermit {
+        let _files = self.blob_files.read().await;
         *self.lock().blobs.entry(blob_id.to_owned()).or_insert(0) += 1;
         BlobPermit {
             blob: blob_id.to_owned(),
@@ -178,6 +269,28 @@ impl ResourceLeases {
     }
 }
 
+async fn live_workspace_paths(
+    tx: &mut dyn Executor,
+) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
+    let fields = StoredThread::fields();
+    let threads = StoredThread::all()
+        .select((fields.id(), fields.cwd()))
+        .exec(tx)
+        .await?;
+    let projects = StoredProject::all()
+        .select(StoredProject::fields().path())
+        .exec(tx)
+        .await?;
+    let mut live_threads = HashSet::with_capacity(threads.len());
+    let mut live_paths: HashSet<_> = projects.into_iter().map(PathBuf::from).collect();
+    for (id, cwd) in threads {
+        let id = uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?;
+        live_threads.insert(viz_protocol::ThreadId::from_uuid(id).to_string());
+        live_paths.insert(PathBuf::from(cwd));
+    }
+    Ok((live_threads, live_paths))
+}
+
 /// Startup reconciliation executed before serving traffic: removes leftover
 /// temp files, orphaned blob files absent from `blobs`, materialized
 /// attachment directories for deleted threads, and orphaned scratch
@@ -188,21 +301,14 @@ pub(super) async fn reconcile_startup(
     db: &Database,
 ) -> anyhow::Result<()> {
     let (known_blobs, live_threads, live_paths) = db
-        .read_snapshot(|tx| {
-            let known_blobs: HashSet<String> = rows(tx, "SELECT id FROM blobs", [])?
-                .map(|mut row| row.str(0))
-                .collect::<Result<_, _>>()?;
-            let live_threads: HashSet<String> = rows(tx, "SELECT id FROM threads", [])?
-                .map(|row| Ok(row.id::<viz_protocol::ThreadId>(0)?.to_string()))
-                .collect::<Result<_, Error>>()?;
-            let mut live_paths = HashSet::new();
-            for mut row in rows(
-                tx,
-                "SELECT cwd FROM threads UNION SELECT path FROM projects",
-                [],
-            )? {
-                live_paths.insert(PathBuf::from(row.str(0)?));
-            }
+        .orm_snapshot(async |tx| {
+            let known_blobs = StoredBlob::all()
+                .select(StoredBlob::fields().id())
+                .exec(tx)
+                .await?
+                .into_iter()
+                .collect();
+            let (live_threads, live_paths) = live_workspace_paths(tx).await?;
             Ok((known_blobs, live_threads, live_paths))
         })
         .await?;
@@ -235,71 +341,47 @@ impl Workspace {
         }
     }
 
-    /// Holds the lease lock across metadata commit and unlink. A publisher
-    /// acquires its permit before adopting a file and retains it through
-    /// publication.
+    /// Holds the file gate across metadata commit and unlink. Publishers
+    /// acquire their leases through that gate before adopting a file.
     async fn gc_blobs(&self) -> Result<(), Error> {
         let leases = Arc::clone(&self.leases);
-        let root_path = self.blobs.root().to_owned();
-        self.db.write(move |conn| {
-            let root = Root::open(&root_path)
-                .map_err(|error| Error::unavailable(format!("opening blob store: {error}")))?;
-            let mut state = leases.lock();
-            state.expire_stages();
-            let active = state.active_blobs();
-            let tx = immediate(conn)?;
-            for _ in 0..2 {
-                let candidates = rows(
-                    &tx,
-                    "SELECT id FROM blobs
-                     WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-                       AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
-                       AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)",
-                    [],
-                )?;
-                let mut deleted = 0;
-                for mut candidate in candidates {
-                    let id = candidate.str(0)?;
-                    if active.contains(id.as_str()) {
-                        continue;
-                    }
-                    exec(&tx, "DELETE FROM blobs WHERE id = ?1", [id.as_str().into()])?;
-                    exec(
-                        &tx,
-                        "INSERT OR IGNORE INTO blob_releases (id) VALUES (?1)",
-                        [id.into()],
-                    )?;
-                    deleted += 1;
-                }
-                if deleted == 0 {
-                    break;
-                }
-            }
-            exec(&tx, "DELETE FROM blob_releases WHERE id IN (SELECT id FROM blobs)", [])?;
-            tx.commit()?;
+        let root = self.blobs.root().to_owned();
+        self.db
+            .orm_write(async move |mut db| {
+                let _files = leases.blob_files.write().await;
+                let active = {
+                    let mut state = leases.lock();
+                    state.expire_stages();
+                    state
+                        .active_blobs()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let mut tx = sql::orm_immediate(&mut db).await?;
+                collect_blob_metadata(&mut tx, &active).await?;
+                tx.commit().await?;
 
-            let _files = leases.blob_files.blocking_write();
-            let tx = immediate(conn)?;
-            for mut row in rows(&tx, "SELECT id FROM blob_releases", [])? {
-                let id = row.str(0)?;
-                if active.contains(id.as_str()) {
-                    continue;
-                }
-                let rel = blobs::blob_rel_path(&id)?;
-                match root.remove_file(&rel) {
-                    Ok(()) => {}
-                    Err(FsError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        tracing::warn!(%id, %error, "unlinking garbage-collected blob");
-                        continue;
+                let ids = StoredBlobRelease::all()
+                    .select(StoredBlobRelease::fields().id())
+                    .exec(&mut db)
+                    .await?;
+                let candidates = ids.into_iter().filter(|id| !active.contains(id)).collect();
+                let removed = tokio::task::spawn_blocking(move || unlink_blobs(&root, candidates))
+                    .await
+                    .map_err(|error| {
+                        Error::unavailable(format!("blob unlink worker failed: {error}"))
+                    })??;
+                if !removed.is_empty() {
+                    let mut tx = sql::orm_immediate(&mut db).await?;
+                    for id in removed {
+                        StoredBlobRelease::delete_by_id(&mut tx, id).await?;
                     }
+                    tx.commit().await?;
                 }
-                exec(&tx, "DELETE FROM blob_releases WHERE id = ?1", [id.into()])?;
-            }
-            drop(state);
-            tx.commit()?;
-            Ok(())
-        }).await
+                Ok(())
+            })
+            .await
     }
 
     /// Resumes explicit worktree removals left pending by interruption.
@@ -405,20 +487,7 @@ impl Workspace {
         }
         let (live_threads, live_paths) = self
             .db
-            .read_snapshot(|tx| {
-                let live_threads: HashSet<String> = rows(tx, "SELECT id FROM threads", [])?
-                    .map(|row| Ok(row.id::<viz_protocol::ThreadId>(0)?.to_string()))
-                    .collect::<Result<_, Error>>()?;
-                let mut live_paths = HashSet::new();
-                for mut row in rows(
-                    tx,
-                    "SELECT cwd FROM threads UNION SELECT path FROM projects",
-                    [],
-                )? {
-                    live_paths.insert(PathBuf::from(row.str(0)?));
-                }
-                Ok((live_threads, live_paths))
-            })
+            .orm_snapshot(async |tx| live_workspace_paths(tx).await)
             .await?;
         let leases = Arc::clone(&self.leases);
         tokio::task::spawn_blocking(move || {

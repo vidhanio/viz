@@ -17,7 +17,7 @@ use crate::{
         drafts::StoredDraft,
         fork::StoredFork,
         harnesses::StoredHarnessStatus,
-        reconcile::StoredWorktreeRelease,
+        reconcile::{StoredBlobRelease, StoredWorktreeRelease},
         runs::StoredRun,
         sessions::StoredCatalog,
         store::{StoredEntry, StoredProject, StoredProjectAccess, StoredRequest, StoredThread},
@@ -91,7 +91,8 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredLaunch,
             StoredFork,
             StoredWorktreeRelease,
-            StoredWake
+            StoredWake,
+            StoredBlobRelease
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)
