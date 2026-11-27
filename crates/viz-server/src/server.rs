@@ -2,6 +2,7 @@
 
 mod content;
 mod peer_rpc;
+mod session;
 mod socket;
 
 use std::sync::Arc;

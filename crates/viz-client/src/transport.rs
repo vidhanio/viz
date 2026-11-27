@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -15,7 +16,8 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
+    time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -29,6 +31,13 @@ use viz_protocol::{
 };
 
 use crate::{Endpoint, Error, Result, ssh::SshStream};
+
+/// Time between WebSocket keepalive pings.
+pub const SOCKET_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Maximum time without an inbound WebSocket frame.
+pub const SOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(40);
+/// Maximum duration of a WebSocket send or flush.
+pub const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Async byte stream underlying an upgraded viz WebSocket.
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -106,7 +115,7 @@ pub async fn dial(
         );
     }
     let upgrading = tokio_tungstenite::client_async_with_config(request, stream, Some(config));
-    let result = tokio::time::timeout(std::time::Duration::from_secs(15), upgrading).await;
+    let result = tokio::time::timeout(Duration::from_secs(15), upgrading).await;
     match (result, ssh) {
         (Ok(Ok((socket, _))), _) => Ok(socket),
         (Ok(Err(error)), Some((destination, process))) => {
@@ -141,6 +150,43 @@ pub fn rpc_error(method: &'static str, error: RpcError) -> Error {
     }
 }
 
+async fn exchange_hello(ws: &mut Socket, params: &HelloParams) -> Result<Hello> {
+    timeout(SOCKET_WRITE_TIMEOUT, ws.send(request(0, params)?))
+        .await
+        .map_err(|_| Error::Closed)?
+        .map_err(|_| Error::Closed)?;
+    timeout(SOCKET_IDLE_TIMEOUT, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let reply: Response<'_, Hello> =
+                        serde_json::from_str(text.as_str()).map_err(|source| Error::Decode {
+                            method: HelloParams::NAME,
+                            source,
+                        })?;
+                    if reply.id != Id::Number(0) {
+                        return Err(Error::Decode {
+                            method: HelloParams::NAME,
+                            source: serde_json::Error::io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "hello response ID mismatch",
+                            )),
+                        });
+                    }
+                    break reply
+                        .payload
+                        .into_result()
+                        .map_err(|error| rpc_error(HelloParams::NAME, error));
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return Err(Error::Closed),
+            }
+        }
+    })
+    .await
+    .map_err(|_| Error::Closed)?
+}
+
 /// Correlates frames with callers and wakes them on disconnect.
 #[derive(Debug)]
 pub struct Transport<V> {
@@ -169,35 +215,7 @@ impl<V: Send + 'static> Transport<V> {
         mut dispatch: impl FnMut(Message, &Pending<u64, V>) -> bool + Send + 'static,
     ) -> Result<(Self, Hello)> {
         let mut ws = dial(endpoint, peer, frame_limit).await?;
-        ws.send(request(0, &params)?)
-            .await
-            .map_err(|_| Error::Closed)?;
-        let hello = loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let reply: Response<'_, Hello> =
-                        serde_json::from_str(text.as_str()).map_err(|source| Error::Decode {
-                            method: HelloParams::NAME,
-                            source,
-                        })?;
-                    if reply.id != Id::Number(0) {
-                        return Err(Error::Decode {
-                            method: HelloParams::NAME,
-                            source: serde_json::Error::io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "hello response ID mismatch",
-                            )),
-                        });
-                    }
-                    break reply
-                        .payload
-                        .into_result()
-                        .map_err(|error| rpc_error(HelloParams::NAME, error))?;
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                _ => return Err(Error::Closed),
-            }
-        };
+        let hello = exchange_hello(&mut ws, &params).await?;
         if let Some(peer) = peer
             && hello.environment != peer.destination
         {
@@ -216,22 +234,51 @@ impl<V: Send + 'static> Transport<V> {
         let (outgoing, mut rx) = mpsc::channel::<Message>(capacity);
         let (mut sink, mut stream) = ws.split();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    outgoing = rx.recv() => {
-                        let Some(message) = outgoing else { break };
-                        let closing = message.is_close();
-                        if sink.send(message).await.is_err() || closing {
-                            break;
-                        }
-                    }
-                    incoming = stream.next() => {
-                        let Some(Ok(message)) = incoming else { break };
-                        if message.is_close() || !dispatch(message, &calls) {
-                            break;
+            let flush = Notify::new();
+            let reader = async {
+                while let Ok(Some(Ok(message))) = timeout(SOCKET_IDLE_TIMEOUT, stream.next()).await
+                {
+                    match message {
+                        Message::Close(_) => break,
+                        Message::Ping(_) => flush.notify_one(),
+                        Message::Pong(_) => {}
+                        message => {
+                            if !dispatch(message, &calls) {
+                                break;
+                            }
                         }
                     }
                 }
+            };
+            let writer = async {
+                let mut timer =
+                    interval_at(Instant::now() + SOCKET_PING_INTERVAL, SOCKET_PING_INTERVAL);
+                timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    let message = tokio::select! {
+                        _ = timer.tick() => Some(Message::Ping(bytes::Bytes::new())),
+                        () = flush.notified() => None,
+                        outgoing = rx.recv() => {
+                            let Some(message) = outgoing else { break };
+                            Some(message)
+                        }
+                    };
+                    let closing = message.as_ref().is_some_and(Message::is_close);
+                    let result = timeout(SOCKET_WRITE_TIMEOUT, async {
+                        match message {
+                            Some(message) => sink.send(message).await,
+                            None => sink.flush().await,
+                        }
+                    })
+                    .await;
+                    if !matches!(result, Ok(Ok(()))) || closing {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = reader => {},
+                () = writer => {},
             }
             drop(rx);
             calls.0.lock().expect("pending calls lock poisoned").take();

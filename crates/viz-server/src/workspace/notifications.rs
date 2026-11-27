@@ -55,10 +55,25 @@ pub(crate) enum Change {
     Harnesses,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum WatchChange {
-    Open,
-    Close,
+/// A counted app watch, including while it is in flight from the SQLite writer.
+pub(crate) struct WatchLease {
+    updates: Arc<Updates>,
+    thread: ThreadId,
+}
+
+impl Drop for WatchLease {
+    fn drop(&mut self) {
+        let mut views = self.updates.views.lock().expect("thread views poisoned");
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            views.watches.entry(self.thread)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+                tracing::trace!(thread = %self.thread, "last app watch released");
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -118,7 +133,7 @@ impl Updates {
         views.watches.remove(&thread);
     }
 
-    pub(super) fn open_watch(&self, thread: ThreadId) {
+    fn open_watch(self: Arc<Self>, thread: ThreadId) -> WatchLease {
         *self
             .views
             .lock()
@@ -126,6 +141,10 @@ impl Updates {
             .watches
             .entry(thread)
             .or_default() += 1;
+        WatchLease {
+            updates: self,
+            thread,
+        }
     }
 
     pub(super) fn is_watched(&self, thread: ThreadId) -> bool {
@@ -232,39 +251,27 @@ impl Workspace {
         self.emit_entity(EntityChange::Resync);
     }
 
-    pub(crate) async fn watched(&self, thread: ThreadId, mode: WatchChange) -> Result<(), Error> {
-        match mode {
-            WatchChange::Open => {
-                let updates = Arc::clone(&self.updates);
-                let cleared = self
-                    .db
-                    .write(move |conn| {
-                        store::require(conn, thread)?;
-                        let cleared = exec(
-                            conn,
-                            "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
-                            [thread.into()],
-                        )?;
-                        updates.open_watch(thread);
-                        Ok(cleared)
-                    })
-                    .await?;
-                self.pull_due.notify_one();
+    pub(crate) async fn open_watch(
+        self: &Arc<Self>,
+        thread: ThreadId,
+    ) -> Result<WatchLease, Error> {
+        let workspace = Arc::clone(self);
+        self.db
+            .write(move |conn| {
+                store::require(conn, thread)?;
+                let cleared = exec(
+                    conn,
+                    "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
+                    [thread.into()],
+                )?;
+                let lease = Arc::clone(&workspace.updates).open_watch(thread);
+                workspace.pull_due.notify_one();
                 if cleared != 0 {
-                    self.relist(thread);
+                    workspace.relist(thread);
                 }
-            }
-            WatchChange::Close => {
-                let mut views = self.updates.views.lock().expect("thread views poisoned");
-                if let Some(watchers) = views.watches.get_mut(&thread) {
-                    *watchers -= 1;
-                    if *watchers == 0 {
-                        views.watches.remove(&thread);
-                    }
-                }
-            }
-        }
-        Ok(())
+                Ok(lease)
+            })
+            .await
     }
 
     pub(super) fn is_watched(&self, thread: ThreadId) -> bool {

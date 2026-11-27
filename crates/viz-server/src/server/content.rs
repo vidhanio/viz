@@ -10,57 +10,34 @@ use std::{collections::HashMap, sync::Arc};
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
 use tokio::{sync::mpsc, task::JoinSet};
 use viz_protocol::{
     ContentRequest, ContentResponse, MethodScope, decode_content_frame_offset,
     encode_content_frame, limits,
 };
 
-use super::Server;
+use super::{Server, session};
 use crate::{error::Error, rpc::CallCtx, wire::error_code};
 
-const MAX_IN_FLIGHT: usize = 8;
+const MAX_CONTENT_REQUESTS: usize = 8;
+const UPLOAD_QUEUE_CAPACITY: usize = 8;
 const MAX_CONCURRENT_UPLOADS: usize = 4;
-const OUTGOING_CAPACITY: usize = 32;
 
 /// Runs a content-plane WebSocket session after the `hello` handshake.
 pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx) -> Result<()> {
-    let (mut write, mut read) = socket.split();
-    let (outgoing, mut messages) = mpsc::channel::<Message>(OUTGOING_CAPACITY);
-    let stop = server.stop.clone();
-    let writer = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => break,
-                frame = messages.recv() => {
-                    let Some(frame) = frame else { break };
-                    if write.send(frame).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let mut uploads: HashMap<u64, mpsc::Sender<UploadOp>> = HashMap::new();
     let mut upload_jobs = JoinSet::new();
     let mut jobs = JoinSet::new();
-
-    let result = async {
+    let result = session::run(socket, &server.stop, async |mut read, outgoing| {
+        let mut uploads: HashMap<u64, mpsc::Sender<UploadOp>> = HashMap::new();
         loop {
             tokio::select! {
-                () = server.stop.cancelled() => break,
-                () = outgoing.closed() => break,
                 _ = jobs.join_next(), if !jobs.is_empty() => {},
                 _ = upload_jobs.join_next(), if !upload_jobs.is_empty() => {
                     uploads.retain(|_, sender| !sender.is_closed());
                 },
-                frame = read.next() => {
+                frame = read.recv() => {
                     let Some(frame) = frame else { break };
-                    let frame = frame?;
                     match frame {
-                        Message::Close(_) => break,
                         Message::Binary(bytes) => {
                             let (request, payload) = match decode_content_frame_offset::<ContentRequest>(&bytes) {
                                 Ok((req, payload_start)) => (req, bytes.slice(payload_start..)),
@@ -84,7 +61,7 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
                                 }
                                 Err(request) => request,
                             };
-                            if jobs.len() >= MAX_IN_FLIGHT {
+                            if jobs.len() >= MAX_CONTENT_REQUESTS {
                                 send_error(
                                     &outgoing,
                                     request.id(),
@@ -111,18 +88,14 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
                             )
                             .await?;
                         }
-                        Message::Ping(_) | Message::Pong(_) => {}
+                        _ => unreachable!("socket reader forwards data frames only"),
                     }
                 }
             }
         }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-
-    upload_jobs.abort_all();
-    jobs.abort_all();
-    writer.abort();
+        Ok(())
+    }).await;
+    tokio::join!(jobs.shutdown(), upload_jobs.shutdown());
     result
 }
 
@@ -321,7 +294,7 @@ async fn queue_upload(
         )
         .await;
     }
-    let (sender, receiver) = mpsc::channel(MAX_IN_FLIGHT);
+    let (sender, receiver) = mpsc::channel(UPLOAD_QUEUE_CAPACITY);
     let server = Arc::clone(server);
     let principal = ctx.principal.key();
     let outgoing = outgoing.clone();
@@ -557,6 +530,6 @@ async fn send_frame(
     payload: &[u8],
 ) -> Result<()> {
     let bytes = encode_content_frame(header, payload)?;
-    let _ = outgoing.send(Message::Binary(bytes.into())).await;
+    outgoing.send(Message::Binary(bytes.into())).await?;
     Ok(())
 }

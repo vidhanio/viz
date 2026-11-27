@@ -16,4 +16,6 @@ pub use crate::{
 mod ssh;
 mod transport;
 
-pub use transport::{PeerIdentity, Socket, dial};
+pub use transport::{
+    PeerIdentity, SOCKET_IDLE_TIMEOUT, SOCKET_PING_INTERVAL, SOCKET_WRITE_TIMEOUT, Socket, dial,
+};

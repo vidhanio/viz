@@ -53,7 +53,7 @@ use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
 pub(crate) use self::{
     blobs::StagedUpload,
     icons::ProjectIconChunk,
-    notifications::{Change, EntityChange, WatchChange},
+    notifications::{Change, EntityChange, WatchLease},
     rpc::ROUTES,
     runs::{active_run_from, run_from},
 };
