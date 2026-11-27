@@ -503,8 +503,8 @@ pub(super) fn link_media_blobs(
 /// Links peer-pushed content-addressed blobs into `thread_attachments` inside
 /// `db`, verifying each blob exists in `blobs`, matches its declared size, and
 /// stays within the unified prompt byte budget.
-pub(super) fn link_peer(
-    db: &Conn,
+pub(super) async fn link_peer(
+    db: &mut dyn Executor,
     thread: ThreadId,
     refs: &[PeerAttachment],
 ) -> Result<Vec<PromptAttachment>, Error> {
@@ -512,36 +512,30 @@ pub(super) fn link_peer(
     let mut attachments = Vec::with_capacity(refs.len());
     for item in refs {
         validate_name(&item.reference.name)?;
-        let stored_size = row(
-            db,
-            "SELECT size FROM blobs WHERE id = ?1",
-            [item.reference.blob.as_str().into()],
-        )?
-        .ok_or_else(|| {
-            Error::unavailable(format!(
-                "blob {} has not been pushed yet",
-                item.reference.blob
-            ))
-        })?
-        .u64(0)?;
-        if stored_size != item.size {
+        let stored_size = StoredBlob::filter_by_id(item.reference.blob.as_str())
+            .select(StoredBlob::fields().size())
+            .first()
+            .exec(db)
+            .await?
+            .ok_or_else(|| {
+                Error::unavailable(format!(
+                    "blob {} has not been pushed yet",
+                    item.reference.blob
+                ))
+            })?;
+        if u64::try_from(stored_size).map_err(Error::corrupt)? != item.size {
             return Err(Error::invalid("peer attachment size mismatch"));
         }
         let size = usize::try_from(stored_size).map_err(|_| too_large())?;
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
-        exec(
+        link_attachment(
             db,
-            "INSERT INTO thread_attachments (thread, id, blob, name, mime)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(thread, id) DO UPDATE SET name = excluded.name, mime = excluded.mime",
-            [
-                thread.into(),
-                item.reference.blob.as_str().into(),
-                item.reference.blob.as_str().into(),
-                item.reference.name.as_str().into(),
-                item.reference.mime.as_str().into(),
-            ],
-        )?;
+            thread,
+            item.reference.blob.to_string(),
+            item.reference.name.clone(),
+            item.reference.mime.clone(),
+        )
+        .await?;
         attachments.push(PromptAttachment {
             id: item.reference.blob.to_string(),
             name: item.reference.name.clone(),
@@ -549,6 +543,30 @@ pub(super) fn link_peer(
         });
     }
     Ok(attachments)
+}
+
+async fn link_attachment(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    blob: String,
+    name: String,
+    mime: String,
+) -> Result<(), Error> {
+    let key = thread.as_uuid().as_bytes().to_vec();
+    let query = StoredThreadAttachment::filter_by_thread_and_id(&key, &blob);
+    if let Some(mut existing) = query.first().exec(db).await? {
+        existing.update().name(name).mime(mime).exec(db).await?;
+    } else {
+        StoredThreadAttachment::create()
+            .thread(key)
+            .id(blob.clone())
+            .blob(blob)
+            .name(name)
+            .mime(mime)
+            .exec(db)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Records a disk-streamed attachment upload directly on `thread`, returning
@@ -579,30 +597,7 @@ pub(super) async fn store_committed(
                     return Err(Error::NoThread(thread));
                 }
                 record_blob(tx, blob_for_tx.clone(), size, mime_for_tx.clone(), now).await?;
-                let fields = StoredThreadAttachment::fields();
-                let query = StoredThreadAttachment::filter(
-                    fields
-                        .thread()
-                        .eq(key.clone())
-                        .and(fields.id().eq(blob_for_tx.clone())),
-                );
-                if let Some(mut existing) = query.first().exec(tx).await? {
-                    existing
-                        .update()
-                        .name(name_for_tx)
-                        .mime(mime_for_tx)
-                        .exec(tx)
-                        .await?;
-                } else {
-                    StoredThreadAttachment::create()
-                        .thread(key)
-                        .id(blob_for_tx.clone())
-                        .blob(blob_for_tx)
-                        .name(name_for_tx)
-                        .mime(mime_for_tx)
-                        .exec(tx)
-                        .await?;
-                }
+                link_attachment(tx, thread, blob_for_tx, name_for_tx, mime_for_tx).await?;
                 Ok(())
             })
         })

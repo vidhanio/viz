@@ -328,6 +328,38 @@ pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) session: SavedSession,
 }
 
+pub(in crate::workspace) async fn create_thread_record(
+    reservations: &Reservations,
+    db: &mut dyn Executor,
+    new: &NewThread<'_>,
+) -> Result<ThreadId, Error> {
+    reservations.admit_checkout(new.checkout)?;
+    let id = ThreadId::new();
+    StoredThread::create()
+        .id(id.as_uuid().as_bytes().to_vec())
+        .harness(new.harness)
+        .cwd(new.checkout.cwd.as_str())
+        .project(new.project.map(str::to_owned))
+        .worktree(new.checkout.worktree.clone())
+        .parent(
+            new.parent
+                .map(|parent| parent.as_uuid().as_bytes().to_vec()),
+        )
+        .parent_environment(new.parent_environment.map(str::to_owned))
+        .title(new.title.unwrap_or_default())
+        .user_title(new.title.is_some())
+        .session(json(&new.session)?)
+        .updated_at(now())
+        .archived(false)
+        .unread(false)
+        .setup_failed(false)
+        .kept(false)
+        .auto_settle(AutomaticSettlement::Follow)
+        .exec(db)
+        .await?;
+    Ok(id)
+}
+
 pub(in crate::workspace) fn create_thread(
     reservations: &Reservations,
     db: &Conn,

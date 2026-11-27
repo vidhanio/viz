@@ -12,7 +12,7 @@ use viz_protocol::{
 use super::{
     Workspace, attachments,
     runs::{self, NewRun},
-    sql::{self, Conn, exec, row},
+    sql,
     store::{self, Binding, NewThread, SavedSession, StoredThread},
     worktree::{self, Placement},
 };
@@ -110,7 +110,7 @@ impl Workspace {
         )?;
         let project_for_read = project.to_owned();
         self.db
-            .read(move |conn| store::require_project(conn, &project_for_read))
+            .orm_read(async move |db| store::StoredProject::require(db, &project_for_read).await)
             .await?;
         let (project, source) = (project.to_owned(), source.to_owned());
         let workspace = Arc::clone(self);
@@ -205,20 +205,20 @@ impl Workspace {
         let ws = Arc::clone(self);
         let (received, created) = self
             .db
-            .write(move |conn| {
-                let tx = sql::immediate(conn)?;
-                let key = (args.origin_environment.as_str(), &args.task);
-                let found = receipt(&tx, key)?;
-                let retracted = if found.is_some() {
-                    false
-                } else {
-                    row(
-                        &tx,
-                        "SELECT 1 FROM task_retractions WHERE environment = ?1 AND task = ?2",
-                        [key.0.into(), key.1.into()],
-                    )?
-                    .is_some()
-                };
+            .orm_write(async move |mut db| {
+                let mut tx = sql::orm_immediate(&mut db).await?;
+                let key = args.task.as_uuid().as_bytes().to_vec();
+                let found =
+                    StoredTaskReceipt::read(&mut tx, &args.origin_environment, args.task).await?;
+                let retracted = found.is_none()
+                    && StoredTaskRetraction::filter_by_environment_and_task(
+                        &args.origin_environment,
+                        &key,
+                    )
+                    .count()
+                    .exec(&mut tx)
+                    .await?
+                        != 0;
                 match tasks::admit(found, retracted)? {
                     Admission::Replay(found) => return Ok((found, false)),
                     Admission::Create => {}
@@ -226,29 +226,29 @@ impl Workspace {
                 if args.text.is_empty() {
                     return Err(Rejection::EmptyText.into());
                 }
-                let thread = ws.task_thread(
-                    &tx,
-                    &args,
-                    placement_checkout.as_ref(),
-                    parent.as_ref(),
-                    scratch_cwd.as_deref(),
-                )?;
+                let thread = ws
+                    .task_thread(
+                        &mut tx,
+                        &args,
+                        placement_checkout.as_ref(),
+                        parent.as_ref(),
+                        scratch_cwd.as_deref(),
+                    )
+                    .await?;
                 let mut prompt = viz_protocol::Prompt::new(&args.text);
-                for attachment in attachments::link_peer(&tx, thread, &args.attachments)? {
+                for attachment in attachments::link_peer(&mut tx, thread, &args.attachments).await?
+                {
                     prompt.append_attachment(attachment);
                 }
-                let run = runs::enqueue(&tx, thread, NewRun::new(&prompt))?;
-                exec(
-                    &tx,
-                    "INSERT INTO task_receipts (environment, task, thread, run) VALUES (?1, ?2, ?3, ?4)",
-                    [
-                        args.origin_environment.into(),
-                        args.task.into(),
-                        thread.into(),
-                        run.into(),
-                    ],
-                )?;
-                tx.commit()?;
+                let run = runs::enqueue_record(&mut tx, thread, NewRun::new(&prompt)).await?;
+                StoredTaskReceipt::create()
+                    .environment(args.origin_environment)
+                    .task(key)
+                    .thread(thread.as_uuid().as_bytes().to_vec())
+                    .run(run.as_uuid().as_bytes().to_vec())
+                    .exec(&mut tx)
+                    .await?;
+                tx.commit().await?;
                 ws.kick(thread, false);
                 Ok((Received { thread, run }, true))
             })
@@ -269,16 +269,16 @@ impl Workspace {
 
     /// The thread a task runs in: the child it names, or a new one in its
     /// resolved worktree or wherever [`placement::child`] places it.
-    fn task_thread(
+    async fn task_thread(
         &self,
-        db: &Conn,
+        db: &mut dyn Executor,
         args: &ReceiveTask,
         resolved: Option<&placement::Checkout>,
         parent: Option<&Parent>,
         scratch_cwd: Option<&str>,
     ) -> Result<ThreadId, Error> {
         if let Some(thread) = args.thread {
-            let binding = store::binding(db, thread)?;
+            let binding = StoredThread::require(db, thread).await?.into_binding()?;
             tasks::reuse(Reuse {
                 offer: args,
                 parent: binding.parent,
@@ -312,14 +312,23 @@ impl Workspace {
                 worktree: None,
             },
             (None, _, _, Place::Parent(checkout)) => checkout.clone(),
-            (None, _, _, Place::Project(project)) => self.checkout_for(db, Some(project))?,
-            (None, _, _, Place::Default) => self.checkout_for(db, None)?,
+            (None, _, _, Place::Project(project)) => {
+                store::StoredProject::require(db, project).await?;
+                placement::Checkout {
+                    cwd: project.to_owned(),
+                    worktree: None,
+                }
+            }
+            (None, _, _, Place::Default) => placement::Checkout {
+                cwd: store::path_text(self.default_cwd())?.to_owned(),
+                worktree: None,
+            },
         };
         let session = SavedSession {
             selection: selection(args.target.model.clone(), args.target.thinking.clone()),
             ..SavedSession::default()
         };
-        store::create_thread(
+        store::create_thread_record(
             &self.reservations,
             db,
             &NewThread {
@@ -332,6 +341,7 @@ impl Workspace {
                 session,
             },
         )
+        .await
     }
 
     pub(crate) async fn retract(&self, args: RetractTask) -> Result<Option<Received>, Error> {
@@ -380,21 +390,6 @@ impl Parent {
             within: self.within,
         }
     }
-}
-
-fn receipt(tx: &Conn, (environment, task): (&str, &TaskId)) -> Result<Option<Received>, Error> {
-    row(
-        tx,
-        "SELECT thread, run FROM task_receipts WHERE environment = ?1 AND task = ?2",
-        [environment.into(), task.into()],
-    )?
-    .map(|row| {
-        Ok(Received {
-            thread: row.id(0)?,
-            run: row.id(1)?,
-        })
-    })
-    .transpose()
 }
 
 pub(super) fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selection> {

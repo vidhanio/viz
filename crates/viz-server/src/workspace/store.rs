@@ -27,9 +27,9 @@ pub(super) use self::{
         read_chosen_access, save_project_access, save_thread_access, withdraw_requests,
     },
     threads::{
-        Binding, Handoff, NewThread, SavedSession, StoredThread, binding, create_thread, metadata,
-        require, save_metadata, state_row, thread_cwd, thread_row, thread_rows, thread_title,
-        updated,
+        Binding, Handoff, NewThread, SavedSession, StoredThread, binding, create_thread,
+        create_thread_record, metadata, require, save_metadata, state_row, thread_cwd, thread_row,
+        thread_rows, thread_title, updated,
     },
     transcript::{
         SearchEntry, StoredEntry, append, append_entry, entries, entries_after, latest_entry_id,
