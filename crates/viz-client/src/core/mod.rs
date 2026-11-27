@@ -6,6 +6,7 @@
 //! each broken sequence.
 
 mod async_slot;
+pub mod codec;
 mod draft;
 mod overlay;
 mod query;
@@ -14,6 +15,7 @@ mod submission;
 mod ticket;
 
 pub use async_slot::AsyncSlot;
+pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
 pub use draft::{DraftWrite, thread_draft};
 pub use overlay::Overlay;
 pub use query::{Queries, Query, QueryResult};

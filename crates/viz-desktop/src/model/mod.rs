@@ -50,9 +50,9 @@ pub use self::{
         matching_models, matching_models_counted, matching_skills, matching_threads_and_tasks,
     },
     composer_state::{
-        AttachmentStatus, AttachmentTarget, CompletionKind, CompletionToken, ComposerState,
-        DraftAttachment, DraftCursor, DraftData, PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT,
-        PaletteChoice, PaletteCommand, PaletteSearch, PaletteState,
+        AttachmentTarget, CompletionKind, CompletionToken, ComposerState, DraftAttachment,
+        DraftCursor, DraftData, DraftPill, PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT, PaletteChoice,
+        PaletteCommand, PaletteSearch, PaletteState,
     },
     drafts::LaunchDraft,
     home::{HomeProjectOption, draft_branch_options, home_project_options},
@@ -102,7 +102,6 @@ pub use self::{
         project_turn, turn_items, turn_specs,
     },
 };
-pub use crate::composer::codec::DraftPill;
 
 /// Default key used in per-environment maps before the server reports an
 /// environment id in `hello`.
@@ -436,9 +435,7 @@ impl Model {
     /// Whether the composer can submit the current draft.
     #[must_use]
     pub fn can_send(&self, text: &str) -> bool {
-        if text.chars().count() > PROMPT_CHAR_LIMIT
-            || self.composer.draft.has_pending_or_failed_attachments()
-        {
+        if text.chars().count() > PROMPT_CHAR_LIMIT {
             return false;
         }
         if text.trim().is_empty() {

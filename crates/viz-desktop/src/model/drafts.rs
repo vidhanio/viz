@@ -7,12 +7,12 @@
 //! their bytes are local, so the synced prompt keeps only text and other
 //! references.
 
-use viz_client::protocol::{
-    Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, PromptRef,
+use viz_client::{
+    core::codec,
+    protocol::{Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, PromptRef},
 };
 
 use super::{DraftData, Model, NewThread};
-use crate::composer::codec;
 
 /// An unlaunched thread's draft waiting in the sidebar.
 #[derive(Debug, Clone)]
@@ -81,7 +81,6 @@ fn merged(local: Option<DraftData>, prompt: &Prompt) -> DraftData {
     if let Some(local) = local {
         draft.retry_submission = local.retry_submission;
         draft.attachments = local.attachments;
-        draft.attachment_statuses = local.attachment_statuses;
     }
     draft
 }

@@ -22,8 +22,6 @@ use crate::{
 const MEDIA_TILE: f32 = 64.0;
 /// Diameter of the top-right circular remove badge on a media thumbnail.
 const MEDIA_CLOSE: f32 = 18.0;
-/// Height of the bottom upload-progress overlay on a media thumbnail.
-const PROGRESS_H: f32 = 16.0;
 
 /// Renders the two-row attachment strip inside the top of the composer card
 /// when at least one attachment is present.
@@ -75,9 +73,6 @@ pub fn strip(s: &Desktop, t: &Theme) -> Option<El> {
 
 fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
     let decode_error = image_decode_error(s, index);
-    let status = decode_error
-        .as_ref()
-        .unwrap_or_else(|| s.model.composer.draft.attachment_status(index));
     let border = if decode_error.is_some() {
         t.danger
     } else {
@@ -121,24 +116,8 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         })
         .child(preview);
 
-    match status {
-        crate::model::AttachmentStatus::Ready => {}
-        crate::model::AttachmentStatus::Uploading(pct) => {
-            let label = pct.map_or_else(|| "…".to_owned(), |p| format!("{p}%"));
-            tile = tile.child(
-                row()
-                    .key("progress")
-                    .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                    .h(PROGRESS_H)
-                    .center()
-                    .fill(t.canvas.alpha(0.85))
-                    .a11y_hidden()
-                    .child(text(label).font(t.mono_micro).color(t.text_strong)),
-            );
-        }
-        crate::model::AttachmentStatus::Error(message) => {
-            tile = tile.child(retry_thumbnail(index, message, t));
-        }
+    if let Some(message) = decode_error {
+        tile = tile.child(retry_thumbnail(index, &message, t));
     }
 
     let close = row()
@@ -176,13 +155,10 @@ fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
         .key("insert-reference")
 }
 
-fn file_row(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
-    let status = s.model.composer.draft.attachment_status(index);
-    let is_error = matches!(status, crate::model::AttachmentStatus::Error(_));
+fn file_row(_s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
     let bytes = attachment.bytes.len();
     let size_label = (bytes > 0).then(|| compact_bytes(bytes));
     let glyph = rune_kit::file_icon(&attachment.name);
-    let border = if is_error { t.danger } else { t.hairline };
 
     let mut item = row()
         .key(format!("attachment-file-{}", attachment.id))
@@ -193,7 +169,7 @@ fn file_row(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) 
         .center_y()
         .radius(RADIUS_SM)
         .fill(t.chip_fill)
-        .border(HAIRLINE, border)
+        .border(HAIRLINE, t.hairline)
         .transition(motion::chip_enter())
         .child(icon(glyph, ICON_MD).color(t.muted).a11y_hidden())
         .child(
@@ -209,43 +185,13 @@ fn file_row(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) 
 
     item = item.child(insert_reference(index, &attachment.name, t));
 
-    match status {
-        crate::model::AttachmentStatus::Uploading(pct) => {
-            let label = pct.map_or_else(|| "Uploading…".to_owned(), |p| format!("{p}%"));
-            item = item.child(text(label).font(t.mono_micro).color(t.accent_text));
-        }
-        crate::model::AttachmentStatus::Error(message) => {
-            item = item
-                .child(
-                    text(message)
-                        .font(t.micro)
-                        .color(t.danger)
-                        .max_w(140.0)
-                        .truncate(),
-                )
-                .child(
-                    rune_kit::IconButton::new(&ui::ROTATE_CW)
-                        .help("Retry attachment")
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(Size::Micro.kit())
-                        .on_press_tx(move |s: &mut Desktop, tx| {
-                            crate::attachments::retry_draft_image(s, index);
-                            tx.wake_after(std::time::Duration::from_millis(32));
-                        })
-                        .build(&t.k)
-                        .key("retry"),
-                );
-        }
-        crate::model::AttachmentStatus::Ready => {
-            if let Some(size_label) = size_label {
-                item = item.child(
-                    text(size_label)
-                        .font(t.mono_micro)
-                        .color(t.faint)
-                        .a11y_hidden(),
-                );
-            }
-        }
+    if let Some(size_label) = size_label {
+        item = item.child(
+            text(size_label)
+                .font(t.mono_micro)
+                .color(t.faint)
+                .a11y_hidden(),
+        );
     }
 
     item.child(
@@ -323,9 +269,9 @@ fn image_dims(size: Option<[u32; 2]>) -> [f32; 2] {
     size.map_or([320.0, 240.0], |[w, h]| [w as f32, h as f32])
 }
 
-fn image_decode_error(s: &Desktop, index: usize) -> Option<crate::model::AttachmentStatus> {
+fn image_decode_error(s: &Desktop, index: usize) -> Option<String> {
     let error = s.attachment_image(index)?.error()?;
-    Some(crate::model::AttachmentStatus::Error(error.to_string()))
+    Some(error.to_string())
 }
 
 /// A retry badge over a thumbnail whose decoder reported an error.

@@ -116,12 +116,20 @@ impl Prompt {
                     dest_url,
                     ..
                 }) => {
-                    pending = dest_url
-                        .strip_prefix("ref:")
-                        .filter(|index| {
-                            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                    pending = url::Url::parse(&dest_url)
+                        .ok()
+                        .filter(|url| {
+                            url.scheme() == "ref"
+                                && url.host().is_none()
+                                && url.query().is_none()
+                                && url.fragment().is_none()
                         })
-                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|url| {
+                            let index = url.path();
+                            (!index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+                                .then(|| index.parse::<usize>().ok())
+                                .flatten()
+                        })
                         .and_then(|index| {
                             Some(PromptAnchor {
                                 range,

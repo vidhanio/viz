@@ -204,7 +204,7 @@ pub enum EditSync {
         insertion: String,
     },
     /// Inserts attachment marks at the caret with surrounding whitespace.
-    InsertDraftRefs(Vec<(crate::composer::codec::PillRef, String)>),
+    InsertDraftRefs(Vec<(viz_client::core::PillRef, String)>),
     /// Replace a byte range in the draft with an atomic [`rune::Mark::Pill`].
     InsertDraftPill {
         /// Start byte offset of the trigger token.

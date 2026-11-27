@@ -30,8 +30,7 @@ pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
     let sending_draft = m.selection.new_thread.as_ref().is_some_and(|d| d.sending);
     let reading_attachments = m
         .attachment_target()
-        .is_some_and(|target| m.connection.live.attachment_reads.contains(&target))
-        || m.composer.draft.has_pending_or_failed_attachments();
+        .is_some_and(|target| m.connection.live.attachment_reads.contains(&target));
     if sending_draft || reading_attachments {
         let tip = if sending_draft {
             "Opening session…"
@@ -240,7 +239,7 @@ impl PillPalette {
         let style = PillStyle::default()
             .bg(p.ink(ui::EntityKind::Neutral).rest)
             .fg(p.text);
-        match super::codec::PillRef::from_mark(mark).map(|mark| mark.target) {
+        match viz_client::core::PillRef::from_mark(mark).map(|mark| mark.target) {
             Some(PromptRef::File {
                 path,
                 directory: false,

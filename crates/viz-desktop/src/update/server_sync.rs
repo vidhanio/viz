@@ -10,7 +10,7 @@ use super::selection::{clear_selection, focus_draft, request_watch, select_threa
 use crate::{
     effects::{ATTACHMENT_TOTAL_BYTES, EditSync, Effect, LoadedAttachments, ServerEffect},
     model::{
-        AttachmentStatus, AttachmentTarget, DraftData, Model, PaneSwitch, Transcript,
+        AttachmentTarget, DraftData, Model, PaneSwitch, Transcript,
         submission::{PendingSubmission, SubmissionKey, SubmissionOutcome, SubmissionTarget},
         thread_title,
     },
@@ -539,7 +539,7 @@ pub(super) fn apply_attachments_loaded(
             if is_active {
                 effects.push(Effect::SyncEdit(EditSync::InsertDraftRefs(refs)));
             } else {
-                crate::composer::codec::append(draft, refs);
+                viz_client::core::codec::append(draft, refs);
             }
         }
     }
@@ -576,12 +576,6 @@ fn prepend_draft(draft: &mut DraftData, mut recovery: DraftData) {
         pill.range.end += offset;
         pill
     }));
-    recovery
-        .attachment_statuses
-        .resize(recovery.attachments.len(), AttachmentStatus::Ready);
-    recovery
-        .attachment_statuses
-        .append(&mut draft.attachment_statuses);
     if !draft.attachments.is_empty() {
         recovery.attachments.append(&mut draft.attachments);
     }

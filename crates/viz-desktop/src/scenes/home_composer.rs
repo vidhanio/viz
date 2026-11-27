@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    model::{AttachmentStatus, DraftAttachment, NewThread},
+    model::{DraftAttachment, NewThread},
     update::HOME_PROJECT_PICKER,
 };
 
@@ -169,7 +169,7 @@ pub(super) fn home_empty(s: &mut Desktop) {
 /// attachment rows.
 pub(super) fn composer_chips(s: &mut Desktop) {
     seed_workspace(&mut s.model);
-    s.model.composer.draft = crate::composer::codec::decode(&viz_client::protocol::Prompt {
+    s.model.composer.draft = viz_client::core::codec::decode(&viz_client::protocol::Prompt {
         text: "Inspect [@markdown.rs](ref:0) using [^Claude Opus 4.7 · High](ref:1) from [&Preserve final newline](ref:2) with [$rust-review](ref:3).".into(),
         refs: vec![
             viz_client::protocol::PromptRef::File { path: "src/export/markdown.rs".into(), directory: false },
@@ -184,19 +184,19 @@ pub(super) fn composer_chips(s: &mut Desktop) {
     });
     s.model.composer.draft.attachments = vec![
         DraftAttachment {
-            id: crate::composer::codec::RefId::new(),
+            id: viz_client::core::RefId::new(),
             name: "timeline-before.png".into(),
             mime: "image/png".into(),
             bytes: bytes::Bytes::from_static(SAMPLE_PNG),
         },
         DraftAttachment {
-            id: crate::composer::codec::RefId::new(),
+            id: viz_client::core::RefId::new(),
             name: "composer-mock.png".into(),
             mime: "image/png".into(),
             bytes: bytes::Bytes::from_static(SAMPLE_PNG),
         },
         DraftAttachment {
-            id: crate::composer::codec::RefId::new(),
+            id: viz_client::core::RefId::new(),
             name: "export-trace.log".into(),
             mime: "text/plain".into(),
             bytes: "line 1\nline 2\nexport ok\n"
@@ -205,7 +205,7 @@ pub(super) fn composer_chips(s: &mut Desktop) {
                 .into(),
         },
         DraftAttachment {
-            id: crate::composer::codec::RefId::new(),
+            id: viz_client::core::RefId::new(),
             name: "schema.json".into(),
             mime: "application/json".into(),
             bytes: "{\"version\":2,\"methods\":[]}\n"
@@ -220,14 +220,8 @@ pub(super) fn composer_chips(s: &mut Desktop) {
         .iter()
         .map(DraftAttachment::pill)
         .collect::<Vec<_>>();
-    crate::composer::codec::append(draft, refs);
+    viz_client::core::codec::append(draft, refs);
 
-    s.model.composer.draft.attachment_statuses = vec![
-        AttachmentStatus::Ready,
-        AttachmentStatus::Uploading(Some(68)),
-        AttachmentStatus::Ready,
-        AttachmentStatus::Ready,
-    ];
     s.model.composer.draft_focused = true;
     s.sync_widgets_from_model();
 }

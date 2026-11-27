@@ -5,18 +5,25 @@ use std::{
     ops::Range,
 };
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use viz_client::protocol::{Prompt, PromptRef};
-
-use crate::model::DraftData;
+use viz_protocol::{IdempotencyKey, Prompt, PromptRef};
 
 /// Stable identity for a reference throughout editor changes and draft merges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RefId(uuid::Uuid);
 
 impl RefId {
+    /// Generates a new random reference identity.
+    #[must_use]
     pub fn new() -> Self {
         Self(uuid::Uuid::new_v4())
+    }
+}
+
+impl Default for RefId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -26,7 +33,7 @@ impl std::fmt::Display for RefId {
     }
 }
 
-/// The mark carries its target through Rune's undo history.
+/// Typed pill metadata serialized into editor marks so undo preserves targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PillRef {
     id: RefId,
@@ -34,18 +41,30 @@ pub struct PillRef {
 }
 
 impl PillRef {
+    /// Creates a reference with a fresh stable identity.
+    #[must_use]
     pub fn new(target: PromptRef) -> Self {
         Self::with_id(RefId::new(), target)
     }
 
+    /// Creates a reference with an existing identity.
+    #[must_use]
     pub const fn with_id(id: RefId, target: PromptRef) -> Self {
         Self { id, target }
     }
 
+    /// Encodes the reference into an opaque editor mark string.
+    ///
+    /// # Panics
+    ///
+    /// Panics if serialization fails, which cannot happen for [`PromptRef`].
+    #[must_use]
     pub fn mark(&self) -> String {
         serde_json::to_string(self).expect("prompt references serialize to JSON")
     }
 
+    /// Decodes a previously encoded editor mark string.
+    #[must_use]
     pub fn from_mark(mark: &str) -> Option<Self> {
         serde_json::from_str(mark).ok()
     }
@@ -58,8 +77,72 @@ pub struct DraftPill {
     pub reference: PillRef,
 }
 
+/// Local unsent or fetched raw-byte attachment held in memory without base64
+/// encoding.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DraftAttachment {
+    pub id: RefId,
+    /// Display filename.
+    pub name: String,
+    /// MIME media type.
+    pub mime: String,
+    /// Raw unencoded file bytes.
+    pub bytes: Bytes,
+}
+
+impl DraftAttachment {
+    /// References a local attachment until its bytes have been staged.
+    #[must_use]
+    pub fn pill(&self) -> (PillRef, String) {
+        let target = PromptRef::Attachment {
+            id: self.id.to_string(),
+            name: self.name.clone(),
+            mime: self.mime.clone(),
+        };
+        (
+            PillRef::with_id(self.id, target),
+            self.name.replace(['\n', '\r'], " "),
+        )
+    }
+}
+
+impl std::fmt::Debug for DraftAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DraftAttachment")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Unsent composer text, atomic pills, and prepared attachments for one thread
+/// or draft.
+#[derive(Debug, Clone, Default)]
+pub struct DraftData {
+    /// Submission key and payload fingerprint retained after an uncertain
+    /// reply.
+    pub retry_submission: Option<(IdempotencyKey, [u8; 32])>,
+    /// Markdown prompt text (including pill label spans).
+    pub text: String,
+    /// Atomic inline chips and their stable reference identities.
+    pub pills: Vec<DraftPill>,
+    /// Prepared attachments queued for the next send.
+    pub attachments: Vec<DraftAttachment>,
+}
+
+impl DraftData {
+    /// Whether neither text nor attachments are present.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty()
+    }
+}
+
 /// Encodes the currently present marks in source order and assigns wire
 /// indices independently of the editor's stable identities.
+#[must_use]
 pub fn encode(draft: &DraftData) -> Prompt {
     let mut prompt = Prompt::default();
     let mut indices = HashMap::new();
@@ -116,6 +199,7 @@ fn restore_literal_labels(prompt: &mut Prompt, links: Vec<(Range<usize>, &str)>)
 }
 
 /// Reconstructs editor text and marks from any canonical prompt.
+#[must_use]
 pub fn decode(prompt: &Prompt) -> DraftData {
     let mut draft = DraftData::default();
     let mut references = HashMap::new();

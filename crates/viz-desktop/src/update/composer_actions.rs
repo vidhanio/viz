@@ -44,7 +44,7 @@ pub(super) fn send_input(
     }
     model.composer.draft_dirty = true;
     let mut submitted = mem::take(&mut model.composer.draft);
-    let prompt = crate::composer::codec::encode(&submitted);
+    let prompt = viz_client::core::codec::encode(&submitted);
     let environment = model.active_env_key().to_owned();
     let (target, request, fingerprint) = if let Some(thread) = &model.selection.new_thread {
         let params = LaunchThread {
@@ -129,7 +129,7 @@ fn submit_queued_edit(model: &mut Model, effects: &mut Vec<Effect>) {
     ) else {
         return;
     };
-    let prompt = crate::composer::codec::encode(&model.composer.draft);
+    let prompt = viz_client::core::codec::encode(&model.composer.draft);
     let text = edit.ordinary.text.clone();
     let pills = edit.ordinary.pills.clone();
     let draft = mem::replace(&mut model.composer.draft, edit.ordinary);
@@ -400,7 +400,7 @@ fn apply_completion_choice(
             effects.push(Effect::SyncEdit(EditSync::InsertDraftPill {
                 start,
                 end,
-                id: crate::composer::codec::PillRef::new(target).mark(),
+                id: viz_client::core::PillRef::new(target).mark(),
                 label,
                 trailing_space: needs_space,
             }));
@@ -516,7 +516,7 @@ pub(super) fn edit_queued(model: &mut Model, run: RunId, effects: &mut Vec<Effec
         .cache_mut()
         .queued_drafts
         .remove(&run)
-        .unwrap_or_else(|| crate::composer::codec::decode(&prompt));
+        .unwrap_or_else(|| viz_client::core::codec::decode(&prompt));
     let ordinary = mem::replace(&mut model.composer.draft, draft);
     model.composer.editing_queued =
         Some(crate::model::composer_state::QueuedEdit { run, ordinary });
@@ -533,7 +533,7 @@ pub(super) fn load_prompt(
     prompt: &viz_client::protocol::Prompt,
     effects: &mut Vec<Effect>,
 ) {
-    model.composer.draft = crate::composer::codec::decode(prompt);
+    model.composer.draft = viz_client::core::codec::decode(prompt);
     model.composer.draft_dirty |= model.composer.editing_queued.is_none();
     effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
         text: model.composer.draft.text.clone(),

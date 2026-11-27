@@ -3,115 +3,19 @@
 
 use std::ops::Range;
 
-use viz_client::protocol::{EntryId, FileSearchMatch, PromptRef, RunId, SearchHit, ThreadId};
-
-use crate::composer::codec::{DraftPill, PillRef, RefId};
-
-/// Local unsent or fetched raw-byte attachment held in memory without base64
-/// encoding.
-#[derive(Clone, PartialEq, Eq)]
-pub struct DraftAttachment {
-    pub id: RefId,
-    /// Display filename.
-    pub name: String,
-    /// MIME media type.
-    pub mime: String,
-    /// Raw unencoded file bytes.
-    pub bytes: bytes::Bytes,
-}
-
-impl DraftAttachment {
-    /// References a local attachment until its bytes have been staged.
-    pub fn pill(&self) -> (PillRef, String) {
-        let target = PromptRef::Attachment {
-            id: self.id.to_string(),
-            name: self.name.clone(),
-            mime: self.mime.clone(),
-        };
-        (
-            PillRef::with_id(self.id, target),
-            self.name.replace(['\n', '\r'], " "),
-        )
-    }
-}
-
-impl std::fmt::Debug for DraftAttachment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DraftAttachment")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("mime", &self.mime)
-            .field("bytes_len", &self.bytes.len())
-            .finish()
-    }
-}
+pub use viz_client::core::{AttachmentTarget, DraftAttachment, DraftData, DraftPill};
+use viz_client::protocol::{EntryId, FileSearchMatch, RunId, SearchHit, ThreadId};
 
 /// Maximum prompt characters before warning and disabling Send.
 pub const PROMPT_CHAR_LIMIT: usize = 200_000;
 /// Soft character threshold showing a non-blocking length caution badge.
 pub const PROMPT_WARN_LIMIT: usize = 160_000;
 
-/// Upload / decoding status of an attached composer file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttachmentStatus {
-    /// Ready to send.
-    Ready,
-    /// Upload or encoding progress (`0..=100`, `None` for indeterminate).
-    Uploading(Option<u8>),
-    /// Failed with a user-readable error message.
-    Error(String),
-}
-
-/// Unsent composer text, atomic pills, and prepared attachments for one thread
-/// or draft.
-#[derive(Debug, Clone, Default)]
-pub struct DraftData {
-    /// Submission key and payload fingerprint retained after an uncertain
-    /// reply.
-    pub retry_submission: Option<(viz_client::protocol::IdempotencyKey, [u8; 32])>,
-    /// Markdown prompt text (including pill label spans).
-    pub text: String,
-    /// Atomic inline chips and their stable reference identities.
-    pub pills: Vec<DraftPill>,
-    /// Prepared attachments queued for the next send.
-    pub attachments: Vec<DraftAttachment>,
-    /// Per-attachment transient status (defaults to `Ready` when shorter than
-    /// `attachments`).
-    pub attachment_statuses: Vec<AttachmentStatus>,
-}
-
-impl DraftData {
-    /// Whether neither text nor attachments are present.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty()
-    }
-
-    /// Status for attachment `index`, defaulting to
-    /// [`AttachmentStatus::Ready`].
-    #[must_use]
-    pub fn attachment_status(&self, index: usize) -> &AttachmentStatus {
-        self.attachment_statuses
-            .get(index)
-            .unwrap_or(&AttachmentStatus::Ready)
-    }
-
-    /// Whether any attachment is currently uploading or failed.
-    #[must_use]
-    pub fn has_pending_or_failed_attachments(&self) -> bool {
-        self.attachment_statuses
-            .iter()
-            .any(|status| !matches!(status, AttachmentStatus::Ready))
-    }
-}
-
 /// Editor content captured for a reducer transition.
 pub struct DraftSnapshot {
     pub text: String,
     pub pills: Vec<DraftPill>,
 }
-
-pub use viz_client::core::AttachmentTarget;
 
 /// Kind of inline composer completion trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

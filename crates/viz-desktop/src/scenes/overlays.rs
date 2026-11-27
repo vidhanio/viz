@@ -141,13 +141,13 @@ pub(super) fn attachments(s: &mut Desktop) {
         transcript(&["export-before.png", "notes.md"]);
     s.model.composer.draft.attachments = vec![
         DraftAttachment {
-            id: crate::composer::codec::RefId::new(),
+            id: viz_client::core::RefId::new(),
             name: "Screenshot 2026-11-18.png".into(),
             mime: "image/png".into(),
             bytes: bytes::Bytes::new(),
         },
         DraftAttachment {
-            id: crate::composer::codec::RefId::new(),
+            id: viz_client::core::RefId::new(),
             name: "export.log".into(),
             mime: "text/plain".into(),
             bytes: bytes::Bytes::from_static(b"line 1\nline 2\n"),
@@ -159,7 +159,7 @@ pub(super) fn attachments(s: &mut Desktop) {
         .iter()
         .map(DraftAttachment::pill)
         .collect::<Vec<_>>();
-    crate::composer::codec::append(draft, refs);
+    viz_client::core::codec::append(draft, refs);
 
     s.sync_widgets_from_model();
 }

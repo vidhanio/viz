@@ -209,9 +209,6 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         ComposerMsg::RemoveAttachment(index) => {
             if index < model.composer.draft.attachments.len() {
                 let file = model.composer.draft.attachments.remove(index);
-                if index < model.composer.draft.attachment_statuses.len() {
-                    model.composer.draft.attachment_statuses.remove(index);
-                }
                 if model.composer.lightbox == Some(index) {
                     model.composer.lightbox = None;
                 } else if let Some(open) = &mut model.composer.lightbox
@@ -222,7 +219,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
                 model.composer.draft_dirty |= model.composer.editing_queued.is_none();
                 let draft = &mut model.composer.draft;
                 let id = file.id.to_string();
-                crate::composer::codec::remove(
+                viz_client::core::codec::remove(
                     draft,
                     |target| matches!(target, PromptRef::Attachment { id: target_id, .. } if *target_id == id),
                 );

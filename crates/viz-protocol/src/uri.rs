@@ -8,6 +8,8 @@
 
 use std::{fmt, str::FromStr};
 
+use url::Url;
+
 use crate::{EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
 
 /// The scheme and authority separator every viz URI starts with.
@@ -55,91 +57,116 @@ impl VizUri {
     /// Parses a canonical URI, or `None` when `text` is not one.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        let rest = text.strip_prefix(SCHEME)?;
-        let (kind, rest) = rest.split_once('/')?;
+        let url = Url::parse(text).ok()?;
+        if url.scheme() != "viz"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
+            return None;
+        }
+        let kind = url.host_str()?;
+        let rest = url.path().strip_prefix('/')?;
+        let plain_id = (url.query().is_none() && url.fragment().is_none() && !rest.contains('/'))
+            .then_some(rest);
         Some(match kind {
-            "thread" => match rest.split_once('#') {
-                Some((thread, entry)) => Self::Thread {
-                    thread: thread.parse().ok()?,
-                    entry: Some(entry.parse().ok()?),
-                },
-                None => Self::Thread {
-                    thread: rest.parse().ok()?,
-                    entry: None,
-                },
-            },
-            "task" => Self::Task {
-                task: rest.parse().ok()?,
-            },
-            "entry" => Self::Entry {
-                entry: rest.parse().ok()?,
-            },
-            "run" => Self::Run {
-                run: rest.parse().ok()?,
-            },
-            "request" => Self::Request {
-                request: rest.parse().ok()?,
-            },
-            "project" => Self::Project {
-                project: rest.parse().ok()?,
-            },
-            "file" => {
-                let (path_part, frag) = match rest.split_once('#') {
-                    Some((path, frag)) => (path, Some(frag)),
-                    None => (rest, None),
-                };
-                if path_part.is_empty() {
+            "thread" => {
+                if url.query().is_some() || rest.contains('/') {
                     return None;
                 }
-                let mut decoded_segments = Vec::new();
-                for segment in path_part.split('/') {
-                    decoded_segments.push(decode(segment)?);
-                }
-                let path = decoded_segments.join("/");
-                if path.is_empty() {
-                    return None;
-                }
-                let lines = match frag {
-                    Some(frag) => Some(parse_line_fragment(frag)?),
+                let entry = match url.fragment() {
+                    Some(fragment) => Some(fragment.parse().ok()?),
                     None => None,
                 };
-                Self::File { path, lines }
+                Self::Thread {
+                    thread: rest.parse().ok()?,
+                    entry,
+                }
             }
+            "task" => Self::Task {
+                task: plain_id?.parse().ok()?,
+            },
+            "entry" => Self::Entry {
+                entry: plain_id?.parse().ok()?,
+            },
+            "run" => Self::Run {
+                run: plain_id?.parse().ok()?,
+            },
+            "request" => Self::Request {
+                request: plain_id?.parse().ok()?,
+            },
+            "project" => Self::Project {
+                project: plain_id?.parse().ok()?,
+            },
+            "file" => parse_file_uri(&url, rest)?,
             "attachment" => {
+                if url.query().is_some() || url.fragment().is_some() {
+                    return None;
+                }
                 let (thread, id) = rest.split_once('/')?;
                 Self::Attachment {
                     thread: thread.parse().ok()?,
                     id: decode(id)?,
                 }
             }
-            "model" => {
-                let (path, query) = match rest.split_once('?') {
-                    Some((path, query)) => (path, Some(query)),
-                    None => (rest, None),
-                };
-                let (harness, model) = path.split_once('/')?;
-                let thinking = match query {
-                    Some(query) => Some(decode(query.strip_prefix("thinking=")?)?),
-                    None => None,
-                };
-                let model = decode(model)?;
-                if model.is_empty() || harness.is_empty() {
-                    return None;
-                }
-                let harness = if harness == ANY_HARNESS {
-                    None
-                } else {
-                    Some(decode(harness)?)
-                };
-                Self::Model {
-                    harness,
-                    model,
-                    thinking,
-                }
-            }
+            "model" => parse_model_uri(&url, rest)?,
             _ => return None,
         })
     }
+}
+
+fn parse_file_uri(url: &Url, rest: &str) -> Option<VizUri> {
+    if url.query().is_some() || rest.is_empty() {
+        return None;
+    }
+    let mut decoded_segments = Vec::new();
+    for segment in rest.split('/') {
+        decoded_segments.push(decode(segment)?);
+    }
+    let path = decoded_segments.join("/");
+    if path.is_empty() {
+        return None;
+    }
+    let lines = match url.fragment() {
+        Some(frag) => Some(parse_line_fragment(frag)?),
+        None => None,
+    };
+    Some(VizUri::File { path, lines })
+}
+
+fn parse_model_uri(url: &Url, rest: &str) -> Option<VizUri> {
+    if url.fragment().is_some() {
+        return None;
+    }
+    let (harness, model) = rest.split_once('/')?;
+    let thinking = match url.query() {
+        Some(raw_query) => {
+            if !has_valid_escapes(raw_query) {
+                return None;
+            }
+            let mut pairs = url.query_pairs();
+            let (key, value) = pairs.next()?;
+            if key != "thinking" || pairs.next().is_some() {
+                return None;
+            }
+            Some(value.into_owned())
+        }
+        None => None,
+    };
+    let model = decode(model)?;
+    if model.is_empty() || harness.is_empty() {
+        return None;
+    }
+    let harness = if harness == ANY_HARNESS {
+        None
+    } else {
+        Some(decode(harness)?)
+    };
+    Some(VizUri::Model {
+        harness,
+        model,
+        thinking,
+    })
 }
 
 impl fmt::Display for VizUri {
@@ -332,14 +359,18 @@ fn encode(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
     )
 }
 
-/// Rejects malformed escapes, which the decoder otherwise preserves literally.
-fn decode(text: &str) -> Option<String> {
-    if text.split('%').skip(1).any(|part| {
+fn has_valid_escapes(text: &str) -> bool {
+    !text.split('%').skip(1).any(|part| {
         !part
             .as_bytes()
             .get(..2)
             .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    }) {
+    })
+}
+
+/// Rejects malformed escapes, which the decoder otherwise preserves literally.
+fn decode(text: &str) -> Option<String> {
+    if !has_valid_escapes(text) {
         return None;
     }
     percent_encoding::percent_decode_str(text)
