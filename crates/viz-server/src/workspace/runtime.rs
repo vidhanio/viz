@@ -31,6 +31,32 @@ use crate::{
 /// updates once the continuation has no live tools.
 const CONTINUATION_QUIET: Duration = Duration::from_secs(4);
 
+/// A busy continuation must return control even if its tools never finish.
+const CONTINUATION_TOOLS: Duration = Duration::from_secs(120);
+
+enum ContinuationEnd {
+    Quiet,
+    Cancelled,
+    ToolDeadline,
+    TransportLost,
+}
+
+impl ContinuationEnd {
+    fn stop(self) -> Result<Stop, Error> {
+        match self {
+            Self::Quiet => Ok(Stop::Finished),
+            Self::Cancelled => Ok(Stop::Cancelled),
+            Self::ToolDeadline => {
+                Err(viz_acp::Error::Timeout("autonomous continuation tools".to_owned()).into())
+            }
+            Self::TransportLost => Err(viz_acp::Error::Closed(
+                "transport lost during autonomous continuation".to_owned(),
+            )
+            .into()),
+        }
+    }
+}
+
 impl Workspace {
     /// Persist buffered autonomous output before claiming queued input. While
     /// a continuation is running, queued input takes priority once open tools
@@ -59,7 +85,8 @@ impl Workspace {
             .interpret(&turn, async {
                 let mut pending = pending;
                 let mut open_patches = HashSet::new();
-                loop {
+                let mut tool_deadline = None;
+                let end = 'continuation: loop {
                     let entries = transcript.apply(std::mem::take(&mut pending));
                     let patches = self
                         .publish(
@@ -78,46 +105,60 @@ impl Workspace {
                             open_patches.remove(&id);
                         }
                     }
-                    let deadline = Instant::now() + CONTINUATION_QUIET;
+                    let idle = !transcript.has_open_tools() && open_patches.is_empty();
+                    let deadline = if idle {
+                        tool_deadline = None;
+                        Instant::now() + CONTINUATION_QUIET
+                    } else {
+                        *tool_deadline.get_or_insert_with(|| Instant::now() + CONTINUATION_TOOLS)
+                    };
                     loop {
-                        let idle = !transcript.has_open_tools() && open_patches.is_empty();
-                        if !session.is_alive()
-                            || (idle
-                                && self.db.read(move |conn| runs::queued(conn, thread)).await?)
-                        {
-                            break;
+                        if cancel.is_cancelled() {
+                            break 'continuation ContinuationEnd::Cancelled;
+                        }
+                        if !session.is_alive() {
+                            break 'continuation ContinuationEnd::TransportLost;
+                        }
+                        if idle && self.db.read(move |conn| runs::queued(conn, thread)).await? {
+                            break 'continuation ContinuationEnd::Quiet;
                         }
                         tokio::select! {
                             biased;
-                            () = cancel.cancelled() => break,
-                            () = driver.queued.notified() => {},
+                            () = cancel.cancelled() => break 'continuation ContinuationEnd::Cancelled,
+                            () = sleep_until(deadline) => {
+                                break 'continuation if idle {
+                                    ContinuationEnd::Quiet
+                                } else {
+                                    ContinuationEnd::ToolDeadline
+                                };
+                            }
                             update = session.next_idle_update() => {
-                                if let Some(update) = update {
-                                    pending = vec![update];
-                                    pending.extend(session.idle_updates());
-                                    break;
-                                }
+                                let Some(update) = update else {
+                                    break 'continuation ContinuationEnd::TransportLost;
+                                };
+                                pending = vec![update];
+                                pending.extend(session.idle_updates());
                                 break;
                             }
-                            () = sleep_until(deadline), if idle => break,
+                            () = driver.queued.notified() => {},
                         }
                     }
-                    if pending.is_empty() {
-                        break;
-                    }
+                };
+                if !matches!(end, ContinuationEnd::Quiet) {
+                    session.disconnect().await;
                 }
                 self.publish(thread, run, session.id(), transcript.finish(), None, None)
                     .await?;
-                Ok::<_, Error>(TurnEnd {
+                Ok::<_, Error>(end.stop().map(|stop| TurnEnd {
                     answer: transcript.answer().to_owned(),
-                    stop: Stop::Finished,
+                    stop,
                     reason: None,
                     usage: None,
-                })
+                }))
             })
             .await;
         let result = match result {
-            Ok(end) => self.finish(thread, driver, &turn, Ok(end)).await,
+            Ok(end) => self.finish(thread, driver, &turn, end).await,
             Err(error) => Err(error),
         };
         if let Err(error) = &result {

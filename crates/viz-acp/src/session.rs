@@ -15,7 +15,8 @@ use state::{State, lock, update_sink};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    Client, ClientEvents, Error, HarnessConfig, ObservedUpdate, OpenSession, SessionSetup, bridge,
+    Client, ClientEvents, Error, HarnessConfig, Harnesses, ObservedUpdate, OpenSession,
+    SessionSetup, bridge,
     error::Result,
     mcp::McpEndpoint,
     schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio},
@@ -26,7 +27,7 @@ pub struct Session {
     agent: Client,
     state: Arc<Mutex<State>>,
     changes: Arc<watch::Sender<()>>,
-    idle: mpsc::UnboundedReceiver<ObservedUpdate>,
+    idle: mpsc::Receiver<ObservedUpdate>,
     id: String,
     config: HarnessConfig,
     restored: bool,
@@ -50,6 +51,7 @@ impl Session {
     /// # Errors
     /// Returns handshake or session request errors.
     pub async fn open(
+        harnesses: &Harnesses,
         config: &HarnessConfig,
         mut setup: SessionSetup,
         operation: OpenSession<'_>,
@@ -59,6 +61,7 @@ impl Session {
         let state = Arc::new(Mutex::new(State::default()));
         let changes = Arc::new(watch::channel(()).0);
         let agent = Client::start_with_endpoint(
+            harnesses,
             config,
             &setup.cwd,
             update_sink(&state, &changes),
@@ -74,7 +77,16 @@ impl Session {
         if !agent.capabilities().additional_directories {
             setup.additional_directories.clear();
         }
-        let opened = agent.open(&setup, operation).await?;
+        let opened = match agent
+            .with_deadline("opening session".to_owned(), agent.open(&setup, operation))
+            .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                agent.close().await;
+                return Err(error);
+            }
+        };
         let session_id = opened.id.0.to_string();
         let idle = lock(&state).bind(&session_id, opened.modes, opened.options);
         Ok(Self {
@@ -116,15 +128,26 @@ impl Session {
     /// then stops the harness.
     pub async fn close(self) {
         if self.agent.capabilities().close
-            && !self.agent.is_closed()
+            && self.is_alive()
             && let Ok(Err(error)) = tokio::time::timeout(
-                crate::process::EXIT_GRACE,
+                std::time::Duration::from_secs(2),
                 self.agent.close_session(&self.id),
             )
             .await
         {
             tracing::debug!(%error, session = %self.id, "closing an ACP session");
         }
+        self.agent.close().await;
+    }
+
+    /// Invalidates the session and stops the harness immediately.
+    pub async fn disconnect(&self) {
+        self.agent.close().await;
+    }
+
+    /// Waits for the harness transport to close.
+    pub async fn closed(&self) {
+        self.agent.closed().await;
     }
 
     /// Whether the session can take another turn.

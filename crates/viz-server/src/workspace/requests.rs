@@ -65,7 +65,7 @@ impl Workspace {
     /// The client services a thread's session uses: every request comes to
     /// this workspace, which applies the thread's access mode.
     pub(super) fn client_events(self: &Arc<Self>, thread: ThreadId) -> ClientEvents {
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(32);
         let workspace = Arc::downgrade(self);
         let closing = self.closing.clone();
         self.jobs.spawn(async move {
@@ -74,7 +74,7 @@ impl Workspace {
                 tokio::select! {
                     () = closing.cancelled() => break,
                     Some(()) = requests.next(), if !requests.is_empty() => {},
-                    request = receiver.recv() => {
+                    request = receiver.recv(), if requests.len() < 32 => {
                         let (Some(request), Some(workspace)) = (request, workspace.upgrade()) else {
                             break;
                         };

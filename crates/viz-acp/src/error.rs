@@ -44,8 +44,8 @@ pub enum Error {
     Selection(String),
     #[error("invalid value for option {0}")]
     InvalidOption(String),
-    #[error("probing ACP options timed out")]
-    ProbeTimeout,
+    #[error("ACP {0} timed out")]
+    Timeout(String),
     #[error("the turn was cancelled before it started")]
     Cancelled,
     /// A prompt failed after reaching the harness.

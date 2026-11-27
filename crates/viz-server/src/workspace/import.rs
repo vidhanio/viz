@@ -31,8 +31,13 @@ impl Workspace {
             .db
             .read(move |conn| ws.checkout_for(conn, project.as_deref()))
             .await?;
-        let Some((saved, next)) =
-            acp::saved_sessions(config, Path::new(&checkout.cwd), input.cursor).await?
+        let Some((saved, next)) = acp::saved_sessions(
+            &self.harness_processes,
+            config,
+            Path::new(&checkout.cwd),
+            input.cursor,
+        )
+        .await?
         else {
             return Ok(HarnessSessions {
                 supported: false,
@@ -83,10 +88,15 @@ impl Workspace {
             Ok(checkout) => checkout,
             Err(launched) => return Ok(launched),
         };
-        let mut turns =
-            acp::load_history(config, Path::new(&checkout.cwd), &input.session, "import")
-                .await?
-                .unwrap_or_default();
+        let mut turns = acp::load_history(
+            &self.harness_processes,
+            config,
+            Path::new(&checkout.cwd),
+            &input.session,
+            "import",
+        )
+        .await?
+        .unwrap_or_default();
         let mut extracted = Vec::new();
         for turn in &mut turns {
             extracted.extend(

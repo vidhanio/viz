@@ -121,7 +121,13 @@ impl Workspace {
             .db
             .read(move |conn| sessions::catalog(conn, &name_owned))
             .await?;
-        let checked = acp::refresh(config, self.default_cwd(), stored.as_ref()).await;
+        let checked = acp::refresh(
+            &self.harness_processes,
+            config,
+            self.default_cwd(),
+            stored.as_ref(),
+        )
+        .await;
         let name_owned = name.to_owned();
         self.db
             .write_tx(move |tx| {
@@ -184,8 +190,14 @@ impl Workspace {
             .db
             .read(move |conn| sessions::catalog(conn, &name_owned))
             .await?;
-        let (options, updated) =
-            acp::catalog(config, self.default_cwd(), stored.as_ref(), model).await?;
+        let (options, updated) = acp::catalog(
+            &self.harness_processes,
+            config,
+            self.default_cwd(),
+            stored.as_ref(),
+            model,
+        )
+        .await?;
         if let Some(updated) = updated {
             let name_owned = name.to_owned();
             self.db

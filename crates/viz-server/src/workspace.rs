@@ -102,6 +102,7 @@ pub(crate) struct Workspace {
     mcp: Mcp,
     closing: CancellationToken,
     jobs: TaskTracker,
+    harness_processes: Arc<viz_acp::Harnesses>,
 }
 
 /// A task's news for its parent thread.
@@ -177,6 +178,7 @@ impl Workspace {
             mcp,
             closing: CancellationToken::new(),
             jobs: TaskTracker::new(),
+            harness_processes: Arc::default(),
         }))
     }
 

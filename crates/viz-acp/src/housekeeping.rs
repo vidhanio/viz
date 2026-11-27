@@ -2,13 +2,15 @@
 //! process: delete or archive one, list them, or load one's history.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use crate::{
-    Client, ClientEvents, Error, HarnessConfig, ObservedUpdate, Output, SessionSetup, Transcript,
+    Error, HarnessConfig, Harnesses, ObservedUpdate, Output, SessionSetup, Transcript,
+    client::with_agent,
     error::Result,
     schema::{ContentBlock, ListSessionsRequest, SessionNotification, SessionUpdate},
 };
@@ -31,32 +33,38 @@ pub enum Housekeeping {
 /// # Errors
 /// When the harness fails to start, refuses the command, or times out.
 pub async fn housekeep(
+    harnesses: &Harnesses,
     config: &HarnessConfig,
     cwd: &Path,
     id: &str,
     command: Housekeeping,
 ) -> Result<bool> {
-    let run = async {
-        let agent =
-            Client::start(config, cwd, Arc::new(|_, _| {}), ClientEvents::default()).await?;
-        let capabilities = agent.capabilities();
-        match command {
-            Housekeeping::Delete if capabilities.delete => agent.delete_session(id).await.map(drop),
-            Housekeeping::Archive if capabilities.archive => {
-                agent.archive_session(id).await.map(drop)
-            }
-            Housekeeping::Unarchive if capabilities.archive => {
-                agent.unarchive_session(id).await.map(drop)
-            }
-            Housekeeping::Delete | Housekeeping::Archive | Housekeeping::Unarchive => {
-                return Ok(false);
-            }
-        }?;
-        Ok(true)
-    };
-    tokio::time::timeout(TIMEOUT, run)
-        .await
-        .map_err(|_| Error::Unavailable(format!("{} did not answer in time", config.command)))?
+    with_agent(
+        harnesses,
+        config,
+        cwd,
+        TIMEOUT,
+        Arc::new(|_, _, _| true),
+        async |agent| {
+            let capabilities = agent.capabilities();
+            match command {
+                Housekeeping::Delete if capabilities.delete => {
+                    agent.delete_session(id).await.map(drop)
+                }
+                Housekeeping::Archive if capabilities.archive => {
+                    agent.archive_session(id).await.map(drop)
+                }
+                Housekeeping::Unarchive if capabilities.archive => {
+                    agent.unarchive_session(id).await.map(drop)
+                }
+                Housekeeping::Delete | Housekeeping::Archive | Housekeeping::Unarchive => {
+                    return Ok(false);
+                }
+            }?;
+            Ok(true)
+        },
+    )
+    .await
 }
 
 /// A session the harness saved, as `session/list` reports it.
@@ -69,44 +77,58 @@ pub struct SavedSession {
     pub updated_at: Option<String>,
 }
 
-/// One page of the sessions the harness saved for `cwd`, and the cursor of
-/// the next. `None` when the harness cannot list sessions.
+/// Reads up to eight saved-session pages on one harness, returning the cursor
+/// for any remaining pages. `None` means the harness cannot list sessions.
 ///
 /// # Errors
 /// When the harness fails to start, refuses the request, or times out.
 pub async fn saved_sessions(
+    harnesses: &Harnesses,
     config: &HarnessConfig,
     cwd: &Path,
     cursor: Option<String>,
 ) -> Result<Option<(Vec<SavedSession>, Option<String>)>> {
-    let run = async {
-        let agent =
-            Client::start(config, cwd, Arc::new(|_, _| {}), ClientEvents::default()).await?;
-        if !agent.capabilities().list {
-            return Ok(None);
-        }
-        let response = agent
-            .list_sessions(
-                ListSessionsRequest::new()
-                    .cwd(cwd.to_owned())
-                    .cursor(cursor),
-            )
-            .await?;
-        let sessions = response
-            .sessions
-            .into_iter()
-            .map(|session| SavedSession {
-                id: session.session_id.0.to_string(),
-                cwd: session.cwd,
-                title: session.title,
-                updated_at: session.updated_at,
-            })
-            .collect();
-        Ok(Some((sessions, response.next_cursor)))
-    };
-    tokio::time::timeout(TIMEOUT, run)
-        .await
-        .map_err(|_| Error::Unavailable(format!("{} did not answer in time", config.command)))?
+    with_agent(
+        harnesses,
+        config,
+        cwd,
+        TIMEOUT,
+        Arc::new(|_, _, _| true),
+        async |agent| {
+            if !agent.capabilities().list {
+                return Ok(None);
+            }
+            let mut sessions = Vec::new();
+            let mut cursor = cursor;
+            let mut seen = HashSet::new();
+            for _ in 0..8 {
+                if !seen.insert(cursor.clone()) {
+                    return Err(Error::Unavailable(
+                        "ACP session list returned a repeated cursor".to_owned(),
+                    ));
+                }
+                let response = agent
+                    .list_sessions(
+                        ListSessionsRequest::new()
+                            .cwd(cwd.to_owned())
+                            .cursor(cursor),
+                    )
+                    .await?;
+                sessions.extend(response.sessions.into_iter().map(|session| SavedSession {
+                    id: session.session_id.0.to_string(),
+                    cwd: session.cwd,
+                    title: session.title,
+                    updated_at: session.updated_at,
+                }));
+                cursor = response.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            Ok(Some((sessions, cursor)))
+        },
+    )
+    .await
 }
 
 /// One turn of a loaded session: what the user said, and the agent's output
@@ -124,38 +146,45 @@ pub struct LoadedTurn {
 ///
 /// # Errors
 /// When the harness fails to start, refuses to load, or times out.
+///
+/// # Panics
+/// Panics if the replay buffer lock is poisoned.
 pub async fn load_history(
+    harnesses: &Harnesses,
     config: &HarnessConfig,
     cwd: &Path,
     id: &str,
     turn_key: &str,
 ) -> Result<Option<Vec<LoadedTurn>>> {
-    let (send, mut replayed) = tokio::sync::mpsc::unbounded_channel();
+    let replay = Arc::new(Mutex::new((0usize, Vec::new())));
+    let buffer = Arc::clone(&replay);
     let session = id.to_owned();
-    let sink = Arc::new(move |notification: SessionNotification, observed_at| {
-        if notification.session_id.0.as_ref() == session {
-            let _ = send.send(ObservedUpdate {
-                update: notification.update,
-                observed_at,
-            });
-        }
-    });
-    let run = async {
-        let agent = Client::start(config, cwd, sink, ClientEvents::default()).await?;
+    let sink = Arc::new(
+        move |notification: SessionNotification, observed_at, bytes| {
+            if notification.session_id.0.as_ref() == session {
+                let mut replay = buffer.lock().expect("ACP replay buffer poisoned");
+                replay.0 += bytes;
+                if replay.0 > 32 * 1024 * 1024 {
+                    return false;
+                }
+                replay.1.push(ObservedUpdate {
+                    update: notification.update,
+                    observed_at,
+                });
+            }
+            true
+        },
+    );
+    let loaded = with_agent(harnesses, config, cwd, TIMEOUT, sink, async |agent| {
         if !agent.capabilities().load {
-            return Ok::<_, Error>(None);
+            return Ok(false);
         }
         agent.load_session(id, &SessionSetup::new(cwd)).await?;
-        Ok(Some(()))
-    };
-    let loaded = tokio::time::timeout(TIMEOUT, run)
-        .await
-        .map_err(|_| Error::Unavailable(format!("{} did not answer in time", config.command)))??;
-    if loaded.is_none() {
-        return Ok(None);
-    }
-    let updates = std::iter::from_fn(|| replayed.try_recv().ok()).collect();
-    Ok(Some(fold_history(updates, turn_key)))
+        Ok(true)
+    })
+    .await?;
+    let updates = std::mem::take(&mut replay.lock().expect("ACP replay buffer poisoned").1);
+    Ok(loaded.then(|| fold_history(updates, turn_key)))
 }
 
 /// Splits a replay into turns at each user message after agent output.

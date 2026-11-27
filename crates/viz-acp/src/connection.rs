@@ -4,7 +4,7 @@
 //! typed schema and raw envelopes are used here. The 5.5 process launcher
 //! inherits the environment and has no working-directory setting. This
 //! transport starts the child with a scrubbed environment and explicit cwd,
-//! drains queued writes before EOF, and reaps the process after a grace period.
+//! signals the process group before reaping its leader.
 //! A synchronous response hook installs the prompt boundary before the next
 //! update can reach a session. Dropping a pending request sends the typed
 //! `$/cancel_request` notification; cancelling a turn sends `session/cancel`.
@@ -33,8 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     Error,
     error::Result,
-    interaction::Incoming,
-    process::EXIT_GRACE,
+    interaction::{Incoming, Job},
     schema::{AgentNotification, CancelRequestNotification, RequestId, SessionNotification},
 };
 
@@ -42,10 +41,10 @@ use crate::{
 /// harness (`32 MiB`).
 const MAX_ACP_LINE_BYTES: usize = viz_protocol::limits::MAX_WS_FRAME;
 /// Maximum concurrent harness-initiated requests served per ACP connection.
-const MAX_INCOMING_REQUESTS: usize = 32;
+pub const MAX_INCOMING_REQUESTS: usize = 32;
 
 /// Receives each session update on the reader before the following frame.
-pub type UpdateSink = Arc<dyn Fn(SessionNotification, i64) + Send + Sync>;
+pub type UpdateSink = Arc<dyn Fn(SessionNotification, i64, usize) -> bool + Send + Sync>;
 pub type ResponseHook = Box<dyn FnOnce() + Send>;
 
 struct Waiter {
@@ -55,35 +54,53 @@ struct Waiter {
 }
 
 pub struct Connection {
-    outgoing: mpsc::UnboundedSender<String>,
+    outgoing: mpsc::Sender<String>,
     pending: Mutex<HashMap<i64, Waiter>>,
     next_id: AtomicI64,
     pub closed: CancellationToken,
     reason: OnceLock<String>,
+    pub failed: CancellationToken,
     pub incoming: Arc<Incoming>,
     incoming_permits: Arc<Semaphore>,
 }
 
 impl Connection {
-    pub fn new(outgoing: mpsc::UnboundedSender<String>, incoming: Incoming) -> Self {
+    pub fn new(outgoing: mpsc::Sender<String>, incoming: Incoming) -> Self {
         Self {
             outgoing,
             pending: Mutex::default(),
             next_id: AtomicI64::new(1),
             closed: CancellationToken::new(),
             reason: OnceLock::new(),
+            failed: CancellationToken::new(),
             incoming: Arc::new(incoming),
             incoming_permits: Arc::new(Semaphore::new(MAX_INCOMING_REQUESTS)),
         }
     }
 
     fn send(&self, message: &RawJsonRpcMessage) -> Result<()> {
-        self.outgoing
-            .send(serde_json::to_string(message)?)
-            .map_err(|_| self.closed_error())
+        if self.closed.is_cancelled() || self.failed.is_cancelled() {
+            return Err(self.closed_error());
+        }
+        let line = serde_json::to_string(message)?;
+        if line.len() > MAX_ACP_LINE_BYTES {
+            self.fail("outgoing ACP frame exceeded maximum line length");
+            return Err(self.closed_error());
+        }
+        self.outgoing.try_send(line).map_err(|error| {
+            if matches!(error, mpsc::error::TrySendError::Full(_)) {
+                self.fail("outgoing ACP queue overflow");
+            }
+            self.closed_error()
+        })
     }
 
-    fn close(&self, reason: String) {
+    fn fail(&self, reason: &str) {
+        let _ = self.reason.set(reason.to_owned());
+        self.failed.cancel();
+    }
+
+    pub fn close(&self, reason: String) {
         let _ = self.reason.set(reason);
         self.closed.cancel();
         let waiters = std::mem::take(&mut *self.pending.lock().expect("ACP pending lock poisoned"));
@@ -183,33 +200,32 @@ pub async fn read(
     stdout: ChildStdout,
     connection: Arc<Connection>,
     updates: UpdateSink,
-    shutdown: CancellationToken,
-) {
+    jobs: mpsc::Sender<(Job, tokio::sync::OwnedSemaphorePermit)>,
+) -> String {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
-    let drain = async {
-        while let Some(line) = read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES).await? {
-            if !line.trim().is_empty() {
-                dispatch(&connection, &updates, &line);
+    loop {
+        match read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES).await {
+            Ok(Some(line)) => {
+                if !line.trim().is_empty() {
+                    dispatch(&connection, &updates, &jobs, &line);
+                    if connection.failed.is_cancelled() {
+                        return connection.reason();
+                    }
+                }
             }
+            Ok(None) => return "the harness closed its output".to_owned(),
+            Err(error) => return format!("reading from the harness: {error}"),
         }
-        Ok::<(), std::io::Error>(())
-    };
-    tokio::pin!(drain);
-    let result = tokio::select! {
-        result = &mut drain => Some(result),
-        () = shutdown.cancelled() => tokio::time::timeout(EXIT_GRACE, &mut drain).await.ok(),
-    };
-    connection.close(match result {
-        Some(Err(error)) => format!("reading from the harness: {error}"),
-        Some(Ok(())) => "the harness closed its output".to_owned(),
-        None => "the harness did not close its output".to_owned(),
-    });
-    connection.incoming.host.shutdown();
-    shutdown.cancel();
+    }
 }
 
-fn dispatch(connection: &Arc<Connection>, updates: &UpdateSink, line: &str) {
+fn dispatch(
+    connection: &Connection,
+    updates: &UpdateSink,
+    jobs: &mpsc::Sender<(Job, tokio::sync::OwnedSemaphorePermit)>,
+    line: &str,
+) {
     match serde_json::from_str::<RawJsonRpcMessage>(line) {
         Ok(RawJsonRpcMessage::Notification(notification)) => {
             let params = notification
@@ -231,14 +247,16 @@ fn dispatch(connection: &Arc<Connection>, updates: &UpdateSink, line: &str) {
                                 .unwrap_or_default();
                             let observed_at =
                                 i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
-                            updates(update, observed_at);
+                            if !updates(update, observed_at, line.len()) {
+                                connection.fail("ACP session update buffer overflow");
+                            }
                         }
                     }
                     Err(error) => tracing::warn!(%error, "invalid ACP notification"),
                 }
             }
         }
-        Ok(RawJsonRpcMessage::Request(request)) => dispatch_request(connection, request),
+        Ok(RawJsonRpcMessage::Request(request)) => dispatch_request(connection, jobs, request),
         Ok(RawJsonRpcMessage::Response(response)) => {
             let (id, result) = match response {
                 RawJsonRpcResponse::Result { id, result } => (id, Ok(result)),
@@ -263,7 +281,11 @@ fn dispatch(connection: &Arc<Connection>, updates: &UpdateSink, line: &str) {
     }
 }
 
-fn dispatch_request(connection: &Arc<Connection>, request: RawJsonRpcRequest) {
+fn dispatch_request(
+    connection: &Connection,
+    jobs: &mpsc::Sender<(Job, tokio::sync::OwnedSemaphorePermit)>,
+    request: RawJsonRpcRequest,
+) {
     let Ok(permit) = Arc::clone(&connection.incoming_permits).try_acquire_owned() else {
         tracing::warn!(
             method = %request.method,
@@ -277,13 +299,17 @@ fn dispatch_request(connection: &Arc<Connection>, request: RawJsonRpcRequest) {
         let _ = connection.send(&reply);
         return;
     };
-    let connection = Arc::clone(connection);
     let job = connection.incoming.prepare(request);
-    tokio::spawn(async move {
-        let _permit = permit;
-        let reply = job.answer(&connection.closed).await;
-        let _ = connection.send(&reply);
-    });
+    if jobs.try_send((job, permit)).is_err() {
+        connection.fail("ACP incoming job queue unavailable");
+    }
+}
+
+impl Connection {
+    pub async fn answer(&self, (job, _permit): (Job, tokio::sync::OwnedSemaphorePermit)) {
+        let reply = job.answer(&self.closed).await;
+        let _ = self.send(&reply);
+    }
 }
 
 async fn read_bounded_line(
@@ -329,32 +355,13 @@ async fn read_bounded_line(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "ACP frame is not UTF-8"))
 }
 
-pub async fn write(
-    mut stdin: ChildStdin,
-    mut lines: mpsc::UnboundedReceiver<String>,
-    connection: Arc<Connection>,
-    shutdown: CancellationToken,
-) {
-    let result = async {
-        loop {
-            let line = tokio::select! {
-                line = lines.recv() => line,
-                () = shutdown.cancelled() => None,
-            };
-            let Some(line) = line else { break };
-            write_line(&mut stdin, &line).await?;
+pub async fn write(mut stdin: ChildStdin, mut lines: mpsc::Receiver<String>) -> String {
+    while let Some(line) = lines.recv().await {
+        if let Err(error) = write_line(&mut stdin, &line).await {
+            return format!("writing to the harness: {error}");
         }
-        lines.close();
-        while let Ok(line) = lines.try_recv() {
-            write_line(&mut stdin, &line).await?;
-        }
-        Ok::<(), std::io::Error>(())
     }
-    .await;
-    if let Err(error) = result {
-        connection.close(format!("writing to the harness: {error}"));
-        shutdown.cancel();
-    }
+    "the harness input queue closed".to_owned()
 }
 
 async fn write_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {

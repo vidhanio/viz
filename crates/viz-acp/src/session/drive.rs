@@ -6,7 +6,10 @@ use tokio::{sync::mpsc, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{ContextUsage, RunId, TurnTokens, TurnUsage, UsageCost};
 
-use super::{Session, SessionSnapshot, state::lock};
+use super::{
+    Session, SessionSnapshot,
+    state::{UPDATE_CAPACITY, lock},
+};
 use crate::{
     Body, Client, Error, LiveTurn, ObservedUpdate, Output, Receipts, StoredAttachment, ToolCall,
     Transcript,
@@ -107,6 +110,10 @@ impl Session {
         Ok(outcome)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the turn owns its ordered update and response handling"
+    )]
     async fn drive_turn<F, Fut, E>(
         &mut self,
         input: Prompt<'_>,
@@ -121,7 +128,7 @@ impl Session {
         self.prompted = true;
         let receipts = Arc::new(Receipts::default());
         let mut transcript = Transcript::new(input.turn, Arc::clone(&receipts));
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(UPDATE_CAPACITY);
         let mut pending = self.begin_prompt(sender);
         let tools = self
             .mcp
@@ -155,7 +162,11 @@ impl Session {
                 () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
                 Some(update) = receiver.recv() => {
                     pending.push(update);
-                    Signal::Update
+                    if pending.len() >= UPDATE_CAPACITY {
+                        Signal::BatchReady
+                    } else {
+                        Signal::Update
+                    }
                 }
             };
             match turn.advance(signal, Instant::now()) {
@@ -297,10 +308,7 @@ impl Session {
         }
     }
 
-    fn begin_prompt(
-        &mut self,
-        sender: mpsc::UnboundedSender<ObservedUpdate>,
-    ) -> Vec<ObservedUpdate> {
+    fn begin_prompt(&mut self, sender: mpsc::Sender<ObservedUpdate>) -> Vec<ObservedUpdate> {
         let mut state = lock(&self.state);
         state.turn = Some(sender);
         state.turn_usage = None;
@@ -323,10 +331,7 @@ impl Drop for ActivePrompt<'_> {
     }
 }
 
-fn drain_updates(
-    receiver: &mut mpsc::UnboundedReceiver<ObservedUpdate>,
-    pending: &mut Vec<ObservedUpdate>,
-) {
+fn drain_updates(receiver: &mut mpsc::Receiver<ObservedUpdate>, pending: &mut Vec<ObservedUpdate>) {
     let queued = receiver.len();
     pending.extend(std::iter::from_fn(|| receiver.try_recv().ok()).take(queued));
 }

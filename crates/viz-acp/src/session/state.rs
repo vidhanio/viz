@@ -48,6 +48,10 @@ pub struct SessionSnapshot {
     pub opened: Desired,
 }
 
+/// Queues stay bounded while the reader continues routing replies.
+pub(super) const UPDATE_CAPACITY: usize = 256;
+const OPENING_BYTES: usize = 32 * 1024 * 1024;
+
 /// Session state the reader task updates as notifications arrive.
 #[derive(Default)]
 pub(super) struct State {
@@ -55,6 +59,7 @@ pub(super) struct State {
     /// is known.
     session_id: Option<String>,
     opening: HashMap<String, Vec<SessionUpdate>>,
+    opening_bytes: usize,
     pub(super) options: Vec<ConfigOption>,
     plans: HashMap<PlanId, PlanUpdateContent>,
     subagents: BTreeMap<String, SubagentUpdate>,
@@ -69,9 +74,9 @@ pub(super) struct State {
     pub(super) title: Option<String>,
     /// Session-level state changed since the running turn last published.
     pub(super) dirty: bool,
-    pub(super) turn: Option<mpsc::UnboundedSender<ObservedUpdate>>,
+    pub(super) turn: Option<mpsc::Sender<ObservedUpdate>>,
     /// Installed after opening so session/load replay is discarded.
-    idle: Option<mpsc::UnboundedSender<ObservedUpdate>>,
+    idle: Option<mpsc::Sender<ObservedUpdate>>,
 }
 
 impl State {
@@ -80,15 +85,16 @@ impl State {
         session_id: &str,
         modes: Option<SessionModeState>,
         options: Option<Vec<SessionConfigOption>>,
-    ) -> mpsc::UnboundedReceiver<ObservedUpdate> {
+    ) -> mpsc::Receiver<ObservedUpdate> {
         self.session_id = Some(session_id.to_owned());
+        self.opening_bytes = 0;
         let mut opening = mem::take(&mut self.opening);
         if let Some(updates) = opening.remove(session_id) {
             for update in updates {
                 let _ = self.apply_report(update);
             }
         }
-        let (sender, idle) = mpsc::unbounded_channel();
+        let (sender, idle) = mpsc::channel(UPDATE_CAPACITY);
         self.idle = Some(sender);
         if let Some(mut modes) = modes {
             if let Some(current_id) = self.mode_update.take() {
@@ -136,7 +142,10 @@ impl Session {
     }
 
     pub fn idle_updates(&mut self) -> Vec<ObservedUpdate> {
-        std::iter::from_fn(|| self.idle.try_recv().ok()).collect()
+        let queued = self.idle.len();
+        std::iter::from_fn(|| self.idle.try_recv().ok())
+            .take(queued)
+            .collect()
     }
 
     pub async fn next_idle_update(&mut self) -> Option<ObservedUpdate> {
@@ -161,56 +170,67 @@ pub(super) fn update_sink(
 ) -> UpdateSink {
     let state = Arc::clone(state);
     let changes = Arc::clone(changes);
-    Arc::new(move |notification: SessionNotification, observed_at: i64| {
-        let mut state = lock(&state);
-        match &state.session_id {
-            Some(id) if id.as_str() != notification.session_id.0.as_ref() => return,
-            None => {
-                if is_report(&notification.update) {
-                    state
-                        .opening
-                        .entry(notification.session_id.0.to_string())
-                        .or_default()
-                        .push(notification.update);
+    Arc::new(
+        move |notification: SessionNotification, observed_at: i64, frame_bytes| {
+            let mut state = lock(&state);
+            match &state.session_id {
+                Some(id) if id.as_str() != notification.session_id.0.as_ref() => return true,
+                None => {
+                    if is_report(&notification.update) {
+                        state.opening_bytes += frame_bytes;
+                        if state.opening_bytes > OPENING_BYTES {
+                            return false;
+                        }
+                        state
+                            .opening
+                            .entry(notification.session_id.0.to_string())
+                            .or_default()
+                            .push(notification.update);
+                    }
+                    return true;
                 }
-                return;
+                Some(_) => {}
             }
-            Some(_) => {}
-        }
-        let report = is_report(&notification.update);
-        let content = matches!(
-            notification.update,
-            SessionUpdate::AgentMessageChunk(_)
-                | SessionUpdate::AgentThoughtChunk(_)
-                | SessionUpdate::ToolCall(_)
-                | SessionUpdate::ToolCallUpdate(_)
-                | SessionUpdate::Plan(_)
-                | SessionUpdate::PlanUpdate(_)
-                | SessionUpdate::CompactionUpdate(_)
-                | SessionUpdate::CompactionSummaryChunk(_)
-                | SessionUpdate::UsageUpdate(_)
-        );
-        if report {
-            state.dirty |= state.apply_report(notification.update.clone());
-        }
-        let mut signal = state.dirty && report;
-        if content {
-            let update = ObservedUpdate {
-                update: notification.update,
-                observed_at,
-            };
-            if let Some(turn) = &state.turn {
-                let _ = turn.send(update);
-            } else if let Some(idle) = &state.idle {
-                let _ = idle.send(update);
-                signal = true;
+            let report = is_report(&notification.update);
+            let content = matches!(
+                notification.update,
+                SessionUpdate::AgentMessageChunk(_)
+                    | SessionUpdate::AgentThoughtChunk(_)
+                    | SessionUpdate::ToolCall(_)
+                    | SessionUpdate::ToolCallUpdate(_)
+                    | SessionUpdate::Plan(_)
+                    | SessionUpdate::PlanUpdate(_)
+                    | SessionUpdate::CompactionUpdate(_)
+                    | SessionUpdate::CompactionSummaryChunk(_)
+                    | SessionUpdate::UsageUpdate(_)
+            );
+            if report {
+                state.dirty |= state.apply_report(notification.update.clone());
             }
-        }
-        drop(state);
-        if signal {
-            changes.send_replace(());
-        }
-    })
+            let mut signal = state.dirty && report;
+            if content {
+                let update = ObservedUpdate {
+                    update: notification.update,
+                    observed_at,
+                };
+                if let Some(turn) = &state.turn {
+                    if turn.try_send(update).is_err() {
+                        return false;
+                    }
+                } else if let Some(idle) = &state.idle {
+                    if idle.try_send(update).is_err() {
+                        return false;
+                    }
+                    signal = true;
+                }
+            }
+            drop(state);
+            if signal {
+                changes.send_replace(());
+            }
+            true
+        },
+    )
 }
 
 const fn is_report(update: &SessionUpdate) -> bool {

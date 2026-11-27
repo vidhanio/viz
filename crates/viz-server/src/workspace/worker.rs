@@ -297,6 +297,7 @@ impl Workspace {
             self.closing.cancel();
             self.jobs.close();
         }
+        self.harness_processes.shutdown().await;
         self.jobs.wait().await;
         self.workers
             .0
@@ -405,6 +406,7 @@ impl Workspace {
                 () = sleep_until(idle_at), if restorable => worker.slot.close().await,
             }
         }
+        worker.slot.close().await;
     }
 
     async fn handle_request(
@@ -438,7 +440,7 @@ impl Workspace {
                 if !reply.is_closed() {
                     let result = self.apply_checkout(thread, &before, &after).await;
                     if result.is_ok() {
-                        slot.clear();
+                        slot.close().await;
                         driver.wake(true);
                     }
                     let _ = reply.send(result);
@@ -457,6 +459,9 @@ impl Workspace {
     ) -> Result<bool, Error> {
         if let Some(session) = slot.current.as_mut() {
             self.continue_idle(thread, driver, session).await?;
+            if !session.is_alive() {
+                slot.close().await;
+            }
         }
         let root = self.turn_root(thread).await?;
         let driver_for_write = Arc::clone(driver);

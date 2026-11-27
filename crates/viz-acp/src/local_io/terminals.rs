@@ -2,14 +2,11 @@
 
 use std::{
     collections::VecDeque,
-    io,
     os::unix::process::ExitStatusExt as _,
-    process::ExitStatus,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     process::Child,
@@ -17,7 +14,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::schema::{SessionId, TerminalExitStatus, TerminalId, TerminalOutputResponse};
+use crate::{
+    process::ProcessGroup,
+    schema::{SessionId, TerminalExitStatus, TerminalId, TerminalOutputResponse},
+};
 
 const TERMINAL_HISTORY: usize = 16;
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
@@ -95,7 +95,7 @@ async fn capture(reader: Option<impl AsyncRead + Unpin>, output: &Mutex<Output>)
 
 pub(super) async fn run_terminal(
     mut child: Child,
-    mut pgid: Option<u32>,
+    mut group: ProcessGroup,
     output: Arc<Mutex<Output>>,
     status: watch::Sender<Option<TerminalExitStatus>>,
     cancel: CancellationToken,
@@ -107,17 +107,21 @@ pub(super) async fn run_terminal(
         tokio::join!(capture(stdout, &output), capture(stderr, &output));
     };
     tokio::pin!(streams);
+    let stop = async {
+        tokio::select! {
+            _ = group.wait_for_exit() => {},
+            () = cancel.cancelled() => {},
+        }
+        group.kill();
+        child.wait().await
+    };
+    tokio::pin!(stop);
     let exited = tokio::select! {
-        result = wait_child(&mut child, &mut pgid, cancel.clone()) => {
-            kill_group(pgid);
+        result = &mut stop => {
             let _ = tokio::time::timeout(DRAIN_GRACE, &mut streams).await;
             result
         }
-        () = &mut streams => {
-            let result = wait_child(&mut child, &mut pgid, cancel).await;
-            kill_group(pgid);
-            result
-        }
+        () = &mut streams => stop.await,
     };
     if let Ok(exited) = exited {
         let code = exited.code().and_then(|code| u32::try_from(code).ok());
@@ -125,29 +129,5 @@ pub(super) async fn run_terminal(
         let exit = TerminalExitStatus::new().exit_code(code).signal(signal);
         completion.publish(terminal_snapshot(&output, Some(exit.clone())));
         status.send_replace(Some(exit));
-    }
-}
-
-async fn wait_child(
-    child: &mut Child,
-    pgid: &mut Option<u32>,
-    cancel: CancellationToken,
-) -> io::Result<ExitStatus> {
-    tokio::select! {
-        status = child.wait() => status,
-        () = cancel.cancelled() => {
-            kill_group(pgid.take());
-            let _ = child.start_kill();
-            child.wait().await
-        },
-    }
-}
-
-pub fn kill_group(pgid: Option<u32>) {
-    if let Some(pid) = pgid
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(Pid::from_raw)
-    {
-        let _ = kill_process_group(pid, Signal::KILL);
     }
 }

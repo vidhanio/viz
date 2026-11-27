@@ -34,7 +34,7 @@ use crate::{
 #[derive(Debug, Default, Clone)]
 pub struct ClientEvents {
     pub terminals: TerminalAccess,
-    pub requests: Option<mpsc::UnboundedSender<ClientRequest>>,
+    pub requests: Option<mpsc::Sender<ClientRequest>>,
 }
 
 /// A request from the harness with a typed, single-use response channel.
@@ -109,7 +109,7 @@ impl Incoming {
                     method,
                     work: Err(Error::invalid_request()),
                     cancel,
-                    registered: false,
+                    _guard: None,
                 };
             }
             pending.insert(
@@ -120,14 +120,17 @@ impl Incoming {
                 },
             );
         }
-        let registered = work.is_ok();
+        let guard = work.is_ok().then(|| Registration {
+            incoming: Arc::clone(self),
+            id: request.id.clone(),
+        });
         Job {
             incoming: Arc::clone(self),
             id: request.id,
             method,
             work,
             cancel,
-            registered,
+            _guard: guard,
         }
     }
 
@@ -167,7 +170,7 @@ pub struct Job {
     method: Arc<str>,
     work: Result<Work, Error>,
     cancel: CancellationToken,
-    registered: bool,
+    _guard: Option<Registration>,
 }
 
 impl Job {
@@ -181,14 +184,22 @@ impl Job {
             },
             Err(error) => Err(error),
         };
-        if self.registered {
-            self.incoming
-                .pending
-                .lock()
-                .expect("ACP incoming lock poisoned")
-                .remove(&self.id);
-        }
         RawJsonRpcMessage::response(self.id, result)
+    }
+}
+
+struct Registration {
+    incoming: Arc<Incoming>,
+    id: RawJsonRpcId,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.incoming
+            .pending
+            .lock()
+            .expect("ACP incoming lock poisoned")
+            .remove(&self.id);
     }
 }
 
@@ -305,7 +316,7 @@ async fn ask(
 ) -> Option<RequestAnswer> {
     let sender = events.requests.as_ref()?;
     let (reply, answer) = oneshot::channel();
-    sender.send(request(reply)).ok()?;
+    sender.try_send(request(reply)).ok()?;
     answer.await.ok()
 }
 

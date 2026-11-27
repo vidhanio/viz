@@ -82,7 +82,7 @@ pub fn availability(error: &Error) -> Option<HarnessStatus> {
         }
         Error::Turn(failure) => failure.clone(),
         Error::Protocol { source, .. } => protocol_failure(source, ""),
-        Error::Spawn { .. } | Error::Closed(_) | Error::ProbeTimeout | Error::Version(_) => {
+        Error::Spawn { .. } | Error::Closed(_) | Error::Timeout(_) | Error::Version(_) => {
             return Some(HarnessStatus::Failed {
                 message: error.to_string(),
             });

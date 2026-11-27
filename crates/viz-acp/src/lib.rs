@@ -100,7 +100,7 @@ pub use local_io::TerminalAccess;
 pub use mcp::Mcp;
 pub use options::{Catalog, Desired, Selection};
 pub use probe::{catalog, refresh};
-pub use process::drain_processes;
+pub use process::Harnesses;
 pub use prompt::{StoredAttachment, build_prompt};
 pub use receipts::Receipts;
 pub use session::{Outcome, Prompt, Session, SessionSnapshot, stop_reason_name};

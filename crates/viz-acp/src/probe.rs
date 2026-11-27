@@ -8,7 +8,7 @@ use viz_protocol::{ConfigOption, OptionValue};
 
 use super::options::{Catalog, Desired, model_option, normalize, valid_value, with_legacy_modes};
 use crate::{
-    Client, ClientEvents, Error, HarnessConfig, SessionSetup, error::Result,
+    Client, Error, HarnessConfig, Harnesses, SessionSetup, client::with_agent, error::Result,
     lifecycle::method_missing,
 };
 
@@ -25,6 +25,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// When `model` is not offered, or probing fails or times out.
 pub async fn catalog(
+    harnesses: &Harnesses,
     config: &HarnessConfig,
     cwd: &Path,
     stored: Option<&Catalog>,
@@ -33,7 +34,7 @@ pub async fn catalog(
     let mut catalog = stored.cloned();
     let mut changed = false;
     if catalog.is_none() {
-        changed |= probe(config, cwd, None, &mut catalog).await?;
+        changed |= probe(harnesses, config, cwd, None, &mut catalog).await?;
     }
     let Some(current) = &catalog else {
         return Ok((Vec::new(), None));
@@ -42,7 +43,7 @@ pub async fn catalog(
     let offered = requested.filter(|requested| current.offers(requested));
     match offered {
         Some(requested) if !current.has_profile(requested) => {
-            match probe(config, cwd, Some(requested), &mut catalog).await {
+            match probe(harnesses, config, cwd, Some(requested), &mut catalog).await {
                 Ok(probed) => changed |= probed,
                 Err(error) if changed => {
                     tracing::warn!(model = requested, %error, "ACP model probe failed");
@@ -64,12 +65,13 @@ pub async fn catalog(
 /// # Errors
 /// When the harness fails to start, open a session, or answer in time.
 pub async fn refresh(
+    harnesses: &Harnesses,
     config: &HarnessConfig,
     cwd: &Path,
     stored: Option<&Catalog>,
 ) -> Result<Catalog> {
     let mut catalog = stored.cloned();
-    probe(config, cwd, None, &mut catalog).await?;
+    probe(harnesses, config, cwd, None, &mut catalog).await?;
     catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))
 }
 
@@ -79,19 +81,20 @@ pub async fn refresh(
 /// a prompt-free session after selecting `model`, then deletes it. Returns
 /// whether `catalog` changed.
 async fn probe(
+    harnesses: &Harnesses,
     config: &HarnessConfig,
     cwd: &Path,
     model: Option<&str>,
     catalog: &mut Option<Catalog>,
 ) -> Result<bool> {
-    let probing = async {
-        let (send, reported) = tokio::sync::watch::channel(None);
-        let sink = Arc::new(move |notification: SessionNotification, _| {
-            if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
-                send.send_replace(Some(update.config_options));
-            }
-        });
-        let agent = Client::start(config, cwd, sink, ClientEvents::default()).await?;
+    let (send, reported) = tokio::sync::watch::channel(None);
+    let sink = Arc::new(move |notification: SessionNotification, _, _| {
+        if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
+            send.send_replace(Some(update.config_options));
+        }
+        true
+    });
+    with_agent(harnesses, config, cwd, PROBE_TIMEOUT, sink, async |agent| {
         if model.is_none()
             && let Some(options) = agent.session_options(cwd).await?
         {
@@ -110,7 +113,7 @@ async fn probe(
             normalize,
         );
         let options = with_legacy_modes(options, response.modes.as_ref());
-        let result = select_model(&agent, &session, options, model, catalog).await;
+        let result = select_model(agent, &session, options, model, catalog).await;
         if agent.capabilities().delete
             && let Err(error) = agent.delete_session(&session).await
             && !method_missing(&error)
@@ -118,10 +121,8 @@ async fn probe(
             tracing::warn!("ACP {} catalog cleanup: {error:#}", agent.label());
         }
         result
-    };
-    tokio::time::timeout(PROBE_TIMEOUT, probing)
-        .await
-        .map_err(|_| Error::ProbeTimeout)?
+    })
+    .await
 }
 
 /// Merges the probe session's `options` into `catalog`, then those after

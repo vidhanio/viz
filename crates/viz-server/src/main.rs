@@ -152,6 +152,5 @@ async fn run(config: Config, activation: Option<std::os::unix::net::UnixListener
     workspace.shutdown().await;
     mcp.stop();
     drop(tools);
-    acp::drain_processes().await;
     result
 }

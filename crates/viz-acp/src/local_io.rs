@@ -11,16 +11,15 @@ use std::{
 
 use agent_client_protocol::{Error, JsonRpcResponse as _};
 use serde_json::Value;
-pub use terminals::kill_group;
 use tokio::{process::Command, sync::watch};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 use self::terminals::{
     Completion, Output, Terminal, TerminalHistory, run_terminal, terminal_snapshot,
 };
 use crate::{
-    process::{PROCESSES, runtime_env},
+    process::{ProcessGroup, runtime_env},
     schema::{
         AgentRequest, CreateTerminalRequest, CreateTerminalResponse, KillTerminalResponse,
         ReleaseTerminalResponse, SessionId, TerminalId, TerminalOutputResponse,
@@ -48,6 +47,7 @@ pub struct Host {
     terminals: Mutex<HashMap<TerminalId, Terminal>>,
     history: Arc<TerminalHistory>,
     shutdown: CancellationToken,
+    processes: TaskTracker,
 }
 
 impl Host {
@@ -75,6 +75,7 @@ impl Host {
             root,
             terminals: Mutex::default(),
             shutdown: CancellationToken::new(),
+            processes: TaskTracker::new(),
             history: Arc::new(TerminalHistory {
                 recent: Mutex::default(),
             }),
@@ -155,7 +156,7 @@ impl Host {
             .kill_on_drop(true)
             .spawn()
             .map_err(Error::into_internal_error)?;
-        let pgid = child.id();
+        let group = ProcessGroup::new(&child);
         let limit = request.output_byte_limit.unwrap_or(OUTPUT_DEFAULT);
         let limit = usize::try_from(limit)
             .unwrap_or(OUTPUT_LIMIT)
@@ -179,9 +180,9 @@ impl Host {
             .lock()
             .expect("ACP terminals lock poisoned")
             .insert(id.clone(), terminal);
-        PROCESSES.spawn(run_terminal(
+        self.processes.spawn(run_terminal(
             child,
-            pgid,
+            group,
             output,
             status_sender,
             cancel,
@@ -238,6 +239,11 @@ impl Host {
 
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+    }
+
+    pub async fn wait(&self) {
+        self.processes.close();
+        self.processes.wait().await;
     }
 
     pub fn cancel_session(&self, session: &str) {

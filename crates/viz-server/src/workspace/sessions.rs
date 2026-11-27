@@ -26,11 +26,6 @@ pub(super) struct SessionSlot {
 }
 
 impl SessionSlot {
-    pub(super) fn clear(&mut self) {
-        self.updates.take();
-        self.current.take();
-    }
-
     /// Releases the session, telling the harness it is closed here.
     pub(super) async fn close(&mut self) {
         self.updates.take();
@@ -44,14 +39,15 @@ impl SessionSlot {
     }
 
     pub(super) async fn changed(&mut self) -> bool {
-        let Some(updates) = &mut self.updates else {
+        let (Some(updates), Some(session)) = (&mut self.updates, &self.current) else {
             return std::future::pending().await;
         };
-        if updates.changed().await.is_ok() {
-            true
-        } else {
-            self.updates.take();
-            false
+        tokio::select! {
+            () = session.closed() => {
+                self.updates.take();
+                true
+            }
+            changed = updates.changed() => changed.is_ok(),
         }
     }
 }
@@ -80,7 +76,7 @@ impl Workspace {
                 desired: session.desired,
             });
         }
-        slot.clear();
+        slot.close().await;
         let (_, config) = self.harness(Some(&harness))?;
         let endpoint = self.mcp.endpoint(thread);
         let setup = self.session_setup(&checkout.cwd, project).await?;
@@ -98,7 +94,7 @@ impl Workspace {
         let mut running = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
-            result = Session::open(config, setup, operation, Some(&endpoint), self.client_events(thread)) => result?,
+            result = Session::open(&self.harness_processes, config, setup, operation, Some(&endpoint), self.client_events(thread)) => result?,
         };
         let fell_back = running.take_handoff().is_some();
         tracing::info!(%thread, session = running.id(), ?operation, fell_back, "opened ACP session");
@@ -125,10 +121,15 @@ impl Workspace {
         }
         let desired = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
-            result = running.restore(&session.desired, session.selection.as_ref()) => result?,
+            () = cancel.cancelled() => {
+                running.disconnect().await;
+                return Err(Error::from(viz_acp::Error::Cancelled));
+            }
+            result = async {
+                let desired = running.restore(&session.desired, session.selection.as_ref()).await?;
+                self.apply_access(thread, &running, desired).await
+            } => result?,
         };
-        let desired = self.apply_access(thread, &running, desired).await?;
         let updates = running.watch();
         let snapshot = running.snapshot();
         let harness_for_tx = harness.clone();
@@ -201,7 +202,7 @@ impl Workspace {
         }
         match session.configure(&native.option, value, &desired).await {
             Ok(desired) => Ok(desired),
-            Err(error) if required => Err(error.into()),
+            Err(error) if required || !session.is_alive() => Err(error.into()),
             Err(error) => {
                 tracing::warn!(%thread, %error, "applying the chosen access mode");
                 Ok(desired)
@@ -279,8 +280,9 @@ impl Workspace {
             return;
         };
         let cwd = binding.checkout.cwd.clone();
+        let harnesses = Arc::clone(&self.harness_processes);
         self.jobs.spawn(async move {
-            match housekeep(&config, Path::new(&cwd), &id, command).await {
+            match housekeep(&harnesses, &config, Path::new(&cwd), &id, command).await {
                 Ok(done) => {
                     tracing::debug!(session = %id, ?command, done, "ACP session housekeeping");
                 }
