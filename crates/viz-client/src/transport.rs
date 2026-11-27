@@ -27,7 +27,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Hello, HelloParams, Method, PROTOCOL_VERSION, RPC_PATH,
+    Hello, HelloParams, Method, RPC_PATH,
     rpc::{Id, Request, Response, RpcError},
 };
 
@@ -227,9 +227,10 @@ impl<V: Send + 'static> Transport<V> {
                 actual: hello.environment,
             });
         }
-        if hello.protocol != PROTOCOL_VERSION {
+        if hello.protocol.is_none() || hello.protocol != params.supported.negotiate(hello.supported)
+        {
             return Err(Error::Protocol {
-                server: hello.protocol,
+                server: hello.supported,
             });
         }
         let pending = Arc::new(Pending(Mutex::new(Some(HashMap::new()))));

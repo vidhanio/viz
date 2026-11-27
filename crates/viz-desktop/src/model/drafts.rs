@@ -8,7 +8,7 @@
 //! references.
 
 use viz_client::protocol::{
-    Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, PromptRef, ThreadId,
+    Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, PromptRef,
 };
 
 use super::{DraftData, Model, NewThread};
@@ -21,25 +21,7 @@ pub struct LaunchDraft {
     pub draft: DraftData,
 }
 
-/// Latest local intent and its server snapshot fence.
-#[derive(Debug, Clone)]
-pub struct DraftWrite {
-    pub ticket: super::Ticket,
-    pub draft: Option<Draft>,
-    pub ack: Option<u64>,
-}
-
-impl DraftWrite {
-    pub fn protects(&self, rev: u64) -> bool {
-        self.ack.is_none_or(|ack| rev <= ack)
-    }
-}
-
-/// The id of `thread`'s composer draft.
-#[must_use]
-pub const fn thread_draft(thread: ThreadId) -> DraftId {
-    DraftId::from_uuid(thread.as_uuid())
-}
+pub use viz_client::core::{DraftWrite, thread_draft};
 
 /// The prompt a draft syncs as: everything but local attachments.
 #[must_use]

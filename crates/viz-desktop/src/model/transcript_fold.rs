@@ -11,8 +11,8 @@ use viz_client::protocol::{
 use super::{
     tool_row::project_tool,
     transcript::{
-        CompactionNotice, ErrorKind, Item, LiveEntryMeta, MediaItem, PlanCard, TaskResult,
-        ToolStatus, Transcript, TurnEnd, User,
+        CompactionRow, ErrorKind, LiveEntryMeta, MediaRow, PlanRow, RunSummaryRow, TaskResultRow,
+        TimelineItem, ToolBadge, Transcript, User,
     },
 };
 
@@ -101,12 +101,13 @@ impl Transcript {
         let mut keep = 0usize;
         for i in 0..self.acp_partial.len() {
             let remove = match &self.acp_partial[i] {
-                Item::Text { .. } | Item::Thinking { .. } => committed_text.is_some_and(|c| {
-                    text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= c)
-                }),
-                Item::Tool(tool) => items[acp_start..]
-                    .iter()
-                    .any(|item| matches!(item, Item::Tool(t) if t.call_id == tool.call_id)),
+                TimelineItem::Text { .. } | TimelineItem::Thinking { .. } => committed_text
+                    .is_some_and(|c| {
+                        text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= c)
+                    }),
+                TimelineItem::Tool(tool) => items[acp_start..].iter().any(
+                    |item| matches!(item, TimelineItem::Tool(t) if t.record.id == tool.record.id),
+                ),
                 _ => false,
             };
             if !remove {
@@ -133,8 +134,8 @@ impl Transcript {
             return;
         };
         let thinking = match first_item {
-            Item::Text { .. } => false,
-            Item::Thinking { .. } => true,
+            TimelineItem::Text { .. } => false,
+            TimelineItem::Thinking { .. } => true,
             _ => return,
         };
         let Some((committed_key, committed_text, committed_started)) =
@@ -142,13 +143,13 @@ impl Transcript {
         else {
             return;
         };
-        let (Item::Text {
+        let (TimelineItem::Text {
             key,
             text,
             started_at,
             ..
         }
-        | Item::Thinking {
+        | TimelineItem::Thinking {
             key,
             text,
             started_at,
@@ -192,7 +193,8 @@ impl Transcript {
             let prefix_len = self.live_meta[idx].committed_prefix_len;
             self.live_meta[idx].order = entry.order;
             match &mut self.acp_partial[idx] {
-                Item::Text { text, ended_at, .. } | Item::Thinking { text, ended_at, .. } => {
+                TimelineItem::Text { text, ended_at, .. }
+                | TimelineItem::Thinking { text, ended_at, .. } => {
                     text.truncate(prefix_len.min(text.len()));
                     text.push_str(&segment.text);
                     *ended_at = segment.ended_at;
@@ -228,7 +230,7 @@ impl Transcript {
             ended_at: segment.ended_at,
         };
         self.acp_partial
-            .push(Item::from_segment(key, merged, thinking));
+            .push(TimelineItem::from_segment(key, merged, thinking));
         self.live_meta.push(LiveEntryMeta {
             wire_key: entry.key.clone(),
             order: entry.order,
@@ -247,9 +249,9 @@ impl Transcript {
                 self.upsert_live_text(entry, segment, thinking, existing_idx);
             }
             Body::Tool(record) => {
-                let committed = self.items[self.acp_start..]
-                    .iter()
-                    .any(|item| matches!(item, Item::Tool(tool) if tool.call_id == record.id));
+                let committed = self.items[self.acp_start..].iter().any(
+                    |item| matches!(item, TimelineItem::Tool(tool) if tool.record.id == record.id),
+                );
                 if committed {
                     if let Some(idx) = existing_idx {
                         self.acp_partial.remove(idx);
@@ -257,7 +259,7 @@ impl Transcript {
                     }
                     return;
                 }
-                let parsed = Item::Tool(Box::new(project_tool(Some(turn), record, false)));
+                let parsed = TimelineItem::Tool(Box::new(project_tool(Some(turn), record, false)));
                 if let Some(idx) = existing_idx {
                     self.acp_partial[idx] = parsed;
                     self.live_meta[idx].order = entry.order;
@@ -271,11 +273,12 @@ impl Transcript {
                 }
             }
             Body::Plan(plan) => {
-                let item = Item::Plan(PlanCard::from_wire(entry.key.clone(), None, None, plan));
+                let item =
+                    TimelineItem::Plan(PlanRow::from_wire(entry.key.clone(), None, None, plan));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
             Body::Compaction(c) => {
-                let item = Item::Compaction(CompactionNotice::from_wire(
+                let item = TimelineItem::Compaction(CompactionRow::from_wire(
                     entry.key.clone(),
                     None,
                     None,
@@ -284,11 +287,8 @@ impl Transcript {
                 self.replace_or_push_live(existing_idx, entry, item);
             }
             Body::Media(m) => {
-                let item = Item::Media(MediaItem {
-                    key: entry.key.clone(),
-                    block: m.block.clone(),
-                    blob: m.blob.clone(),
-                });
+                let item =
+                    TimelineItem::Media(MediaRow::from_wire(entry.key.clone(), None, None, m));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
         }
@@ -298,7 +298,7 @@ impl Transcript {
         &mut self,
         existing_idx: Option<usize>,
         entry: &TranscriptEntry,
-        item: Item,
+        item: TimelineItem,
     ) {
         if let Some(idx) = existing_idx {
             self.acp_partial[idx] = item;
@@ -313,7 +313,7 @@ impl Transcript {
         }
     }
 
-    fn retain_live(&mut self, mut keep: impl FnMut(&LiveEntryMeta, &Item) -> bool) {
+    fn retain_live(&mut self, mut keep: impl FnMut(&LiveEntryMeta, &TimelineItem) -> bool) {
         let mut i = 0usize;
         while i < self.acp_partial.len() {
             if keep(&self.live_meta[i], &self.acp_partial[i]) {
@@ -333,7 +333,7 @@ impl Transcript {
         if sorted {
             return;
         }
-        let mut paired: Vec<(LiveEntryMeta, Item)> = self
+        let mut paired: Vec<(LiveEntryMeta, TimelineItem)> = self
             .live_meta
             .drain(..)
             .zip(self.acp_partial.drain(..))
@@ -348,7 +348,7 @@ impl Transcript {
     /// Committed items excluding a trailing text item already merged into
     /// [`Self::acp_partial`].
     #[must_use]
-    pub fn displayed_history(&self) -> &[Item] {
+    pub fn displayed_history(&self) -> &[TimelineItem] {
         if self
             .items
             .last()
@@ -481,7 +481,9 @@ impl Transcript {
         match data {
             EntryData::Transcript(segment) => match segment.body {
                 Body::Tool(record) => {
-                    if let Some(Item::Tool(tool)) = indexed.and_then(|i| self.items.get_mut(i)) {
+                    if let Some(TimelineItem::Tool(tool)) =
+                        indexed.and_then(|i| self.items.get_mut(i))
+                    {
                         let mut parsed = project_tool(None, &record, true);
                         parsed.key.clone_from(&tool.key);
                         parsed.entry = Some(id);
@@ -491,37 +493,39 @@ impl Transcript {
                     }
                 }
                 Body::Plan(plan) => {
-                    if let Some(Item::Plan(existing)) = indexed.and_then(|i| self.items.get_mut(i))
+                    if let Some(TimelineItem::Plan(existing)) =
+                        indexed.and_then(|i| self.items.get_mut(i))
                     {
                         let key = existing.key.clone();
-                        *existing = PlanCard::from_wire(key, Some(id), None, &plan);
+                        *existing = PlanRow::from_wire(key, Some(id), None, &plan);
                         changed = true;
                     }
                 }
                 Body::Compaction(c) => {
-                    if let Some(Item::Compaction(existing)) =
+                    if let Some(TimelineItem::Compaction(existing)) =
                         indexed.and_then(|i| self.items.get_mut(i))
                     {
                         let key = existing.key.clone();
-                        *existing = CompactionNotice::from_wire(key, Some(id), None, &c);
+                        *existing = CompactionRow::from_wire(key, Some(id), None, &c);
                         changed = true;
                     }
                 }
                 Body::Text(_) | Body::Thought(_) | Body::Media(_) => {}
             },
             EntryData::Prompt { prompt } => {
-                if let Some(Item::User(user)) = indexed.and_then(|i| self.items.get_mut(i)) {
+                if let Some(TimelineItem::User(user)) = indexed.and_then(|i| self.items.get_mut(i))
+                {
                     user.prompt = prompt;
                     user.full = None;
                     changed = true;
                 }
             }
             EntryData::TaskResult { task, text } => {
-                if let Some(Item::TaskResult(existing)) =
+                if let Some(TimelineItem::TaskResult(existing)) =
                     indexed.and_then(|i| self.items.get_mut(i))
                 {
                     let key = existing.key.clone();
-                    *existing = TaskResult::parse(key, Some(id), None, task, &text);
+                    *existing = TaskResultRow::parse(key, Some(id), None, task, &text);
                     changed = true;
                 }
             }
@@ -537,13 +541,7 @@ impl Transcript {
     }
 
     fn entry(&mut self, entry: &Entry) {
-        let is_turn_start = matches!(
-            entry.data,
-            EntryData::Prompt { .. }
-                | EntryData::Continued
-                | EntryData::Resumed
-                | EntryData::TaskResult { .. }
-        );
+        let is_turn_start = viz_client::protocol::starts_turn(&entry.data);
         if !self.has_entries {
             self.has_entries = true;
             self.starts_at_turn_boundary = is_turn_start;
@@ -560,7 +558,7 @@ impl Transcript {
                 if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
                     self.message_rows.insert(*id, format!("e{id}-0-row"));
                     self.entry_indices.insert(*id, self.items.len());
-                    self.items.push(Item::User(User {
+                    self.items.push(TimelineItem::User(User {
                         key: format!("e{id}-0"),
                         entry_id: Some(*id),
                         full: *full,
@@ -571,7 +569,7 @@ impl Transcript {
                 self.start(*id);
             }
             EntryData::Continued | EntryData::Resumed => {
-                self.items.push(Item::Continued {
+                self.items.push(TimelineItem::Continued {
                     key: format!("e{id}"),
                     resumed: matches!(data, EntryData::Resumed),
                 });
@@ -580,13 +578,14 @@ impl Transcript {
             EntryData::TaskResult { task, text } => {
                 self.message_rows.insert(*id, format!("e{id}"));
                 self.entry_indices.insert(*id, self.items.len());
-                self.items.push(Item::TaskResult(TaskResult::parse(
-                    format!("e{id}"),
-                    Some(*id),
-                    *full,
-                    *task,
-                    text,
-                )));
+                self.items
+                    .push(TimelineItem::TaskResult(TaskResultRow::parse(
+                        format!("e{id}"),
+                        Some(*id),
+                        *full,
+                        *task,
+                        text,
+                    )));
                 self.start(*id);
             }
             EntryData::ToolUpdate { entry, record } => self.update_tool(*entry, record, *full),
@@ -613,42 +612,43 @@ impl Transcript {
                 tool.full = full;
                 self.message_rows.insert(id, tool.key.clone());
                 self.entry_indices.insert(id, self.items.len());
-                self.items.push(Item::Tool(Box::new(tool)));
+                self.items.push(TimelineItem::Tool(Box::new(tool)));
             }
             Body::Plan(plan) => {
-                let projected = PlanCard::from_wire(format!("e{id}"), Some(id), full, plan);
+                let projected = PlanRow::from_wire(format!("e{id}"), Some(id), full, plan);
                 if let Some((prev_id, index)) = &self.plan
                     && *prev_id == plan.id
-                    && let Some(Item::Plan(existing)) = self.items.get_mut(*index)
+                    && let Some(TimelineItem::Plan(existing)) = self.items.get_mut(*index)
                 {
                     existing.entry_id = Some(id);
                     existing.full = full;
-                    existing.at = projected.at.or(existing.at);
-                    existing.content = projected.content;
+                    existing.data.at = projected.at.or(existing.at);
+                    existing.data.content = projected.data.content;
                     self.entry_indices.insert(id, *index);
                 } else {
                     let index = self.items.len();
                     self.plan = Some((plan.id.clone(), index));
                     self.entry_indices.insert(id, index);
-                    self.items.push(Item::Plan(projected));
+                    self.items.push(TimelineItem::Plan(projected));
                 }
             }
             Body::Compaction(c) => {
-                let projected = CompactionNotice::from_wire(format!("e{id}"), Some(id), full, c);
-                if let Some(offset) = self.items[self.acp_start..]
-                    .iter()
-                    .position(|item| matches!(item, Item::Compaction(prev) if prev.id == c.id))
-                {
+                let projected = CompactionRow::from_wire(format!("e{id}"), Some(id), full, c);
+                if let Some(offset) = self.items[self.acp_start..].iter().position(
+                    |item| matches!(item, TimelineItem::Compaction(prev) if prev.id == c.id),
+                ) {
                     let index = self.acp_start + offset;
-                    if let Item::Compaction(existing) = &mut self.items[index] {
+                    if let TimelineItem::Compaction(existing) = &mut self.items[index] {
                         existing.entry_id = Some(id);
                         existing.full = full;
-                        existing.status = projected.status;
-                        existing.summary = projected.summary;
-                        existing.error = projected.error;
-                        existing.tokens_before = projected.tokens_before.or(existing.tokens_before);
-                        existing.tokens_after = projected.tokens_after.or(existing.tokens_after);
-                        existing.ended_at = projected.ended_at;
+                        existing.data.status = projected.data.status;
+                        existing.data.summary = projected.data.summary;
+                        existing.data.error = projected.data.error;
+                        existing.data.tokens_before =
+                            projected.data.tokens_before.or(existing.tokens_before);
+                        existing.data.tokens_after =
+                            projected.data.tokens_after.or(existing.tokens_after);
+                        existing.data.ended_at = projected.data.ended_at;
                         self.message_rows.insert(id, existing.key.clone());
                         self.entry_indices.insert(id, index);
                     }
@@ -656,14 +656,15 @@ impl Transcript {
                     let index = self.items.len();
                     self.message_rows.insert(id, projected.key.clone());
                     self.entry_indices.insert(id, index);
-                    self.items.push(Item::Compaction(projected));
+                    self.items.push(TimelineItem::Compaction(projected));
                 }
             }
-            Body::Media(m) => self.items.push(Item::Media(MediaItem {
-                key: format!("e{id}"),
-                block: m.block.clone(),
-                blob: m.blob.clone(),
-            })),
+            Body::Media(m) => self.items.push(TimelineItem::Media(MediaRow::from_wire(
+                format!("e{id}"),
+                Some(id),
+                full,
+                m,
+            ))),
         }
     }
 
@@ -673,14 +674,14 @@ impl Transcript {
         let mut ended_at: Option<i64> = None;
         for item in &mut self.items[self.acp_start..] {
             match item {
-                Item::Tool(tool) => {
-                    if matches!(tool.status, ToolStatus::Pending | ToolStatus::Running) {
-                        tool.status = ToolStatus::Abandoned;
+                TimelineItem::Tool(tool) => {
+                    if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
+                        tool.status = ToolBadge::Abandoned;
                     }
-                    started_at = min_opt(started_at, tool.started_at);
-                    ended_at = max_opt(ended_at, tool.ended_at.or(tool.started_at));
+                    started_at = min_opt(started_at, tool.record.started_at);
+                    ended_at = max_opt(ended_at, tool.record.ended_at.or(tool.record.started_at));
                 }
-                Item::Text {
+                TimelineItem::Text {
                     text,
                     started_at: s,
                     ended_at: e,
@@ -692,7 +693,7 @@ impl Transcript {
                         prose_parts.push(text.clone());
                     }
                 }
-                Item::Thinking {
+                TimelineItem::Thinking {
                     started_at: s,
                     ended_at: e,
                     ..
@@ -700,7 +701,7 @@ impl Transcript {
                     started_at = min_opt(started_at, *s);
                     ended_at = max_opt(ended_at, (*e).or(*s));
                 }
-                Item::Compaction(c) => {
+                TimelineItem::Compaction(c) => {
                     started_at = min_opt(started_at, (c.started_at > 0).then_some(c.started_at));
                     ended_at = max_opt(ended_at, (c.ended_at > 0).then_some(c.ended_at));
                 }
@@ -711,7 +712,7 @@ impl Transcript {
         self.ended_run = true;
         self.plan = None;
         if let Some(text) = &end.error {
-            self.items.push(Item::Notice {
+            self.items.push(TimelineItem::Notice {
                 key: format!("e{id}"),
                 kind: ErrorKind::classify(text),
                 text: text.clone(),
@@ -728,7 +729,7 @@ impl Transcript {
                 "refusal" => "The agent declined to continue".to_owned(),
                 _ => format!("Run ended: {}", reason.replace('_', " ")),
             };
-            self.items.push(Item::TurnStatus {
+            self.items.push(TimelineItem::TurnStatus {
                 key: format!("e{id}"),
                 stop_reason: reason.to_owned(),
                 text,
@@ -740,12 +741,11 @@ impl Transcript {
             prose_parts.join("\n\n")
         };
         if !answer.is_empty() || end.usage.is_some() || end.stop_reason.is_some() {
-            self.items.push(Item::TurnEnd(TurnEnd {
+            self.items.push(TimelineItem::TurnEnd(RunSummaryRow {
                 key: format!("e{id}-end"),
                 entry_id: Some(id),
                 answer,
-                stop_reason: end.stop_reason.clone(),
-                usage: end.usage.clone(),
+                end: end.clone(),
                 started_at,
                 ended_at,
             }));
@@ -754,7 +754,7 @@ impl Transcript {
 
     fn update_tool(&mut self, entry: EntryId, record: &ToolCall, full: Option<u64>) {
         if let Some(&index) = self.entry_indices.get(&entry)
-            && let Some(Item::Tool(tool)) = self.items.get_mut(index)
+            && let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index)
         {
             let mut updated = project_tool(None, record, full.is_none());
             updated.key.clone_from(&tool.key);
@@ -778,7 +778,7 @@ impl Transcript {
             match (thinking, self.items.last_mut()) {
                 (
                     true,
-                    Some(Item::Thinking {
+                    Some(TimelineItem::Thinking {
                         text: prev,
                         started_at: ps,
                         ended_at: pe,
@@ -787,7 +787,7 @@ impl Transcript {
                 )
                 | (
                     false,
-                    Some(Item::Text {
+                    Some(TimelineItem::Text {
                         text: prev,
                         started_at: ps,
                         ended_at: pe,
@@ -802,7 +802,7 @@ impl Transcript {
                 _ => {}
             }
         }
-        self.items.push(Item::from_segment(
+        self.items.push(TimelineItem::from_segment(
             key.to_owned(),
             segment.clone(),
             thinking,
@@ -811,7 +811,7 @@ impl Transcript {
 }
 
 fn preceding_committed_text(
-    items: &[Item],
+    items: &[TimelineItem],
     acp_start: usize,
     thinking: bool,
 ) -> Option<(&str, &str, Option<i64>)> {
@@ -819,7 +819,7 @@ fn preceding_committed_text(
     match (thinking, settled) {
         (
             false,
-            Item::Text {
+            TimelineItem::Text {
                 key,
                 text,
                 started_at,
@@ -828,7 +828,7 @@ fn preceding_committed_text(
         )
         | (
             true,
-            Item::Thinking {
+            TimelineItem::Thinking {
                 key,
                 text,
                 started_at,

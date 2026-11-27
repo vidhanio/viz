@@ -27,7 +27,7 @@ use crate::{
     error::{Error, RequestError},
     rpc::{self, CallCtx, Principal, Route, handlers},
     tasks::{self, Tasks},
-    wire::{Hello, HelloParams, Id, PROTOCOL_VERSION, Request},
+    wire::{Hello, HelloParams, Id, Request},
     workspace::{self, Workspace},
 };
 
@@ -129,18 +129,14 @@ impl Server {
         }
     }
 
-    fn hello(&self, params: &HelloParams) -> Result<Hello, Error> {
-        if params.protocol != PROTOCOL_VERSION {
-            return Err(Error::invalid(format!(
-                "expected protocol {PROTOCOL_VERSION}"
-            )));
-        }
-        Ok(Hello {
-            protocol: PROTOCOL_VERSION,
+    fn hello(&self, params: &HelloParams) -> Hello {
+        Hello {
+            supported: viz_protocol::PROTOCOL_RANGE,
+            protocol: viz_protocol::PROTOCOL_RANGE.negotiate(params.supported),
             version: VERSION.into(),
             environment: self.environment.clone(),
             host: self.host.clone(),
-        })
+        }
     }
 }
 

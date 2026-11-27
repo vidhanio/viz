@@ -1,4 +1,8 @@
-//! Shared protocol types for viz servers and clients.
+//! The wire contract for viz servers and clients.
+//!
+//! Protocol types carry durable entries, live updates, and watch cursors.
+//! Pure operations on those types define how every consumer interprets the
+//! same wire data.
 //!
 //! Each request's params type implements [`Method`], which names the method on
 //! the wire and its result type.
@@ -7,6 +11,7 @@ mod catalog;
 mod connections;
 pub mod content;
 mod drafts;
+mod fold;
 mod folders;
 mod fork;
 mod form;
@@ -21,6 +26,7 @@ mod project_settings;
 mod prompt;
 mod requests;
 pub mod rpc;
+mod stream;
 mod threads;
 mod tool;
 mod transcript;
@@ -43,6 +49,7 @@ pub use content::{
     encode_content_frame,
 };
 pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftList, DraftTarget, ListDrafts, SaveDraft};
+pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{
     BrowseFolders, CancelClone, CloneId, ClonePhase, CloneState, CloneStatus, CreateFolder,
     FolderCreated, FolderEntries, FolderEntry, FolderIssue, InitRepository, ReadClone, StartClone,
@@ -87,6 +94,10 @@ pub use requests::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+pub use stream::{
+    Delta, GitSnapshot, Snapshot, StreamId, ThreadChange, ThreadSnapshot, WatchWorkspace,
+    WorkspaceSnapshot,
+};
 pub use threads::{
     CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread, Launched,
     ListThreads, OptionChoice, OptionKind, OptionValue, Placement, SlashCommand, ThreadList,
@@ -103,7 +114,36 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
+
+/// The range implemented by this build.
+pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {
+    min: PROTOCOL_VERSION,
+    max: PROTOCOL_VERSION,
+};
+
+/// Inclusive protocol versions supported by one side of the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtocolRange {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl ProtocolRange {
+    /// Selects the highest version in the intersection of the two ranges.
+    #[must_use]
+    pub fn negotiate(self, other: Self) -> Option<u32> {
+        let min = self.min.max(other.min);
+        let max = self.max.min(other.max);
+        (min <= max).then_some(max)
+    }
+}
+
+impl std::fmt::Display for ProtocolRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}..={}", self.min, self.max)
+    }
+}
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -232,7 +272,7 @@ methods! {
     CreateFolder => "folder.create", FolderCreated, OP;
     GitStatusRequest => "git.status", GitStatus, OP;
     GitChangesRequest => "git.changes", GitChanges, OP;
-    WatchGit => "git.watch", GitStatus, OP;
+    WatchGit => "git.watch", GitSnapshot, OP;
     UnwatchGit => "git.unwatch", Empty, OP;
     InitRepository => "git.init", FolderCreated, OP;
     StartClone => "project.clone", CloneStatus, OP;
@@ -250,7 +290,8 @@ methods! {
     ForkThread => "thread.fork", Forked, OP_PEER;
     SendInput => "thread.send", Sent, OP_PEER;
     ResumeThread => "thread.resume", Sent, OP_PEER;
-    Watch => "thread.watch", Watching, OP;
+    Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
+    WatchWorkspace => "workspace.watch", Snapshot<WorkspaceSnapshot>, OP;
     Unwatch => "thread.unwatch", Watching, OP;
     SearchThreads => "threads.search", SearchHits, OP_PEER;
     ListEntries => "thread.entries", EntryPage, OP_PEER;
@@ -287,8 +328,8 @@ pub struct ClientInfo {
 /// `hello` params: the first request on a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloParams {
-    /// The protocol version the client speaks, [`PROTOCOL_VERSION`].
-    pub protocol: u32,
+    /// Protocol versions supported by the client.
+    pub supported: ProtocolRange,
     /// Who is connecting.
     pub client: ClientInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,8 +342,10 @@ pub struct HelloParams {
 /// `hello` result.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct Hello {
-    /// Protocol version the server speaks.
-    pub protocol: u32,
+    /// Protocol versions supported by the server.
+    pub supported: ProtocolRange,
+    /// Negotiated version, absent when the ranges do not overlap.
+    pub protocol: Option<u32>,
     /// Server version.
     pub version: String,
     /// The selected environment.

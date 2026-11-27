@@ -39,7 +39,7 @@ pub(crate) enum Change {
     /// work required on delivery).
     Live {
         thread: ThreadId,
-        delta: Arc<LiveDelta>,
+        update: Arc<LiveUpdate>,
     },
     /// Persisted entries or thread state changed for `thread`.
     Thread(ThreadId),
@@ -52,6 +52,15 @@ pub(crate) enum Change {
         change: EntityChange,
     },
     Harnesses,
+}
+
+/// Captures the live delta and its source versions under the view lock.
+#[derive(Debug)]
+pub(crate) struct LiveUpdate {
+    pub base: u64,
+    pub revision: u64,
+    pub next: u64,
+    pub delta: LiveDelta,
 }
 
 /// A counted app watch, including while it is in flight from the SQLite writer.
@@ -79,7 +88,8 @@ impl Drop for WatchLease {
 struct Views {
     /// Trimmed live snapshot per thread (computed once at publish time instead
     /// of re-trimming per watcher).
-    preview_live: HashMap<ThreadId, LiveTurn>,
+    preview_live: HashMap<ThreadId, (u64, LiveTurn)>,
+    live_revision: u64,
     watches: HashMap<ThreadId, usize>,
 }
 
@@ -102,28 +112,47 @@ impl Default for Updates {
 impl Updates {
     /// Updates the in-memory live snapshot for `thread` and computes the
     /// trimmed [`LiveDelta`] once for all watchers without cloning raw turns.
-    pub(super) fn live(&self, thread: ThreadId, live: Option<LiveTurn>) -> Option<Arc<LiveDelta>> {
+    pub(super) fn live(&self, thread: ThreadId, live: Option<LiveTurn>) -> Option<Arc<LiveUpdate>> {
         let preview = live.map(store::live_preview);
         let mut views = self.views.lock().expect("thread views poisoned");
         let prior = views.preview_live.get(&thread);
-        let changed = prior != preview.as_ref();
-        let delta = changed.then(|| Arc::new(LiveDelta::between(prior, preview.as_ref())));
-        if let Some(preview) = preview {
-            views.preview_live.insert(thread, preview);
+        let base = prior.map_or(0, |(version, _)| *version);
+        let prior = prior.map(|(_, live)| live);
+        if prior == preview.as_ref() {
+            return None;
+        }
+        let delta = LiveDelta::between(prior, preview.as_ref());
+        views.live_revision += 1;
+        let revision = views.live_revision;
+        let next = if let Some(preview) = preview {
+            views.preview_live.insert(thread, (revision, preview));
+            revision
         } else {
             views.preview_live.remove(&thread);
-        }
+            0
+        };
         drop(views);
-        delta
+        Some(Arc::new(LiveUpdate {
+            base,
+            revision,
+            next,
+            delta,
+        }))
     }
 
     pub(super) fn latest(&self, thread: ThreadId) -> Option<LiveTurn> {
-        self.views
-            .lock()
-            .expect("thread views poisoned")
+        self.live_snapshot(thread).2
+    }
+
+    /// Reads the source watermark, baseline identity, and live value
+    /// atomically.
+    pub(super) fn live_snapshot(&self, thread: ThreadId) -> (u64, u64, Option<LiveTurn>) {
+        let views = self.views.lock().expect("thread views poisoned");
+        let (version, live) = views
             .preview_live
             .get(&thread)
-            .cloned()
+            .map_or((0, None), |(version, live)| (*version, Some(live.clone())));
+        (views.live_revision, version, live)
     }
 
     pub(super) fn remove(&self, thread: ThreadId) {
@@ -158,10 +187,10 @@ impl Updates {
 impl Workspace {
     /// Current monotonic workspace revision.
     ///
-    /// Snapshot queries (`threads.list`, `projects.list`, `tasks.list`) read
-    /// this BEFORE querying SQLite so any mutation committing concurrently
-    /// emits a delta with `rev > snapshot.rev` that clients replay
-    /// idempotently rather than skipping.
+    /// Standalone lists read this before querying. The workspace subscription
+    /// brackets its collection reads with this revision and retries if any
+    /// mutation was published in between. A commit whose notification is
+    /// still pending arrives as a subsequent idempotent entity delta.
     pub(crate) fn revision(&self) -> u64 {
         *self
             .updates
@@ -189,8 +218,8 @@ impl Workspace {
         });
     }
 
-    pub(super) fn live_delta(&self, thread: ThreadId, delta: Arc<LiveDelta>) {
-        let _ = self.updates.changes.send(Change::Live { thread, delta });
+    pub(super) fn live_delta(&self, thread: ThreadId, update: Arc<LiveUpdate>) {
+        let _ = self.updates.changes.send(Change::Live { thread, update });
     }
 
     pub(super) fn changed(&self, thread: Option<ThreadId>) {

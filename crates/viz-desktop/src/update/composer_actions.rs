@@ -16,9 +16,9 @@ use super::{
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect},
     model::{
-        BuiltinCommand, CompletionChoice, CompletionKind, DraftCursor, Item, Model, NewThread,
-        completion_choice_at, completion_count, completion_model_choice, completion_token_at,
-        matching_models, step_index,
+        BuiltinCommand, CompletionChoice, CompletionKind, DraftCursor, Model, NewThread,
+        TimelineItem, completion_choice_at, completion_count, completion_model_choice,
+        completion_token_at, matching_models, step_index,
         submission::{self, PendingSubmission, Submission, SubmissionKey, SubmissionTarget},
     },
 };
@@ -46,7 +46,7 @@ pub(super) fn send_input(
     let mut submitted = mem::take(&mut model.composer.draft);
     let prompt = crate::composer::codec::encode(&submitted);
     let environment = model.active_env_key().to_owned();
-    let (target, request, identity) = if let Some(thread) = &model.selection.new_thread {
+    let (target, request, fingerprint) = if let Some(thread) = &model.selection.new_thread {
         let params = LaunchThread {
             placement: viz_client::protocol::Placement {
                 project: thread.project.clone(),
@@ -59,7 +59,7 @@ pub(super) fn send_input(
             prompt: Some(prompt),
             ..LaunchThread::default()
         };
-        let identity = submission::identify(&environment, &params, &submitted);
+        let identity = submission::fingerprint(&environment, &params);
         let target = SubmissionTarget::Launch(Box::new(thread.clone()));
         (target, Submission::Launch(Box::new(params)), identity)
     } else if let Some(thread) = model.selection.selected {
@@ -77,7 +77,7 @@ pub(super) fn send_input(
             request_id: None,
             mode: None,
         };
-        let identity = submission::identify(&environment, &input, &submitted);
+        let identity = submission::fingerprint(&environment, &input);
         input.mode = mode;
         (
             SubmissionTarget::Thread(thread),
@@ -87,7 +87,11 @@ pub(super) fn send_input(
     } else {
         return;
     };
-    let (id, fingerprint) = identity;
+    let id = submitted
+        .retry_submission
+        .as_ref()
+        .filter(|(_, previous)| *previous == fingerprint)
+        .map_or_else(|| uuid::Uuid::new_v4().into(), |(id, _)| id.clone());
     submitted.retry_submission = Some((id.clone(), fingerprint));
     let key = SubmissionKey {
         environment,
@@ -475,7 +479,9 @@ fn thread_prompt_history(
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::User(user) if !user.prompt.text.trim().is_empty() => Some(user.prompt.clone()),
+            TimelineItem::User(user) if !user.prompt.text.trim().is_empty() => {
+                Some(user.prompt.clone())
+            }
             _ => None,
         })
         .collect();

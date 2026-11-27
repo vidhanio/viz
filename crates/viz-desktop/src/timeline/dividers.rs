@@ -8,7 +8,7 @@ use viz_client::protocol::{CompactionStatus, ContentKind, ForkSource};
 
 use crate::{
     app::Desktop,
-    model::{CompactionNotice, ErrorKind, MediaItem},
+    model::{CompactionRow, ErrorKind, MediaRow},
     motion,
     theme::{
         CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S4, S6, S8, S12,
@@ -21,7 +21,7 @@ use crate::{
 /// Horizontal-rule centered divider for a context compaction event (`before →
 /// after tokens` when known, destructive-tinted rules and inline error on
 /// failure) plus an expandable summary panel when the harness supplies one.
-pub fn compaction_divider(s: &Desktop, notice: &CompactionNotice, t: &Theme) -> El {
+pub fn compaction_divider(s: &Desktop, notice: &CompactionRow, t: &Theme) -> El {
     let fold_key = format!("{}-summary", notice.key);
     let has_summary = !notice.summary.trim().is_empty();
     let open = has_summary && s.model.is_fold_open(&fold_key, false);
@@ -85,7 +85,7 @@ pub fn compaction_divider(s: &Desktop, notice: &CompactionNotice, t: &Theme) -> 
     }
 }
 
-fn compaction_content(notice: &CompactionNotice, t: &Theme) -> (El, &'static str) {
+fn compaction_content(notice: &CompactionRow, t: &Theme) -> (El, &'static str) {
     let failed = notice.status == CompactionStatus::Failed;
     let (glyph, label, color) = match notice.status {
         CompactionStatus::InProgress => (&ui::MINIMIZE2, "Compacting context…", t.muted),
@@ -140,7 +140,7 @@ fn compaction_content(notice: &CompactionNotice, t: &Theme) -> (El, &'static str
 }
 
 fn compaction_pill(
-    notice: &CompactionNotice,
+    notice: &CompactionRow,
     fold_key: String,
     has_summary: bool,
     open: bool,
@@ -277,7 +277,7 @@ pub fn forked_from_divider(s: &Desktop, source: ForkSource, t: &Theme) -> El {
 
 /// Compact surface card for non-text ACP media blocks (`Image`, `Audio`,
 /// `ResourceLink`, `Resource`).
-pub fn media_card(s: &Desktop, media: &MediaItem, t: &Theme) -> El {
+pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
     let (label, glyph) = match media.block.kind {
         ContentKind::Image => ("Image", &ui::FILE),
         ContentKind::Audio => ("Audio", &ui::FILE),

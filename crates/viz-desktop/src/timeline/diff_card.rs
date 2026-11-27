@@ -10,7 +10,7 @@ use viz_client::protocol::ToolDiff;
 
 use crate::{
     app::Desktop,
-    model::{Item, Tool, relative_path, split_path},
+    model::{TimelineItem, ToolRow, relative_path, split_path},
     theme::{CARD_INSET, HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S10, Size, Theme},
     ui,
     update::{Msg, TimelineMsg},
@@ -22,13 +22,13 @@ const MAX_DIFF_LINES: usize = 300;
 const DIFF_SCROLL_MAX_H: f32 = 260.0;
 
 /// Renders the file changes reported by a mounted tool inspector.
-pub fn file_diffs_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
+pub fn file_diffs_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
     col()
         .role("group")
         .label("File changes")
         .w_full()
         .gap(S8)
-        .children(tool.diffs.iter().enumerate().map(|(index, diff)| {
+        .children(tool.record.diffs().enumerate().map(|(index, diff)| {
             let file = projected_diff(diff);
             let header = diff_header(s, diff, &tool.key, index, t);
             diff_card(&file, header, diff.skip != 0, t).key(format!("diff-{index}"))
@@ -178,7 +178,9 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                         .iter()
                         .chain(&transcript.items)
                         .find_map(|item| match item {
-                            Item::Tool(tool) if tool.key == tool_key => tool.diffs.get(index),
+                            TimelineItem::Tool(tool) if tool.key == tool_key => {
+                                tool.record.diffs().nth(index)
+                            }
                             _ => None,
                         })
                         .filter(|diff| diff.path == diff_path);

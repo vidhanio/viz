@@ -7,7 +7,7 @@ use rune_kit::{IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
 use super::{ansi::parse_ansi, diff_card::file_diffs_inspector, search_card::search_inspector};
 use crate::{
     app::Desktop,
-    model::{Tool, ToolAction, ToolStatus, relative_path},
+    model::{ToolAction, ToolBadge, ToolRow, relative_path},
     theme::{HAIRLINE, RADIUS_CONTROL, S2, S4, S6, S10, S12, S28, Size, Theme},
     ui,
     update::{Msg, TimelineMsg},
@@ -20,27 +20,27 @@ const REASONING_MAX_H: f32 = 384.0;
 
 /// Returns whether `tool` has inspectable detail content.
 #[must_use]
-pub fn has_inspector(tool: &Tool) -> bool {
+pub fn has_inspector(tool: &ToolRow) -> bool {
     let action = ToolAction::of(tool);
     !tool.output.trim().is_empty()
-        || !tool.diffs.is_empty()
-        || !tool.search_matches.is_empty()
-        || (action == ToolAction::Other && tool.raw_input_pretty.is_some())
+        || tool.record.diffs().next().is_some()
+        || !tool.search_matches().is_empty()
+        || (action == ToolAction::Other && tool.record.arguments.is_some())
         || tool.full.is_some()
         || tool.exit_code.is_some_and(|code| code != 0)
         || tool.exit_signal.is_some()
 }
 
 /// Renders the indented inspector panel for an expanded `tool` row.
-pub fn tool_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
+pub fn tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
     let action = ToolAction::of(tool);
-    let content = if !tool.diffs.is_empty() {
+    let content = if tool.record.diffs().next().is_some() {
         file_diffs_inspector(s, tool, t)
     } else if action == ToolAction::Command {
         command_inspector(s, tool, t)
-    } else if !tool.search_matches.is_empty() {
+    } else if !tool.search_matches().is_empty() {
         search_inspector(s, tool, t)
-    } else if action == ToolAction::Other && tool.raw_input_pretty.is_some() {
+    } else if action == ToolAction::Other && tool.record.arguments.is_some() {
         dynamic_tool_inspector(s, tool, t)
     } else {
         plain_output_inspector(s, tool, action == ToolAction::Read, t)
@@ -136,7 +136,7 @@ fn activity_markdown(
     markdown.build(&t.k).w_full()
 }
 
-fn command_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
+fn command_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
     let mut card = inspector_frame("cmd-card", t)
         .child(cmd_header(s, tool, t))
         .child(ui::rule(t));
@@ -172,7 +172,7 @@ fn command_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
                 .max_h(CMD_OUTPUT_MAX_H)
                 .min_h(0.0)
                 .scroll(ScrollSpec {
-                    stick_bottom: tool.status == ToolStatus::Running,
+                    stick_bottom: tool.status == ToolBadge::Running,
                 })
                 .child(col().w_full().padding(S10).child(output_el))
                 .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k)),
@@ -193,7 +193,7 @@ fn command_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
     card
 }
 
-fn cmd_header(s: &Desktop, tool: &Tool, t: &Theme) -> El {
+fn cmd_header(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
     let cmd = tool
         .input
         .as_deref()
@@ -241,10 +241,10 @@ fn cmd_header(s: &Desktop, tool: &Tool, t: &Theme) -> El {
     )
 }
 
-fn dynamic_tool_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
+fn dynamic_tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
     let mut card = inspector_frame("mcp-card", t);
 
-    if let Some(args) = &tool.raw_input_pretty {
+    if let Some(args) = &tool.record.arguments {
         card = card
             .child(section_head("Arguments", t))
             .child(ui::rule(t))
@@ -259,10 +259,10 @@ fn dynamic_tool_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
 
     let trimmed = tool.output.trim_end();
     if !trimmed.is_empty() {
-        if tool.raw_input_pretty.is_some() {
+        if tool.record.arguments.is_some() {
             card = card.child(ui::rule(t));
         }
-        let streaming = tool.status == ToolStatus::Running;
+        let streaming = tool.status == ToolBadge::Running;
         card = card
             .child(section_head("Output", t))
             .child(ui::rule(t))
@@ -288,7 +288,7 @@ fn inspector_frame(key: &str, t: &Theme) -> El {
         .clip_rounded(RADIUS_CONTROL)
 }
 
-fn plain_output_inspector(s: &Desktop, tool: &Tool, mono: bool, t: &Theme) -> El {
+fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) -> El {
     let copied = tool.output.clone();
     let header_title = tool.target.as_ref().filter(|_| mono).map_or_else(
         || "Output".to_owned(),
@@ -321,7 +321,7 @@ fn plain_output_inspector(s: &Desktop, tool: &Tool, mono: bool, t: &Theme) -> El
                 .build(&t.k)
                 .key("copy"),
         );
-    let streaming = tool.status == ToolStatus::Running;
+    let streaming = tool.status == ToolBadge::Running;
     inspector_frame("plain-card", t)
         .child(head)
         .child(ui::rule(t))
@@ -377,7 +377,7 @@ fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, t: &Them
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k))
 }
 
-fn full_output_status(s: &Desktop, tool: &Tool, t: &Theme) -> Option<El> {
+fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
     let full = tool.full?;
     let entry = tool.entry?;
     if full <= viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES {
@@ -427,7 +427,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn exit_footer_text(tool: &Tool) -> Option<String> {
+fn exit_footer_text(tool: &ToolRow) -> Option<String> {
     tool.exit_code.filter(|&code| code != 0).map_or_else(
         || {
             tool.exit_signal

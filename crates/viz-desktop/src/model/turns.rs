@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use viz_client::protocol::CompactionStatus;
 
-use super::{ErrorKind, Item, Model, ToolStatus, Transcript, TurnEnd, relative_path};
+use super::{ErrorKind, Model, RunSummaryRow, TimelineItem, ToolBadge, Transcript, relative_path};
 
 /// One projected conversation turn ready for the timeline renderer.
 #[derive(Debug)]
@@ -15,17 +15,17 @@ pub struct TurnView<'a> {
     /// True when the turn began via `Continued` rather than a user prompt.
     pub continued: bool,
     /// Intermediate work-log entries (reasoning, tools, subagent messages).
-    pub work: Vec<(&'a Item, bool)>,
+    pub work: Vec<(&'a TimelineItem, bool)>,
     /// Whether compaction is currently in progress in this turn.
     pub compaction: Option<CompactionStatus>,
     /// Assistant prose blocks (item, streaming flag).
-    pub prose: Vec<(&'a Item, bool)>,
+    pub prose: Vec<(&'a TimelineItem, bool)>,
     /// Non-default stop-reason dividers inside this turn.
     pub statuses: Vec<(&'a str, &'a str, &'a str)>,
     /// Inline error banners produced by this turn.
     pub notices: Vec<(&'a str, ErrorKind, &'a str)>,
     /// Settled turn boundary carrying answer text, stop reason, and usage.
-    pub end: Option<&'a TurnEnd>,
+    pub end: Option<&'a RunSummaryRow>,
     /// Files modified by tool calls in this turn, aggregated with line stats.
     pub changed_files: Vec<ChangedFile>,
     /// Whether this turn is currently running live.
@@ -96,7 +96,7 @@ pub fn turn_items(
     transcript: &Transcript,
     start: usize,
     end: usize,
-) -> impl Iterator<Item = (&Item, bool)> {
+) -> impl Iterator<Item = (&TimelineItem, bool)> {
     let history = transcript.displayed_history();
     history[start.min(history.len())..end.min(history.len())]
         .iter()
@@ -116,8 +116,8 @@ pub fn turn_specs(transcript: &Transcript) -> Vec<TurnSpec> {
     let mut stack_users = false;
     for (index, (item, _)) in turn_items(transcript, 0, count).enumerate() {
         let starts_turn = match item {
-            Item::User(_) => !stack_users,
-            Item::Continued { .. } | Item::TaskResult(_) => true,
+            TimelineItem::User(_) => !stack_users,
+            TimelineItem::Continued { .. } | TimelineItem::TaskResult(_) => true,
             _ => false,
         };
         if starts_turn || specs.is_empty() {
@@ -126,14 +126,22 @@ pub fn turn_specs(transcript: &Transcript) -> Vec<TurnSpec> {
                 start: index,
                 end: index,
             });
-            stack_users = !matches!(item, Item::Continued { .. } | Item::TaskResult(_));
+            stack_users = !matches!(
+                item,
+                TimelineItem::Continued { .. } | TimelineItem::TaskResult(_)
+            );
         }
         specs.last_mut().expect("turn exists").end = index + 1;
         match item {
-            Item::Thinking { .. } | Item::Text { .. } | Item::Plan(_) | Item::TurnEnd(_) => {
+            TimelineItem::Thinking { .. }
+            | TimelineItem::Text { .. }
+            | TimelineItem::Plan(_)
+            | TimelineItem::TurnEnd(_) => {
                 stack_users = false;
             }
-            Item::Tool(tool) if tool.review.is_none() || tool.status == ToolStatus::Failed => {
+            TimelineItem::Tool(tool)
+                if tool.record.review.is_none() || tool.status == ToolBadge::Failed =>
+            {
                 stack_users = false;
             }
             _ => {}
@@ -153,7 +161,7 @@ pub fn project_turn<'a>(
     let mut turn: TurnView<'a> = new_turn(spec.key.clone());
     for (item, streaming) in turn_items(transcript, spec.start, spec.end) {
         match item {
-            Item::Continued { .. } => turn.continued = true,
+            TimelineItem::Continued { .. } => turn.continued = true,
             other => push_turn_item(&mut turn, other, streaming),
         }
     }
@@ -163,7 +171,7 @@ pub fn project_turn<'a>(
     }
     turn.interrupted = turn
         .end
-        .and_then(|end| end.stop_reason.as_deref())
+        .and_then(|end| end.end.stop_reason.as_deref())
         .is_some_and(|r| r == "cancelled")
         || turn
             .statuses
@@ -174,17 +182,17 @@ pub fn project_turn<'a>(
             *streaming
                 || matches!(
                     item,
-                    Item::Tool(tool) if matches!(tool.status, ToolStatus::Pending | ToolStatus::Running)
+                    TimelineItem::Tool(tool) if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
                 )
         }) || turn.prose.iter().any(|(_, streaming)| *streaming));
     turn
 }
 
-fn changed_files(model: &Model, work: &[(&Item, bool)]) -> Vec<ChangedFile> {
+fn changed_files(model: &Model, work: &[(&TimelineItem, bool)]) -> Vec<ChangedFile> {
     let mut files: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     for (item, _) in work {
-        if let Item::Tool(tool) = item {
-            for diff in &tool.diffs {
+        if let TimelineItem::Tool(tool) = item {
+            for diff in tool.record.diffs() {
                 let rel = relative_path(model, &diff.path).to_owned();
                 let entry = files.entry(rel).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(diff.added);
@@ -220,9 +228,9 @@ const fn new_turn(key: String) -> TurnView<'static> {
     }
 }
 
-fn push_turn_item<'a>(turn: &mut TurnView<'a>, item: &'a Item, streaming: bool) {
+fn push_turn_item<'a>(turn: &mut TurnView<'a>, item: &'a TimelineItem, streaming: bool) {
     match item {
-        Item::Text {
+        TimelineItem::Text {
             started_at,
             ended_at,
             ..
@@ -230,7 +238,7 @@ fn push_turn_item<'a>(turn: &mut TurnView<'a>, item: &'a Item, streaming: bool) 
             record_span(turn, *started_at, *ended_at);
             turn.prose.push((item, streaming));
         }
-        Item::Thinking {
+        TimelineItem::Thinking {
             started_at,
             ended_at,
             ..
@@ -238,17 +246,17 @@ fn push_turn_item<'a>(turn: &mut TurnView<'a>, item: &'a Item, streaming: bool) 
             record_span(turn, *started_at, *ended_at);
             turn.work.push((item, streaming));
         }
-        Item::Tool(tool) => {
-            if tool.review.is_some() && tool.status != ToolStatus::Failed {
+        TimelineItem::Tool(tool) => {
+            if tool.record.review.is_some() && tool.status != ToolBadge::Failed {
                 return;
             }
-            record_span(turn, tool.started_at, tool.ended_at);
+            record_span(turn, tool.record.started_at, tool.record.ended_at);
             turn.work.push((item, streaming));
         }
-        Item::Plan(plan) => {
+        TimelineItem::Plan(plan) => {
             record_span(turn, plan.at, plan.at);
         }
-        Item::Compaction(notice) => {
+        TimelineItem::Compaction(notice) => {
             let s = (notice.started_at > 0).then_some(notice.started_at);
             let e = (notice.ended_at > 0).then_some(notice.ended_at);
             record_span(turn, s, e);
@@ -256,19 +264,24 @@ fn push_turn_item<'a>(turn: &mut TurnView<'a>, item: &'a Item, streaming: bool) 
                 turn.compaction = Some(notice.status);
             }
         }
-        Item::TurnStatus {
+        TimelineItem::TurnStatus {
             key,
             stop_reason,
             text,
         } => turn
             .statuses
             .push((key.as_str(), stop_reason.as_str(), text.as_str())),
-        Item::Notice { key, kind, text } => turn.notices.push((key.as_str(), *kind, text.as_str())),
-        Item::TurnEnd(end) => {
+        TimelineItem::Notice { key, kind, text } => {
+            turn.notices.push((key.as_str(), *kind, text.as_str()));
+        }
+        TimelineItem::TurnEnd(end) => {
             record_span(turn, end.started_at, end.ended_at);
             turn.end = Some(end);
         }
-        Item::User(_) | Item::Continued { .. } | Item::TaskResult(_) | Item::Media(_) => {}
+        TimelineItem::User(_)
+        | TimelineItem::Continued { .. }
+        | TimelineItem::TaskResult(_)
+        | TimelineItem::Media(_) => {}
     }
 }
 
@@ -283,10 +296,10 @@ fn record_span(turn: &mut TurnView<'_>, start: Option<i64>, end: Option<i64>) {
 
 /// Stable virtual-row key for a top-level transcript item.
 #[must_use]
-pub fn item_row_key(item: &Item) -> String {
+pub fn item_row_key(item: &TimelineItem) -> String {
     match item {
-        Item::User(_) => format!("{}-row", item.key()),
-        Item::Continued { key, .. } => format!("turn-{key}-continued"),
+        TimelineItem::User(_) => format!("{}-row", item.key()),
+        TimelineItem::Continued { key, .. } => format!("turn-{key}-continued"),
         _ => item.key().to_owned(),
     }
 }
@@ -318,16 +331,16 @@ pub fn message_row(
             }
             let mut folds = [None, None, None];
             let selector = match item {
-                Item::User(_) | Item::TaskResult(_) => item_row_key(item),
-                Item::Compaction(_) => {
+                TimelineItem::User(_) | TimelineItem::TaskResult(_) => item_row_key(item),
+                TimelineItem::Compaction(_) => {
                     folds[0] = Some(format!("{key}-summary"));
                     key.to_owned()
                 }
-                Item::Text { .. } => format!("{}/{key}", answer_key(&turn)),
-                Item::Thinking { .. } | Item::Tool(_) => {
+                TimelineItem::Text { .. } => format!("{}/{key}", answer_key(&turn)),
+                TimelineItem::Thinking { .. } | TimelineItem::Tool(_) => {
                     folds[0] = Some(format!("{}-fold", turn.key));
                     folds[1] = Some(format!("{}-live-earlier", turn.key));
-                    if matches!(item, Item::Thinking { .. }) {
+                    if matches!(item, TimelineItem::Thinking { .. }) {
                         folds[2] = Some(key.to_owned());
                     }
                     key.to_owned()

@@ -1,4 +1,4 @@
-//! Delegated task outcome delivery cards (`TaskResult`) with expandable
+//! Delegated task outcome delivery cards (`TaskResultRow`) with expandable
 //! Markdown detail and drill-down link to the child thread.
 
 use rune::{El, Tx, col, icon, row, text};
@@ -6,7 +6,7 @@ use rune_kit::{ButtonVariant, Markdown};
 
 use crate::{
     app::Desktop,
-    model::{TaskResult, first_non_empty_line},
+    model::{TaskResultRow, first_non_empty_line},
     motion,
     theme::{CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, S4, S6, S8, S12, Size, Theme},
     ui,
@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Delegated task outcome card delivered back into its parent thread.
-pub fn task_result(s: &Desktop, result: &TaskResult, t: &Theme) -> El {
+pub fn task_result(s: &Desktop, result: &TaskResultRow, t: &Theme) -> El {
     let m = &s.model;
     let fold_key = format!("{}-detail", result.key);
     let has_detail = !result.detail.is_empty();
@@ -62,7 +62,7 @@ pub fn task_result(s: &Desktop, result: &TaskResult, t: &Theme) -> El {
 
 fn task_result_heading(
     s: &Desktop,
-    result: &TaskResult,
+    result: &TaskResultRow,
     fold_key: String,
     has_detail: bool,
     open: bool,

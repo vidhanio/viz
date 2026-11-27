@@ -38,7 +38,7 @@ pub fn loading(t: &Theme) -> El {
 pub fn empty_state(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
     match &m.connection.status {
-        Status::Error(message) => {
+        Status::Error(message) | Status::Incompatible(message) => {
             let detail = if message.trim().is_empty() {
                 "Start viz-server to reconnect."
             } else {
@@ -58,7 +58,15 @@ pub fn empty_state(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
                 .max_w(EMPTY_WIDTH)
                 .gap(S8)
                 .items_center()
-                .child(text("Offline").font(t.title).color(t.text))
+                .child(
+                    text(if matches!(m.connection.status, Status::Incompatible(_)) {
+                        "Incompatible protocol"
+                    } else {
+                        "Offline"
+                    })
+                    .font(t.title)
+                    .color(t.text),
+                )
                 .child(
                     text(detail)
                         .font(t.ui)

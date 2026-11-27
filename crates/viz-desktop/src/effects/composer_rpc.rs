@@ -19,14 +19,17 @@ impl Session<'_> {
         let client = self.client.clone();
         self.spawn_msg(async move {
             let result = client
-                .search_files(&SearchFiles {
+                .request(&SearchFiles {
                     root,
                     query,
                     limit: Some(40),
                 })
                 .await
                 .map_err(|error| error.to_string());
-            ServerMsg::FileSearchResult { request, result }
+            ServerMsg::FileSearchResult {
+                request,
+                result: result.map(|reply| reply.files),
+            }
         });
     }
 
@@ -87,8 +90,9 @@ impl Session<'_> {
         let client = self.client.clone();
         self.spawn_done(async move {
             client
-                .remove_queued_input(&RemoveQueuedInput { thread, run })
+                .request(&RemoveQueuedInput { thread, run })
                 .await
+                .map(drop)
         });
     }
 }

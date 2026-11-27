@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
 use viz_client::{
-    Client, Endpoint,
+    Driver, Endpoint,
     protocol::{
         ClientInfo, ClientKind, ReadThreadState, RequestBody, RunState, SendInput, ThreadId,
         WaitThread,
@@ -103,24 +103,32 @@ fn print_path(component: &str, path: &Path) -> anyhow::Result<()> {
 }
 
 async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
-    let hello = Client::connect(endpoint, info(), None).await?.hello;
+    let driver = Driver::connect(endpoint, info(), None).await?;
+    let hello = driver
+        .state()
+        .hello
+        .as_ref()
+        .context("missing server hello")?;
     println!(
         "{endpoint}: viz-server {} (protocol {}), environment {}",
-        hello.version, hello.protocol, hello.environment
+        hello.version,
+        hello.protocol.context("missing negotiated protocol")?,
+        hello.environment
     );
     Ok(())
 }
 
 async fn send(endpoint: &Endpoint, thread: ThreadId, text: String) -> anyhow::Result<()> {
-    let client = Client::connect(endpoint, info(), None).await?.client;
+    let client = Driver::connect(endpoint, info(), None).await?;
     let run = client
-        .send(&SendInput {
+        .request(&SendInput {
             thread,
             prompt: viz_client::protocol::Prompt::new(text),
             request_id: None,
             mode: None,
         })
-        .await?;
+        .await?
+        .run;
     loop {
         let result = client
             .request(&WaitThread {

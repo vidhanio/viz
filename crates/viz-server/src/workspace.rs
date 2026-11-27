@@ -48,7 +48,7 @@ use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
 
 pub(crate) use self::{
     blobs::StagedUpload,
-    notifications::{Change, EntityChange, WatchLease},
+    notifications::{Change, EntityChange, LiveUpdate, WatchLease},
     rpc::ROUTES,
     runs::{active_run_from, run_from},
 };
@@ -352,9 +352,9 @@ impl Workspace {
         &self,
         thread: ThreadId,
         limit: usize,
-    ) -> Result<(EntryPage, Option<EntryId>, ThreadState), Error> {
+    ) -> Result<(EntryPage, Option<EntryId>, ThreadState, (u64, u64)), Error> {
         let updates = Arc::clone(&self.updates);
-        let (page, last, mut state, worktree_path) = self
+        let (page, last, mut state, worktree_path, live_cursor) = self
             .db
             .read_snapshot(move |tx| {
                 let page = store::entries(
@@ -366,12 +366,13 @@ impl Workspace {
                 )?;
                 let last = store::latest_entry_id(tx, thread)?;
                 let (mut state, worktree_path) = store::state_row(tx, thread)?;
-                state.live = updates.latest(thread);
-                Ok((page, last, state, worktree_path))
+                let (revision, version, live) = updates.live_snapshot(thread);
+                state.live = live;
+                Ok((page, last, state, worktree_path, (revision, version)))
             })
             .await?;
         state.worktree = store::thread_worktree(worktree_path).await;
-        Ok((page, last, state))
+        Ok((page, last, state, live_cursor))
     }
 
     /// Reads the next append batch and captures its baseline once caught up,
@@ -381,7 +382,7 @@ impl Workspace {
         thread: ThreadId,
         after: Option<EntryId>,
         limit: usize,
-    ) -> Result<(Vec<Entry>, Option<ThreadState>), Error> {
+    ) -> Result<(Vec<Entry>, Option<(ThreadState, (u64, u64))>), Error> {
         let updates = Arc::clone(&self.updates);
         let (entries, state) = self
             .db
@@ -391,14 +392,15 @@ impl Workspace {
                     return Ok((entries, None));
                 }
                 let (mut state, worktree_path) = store::state_row(tx, thread)?;
-                state.live = updates.latest(thread);
-                Ok((entries, Some((state, worktree_path))))
+                let (revision, version, live) = updates.live_snapshot(thread);
+                state.live = live;
+                Ok((entries, Some((state, worktree_path, (revision, version)))))
             })
             .await?;
         let state = match state {
-            Some((mut state, worktree_path)) => {
+            Some((mut state, worktree_path, live_cursor)) => {
                 state.worktree = store::thread_worktree(worktree_path).await;
-                Some(state)
+                Some((state, live_cursor))
             }
             None => None,
         };

@@ -9,7 +9,7 @@ use super::{file_preview, inspector, lane, subagents};
 use crate::{
     app::Desktop,
     model::{
-        Item, SubagentCall, Tool, ToolAction, ToolStatus, TurnView, first_non_empty_line,
+        SubagentCall, TimelineItem, ToolAction, ToolBadge, ToolRow, TurnView, first_non_empty_line,
         format_clock_hm, humanize_tool, relative_path, subagent_call, work_group_summary,
     },
     motion,
@@ -31,9 +31,9 @@ pub enum EntryDetail {
 
 /// Returns the optional detail row key for a work-log entry when its inspector
 /// is expanded or when a streaming thought shows its live preview.
-pub fn entry_detail(s: &Desktop, item: &Item, streaming: bool) -> Option<EntryDetail> {
+pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option<EntryDetail> {
     match item {
-        Item::Thinking {
+        TimelineItem::Thinking {
             key, text: body, ..
         } => {
             let expandable = !body.trim().is_empty();
@@ -45,8 +45,8 @@ pub fn entry_detail(s: &Desktop, item: &Item, streaming: bool) -> Option<EntryDe
                 None
             }
         }
-        Item::Tool(tool) => match subagent_call(tool) {
-            Some(call) if call != SubagentCall::Spawn && tool.status != ToolStatus::Failed => None,
+        TimelineItem::Tool(tool) => match subagent_call(tool) {
+            Some(call) if call != SubagentCall::Spawn && tool.status != ToolBadge::Failed => None,
             _ => (inspector::has_inspector(tool) && s.model.is_fold_open(&tool.key, false))
                 .then(|| EntryDetail::Inspector(format!("{}-inspector", tool.key))),
         },
@@ -95,9 +95,15 @@ pub fn work_group_end_row(turn_key: &str) -> El {
 
 /// Renders one `WorkLogRow` header as a direct row of the timeline's flat
 /// growth stack.
-pub fn entry_header_row(s: &Desktop, item: &Item, streaming: bool, in_fold: bool, t: &Theme) -> El {
+pub fn entry_header_row(
+    s: &Desktop,
+    item: &TimelineItem,
+    streaming: bool,
+    in_fold: bool,
+    t: &Theme,
+) -> El {
     let row_el = match item {
-        Item::Thinking {
+        TimelineItem::Thinking {
             key,
             text: body,
             ended_at,
@@ -116,8 +122,8 @@ pub fn entry_header_row(s: &Desktop, item: &Item, streaming: bool, in_fold: bool
                     )),
             )
         }
-        Item::Tool(tool) => match subagent_call(tool) {
-            Some(call) if call != SubagentCall::Spawn && tool.status != ToolStatus::Failed => lane(
+        TimelineItem::Tool(tool) => match subagent_call(tool) {
+            Some(call) if call != SubagentCall::Spawn && tool.status != ToolBadge::Failed => lane(
                 col()
                     .key(tool.key.clone())
                     .w_full()
@@ -148,9 +154,9 @@ pub fn entry_header_row(s: &Desktop, item: &Item, streaming: bool, in_fold: bool
 
 /// Renders an expanded tool or reasoning inspector as a direct fold-gliding
 /// row of the timeline's flat growth stack.
-pub fn entry_inspector_row(s: &Desktop, item: &Item, streaming: bool, t: &Theme) -> El {
+pub fn entry_inspector_row(s: &Desktop, item: &TimelineItem, streaming: bool, t: &Theme) -> El {
     match item {
-        Item::Thinking {
+        TimelineItem::Thinking {
             key, text: body, ..
         } => motion::fold_row(lane(inspector::thought_inspector(
             s,
@@ -159,14 +165,14 @@ pub fn entry_inspector_row(s: &Desktop, item: &Item, streaming: bool, t: &Theme)
             streaming,
             t,
         ))),
-        Item::Tool(tool) => motion::fold_row(lane(inspector::tool_inspector(s, tool, t))),
+        TimelineItem::Tool(tool) => motion::fold_row(lane(inspector::tool_inspector(s, tool, t))),
         _ => unreachable!("only thinking and tool items have inspectors"),
     }
 }
 
 /// Renders the compact streaming preview row beneath a collapsed live thought.
-pub fn thought_live_preview_row(item: &Item, t: &Theme) -> El {
-    let Item::Thinking {
+pub fn thought_live_preview_row(item: &TimelineItem, t: &Theme) -> El {
+    let TimelineItem::Thinking {
         key, text: body, ..
     } = item
     else {
@@ -261,20 +267,20 @@ fn thinking_header(
 
 fn tool_header(
     s: &Desktop,
-    tool: &Tool,
+    tool: &ToolRow,
     action: ToolAction,
     expandable: bool,
     open: bool,
     t: &Theme,
 ) -> El {
-    let running = matches!(tool.status, ToolStatus::Running);
+    let running = matches!(tool.status, ToolBadge::Running);
     let (label, tooltip) = tool_display_label(s, tool, action);
-    let diff_totals = (!tool.diffs.is_empty()).then(|| {
-        tool.diffs.iter().fold((0_u32, 0_u32), |(a, d), diff| {
+    let diff_totals = (tool.record.diffs().next().is_some()).then(|| {
+        tool.record.diffs().fold((0_u32, 0_u32), |(a, d), diff| {
             (a.saturating_add(diff.added), d.saturating_add(diff.removed))
         })
     });
-    let icon_color = if tool.status == ToolStatus::Failed {
+    let icon_color = if tool.status == ToolBadge::Failed {
         t.danger
     } else if running {
         t.muted
@@ -305,7 +311,7 @@ fn tool_header(
         .child(icon_slot(
             icon(tool_icon(tool, action), ICON)
                 .color(icon_color)
-                .group_color(if tool.status == ToolStatus::Failed {
+                .group_color(if tool.status == ToolBadge::Failed {
                     t.danger
                 } else {
                     t.text
@@ -330,7 +336,12 @@ fn tool_header(
     if let Some(status_el) = tool_status_meta(tool, s.model.disclosure.tool_clock, t) {
         head = head.child(status_el);
     }
-    if let Some(clock) = tool.ended_at.or(tool.started_at).and_then(format_clock_hm) {
+    if let Some(clock) = tool
+        .record
+        .ended_at
+        .or(tool.record.started_at)
+        .and_then(format_clock_hm)
+    {
         head = head.child(
             text(clock)
                 .font(t.micro)
@@ -384,8 +395,8 @@ pub fn icon_slot(glyph: El) -> El {
 }
 
 /// Maps a tool call to its stroke-2 Lucide activity glyph.
-pub fn tool_icon(tool: &Tool, action: ToolAction) -> &'static Icon {
-    if tool.viz.is_some() {
+pub fn tool_icon(tool: &ToolRow, action: ToolAction) -> &'static Icon {
+    if tool.record.viz.is_some() {
         return &ui::BOT;
     }
     match action {
@@ -399,7 +410,7 @@ pub fn tool_icon(tool: &Tool, action: ToolAction) -> &'static Icon {
     }
 }
 
-fn tool_display_label(s: &Desktop, tool: &Tool, action: ToolAction) -> (String, Option<String>) {
+fn tool_display_label(s: &Desktop, tool: &ToolRow, action: ToolAction) -> (String, Option<String>) {
     let detail = tool.summary.trim();
     if action == ToolAction::Command {
         let cmd = detail.strip_prefix("$ ").unwrap_or(detail);
@@ -432,12 +443,13 @@ fn tool_display_label(s: &Desktop, tool: &Tool, action: ToolAction) -> (String, 
         return (format!("Fetched {detail}"), None);
     }
     let name = tool
-        .raw_name
+        .record
+        .name
         .as_deref()
         .filter(|raw| !raw.is_empty())
         .unwrap_or(&tool.name);
     let human = if matches!(name, "tool" | "other" | "") {
-        tool.title.clone()
+        tool.record.title.clone()
     } else {
         humanize_tool(name)
     };
@@ -449,11 +461,11 @@ fn tool_display_label(s: &Desktop, tool: &Tool, action: ToolAction) -> (String, 
 }
 
 /// Trailing live spinner, timeout ring, or failure status tag on a tool row.
-pub fn tool_status_meta(tool: &Tool, now: i64, t: &Theme) -> Option<El> {
+pub fn tool_status_meta(tool: &ToolRow, now: i64, t: &Theme) -> Option<El> {
     match tool.status {
-        ToolStatus::Running if tool.timeout_ms.is_some() => tool.timeout_ms.map(|limit| {
+        ToolBadge::Running if tool.timeout_ms.is_some() => tool.timeout_ms.map(|limit| {
             let label = format!("Timeout: {}", theme::duration(limit));
-            tool.started_at.map_or_else(
+            tool.record.started_at.map_or_else(
                 || {
                     icon(&ui::TIMER, ICON_SMALL)
                         .color(t.muted)
@@ -469,16 +481,16 @@ pub fn tool_status_meta(tool: &Tool, now: i64, t: &Theme) -> Option<El> {
                 },
             )
         }),
-        ToolStatus::Running => Some(ui::spinner(t)),
-        ToolStatus::Pending => Some(text("Queued").font(t.micro).color(t.faint)),
-        ToolStatus::Abandoned => Some(text("Stopped").font(t.micro).color(t.faint)),
-        ToolStatus::Failed => {
+        ToolBadge::Running => Some(ui::spinner(t)),
+        ToolBadge::Pending => Some(text("Queued").font(t.micro).color(t.faint)),
+        ToolBadge::Abandoned => Some(text("Stopped").font(t.micro).color(t.faint)),
+        ToolBadge::Failed => {
             let msg = tool
                 .exit_code
                 .filter(|&code| code != 0)
                 .map_or_else(|| "Failed".to_owned(), |code| format!("Exit {code}"));
             Some(text(msg).font(t.micro).color(t.danger))
         }
-        ToolStatus::Done => None,
+        ToolBadge::Done => None,
     }
 }

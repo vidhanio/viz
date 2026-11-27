@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use viz_client::protocol::{EntryId, FileRoot, ThreadId};
 
-use super::{Model, Tool, state::SessionId};
+use super::{Model, ToolRow, state::SessionId};
 
 /// Correlates an inline media slot or the open overlay.
 #[derive(Debug, Clone, Copy)]
@@ -236,7 +236,7 @@ pub enum ToolAction {
 impl ToolAction {
     /// Returns the action from the tool payload.
     #[must_use]
-    pub const fn of(tool: &Tool) -> Self {
+    pub const fn of(tool: &ToolRow) -> Self {
         tool.action
     }
 }

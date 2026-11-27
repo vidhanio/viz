@@ -33,8 +33,8 @@ use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
     app::{Desktop, motion_switch},
     model::{
-        Item, ToolStatus, TurnSpec, TurnView, answer_key, item_row_key, project_turn, turn_items,
-        turn_specs,
+        TimelineItem, ToolBadge, TurnSpec, TurnView, answer_key, item_row_key, project_turn,
+        turn_items, turn_specs,
     },
     motion,
     theme::{
@@ -148,7 +148,7 @@ impl RowIndex {
         for (turn_index, turn) in turns.iter().enumerate() {
             let last = turn_index + 1 == turns.len();
             let user_count = turn_items(transcript, turn.start, turn.end)
-                .filter(|(item, _)| matches!(item, Item::User(_)))
+                .filter(|(item, _)| matches!(item, TimelineItem::User(_)))
                 .count();
             let mut users = 0;
             let mut cards = Vec::new();
@@ -162,7 +162,7 @@ impl RowIndex {
                 turn_items(transcript, turn.start, turn.end).enumerate()
             {
                 let index = turn.start + offset;
-                let pos = if matches!(item, Item::User(_)) {
+                let pos = if matches!(item, TimelineItem::User(_)) {
                     users += 1;
                     match (users, user_count) {
                         (1, 1) => StackPos::Single,
@@ -178,39 +178,39 @@ impl RowIndex {
                     kind: RowKind::Item(index, pos),
                 };
                 match item {
-                    Item::User(_)
-                    | Item::Continued { .. }
-                    | Item::TaskResult(_)
-                    | Item::Compaction(_) => {
+                    TimelineItem::User(_)
+                    | TimelineItem::Continued { .. }
+                    | TimelineItem::TaskResult(_)
+                    | TimelineItem::Compaction(_) => {
                         rows.push(row());
                     }
-                    Item::Plan(_) => cards.push((false, row())),
-                    Item::Media(_) => cards.push((true, row())),
-                    Item::Thinking { .. } => {
+                    TimelineItem::Plan(_) => cards.push((false, row())),
+                    TimelineItem::Media(_) => cards.push((true, row())),
+                    TimelineItem::Thinking { .. } => {
                         any_live_work |= fold::is_live_work_item(item, streaming);
                         work.push((index, item, streaming));
                     }
-                    Item::Tool(tool) => {
-                        if tool.review.is_none() || tool.status == ToolStatus::Failed {
+                    TimelineItem::Tool(tool) => {
+                        if tool.record.review.is_none() || tool.status == ToolBadge::Failed {
                             any_live_work |= fold::is_live_work_item(item, streaming);
                             work.push((index, item, streaming));
                         }
                     }
-                    Item::Text { .. } => {
+                    TimelineItem::Text { .. } => {
                         any_streaming_prose |= streaming;
                     }
-                    Item::TurnStatus { stop_reason, .. } => {
+                    TimelineItem::TurnStatus { stop_reason, .. } => {
                         if stop_reason == "cancelled" {
                             interrupted = true;
                         }
                     }
-                    Item::TurnEnd(end) => {
+                    TimelineItem::TurnEnd(end) => {
                         has_end = true;
-                        if end.stop_reason.as_deref() == Some("cancelled") {
+                        if end.end.stop_reason.as_deref() == Some("cancelled") {
                             interrupted = true;
                         }
                     }
-                    Item::Notice { .. } => {}
+                    TimelineItem::Notice { .. } => {}
                 }
             }
 
@@ -383,7 +383,7 @@ fn push_work_entry(
     s: &Desktop,
     rows: &mut Vec<RowSpec>,
     index: usize,
-    item: &Item,
+    item: &TimelineItem,
     streaming: bool,
     in_fold: bool,
 ) {
@@ -506,9 +506,13 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
             let thread = s.model.selection.selected?;
             let (entry, full) = item.partial_entry()?;
             let open = match item {
-                Item::Plan(_) | Item::Compaction(_) | Item::TaskResult(_) => true,
-                Item::User(user) => s.model.is_fold_open(&format!("{}-full", user.key), false),
-                Item::Tool(tool) => s.model.is_fold_open(&tool.key, false),
+                TimelineItem::Plan(_)
+                | TimelineItem::Compaction(_)
+                | TimelineItem::TaskResult(_) => true,
+                TimelineItem::User(user) => {
+                    s.model.is_fold_open(&format!("{}-full", user.key), false)
+                }
+                TimelineItem::Tool(tool) => s.model.is_fold_open(&tool.key, false),
                 _ => false,
             };
             (open
@@ -634,22 +638,22 @@ fn detached_bottom(s: &mut Desktop, at_bottom: bool) -> bool {
     }
 }
 
-fn render_item(s: &Desktop, item: &Item, pos: StackPos, t: &Theme) -> El {
+fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El {
     let card = match item {
-        Item::User(user) => {
+        TimelineItem::User(user) => {
             return lane(user_row::user_row(s, user, pos, t).pb(S4));
         }
-        Item::Continued { resumed, .. } => {
+        TimelineItem::Continued { resumed, .. } => {
             return lane(dividers::continued_divider(
                 &item_row_key(item),
                 *resumed,
                 t,
             ));
         }
-        Item::TaskResult(result) => task_result::task_result(s, result, t),
-        Item::Compaction(notice) => dividers::compaction_divider(s, notice, t),
-        Item::Plan(plan) => plan_card::plan_card(s, plan, t),
-        Item::Media(media) => dividers::media_card(s, media, t),
+        TimelineItem::TaskResult(result) => task_result::task_result(s, result, t),
+        TimelineItem::Compaction(notice) => dividers::compaction_divider(s, notice, t),
+        TimelineItem::Plan(plan) => plan_card::plan_card(s, plan, t),
+        TimelineItem::Media(media) => dividers::media_card(s, media, t),
         _ => unreachable!("only independently rendered items have item rows"),
     };
     if let Some((entry, full)) = item.partial_entry()
@@ -657,8 +661,8 @@ fn render_item(s: &Desktop, item: &Item, pos: StackPos, t: &Theme) -> El {
     {
         let key = item.key().to_owned();
         let title = match item {
-            Item::Plan(_) => "Plan",
-            Item::TaskResult(_) => "Task result",
+            TimelineItem::Plan(_) => "Plan",
+            TimelineItem::TaskResult(_) => "Task result",
             _ => "Compaction summary",
         };
         let action = rune_kit::Button::new(format!("View full {}", title.to_lowercase()))
@@ -691,7 +695,7 @@ fn render_answer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme) -
         answer = answer.hover_group();
     }
     for (item, streaming) in &turn.prose {
-        if let Item::Text {
+        if let TimelineItem::Text {
             key, text: source, ..
         } = item
         {

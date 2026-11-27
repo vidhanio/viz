@@ -181,10 +181,11 @@ struct Line {
 }
 
 pub(super) fn page(page: EntryPage) -> Page {
+    let mut fold = viz_protocol::TranscriptFold::default();
+    fold.extend(page.entries);
     Page {
-        entries: page
-            .entries
-            .into_iter()
+        entries: fold
+            .into_entries()
             .map(|entry| line(entry, TEXT, OUTPUT))
             .collect(),
         before: page.before,

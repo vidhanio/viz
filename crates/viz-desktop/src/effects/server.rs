@@ -8,10 +8,12 @@ use rune::AppHandle;
 use tokio::{sync::mpsc, task::JoinSet};
 use viz_client::{
     Client, Connection, ContentClient, Endpoint, Error,
+    core::{Change, Core, Event},
+    driver,
     protocol::{
         CancelTask, ClientInfo, ClientKind, ConfigureThread, DeleteDraft, DeleteThread, Draft,
-        DraftId, ListDrafts, ListEnvironments, ListTasks, MoveThread, Notification, SaveDraft,
-        ThreadId,
+        DraftId, ListDrafts, ListEnvironments, ListHarnesses, ListTasks, MoveThread, Notification,
+        SaveDraft, StopThread, ThreadChange, ThreadId, Unwatch,
     },
 };
 
@@ -160,10 +162,7 @@ async fn run(
         };
         let automatic = !lost.is_permanent();
         tracing::debug!(%endpoint, automatic, "server connection unavailable");
-        dispatch_global(
-            ui,
-            ServerMsg::StatusChanged(Status::Error(lost.to_string())),
-        );
+        dispatch_global(ui, ServerMsg::StatusChanged(Status::from(&lost)));
         signal(&mut first);
         let retry = tokio::time::sleep(backoff);
         backoff = (backoff * 2).min(MAX_RETRY);
@@ -216,11 +215,9 @@ async fn session(
         client,
         content,
         environment: Arc::from(hello.environment.as_str()),
-        workspace_rev: 0,
+        core: Core::default(),
         watched: None,
         watch_generation: Ticket::default(),
-        retiring_watch: None,
-        awaiting_baseline: false,
         git_watched: None,
         jobs: JoinSet::new(),
     };
@@ -319,11 +316,9 @@ pub(super) struct Session<'a> {
     pub(super) client: Client,
     pub(super) content: ContentClient,
     pub(super) environment: Arc<str>,
-    pub(super) workspace_rev: u64,
+    pub(super) core: Core,
     pub(super) watched: Option<ThreadId>,
     pub(super) watch_generation: Ticket,
-    retiring_watch: Option<(ThreadId, Ticket)>,
-    awaiting_baseline: bool,
     pub(super) git_watched: Option<ThreadId>,
     pub(super) jobs: JoinSet<BackgroundReply>,
 }
@@ -355,13 +350,13 @@ impl Session<'_> {
                 let client = self.client.clone();
                 self.jobs.spawn(async move {
                     let result = client
-                        .configure_thread(&ConfigureThread {
+                        .request(&ConfigureThread {
                             thread,
                             option,
                             value,
                         })
                         .await;
-                    BackgroundReply::Configured(ticket, result)
+                    BackgroundReply::Configured(ticket, result.map(drop))
                 });
             }
             let result = tokio::select! {
@@ -400,7 +395,7 @@ impl Session<'_> {
                         return Ended::Lost(Error::Closed);
                     }
                 },
-                command = commands.recv(), if !self.awaiting_baseline => match command {
+                command = commands.recv() => match command {
                     Some(ServerEffect::Environment { environment, thread }) => {
                         let _ = drafts.flush(self).await;
                         return Ended::Environment { target: environment, thread };
@@ -484,37 +479,42 @@ impl Session<'_> {
         hello: viz_client::protocol::Hello,
         selected: &mut Option<ThreadId>,
     ) -> viz_client::Result<()> {
-        let list_tasks = ListTasks::default();
+        self.core.apply(Event::Connected(hello.clone()));
+        let list_harnesses = ListHarnesses {};
         let list_envs = ListEnvironments {};
-        let (thread_list, project_list, draft_list, task_list, harnesses, environments) = tokio::try_join!(
-            self.client.list_threads_snapshot(),
-            self.client.list_projects_snapshot(),
-            self.client.request(&ListDrafts {}),
-            self.client.request(&list_tasks),
-            self.client.list_harnesses(),
+        let (workspace, harnesses, environments) = tokio::try_join!(
+            Self::execute(&self.client, &mut self.core, Event::WatchWorkspace),
+            self.client.request(&list_harnesses),
             self.client.request(&list_envs),
         )?;
-        let rev = thread_list
-            .rev
-            .min(project_list.rev)
-            .min(draft_list.rev)
-            .min(task_list.rev);
-        self.workspace_rev = rev;
-        let mut projects = project_list.projects;
-        projects.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
-        if let Some(thread) = *selected {
-            match self.switch(Some(thread)).await {
+        let Some(Change::WorkspaceSnapshot(workspace)) = workspace else {
+            return Err(Error::Closed);
+        };
+        let initial_thread = if let Some(thread) = *selected {
+            match Self::execute(&self.client, &mut self.core, Event::WatchThread(thread)).await {
+                Ok(change) => {
+                    self.watched = Some(thread);
+                    change
+                }
                 Err(Error::Rpc {
                     code: ErrorCode::NOT_FOUND,
                     ..
-                }) => *selected = None,
-                result => result?,
+                }) => {
+                    self.core.apply(Event::UnwatchThread);
+                    *selected = None;
+                    None
+                }
+                Err(error) => return Err(error),
             }
-        }
+        } else {
+            None
+        };
         let host = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
             .await
             .ok()
             .flatten();
+        let mut projects = workspace.state.projects;
+        projects.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
         dispatch_global(
             self.ui,
             ServerMsg::Connected {
@@ -522,16 +522,19 @@ impl Session<'_> {
                 version: hello.version,
                 environment: hello.environment,
                 local_host: host.as_ref() == Some(&hello.host.0),
-                rev,
+                rev: workspace.seq,
                 environments: environments.environments,
-                harnesses,
+                harnesses: harnesses.harnesses,
                 projects,
-                drafts: draft_list.drafts,
-                threads: thread_list.threads,
-                tasks: task_list.tasks,
+                drafts: workspace.state.drafts,
+                threads: workspace.state.threads,
+                tasks: workspace.state.tasks,
                 watched: *selected,
             },
         );
+        if let Some(change) = initial_thread {
+            self.on_change(change);
+        }
         Ok(())
     }
 
@@ -625,11 +628,12 @@ impl Session<'_> {
                 let client = self.client.clone();
                 self.spawn_done(async move {
                     client
-                        .delete_thread(&DeleteThread {
+                        .request(&DeleteThread {
                             thread,
                             remove_worktree,
                         })
                         .await
+                        .map(drop)
                 });
                 Ok(())
             }
@@ -649,7 +653,15 @@ impl Session<'_> {
             }
             ServerEffect::Abort(id) => {
                 let client = self.client.clone();
-                self.spawn_done(async move { client.stop_thread(id).await });
+                self.spawn_done(async move {
+                    client
+                        .request(&StopThread {
+                            thread: id,
+                            run: None,
+                        })
+                        .await
+                        .map(drop)
+                });
                 Ok(())
             }
             ServerEffect::Resume(thread) => {
@@ -726,7 +738,7 @@ impl Session<'_> {
             }
             ServerEffect::SendInput(input) => {
                 let client = self.client.clone();
-                self.spawn_done(async move { client.send(&input).await.map(drop) });
+                self.spawn_done(async move { client.request(&input).await.map(drop) });
                 Ok(())
             }
             ServerEffect::Fork {
@@ -774,145 +786,134 @@ impl Session<'_> {
     }
 
     async fn select(&mut self, thread: ThreadId, generation: Ticket) -> viz_client::Result<()> {
-        if self.watched == Some(thread) {
-            self.client.unwatch(thread).await?;
-            self.watched = None;
-        }
-        if let Err(error) = self.client.watch(thread).await {
-            let previous = self.watched;
-            let closed = matches!(error, Error::Closed);
-            self.dispatch(ServerMsg::SelectFailed {
-                generation,
-                failed: thread,
-                previous,
-                error: error.to_string(),
-            });
-            if closed {
-                return Err(error);
+        let previous = self.watched;
+        match Self::execute(&self.client, &mut self.core, Event::WatchThread(thread)).await {
+            Ok(Some(change)) => {
+                self.watched = Some(thread);
+                self.watch_generation = generation;
+                self.on_change(change);
+                if let Some(old) = previous.filter(|old| *old != thread) {
+                    self.release(old).await?;
+                }
             }
-            return Ok(());
+            Ok(None) => return Err(Error::Closed),
+            Err(error) => {
+                self.core.apply(Event::WatchThreadFailed);
+                self.dispatch(ServerMsg::SelectFailed {
+                    generation,
+                    failed: thread,
+                    previous,
+                    error: error.to_string(),
+                });
+                if matches!(error, Error::Closed) {
+                    return Err(error);
+                }
+            }
         }
-        if let Some(old) = self.retiring_watch.take() {
-            self.client.unwatch(old.0).await?;
-        }
-        self.retiring_watch = self.watched.map(|old| (old, self.watch_generation));
-        self.watched = Some(thread);
-        self.watch_generation = generation;
-        self.awaiting_baseline = true;
         Ok(())
     }
 
-    fn generation_for(&self, thread: ThreadId) -> Option<Ticket> {
-        if self.watched == Some(thread) && !self.awaiting_baseline {
-            return Some(self.watch_generation);
-        }
-        self.retiring_watch
-            .filter(|(old, _)| *old == thread)
-            .map(|(_, generation)| generation)
+    pub(super) async fn execute(
+        client: &Client,
+        core: &mut Core,
+        event: Event,
+    ) -> viz_client::Result<Option<Change>> {
+        let transition = core.apply(event);
+        let Some(command) = transition.command else {
+            return Ok(transition.change);
+        };
+        let reply = driver::execute(client, command).await?;
+        Ok(core.apply(reply).change)
     }
 
     async fn on_notification(&mut self, notification: Notification) -> viz_client::Result<()> {
-        match notification {
-            Notification::WorkspaceDelta {
-                base_rev,
-                rev,
+        match Self::execute(
+            &self.client,
+            &mut self.core,
+            Event::Notification(notification),
+        )
+        .await
+        {
+            Ok(Some(change)) => self.on_change(change),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "stream resync failed");
+                return Err(Error::Closed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn on_change(&self, change: Change) {
+        let generation = self.watch_generation;
+        match change {
+            Change::WorkspaceSnapshot(snapshot) => self.dispatch(ServerMsg::WorkspaceSynced {
+                environment: self.environment.to_string(),
+                rev: snapshot.seq,
+                projects: snapshot.state.projects,
+                drafts: snapshot.state.drafts,
+                threads: snapshot.state.threads,
+                tasks: snapshot.state.tasks,
+            }),
+            Change::Workspace { seq, changes } => self.dispatch(ServerMsg::WorkspaceDelta {
+                environment: self.environment.to_string(),
+                rev: seq,
                 changes,
-            } => {
-                if rev <= self.workspace_rev {
-                    return Ok(());
-                }
-                let needs_resync = base_rev > self.workspace_rev
-                    || changes.iter().any(|change| {
-                        matches!(change, viz_client::protocol::WorkspaceChange::Resync)
-                    });
-                if needs_resync {
-                    self.refresh_list().await
-                } else {
-                    self.workspace_rev = rev;
-                    self.dispatch(ServerMsg::WorkspaceDelta {
-                        environment: self.environment.to_string(),
-                        rev,
-                        changes,
-                    });
-                    Ok(())
-                }
+            }),
+            Change::Harnesses => self.dispatch(ServerMsg::HarnessesChanged),
+            Change::ThreadSnapshot { thread, state } => {
+                self.dispatch(ServerMsg::ThreadView {
+                    generation,
+                    thread,
+                    entries: state.page.entries,
+                    reset: true,
+                    before: state.page.before,
+                });
+                self.dispatch(ServerMsg::ThreadState {
+                    generation,
+                    thread,
+                    state: Box::new(state.state),
+                });
             }
-            Notification::HarnessesChanged(_) => {
-                self.dispatch(ServerMsg::HarnessesChanged);
-                Ok(())
-            }
-            Notification::ThreadState { thread, state } => {
-                if let Some(generation) = self.generation_for(thread) {
-                    self.dispatch(ServerMsg::ThreadState {
-                        generation,
-                        thread,
-                        state,
-                    });
-                }
-                Ok(())
-            }
-            Notification::ThreadLive { thread, delta } => {
-                if let Some(generation) = self.generation_for(thread) {
-                    self.dispatch(ServerMsg::ThreadLive {
-                        generation,
-                        thread,
-                        delta: Box::new(delta),
-                    });
-                }
-                Ok(())
-            }
-            Notification::ThreadView {
-                thread,
-                entries,
-                reset,
-                before,
-            } => {
-                if reset && self.watched == Some(thread) {
-                    self.awaiting_baseline = false;
-                }
-                if let Some(generation) = self.generation_for(thread) {
-                    self.dispatch(ServerMsg::ThreadView {
-                        generation,
-                        thread,
-                        entries,
-                        reset,
-                        before,
-                    });
-                    if reset
-                        && self.watched == Some(thread)
-                        && let Some((old, _)) = self.retiring_watch.take()
-                    {
-                        self.client.unwatch(old).await?;
-                    }
-                }
-                Ok(())
-            }
-            Notification::GitChanged { thread, status } => {
-                if self.git_watched == Some(thread) {
-                    self.dispatch(ServerMsg::Git(crate::update::GitMsg::Status(
-                        thread, status,
-                    )));
-                }
-                Ok(())
-            }
+            Change::Thread { thread, change } => match change {
+                ThreadChange::State(state) => self.dispatch(ServerMsg::ThreadState {
+                    generation,
+                    thread,
+                    state,
+                }),
+                ThreadChange::Live(delta) => self.dispatch(ServerMsg::ThreadLive {
+                    generation,
+                    thread,
+                    delta: Box::new(delta),
+                }),
+                ThreadChange::Append(entries) => self.dispatch(ServerMsg::ThreadView {
+                    generation,
+                    thread,
+                    entries,
+                    reset: false,
+                    before: None,
+                }),
+            },
+            Change::Git { thread, status } => self.dispatch(ServerMsg::Git(
+                crate::update::GitMsg::Status(thread, status),
+            )),
+            Change::Query { .. } => {}
         }
     }
 
     async fn switch(&mut self, thread: Option<ThreadId>) -> viz_client::Result<()> {
-        if let Some((old, _)) = self.retiring_watch.take() {
-            self.client.unwatch(old).await?;
+        if let Some(thread) = thread {
+            return self.select(thread, Ticket::default()).await;
         }
-        if thread == self.watched {
-            return Ok(());
+        self.core.apply(Event::UnwatchThread);
+        if let Some(previous) = self.watched.take() {
+            self.release(previous).await?;
         }
-        if let Some(id) = thread {
-            self.client.watch(id).await?;
-        }
-        let previous = self.watched;
-        self.watched = thread;
-        if let Some(previous) = previous
-            && let Err(error) = self.client.unwatch(previous).await
-        {
+        Ok(())
+    }
+
+    async fn release(&self, thread: ThreadId) -> viz_client::Result<()> {
+        if let Err(error) = self.client.request(&Unwatch { thread }).await {
             if matches!(error, Error::Closed) {
                 return Err(error);
             }

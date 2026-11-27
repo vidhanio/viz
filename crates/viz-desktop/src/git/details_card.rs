@@ -11,7 +11,7 @@ use crate::{
     app::Desktop,
     effects::git::Request,
     model::{
-        AgentStanding, Item, child_link, delegated_task, first_non_empty_line,
+        AgentStanding, TimelineItem, child_link, delegated_task, first_non_empty_line,
         git::{self, CARD_WIDTH, Density},
         local_child, spawned_subagent, subagent_title, thread_title,
     },
@@ -167,7 +167,7 @@ fn subagents(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Optio
         .chain(&transcript.acp_partial)
         .rev()
         .filter_map(|item| match item {
-            Item::Tool(tool) if spawned_subagent(tool) => Some(tool),
+            TimelineItem::Tool(tool) if spawned_subagent(tool) => Some(tool),
             _ => None,
         });
     let is_local = |environment: Option<&str>| {

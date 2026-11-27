@@ -8,7 +8,7 @@ use viz_client::protocol::{
     Worktree,
 };
 
-use super::{async_slot::AsyncSlot, composer_state::DraftData, transcript::Transcript};
+use super::{AsyncSlot, composer_state::DraftData, transcript::Transcript};
 
 /// A Git project's branches and worktrees loaded on demand for checkout menus.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,10 +56,9 @@ pub struct EnvState {
     pub rev: u64,
     projects: BTreeMap<String, Project>,
     project_order: Vec<String>,
-    pub(crate) project_edits: HashMap<String, (super::Ticket, Project)>,
+    pub edits: viz_client::core::Overlay,
     threads: BTreeMap<ThreadId, ThreadSummary>,
     thread_order: Vec<ThreadId>,
-    pub(crate) thread_edits: HashMap<ThreadId, (super::Ticket, ThreadSummary)>,
     /// Active open transcript and live state (at most one thread at a time).
     open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
@@ -87,7 +86,7 @@ impl EnvState {
     /// overrides, and prompt history.
     pub fn clear_server_data(&mut self) {
         self.rev = 0;
-        self.clear_edits();
+        self.edits.clear();
         self.projects.clear();
         self.project_order.clear();
         self.threads.clear();
@@ -96,18 +95,6 @@ impl EnvState {
         self.checkouts.clear();
         self.harnesses.clear();
         self.tasks.clear();
-    }
-
-    pub(crate) fn clear_edits(&mut self) {
-        self.project_edits.clear();
-        self.thread_edits.clear();
-    }
-
-    pub(crate) fn finish_edit(&mut self, ticket: super::Ticket) {
-        self.project_edits
-            .retain(|_, (current, _)| *current != ticket);
-        self.thread_edits
-            .retain(|_, (current, _)| *current != ticket);
     }
 
     /// Replaces the cached projects while preserving caller order.
@@ -148,7 +135,8 @@ impl EnvState {
     /// Looks up a project by its absolute path.
     #[must_use]
     pub fn project(&self, path: &str) -> Option<&Project> {
-        self.project_edits
+        self.edits
+            .projects
             .get(path)
             .map(|(_, project)| project)
             .or_else(|| self.projects.get(path))
@@ -261,7 +249,8 @@ impl EnvState {
     /// Looks up a thread summary by id.
     #[must_use]
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
-        self.thread_edits
+        self.edits
+            .threads
             .get(&id)
             .map(|(_, thread)| thread)
             .or_else(|| self.threads.get(&id))

@@ -8,7 +8,7 @@ use viz_client::protocol::SearchMatch;
 use super::file_preview::line_range;
 use crate::{
     app::Desktop,
-    model::{Tool, plural, relative_path},
+    model::{ToolRow, plural, relative_path},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S8, S10, Theme},
     ui::{self},
     update::{Msg, TimelineMsg},
@@ -18,7 +18,7 @@ use crate::{
 const SEARCH_MAX_H: f32 = 240.0;
 
 /// Renders a scrollable card of parsed file or URL matches for `tool`.
-pub fn search_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
+pub fn search_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
     let header = row()
         .key("search-header")
         .w_full()
@@ -36,15 +36,15 @@ pub fn search_inspector(s: &Desktop, tool: &Tool, t: &Theme) -> El {
         .child(
             text(format!(
                 "{} {}",
-                tool.search_matches.len(),
-                plural(tool.search_matches.len(), "match", "matches")
+                tool.search_matches().len(),
+                plural(tool.search_matches().len(), "match", "matches")
             ))
             .font(t.micro)
             .color(t.faint),
         );
 
     let list = col().w_full().padding(S6).gap(S2).children(
-        tool.search_matches
+        tool.search_matches()
             .iter()
             .enumerate()
             .map(|(i, hit)| search_hit_row(s, i, hit, t)),

@@ -34,6 +34,7 @@ impl<T> AsyncSlot<T> {
         true
     }
 
+    #[must_use]
     pub const fn ticket(&self) -> Option<super::Ticket> {
         if let Self::Loading(ticket) = self {
             Some(*ticket)

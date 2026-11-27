@@ -12,7 +12,7 @@ use super::data::{
     preview_read, preview_text, preview_thread, preview_tool, preview_tool_entry, prompt, response,
     thread_state, transcript,
 };
-use crate::model::{Checkouts, Model, PaneSwitch, Status, Transcript, async_slot::AsyncSlot};
+use crate::model::{AsyncSlot, Checkouts, Model, PaneSwitch, Status, Transcript};
 
 /// Populates the baseline connected workspace model.
 pub(super) fn seed_workspace(m: &mut Model) {

@@ -23,19 +23,7 @@ pub const SIDEBAR_DEFAULT_WIDTH: f32 = 264.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 /// Maximum resizable sidebar width in points.
 pub const SIDEBAR_MAX_WIDTH: f32 = 440.0;
-/// The server connection status shown in the sidebar footer and empty state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Status {
-    /// Trying to connect.
-    Connecting,
-    /// Connected to a server of this version.
-    Connected {
-        /// Server version string.
-        version: String,
-    },
-    /// Not connected, and why.
-    Error(String),
-}
+pub use viz_client::core::{SessionId, Status, ThreadWatch, WatchPhase};
 
 /// Direction the main pane and toolbar title move when switching threads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,14 +42,6 @@ pub enum PaneSwitch {
     /// Cross-fade (drafts or unlisted targets).
     Fade,
 }
-
-/// Monotonic identifier for one live WebSocket connection session.
-///
-/// `SessionId(0)` is the inactive sentinel used while disconnected or switching
-/// environments so late replies from a prior connection are dropped at the
-/// reducer boundary.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct SessionId(pub u64);
 
 /// Maximum concurrent content-plane inline image thumbnail fetches per session.
 pub const MAX_CONCURRENT_MEDIA_FETCHES: usize = 4;
@@ -284,56 +264,6 @@ impl NewThread {
                 .as_deref()
                 .map_or(runner.default, |id| id == runner.id)
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThreadWatch {
-    pub thread: ThreadId,
-    pub generation: super::Ticket,
-}
-
-/// A replacement watch keeps its predecessor live until the new baseline.
-#[derive(Debug, Clone, Copy, Default)]
-pub enum WatchPhase {
-    #[default]
-    Closed,
-    Loading {
-        requested: ThreadWatch,
-        previous: Option<ThreadWatch>,
-    },
-    Live(ThreadWatch),
-}
-
-impl WatchPhase {
-    pub const fn live(self) -> Option<ThreadWatch> {
-        match self {
-            Self::Closed => None,
-            Self::Loading { previous, .. } => previous,
-            Self::Live(watch) => Some(watch),
-        }
-    }
-
-    pub const fn requested(self) -> Option<ThreadWatch> {
-        match self {
-            Self::Loading { requested, .. } => Some(requested),
-            Self::Closed | Self::Live(_) => None,
-        }
-    }
-
-    pub const fn begin(&mut self, requested: ThreadWatch) {
-        *self = Self::Loading {
-            requested,
-            previous: self.live(),
-        };
-    }
-
-    pub fn fail(&mut self, requested: ThreadWatch) -> bool {
-        if self.requested() != Some(requested) {
-            return false;
-        }
-        *self = self.live().map_or(Self::Closed, Self::Live);
-        true
     }
 }
 

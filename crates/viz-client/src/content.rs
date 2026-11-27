@@ -12,7 +12,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{
     BlobInfo, ClientInfo, ConnectionChannel, ContentRequest, ContentResponse, ContentVariant,
-    EntryId, FileRoot, HelloParams, PROTOCOL_VERSION, ThreadId, decode_content_frame_offset,
+    EntryId, FileRoot, HelloParams, PROTOCOL_RANGE, ThreadId, decode_content_frame_offset,
     encode_content_frame, limits, rpc::ErrorCode,
 };
 
@@ -84,7 +84,7 @@ impl ContentClient {
         let (transport, _) = Transport::connect(
             endpoint,
             HelloParams {
-                protocol: PROTOCOL_VERSION,
+                supported: PROTOCOL_RANGE,
                 client: info,
                 environment,
                 channel: ConnectionChannel::Content,

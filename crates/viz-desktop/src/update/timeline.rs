@@ -10,7 +10,9 @@ use viz_client::protocol::{
 use super::selection::{focus_draft, open_in_environment, open_thread, select_thread};
 use crate::{
     effects::{EditSync, Effect, ServerEffect},
-    model::{EntryAction, FilePreview, FilePreviewBody, Item, Model, PreviewFile, PreviewLines},
+    model::{
+        EntryAction, FilePreview, FilePreviewBody, Model, PreviewFile, PreviewLines, TimelineItem,
+    },
 };
 
 /// Messages emitted by timeline rows, folds, inspectors, and cards.
@@ -151,7 +153,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                     .items
                     .iter()
                     .find(|item| item.key() == target)
-                    .and_then(Item::partial_entry)
+                    .and_then(TimelineItem::partial_entry)
                     && full <= viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES
                 {
                     request_entry(model, target.to_owned(), entry, &mut effects);
@@ -247,7 +249,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                 let trimmed_key = load_prompt
                     .then(|| {
                         model.transcript().items.iter().find_map(|item| match item {
-                            Item::User(user)
+                            TimelineItem::User(user)
                                 if user.entry_id == Some(entry) && user.full.is_some() =>
                             {
                                 Some(user.key.clone())
@@ -927,7 +929,7 @@ pub(super) fn apply_loaded_attachment_to_preview(
 fn lookup_attachment_meta(model: &Model, thread: ThreadId, id: &str) -> (String, String) {
     if let Some(open) = model.cache().open_thread(thread) {
         for item in &open.transcript.items {
-            if let Item::User(user) = item
+            if let TimelineItem::User(user) = item
                 && let Some(att) = user.prompt.attachments().find(|a| a.id == id)
             {
                 return (att.name, att.mime);

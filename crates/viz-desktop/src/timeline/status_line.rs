@@ -227,13 +227,18 @@ fn sync_line(s: &Desktop, t: &Theme) -> Option<El> {
             Vec::new(),
             t,
         )),
-        Status::Error(reason) => {
+        Status::Error(reason) | Status::Incompatible(reason) => {
             let detail = reason.trim();
             Some(status_line(
                 "status-sync",
                 Some("alert"),
                 icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(t.warning)),
-                "Offline".to_owned(),
+                if matches!(s.model.connection.status, Status::Incompatible(_)) {
+                    "Incompatible protocol"
+                } else {
+                    "Offline"
+                }
+                .to_owned(),
                 (!detail.is_empty()).then(|| detail.to_owned()),
                 Vec::new(),
                 t,

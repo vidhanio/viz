@@ -19,8 +19,9 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    ConnectionChannel, Empty, ListEnvironments, Method, TaskId, Unwatch, UnwatchGit, Watch,
-    WatchGit, Watching, WorkspaceChange,
+    ConnectionChannel, Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, TaskId,
+    ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, Watching,
+    WorkspaceChange, WorkspaceSnapshot,
 };
 
 use super::{Server, parse_request, session};
@@ -28,10 +29,10 @@ use crate::{
     error::{Error, RequestError},
     rpc::{CallCtx, Principal},
     wire::{
-        ClientKind, EntryId, Hello, HelloParams, Id, Notification, PROTOCOL_VERSION, Request,
-        Response, ThreadId, ThreadState, params, raw_params,
+        ClientKind, EntryId, Hello, HelloParams, Id, Notification, Request, Response, ThreadId,
+        ThreadState, params, raw_params,
     },
-    workspace::{Change, EntityChange, WatchLease},
+    workspace::{Change, EntityChange, LiveUpdate, WatchLease},
 };
 
 const PAGE: usize = 500;
@@ -72,9 +73,7 @@ pub(super) async fn connect(
             return Ok(());
         }
     };
-    let params = match params::<HelloParams>(&request)
-        .and_then(|params| server.hello(&params).map(|hello| (params, hello)))
-    {
+    let params = match params::<HelloParams>(&request) {
         Ok(pair) => pair,
         Err(error) => {
             session::send_hello(
@@ -86,7 +85,17 @@ pub(super) async fn connect(
             return Ok(());
         }
     };
-    let (mut params, hello) = params;
+    let mut params = params;
+    let hello = server.hello(&params);
+    if hello.protocol.is_none() {
+        session::send_hello(
+            &mut socket,
+            json_message(&Response::new(request.id, Ok(hello)))?,
+            &server.stop,
+        )
+        .await?;
+        return Ok(());
+    }
     if let Some(environment) = params
         .environment
         .take()
@@ -163,52 +172,83 @@ fn json_message(value: &impl Serialize) -> serde_json::Result<Message> {
 }
 
 struct WatchCursor {
+    stream: StreamId,
+    seq: u64,
     last: Option<EntryId>,
     state: ThreadState,
+    live_cursor: (u64, u64),
     _lease: Option<WatchLease>,
+}
+
+impl WatchCursor {
+    const fn delta(&mut self, change: ThreadChange) -> Notification {
+        let base = self.seq;
+        self.seq += 1;
+        Notification::ThreadDelta(Delta {
+            stream: self.stream,
+            base,
+            seq: self.seq,
+            change,
+        })
+    }
 }
 
 async fn watch_thread(
     server: &Server,
-    thread: ThreadId,
-    outgoing: &mpsc::Sender<Message>,
+    Watch { thread, stream }: Watch,
     app: bool,
-) -> Result<Result<WatchCursor, Error>> {
-    let (page, last, state) = match server.workspace.watch_snapshot(thread, PAGE).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => return Ok(Err(error)),
-    };
+) -> Result<(WatchCursor, Snapshot<ThreadSnapshot>), Error> {
     let lease = if app {
-        match server.workspace.open_watch(thread).await {
-            Ok(lease) => Some(lease),
-            Err(error) => return Ok(Err(error)),
-        }
+        Some(server.workspace.open_watch(thread).await?)
     } else {
         None
     };
-    send_note(
-        outgoing,
-        Notification::ThreadView {
-            thread,
-            reset: true,
-            entries: page.entries,
-            before: page.before,
+    let (page, last, state, live_cursor) = server.workspace.watch_snapshot(thread, PAGE).await?;
+    let seq = 0;
+    let snapshot = Snapshot {
+        stream,
+        seq,
+        state: ThreadSnapshot {
+            page,
+            state: state.clone(),
         },
-    )
-    .await?;
-    send_note(
-        outgoing,
-        Notification::ThreadState {
-            thread,
-            state: Box::new(state.clone()),
-        },
-    )
-    .await?;
-    Ok(Ok(WatchCursor {
+    };
+    let cursor = WatchCursor {
+        stream,
+        seq,
         last,
         state,
+        live_cursor,
         _lease: lease,
-    }))
+    };
+    Ok((cursor, snapshot))
+}
+
+async fn watch_workspace(
+    server: &Server,
+    stream: StreamId,
+) -> Result<Snapshot<WorkspaceSnapshot>, Error> {
+    loop {
+        let seq = server.workspace.revision();
+        let (projects, drafts, threads, tasks) = tokio::try_join!(
+            server.workspace.list_projects(),
+            server.workspace.list_drafts(),
+            server.workspace.list_threads(None, None),
+            server.tasks.list(None),
+        )?;
+        if seq == server.workspace.revision() {
+            return Ok(Snapshot {
+                stream,
+                seq,
+                state: WorkspaceSnapshot {
+                    projects,
+                    drafts,
+                    threads,
+                    tasks,
+                },
+            });
+        }
+    }
 }
 
 async fn send_note(outgoing: &mpsc::Sender<Message>, value: Notification) -> Result<()> {
@@ -240,19 +280,13 @@ async fn refresh_watch(
         let last = entries.last().map(|entry| entry.id).or(watch.last);
         let has_entries = !entries.is_empty();
         if has_entries {
-            send_note(
-                outgoing,
-                Notification::ThreadView {
-                    thread,
-                    entries,
-                    reset: false,
-                    before: None,
-                },
-            )
-            .await?;
+            send_note(outgoing, watch.delta(ThreadChange::Append(entries))).await?;
         }
         watch.last = last;
-        let Some(state) = state else { continue };
+        let Some((state, live_cursor)) = state else {
+            continue;
+        };
+        watch.live_cursor = live_cursor;
         if state != watch.state {
             let mut previous = watch.state.clone();
             let previous_live = previous.live.take();
@@ -261,14 +295,11 @@ async fn refresh_watch(
             let note = if previous == next {
                 let delta =
                     viz_protocol::LiveDelta::between(previous_live.as_ref(), next_live.as_ref());
-                Notification::ThreadLive { thread, delta }
+                ThreadChange::Live(delta)
             } else {
-                Notification::ThreadState {
-                    thread,
-                    state: Box::new(state.clone()),
-                }
+                ThreadChange::State(Box::new(state.clone()))
             };
-            send_note(outgoing, note).await?;
+            send_note(outgoing, watch.delta(note)).await?;
         }
         watch.state = state;
         break;
@@ -292,9 +323,14 @@ async fn local_session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx) -> 
 
 struct WatchCommand {
     id: Id<'static>,
-    thread: ThreadId,
-    watching: bool,
+    request: Subscription,
     done: oneshot::Sender<()>,
+}
+
+enum Subscription {
+    Thread(Watch),
+    Unwatch(Unwatch),
+    Workspace(WatchWorkspace),
 }
 
 async fn notify_workspace(
@@ -305,6 +341,7 @@ async fn notify_workspace(
 ) -> Result<()> {
     let mut workspace_events = server.workspace.subscribe();
     let mut watches = HashMap::new();
+    let mut workspace_watch = None;
     let app = ctx
         .client
         .as_ref()
@@ -312,13 +349,28 @@ async fn notify_workspace(
     loop {
         tokio::select! {
             event = workspace_events.recv() => {
-                if !handle_workspace_event(event, &mut workspace_events, server, &mut watches, outgoing, app).await? {
+                if !handle_workspace_event(event, &mut workspace_events, server, &mut watches, &mut workspace_watch, outgoing).await? {
                     return Ok(());
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
-                let result = update_watch(server, &command, &mut watches, outgoing, app).await?;
+                let result = match command.request {
+                    Subscription::Thread(request) => watch_thread(server, request, app).await
+                        .and_then(|(cursor, snapshot)| {
+                            watches.insert(request.thread, cursor);
+                            crate::wire::encode(snapshot)
+                        }),
+                    Subscription::Unwatch(Unwatch { thread }) => {
+                        watches.remove(&thread);
+                        crate::wire::encode(Watching { watching: false })
+                    }
+                    Subscription::Workspace(WatchWorkspace { stream }) => watch_workspace(server, stream).await
+                        .and_then(|snapshot| {
+                            workspace_watch = Some((stream, snapshot.seq));
+                            crate::wire::encode(snapshot)
+                        }),
+                };
                 outgoing.send(json_message(&Response::new(command.id, result))?).await?;
                 let _ = command.done.send(());
             }
@@ -356,32 +408,41 @@ async fn control_requests(
                     }
                 };
                 match request.method_name() {
-                    Watch::NAME | Unwatch::NAME => {
-                        let watch = request.method == Watch::NAME;
-                        let command = if watch {
-                            ctx.require(Watch::SCOPE, Watch::NAME)
-                                .and_then(|()| params::<Watch>(&request).map(|input| input.thread))
-                        } else {
-                            ctx.require(Unwatch::SCOPE, Unwatch::NAME)
-                                .and_then(|()| params::<Unwatch>(&request).map(|input| input.thread))
+                    Watch::NAME | Unwatch::NAME | WatchWorkspace::NAME => {
+                        let command = match request.method_name() {
+                            Watch::NAME => ctx.require(Watch::SCOPE, Watch::NAME)
+                                .and_then(|()| params(&request).map(Subscription::Thread)),
+                            Unwatch::NAME => ctx.require(Unwatch::SCOPE, Unwatch::NAME)
+                                .and_then(|()| params(&request).map(Subscription::Unwatch)),
+                            _ => ctx.require(WatchWorkspace::SCOPE, WatchWorkspace::NAME)
+                                .and_then(|()| params(&request).map(Subscription::Workspace)),
                         };
                         match command {
-                            Ok(thread) => {
+                            Ok(subscription) => {
                                 let (done, finished) = oneshot::channel();
                                 watch_commands.send(WatchCommand {
-                                    id: request.id.into_owned(), thread, watching: watch, done,
+                                    id: request.id.into_owned(), request: subscription, done,
                                 }).await.context("workspace notifier stopped")?;
                                 finished.await?;
                             }
-                            Err(error) => outgoing.send(json_message(&Response::<Watching>::new(request.id, Err(error)))?).await?,
+                            Err(error) => outgoing.send(json_message(&Response::<Value>::new(request.id, Err(error)))?).await?,
                         }
                     }
                     WatchGit::NAME | UnwatchGit::NAME => {
                         let result = match ctx.require(if request.method == WatchGit::NAME { WatchGit::SCOPE } else { UnwatchGit::SCOPE }, request.method_name()) {
-                            Ok(()) => update_git_watch(server, &request, &mut git_watches, git_jobs, outgoing).await,
+                            Ok(()) => update_git_watch(server, &request, &mut git_watches).await,
                             Err(error) => Err(error),
                         };
-                        outgoing.send(json_message(&Response::new(request.id, result))?).await?;
+                        let (reply, job) = match result {
+                            Ok((reply, job)) => (Ok(reply), job),
+                            Err(error) => (Err(error), None),
+                        };
+                        outgoing.send(json_message(&Response::new(request.id, reply))?).await?;
+                        if let Some(job) = job {
+                            let thread = job.thread;
+                            let handle = git_jobs.spawn(watch_checkout(Arc::clone(server), outgoing.clone(), job));
+                            git_watches.insert(thread, handle);
+                        }
                     }
                     HelloParams::NAME => {
                         outgoing.send(json_message(&Response::<Value>::new(request.id, Err(Error::invalid("hello already sent"))))?).await?;
@@ -411,7 +472,7 @@ async fn control_requests(
 
 #[derive(Default)]
 struct EventBatch {
-    live_deltas: Vec<(ThreadId, Arc<viz_protocol::LiveDelta>)>,
+    live_deltas: Vec<(ThreadId, Arc<LiveUpdate>)>,
     dirty_watches: HashSet<ThreadId>,
     harnesses_dirty: bool,
     entity_span: Option<(u64, u64)>,
@@ -423,9 +484,9 @@ struct EventBatch {
 }
 
 impl EventBatch {
-    fn push(&mut self, event: Change) {
+    fn push(&mut self, event: Change, workspace_seq: Option<u64>) {
         match event {
-            Change::Live { thread, delta } => self.live_deltas.push((thread, delta)),
+            Change::Live { thread, update } => self.live_deltas.push((thread, update)),
             Change::Thread(id) | Change::Settled(id) => {
                 self.dirty_watches.insert(id);
             }
@@ -434,7 +495,7 @@ impl EventBatch {
                 base_rev,
                 rev,
                 change,
-            } => {
+            } if workspace_seq.is_some_and(|seq| seq < rev) => {
                 self.entity_span = Some(match self.entity_span {
                     Some((min_base, max_rev)) => (min_base.min(base_rev), max_rev.max(rev)),
                     None => (base_rev, rev),
@@ -467,6 +528,7 @@ impl EventBatch {
                     EntityChange::Resync => self.resync = true,
                 }
             }
+            Change::Entity { .. } => {}
         }
     }
 
@@ -486,12 +548,13 @@ async fn handle_workspace_event(
     workspace_events: &mut broadcast::Receiver<Change>,
     server: &Server,
     watches: &mut HashMap<ThreadId, WatchCursor>,
+    workspace_watch: &mut Option<(StreamId, u64)>,
     outgoing: &mpsc::Sender<Message>,
-    app: bool,
 ) -> Result<bool> {
     let mut batch = EventBatch::default();
+    let workspace_seq = workspace_watch.map(|(_, seq)| seq);
     match event {
-        Ok(change) => batch.push(change),
+        Ok(change) => batch.push(change, workspace_seq),
         Err(broadcast::error::RecvError::Lagged(_)) => {
             batch.mark_lagged(server.workspace.revision(), watches.keys().copied());
         }
@@ -499,7 +562,7 @@ async fn handle_workspace_event(
     }
     for _ in 0..256 {
         match workspace_events.try_recv() {
-            Ok(change) => batch.push(change),
+            Ok(change) => batch.push(change, workspace_seq),
             Err(broadcast::error::TryRecvError::Empty) => break,
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
                 batch.mark_lagged(server.workspace.revision(), watches.keys().copied());
@@ -508,42 +571,46 @@ async fn handle_workspace_event(
             Err(broadcast::error::TryRecvError::Closed) => return Ok(false),
         }
     }
-    for (thread, delta) in &batch.live_deltas {
-        let thread = *thread;
+    for &(thread, ref update) in &batch.live_deltas {
         if batch.dirty_watches.contains(&thread) {
             continue;
         }
         if let Some(watch) = watches.get_mut(&thread) {
-            let owned = delta.as_ref().clone();
-            owned.clone().apply(&mut watch.state.live);
-            send_note(
-                outgoing,
-                Notification::ThreadLive {
-                    thread,
-                    delta: owned,
-                },
-            )
-            .await?;
+            let (revision, baseline) = watch.live_cursor;
+            if update.revision <= revision {
+                continue;
+            }
+            if update.base != baseline {
+                batch.dirty_watches.insert(thread);
+                continue;
+            }
+            let delta = update.delta.clone();
+            delta.clone().apply(&mut watch.state.live);
+            watch.live_cursor = (update.revision, update.next);
+            send_note(outgoing, watch.delta(ThreadChange::Live(delta))).await?;
         }
     }
     for &id in &batch.dirty_watches {
         refresh_watch(server, watches, id, outgoing).await?;
     }
-    if app && let Some((base_rev, rev)) = batch.entity_span {
-        let changes = resolve_entity_changes(server, &batch).await?;
-        if !changes.is_empty() {
-            send_note(
-                outgoing,
-                Notification::WorkspaceDelta {
-                    base_rev,
-                    rev,
-                    changes,
-                },
-            )
-            .await?;
-        }
+    if let Some((stream, current)) = workspace_watch
+        && let Some((base, seq)) = batch.entity_span
+        && seq > *current
+    {
+        let change = resolve_entity_changes(server, &batch).await?;
+        send_note(
+            outgoing,
+            Notification::WorkspaceDelta(Delta {
+                stream: *stream,
+                base,
+                seq,
+                change,
+            }),
+        )
+        .await?;
+        *current = seq;
     }
-    if app && batch.harnesses_dirty {
+    if workspace_watch.is_some() && batch.harnesses_dirty {
         send_note(outgoing, Notification::HarnessesChanged(Empty {})).await?;
     }
     Ok(true)
@@ -612,53 +679,70 @@ async fn resolve_entity_changes(
     Ok(changes)
 }
 
+struct CheckoutWatch {
+    thread: ThreadId,
+    repo: viz_git::Repository,
+    snapshot: viz_protocol::GitSnapshot,
+    changes: broadcast::Receiver<Change>,
+}
+
 /// The WebSocket owns the jobs, so closing it releases every checkout watch.
 async fn update_git_watch(
-    server: &Arc<Server>,
+    server: &Server,
     request: &Request<'_>,
     watches: &mut HashMap<ThreadId, AbortHandle>,
-    jobs: &mut JoinSet<()>,
-    outgoing: &mpsc::Sender<Message>,
-) -> Result<Box<RawValue>, Error> {
+) -> Result<(Box<RawValue>, Option<CheckoutWatch>), Error> {
     if request.method_name() == UnwatchGit::NAME {
         let UnwatchGit { thread } = params(request)?;
         if let Some(handle) = watches.remove(&thread) {
             handle.abort();
         }
-        return crate::wire::encode(Empty {});
+        return Ok((crate::wire::encode(Empty {})?, None));
     }
-    let WatchGit { thread } = params(request)?;
+    let WatchGit { thread, stream } = params(request)?;
     if watches.len() >= MAX_CHECKOUT_WATCHES && !watches.contains_key(&thread) {
         return Err(Error::unavailable("too many checkout subscriptions"));
     }
+    let changes = server.workspace.subscribe();
     let repo = server.workspace.git_repository(thread).await?;
     let status = server.workspace.git_status(&repo).await?;
-    let handle = jobs.spawn(watch_checkout(
-        Arc::clone(server),
-        outgoing.clone(),
-        thread,
-        repo,
-        status.clone(),
-    ));
-    if let Some(previous) = watches.insert(thread, handle) {
+    let snapshot = Snapshot {
+        stream,
+        seq: 0,
+        state: Some(status),
+    };
+    let reply = crate::wire::encode(&snapshot)?;
+    if let Some(previous) = watches.remove(&thread) {
         previous.abort();
     }
-    crate::wire::encode(status)
+    Ok((
+        reply,
+        Some(CheckoutWatch {
+            thread,
+            repo,
+            snapshot,
+            changes,
+        }),
+    ))
 }
 
 async fn watch_checkout(
     server: Arc<Server>,
     outgoing: mpsc::Sender<Message>,
-    thread: ThreadId,
-    mut repo: viz_git::Repository,
-    initial: viz_protocol::GitStatus,
+    CheckoutWatch {
+        thread,
+        mut repo,
+        snapshot: mut previous,
+        mut changes,
+    }: CheckoutWatch,
 ) {
     let cancel = server.stop.child_token();
-    let mut changes = server.workspace.subscribe();
     let mut watch = open_checkout_watch(&repo, thread, &cancel).await;
     let mut timer = tokio::time::interval(Duration::from_secs(3));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous = Some(initial);
+    if !push_git_status(&server, &outgoing, &repo, &mut previous).await {
+        return;
+    }
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
@@ -687,13 +771,13 @@ async fn watch_checkout(
                     }
                     Ok(_) => {}
                     Err(_) => {
-                        let _ = send_note(&outgoing, Notification::GitChanged { thread, status: None }).await;
+                        let _ = send_note(&outgoing, git_delta(&mut previous, None)).await;
                         break;
                     }
                 }
             }
         }
-        if !push_git_status(&server, &outgoing, thread, &repo, &mut previous).await {
+        if !push_git_status(&server, &outgoing, &repo, &mut previous).await {
             break;
         }
     }
@@ -717,43 +801,31 @@ async fn open_checkout_watch(
 async fn push_git_status(
     server: &Server,
     outgoing: &mpsc::Sender<Message>,
-    thread: ThreadId,
     repo: &viz_git::Repository,
-    previous: &mut Option<viz_protocol::GitStatus>,
+    previous: &mut viz_protocol::GitSnapshot,
 ) -> bool {
     let status = server.workspace.git_status(repo).await.ok();
-    if status == *previous {
+    if status == previous.state {
         return true;
     }
-    previous.clone_from(&status);
-    send_note(outgoing, Notification::GitChanged { thread, status })
+    send_note(outgoing, git_delta(previous, status))
         .await
         .is_ok()
 }
 
-async fn update_watch(
-    server: &Server,
-    command: &WatchCommand,
-    watches: &mut HashMap<ThreadId, WatchCursor>,
-    outgoing: &mpsc::Sender<Message>,
-    app: bool,
-) -> Result<Result<Watching, Error>> {
-    let thread = command.thread;
-    if command.watching {
-        if let std::collections::hash_map::Entry::Vacant(slot) = watches.entry(thread) {
-            match watch_thread(server, thread, outgoing, app).await? {
-                Ok(cursor) => {
-                    slot.insert(cursor);
-                }
-                Err(error) => return Ok(Err(error)),
-            }
-        }
-    } else {
-        watches.remove(&thread);
-    }
-    Ok(Ok(Watching {
-        watching: command.watching,
-    }))
+fn git_delta(
+    previous: &mut viz_protocol::GitSnapshot,
+    status: Option<viz_protocol::GitStatus>,
+) -> Notification {
+    let base = previous.seq;
+    previous.seq += 1;
+    previous.state.clone_from(&status);
+    Notification::GitDelta(Delta {
+        stream: previous.stream,
+        base,
+        seq: previous.seq,
+        change: status,
+    })
 }
 
 async fn client_call(
@@ -819,7 +891,8 @@ async fn connect_peer(
         .into_result()
         .map_err(|error| anyhow::anyhow!("peer rejected hello: {}", error.message))?;
     ensure!(
-        reply.protocol == PROTOCOL_VERSION && reply.environment == environment,
+        reply.protocol == params.supported.negotiate(reply.supported)
+            && reply.environment == environment,
         "peer identity or protocol changed"
     );
     Ok((link, reply))
@@ -861,13 +934,17 @@ async fn proxy(
         }
     };
     let channel = params.channel;
-    server.peers.mark(environment, true);
+    let compatible = response.protocol.is_some();
+    server.peers.mark(environment, compatible);
     session::send_hello(
         &mut socket,
         json_message(&Response::new(id, Ok(response)))?,
         &server.stop,
     )
     .await?;
+    if !compatible {
+        return Ok(());
+    }
     let (peer_write, peer_read) = link.split();
     session::run(socket, &server.stop, async |mut from_client, to_client| {
         session::run_split(

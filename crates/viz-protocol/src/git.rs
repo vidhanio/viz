@@ -13,6 +13,7 @@ pub struct GitStatusRequest {
 /// Subscribe to checkout status on the current WebSocket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WatchGit {
+    pub stream: crate::StreamId,
     pub thread: ThreadId,
 }
 

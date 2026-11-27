@@ -362,7 +362,7 @@ pub(super) fn open_in_environment(
     model.selection.watch = crate::model::state::WatchPhase::Closed;
     model.selection.back.clear();
     model.selection.forward.clear();
-    model.cache_mut().clear_edits();
+    model.cache_mut().edits.clear();
     model.cache_mut().clear_server_data();
     model.timeline.file_preview = None;
     model.sidebar.dismiss_overlays();
@@ -396,7 +396,8 @@ pub(super) fn apply_thread_change(
         let ticket = model.ticket();
         model
             .cache_mut()
-            .thread_edits
+            .edits
+            .threads
             .insert(thread, (ticket, summary));
         ticket
     });

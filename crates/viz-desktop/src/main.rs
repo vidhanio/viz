@@ -190,8 +190,8 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     let completion = poll_completion(s, clock, tx);
     let palette = poll_palette(s, clock, tx);
     let has_tool_timeout = s.model.transcript().acp_partial.iter().any(|item| {
-        matches!(item, model::Item::Tool(tool) if tool.status == model::ToolStatus::Running
-            && tool.started_at.is_some() && tool.timeout_ms.is_some())
+        matches!(item, model::TimelineItem::Tool(tool) if tool.status == model::ToolBadge::Running
+            && tool.record.started_at.is_some() && tool.timeout_ms.is_some())
     });
     let tick_ms: Option<i64> = if has_tool_timeout {
         Some(500)

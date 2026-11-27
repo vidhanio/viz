@@ -9,9 +9,11 @@ publish.workspace = true
 
 [dependencies]
 shlex.workspace = true
+sha2.workspace = true
 rustix = { workspace = true, features = ["process"] }
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [

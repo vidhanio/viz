@@ -6,7 +6,7 @@ use viz_client::protocol::{PermissionKind, RequestAnswer, RequestBody, RunReques
 
 use crate::{
     app::Desktop,
-    model::{Item, requests::pending},
+    model::{TimelineItem, requests::pending},
     theme::{ICON_SMALL, S4, S8, S12, Size, Theme},
     ui,
     update::{Msg, requests::RequestMsg},
@@ -119,17 +119,17 @@ fn detail(app: &Desktop, call: &str, title: &str) -> Option<String> {
         .rev()
         .chain(transcript.items.iter().rev())
         .find_map(|item| match item {
-            Item::Tool(tool) if tool.call_id == call => Some(tool),
+            TimelineItem::Tool(tool) if tool.record.id == call => Some(tool),
             _ => None,
         });
     tool.map(|tool| {
         if let Some(command) = &tool.input {
             return command.clone();
         }
-        if !tool.diffs.is_empty() {
+        if tool.record.diffs().next().is_some() {
             return tool
-                .diffs
-                .iter()
+                .record
+                .diffs()
                 .map(|diff| format!("{}\n{}", diff.path, diff.new_text))
                 .collect::<Vec<_>>()
                 .join("\n\n");

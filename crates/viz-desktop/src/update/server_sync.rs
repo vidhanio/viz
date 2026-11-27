@@ -56,7 +56,7 @@ pub(super) fn apply_workspace_sync(
         });
     let cache = model.cache_mut();
     cache.rev = cache.rev.max(rev);
-    cache.clear_edits();
+    cache.edits.clear();
     cache.set_projects(projects);
     cache.set_threads(threads);
     cache.tasks = tasks;
@@ -97,7 +97,7 @@ pub(super) fn apply_workspace_delta(
                 let id = thread.id;
                 maybe_notify_thread_finished(model, &thread, effects);
                 model.cache_mut().upsert_thread(thread);
-                model.cache_mut().thread_edits.remove(&id);
+                model.cache_mut().edits.threads.remove(&id);
             }
             WorkspaceChange::ThreadRemoved { thread } => {
                 if model.selection.selected == Some(thread) {
@@ -106,17 +106,17 @@ pub(super) fn apply_workspace_delta(
                 }
                 model.cache_mut().remove_thread(thread);
                 model.cache_mut().drafts.remove(&thread);
-                model.cache_mut().thread_edits.remove(&thread);
+                model.cache_mut().edits.threads.remove(&thread);
             }
             WorkspaceChange::ProjectUpsert { project } => {
                 let project = *project;
                 let path = project.path.clone();
                 model.cache_mut().upsert_project(project);
-                model.cache_mut().project_edits.remove(&path);
+                model.cache_mut().edits.projects.remove(&path);
             }
             WorkspaceChange::ProjectRemoved { project } => {
                 model.cache_mut().remove_project(&project);
-                model.cache_mut().project_edits.remove(&project);
+                model.cache_mut().edits.projects.remove(&project);
             }
             WorkspaceChange::DraftUpsert { draft } => model.upsert_draft(*draft, rev),
             WorkspaceChange::DraftRemoved { draft } => model.remove_draft(draft, rev),

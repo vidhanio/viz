@@ -3,12 +3,14 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{BlobRef, Empty, Entry, EntryId, RunId, TaskId, ThreadId, ThreadState};
+use super::{
+    BlobRef, Delta, Empty, GitStatus, RunId, StreamId, TaskId, ThreadChange, ThreadId, ThreadState,
+};
 
-/// `thread.watch` params: start receiving
-/// [`Notification::ThreadView`] for a thread.
+/// `thread.watch` params: read a baseline and start receiving thread deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Watch {
+    pub stream: StreamId,
     /// The thread.
     pub thread: ThreadId,
 }
@@ -57,40 +59,12 @@ pub enum WorkspaceChange {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "method", content = "params")]
 pub enum Notification {
-    #[serde(rename = "thread.view")]
-    ThreadView {
-        thread: ThreadId,
-        entries: Vec<Entry>,
-        reset: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        before: Option<EntryId>,
-    },
-    #[serde(rename = "thread.state")]
-    ThreadState {
-        thread: ThreadId,
-        state: Box<ThreadState>,
-    },
-    #[serde(rename = "git.changed")]
-    GitChanged {
-        thread: ThreadId,
-        status: Option<crate::GitStatus>,
-    },
-    #[serde(rename = "thread.live")]
-    ThreadLive {
-        thread: ThreadId,
-        delta: crate::LiveDelta,
-    },
-    /// Coalesced revisioned workspace entity deltas (threads, projects, tasks).
+    #[serde(rename = "thread.delta")]
+    ThreadDelta(Delta<ThreadChange>),
+    #[serde(rename = "git.delta")]
+    GitDelta(Delta<Option<GitStatus>>),
     #[serde(rename = "workspace.delta")]
-    WorkspaceDelta {
-        /// Monotonic workspace revision immediately preceding `changes`.
-        #[serde(rename = "baseRev")]
-        base_rev: u64,
-        /// Monotonic workspace revision after applying `changes`.
-        rev: u64,
-        /// Deduplicated entity updates advancing from `base_rev` to `rev`.
-        changes: Vec<WorkspaceChange>,
-    },
+    WorkspaceDelta(Delta<Vec<WorkspaceChange>>),
     /// A harness's status or options changed; list harnesses again.
     #[serde(rename = "harnesses.changed")]
     HarnessesChanged(Empty),

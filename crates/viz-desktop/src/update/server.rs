@@ -44,9 +44,9 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             model.connection.endpoint = Some(endpoint);
         }
         ServerMsg::StatusChanged(status) => {
-            if matches!(status, Status::Error(_)) {
+            if matches!(status, Status::Error(_) | Status::Incompatible(_)) {
                 recover_submissions(model, &mut effects);
-                model.cache_mut().clear_edits();
+                model.cache_mut().edits.clear();
                 model.composer.model_menu.levels_ticket = None;
                 model.composer.model_menu.loading_levels = None;
                 model.connection.reset_session(SessionId(0));
@@ -343,13 +343,13 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             target,
             loaded,
         } => apply_attachments_loaded(model, scope, target, loaded, &mut effects),
-        ServerMsg::MutationOk { op_id } => model.cache_mut().finish_edit(op_id),
+        ServerMsg::MutationOk { op_id } => model.cache_mut().edits.finish(op_id),
         ServerMsg::MutationFailed {
             op_id,
             title,
             detail,
         } => {
-            model.cache_mut().finish_edit(op_id);
+            model.cache_mut().edits.finish(op_id);
             effects.push(Effect::Toast {
                 title,
                 detail: Some(detail),

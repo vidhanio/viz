@@ -2,12 +2,12 @@
 
 use viz_client::protocol::UsageCost;
 
-use super::{Item, ToolAction};
+use super::{TimelineItem, ToolAction};
 
 /// Formats a T3-style work group summary line such as
 /// `"Changed 1 file, ran 1 command, and performed 2 other actions"`.
 #[must_use]
-pub fn work_group_summary(work: &[(&Item, bool)]) -> String {
+pub fn work_group_summary(work: &[(&TimelineItem, bool)]) -> String {
     let mut changed_files = 0usize;
     let mut commands = 0usize;
     let mut reads = 0usize;
@@ -17,8 +17,8 @@ pub fn work_group_summary(work: &[(&Item, bool)]) -> String {
     let mut other = 0usize;
     for (item, _) in work {
         match item {
-            Item::Thinking { text, .. } if !text.trim().is_empty() => thoughts += 1,
-            Item::Tool(tool) => match ToolAction::of(tool) {
+            TimelineItem::Thinking { text, .. } if !text.trim().is_empty() => thoughts += 1,
+            TimelineItem::Tool(tool) => match ToolAction::of(tool) {
                 ToolAction::Edit | ToolAction::Write | ToolAction::Delete | ToolAction::Move => {
                     changed_files += 1;
                 }

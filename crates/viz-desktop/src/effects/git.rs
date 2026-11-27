@@ -2,7 +2,8 @@
 
 use viz_client::{
     Client,
-    protocol::{BranchList, InitRepository, ListBranches, ThreadId, UnwatchGit, WatchGit},
+    core::Event,
+    protocol::{BranchList, InitRepository, ListBranches, ThreadId, UnwatchGit},
 };
 
 use super::server::Session;
@@ -28,14 +29,18 @@ pub enum Reply {
 impl Session<'_> {
     pub(super) async fn watch_git(&mut self, next: Option<ThreadId>) -> viz_client::Result<()> {
         if let Some(previous) = self.git_watched.take() {
+            self.core.apply(Event::UnwatchGit);
             self.client
                 .request(&UnwatchGit { thread: previous })
                 .await?;
         }
         if let Some(thread) = next.filter(|id| self.watched == Some(*id)) {
-            let status = self.client.request(&WatchGit { thread }).await?;
+            let change =
+                Self::execute(&self.client, &mut self.core, Event::WatchGit(thread)).await?;
             self.git_watched = Some(thread);
-            self.dispatch(ServerMsg::Git(GitMsg::Status(thread, Some(status))));
+            if let Some(change) = change {
+                self.on_change(change);
+            }
         }
         Ok(())
     }

@@ -157,6 +157,7 @@ fn environment_switcher(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
             Some("Connecting…"),
             m.connection.endpoint.as_deref().unwrap_or("Connecting…"),
         ),
+        Status::Incompatible(message) => (t.danger, Some("Incompatible"), message.as_str()),
         Status::Error(message) => (t.danger, Some("Offline"), message.as_str()),
         Status::Connected { .. } => match active_env.map(|env| env.status) {
             Some(EnvironmentStatus::Unreachable) => (
@@ -329,6 +330,7 @@ fn connection_summary<'a>(s: &'a Desktop, t: &Theme) -> (rune::Color, &'static s
             "Connected",
             m.connection.endpoint.as_deref().unwrap_or(version.as_str()),
         ),
+        Status::Incompatible(message) => (t.danger, "Incompatible", message.as_str()),
         Status::Error(message) => (t.danger, "Offline", message.as_str()),
     }
 }

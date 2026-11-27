@@ -3,8 +3,8 @@
 use viz_client::{
     ContentClient, Error, Result,
     protocol::{
-        EntryAnchor, HarnessOptions, ListBranches, ListEntries, ListTasks, ListWorktrees, Patch,
-        ProjectSettingsPatch, Prompt, PromptRef, RetitleThread, SearchThreads, ThreadId,
+        EntryAnchor, HarnessOptions, ListBranches, ListEntries, ListHarnesses, ListWorktrees,
+        Patch, ProjectSettingsPatch, Prompt, PromptRef, RetitleThread, SearchThreads, ThreadId,
         TriageThread, UpdateProject, UpdateThread,
     },
 };
@@ -23,7 +23,10 @@ impl Session<'_> {
     pub(super) fn refresh_harnesses(&mut self, ticket: crate::model::Ticket) {
         let client = self.client.clone();
         self.spawn_outcome(async move {
-            let result = client.list_harnesses().await;
+            let result = client
+                .request(&ListHarnesses {})
+                .await
+                .map(|reply| reply.harnesses);
             let closed = matches!(result, Err(Error::Closed));
             let msg = ServerMsg::HarnessesSynced {
                 ticket,
@@ -65,14 +68,17 @@ impl Session<'_> {
                             stage_into_prompt(&content, &attachments, prompt).await?;
                         }
                         client
-                            .launch_thread(&params)
+                            .request(params.as_ref())
                             .await
-                            .map(SubmissionOutcome::Created)
+                            .map(|reply| SubmissionOutcome::Created(reply.thread))
                     }
                     Submission::Send(mut input) => {
                         input.request_id = Some(key.id.clone());
                         stage_into_prompt(&content, &attachments, &mut input.prompt).await?;
-                        client.send(&input).await.map(|_| SubmissionOutcome::Sent)
+                        client
+                            .request(&input)
+                            .await
+                            .map(|_| SubmissionOutcome::Sent)
                     }
                 }
             }
@@ -111,8 +117,8 @@ impl Session<'_> {
                         title: Some(title),
                         project: Patch::Keep,
                     };
-                    match client.update_thread(&params).await {
-                        Ok(()) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                    match client.request(&params).await {
+                        Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
                         Err(error) => mutation_failure(op_id, error),
                     }
                 }
@@ -122,8 +128,8 @@ impl Session<'_> {
                         title: None,
                         project: project.map_or(Patch::Clear, Patch::Set),
                     };
-                    match client.update_thread(&params).await {
-                        Ok(()) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                    match client.request(&params).await {
+                        Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
                         Err(error) => mutation_failure(op_id, error),
                     }
                 }
@@ -142,7 +148,7 @@ impl Session<'_> {
             let result = match &change {
                 ProjectChange::Pin { id, pinned } => {
                     client
-                        .update_project(&UpdateProject {
+                        .request(&UpdateProject {
                             changes: Some(ProjectSettingsPatch {
                                 pinned: Some(*pinned),
                                 ..ProjectSettingsPatch::default()
@@ -154,7 +160,7 @@ impl Session<'_> {
                 }
             };
             match result {
-                Ok(()) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
                 Err(error) => mutation_failure(op_id, error),
             }
         });
@@ -172,7 +178,7 @@ impl Session<'_> {
         self.spawn_outcome(async move {
             let result = if watched {
                 client
-                    .list_entries(&ListEntries {
+                    .request(&ListEntries {
                         thread,
                         anchor,
                         limit: None,
@@ -252,7 +258,7 @@ impl Session<'_> {
         let environment = self.environment.to_string();
         self.spawn_msg(async move {
             let result = client
-                .harness_options(&HarnessOptions {
+                .request(&HarnessOptions {
                     harness: harness.clone(),
                     model: model.clone(),
                 })
@@ -274,13 +280,16 @@ impl Session<'_> {
         let client = self.client.clone();
         self.spawn_msg(async move {
             let result = client
-                .search_threads(&SearchThreads {
+                .request(&SearchThreads {
                     query,
                     limit: Some(24),
                 })
                 .await
                 .map_err(|error| error.to_string());
-            ServerMsg::ThreadSearchResult { request, result }
+            ServerMsg::ThreadSearchResult {
+                request,
+                result: result.map(|reply| reply.hits),
+            }
         });
     }
 
@@ -298,29 +307,15 @@ impl Session<'_> {
     }
 
     pub(super) async fn refresh_list(&mut self) -> Result<()> {
-        let list_tasks = ListTasks::default();
-        let (thread_list, project_list, draft_list, task_list) = tokio::try_join!(
-            self.client.list_threads_snapshot(),
-            self.client.list_projects_snapshot(),
-            self.client.request(&viz_client::protocol::ListDrafts {}),
-            self.client.request(&list_tasks),
-        )?;
-        let rev = thread_list
-            .rev
-            .min(project_list.rev)
-            .min(draft_list.rev)
-            .min(task_list.rev);
-        self.workspace_rev = rev;
-        let mut projects = project_list.projects;
-        projects.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
-        self.dispatch(ServerMsg::WorkspaceSynced {
-            environment: self.environment.to_string(),
-            rev,
-            projects,
-            drafts: draft_list.drafts,
-            threads: thread_list.threads,
-            tasks: task_list.tasks,
-        });
+        if let Some(change) = Self::execute(
+            &self.client,
+            &mut self.core,
+            viz_client::core::Event::WatchWorkspace,
+        )
+        .await?
+        {
+            self.on_change(change);
+        }
         Ok(())
     }
 }

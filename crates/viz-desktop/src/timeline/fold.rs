@@ -7,7 +7,8 @@ use super::lane;
 use crate::{
     app::Desktop,
     model::{
-        Item, ToolStatus, TurnView, format_clock_hm, format_turn_duration, work_group_summary,
+        TimelineItem, ToolBadge, TurnView, format_clock_hm, format_turn_duration,
+        work_group_summary,
     },
     motion,
     theme::{ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, Theme},
@@ -15,11 +16,11 @@ use crate::{
 };
 
 /// Whether a work-log entry is still actively streaming or running.
-pub const fn is_live_work_item(item: &Item, streaming: bool) -> bool {
+pub const fn is_live_work_item(item: &TimelineItem, streaming: bool) -> bool {
     streaming
         || matches!(
             item,
-            Item::Tool(tool) if matches!(tool.status, ToolStatus::Pending | ToolStatus::Running)
+            TimelineItem::Tool(tool) if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
         )
 }
 
@@ -91,7 +92,7 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
 pub fn live_earlier_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let fold_key = format!("{}-live-earlier", turn.key);
     let open = s.model.is_fold_open(&fold_key, false);
-    let settled: Vec<(&Item, bool)> = turn
+    let settled: Vec<(&TimelineItem, bool)> = turn
         .work
         .iter()
         .copied()
@@ -139,7 +140,7 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
     let failures = turn
         .work
         .iter()
-        .filter(|(item, _)| matches!(item, Item::Tool(tool) if tool.status == ToolStatus::Failed))
+        .filter(|(item, _)| matches!(item, TimelineItem::Tool(tool) if tool.status == ToolBadge::Failed))
         .count();
     let clock = turn.ended_at.and_then(format_clock_hm);
 
@@ -201,7 +202,7 @@ fn fold_label(turn: &TurnView<'_>) -> String {
     let only_thought = turn
         .work
         .iter()
-        .all(|(item, _)| matches!(item, Item::Thinking { .. }));
+        .all(|(item, _)| matches!(item, TimelineItem::Thinking { .. }));
     let duration = turn
         .duration_ms()
         .filter(|&ms| ms >= 500)

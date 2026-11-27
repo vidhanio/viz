@@ -5,7 +5,7 @@ use rune::{El, Tx, el, icon, row, text};
 use super::work_log;
 use crate::{
     app::Desktop,
-    model::{SubagentCall, Tool, delegated_task, local_child, subagent_title},
+    model::{SubagentCall, ToolRow, delegated_task, local_child, subagent_title},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S24, Theme},
     ui,
     update::{Msg, TimelineMsg},
@@ -13,7 +13,7 @@ use crate::{
 
 /// Compact `24pt` work-log row for non-spawn subagent interactions (message,
 /// status read, list, cancel).
-pub fn subagent_interaction_row(s: &Desktop, tool: &Tool, call: SubagentCall, t: &Theme) -> El {
+pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall, t: &Theme) -> El {
     let m = &s.model;
     let verb = match call {
         SubagentCall::Spawn => "Started",
@@ -25,7 +25,7 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &Tool, call: SubagentCall, t:
     let task = delegated_task(m, tool);
     let thread = local_child(m, tool, task);
     let glyph = thread.map_or(&ui::BOT, |thread| ui::harness_icon(&thread.harness));
-    let name = (tool.child.is_some() || task.is_some())
+    let name = (tool.record.viz.as_ref().and_then(|viz| viz.child).is_some() || task.is_some())
         .then(|| subagent_title(tool, task, thread))
         .filter(|title| !title.is_empty());
     let verb = match (call, name) {
@@ -63,9 +63,16 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &Tool, call: SubagentCall, t:
                 .min_w(0.0)
         }));
 
-    let environment = tool.child_environment.clone();
+    let environment = tool
+        .record
+        .viz
+        .as_ref()
+        .and_then(|viz| viz.environment.clone());
     if let Some(child) = tool
-        .child
+        .record
+        .viz
+        .as_ref()
+        .and_then(|viz| viz.child)
         .filter(|_| task.is_none_or(|task| task.reachable))
     {
         line = line

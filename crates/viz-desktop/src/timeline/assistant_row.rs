@@ -69,6 +69,7 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
     let end = turn.end?;
     let answer = &end.answer;
     let cost = end
+        .end
         .usage
         .as_ref()
         .and_then(|usage| usage.cost.as_ref())

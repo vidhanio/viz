@@ -4,8 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use viz_client::protocol::{
-    Compaction, CompactionStatus, ContentBlock, Entry, EntryId, Plan, PlanContent, PlanPriority,
-    PlanStatus, Review, Segment, TaskId, ThreadId, ToolDiff, TurnUsage,
+    Compaction, Entry, EntryId, Media, Plan, RunEnd, Segment, TaskId, ToolCall,
 };
 
 /// Metadata paired 1:1 with each live item in [`Transcript::acp_partial`] so
@@ -25,7 +24,7 @@ pub struct Transcript {
     /// live tail, used for memoization and virtual list invalidation.
     pub rev: u64,
     /// Committed timeline items in transcript order.
-    pub items: Vec<Item>,
+    pub items: Vec<TimelineItem>,
     /// Exclusive cursor for the next page of older entries.
     pub before: Option<EntryId>,
     pub(super) message_rows: BTreeMap<EntryId, String>,
@@ -42,7 +41,7 @@ pub struct Transcript {
     /// Per-entry wire metadata aligned 1:1 with [`Self::acp_partial`].
     pub(super) live_meta: Vec<LiveEntryMeta>,
     /// Live streaming text and unfinished tool calls for the active run.
-    pub acp_partial: Vec<Item>,
+    pub acp_partial: Vec<TimelineItem>,
     /// Raw entries belonging to a leading incomplete turn ONLY when the oldest
     /// loaded page did not begin on a turn boundary (empty for normal
     /// turn-aligned pages).
@@ -105,7 +104,7 @@ impl ErrorKind {
 
 /// One timeline row.
 #[derive(Debug, Clone)]
-pub enum Item {
+pub enum TimelineItem {
     /// Something the user wrote.
     User(User),
     /// Assistant prose, Markdown.
@@ -131,13 +130,13 @@ pub enum Item {
         ended_at: Option<i64>,
     },
     /// A tool call and, once settled, its result.
-    Tool(Box<Tool>),
+    Tool(Box<ToolRow>),
     /// A structured checklist or markdown plan reported by the harness.
-    Plan(PlanCard),
+    Plan(PlanRow),
     /// Context compaction notice reported by the harness.
-    Compaction(CompactionNotice),
+    Compaction(CompactionRow),
     /// Non-text media or embedded resource emitted by the agent.
-    Media(MediaItem),
+    Media(MediaRow),
     /// The agent picked up work after its turn ended: on its own, or because
     /// the user asked it to continue.
     Continued {
@@ -157,7 +156,7 @@ pub enum Item {
     },
     /// A delegated task's outcome, delivered back to the thread that
     /// delegated it.
-    TaskResult(TaskResult),
+    TaskResult(TaskResultRow),
     /// An assistant reply that ended with an error.
     Notice {
         /// Stable element key.
@@ -168,10 +167,10 @@ pub enum Item {
         text: String,
     },
     /// A settled run boundary carrying copyable reply text and usage telemetry.
-    TurnEnd(TurnEnd),
+    TurnEnd(RunSummaryRow),
 }
 
-impl Item {
+impl TimelineItem {
     /// Stable element key for this timeline row.
     #[must_use]
     pub fn key(&self) -> &str {
@@ -243,87 +242,53 @@ pub struct User {
     pub steered: bool,
 }
 
-/// A structured checklist or markdown plan card.
+/// A protocol payload with one stable timeline key and its hydration source.
 #[derive(Debug, Clone)]
-pub struct PlanCard {
-    /// Stable element key.
+pub struct EntryRow<T> {
     pub key: String,
-    /// Wire entry id when committed.
     pub entry_id: Option<EntryId>,
-    /// Stored byte size when the wire plan was trimmed.
     pub full: Option<u64>,
-    /// Observation timestamp in Unix ms, when reported.
-    pub at: Option<i64>,
-    /// Checklist entries or markdown plan prose.
-    pub content: PlanBody,
+    pub data: T,
 }
 
-/// Payload of a [`PlanCard`].
-#[derive(Debug, Clone)]
-pub enum PlanBody {
-    /// Ordered checklist steps with priority and progress.
-    Items(Vec<PlanStep>),
-    /// Proposed plan document in Markdown, optionally backed by a file path.
-    Markdown {
-        /// Markdown source.
-        text: String,
-        /// Optional workspace-relative or absolute plan file path.
-        path: Option<String>,
-    },
+impl<T> std::ops::Deref for EntryRow<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.data
+    }
 }
 
-/// Context compaction event surfaced as a system divider.
-#[derive(Debug, Clone)]
-pub struct CompactionNotice {
-    /// Stable element key.
-    pub key: String,
-    /// Wire entry id when committed.
-    pub entry_id: Option<EntryId>,
-    /// Stored byte size when the wire compaction summary was trimmed.
-    pub full: Option<u64>,
-    /// Harness compaction id.
-    pub id: String,
-    /// Live or settled compaction status.
-    pub status: CompactionStatus,
-    /// Human-readable summary kept by the harness.
-    pub summary: String,
-    /// Optional compaction failure detail.
-    pub error: Option<String>,
-    /// Context tokens used before compaction, when reported.
-    pub tokens_before: Option<u64>,
-    /// Context tokens used after compaction, when reported.
-    pub tokens_after: Option<u64>,
-    /// Start timestamp in Unix ms.
-    pub started_at: i64,
-    /// End timestamp in Unix ms.
-    pub ended_at: i64,
-}
+pub type PlanRow = EntryRow<Plan>;
+pub type CompactionRow = EntryRow<Compaction>;
+pub type MediaRow = EntryRow<Media>;
 
-/// Non-text agent media block (image, audio, resource link).
-#[derive(Debug, Clone)]
-pub struct MediaItem {
-    /// Stable element key.
-    pub key: String,
-    /// ACP content block payload.
-    pub block: ContentBlock,
-    /// Content-addressed blob reference when inline binary bytes were extracted
-    /// on the server.
-    pub blob: Option<viz_client::protocol::MediaBlob>,
+impl<T: Clone> EntryRow<T> {
+    pub(super) fn from_wire(
+        key: String,
+        entry_id: Option<EntryId>,
+        full: Option<u64>,
+        data: &T,
+    ) -> Self {
+        Self {
+            key,
+            entry_id,
+            full,
+            data: data.clone(),
+        }
+    }
 }
 
 /// A settled run boundary carrying copyable reply text, stop reason, and usage.
 #[derive(Debug, Clone)]
-pub struct TurnEnd {
+pub struct RunSummaryRow {
     /// Stable element key.
     pub key: String,
     /// Wire entry id of the run-end record, for `ForkPoint::Through`.
     pub entry_id: Option<EntryId>,
     /// Assistant prose produced in this turn, for one-click copy.
     pub answer: String,
-    /// Stop reason reported by the harness.
-    pub stop_reason: Option<String>,
-    /// Context usage, cost, and end-turn token telemetry.
-    pub usage: Option<TurnUsage>,
+    pub end: RunEnd,
     /// Earliest timestamp observed during this run, in Unix ms.
     pub started_at: Option<i64>,
     /// Latest timestamp observed during this run, in Unix ms.
@@ -332,7 +297,7 @@ pub struct TurnEnd {
 
 /// A delegated task's outcome delivered back to its parent thread.
 #[derive(Debug, Clone)]
-pub struct TaskResult {
+pub struct TaskResultRow {
     /// Stable element key.
     pub key: String,
     /// Wire entry id when committed.
@@ -349,7 +314,7 @@ pub struct TaskResult {
     pub detail: String,
 }
 
-impl TaskResult {
+impl TaskResultRow {
     pub(super) fn parse(
         key: String,
         entry_id: Option<EntryId>,
@@ -378,7 +343,7 @@ impl TaskResult {
 
 /// A tool call's progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolStatus {
+pub enum ToolBadge {
     /// Queued behind other calls of its round, or still being written.
     Pending,
     /// Executing.
@@ -393,11 +358,10 @@ pub enum ToolStatus {
 
 /// A rich tool call row projected from wire [`viz_client::protocol::ToolCall`].
 #[derive(Debug, Clone)]
-pub struct Tool {
+pub struct ToolRow {
     /// Stable element key.
     pub key: String,
-    /// The call's id, pairing it with its result.
-    pub call_id: String,
+    pub record: ToolCall,
     /// Committed entry id when persisted, used for `ToolUpdate` and content-
     /// plane hydration.
     pub entry: Option<EntryId>,
@@ -407,10 +371,6 @@ pub struct Tool {
     pub action: super::ToolAction,
     /// Primary file target for titles and previews.
     pub target: Option<viz_client::protocol::FileTarget>,
-    /// Original programmatic tool name, when reported.
-    pub raw_name: Option<String>,
-    /// Display title from the harness.
-    pub title: String,
     /// One-line summary of the arguments.
     pub summary: String,
     /// Recognized shell command text, never a serialized arguments object.
@@ -418,16 +378,10 @@ pub struct Tool {
     /// The original arguments while the harness may still be waiting for
     /// approval.
     pub pending_input: Option<String>,
-    /// Pretty-printed structured arguments for MCP/dynamic tool inspectors.
-    pub raw_input_pretty: Option<String>,
     /// Command timeout in milliseconds, when advertised.
     pub timeout_ms: Option<u64>,
-    /// Unix milliseconds when the tool started running.
-    pub started_at: Option<i64>,
-    /// Unix milliseconds when the tool finished.
-    pub ended_at: Option<i64>,
     /// Progress.
-    pub status: ToolStatus,
+    pub status: ToolBadge,
     /// Exit status code reported by the harness or terminal envelope.
     pub exit_code: Option<i32>,
     /// Termination signal name, when killed by a signal.
@@ -439,94 +393,9 @@ pub struct Tool {
     /// Stored byte size when the wire tool entry was trimmed; cleared once
     /// hydrated over the content plane.
     pub full: Option<u64>,
-    /// Automatic approval review verdict (e.g. Guardian Review).
-    pub review: Option<Review>,
-    /// The task confirmed by a viz delegation receipt.
-    pub task_id: Option<TaskId>,
-    /// The thread a subagent call delegated to.
-    pub child: Option<ThreadId>,
-    /// Target environment for the delegated child thread, if remote.
-    pub child_environment: Option<String>,
-    /// The viz tool an ACP call ran.
-    pub viz: Option<String>,
-    /// File diffs reported by the tool call.
-    pub diffs: Vec<ToolDiff>,
-    /// Structured file-search or web-search matches parsed from output.
-    pub search_matches: Vec<viz_client::protocol::SearchMatch>,
 }
 
-/// One checklist step in an ACP plan entry.
-#[derive(Debug, Clone)]
-pub struct PlanStep {
-    /// Step description.
-    pub text: String,
-    /// Priority advertised by the harness.
-    pub priority: PlanPriority,
-    /// Step completion status.
-    pub status: ToolStatus,
-}
-
-impl PlanCard {
-    pub(super) fn from_wire(
-        key: String,
-        entry_id: Option<EntryId>,
-        full: Option<u64>,
-        plan: &Plan,
-    ) -> Self {
-        let content = match &plan.content {
-            PlanContent::Items { entries } => PlanBody::Items(
-                entries
-                    .iter()
-                    .map(|step| PlanStep {
-                        text: step.content.clone(),
-                        priority: step.priority,
-                        status: match step.status {
-                            PlanStatus::Completed => ToolStatus::Done,
-                            PlanStatus::InProgress => ToolStatus::Running,
-                            PlanStatus::Pending => ToolStatus::Pending,
-                        },
-                    })
-                    .collect(),
-            ),
-            PlanContent::Markdown { text, path } => PlanBody::Markdown {
-                text: text.clone(),
-                path: path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            },
-        };
-        Self {
-            key,
-            entry_id,
-            full,
-            at: plan.at,
-            content,
-        }
-    }
-}
-
-impl CompactionNotice {
-    pub(super) fn from_wire(
-        key: String,
-        entry_id: Option<EntryId>,
-        full: Option<u64>,
-        c: &Compaction,
-    ) -> Self {
-        Self {
-            key,
-            entry_id,
-            full,
-            id: c.id.clone(),
-            status: c.status,
-            summary: c.summary.clone(),
-            error: c.error.clone(),
-            tokens_before: c.tokens_before,
-            tokens_after: c.tokens_after,
-            started_at: c.started_at,
-            ended_at: c.ended_at,
-        }
-    }
-}
-
-impl Item {
+impl TimelineItem {
     pub(super) fn from_segment(key: String, segment: Segment, thinking: bool) -> Self {
         if thinking {
             Self::Thinking {
@@ -550,5 +419,15 @@ impl Transcript {
     /// Finds the displayed transcript row for a committed search result.
     pub fn message_row(&self, entry: EntryId) -> Option<&str> {
         self.message_rows.get(&entry).map(String::as_str)
+    }
+}
+
+impl ToolRow {
+    pub fn search_matches(&self) -> &[viz_client::protocol::SearchMatch] {
+        use viz_client::protocol::ToolPayload;
+        match &self.record.payload {
+            ToolPayload::Search { matches, .. } | ToolPayload::Fetch { matches, .. } => matches,
+            _ => &[],
+        }
     }
 }

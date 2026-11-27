@@ -57,27 +57,28 @@ impl Session<'_> {
 
 async fn execute(client: &Client, command: ProjectRequest) -> anyhow::Result<ProjectReply> {
     let reply = match command {
-        ProjectRequest::Browse(args) => ProjectReply::Folders(client.browse_folders(&args).await?),
+        ProjectRequest::Browse(args) => ProjectReply::Folders(client.request(&args).await?),
         ProjectRequest::Sessions(args) => ProjectReply::Sessions(client.request(&args).await?),
         ProjectRequest::Import(args) => ProjectReply::Imported(client.request(&args).await?.thread),
-        ProjectRequest::Clone(args) => ProjectReply::Clone(client.start_clone(&args).await?),
+        ProjectRequest::Clone(args) => ProjectReply::Clone(client.request(&args).await?),
         ProjectRequest::CloneStatus(id) => {
-            ProjectReply::Clone(client.clone_status(&ReadClone { id }).await?)
+            ProjectReply::Clone(client.request(&ReadClone { id }).await?)
         }
         ProjectRequest::CancelClone(id) => {
-            ProjectReply::Clone(client.cancel_clone(&CancelClone { id }).await?)
+            ProjectReply::Clone(client.request(&CancelClone { id }).await?)
         }
         ProjectRequest::CreateGitProject(path) => create_git_project(client, path).await?,
         ProjectRequest::CreateFolder(path) => {
-            ProjectReply::Directory(client.create_folder(&CreateFolder { path }).await?.path)
+            ProjectReply::Directory(client.request(&CreateFolder { path }).await?.path)
         }
         ProjectRequest::Init(path) => {
-            ProjectReply::Directory(client.init_repository(&InitRepository { path }).await?.path)
+            ProjectReply::Directory(client.request(&InitRepository { path }).await?.path)
         }
         ProjectRequest::Add(path) => ProjectReply::Added(
             client
-                .create_project(&CreateProject { path, name: None })
-                .await?,
+                .request(&CreateProject { path, name: None })
+                .await?
+                .project,
         ),
         ProjectRequest::Save {
             project,
@@ -85,11 +86,11 @@ async fn execute(client: &Client, command: ProjectRequest) -> anyhow::Result<Pro
             patch,
         } => save(client, &project, name.as_deref(), *patch).await?,
         ProjectRequest::Remove(project) => {
-            client.remove_project(&RemoveProject { project }).await?;
+            client.request(&RemoveProject { project }).await?;
             ProjectReply::Removed
         }
         ProjectRequest::Promote(args) => {
-            client.promote_thread(&args).await?;
+            client.request(&args).await?;
             ProjectReply::Promoted
         }
     };
@@ -113,7 +114,7 @@ async fn save(
     patch: ProjectSettingsPatch,
 ) -> anyhow::Result<ProjectReply> {
     client
-        .update_project(&UpdateProject {
+        .request(&UpdateProject {
             project: project.to_owned(),
             name: name.map(str::to_owned),
             changes: Some(patch),
@@ -130,9 +131,9 @@ async fn save(
 }
 
 async fn create_git_project(client: &Client, path: String) -> anyhow::Result<ProjectReply> {
-    let folder = client.create_folder(&CreateFolder { path }).await?;
+    let folder = client.request(&CreateFolder { path }).await?;
     let folder = client
-        .init_repository(&InitRepository {
+        .request(&InitRepository {
             path: folder.path.clone(),
         })
         .await
@@ -143,7 +144,7 @@ async fn create_git_project(client: &Client, path: String) -> anyhow::Result<Pro
             )
         })?;
     let result = client
-        .create_project(&CreateProject {
+        .request(&CreateProject {
             path: folder.path.clone(),
             name: None,
         })
@@ -154,5 +155,5 @@ async fn create_git_project(client: &Client, path: String) -> anyhow::Result<Pro
                 folder.path
             )
         })?;
-    Ok(ProjectReply::Added(result))
+    Ok(ProjectReply::Added(result.project))
 }

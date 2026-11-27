@@ -111,18 +111,7 @@ pub struct DraftSnapshot {
     pub pills: Vec<DraftPill>,
 }
 
-/// Which composer target initiated an asynchronous attachment read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttachmentTarget {
-    /// Unsent local draft thread.
-    Draft(viz_client::protocol::DraftId),
-    /// Existing server thread.
-    Thread(ThreadId),
-    Queued {
-        thread: ThreadId,
-        run: RunId,
-    },
-}
+pub use viz_client::core::AttachmentTarget;
 
 /// Kind of inline composer completion trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

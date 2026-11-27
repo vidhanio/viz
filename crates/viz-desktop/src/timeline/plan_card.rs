@@ -3,11 +3,11 @@
 
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{IconButtonVariant, Markdown, Menu, MenuItem, Placement};
-use viz_client::protocol::PlanPriority;
+use viz_client::protocol::{PlanContent, PlanEntry, PlanPriority, PlanStatus};
 
 use crate::{
     app::Desktop,
-    model::{Item, PlanBody, PlanCard, PlanStep, ToolStatus, relative_path},
+    model::{PlanRow, TimelineItem, relative_path},
     motion,
     theme::{CARD_INSET, HAIRLINE, ICON_MD, RADIUS_CARD, S4, S6, S8, Size, Theme},
     ui,
@@ -23,8 +23,8 @@ const PLAN_COLLAPSE_LINES: usize = 16;
 /// Character threshold above which a Markdown plan offers collapse/expand.
 const PLAN_COLLAPSE_CHARS: usize = 1_000;
 
-/// Renders a checklist or proposed Markdown [`PlanCard`].
-pub fn plan_card(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
+/// Renders a checklist or proposed Markdown [`PlanRow`].
+pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
     let menu_el = plan_menu_trigger(s, plan, t);
 
     let subtitle = plan_header_subtitle(s, plan, t);
@@ -48,11 +48,11 @@ pub fn plan_card(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
 
     let collapsible = matches!(
         &plan.content,
-        PlanBody::Markdown { text: source, .. } if should_collapse_plan(source)
+        PlanContent::Markdown { text: source, .. } if should_collapse_plan(source)
     );
     let body = match &plan.content {
-        PlanBody::Items(steps) => checklist_body(steps, t),
-        PlanBody::Markdown { text: source, .. } => markdown_body(s, &plan.key, source, t),
+        PlanContent::Items { entries: steps } => checklist_body(steps, t),
+        PlanContent::Markdown { text: source, .. } => markdown_body(s, &plan.key, source, t),
     };
 
     let border = if t.k.dark {
@@ -83,7 +83,7 @@ pub fn plan_card(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
 /// Mounts the selected plan's menu in the window overlay layer.
 pub fn mount_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     if let Some(key) = &s.model.timeline.open_plan_menu
-        && let Some(Item::Plan(plan)) = s
+        && let Some(TimelineItem::Plan(plan)) = s
             .model
             .transcript()
             .items
@@ -118,7 +118,7 @@ fn plan_menu_key(plan_key: &str) -> String {
     format!("{plan_key}-plan-menu")
 }
 
-fn plan_menu_trigger(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
+fn plan_menu_trigger(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
     let menu_open = s.model.timeline.open_plan_menu.as_deref() == Some(plan.key.as_str());
     let toggle_key = plan.key.clone();
     rune_kit::IconButton::new(&ui::MORE)
@@ -135,12 +135,12 @@ fn plan_menu_trigger(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
         .expanded(menu_open)
 }
 
-fn plan_header_subtitle(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
+fn plan_header_subtitle(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
     match &plan.content {
-        PlanBody::Items(steps) => {
+        PlanContent::Items { entries: steps } => {
             let done = steps
                 .iter()
-                .filter(|step| step.status == ToolStatus::Done)
+                .filter(|step| step.status == PlanStatus::Completed)
                 .count();
             let total = steps.len();
             #[expect(
@@ -162,8 +162,9 @@ fn plan_header_subtitle(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
                 ))
                 .child(text("completed").font(t.small).color(t.muted))
         }
-        PlanBody::Markdown { path, .. } => {
-            let label = path
+        PlanContent::Markdown { path, .. } => {
+            let label = path.as_ref().map(|path| path.to_string_lossy());
+            let label = label
                 .as_deref()
                 .map_or("Proposed plan", |p| relative_path(&s.model, p));
             text(label)
@@ -180,7 +181,7 @@ fn plan_header_subtitle(s: &Desktop, plan: &PlanCard, t: &Theme) -> El {
     }
 }
 
-fn checklist_body(steps: &[PlanStep], t: &Theme) -> El {
+fn checklist_body(steps: &[PlanEntry], t: &Theme) -> El {
     col()
         .key("steps")
         .role("list")
@@ -189,11 +190,11 @@ fn checklist_body(steps: &[PlanStep], t: &Theme) -> El {
         .gap(S6)
         .children(steps.iter().enumerate().map(|(index, step)| {
             let (mark, ink) = match step.status {
-                ToolStatus::Done => (icon(&ui::CIRCLE_CHECK, ICON_MD).color(t.success), t.muted),
-                ToolStatus::Running => (ui::spinner(t), t.text),
-                ToolStatus::Pending | ToolStatus::Failed | ToolStatus::Abandoned => {
-                    (icon(&ui::CIRCLE_DASHED, ICON_MD).color(t.faint), t.text)
+                PlanStatus::Completed => {
+                    (icon(&ui::CIRCLE_CHECK, ICON_MD).color(t.success), t.muted)
                 }
+                PlanStatus::InProgress => (ui::spinner(t), t.text),
+                PlanStatus::Pending => (icon(&ui::CIRCLE_DASHED, ICON_MD).color(t.faint), t.text),
             };
             let mut r = row()
                 .key(format!("step-{index}"))
@@ -203,7 +204,7 @@ fn checklist_body(steps: &[PlanStep], t: &Theme) -> El {
                 .items_start()
                 .child(ui::lead(mark, t.ui.line_height))
                 .child(
-                    text(&step.text)
+                    text(&step.content)
                         .font(t.ui)
                         .color(ink)
                         .wrap()
@@ -211,7 +212,7 @@ fn checklist_body(steps: &[PlanStep], t: &Theme) -> El {
                         .shrink()
                         .min_w(0.0),
                 );
-            if step.priority == PlanPriority::High && step.status != ToolStatus::Done {
+            if step.priority == PlanPriority::High && step.status != PlanStatus::Completed {
                 r = r.child(rune_kit::Badge::new("High").build(&t.k).key("priority"));
             }
             r
@@ -296,18 +297,18 @@ fn should_collapse_plan(source: &str) -> bool {
     source.len() > PLAN_COLLAPSE_CHARS || source.lines().count() > PLAN_COLLAPSE_LINES
 }
 
-fn serialize_plan(content: &PlanBody) -> String {
+fn serialize_plan(content: &PlanContent) -> String {
     match content {
-        PlanBody::Markdown { text, .. } => text.clone(),
-        PlanBody::Items(steps) => steps
+        PlanContent::Markdown { text, .. } => text.clone(),
+        PlanContent::Items { entries: steps } => steps
             .iter()
             .map(|step| {
                 let mark = match step.status {
-                    ToolStatus::Done => "x",
-                    ToolStatus::Running => "-",
-                    _ => " ",
+                    PlanStatus::Completed => "x",
+                    PlanStatus::InProgress => "-",
+                    PlanStatus::Pending => " ",
                 };
-                format!("- [{mark}] {}", step.text)
+                format!("- [{mark}] {}", step.content)
             })
             .collect::<Vec<_>>()
             .join("\n"),

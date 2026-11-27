@@ -100,7 +100,8 @@ pub(super) fn toggle_project_pin(model: &mut Model, path: String, effects: &mut 
     let op_id = model.ticket();
     model
         .cache_mut()
-        .project_edits
+        .edits
+        .projects
         .insert(path.clone(), (op_id, project));
     effects.push(Effect::Server(ServerEffect::Project {
         op_id: Some(op_id),

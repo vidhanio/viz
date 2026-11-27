@@ -2,7 +2,7 @@
 
 use viz_client::protocol::{Task, TaskStatus, ThreadId, ThreadStatus, ThreadSummary};
 
-use super::{Model, Tool, ToolStatus};
+use super::{Model, ToolBadge, ToolRow};
 
 /// How a viz tool call relates to a delegated subagent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,17 +55,21 @@ impl AgentStanding {
 
     /// Derives the standing of a subagent call from its task or tool state.
     #[must_use]
-    pub fn of(model: &Model, tool: &Tool, task: Option<&Task>) -> Self {
+    pub fn of(model: &Model, tool: &ToolRow, task: Option<&Task>) -> Self {
         if let Some(task) = task {
             return Self::from_task(task);
         }
         let status = local_child(model, tool, None).map(|thread| thread.status);
         match (status, tool.status) {
-            (Some(ThreadStatus::Working), _) | (None, ToolStatus::Running) => Self::Working,
-            (Some(ThreadStatus::Failed), _) | (None, ToolStatus::Failed) => Self::Failed,
-            (None, ToolStatus::Abandoned) => Self::Stopped,
-            (None, ToolStatus::Pending) => Self::Queued,
-            (None, ToolStatus::Done) if tool.child.is_none() => Self::Queued,
+            (Some(ThreadStatus::Working), _) | (None, ToolBadge::Running) => Self::Working,
+            (Some(ThreadStatus::Failed), _) | (None, ToolBadge::Failed) => Self::Failed,
+            (None, ToolBadge::Abandoned) => Self::Stopped,
+            (None, ToolBadge::Pending) => Self::Queued,
+            (None, ToolBadge::Done)
+                if tool.record.viz.as_ref().and_then(|viz| viz.child).is_none() =>
+            {
+                Self::Queued
+            }
             _ => Self::Done,
         }
     }
@@ -86,11 +90,17 @@ impl AgentStanding {
 
 /// Classifies a tool call if it targets a viz subagent / delegation tool.
 #[must_use]
-pub fn subagent_call(tool: &Tool) -> Option<SubagentCall> {
-    let name = tool.viz.as_deref().unwrap_or(tool.name.as_str());
+pub fn subagent_call(tool: &ToolRow) -> Option<SubagentCall> {
+    let name = tool
+        .record
+        .viz
+        .as_ref()
+        .map_or(tool.name.as_str(), |viz| viz.tool.as_str());
     match name {
         "delegate_task" => Some(SubagentCall::Spawn),
-        "thread_launch" if tool.child.is_some() => Some(SubagentCall::Spawn),
+        "thread_launch" if tool.record.viz.as_ref().and_then(|viz| viz.child).is_some() => {
+            Some(SubagentCall::Spawn)
+        }
         "thread_send" => Some(SubagentCall::Message),
         "task_status" | "thread_read" => Some(SubagentCall::Read),
         "task_list" => Some(SubagentCall::List),
@@ -101,14 +111,14 @@ pub fn subagent_call(tool: &Tool) -> Option<SubagentCall> {
 
 /// Whether `tool` spawned a subagent and did not fail before creation.
 #[must_use]
-pub fn spawned_subagent(tool: &Tool) -> bool {
-    subagent_call(tool) == Some(SubagentCall::Spawn) && tool.status != ToolStatus::Failed
+pub fn spawned_subagent(tool: &ToolRow) -> bool {
+    subagent_call(tool) == Some(SubagentCall::Spawn) && tool.status != ToolBadge::Failed
 }
 
 /// Resolves the target thread and optional remote environment of a delegation.
 #[must_use]
 pub fn child_link<'a>(
-    tool: &'a Tool,
+    tool: &'a ToolRow,
     task: Option<&'a Task>,
 ) -> Option<(ThreadId, Option<&'a str>)> {
     task.and_then(|task| {
@@ -116,8 +126,19 @@ pub fn child_link<'a>(
             .map(|child| (child, Some(task.environment.as_str())))
     })
     .or_else(|| {
-        tool.child
-            .map(|child| (child, tool.child_environment.as_deref()))
+        tool.record
+            .viz
+            .as_ref()
+            .and_then(|viz| viz.child)
+            .map(|child| {
+                (
+                    child,
+                    tool.record
+                        .viz
+                        .as_ref()
+                        .and_then(|viz| viz.environment.as_deref()),
+                )
+            })
     })
 }
 
@@ -125,7 +146,7 @@ pub fn child_link<'a>(
 #[must_use]
 pub fn local_child<'a>(
     model: &'a Model,
-    tool: &Tool,
+    tool: &ToolRow,
     task: Option<&Task>,
 ) -> Option<&'a ThreadSummary> {
     let (child, environment) = child_link(tool, task)?;
@@ -137,17 +158,19 @@ pub fn local_child<'a>(
 
 /// Matches a tool call to its durable task record under the selected thread.
 #[must_use]
-pub fn delegated_task<'a>(model: &'a Model, tool: &Tool) -> Option<&'a Task> {
-    if let Some(id) = &tool.task_id {
+pub fn delegated_task<'a>(model: &'a Model, tool: &ToolRow) -> Option<&'a Task> {
+    if let Some(id) = &tool.record.task_id {
         return model
             .tasks()
             .iter()
             .find(|task| task.id == *id && Some(task.parent) == model.selection.selected);
     }
-    let child = tool.child?;
+    let child = tool.record.viz.as_ref().and_then(|viz| viz.child)?;
     let environment = tool
-        .child_environment
-        .as_deref()
+        .record
+        .viz
+        .as_ref()
+        .and_then(|viz| viz.environment.as_deref())
         .or(model.connection.environment.as_deref());
     model.tasks().iter().find(|task| {
         Some(task.parent) == model.selection.selected
@@ -159,7 +182,7 @@ pub fn delegated_task<'a>(model: &'a Model, tool: &Tool) -> Option<&'a Task> {
 /// Prefers the child thread's title over the task title or call summary.
 #[must_use]
 pub fn subagent_title<'a>(
-    tool: &'a Tool,
+    tool: &'a ToolRow,
     task: Option<&'a Task>,
     child: Option<&'a ThreadSummary>,
 ) -> &'a str {

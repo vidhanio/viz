@@ -4,18 +4,14 @@ use viz_client::protocol::{FileOperation, ToolCall, ToolCallStatus, ToolPayload}
 
 use super::{
     ToolAction,
-    transcript::{Tool, ToolStatus},
+    transcript::{ToolBadge, ToolRow},
 };
 
 const SUMMARY_CHARS: usize = 96;
 
 /// Projects a normalized call into a timeline row.
-#[expect(
-    clippy::too_many_lines,
-    reason = "projects the payload and common tool fields into one row"
-)]
-pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> Tool {
-    let (action, detail, input, timeout_ms, search_matches) = match &record.payload {
+pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> ToolRow {
+    let (action, detail, input, timeout_ms) = match &record.payload {
         ToolPayload::Execute {
             command,
             timeout_ms,
@@ -24,9 +20,8 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
             command.as_deref(),
             command.clone(),
             *timeout_ms,
-            Vec::new(),
         ),
-        ToolPayload::Read { .. } => (ToolAction::Read, None, None, None, Vec::new()),
+        ToolPayload::Read { .. } => (ToolAction::Read, None, None, None),
         ToolPayload::Edit { operation, .. } => {
             let action = match operation {
                 FileOperation::Write => ToolAction::Write,
@@ -34,29 +29,13 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
                 FileOperation::Delete => ToolAction::Delete,
                 FileOperation::Move => ToolAction::Move,
             };
-            (action, None, None, None, Vec::new())
+            (action, None, None, None)
         }
-        ToolPayload::Search { query, matches } => (
-            ToolAction::Search,
-            query.as_deref(),
-            None,
-            None,
-            matches.clone(),
-        ),
-        ToolPayload::Fetch { url, matches } => (
-            ToolAction::Fetch,
-            url.as_deref(),
-            None,
-            None,
-            matches.clone(),
-        ),
-        ToolPayload::Mcp { summary } | ToolPayload::Other { summary } => (
-            ToolAction::Other,
-            summary.as_deref(),
-            None,
-            None,
-            Vec::new(),
-        ),
+        ToolPayload::Search { query, .. } => (ToolAction::Search, query.as_deref(), None, None),
+        ToolPayload::Fetch { url, .. } => (ToolAction::Fetch, url.as_deref(), None, None),
+        ToolPayload::Mcp { summary } | ToolPayload::Other { summary } => {
+            (ToolAction::Other, summary.as_deref(), None, None)
+        }
     };
     let target = record.payload.targets().first();
     let summary = first_line(
@@ -85,15 +64,14 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
     let exit_signal = exit.and_then(|exit| exit.signal.clone());
     let terminal_truncated = record.terminals.iter().any(|terminal| terminal.truncated);
     let status = match record.status {
-        ToolCallStatus::Pending => ToolStatus::Pending,
-        ToolCallStatus::InProgress => ToolStatus::Running,
-        ToolCallStatus::Completed if exit_code.is_some_and(|code| code != 0) => ToolStatus::Failed,
-        ToolCallStatus::Completed => ToolStatus::Done,
-        ToolCallStatus::Failed => ToolStatus::Failed,
+        ToolCallStatus::Pending => ToolBadge::Pending,
+        ToolCallStatus::InProgress => ToolBadge::Running,
+        ToolCallStatus::Completed if exit_code.is_some_and(|code| code != 0) => ToolBadge::Failed,
+        ToolCallStatus::Completed => ToolBadge::Done,
+        ToolCallStatus::Failed => ToolBadge::Failed,
     };
-    Tool {
+    ToolRow {
         key: format!("acp-{}-{}", turn.unwrap_or_default(), record.id),
-        call_id: record.id.clone(),
         entry: None,
         name: record
             .name
@@ -102,30 +80,19 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
             .unwrap_or_else(|| "tool".into()),
         action,
         target: record.payload.targets().first().cloned(),
-        raw_name: record.name.clone(),
-        title: record.title.clone(),
         summary,
         input,
-        pending_input: (status == ToolStatus::Running)
+        pending_input: (status == ToolBadge::Running)
             .then(|| record.raw_input.as_ref().map(serde_json::Value::to_string))
             .flatten(),
-        raw_input_pretty: record.arguments.clone(),
         timeout_ms,
-        started_at: record.started_at,
-        ended_at: record.ended_at,
         status,
         exit_code,
         exit_signal,
         output,
         terminal_truncated,
         full: None,
-        review: record.review.clone(),
-        task_id: record.task_id,
-        child: record.viz.as_ref().and_then(|viz| viz.child),
-        child_environment: record.viz.as_ref().and_then(|viz| viz.environment.clone()),
-        viz: record.viz.as_ref().map(|viz| viz.tool.clone()),
-        diffs: record.diffs().cloned().collect(),
-        search_matches,
+        record: record.clone(),
     }
 }
 

@@ -4,7 +4,6 @@
 //! state container is plain data and every projection or derivation is a pure
 //! function.
 
-pub mod async_slot;
 pub mod cache;
 pub mod chord;
 pub mod completion;
@@ -26,8 +25,7 @@ pub mod sidebar;
 pub mod sidebar_outline;
 pub mod state;
 pub mod submission;
-mod ticket;
-pub use ticket::Ticket;
+pub use viz_client::core::{AsyncSlot, Ticket};
 pub mod subagents;
 pub mod time;
 pub mod timeline;
@@ -44,7 +42,6 @@ use viz_client::protocol::{
 };
 
 pub use self::{
-    async_slot::AsyncSlot,
     cache::{Checkouts, EnvState, HistoryWindow, OpenThread},
     completion::{
         BuiltinCommand, CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
@@ -96,8 +93,8 @@ pub use self::{
         ToolAction, first_non_empty_line, humanize_tool, plural, relative_path, split_path,
     },
     transcript::{
-        CompactionNotice, ErrorKind, Item, MediaItem, PlanBody, PlanCard, PlanStep, TaskResult,
-        Tool, ToolStatus, Transcript, TurnEnd, User,
+        CompactionRow, ErrorKind, MediaRow, PlanRow, RunSummaryRow, TaskResultRow, TimelineItem,
+        ToolBadge, ToolRow, Transcript, User,
     },
     turn_format::{format_clock_hm, format_cost, format_turn_duration, work_group_summary},
     turns::{
@@ -481,6 +478,7 @@ impl Model {
             &self.connection.status,
             self.thread_state().map(|s| s.status),
         ) {
+            (Status::Incompatible(_), _) => "viz — Incompatible",
             (Status::Error(_), _) => "viz — Offline",
             (Status::Connecting, _) => "viz — Connecting",
             (_, Some(ThreadStatus::Working)) => "viz — Working",
