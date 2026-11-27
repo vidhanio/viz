@@ -47,7 +47,7 @@ pub(crate) use self::{
     blobs::StagedUpload,
     notifications::{Change, EntityChange, LiveUpdate, WatchLease, capture_revision},
     rpc::ROUTES,
-    runs::{active_run_from, run_from},
+    runs::active_run_from,
 };
 use self::{
     notifications::Updates,

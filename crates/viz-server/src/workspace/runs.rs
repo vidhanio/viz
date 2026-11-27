@@ -119,7 +119,7 @@ pub(super) async fn read_queue(
     ))
 }
 
-pub(super) async fn read_run(
+pub(crate) async fn read_run(
     db: &mut dyn Executor,
     thread: ThreadId,
     run: Option<RunId>,
@@ -147,20 +147,32 @@ pub(super) async fn read_run(
         .first()
         .exec(db)
         .await?;
-    record
-        .map(|(id, kind, status, answer, error, usage)| {
-            Ok(Run {
-                id: RunId::from_uuid(uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?),
-                thread,
-                kind: match kind {
-                    StoredRunKind::Prompt => RunKind::Prompt,
-                    StoredRunKind::Unprompted => RunKind::Unprompted,
-                },
-                state: run_state(status.into(), answer, error),
-                usage: usage.map(|value| value.0),
-            })
-        })
-        .transpose()
+    record.map(|record| project_run(thread, record)).transpose()
+}
+
+type RunProjection = (
+    Vec<u8>,
+    StoredRunKind,
+    StoredRunStatus,
+    Option<String>,
+    Option<String>,
+    Option<Json<TurnUsage>>,
+);
+
+fn project_run(
+    thread: ThreadId,
+    (id, kind, status, answer, error, usage): RunProjection,
+) -> Result<Run, Error> {
+    Ok(Run {
+        id: RunId::from_uuid(uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?),
+        thread,
+        kind: match kind {
+            StoredRunKind::Prompt => RunKind::Prompt,
+            StoredRunKind::Unprompted => RunKind::Unprompted,
+        },
+        state: run_state(status.into(), answer, error),
+        usage: usage.map(|value| value.0),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -254,22 +266,39 @@ pub(crate) fn run_from(db: &Conn, thread: ThreadId, run: RunId) -> Result<Option
     .transpose()
 }
 
-pub(crate) fn by_ids(
-    db: &Conn,
+pub(crate) async fn by_ids(
+    db: &mut dyn Executor,
     thread: ThreadId,
     runs: &HashSet<RunId>,
 ) -> Result<Vec<Run>, Error> {
-    if runs.is_empty() {
-        return Ok(Vec::new());
+    let fields = StoredRun::fields();
+    let keys: Vec<_> = runs
+        .iter()
+        .map(|id| id.as_uuid().as_bytes().to_vec())
+        .collect();
+    let mut result = Vec::with_capacity(keys.len());
+    for batch in keys.chunks(512) {
+        let records = StoredRun::filter(
+            fields
+                .thread()
+                .eq(thread.as_uuid().as_bytes().to_vec())
+                .and(fields.id().in_list(batch.to_vec())),
+        )
+        .select((
+            fields.id(),
+            fields.kind(),
+            fields.status(),
+            fields.answer(),
+            fields.error(),
+            fields.usage(),
+        ))
+        .exec(db)
+        .await?;
+        for record in records {
+            result.push(project_run(thread, record)?);
+        }
     }
-    rows(
-        db,
-        "SELECT id, status, answer, error, kind, usage FROM runs WHERE thread = ?1
-         AND id IN (SELECT unhex(value) FROM json_each(?2))",
-        [thread.into(), id_array(runs)],
-    )?
-    .map(|record| decode_run(thread, record))
-    .collect()
+    Ok(result)
 }
 
 pub(crate) async fn active_run_from(

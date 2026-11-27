@@ -1,6 +1,6 @@
 //! SQLite persistence for tasks and stopped run families.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use toasty::{Embed, Executor, Model};
 use viz_protocol::{TaskId, peer::Received};
@@ -13,8 +13,7 @@ use crate::{
         decisions::tasks::{
             self as decisions, Delivery, Family, Orphan, Phase, WakeEdge, WakeMode,
         },
-        run_from,
-        runs::by_ids,
+        runs::{by_ids, read_run},
         sql::{self, Conn, Row},
     },
 };
@@ -93,17 +92,21 @@ impl StoredTask {
                     StoredTaskStatus::Failed => TaskStatus::Failed,
                     StoredTaskStatus::Cancelled => TaskStatus::Cancelled,
                 },
-                delivery: match self.delivery {
-                    StoredDelivery::Prompt => Delivery::Owed(WakeMode::Prompt),
-                    StoredDelivery::EntryOnly => Delivery::Owed(WakeMode::EntryOnly),
-                    StoredDelivery::Delivered => {
-                        Delivery::Delivered(self.wake_run.as_deref().map(run_id).transpose()?)
-                    }
-                },
+                delivery: self.delivery.into_delivery(self.wake_run.as_deref())?,
                 result: self.result,
                 error: self.error,
                 dismissed: self.dismissed,
             },
+        })
+    }
+}
+
+impl StoredDelivery {
+    fn into_delivery(self, wake: Option<&[u8]>) -> Result<Delivery, Error> {
+        Ok(match self {
+            Self::Prompt => Delivery::Owed(WakeMode::Prompt),
+            Self::EntryOnly => Delivery::Owed(WakeMode::EntryOnly),
+            Self::Delivered => Delivery::Delivered(wake.map(run_id).transpose()?),
         })
     }
 }
@@ -419,18 +422,6 @@ macro_rules! select_task {
     };
 }
 
-/// Read one task, or only if `parent` owns it.
-pub(super) fn read(db: &Conn, id: &TaskId, parent: Option<ThreadId>) -> Result<Stored, Error> {
-    sql::row(
-        db,
-        select_task!("id = ?1 AND (?2 IS NULL OR parent = ?2)"),
-        [id.into(), parent.into()],
-    )?
-    .map(decode)
-    .transpose()?
-    .ok_or_else(|| Error::NoTask(*id))
-}
-
 fn decode(mut row: Row) -> Result<Stored, Error> {
     let receipt = match (row.opt_id(6)?, row.opt_id(7)?) {
         (Some(thread), Some(run)) => Some(Received { thread, run }),
@@ -582,39 +573,79 @@ pub(super) fn payload(db: &Conn, id: &TaskId) -> Result<Option<String>, Error> {
     .map_or(Ok(None), |mut row| row.opt_str(0))
 }
 
-pub(super) fn stop_exists(db: &Conn, thread: ThreadId, run: RunId) -> Result<bool, Error> {
-    Ok(sql::row(
-        db,
-        "SELECT handled FROM stopped_task_runs WHERE thread = ?1 AND run = ?2",
-        [thread.into(), run.into()],
-    )?
-    .is_some())
+impl StoppedTaskRun {
+    pub(super) async fn record(
+        db: &mut dyn Executor,
+        thread: ThreadId,
+        run: RunId,
+    ) -> Result<(), Error> {
+        Self::create()
+            .thread(thread.as_uuid().as_bytes().to_vec())
+            .run(run.as_uuid().as_bytes().to_vec())
+            .handled(false)
+            .exec(db)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn finish(
+        db: &mut dyn Executor,
+        thread: ThreadId,
+        run: RunId,
+    ) -> Result<(), Error> {
+        Self::filter_by_thread_and_run(
+            thread.as_uuid().as_bytes().to_vec(),
+            run.as_uuid().as_bytes().to_vec(),
+        )
+        .update()
+        .handled(true)
+        .exec(db)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Model)]
+#[table = "task_wakes"]
+#[key(thread, task, sequence)]
+pub(crate) struct StoredWake {
+    thread: Vec<u8>,
+    task: Vec<u8>,
+    sequence: Vec<u8>,
+    run: Option<Vec<u8>>,
 }
 
 /// Keep a stopped family's undelivered results from waking anyone, and cancel
 /// what is still running.
-pub(super) fn suppress(db: &Conn, thread: ThreadId, run: RunId) -> Result<(), Error> {
-    for member in family(db, thread, run)?.tasks {
+pub(super) async fn suppress(db: &mut dyn Executor, members: Vec<Member>) -> Result<(), Error> {
+    for member in members {
         if matches!(member.delivery, Delivery::Delivered(_)) {
             continue;
         }
-        let task = read(db, &member.id, None)?;
+        let task = read_task(db, member.id, None).await?;
         if let Some(next) = decisions::decide(&task.state, decisions::Command::Suppress) {
-            save(db, &task.id, &next)?;
+            save_task(db, task.id, next).await?;
         }
     }
     Ok(())
 }
 
-pub(super) fn snapshot(db: &Conn, thread: ThreadId, run: RunId) -> Result<Family, Error> {
-    let root = run_from(db, thread, run)?;
-    let family = family(db, thread, run)?;
+pub(super) async fn snapshot(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<(Family, Vec<Member>), Error> {
+    let root = read_run(db, thread, Some(run)).await?;
+    let family = family(db, thread, run).await?;
     let pending_delivery = family
         .tasks
         .iter()
         .any(|task| matches!(task.delivery, Delivery::Owed(_)));
-    let wakes = by_ids(db, thread, &family.wakes)?;
-    Ok(Family::from_runs(root, wakes, pending_delivery))
+    let wakes = by_ids(db, thread, &family.wakes).await?;
+    Ok((
+        Family::from_runs(root, wakes, pending_delivery),
+        family.tasks,
+    ))
 }
 
 struct FamilyRows {
@@ -623,7 +654,7 @@ struct FamilyRows {
 }
 
 /// What a family needs to know of a task, which excludes its result.
-struct Member {
+pub(super) struct Member {
     id: TaskId,
     parent: RunId,
     delivery: Delivery,
@@ -631,35 +662,58 @@ struct Member {
 
 /// Original result wakes join the family after delivery is recorded. Follow-up
 /// wakes join on their receipt, which is persisted with the new run.
-fn family(db: &Conn, thread: ThreadId, run: RunId) -> Result<FamilyRows, Error> {
-    let tasks = sql::rows(
-        db,
-        "SELECT id, parent_run, delivery, wake_run FROM agent_tasks
-         WHERE parent = ?1 AND parent_run IS NOT NULL",
-        [thread.into()],
-    )?
-    .map(|mut row| {
-        Ok(Member {
-            id: row.id(0)?,
-            parent: row.id(1)?,
-            delivery: decode_delivery(&mut row, 2)?,
+async fn family(db: &mut dyn Executor, thread: ThreadId, run: RunId) -> Result<FamilyRows, Error> {
+    let key = thread.as_uuid().as_bytes().to_vec();
+    let tasks = StoredTask::fields();
+    let members = StoredTask::filter(
+        tasks
+            .parent()
+            .eq(key.clone())
+            .and(tasks.parent_run().ne(None::<Vec<u8>>)),
+    )
+    .select((
+        tasks.id(),
+        tasks.parent_run(),
+        tasks.delivery(),
+        tasks.wake_run(),
+    ))
+    .exec(db)
+    .await?;
+    let tasks = members
+        .into_iter()
+        .map(|(id, parent, delivery, wake)| {
+            let parent = parent
+                .as_deref()
+                .ok_or_else(|| Error::corrupt("task has no family root"))?;
+            Ok(Member {
+                id: task_id(&id)?,
+                parent: run_id(parent)?,
+                delivery: delivery.into_delivery(wake.as_deref())?,
+            })
         })
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
-    let mut edges = sql::rows(
-        db,
-        "SELECT a.parent_run, w.run FROM task_wakes w
-         JOIN agent_tasks a ON a.id = w.task AND a.parent = w.thread
-         WHERE w.thread = ?1 AND w.sequence != X'' AND w.run IS NOT NULL AND a.parent_run IS NOT NULL",
-        [thread.into()],
-    )?
-    .map(|row| {
-        Ok(WakeEdge {
-            parent: row.id(0)?,
-            wake: row.id(1)?,
-        })
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
+        .collect::<Result<Vec<_>, Error>>()?;
+    let parents: HashMap<_, _> = tasks.iter().map(|task| (task.id, task.parent)).collect();
+    let wake = StoredWake::fields();
+    let wakes = StoredWake::filter(
+        wake.thread()
+            .eq(key)
+            .and(wake.sequence().ne(Vec::<u8>::new()))
+            .and(wake.run().ne(None::<Vec<u8>>)),
+    )
+    .select((wake.task(), wake.run()))
+    .exec(db)
+    .await?;
+    let mut edges = Vec::new();
+    for (task, wake) in wakes {
+        if let Some(parent) = parents.get(&task_id(&task)?)
+            && let Some(wake) = wake
+        {
+            edges.push(WakeEdge {
+                parent: *parent,
+                wake: run_id(&wake)?,
+            });
+        }
+    }
     edges.extend(tasks.iter().filter_map(|task| {
         let Delivery::Delivered(wake) = task.delivery else {
             return None;

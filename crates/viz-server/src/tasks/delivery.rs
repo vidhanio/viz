@@ -11,14 +11,13 @@ use viz_protocol::{
 
 use super::{
     LOCAL_POLL, POLL, Tasks,
-    store::{self, snapshot, stop_exists, suppress},
+    store::{self, StoppedTaskRun, is_stopping, snapshot, suppress},
 };
 use crate::{
     error::Error,
     workspace::{
         NewWake, Woken,
         decisions::tasks::{self as decisions, Command, Step, WakeSource},
-        sql,
     },
 };
 
@@ -127,15 +126,15 @@ impl Tasks {
         let (task, stopped) = self
             .workspace
             .db
-            .read_snapshot(move |tx| {
-                let task = match store::read(tx, &task_id, None) {
+            .orm_snapshot(async move |tx| {
+                let task = match store::read_task(tx, task_id, None).await {
                     Ok(task) if task.environment == source => Some(task),
                     Ok(_) | Err(Error::NoTask(_)) => None,
                     Err(error) => return Err(error),
                 };
                 let stopped = match &task {
                     Some(task) => match task.parent_run {
-                        Some(run) => stop_exists(tx, task.parent, run)?,
+                        Some(run) => is_stopping(tx, task.parent, run).await?,
                         None => false,
                     },
                     None => false,
@@ -181,24 +180,20 @@ impl Tasks {
         let (run_progress, recorded_stop) = self
             .workspace
             .db
-            .write(move |conn| {
-                let family = snapshot(conn, thread, run)?;
-                let mut stopped = stop_exists(conn, thread, run)?;
-                let recorded_stop = if family.should_record_stop(cancel, stopped) {
-                    let tx = sql::immediate(conn)?;
-                    sql::exec(
-                        &tx,
-                        "INSERT INTO stopped_task_runs (thread, run, handled) VALUES (?1, ?2, 0)",
-                        [thread.into(), run.into()],
-                    )?;
-                    suppress(&tx, thread, run)?;
-                    tx.commit()?;
-                    stopped = true;
-                    true
-                } else {
-                    false
-                };
-                Ok((family.progress(thread, run, stopped), recorded_stop))
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let (family, tasks) = snapshot(tx, thread, run).await?;
+                    let stopped = is_stopping(tx, thread, run).await?;
+                    let recorded_stop = family.should_record_stop(cancel, stopped);
+                    if recorded_stop {
+                        StoppedTaskRun::record(tx, thread, run).await?;
+                        suppress(tx, tasks).await?;
+                    }
+                    Ok((
+                        family.progress(thread, run, stopped || recorded_stop),
+                        recorded_stop,
+                    ))
+                })
             })
             .await?;
         if recorded_stop {
@@ -236,20 +231,16 @@ impl Tasks {
             let outcome = self
                 .workspace
                 .db
-                .write(move |conn| {
-                    let family = snapshot(conn, thread, run)?;
-                    if !family.pending() {
-                        sql::exec(
-                            conn,
-                            "UPDATE stopped_task_runs SET handled = 1 WHERE thread = ?1 AND run = ?2",
-                            [thread.into(), run.into()],
-                        )?;
-                        return Ok(None);
-                    }
-                    let tx = sql::immediate(conn)?;
-                    suppress(&tx, thread, run)?;
-                    tx.commit()?;
-                    Ok(Some(family.active))
+                .orm_write_tx(move |tx| {
+                    Box::pin(async move {
+                        let (family, tasks) = snapshot(tx, thread, run).await?;
+                        if !family.pending() {
+                            StoppedTaskRun::finish(tx, thread, run).await?;
+                            return Ok(None);
+                        }
+                        suppress(tx, tasks).await?;
+                        Ok(Some(family.active))
+                    })
                 })
                 .await?;
             match outcome {
