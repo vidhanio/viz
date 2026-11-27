@@ -1,6 +1,5 @@
 //! Thread lifecycles, and the activity triage is decided on.
 
-use viz_core::lifecycle::{Activity, Awaiting};
 use viz_protocol::{AutoSettle, Lifecycle, RunStatus, SettledBy, Standing, ThreadId, ThreadStatus};
 
 use super::{
@@ -10,7 +9,10 @@ use super::{
     },
     now,
 };
-use crate::error::Error;
+use crate::{
+    error::Error,
+    workspace::decisions::lifecycle::{Activity, Awaiting},
+};
 
 /// Columns of a thread `t` for [`decode`].
 pub(super) const COLUMNS: &str = "t.settled_at, t.settled_by, t.kept, t.snoozed_until,
@@ -64,7 +66,7 @@ pub(super) fn decode(
         .as_deref()
         .map(runs::decode_status)
         .transpose()?;
-    let status = viz_core::threads::status(working, row.flag(first + 10)?, last);
+    let status = crate::workspace::decisions::threads::status(working, row.flag(first + 10)?, last);
     let activity = Activity {
         working,
         failed: status == ThreadStatus::Failed,

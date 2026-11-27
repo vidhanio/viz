@@ -2,12 +2,6 @@
 
 use std::collections::HashSet;
 
-use viz_core::{
-    lifecycle,
-    runs::{self as decisions, Claim, Move, Place, Settlement},
-    threads::Patch,
-    titles,
-};
 use viz_protocol::Prompt;
 
 use super::{
@@ -17,6 +11,12 @@ use super::{
 use crate::{
     error::Error,
     wire::{EntryId, NewEntry, Run, RunId, RunKind, RunStatus, ThreadId},
+    workspace::decisions::{
+        lifecycle,
+        runs::{self as decisions, Claim, Move, Place, Settlement},
+        threads::Patch,
+        titles,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -355,7 +355,11 @@ pub(super) fn settle(
             end.usage.as_ref().map(store::json).transpose()?.into(),
         ],
     )?;
-    store::withdraw_requests(db, Some(run), viz_core::requests::on_settle(ended))?;
+    store::withdraw_requests(
+        db,
+        Some(run),
+        crate::workspace::decisions::requests::on_settle(ended),
+    )?;
     store::touch(db, thread, |current| {
         lifecycle::on_run_end(current, ended, watched)
     })?;

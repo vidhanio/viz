@@ -82,7 +82,7 @@ impl Reservations {
     /// before entering the SQLite writer.
     pub(super) fn admit_checkout(
         &self,
-        checkout: &viz_core::placement::Checkout,
+        checkout: &crate::workspace::decisions::placement::Checkout,
     ) -> Result<(), Error> {
         let path = Path::new(checkout.worktree.as_deref().unwrap_or(&checkout.cwd));
         if self.removing(path) {

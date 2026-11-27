@@ -17,7 +17,6 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
-use viz_core::lifecycle::on_run_end;
 use viz_protocol::{OptionValue, RunId, RunStatus, ThreadId};
 
 use super::{
@@ -28,7 +27,7 @@ use super::{
     store,
     worktree::Placement,
 };
-use crate::error::Error;
+use crate::{error::Error, workspace::decisions::lifecycle::on_run_end};
 
 /// Restorable idle processes are released after ten minutes.
 const IDLE_SESSION: Duration = Duration::from_mins(10);
@@ -326,7 +325,9 @@ impl Workspace {
                 Ok((driver, options))
             })
             .await?;
-        if !options.is_empty() && !viz_core::options::offers(&options, &option, &value) {
+        if !options.is_empty()
+            && !crate::workspace::decisions::options::offers(&options, &option, &value)
+        {
             return Err(Error::invalid(format!("invalid value for option {option}")));
         }
         let (reply, result) = oneshot::channel();

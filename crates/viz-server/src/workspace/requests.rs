@@ -16,17 +16,19 @@ use std::{
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot};
 use viz_acp::{ClientEvents, ClientRequest, TerminalAccess};
-use viz_core::{
-    lifecycle,
-    requests::{self, Admission, Asker, Command},
-};
 use viz_protocol::{
     AccessMode, AnswerRequest, AnsweredBy, HarnessRequestId, OptionValue, RequestAnswer,
     RequestBody, RequestState, RunId, RunRequest, SetProjectAccess, ThreadId, Withdrawal,
 };
 
 use super::{Workspace, sessions, sql, store};
-use crate::error::Error;
+use crate::{
+    error::Error,
+    workspace::decisions::{
+        lifecycle,
+        requests::{self, Admission, Asker, Command},
+    },
+};
 
 #[derive(Default)]
 pub(super) struct Requests {

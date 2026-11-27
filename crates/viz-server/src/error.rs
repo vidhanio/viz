@@ -3,12 +3,13 @@
 //! Callers branch on [`Error::kind`] or on a variant; only `crate::wire` knows
 //! JSON-RPC codes.
 
-use viz_core::{
+use viz_protocol::{RunId, TaskId, ThreadId};
+
+use crate::workspace::decisions::{
     fork, lifecycle, placement, projects, requests,
     runs::{Busy, QueueRejection},
     tasks, threads,
 };
-use viz_protocol::{RunId, TaskId, ThreadId};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {

@@ -17,23 +17,15 @@ pub enum Rejection {
     BranchPrefix,
 }
 
-/// Persisted project preferences.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Preferences {
-    #[serde(flatten)]
-    pub settings: ProjectSettings,
-}
-
 /// Apply a patch to persisted preferences using validated filesystem and
 /// harness facts.
 ///
 /// # Errors
 /// Returns the invalid setting.
 pub fn edit(
-    mut current: Preferences,
+    mut settings: ProjectSettings,
     patch: ProjectSettingsPatch,
-) -> Result<Preferences, Rejection> {
+) -> Result<ProjectSettings, Rejection> {
     if matches!(
         patch.auto_settle,
         Patch::Set(ProjectAutoSettle::AfterDays { days: 0 })
@@ -49,7 +41,7 @@ pub fn edit(
         return Err(Rejection::BranchPrefix);
     }
     if let Some(icon) = patch.icon {
-        current.settings.icon = match icon {
+        settings.icon = match icon {
             ProjectIconChange::Automatic => ProjectIcon::Automatic,
             ProjectIconChange::Lucide { name, color }
                 if !name.is_empty() && name.len() <= 80 && color.len() <= 32 =>
@@ -64,7 +56,6 @@ pub fn edit(
             }
         };
     }
-    let settings = &mut current.settings;
     settings.pinned = patch.pinned.unwrap_or(settings.pinned);
     settings.archived = patch.archived.unwrap_or(settings.archived);
     settings.default_checkout = patch.default_checkout.unwrap_or(settings.default_checkout);
@@ -80,7 +71,7 @@ pub fn edit(
     settings.base_branch = patch.base_branch.apply(settings.base_branch.take());
     settings.branch_prefix = patch.branch_prefix.apply(settings.branch_prefix.take());
     settings.auto_settle = patch.auto_settle.apply(settings.auto_settle.take());
-    Ok(current)
+    Ok(settings)
 }
 
 /// Apply project defaults to fields the caller omitted.

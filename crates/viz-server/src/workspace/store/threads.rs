@@ -1,11 +1,6 @@
 //! Thread bindings, persisted session metadata, and projected summaries.
 
 use serde::{Deserialize, Serialize};
-use viz_core::{
-    lifecycle as triage,
-    placement::Checkout,
-    threads::{Metadata, Title},
-};
 use viz_protocol::{ForkSource, ThreadUpdated};
 
 use super::{
@@ -21,6 +16,11 @@ use crate::{
     wire::{
         AttachmentCapabilities, Command, ConfigOption, QueuedInput, ThreadId, ThreadState,
         ThreadSummary, Usage,
+    },
+    workspace::decisions::{
+        lifecycle as triage,
+        placement::Checkout,
+        threads::{Metadata, Title},
     },
 };
 

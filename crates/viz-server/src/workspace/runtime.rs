@@ -5,10 +5,6 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use tokio::time::{Instant, sleep_until};
-use viz_core::{
-    handoff::{self, Reason},
-    runs::{self as decisions, Settlement, Signals, Stop, TurnEnd},
-};
 use viz_protocol::{ThreadId, Withdrawal};
 
 use super::{
@@ -25,6 +21,10 @@ use crate::{
     },
     error::Error,
     wire::{RunId, RunStatus, ToolCallStatus},
+    workspace::decisions::{
+        handoff::{self, Reason},
+        runs::{self as decisions, Settlement, Signals, Stop, TurnEnd},
+    },
 };
 
 /// ACP sends no stop signal for idle output. Allow four seconds between

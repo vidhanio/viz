@@ -3,11 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use tokio::time;
-use viz_core::{lifecycle, threads};
 use viz_protocol::{RetitleThread, ThreadUpdated, TriageThread, Triaged};
 
 use super::{Workspace, sql::row, store};
-use crate::{acp::Housekeeping, error::Error};
+use crate::{
+    acp::Housekeeping,
+    error::Error,
+    workspace::decisions::{lifecycle, threads},
+};
 
 /// The longest wait between looks at the clock; a suspended machine may have
 /// slept through a timer.

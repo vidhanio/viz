@@ -48,7 +48,6 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["v4"] }
 viz-acp.workspace = true
-viz-core.workspace = true
 viz-fs.workspace = true
 viz-git.workspace = true
 viz-protocol.workspace = true

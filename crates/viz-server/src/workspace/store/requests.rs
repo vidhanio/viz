@@ -1,6 +1,5 @@
 //! Harness requests and the access modes chosen for threads and projects.
 
-use viz_core::requests::{self, Command};
 use viz_protocol::{
     Access, AccessMode, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId,
     Withdrawal,
@@ -10,7 +9,10 @@ use super::{
     super::sql::{Conn, Row, exec, row, rows},
     from_json, json, now,
 };
-use crate::error::Error;
+use crate::{
+    error::Error,
+    workspace::decisions::requests::{self, Command},
+};
 
 const COLUMNS: &str = "id, thread, run, created_at, body, state";
 

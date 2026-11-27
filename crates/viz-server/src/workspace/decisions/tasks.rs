@@ -31,7 +31,7 @@ use viz_protocol::{
     peer::{ReceiveTask, Received},
 };
 
-use crate::{runs::is_open, titles};
+use super::{runs::is_open, titles};
 
 /// Where a task's admission and execution stand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,6 +585,7 @@ pub enum Wake {
 
 /// Decide whether a wake may create a transcript entry and optional run.
 #[must_use]
+#[expect(clippy::option_option, reason = "a recorded wake need not have a run")]
 pub const fn wake(previous: Option<Option<RunId>>, exists: bool, mode: WakeMode) -> Wake {
     match (previous, exists) {
         (Some(run), _) => Wake::Replay(run),

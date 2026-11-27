@@ -317,9 +317,9 @@ impl Workspace {
                     move |conn| {
                         match Self::require_unused(conn, &path, None) {
                             Ok(()) => {}
-                            Err(Error::Placement(viz_core::placement::Rejection::InUse {
-                                ..
-                            })) => {
+                            Err(Error::Placement(
+                                crate::workspace::decisions::placement::Rejection::InUse { .. },
+                            )) => {
                                 exec(
                                     conn,
                                     "DELETE FROM worktree_releases WHERE path = ?1",

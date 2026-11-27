@@ -2,13 +2,15 @@
 
 use std::collections::HashSet;
 
-use viz_core::tasks::{self as decisions, Delivery, Family, Orphan, Phase, WakeEdge, WakeMode};
 use viz_protocol::{TaskId, peer::Received};
 
 use crate::{
     error::Error,
     wire::{RunId, TaskStatus, ThreadId},
     workspace::{
+        decisions::tasks::{
+            self as decisions, Delivery, Family, Orphan, Phase, WakeEdge, WakeMode,
+        },
         run_from,
         runs::by_ids,
         sql::{self, Conn, Row},

@@ -146,7 +146,8 @@ pub struct UndoTriage {
     pub prior: Lifecycle,
 }
 
-/// Computes the shelf for `thread` at `now`, matching `viz-core::lifecycle`.
+/// Computes the shelf for `thread` at `now`, matching the server lifecycle
+/// policy.
 #[must_use]
 pub const fn effective_shelf(thread: &ThreadSummary, now: i64) -> Shelf {
     if thread.lifecycle.archived {

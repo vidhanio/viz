@@ -13,7 +13,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use viz_core::requests;
 use viz_protocol::{HarnessStatus, ThreadId};
 
 use super::{
@@ -25,6 +24,7 @@ use crate::{
     acp,
     error::Error,
     wire::{ConfigOption, Harness},
+    workspace::decisions::requests,
 };
 
 /// How long a check stands, in milliseconds: a working harness is checked

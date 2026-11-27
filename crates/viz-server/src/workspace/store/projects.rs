@@ -5,7 +5,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use viz_core::projects::Preferences;
 use viz_protocol::{ProjectId, ProjectSettings};
 
 use super::super::{
@@ -73,20 +72,20 @@ pub(in crate::workspace) fn project_row(db: &Conn, path: &str) -> Result<Project
         [path.into()],
     )?
     .ok_or_else(|| Error::NoProject(path.to_owned()))?;
-    let prefs: Preferences = from_json(&row.str(3)?)?;
+    let settings: ProjectSettings = from_json(&row.str(3)?)?;
     Ok(ProjectRow {
         id: row.id(0)?,
         path: path.to_owned(),
         name: row.str(1)?,
         created_at: row.i64(2)?,
-        settings: prefs.settings,
+        settings,
     })
 }
 
 pub(in crate::workspace) fn preferences(
     db: &Conn,
     path: &str,
-) -> Result<(String, i64, Preferences), Error> {
+) -> Result<(String, i64, ProjectSettings), Error> {
     let mut row = row(
         db,
         "SELECT name, created_at, settings FROM projects WHERE path = ?1",
@@ -128,13 +127,13 @@ pub(in crate::workspace) fn project_rows(db: &Conn) -> Result<Vec<ProjectRow>, E
     )?;
     let mut out = Vec::new();
     for mut record in records {
-        let prefs: Preferences = from_json(&record.str(4)?)?;
+        let settings: ProjectSettings = from_json(&record.str(4)?)?;
         out.push(ProjectRow {
             id: record.id(0)?,
             path: record.str(1)?,
             name: record.str(2)?,
             created_at: record.i64(3)?,
-            settings: prefs.settings,
+            settings,
         });
     }
     Ok(out)

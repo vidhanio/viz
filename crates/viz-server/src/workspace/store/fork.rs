@@ -2,14 +2,17 @@
 
 use std::collections::HashMap;
 
-use viz_core::fork::{Cut, Turn};
 use viz_protocol::{EntryId, Prompt, RunId, ThreadId};
 
 use super::{
     super::sql::{Conn, exec, row, rows},
     entry_payload, transcript,
 };
-use crate::{error::Error, wire::NewEntry};
+use crate::{
+    error::Error,
+    wire::NewEntry,
+    workspace::decisions::fork::{Cut, Turn},
+};
 
 /// The started runs of a thread, and its last entry.
 pub(in crate::workspace) fn turns(

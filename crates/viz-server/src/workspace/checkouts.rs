@@ -7,10 +7,6 @@
 
 use std::{path::Path, sync::Arc};
 
-use viz_core::{
-    placement::{self, Checkout, Placed, Site},
-    threads,
-};
 use viz_protocol::{MoveThread, Moved, ThreadId, Worktree, WorktreeList, WorktreeTarget};
 
 use super::{
@@ -19,7 +15,13 @@ use super::{
     store::{self, Handoff},
     worktree::{self, Placement},
 };
-use crate::error::Error;
+use crate::{
+    error::Error,
+    workspace::decisions::{
+        placement::{self, Checkout, Placed, Site},
+        threads,
+    },
+};
 
 impl Workspace {
     /// Whether a thread's checkout is a place in the project it is filed
@@ -72,10 +74,9 @@ impl Workspace {
                 worktree::create(
                     &self.worktrees,
                     source,
-                    base.as_deref()
-                        .or(preferences.settings.base_branch.as_deref()),
+                    base.as_deref().or(preferences.base_branch.as_deref()),
                     branch.as_deref(),
-                    preferences.settings.branch_prefix.as_deref(),
+                    preferences.branch_prefix.as_deref(),
                     title,
                 )
                 .await

@@ -3,11 +3,6 @@
 
 use std::{path::Path, sync::Arc};
 
-use viz_core::{
-    placement::{self, Place, Placed},
-    tasks::{self, Admission, Rejection, Reuse},
-    titles,
-};
 use viz_protocol::{
     TaskId, ThreadId,
     peer::{ReceiveTask, Received, RetractTask},
@@ -20,7 +15,15 @@ use super::{
     store::{self, Binding, NewThread, SavedSession},
     worktree::{self, Placement},
 };
-use crate::{acp::Selection, error::Error};
+use crate::{
+    acp::Selection,
+    error::Error,
+    workspace::decisions::{
+        placement::{self, Place, Placed},
+        tasks::{self, Admission, Rejection, Reuse},
+        titles,
+    },
+};
 
 impl Workspace {
     /// Resolve a worktree target before taking the write transaction, in a

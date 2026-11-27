@@ -2,11 +2,6 @@
 
 use std::{path::Path, sync::Arc};
 
-use viz_core::{
-    fork::{self, Transfer},
-    placement::Placed,
-    threads::{self, Title},
-};
 use viz_protocol::{ForkPoint, ForkThread, Forked};
 
 use super::{
@@ -15,7 +10,14 @@ use super::{
     store::{self, Handoff, NewThread, SavedSession},
     worktree::{self, Placement},
 };
-use crate::error::Error;
+use crate::{
+    error::Error,
+    workspace::decisions::{
+        fork::{self, Transfer},
+        placement::Placed,
+        threads::{self, Title},
+    },
+};
 
 impl Workspace {
     /// A worktree is created before the fork is recorded, and removed again if
@@ -166,7 +168,7 @@ impl Workspace {
                 let same_harness = harness == binding.harness;
                 let scratch_checkout = (binding.project.is_none() && placement_checkout.is_none())
                     .then(|| {
-                        scratch_cwd.map(|cwd| viz_core::placement::Checkout {
+                        scratch_cwd.map(|cwd| crate::workspace::decisions::placement::Checkout {
                             cwd,
                             worktree: None,
                         })

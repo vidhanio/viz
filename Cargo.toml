@@ -91,7 +91,6 @@ viz-client = { path = "crates/viz-client" }
 viz-config = { path = "crates/viz-config" }
 viz-fs = { path = "crates/viz-fs" }
 viz-git = { path = "crates/viz-git" }
-viz-core = { path = "crates/viz-core" }
 viz-protocol = { path = "crates/viz-protocol" }
 
 rune = { git = "https://github.com/anomalyco/rune", branch = "dev" }

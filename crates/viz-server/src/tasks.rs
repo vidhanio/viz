@@ -17,7 +17,6 @@ use tokio::{
     time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use viz_core::tasks::{self as decisions, Command, Delegator, Rejection, is_settled};
 use viz_protocol::{
     CancelTask, ClearTasks, Cleared, DelegateInput, DelegateTask, DeleteTask, Empty, ListTasks,
     TaskId, TaskList, TaskResult, TaskStatusRequest, TaskStatusResult, peer::ReceiveTask,
@@ -29,7 +28,11 @@ use crate::{
     error::Error,
     rpc::handlers,
     wire::{RunId, Task, ThreadId},
-    workspace::{Workspace, active_run_from, sql},
+    workspace::{
+        Workspace, active_run_from,
+        decisions::tasks::{self as decisions, Command, Delegator, Rejection, is_settled},
+        sql,
+    },
 };
 
 const POLL: Duration = Duration::from_secs(1);

@@ -3,11 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
-use viz_core::placement::{self, Checkout};
 use viz_git::{Repository, WorktreeRemoval};
 
 use super::store;
-use crate::error::Error;
+use crate::{
+    error::Error,
+    workspace::decisions::placement::{self, Checkout},
+};
 
 const RELEASE_MARKER: &str = "viz-worktree-release";
 const OWNER_MARKER: &str = "viz-managed-checkout";

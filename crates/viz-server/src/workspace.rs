@@ -6,6 +6,7 @@ mod attachments;
 mod blobs;
 mod checkouts;
 mod clones;
+pub(crate) mod decisions;
 mod drafts;
 mod folders;
 mod follow_ups;
@@ -40,10 +41,6 @@ use std::{
 use anyhow::Context as _;
 use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_core::{
-    placement::Checkout,
-    tasks::{self, Wake, WakeMode, WakeSource},
-};
 use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
 
 pub(crate) use self::{
@@ -65,6 +62,10 @@ use crate::{
     config::{Config, HarnessConfig},
     error::Error,
     wire::{Entry, EntryPage, NewEntry, ThreadState, WaitResult},
+    workspace::decisions::{
+        placement::Checkout,
+        tasks::{self, Wake, WakeMode, WakeSource},
+    },
 };
 
 pub(crate) struct Workspace {
@@ -282,7 +283,12 @@ impl Workspace {
             })
             .collect();
         threads.sort_by_cached_key(|(thread, activity)| {
-            viz_core::lifecycle::sort_key(thread.shelf, &thread.lifecycle, activity, thread.id)
+            crate::workspace::decisions::lifecycle::sort_key(
+                thread.shelf,
+                &thread.lifecycle,
+                activity,
+                thread.id,
+            )
         });
         Ok(threads.into_iter().map(|(thread, _)| thread).collect())
     }
@@ -434,7 +440,7 @@ impl Workspace {
                     timed_out: false,
                 });
             };
-            if !viz_core::runs::is_open(run.state.status()) {
+            if !crate::workspace::decisions::runs::is_open(run.state.status()) {
                 return Ok(WaitResult {
                     run: Some(run),
                     timed_out: false,

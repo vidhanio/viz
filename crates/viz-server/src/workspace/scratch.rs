@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use viz_core::placement;
 use viz_protocol::{ProjectId, PromoteThread, PromotedThread, ThreadId};
 
 use super::{
@@ -11,7 +10,7 @@ use super::{
     sql::{exec, rows},
     store,
 };
-use crate::error::Error;
+use crate::{error::Error, workspace::decisions::placement};
 
 /// A private scratch directory provisioned outside any SQLite lock before
 /// inserting a projectless thread, holding a [`ScratchPermit`] so periodic

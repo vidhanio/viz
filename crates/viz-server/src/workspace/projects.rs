@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use viz_core::projects;
 use viz_protocol::{Patch, ProjectId, ProjectSettingsPatch, ThreadId};
 
 use super::{
@@ -10,7 +9,7 @@ use super::{
     sql::{exec, rows},
     store,
 };
-use crate::{error::Error, wire::Project};
+use crate::{error::Error, wire::Project, workspace::decisions::projects};
 
 impl Workspace {
     pub(super) async fn create_project(

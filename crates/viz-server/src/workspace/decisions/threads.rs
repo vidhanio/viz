@@ -3,7 +3,7 @@
 pub use viz_protocol::Patch;
 use viz_protocol::{RunStatus, ThreadStatus};
 
-use crate::titles;
+use super::titles;
 
 /// A queued or running input takes precedence over setup and prior run
 /// failures.
@@ -60,7 +60,7 @@ pub enum Title {
 pub struct Metadata {
     pub title: Title,
     /// Where the thread is filed. Filing a thread does not move it: its
-    /// directory changes only through a move (see [`crate::placement`]).
+    /// directory changes only through a move (see [`super::placement`]).
     pub project: Option<String>,
 }
 

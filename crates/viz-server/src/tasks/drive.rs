@@ -8,10 +8,6 @@ use tokio::{
     task::JoinHandle,
     time,
 };
-use viz_core::{
-    runs::is_open,
-    tasks::{self as decisions, Command, Step},
-};
 use viz_protocol::{
     TaskId, ThreadId,
     peer::{ProgressRequest, ReceiveTask, Received, RetractTask},
@@ -20,7 +16,14 @@ use viz_protocol::{
 use super::{Job, LOCAL_POLL, POLL, Tasks, store};
 use crate::{
     error::Error,
-    workspace::{Change, sql},
+    workspace::{
+        Change,
+        decisions::{
+            runs::is_open,
+            tasks::{self as decisions, Command, Step},
+        },
+        sql,
+    },
 };
 
 const MAX_CONCURRENT_JOBS: usize = 64;

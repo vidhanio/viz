@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use tokio::time;
-use viz_core::tasks::{self as decisions, Command, Step, WakeSource};
 use viz_protocol::{
     RunId, TaskId, ThreadId,
     peer::{FollowUp, ProgressRequest, ProgressResult},
@@ -16,7 +15,11 @@ use super::{
 };
 use crate::{
     error::Error,
-    workspace::{NewWake, Woken, sql},
+    workspace::{
+        NewWake, Woken,
+        decisions::tasks::{self as decisions, Command, Step, WakeSource},
+        sql,
+    },
 };
 
 impl Tasks {

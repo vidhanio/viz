@@ -3,11 +3,6 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use viz_core::{
-    placement, requests, runs as decisions,
-    threads::{self, Patch},
-    titles,
-};
 use viz_protocol::{
     LaunchThread, Launched, RunId, SendInput, SendMode, Sent, ThreadId, ThreadUpdated,
     UpdateThread, Withdrawal,
@@ -23,7 +18,17 @@ use super::{
     worker::Intent,
     worktree::{self, Placement},
 };
-use crate::{acp::Housekeeping, error::Error, tasks, wire::NewEntry};
+use crate::{
+    acp::Housekeeping,
+    error::Error,
+    tasks,
+    wire::NewEntry,
+    workspace::decisions::{
+        placement, requests, runs as decisions,
+        threads::{self, Patch},
+        titles,
+    },
+};
 
 /// The hidden instruction a resumed run sends the agent.
 const RESUME_PROMPT: &str = "Continue from where you left off.";
@@ -43,7 +48,7 @@ impl Workspace {
                 .db
                 .read(move |conn| store::preferences(conn, &project))
                 .await?;
-            viz_core::projects::launch_defaults(&mut args, preferences.settings);
+            crate::workspace::decisions::projects::launch_defaults(&mut args, preferences);
         }
         let Some(target) = args.placement.worktree.clone() else {
             return self

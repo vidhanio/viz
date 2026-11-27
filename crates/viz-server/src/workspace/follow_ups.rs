@@ -1,14 +1,16 @@
 //! Record a continuation's outbox rows in the same transaction as its run end.
 //! The receiver deduplicates each wake by the continuation's run ID.
 
-use viz_core::tasks::{self, Receipt, WakeEdge};
 use viz_protocol::{RunId, RunKind, ThreadId};
 
 use super::{
     runs,
     sql::{Conn, exec, row, rows},
 };
-use crate::error::Error;
+use crate::{
+    error::Error,
+    workspace::decisions::tasks::{self, Receipt, WakeEdge},
+};
 
 pub(super) fn record(db: &Conn, thread: ThreadId, run: RunId) -> Result<(), Error> {
     let Some(continuation) = runs::run_from(db, thread, run)? else {

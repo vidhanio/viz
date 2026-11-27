@@ -5,7 +5,6 @@ use std::{path::Path, sync::Arc};
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use viz_core::{options::Labels, titles};
 use viz_protocol::ThreadId;
 
 use super::{
@@ -17,6 +16,7 @@ use crate::{
     acp::{Catalog, Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
     error::Error,
     wire::OptionValue,
+    workspace::decisions::{options::Labels, titles},
 };
 
 #[derive(Default)]
@@ -170,7 +170,6 @@ impl Workspace {
                 .read(move |conn| store::preferences(conn, &project))
                 .await?;
             setup.additional_directories = prefs
-                .settings
                 .additional_directories
                 .into_iter()
                 .map(Into::into)
