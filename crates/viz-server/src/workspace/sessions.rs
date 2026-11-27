@@ -3,6 +3,7 @@
 
 use std::{path::Path, sync::Arc};
 
+use toasty::{Executor, Json, Model};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::ThreadId;
@@ -335,6 +336,39 @@ pub(super) struct Bound<'slot> {
     desired: Desired,
 }
 
+#[derive(Debug, Model)]
+#[table = "harness_catalogs"]
+pub(super) struct StoredCatalog {
+    #[key]
+    name: String,
+    #[column(type = text)]
+    pub(super) data: Json<Catalog>,
+    #[column(type = text)]
+    pub(super) commands: Option<Json<Vec<viz_protocol::SlashCommand>>>,
+}
+
+impl StoredCatalog {
+    pub(super) async fn load(db: &mut dyn Executor, name: &str) -> Result<Option<Catalog>, Error> {
+        Ok(Self::filter_by_name(name)
+            .select(Self::fields().data())
+            .first()
+            .exec(db)
+            .await?
+            .map(|catalog| catalog.0))
+    }
+
+    pub(super) async fn save(
+        db: &mut dyn Executor,
+        name: &str,
+        data: Catalog,
+    ) -> Result<(), Error> {
+        if Self::load(db, name).await?.as_ref() != Some(&data) {
+            Self::upsert_by_name(name).data(Json(data)).exec(db).await?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn catalog(db: &Conn, name: &str) -> Result<Option<Catalog>, Error> {
     row(
         db,
@@ -373,23 +407,6 @@ fn update_catalog(db: &Conn, name: &str, snapshot: &SessionSnapshot) -> Result<(
         )?;
     }
     Ok(())
-}
-
-/// The commands a harness's latest session offered.
-pub(super) fn harness_commands(
-    db: &Conn,
-    name: &str,
-) -> Result<Vec<viz_protocol::SlashCommand>, Error> {
-    Ok(row(
-        db,
-        "SELECT commands FROM harness_catalogs WHERE name = ?1",
-        [name.into()],
-    )?
-    .and_then(|mut row| row.opt_str(0).transpose())
-    .transpose()?
-    .map(|text| store::from_json(&text))
-    .transpose()?
-    .unwrap_or_default())
 }
 
 fn slash_command(command: viz_acp::Command) -> viz_protocol::SlashCommand {

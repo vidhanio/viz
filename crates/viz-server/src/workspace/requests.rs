@@ -22,7 +22,9 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, sessions, sql,
+    Workspace,
+    sessions::StoredCatalog,
+    sql,
     store::{self, StoredRequest, StoredThread},
 };
 use crate::{
@@ -334,17 +336,20 @@ impl Workspace {
         let config = config.clone();
         let project_for_emit = project.clone();
         self.db
-            .write_tx(move |tx| {
-                store::require_project(tx, &project)?;
-                let access = match access {
-                    Some(mode) => {
-                        let options = sessions::catalog(tx, &harness)?
-                            .map_or_else(Vec::new, |catalog| catalog.options(&config, None));
-                        Some(requests::choose(&options, &mode)?)
-                    }
-                    None => None,
-                };
-                store::save_project_access(tx, &project, &harness, access.as_ref())
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    store::StoredProject::require(tx, &project).await?;
+                    let access = match access {
+                        Some(mode) => {
+                            let options = StoredCatalog::load(tx, &harness)
+                                .await?
+                                .map_or_else(Vec::new, |catalog| catalog.options(&config, None));
+                            Some(requests::choose(&options, &mode)?)
+                        }
+                        None => None,
+                    };
+                    store::save_project_access(tx, &project, &harness, access).await
+                })
             })
             .await?;
         self.project_changed(project_for_emit);

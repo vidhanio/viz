@@ -13,13 +13,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use toasty::{Executor, Json, Model};
 use viz_protocol::{HarnessStatus, ThreadId};
 
-use super::{
-    Workspace, sessions,
-    sql::{Conn, exec, row},
-    store,
-};
+use super::{Workspace, sessions::StoredCatalog, store};
 use crate::{
     acp,
     error::Error,
@@ -43,12 +40,27 @@ impl Workspace {
         let names: Vec<String> = self.harnesses.keys().cloned().collect();
         let stored = self
             .db
-            .read_snapshot(move |tx| {
+            .orm_snapshot(async move |tx| {
                 let mut rows = Vec::with_capacity(names.len());
                 for name in names {
-                    let catalog = sessions::catalog(tx, &name)?;
-                    let status = status(tx, &name)?;
-                    let commands = sessions::harness_commands(tx, &name)?;
+                    let catalog = StoredCatalog::filter_by_name(&name)
+                        .first()
+                        .exec(tx)
+                        .await?;
+                    let (catalog, commands) = catalog.map_or_else(
+                        || (None, Vec::new()),
+                        |row| {
+                            (
+                                Some(row.data.0),
+                                row.commands.map_or_else(Vec::new, |commands| commands.0),
+                            )
+                        },
+                    );
+                    let status = StoredHarnessStatus::filter_by_name(&name)
+                        .first()
+                        .exec(tx)
+                        .await?
+                        .map(|row| (row.status.0, row.checked_at));
                     rows.push((name, catalog, status, commands));
                 }
                 Ok(rows)
@@ -119,7 +131,7 @@ impl Workspace {
         let name_owned = name.to_owned();
         let stored = self
             .db
-            .read(move |conn| sessions::catalog(conn, &name_owned))
+            .orm_read(async move |db| StoredCatalog::load(db, &name_owned).await)
             .await?;
         let checked = acp::refresh(
             &self.harness_processes,
@@ -130,19 +142,21 @@ impl Workspace {
         .await;
         let name_owned = name.to_owned();
         self.db
-            .write_tx(move |tx| {
-                let status = match checked {
-                    Ok(catalog) => {
-                        sessions::save_catalog(tx, &name_owned, &catalog)?;
-                        HarnessStatus::Ready
-                    }
-                    Err(error) => {
-                        acp::availability(&error).unwrap_or_else(|| HarnessStatus::Failed {
-                            message: error.to_string(),
-                        })
-                    }
-                };
-                save_status(tx, &name_owned, &status)
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let status = match checked {
+                        Ok(catalog) => {
+                            StoredCatalog::save(tx, &name_owned, catalog).await?;
+                            HarnessStatus::Ready
+                        }
+                        Err(error) => {
+                            acp::availability(&error).unwrap_or_else(|| HarnessStatus::Failed {
+                                message: error.to_string(),
+                            })
+                        }
+                    };
+                    save_status(tx, &name_owned, status).await
+                })
             })
             .await?;
         self.harnesses_changed();
@@ -169,7 +183,7 @@ impl Workspace {
         let name_for_write = name.clone();
         if let Err(error) = self
             .db
-            .write(move |conn| save_status(conn, &name_for_write, &status))
+            .orm_write(async move |mut db| save_status(&mut db, &name_for_write, status).await)
             .await
         {
             tracing::warn!(harness = %name, %error, "recording an ACP harness status");
@@ -188,7 +202,7 @@ impl Workspace {
         let name_owned = name.to_owned();
         let stored = self
             .db
-            .read(move |conn| sessions::catalog(conn, &name_owned))
+            .orm_read(async move |db| StoredCatalog::load(db, &name_owned).await)
             .await?;
         let (options, updated) = acp::catalog(
             &self.harness_processes,
@@ -201,7 +215,9 @@ impl Workspace {
         if let Some(updated) = updated {
             let name_owned = name.to_owned();
             self.db
-                .write(move |conn| sessions::save_catalog(conn, &name_owned, &updated))
+                .orm_write_tx(move |tx| {
+                    Box::pin(async move { StoredCatalog::save(tx, &name_owned, updated).await })
+                })
                 .await?;
         }
         Ok(options)
@@ -224,22 +240,25 @@ fn icon(command: &str) -> &'static str {
     }
 }
 
-fn status(db: &Conn, name: &str) -> Result<Option<(HarnessStatus, i64)>, Error> {
-    row(
-        db,
-        "SELECT status, checked_at FROM harness_status WHERE name = ?1",
-        [name.into()],
-    )?
-    .map(|mut row| Ok((store::from_json(&row.str(0)?)?, row.i64(1)?)))
-    .transpose()
+#[derive(Debug, Model)]
+#[table = "harness_status"]
+pub(super) struct StoredHarnessStatus {
+    #[key]
+    name: String,
+    #[column(type = text)]
+    status: Json<HarnessStatus>,
+    checked_at: i64,
 }
 
-fn save_status(db: &Conn, name: &str, status: &HarnessStatus) -> Result<(), Error> {
-    exec(
-        db,
-        "INSERT INTO harness_status (name, status, checked_at) VALUES (?1, ?2, ?3)
-        ON CONFLICT (name) DO UPDATE SET status = excluded.status, checked_at = excluded.checked_at",
-        [name.into(), store::json(status)?.into(), store::now().into()],
-    )?;
+async fn save_status(
+    db: &mut dyn Executor,
+    name: &str,
+    status: HarnessStatus,
+) -> Result<(), Error> {
+    StoredHarnessStatus::upsert_by_name(name)
+        .status(Json(status))
+        .checked_at(store::now())
+        .exec(db)
+        .await?;
     Ok(())
 }

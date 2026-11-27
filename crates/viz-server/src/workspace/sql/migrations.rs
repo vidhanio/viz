@@ -14,7 +14,9 @@ use crate::{
     workspace::{
         attachments::{StoredBlob, StoredThreadAttachment},
         drafts::StoredDraft,
+        harnesses::StoredHarnessStatus,
         runs::StoredRun,
+        sessions::StoredCatalog,
         store::{StoredEntry, StoredProject, StoredProjectAccess, StoredRequest, StoredThread},
     },
 };
@@ -77,7 +79,9 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredEntry,
             StoredFollowUp,
             StoredRequest,
-            StoredProjectAccess
+            StoredProjectAccess,
+            StoredHarnessStatus,
+            StoredCatalog
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)

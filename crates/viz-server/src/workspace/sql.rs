@@ -189,6 +189,20 @@ impl Database {
         operation(&mut db).await
     }
 
+    /// Reads related values from the same committed SQLite snapshot.
+    pub(crate) async fn orm_snapshot<T: Send + 'static>(
+        &self,
+        operation: impl AsyncFnOnce(&mut toasty::Transaction<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.orm_read(async move |db| {
+            let mut tx = db.transaction().await?;
+            let value = operation(&mut tx).await?;
+            tx.commit().await?;
+            Ok(value)
+        })
+        .await
+    }
+
     /// Runs a typed write to completion once it is accepted into the queue.
     pub(crate) async fn orm_write<T, F>(
         &self,

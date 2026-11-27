@@ -255,28 +255,19 @@ pub(in crate::workspace) async fn save_thread_access(
     Ok(())
 }
 
-pub(in crate::workspace) fn save_project_access(
-    db: &Conn,
+pub(in crate::workspace) async fn save_project_access(
+    db: &mut dyn Executor,
     project: &str,
     harness: &str,
-    access: Option<&AccessMode>,
+    access: Option<AccessMode>,
 ) -> Result<(), Error> {
-    match access {
-        Some(access) => {
-            exec(
-                db,
-                "INSERT INTO project_access (project, harness, access) VALUES (?1, ?2, ?3)
-                ON CONFLICT (project, harness) DO UPDATE SET access = excluded.access",
-                [project.into(), harness.into(), json(access)?.into()],
-            )?;
-        }
-        None => {
-            exec(
-                db,
-                "DELETE FROM project_access WHERE project = ?1 AND harness = ?2",
-                [project.into(), harness.into()],
-            )?;
-        }
+    if let Some(access) = access {
+        StoredProjectAccess::upsert_by_project_and_harness(project, harness)
+            .access(Json(access))
+            .exec(db)
+            .await?;
+    } else {
+        StoredProjectAccess::delete_by_project_and_harness(db, project, harness).await?;
     }
     Ok(())
 }
