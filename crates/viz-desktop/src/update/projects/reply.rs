@@ -28,9 +28,12 @@ pub(in crate::update) fn reply(
             && model.palette.pages.stack.is_empty()
             && Some(request) == model.palette.pages.request
     };
+    if !valid {
+        return;
+    }
     let result = match result {
         Ok(result) => result,
-        Err(error) if valid => {
+        Err(error) => {
             if let Some(current) = page_mut(model) {
                 current.error = Some(error);
             } else {
@@ -41,53 +44,21 @@ pub(in crate::update) fn reply(
             }
             return;
         }
-        Err(_) => return,
     };
     match result {
-        ProjectReply::Added(project) => {
-            model.cache_mut().insert_project_sorted(project.clone());
-            if valid {
-                if model.palette.open {
-                    open_project(model, &project, effects);
-                } else {
-                    palette::close(model, effects);
-                }
+        ProjectReply::Added(project) => open_project(model, &project, effects),
+        ProjectReply::Updated(project) => match page(model).map(|page| &page.view) {
+            Some(ProjectView::Folders(Destination::Add)) => {
+                open_project(model, &project, effects);
             }
-        }
-        ProjectReply::Updated(project) => {
-            model.cache_mut().insert_project_sorted(project.clone());
-            if valid {
-                match page(model).map(|page| &page.view) {
-                    Some(ProjectView::Folders(Destination::Add)) => {
-                        open_project(model, &project, effects);
-                    }
-                    Some(
-                        ProjectView::Edit { .. }
-                        | ProjectView::Folders(Destination::Additional(_))
-                        | ProjectView::Color { .. },
-                    ) => back(model, effects),
-                    _ => {}
-                }
-            }
-        }
-        ProjectReply::Removed(project) => {
-            model.cache_mut().remove_project(&project);
-            if valid {
-                palette::close(model, effects);
-            }
-        }
-        ProjectReply::Promoted { project, threads } => {
-            model.cache_mut().insert_project_sorted(project.clone());
-            for id in threads {
-                if let Some(thread) = model.cache_mut().summary_mut(id) {
-                    thread.project = Some(project.path.clone());
-                }
-            }
-            if valid {
-                palette::close(model, effects);
-            }
-        }
-        _ if !valid => {}
+            Some(
+                ProjectView::Edit { .. }
+                | ProjectView::Folders(Destination::Additional(_))
+                | ProjectView::Color { .. },
+            ) => back(model, effects),
+            _ => {}
+        },
+        ProjectReply::Removed | ProjectReply::Promoted => palette::close(model, effects),
         ProjectReply::Imported(thread) => {
             palette::close(model, effects);
             select_thread(model, thread, effects);

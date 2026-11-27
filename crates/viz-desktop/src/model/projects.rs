@@ -111,11 +111,8 @@ pub enum ProjectReply {
     Directory(String),
     Added(Project),
     Updated(Project),
-    Removed(String),
-    Promoted {
-        project: Project,
-        threads: Vec<ThreadId>,
-    },
+    Removed,
+    Promoted,
     Imported(ThreadId),
 }
 

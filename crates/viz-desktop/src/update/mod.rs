@@ -138,6 +138,9 @@ pub fn update(
     msg: Msg,
     snapshot: Option<crate::model::composer_state::DraftSnapshot>,
 ) -> Vec<Effect> {
+    if matches!(&msg, Msg::Session { session, .. } if *session != model.connection.live.id) {
+        return Vec::new();
+    }
     let has_snapshot = snapshot.is_some();
     if let Some(snapshot) = snapshot {
         model.composer.draft.text = snapshot.text;
@@ -147,12 +150,7 @@ pub fn update(
         Msg::Requests(msg) => requests::update(model, msg),
         Msg::Git(msg) => git::update(model, msg),
         Msg::Server(msg) => server::update(model, msg),
-        Msg::Session { session, msg } => {
-            if session != model.connection.live.id {
-                return Vec::new();
-            }
-            server::update(model, *msg)
-        }
+        Msg::Session { msg, .. } => server::update(model, *msg),
         Msg::Selection(msg) => selection::update(model, msg),
         Msg::Sidebar(msg) => sidebar::update(model, msg),
         Msg::Composer(msg) => composer::update(model, msg),

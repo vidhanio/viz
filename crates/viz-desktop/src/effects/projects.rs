@@ -85,19 +85,12 @@ async fn execute(client: &Client, command: ProjectRequest) -> anyhow::Result<Pro
             patch,
         } => save(client, &project, name.as_deref(), *patch).await?,
         ProjectRequest::Remove(project) => {
-            client
-                .remove_project(&RemoveProject {
-                    project: project.clone(),
-                })
-                .await?;
-            ProjectReply::Removed(project)
+            client.remove_project(&RemoveProject { project }).await?;
+            ProjectReply::Removed
         }
         ProjectRequest::Promote(args) => {
-            let reply = client.promote_thread(&args).await?;
-            ProjectReply::Promoted {
-                project: reply.project,
-                threads: reply.threads,
-            }
+            client.promote_thread(&args).await?;
+            ProjectReply::Promoted
         }
     };
     if let ProjectReply::Clone(status) = &reply

@@ -123,22 +123,6 @@ impl EnvState {
         }
     }
 
-    /// Inserts a newly created project in sorted `(name, path)` order if not
-    /// already present.
-    pub fn insert_project_sorted(&mut self, project: Project) {
-        if self.projects.contains_key(&project.path) {
-            return;
-        }
-        let path = project.path.clone();
-        let at = self.project_order.partition_point(|known_path| {
-            self.projects
-                .get(known_path)
-                .is_some_and(|known| (&known.name, &known.path) < (&project.name, &project.path))
-        });
-        self.projects.insert(path.clone(), project);
-        self.project_order.insert(at, path);
-    }
-
     /// Appends a project at the end of the display order (for scene fixtures).
     pub fn push_project(&mut self, project: Project) {
         let path = project.path.clone();

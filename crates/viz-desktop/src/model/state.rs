@@ -246,7 +246,7 @@ pub struct NewThread {
     pub options: BTreeMap<String, OptionValue>,
     /// Access mode chosen before launch; `None` is the harness default.
     pub access: Option<AccessMode>,
-    /// True while the initial launch request is in flight.
+    /// View projection of the pending launch, refreshed by the reducer.
     pub sending: bool,
     /// True while refreshing harness choices for this draft.
     pub loading_choices: bool,
