@@ -195,7 +195,11 @@ impl Workspace {
                     },
                 )?;
                 if let Some(access) = &access {
-                    store::save_thread_access(&tx, thread, Some(access))?;
+                    exec(
+                        &tx,
+                        "UPDATE threads SET access = ?2 WHERE id = ?1",
+                        [thread.into(), store::json(access)?.into()],
+                    )?;
                 }
                 let run = if let Some(prompt) = &args.prompt {
                     attachments::claim_prompt(&tx, &ws.leases, &principal_key, thread, prompt)?;

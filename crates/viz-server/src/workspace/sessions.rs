@@ -10,7 +10,7 @@ use viz_protocol::ThreadId;
 use super::{
     Workspace,
     sql::{Conn, exec, row},
-    store::{self, Binding, Handoff},
+    store::{self, Binding, Handoff, StoredThread},
 };
 use crate::{
     acp::{Catalog, Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
@@ -67,7 +67,7 @@ impl Workspace {
             ..
         } = self
             .db
-            .read(move |conn| store::binding(conn, thread))
+            .orm_read(async move |db| StoredThread::require(db, thread).await?.into_binding())
             .await?;
         if slot.current.as_ref().is_some_and(Session::is_alive) {
             return Ok(Bound {
@@ -193,7 +193,12 @@ impl Workspace {
     ) -> Result<Desired, Error> {
         let (chosen, project) = self
             .db
-            .read(move |conn| store::chosen_access(conn, thread))
+            .orm_read(async move |db| {
+                let mut tx = db.transaction().await?;
+                let chosen = store::read_chosen_access(&mut tx, thread).await?;
+                tx.commit().await?;
+                Ok(chosen)
+            })
             .await?;
         let required = chosen.is_some();
         let Some(native) = chosen.or(project).and_then(|mode| mode.native) else {

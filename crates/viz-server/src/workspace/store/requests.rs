@@ -1,5 +1,6 @@
 //! Harness requests and the access modes chosen for threads and projects.
 
+use toasty::{Executor, Json, Model};
 use viz_protocol::{
     Access, AccessMode, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId,
     Withdrawal,
@@ -8,11 +9,104 @@ use viz_protocol::{
 use super::{
     super::sql::{Conn, Row, exec, row, rows},
     from_json, json, now,
+    threads::StoredThread,
 };
 use crate::{
     error::Error,
     workspace::decisions::requests::{self, Command},
 };
+
+#[derive(Debug, Model)]
+#[table = "run_requests"]
+pub(in crate::workspace) struct StoredRequest {
+    #[key]
+    id: Vec<u8>,
+    thread: Vec<u8>,
+    run: Vec<u8>,
+    created_at: i64,
+    #[column(type = text)]
+    body: Json<RequestBody>,
+    #[column(type = text)]
+    state: Json<RequestState>,
+}
+
+impl StoredRequest {
+    pub(in crate::workspace) async fn read(
+        db: &mut dyn Executor,
+        thread: ThreadId,
+        id: HarnessRequestId,
+    ) -> Result<Option<RunRequest>, Error> {
+        Self::filter_by_id(id.as_uuid().as_bytes().to_vec())
+            .filter(
+                Self::fields()
+                    .thread()
+                    .eq(thread.as_uuid().as_bytes().to_vec()),
+            )
+            .first()
+            .exec(db)
+            .await?
+            .map(|record| {
+                Ok(RunRequest {
+                    id,
+                    thread,
+                    run: RunId::from_uuid(
+                        uuid::Uuid::from_slice(&record.run).map_err(Error::corrupt)?,
+                    ),
+                    created_at: record.created_at,
+                    body: record.body.0,
+                    state: record.state.0,
+                })
+            })
+            .transpose()
+    }
+
+    pub(in crate::workspace) async fn save_state(
+        db: &mut dyn Executor,
+        request: &RunRequest,
+    ) -> Result<(), Error> {
+        Self::filter_by_id(request.id.as_uuid().as_bytes().to_vec())
+            .update()
+            .state(Json(request.state.clone()))
+            .exec(db)
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Model)]
+#[table = "project_access"]
+#[key(project, harness)]
+pub(in crate::workspace) struct StoredProjectAccess {
+    project: String,
+    harness: String,
+    #[column(type = text)]
+    access: Json<AccessMode>,
+}
+
+pub(in crate::workspace) async fn read_chosen_access(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+) -> Result<(Option<AccessMode>, Option<AccessMode>), Error> {
+    let fields = StoredThread::fields();
+    let (chosen, project, harness) =
+        StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+            .select((fields.access(), fields.project(), fields.harness()))
+            .first()
+            .exec(db)
+            .await?
+            .ok_or(Error::NoThread(thread))?;
+    let project = if let Some(project) = project {
+        StoredProjectAccess::filter_by_project_and_harness(project, harness)
+            .select(StoredProjectAccess::fields().access())
+            .first()
+            .exec(db)
+            .await?
+            .map(|mode| mode.0)
+    } else {
+        None
+    };
+    Ok((chosen.map(|mode| mode.0), project))
+}
 
 const COLUMNS: &str = "id, thread, run, created_at, body, state";
 
@@ -57,20 +151,6 @@ pub(in crate::workspace) fn insert_request(
         body: body.clone(),
         state: RequestState::Pending,
     })
-}
-
-pub(in crate::workspace) fn request(
-    db: &Conn,
-    thread: ThreadId,
-    id: HarnessRequestId,
-) -> Result<Option<RunRequest>, Error> {
-    row(
-        db,
-        &format!("SELECT {COLUMNS} FROM run_requests WHERE id = ?1 AND thread = ?2"),
-        [id.into(), thread.into()],
-    )?
-    .map(decode)
-    .transpose()
 }
 
 /// A thread's requests that still wait, oldest first.
@@ -162,16 +242,16 @@ pub(in crate::workspace) fn access(
     Ok(requests::access(options, chosen.as_ref(), project.as_ref()))
 }
 
-pub(in crate::workspace) fn save_thread_access(
-    db: &Conn,
+pub(in crate::workspace) async fn save_thread_access(
+    db: &mut dyn Executor,
     thread: ThreadId,
-    access: Option<&AccessMode>,
+    access: Option<AccessMode>,
 ) -> Result<(), Error> {
-    exec(
-        db,
-        "UPDATE threads SET access = ?2 WHERE id = ?1",
-        [thread.into(), access.map(json).transpose()?.into()],
-    )?;
+    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .update()
+        .access(access.map(Json))
+        .exec(db)
+        .await?;
     Ok(())
 }
 

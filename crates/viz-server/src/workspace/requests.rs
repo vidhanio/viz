@@ -21,7 +21,10 @@ use viz_protocol::{
     RequestBody, RequestState, RunId, RunRequest, SetProjectAccess, ThreadId, Withdrawal,
 };
 
-use super::{Workspace, sessions, sql, store};
+use super::{
+    Workspace, sessions, sql,
+    store::{self, StoredRequest, StoredThread},
+};
 use crate::{
     error::Error,
     workspace::decisions::{
@@ -201,11 +204,16 @@ impl Workspace {
         let requests = Arc::clone(&self.requests);
         let (request, delivered) = self
             .db
-            .write(move |conn| {
-                let mut request = store::request(conn, thread, id)?.ok_or_else(|| {
-                    Error::not_found(format!("no request {id} in thread {thread}"))
-                })?;
-                let binding = store::binding(conn, thread)?;
+            .orm_write(async move |mut db| {
+                let mut request =
+                    StoredRequest::read(&mut db, thread, id)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::not_found(format!("no request {id} in thread {thread}"))
+                        })?;
+                let binding = StoredThread::require(&mut db, thread)
+                    .await?
+                    .into_binding()?;
                 let asker = Asker {
                     parent: binding
                         .parent
@@ -226,7 +234,7 @@ impl Workspace {
                     .get(&id)
                     .is_some_and(|waiter| !waiter.answer.is_closed());
                 if waiting {
-                    store::save_request(conn, &request)?;
+                    StoredRequest::save_state(&mut db, &request).await?;
                 }
                 let delivered = requests
                     .waiters()
@@ -237,7 +245,7 @@ impl Workspace {
                         at: store::now(),
                         reason: Withdrawal::Harness,
                     };
-                    store::save_request(conn, &request)?;
+                    StoredRequest::save_state(&mut db, &request).await?;
                 }
                 Ok((request, delivered))
             })
@@ -259,8 +267,8 @@ impl Workspace {
     ) -> Result<(), Error> {
         let changed = self
             .db
-            .write(move |conn| {
-                let Some(mut request) = store::request(conn, thread, id)? else {
+            .orm_write(async move |mut db| {
+                let Some(mut request) = StoredRequest::read(&mut db, thread, id).await? else {
                     return Ok(false);
                 };
                 let asker = Asker { parent: None };
@@ -274,7 +282,7 @@ impl Workspace {
                     return Ok(false);
                 };
                 request.state = state;
-                store::save_request(conn, &request)?;
+                StoredRequest::save_state(&mut db, &request).await?;
                 Ok(true)
             })
             .await?;
@@ -308,7 +316,7 @@ impl Workspace {
                 .await?;
         }
         self.db
-            .write(move |conn| store::save_thread_access(conn, thread, mode.as_ref()))
+            .orm_write(async move |mut db| store::save_thread_access(&mut db, thread, mode).await)
             .await?;
         self.relist(thread);
         Ok(())

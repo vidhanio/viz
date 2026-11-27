@@ -1,7 +1,7 @@
 //! Thread bindings, persisted session metadata, and projected summaries.
 
 use serde::{Deserialize, Serialize};
-use toasty::{Embed, Model};
+use toasty::{Embed, Executor, Json, Model};
 use viz_protocol::{ForkSource, ThreadUpdated};
 
 use super::{
@@ -191,7 +191,39 @@ pub(in crate::workspace) struct StoredThread {
     last_input_at: Option<i64>,
     forked_from: Option<Vec<u8>>,
     forked_at: Option<Vec<u8>>,
-    access: Option<String>,
+    #[column(type = text)]
+    access: Option<Json<viz_protocol::AccessMode>>,
+}
+
+impl StoredThread {
+    pub(in crate::workspace) async fn require(
+        db: &mut dyn Executor,
+        id: ThreadId,
+    ) -> Result<Self, Error> {
+        Self::filter_by_id(id.as_uuid().as_bytes().to_vec())
+            .first()
+            .exec(db)
+            .await?
+            .ok_or(Error::NoThread(id))
+    }
+
+    pub(in crate::workspace) fn into_binding(self) -> Result<Binding, Error> {
+        Ok(Binding {
+            harness: self.harness,
+            checkout: Checkout {
+                cwd: self.cwd,
+                worktree: self.worktree,
+            },
+            project: self.project,
+            parent: self
+                .parent
+                .map(|id| uuid::Uuid::from_slice(&id).map(ThreadId::from_uuid))
+                .transpose()
+                .map_err(Error::corrupt)?,
+            parent_environment: self.parent_environment,
+            session: from_json(&self.session)?,
+        })
+    }
 }
 
 pub(in crate::workspace) fn require(db: &Conn, thread: ThreadId) -> Result<(), Error> {
