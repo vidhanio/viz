@@ -477,7 +477,7 @@ impl Workspace {
     ) -> Result<viz_protocol::BlobInfo, Error> {
         let id = id.to_owned();
         self.db
-            .read(move |conn| attachments::stat(conn, thread, &id))
+            .orm_read(async move |db| attachments::stat(db, thread, &id).await)
             .await
     }
 

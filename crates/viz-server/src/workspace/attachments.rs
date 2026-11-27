@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
+use toasty::{Executor, Model};
 use viz_protocol::{
     BlobInfo, BlobRef, Body, ContentKind, LiveTurn, Media, MediaBlob, RunId, ThreadId,
     peer::PeerAttachment,
@@ -15,13 +16,56 @@ use super::{
     Workspace,
     reconcile::{BlobPermit, ResourceLeases},
     sql::{Conn, exec, row},
-    store, thumbs,
+    store::{self, StoredThread},
+    thumbs,
 };
 use crate::{
     acp::Output,
     error::Error,
     wire::{PromptAttachment, StoredAttachment},
 };
+
+#[derive(Debug, Model)]
+#[table = "blobs"]
+pub(super) struct StoredBlob {
+    #[key]
+    id: String,
+    size: i64,
+    mime: String,
+    created_at: i64,
+    preview: Option<String>,
+    preview_mime: Option<String>,
+}
+
+#[derive(Debug, Model)]
+#[table = "thread_attachments"]
+#[key(thread, id)]
+pub(super) struct StoredThreadAttachment {
+    thread: Vec<u8>,
+    id: String,
+    blob: String,
+    name: String,
+    mime: String,
+}
+
+async fn record_blob(
+    db: &mut dyn Executor,
+    id: String,
+    size: u64,
+    mime: String,
+    created_at: i64,
+) -> Result<(), Error> {
+    if StoredBlob::filter_by_id(&id).count().exec(db).await? == 0 {
+        StoredBlob::create()
+            .id(id)
+            .size(i64::try_from(size).map_err(|_| too_large())?)
+            .mime(mime)
+            .created_at(created_at)
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
 
 const TOTAL_LIMIT: usize = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
 
@@ -59,19 +103,8 @@ pub(super) async fn stage_committed(
     let mime_for_write = mime.clone();
     workspace
         .db
-        .write(move |conn| {
-            exec(
-                conn,
-                "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT DO NOTHING",
-                [
-                    blob_for_write.as_str().into(),
-                    size.into(),
-                    mime_for_write.as_str().into(),
-                    now.into(),
-                ],
-            )?;
-            Ok(())
+        .orm_write_tx(async move |tx| {
+            record_blob(tx, blob_for_write, size, mime_for_write, now).await
         })
         .await?;
     workspace.leases.mark_client_staged(principal_key, &blob_id);
@@ -107,14 +140,13 @@ pub(super) async fn ensure_preview(
     let id_for_read = blob_id.to_owned();
     let stored = workspace
         .db
-        .read(move |conn| {
-            row(
-                conn,
-                "SELECT preview, preview_mime FROM blobs WHERE id = ?1",
-                [id_for_read.as_str().into()],
-            )?
-            .map(|mut r| Ok::<_, Error>((r.opt_str(0)?, r.opt_str(1)?)))
-            .transpose()
+        .orm_read(async move |db| {
+            let fields = StoredBlob::fields();
+            Ok(StoredBlob::filter_by_id(id_for_read)
+                .select((fields.preview(), fields.preview_mime()))
+                .first()
+                .exec(db)
+                .await?)
         })
         .await?;
     if let Some((preview, preview_mime)) = stored {
@@ -158,27 +190,21 @@ pub(super) async fn ensure_preview(
     let preview_mime_tx = preview_mime.clone();
     workspace
         .db
-        .write_tx(move |tx| {
-            exec(
+        .orm_write_tx(async move |tx| {
+            record_blob(
                 tx,
-                "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT DO NOTHING",
-                [
-                    preview_for_tx.as_str().into(),
-                    preview_size.into(),
-                    preview_mime_tx.as_str().into(),
-                    now.into(),
-                ],
-            )?;
-            exec(
-                tx,
-                "UPDATE blobs SET preview = ?2, preview_mime = ?3 WHERE id = ?1",
-                [
-                    parent_id.as_str().into(),
-                    preview_for_tx.as_str().into(),
-                    preview_mime_tx.as_str().into(),
-                ],
-            )?;
+                preview_for_tx.clone(),
+                preview_size,
+                preview_mime_tx.clone(),
+                now,
+            )
+            .await?;
+            StoredBlob::filter_by_id(parent_id)
+                .update()
+                .preview(Some(preview_for_tx))
+                .preview_mime(Some(preview_mime_tx))
+                .exec(tx)
+                .await?;
             Ok(())
         })
         .await?;
@@ -190,12 +216,13 @@ async fn mark_preview_original(workspace: &Workspace, blob_id: &str) -> Result<(
     let id = blob_id.to_owned();
     workspace
         .db
-        .write(move |conn| {
-            exec(
-                conn,
-                "UPDATE blobs SET preview = NULL, preview_mime = ?2 WHERE id = ?1",
-                [id.as_str().into(), thumbs::PREVIEW_ORIGINAL_SENTINEL.into()],
-            )?;
+        .orm_write(async move |db| {
+            StoredBlob::filter_by_id(id)
+                .update()
+                .preview(None::<String>)
+                .preview_mime(Some(thumbs::PREVIEW_ORIGINAL_SENTINEL.to_owned()))
+                .exec(db)
+                .await?;
             Ok(())
         })
         .await
@@ -541,32 +568,36 @@ pub(super) async fn store_committed(
     let mime_for_tx = mime.clone();
     workspace
         .db
-        .write_tx(move |tx| {
-            store::require(tx, thread)?;
-            exec(
-                tx,
-                "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT DO NOTHING",
-                [
-                    blob_for_tx.as_str().into(),
-                    size.into(),
-                    mime_for_tx.as_str().into(),
-                    now.into(),
-                ],
-            )?;
-            exec(
-                tx,
-                "INSERT INTO thread_attachments (thread, id, blob, name, mime)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(thread, id) DO UPDATE SET name = excluded.name, mime = excluded.mime",
-                [
-                    thread.into(),
-                    blob_for_tx.as_str().into(),
-                    blob_for_tx.as_str().into(),
-                    name_for_tx.as_str().into(),
-                    mime_for_tx.as_str().into(),
-                ],
-            )?;
+        .orm_write_tx(async move |tx| {
+            let key = thread.as_uuid().as_bytes().to_vec();
+            if StoredThread::filter_by_id(&key).count().exec(tx).await? == 0 {
+                return Err(Error::NoThread(thread));
+            }
+            record_blob(tx, blob_for_tx.clone(), size, mime_for_tx.clone(), now).await?;
+            let fields = StoredThreadAttachment::fields();
+            let query = StoredThreadAttachment::filter(
+                fields
+                    .thread()
+                    .eq(key.clone())
+                    .and(fields.id().eq(blob_for_tx.clone())),
+            );
+            if let Some(mut existing) = query.first().exec(tx).await? {
+                existing
+                    .update()
+                    .name(name_for_tx)
+                    .mime(mime_for_tx)
+                    .exec(tx)
+                    .await?;
+            } else {
+                StoredThreadAttachment::create()
+                    .thread(key)
+                    .id(blob_for_tx.clone())
+                    .blob(blob_for_tx)
+                    .name(name_for_tx)
+                    .mime(mime_for_tx)
+                    .exec(tx)
+                    .await?;
+            }
             Ok(())
         })
         .await?;
@@ -632,12 +663,46 @@ pub(super) async fn prepare_delegated(
 
 /// Returns thread-scoped attachment metadata without leaking whether a blob
 /// exists on any other thread.
-pub(super) fn stat(db: &Conn, thread: ThreadId, id: &str) -> Result<BlobInfo, Error> {
-    store::require(db, thread)?;
-    lookup(db, thread, id)?.ok_or_else(|| {
-        Error::not_found(format!(
-            "attachment {id} does not belong to thread {thread}"
-        ))
+pub(super) async fn stat(
+    db: &mut toasty::Db,
+    thread: ThreadId,
+    id: &str,
+) -> Result<BlobInfo, Error> {
+    let mut tx = db.transaction().await?;
+    let key = thread.as_uuid().as_bytes().to_vec();
+    if StoredThread::filter_by_id(&key)
+        .count()
+        .exec(&mut tx)
+        .await?
+        == 0
+    {
+        return Err(Error::NoThread(thread));
+    }
+    let fields = StoredThreadAttachment::fields();
+    let attachment =
+        StoredThreadAttachment::filter(fields.thread().eq(key).and(fields.id().eq(id)))
+            .first()
+            .exec(&mut tx)
+            .await?
+            .ok_or_else(|| {
+                Error::not_found(format!(
+                    "attachment {id} does not belong to thread {thread}"
+                ))
+            })?;
+    let size = StoredBlob::filter_by_id(&attachment.blob)
+        .select(StoredBlob::fields().size())
+        .first()
+        .exec(&mut tx)
+        .await?
+        .ok_or_else(|| Error::corrupt("thread attachment has no blob"))?;
+    Ok(BlobInfo {
+        id: attachment.id,
+        reference: BlobRef {
+            blob: digest(attachment.blob)?,
+            name: attachment.name,
+            mime: attachment.mime,
+        },
+        size: u64::try_from(size).map_err(Error::corrupt)?,
     })
 }
 
