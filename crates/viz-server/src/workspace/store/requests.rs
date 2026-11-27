@@ -28,6 +28,7 @@ pub(in crate::workspace) struct StoredRequest {
     body: Json<RequestBody>,
     #[column(type = text)]
     state: Json<RequestState>,
+    pending: bool,
 }
 
 impl StoredRequest {
@@ -45,19 +46,42 @@ impl StoredRequest {
             .first()
             .exec(db)
             .await?
-            .map(|record| {
-                Ok(RunRequest {
-                    id,
-                    thread,
-                    run: RunId::from_uuid(
-                        uuid::Uuid::from_slice(&record.run).map_err(Error::corrupt)?,
-                    ),
-                    created_at: record.created_at,
-                    body: record.body.0,
-                    state: record.state.0,
-                })
-            })
+            .map(Self::into_request)
             .transpose()
+    }
+
+    fn into_request(self) -> Result<RunRequest, Error> {
+        Ok(RunRequest {
+            id: HarnessRequestId::from_uuid(
+                uuid::Uuid::from_slice(&self.id).map_err(Error::corrupt)?,
+            ),
+            thread: ThreadId::from_uuid(
+                uuid::Uuid::from_slice(&self.thread).map_err(Error::corrupt)?,
+            ),
+            run: RunId::from_uuid(uuid::Uuid::from_slice(&self.run).map_err(Error::corrupt)?),
+            created_at: self.created_at,
+            body: self.body.0,
+            state: self.state.0,
+        })
+    }
+
+    pub(in crate::workspace) async fn pending(
+        db: &mut dyn Executor,
+        thread: ThreadId,
+    ) -> Result<Vec<RunRequest>, Error> {
+        let fields = Self::fields();
+        Self::filter(
+            fields
+                .thread()
+                .eq(thread.as_uuid().as_bytes().to_vec())
+                .and(fields.pending().eq(true)),
+        )
+        .order_by(fields.id().asc())
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(Self::into_request)
+        .collect()
     }
 
     pub(in crate::workspace) async fn save_state(
@@ -151,20 +175,6 @@ pub(in crate::workspace) fn insert_request(
         body: body.clone(),
         state: RequestState::Pending,
     })
-}
-
-/// A thread's requests that still wait, oldest first.
-pub(in crate::workspace) fn pending_requests(
-    db: &Conn,
-    thread: ThreadId,
-) -> Result<Vec<RunRequest>, Error> {
-    rows(
-        db,
-        &format!("SELECT {COLUMNS} FROM run_requests WHERE thread = ?1 AND pending ORDER BY id"),
-        [thread.into()],
-    )?
-    .map(decode)
-    .collect()
 }
 
 pub(in crate::workspace) fn save_request(db: &Conn, request: &RunRequest) -> Result<(), Error> {

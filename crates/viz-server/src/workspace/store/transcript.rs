@@ -5,10 +5,11 @@ use toasty::{Embed, Executor, Model};
 use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits};
 
 use super::{
-    super::sql::{Conn, Row, exec, row, rows},
+    super::sql::{Conn, Row, exec, row},
     entry_payload::{self, Payload},
     entry_wire::{preview, serialized_len},
-    from_json, require,
+    from_json,
+    threads::StoredThread,
 };
 use crate::{
     acp::Output,
@@ -255,19 +256,19 @@ fn index(db: &Conn, rowid: i64, text: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(in crate::workspace) fn latest_entry_id(
-    db: &Conn,
+pub(in crate::workspace) async fn latest_entry_id(
+    db: &mut dyn Executor,
     thread: ThreadId,
 ) -> Result<Option<EntryId>, Error> {
-    let Some(found) = row(
-        db,
-        "SELECT id FROM entries WHERE thread = ?1 ORDER BY id DESC LIMIT 1",
-        [thread.into()],
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(found.id(0)?))
+    let fields = StoredEntry::fields();
+    thread_entries(thread)
+        .order_by(fields.id().desc())
+        .select(fields.id())
+        .first()
+        .exec(db)
+        .await?
+        .map(|id| entry_id(&id))
+        .transpose()
 }
 
 /// Reads a single stored entry without wire projection trimming (used by MCP
@@ -302,51 +303,45 @@ pub(in crate::workspace) async fn read_entry_raw(
 
 /// Reads an anchored, turn-aligned page of projected entries bounded safely
 /// below [`limits::MAX_WS_FRAME`].
-pub(in crate::workspace) fn entries(
-    db: &Conn,
+pub(in crate::workspace) async fn entries(
+    db: &mut dyn Executor,
     thread: ThreadId,
     anchor: EntryAnchor,
     limit: usize,
     byte_budget: usize,
 ) -> Result<EntryPage, Error> {
     let budget = byte_budget.min(limits::PAGE_WIRE_BYTES);
-    require(db, thread)?;
+    if StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .count()
+        .exec(db)
+        .await?
+        == 0
+    {
+        return Err(Error::NoThread(thread));
+    }
     match anchor {
-        EntryAnchor::Latest => page_backward(db, thread, None, limit, budget),
-        EntryAnchor::Before { entry } => page_backward(db, thread, Some(entry), limit, budget),
-        EntryAnchor::After { entry } => page_forward(db, thread, entry, limit, budget),
-        EntryAnchor::Around { entry } => page_around(db, thread, entry, limit, budget),
+        EntryAnchor::Latest => page_backward(db, thread, None, limit, budget).await,
+        EntryAnchor::Before { entry } => {
+            page_backward(db, thread, Some(entry), limit, budget).await
+        }
+        EntryAnchor::After { entry } => page_forward(db, thread, entry, limit, budget).await,
+        EntryAnchor::Around { entry } => page_around(db, thread, entry, limit, budget).await,
     }
 }
 
-fn page_backward(
-    db: &Conn,
+async fn page_backward(
+    db: &mut dyn Executor,
     thread: ThreadId,
     before: Option<EntryId>,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let fetched = if let Some(before) = before {
-        rows(
-            db,
-            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
-             WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
-             ORDER BY id DESC LIMIT ?3",
-            [thread.into(), before.into(), (limit + 1).into()],
-        )?
-        .map(decode_sized_entry)
-        .collect::<Result<Vec<_>, _>>()?
-    } else {
-        rows(
-            db,
-            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
-             WHERE thread = ?1 AND kind != 'tool_update'
-             ORDER BY id DESC LIMIT ?2",
-            [thread.into(), (limit + 1).into()],
-        )?
-        .map(decode_sized_entry)
-        .collect::<Result<Vec<_>, _>>()?
-    };
+    let fields = StoredEntry::fields();
+    let mut query = visible_entries(thread);
+    if let Some(before) = before {
+        query = query.filter(fields.id().lt(before.as_uuid().as_bytes().to_vec()));
+    }
+    let fetched = sized_entries(db, query.order_by(fields.id().desc()).limit(limit + 1)).await?;
 
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
     let mut bytes = 0usize;
@@ -377,7 +372,7 @@ fn page_backward(
     };
     let newer_cursor = if before.is_some()
         && let Some(last) = entries.last()
-        && has_visible_after(db, thread, last.id)?
+        && has_visible_after(db, thread, last.id).await?
     {
         Some(last.id)
     } else {
@@ -390,22 +385,16 @@ fn page_backward(
     })
 }
 
-fn page_forward(
-    db: &Conn,
+async fn page_forward(
+    db: &mut dyn Executor,
     thread: ThreadId,
     after: EntryId,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let fetched = rows(
-        db,
-        "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
-         WHERE thread = ?1 AND id > ?2 AND kind != 'tool_update'
-         ORDER BY id ASC LIMIT ?3",
-        [thread.into(), after.into(), (limit + 1).into()],
-    )?
-    .map(decode_sized_entry)
-    .collect::<Result<Vec<_>, _>>()?;
+    let fields = StoredEntry::fields();
+    let query = visible_entries(thread).filter(fields.id().gt(after.as_uuid().as_bytes().to_vec()));
+    let fetched = sized_entries(db, query.order_by(fields.id().asc()).limit(limit + 1)).await?;
 
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
     let mut bytes = 0usize;
@@ -422,7 +411,7 @@ fn page_forward(
     }
 
     let older_cursor = if let Some(first) = entries.first()
-        && has_visible_before(db, thread, first.id)?
+        && has_visible_before(db, thread, first.id).await?
     {
         Some(first.id)
     } else {
@@ -440,34 +429,40 @@ fn page_forward(
     })
 }
 
-fn page_around(
-    db: &Conn,
+async fn page_around(
+    db: &mut dyn Executor,
     thread: ThreadId,
     target: EntryId,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let turn_start = row(
-        db,
-        "SELECT id FROM entries
-         WHERE thread = ?1 AND id <= ?2 AND kind IN ('prompt', 'continued')
-         ORDER BY id DESC LIMIT 1",
-        [thread.into(), target.into()],
-    )?
-    .map(|r| r.id::<EntryId>(0))
-    .transpose()?;
+    let fields = StoredEntry::fields();
+    let target_key = target.as_uuid().as_bytes().to_vec();
+    let turn_start = thread_entries(thread)
+        .filter(
+            fields.id().le(target_key.clone()).and(
+                fields
+                    .kind()
+                    .in_list([StoredEntryKind::Prompt, StoredEntryKind::Continued]),
+            ),
+        )
+        .order_by(fields.id().desc())
+        .select(fields.id())
+        .first()
+        .exec(db)
+        .await?
+        .map(|key| entry_id(&key))
+        .transpose()?;
     let half_limit = (limit / 2).max(1);
     let half_budget = (budget / 2).max(limits::ENTRY_WIRE_BUDGET);
-
-    let back_fetched = rows(
+    let back_fetched = sized_entries(
         db,
-        "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
-         WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
-         ORDER BY id DESC LIMIT ?3",
-        [thread.into(), target.into(), (half_limit + 1).into()],
-    )?
-    .map(decode_sized_entry)
-    .collect::<Result<Vec<_>, _>>()?;
+        visible_entries(thread)
+            .filter(fields.id().lt(target_key.clone()))
+            .order_by(fields.id().desc())
+            .limit(half_limit + 1),
+    )
+    .await?;
 
     let mut back = Vec::with_capacity(back_fetched.len().min(half_limit));
     let mut back_bytes = 0usize;
@@ -498,15 +493,14 @@ fn page_around(
 
     let fwd_limit = limit.saturating_sub(back.len()).max(1);
     let fwd_budget = budget.saturating_sub(back_bytes);
-    let fwd_fetched = rows(
+    let fwd_fetched = sized_entries(
         db,
-        "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
-         WHERE thread = ?1 AND id >= ?2 AND kind != 'tool_update'
-         ORDER BY id ASC LIMIT ?3",
-        [thread.into(), target.into(), (fwd_limit + 1).into()],
-    )?
-    .map(decode_sized_entry)
-    .collect::<Result<Vec<_>, _>>()?;
+        visible_entries(thread)
+            .filter(fields.id().ge(target_key))
+            .order_by(fields.id().asc())
+            .limit(fwd_limit + 1),
+    )
+    .await?;
 
     let mut forward = Vec::with_capacity(fwd_fetched.len().min(fwd_limit));
     let mut fwd_bytes = 0usize;
@@ -524,14 +518,14 @@ fn page_around(
 
     back.extend(forward);
     let older_cursor = if let Some(first) = back.first()
-        && (has_older || has_visible_before(db, thread, first.id)?)
+        && (has_older || has_visible_before(db, thread, first.id).await?)
     {
         Some(first.id)
     } else {
         None
     };
     let newer_cursor = if let Some(last) = back.last()
-        && (has_newer || has_visible_after(db, thread, last.id)?)
+        && (has_newer || has_visible_after(db, thread, last.id).await?)
     {
         Some(last.id)
     } else {
@@ -551,56 +545,60 @@ const fn is_turn_start(entry: &Entry) -> bool {
     )
 }
 
-fn has_visible_before(db: &Conn, thread: ThreadId, id: EntryId) -> Result<bool, Error> {
-    Ok(row(
-        db,
-        "SELECT 1 FROM entries
-         WHERE thread = ?1 AND id < ?2 AND kind != 'tool_update'
-         LIMIT 1",
-        [thread.into(), id.into()],
-    )?
-    .is_some())
+async fn has_visible_before(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    id: EntryId,
+) -> Result<bool, Error> {
+    let field = StoredEntry::fields().id();
+    Ok(visible_entries(thread)
+        .filter(field.clone().lt(id.as_uuid().as_bytes().to_vec()))
+        .select(field)
+        .first()
+        .exec(db)
+        .await?
+        .is_some())
 }
 
-fn has_visible_after(db: &Conn, thread: ThreadId, id: EntryId) -> Result<bool, Error> {
-    Ok(row(
-        db,
-        "SELECT 1 FROM entries
-         WHERE thread = ?1 AND id > ?2 AND kind != 'tool_update'
-         LIMIT 1",
-        [thread.into(), id.into()],
-    )?
-    .is_some())
+async fn has_visible_after(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    id: EntryId,
+) -> Result<bool, Error> {
+    let field = StoredEntry::fields().id();
+    Ok(visible_entries(thread)
+        .filter(field.clone().gt(id.as_uuid().as_bytes().to_vec()))
+        .select(field)
+        .first()
+        .exec(db)
+        .await?
+        .is_some())
 }
 
 /// Reads incremental entries after `after`, stopping early when either `limit`
 /// or `PAGE_WIRE_BYTES` is reached. Returns `(entries, has_more)`.
-pub(in crate::workspace) fn entries_after(
-    db: &Conn,
+pub(in crate::workspace) async fn entries_after(
+    db: &mut dyn Executor,
     thread: ThreadId,
     after: Option<EntryId>,
     limit: usize,
 ) -> Result<(Vec<Entry>, bool), Error> {
     const PAGE_BUDGET: usize = limits::PAGE_WIRE_BYTES;
 
-    require(db, thread)?;
-    let fetched = if let Some(after) = after {
-        rows(
-            db,
-            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
-             WHERE thread = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
-            [thread.into(), after.into(), (limit + 1).into()],
-        )?
-    } else {
-        rows(
-            db,
-            "SELECT id, data, length(CAST(data AS BLOB)), payload_bytes FROM entries
-             WHERE thread = ?1 ORDER BY id LIMIT ?2",
-            [thread.into(), (limit + 1).into()],
-        )?
+    if StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .count()
+        .exec(db)
+        .await?
+        == 0
+    {
+        return Err(Error::NoThread(thread));
     }
-    .map(decode_sized_entry)
-    .collect::<Result<Vec<_>, _>>()?;
+    let id = StoredEntry::fields().id();
+    let mut query = thread_entries(thread);
+    if let Some(after) = after {
+        query = query.filter(id.clone().gt(after.as_uuid().as_bytes().to_vec()));
+    }
+    let fetched = sized_entries(db, query.order_by(id.asc()).limit(limit + 1)).await?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
     let mut bytes = 0usize;
     let mut has_more = fetched.len() > limit;
@@ -625,18 +623,48 @@ fn decode_raw_entry(db: &Conn, mut row: Row) -> Result<Entry, Error> {
     })
 }
 
-fn decode_sized_entry(mut row: Row) -> Result<(Entry, u64), Error> {
-    let id = row.id(0)?;
-    let data = from_json(&row.str(1)?)?;
-    let stored_bytes = row.u64(2)?;
-    Ok((
-        Entry {
-            id,
-            full: row.opt_u64(3)?,
-            data,
-        },
-        stored_bytes,
-    ))
+fn thread_entries(thread: ThreadId) -> toasty::stmt::Query<toasty::stmt::List<StoredEntry>> {
+    toasty::stmt::Query::<toasty::stmt::List<StoredEntry>>::all().filter(
+        StoredEntry::fields()
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec()),
+    )
+}
+
+fn visible_entries(thread: ThreadId) -> toasty::stmt::Query<toasty::stmt::List<StoredEntry>> {
+    thread_entries(thread).filter(StoredEntry::fields().kind().ne(StoredEntryKind::ToolUpdate))
+}
+
+fn entry_id(id: &[u8]) -> Result<EntryId, Error> {
+    uuid::Uuid::from_slice(id)
+        .map(EntryId::from_uuid)
+        .map_err(Error::corrupt)
+}
+
+async fn sized_entries(
+    db: &mut dyn Executor,
+    query: toasty::stmt::Query<toasty::stmt::List<StoredEntry>>,
+) -> Result<Vec<(Entry, u64)>, Error> {
+    let fields = StoredEntry::fields();
+    query
+        .select((fields.id(), fields.data(), fields.payload_bytes()))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|(id, text, full)| {
+            Ok((
+                Entry {
+                    id: entry_id(&id)?,
+                    full: full
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(Error::corrupt)?,
+                    data: from_json(&text)?,
+                },
+                text.len() as u64,
+            ))
+        })
+        .collect()
 }
 
 fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {

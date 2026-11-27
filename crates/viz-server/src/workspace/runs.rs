@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use toasty::{Embed, Executor, Json, Model};
-use viz_protocol::{Prompt, RunState, TurnUsage};
+use viz_protocol::{Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
 
 use super::{
     sql::{Conn, Row, exec, id_array, row, rows},
@@ -69,6 +69,54 @@ pub(super) struct StoredRun {
     error: Option<String>,
     #[column(type = text)]
     usage: Option<Json<TurnUsage>>,
+}
+
+pub(super) async fn read_queue(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    setup_failed: bool,
+) -> Result<(Vec<QueuedInput>, ThreadStatus), Error> {
+    let fields = StoredRun::fields();
+    let runs = StoredRun::filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()));
+    let queue = runs
+        .clone()
+        .filter(fields.status().eq(StoredRunStatus::Queued))
+        .order_by((fields.position().asc(), fields.id().asc()))
+        .select((fields.id(), fields.prompt()))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|(id, prompt)| {
+            Ok(QueuedInput {
+                run: RunId::from_uuid(uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?),
+                prompt: prompt.0,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let working = !queue.is_empty()
+        || runs
+            .clone()
+            .filter(fields.status().eq(StoredRunStatus::Running))
+            .select(fields.id())
+            .first()
+            .exec(db)
+            .await?
+            .is_some();
+    let last = if working || setup_failed {
+        None
+    } else {
+        runs.filter(fields.end_entry().ne(None::<Vec<u8>>))
+            .order_by(fields.end_entry().desc())
+            .select(fields.status())
+            .first()
+            .exec(db)
+            .await?
+            .map(Into::into)
+    };
+    Ok((
+        queue,
+        crate::workspace::decisions::threads::status(working, setup_failed, last),
+    ))
 }
 
 pub(super) async fn read_run(

@@ -304,8 +304,8 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (mut state, worktree_path) = self
             .db
-            .read_snapshot(move |tx| {
-                let (mut state, worktree_path) = store::state_row(tx, thread)?;
+            .orm_snapshot(async move |tx| {
+                let (mut state, worktree_path) = store::state_row(tx, thread).await?;
                 state.live = updates.latest(thread);
                 Ok((state, worktree_path))
             })
@@ -326,7 +326,7 @@ impl Workspace {
             _ => viz_protocol::limits::PAGE_WIRE_BYTES,
         };
         self.db
-            .read_snapshot(move |tx| store::entries(tx, thread, anchor, limit, budget))
+            .orm_snapshot(async move |tx| store::entries(tx, thread, anchor, limit, budget).await)
             .await
     }
 
@@ -363,16 +363,16 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (page, last, mut state, worktree_path, live_cursor) = self
             .db
-            .read_snapshot(move |tx| {
+            .orm_snapshot(async move |tx| {
                 let page = store::entries(
                     tx,
                     thread,
                     viz_protocol::EntryAnchor::Latest,
                     limit,
                     viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
-                )?;
-                let last = store::latest_entry_id(tx, thread)?;
-                let (mut state, worktree_path) = store::state_row(tx, thread)?;
+                ).await?;
+                let last = store::latest_entry_id(tx, thread).await?;
+                let (mut state, worktree_path) = store::state_row(tx, thread).await?;
                 let (revision, version, live) = updates.live_snapshot(thread);
                 state.live = live;
                 Ok((page, last, state, worktree_path, (revision, version)))
@@ -393,12 +393,12 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (entries, state) = self
             .db
-            .read_snapshot(move |tx| {
-                let (entries, has_more) = store::entries_after(tx, thread, after, limit)?;
+            .orm_snapshot(async move |tx| {
+                let (entries, has_more) = store::entries_after(tx, thread, after, limit).await?;
                 if has_more {
                     return Ok((entries, None));
                 }
-                let (mut state, worktree_path) = store::state_row(tx, thread)?;
+                let (mut state, worktree_path) = store::state_row(tx, thread).await?;
                 let (revision, version, live) = updates.live_snapshot(thread);
                 state.live = live;
                 Ok((entries, Some((state, worktree_path, (revision, version)))))

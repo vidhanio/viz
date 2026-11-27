@@ -15,8 +15,7 @@ use crate::{
     acp::{Desired, Selection},
     error::Error,
     wire::{
-        AttachmentCapabilities, Command, ConfigOption, QueuedInput, ThreadId, ThreadState,
-        ThreadSummary, Usage,
+        AttachmentCapabilities, Command, ConfigOption, ThreadId, ThreadState, ThreadSummary, Usage,
     },
     workspace::decisions::{
         lifecycle as triage,
@@ -378,41 +377,28 @@ fn decode_thread_record(mut row: super::super::sql::Row, now: i64) -> Result<Thr
     })
 }
 
-/// Reads persisted thread state synchronously without touching Git, returning
-/// `(state, raw_worktree_path)` so callers resolve the branch outside SQLite.
-pub(in crate::workspace) fn state_row(
-    db: &Conn,
+/// Reads persisted thread state within the caller's snapshot. The caller
+/// resolves its worktree branch after releasing the snapshot.
+pub(in crate::workspace) async fn state_row(
+    db: &mut dyn Executor,
     thread: ThreadId,
 ) -> Result<(ThreadState, Option<String>), Error> {
-    let query = format!(
-        "SELECT t.harness, t.project, t.cwd, t.session, t.worktree, {} FROM threads AS t WHERE t.id = ?1",
-        lifecycle::COLUMNS
+    let record = StoredThread::require(db, thread).await?;
+    let session: SavedSession = from_json(&record.session)?;
+    let (queue, status) = super::super::runs::read_queue(db, thread, record.setup_failed).await?;
+    let (chosen, project) = super::requests::read_chosen_access(db, thread).await?;
+    let access = crate::workspace::decisions::requests::access(
+        &session.options,
+        chosen.as_ref(),
+        project.as_ref(),
     );
-    let mut row = row(db, &query, [thread.into()])?.ok_or_else(|| Error::NoThread(thread))?;
-    let session: SavedSession = from_json(&row.str(3)?)?;
-    let queue = rows(
-        db,
-        "SELECT id, prompt FROM runs
-        WHERE thread = ?1 AND status = 'queued' ORDER BY position, id",
-        [thread.into()],
-    )?
-    .map(|mut row| {
-        Ok(QueuedInput {
-            run: row.id(0)?,
-            prompt: from_json(&row.str(1)?)?,
-        })
-    })
-    .collect::<Result<_, Error>>()?;
-    let (_, _, status) = lifecycle::decode(&mut row, 5)?;
-    let access = super::requests::access(db, thread, &session.options)?;
-    let requests = super::requests::pending_requests(db, thread)?;
-    let worktree_path = row.opt_str(4)?;
+    let requests = super::requests::StoredRequest::pending(db, thread).await?;
     Ok((
         ThreadState {
-            harness: row.str(0)?,
-            project: row.opt_str(1)?,
+            harness: record.harness,
+            project: record.project,
             worktree: None,
-            cwd: row.str(2)?,
+            cwd: record.cwd,
             status,
             options: session.options,
             commands: session.commands,
@@ -425,6 +411,6 @@ pub(in crate::workspace) fn state_row(
             access,
             requests,
         },
-        worktree_path,
+        record.worktree,
     ))
 }
