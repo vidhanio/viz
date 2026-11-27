@@ -8,7 +8,7 @@ use viz_protocol::{Draft, DraftId, DraftTarget, ThreadId};
 use super::{
     Workspace,
     notifications::EntityChange,
-    store::{from_json, json},
+    store::{StoredThread, from_json, json},
 };
 use crate::error::Error;
 
@@ -65,11 +65,11 @@ impl Workspace {
                 let (thread, launch, replaced) = match &draft.target {
                     DraftTarget::Thread { thread } => {
                         let key = thread.as_uuid().as_bytes().to_vec();
-                        let exists = toasty::sql::query("SELECT 1 FROM threads WHERE id = ?1")
-                            .bind(key.clone())
+                        let exists = StoredThread::filter_by_id(key.clone())
+                            .count()
                             .exec(&mut tx)
                             .await?;
-                        if exists.is_empty() {
+                        if exists == 0 {
                             return Err(Error::NoThread(*thread));
                         }
                         let previous = StoredDraft::filter(

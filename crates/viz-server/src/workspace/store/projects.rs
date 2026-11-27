@@ -5,10 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use toasty::{Executor, Json, Model};
 use viz_protocol::{ProjectId, ProjectSettings};
 
 use super::super::{
-    sql::{Conn, row, rows},
+    sql::{Conn, row},
     store::from_json,
     worktree,
 };
@@ -40,6 +41,42 @@ pub(in crate::workspace) async fn directory(path: &Path) -> Result<PathBuf, Erro
 pub(in crate::workspace) fn path_text(path: &Path) -> Result<&str, Error> {
     path.to_str()
         .ok_or_else(|| Error::invalid("working directory is not UTF-8"))
+}
+
+#[derive(Debug, Model)]
+#[table = "projects"]
+pub(in crate::workspace) struct StoredProject {
+    #[key]
+    path: String,
+    #[unique]
+    id: Vec<u8>,
+    pub(in crate::workspace) name: String,
+    created_at: i64,
+    #[column(type = text)]
+    pub(in crate::workspace) settings: Json<ProjectSettings>,
+}
+
+impl StoredProject {
+    pub(in crate::workspace) async fn require(
+        db: &mut dyn Executor,
+        path: &str,
+    ) -> Result<Self, Error> {
+        Self::filter_by_path(path)
+            .first()
+            .exec(db)
+            .await?
+            .ok_or_else(|| Error::NoProject(path.to_owned()))
+    }
+
+    pub(in crate::workspace) fn into_project_row(self) -> Result<ProjectRow, Error> {
+        Ok(ProjectRow {
+            id: ProjectId::from_uuid(uuid::Uuid::from_slice(&self.id).map_err(Error::corrupt)?),
+            path: self.path,
+            name: self.name,
+            created_at: self.created_at,
+            settings: self.settings.0,
+        })
+    }
 }
 
 /// Persisted project row fetched synchronously from SQLite before async Git
@@ -82,19 +119,6 @@ pub(in crate::workspace) fn project_row(db: &Conn, path: &str) -> Result<Project
     })
 }
 
-pub(in crate::workspace) fn preferences(
-    db: &Conn,
-    path: &str,
-) -> Result<(String, i64, ProjectSettings), Error> {
-    let mut row = row(
-        db,
-        "SELECT name, created_at, settings FROM projects WHERE path = ?1",
-        [path.into()],
-    )?
-    .ok_or_else(|| Error::NoProject(path.to_owned()))?;
-    Ok((row.str(0)?, row.i64(1)?, from_json(&row.str(2)?)?))
-}
-
 /// A project with its checkout's Git state (runs outside any SQLite closure).
 pub(in crate::workspace) async fn project_at(row: ProjectRow) -> Project {
     let checkout = worktree::head(Path::new(&row.path)).await;
@@ -119,22 +143,15 @@ pub(in crate::workspace) async fn thread_worktree(path: Option<String>) -> Optio
     })
 }
 
-pub(in crate::workspace) fn project_rows(db: &Conn) -> Result<Vec<ProjectRow>, Error> {
-    let records = rows(
-        db,
-        "SELECT id, path, name, created_at, settings FROM projects ORDER BY name, path",
-        [],
-    )?;
-    let mut out = Vec::new();
-    for mut record in records {
-        let settings: ProjectSettings = from_json(&record.str(4)?)?;
-        out.push(ProjectRow {
-            id: record.id(0)?,
-            path: record.str(1)?,
-            name: record.str(2)?,
-            created_at: record.i64(3)?,
-            settings,
-        });
-    }
-    Ok(out)
+pub(in crate::workspace) async fn project_rows(
+    db: &mut dyn Executor,
+) -> Result<Vec<ProjectRow>, Error> {
+    let fields = StoredProject::fields();
+    StoredProject::all()
+        .order_by((fields.name().asc(), fields.path().asc()))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(StoredProject::into_project_row)
+        .collect()
 }

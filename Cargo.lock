@@ -5807,6 +5807,7 @@ dependencies = [
  "inventory",
  "linktime",
  "serde",
+ "serde_core",
  "serde_json",
  "toasty-core",
  "toasty-macros",

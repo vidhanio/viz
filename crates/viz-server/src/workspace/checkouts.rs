@@ -67,9 +67,14 @@ impl Workspace {
             WorktreeTarget::Existing { path } => worktree::existing(source, path).await,
             WorktreeTarget::New { base, branch } => {
                 let project_owned = project.to_owned();
-                let (_, _, preferences) = self
+                let preferences = self
                     .db
-                    .read(move |conn| store::preferences(conn, &project_owned))
+                    .orm_read(async move |db| {
+                        Ok(store::StoredProject::require(db, &project_owned)
+                            .await?
+                            .settings
+                            .0)
+                    })
                     .await?;
                 worktree::create(
                     &self.worktrees,

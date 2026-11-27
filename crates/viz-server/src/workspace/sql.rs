@@ -197,6 +197,25 @@ impl Database {
             .await
     }
 
+    /// Runs a typed mutation in an immediate transaction on the serialized
+    /// write path.
+    pub(super) async fn orm_write_tx<T: Send + 'static>(
+        &self,
+        operation: impl AsyncFnOnce(&mut toasty::Transaction<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.orm_write(async move |db| {
+            let mut tx = db
+                .transaction_builder()
+                .mode(TransactionMode::Immediate)
+                .begin()
+                .await?;
+            let value = operation(&mut tx).await?;
+            tx.commit().await?;
+            Ok(value)
+        })
+        .await
+    }
+
     /// Executes a synchronous read-only query closure on the WAL reader pool.
     pub(crate) async fn read<T: Send + 'static>(
         &self,

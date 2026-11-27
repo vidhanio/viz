@@ -58,6 +58,7 @@ rmcp = "3.11"
 rfd = { version = "0.18", default-features = false }
 toasty = { git = "https://github.com/tokio-rs/toasty", branch = "main", default-features = false, features = [
   "migration",
+  "serde",
 ] }
 toasty-core = { git = "https://github.com/tokio-rs/toasty", branch = "main" }
 toasty-driver-sqlite = { git = "https://github.com/tokio-rs/toasty", branch = "main" }

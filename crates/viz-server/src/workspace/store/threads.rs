@@ -1,6 +1,7 @@
 //! Thread bindings, persisted session metadata, and projected summaries.
 
 use serde::{Deserialize, Serialize};
+use toasty::{Embed, Model};
 use viz_protocol::{ForkSource, ThreadUpdated};
 
 use super::{
@@ -144,16 +145,71 @@ pub(in crate::workspace) fn save_metadata(
     Ok(())
 }
 
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(in crate::workspace) enum SettlementReason {
+    User,
+    Inactivity,
+}
+
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(in crate::workspace) enum AutomaticSettlement {
+    Follow,
+    Never,
+}
+
+#[derive(Debug, Model)]
+#[table = "threads"]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "separate flags mirror existing SQLite columns"
+)]
+pub(in crate::workspace) struct StoredThread {
+    #[key]
+    id: Vec<u8>,
+    title: String,
+    user_title: bool,
+    harness: String,
+    cwd: String,
+    project: Option<String>,
+    worktree: Option<String>,
+    parent: Option<Vec<u8>>,
+    parent_environment: Option<String>,
+    archived: bool,
+    unread: bool,
+    updated_at: i64,
+    session: String,
+    model: Option<String>,
+    thinking: Option<String>,
+    setup_failed: bool,
+    settled_at: Option<i64>,
+    settled_by: Option<SettlementReason>,
+    kept: bool,
+    snoozed_until: Option<i64>,
+    auto_settle: AutomaticSettlement,
+    last_input_at: Option<i64>,
+    forked_from: Option<Vec<u8>>,
+    forked_at: Option<Vec<u8>>,
+    access: Option<String>,
+}
+
 pub(in crate::workspace) fn require(db: &Conn, thread: ThreadId) -> Result<(), Error> {
     row(db, "SELECT id FROM threads WHERE id = ?1", [thread.into()])?
         .map(|_| ())
         .ok_or_else(|| Error::NoThread(thread))
 }
 
-pub(in crate::workspace) fn thread_cwd(db: &Conn, thread: ThreadId) -> Result<String, Error> {
-    row(db, "SELECT cwd FROM threads WHERE id = ?1", [thread.into()])?
-        .ok_or(Error::NoThread(thread))?
-        .str(0)
+pub(in crate::workspace) async fn thread_cwd(
+    db: &mut dyn toasty::Executor,
+    thread: ThreadId,
+) -> Result<String, Error> {
+    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .select(StoredThread::fields().cwd())
+        .first()
+        .exec(db)
+        .await?
+        .ok_or(Error::NoThread(thread))
 }
 
 pub(in crate::workspace) fn thread_title(db: &Conn, thread: ThreadId) -> Result<String, Error> {

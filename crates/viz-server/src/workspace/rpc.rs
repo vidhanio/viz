@@ -47,7 +47,7 @@ handlers! {
         SearchFiles, |workspace, SearchFiles { root, query, limit }| {
             let cwd = match root {
                 FileRoot::Thread { thread } => {
-                    workspace.db.read(move |conn| store::thread_cwd(conn, thread)).await?
+                    workspace.db.orm_read(async move |db| store::thread_cwd(db, thread).await).await?
                 }
                 FileRoot::Project { project } => {
                     workspace.db.read(move |conn| store::require_project(conn, &project)).await?
@@ -298,7 +298,7 @@ impl Workspace {
         let root_dir = match args.root {
             FileRoot::Thread { thread } => {
                 self.db
-                    .read(move |conn| store::thread_cwd(conn, thread))
+                    .orm_read(async move |db| store::thread_cwd(db, thread).await)
                     .await?
             }
             FileRoot::Project { project } => {

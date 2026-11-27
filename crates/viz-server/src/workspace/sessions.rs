@@ -165,9 +165,14 @@ impl Workspace {
     ) -> Result<viz_acp::SessionSetup, Error> {
         let mut setup = viz_acp::SessionSetup::new(cwd);
         if let Some(project) = project {
-            let (_, _, prefs) = self
+            let prefs = self
                 .db
-                .read(move |conn| store::preferences(conn, &project))
+                .orm_read(async move |db| {
+                    Ok(store::StoredProject::require(db, &project)
+                        .await?
+                        .settings
+                        .0)
+                })
                 .await?;
             setup.additional_directories = prefs
                 .additional_directories

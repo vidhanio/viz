@@ -19,7 +19,7 @@ impl Workspace {
     pub(crate) async fn git_repository(&self, thread: ThreadId) -> Result<Repository, Error> {
         let cwd = self
             .db
-            .read(move |conn| store::thread_cwd(conn, thread))
+            .orm_read(async move |db| store::thread_cwd(db, thread).await)
             .await?;
         Ok(Repository::discover(Path::new(&cwd), &self.closing).await?)
     }

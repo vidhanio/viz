@@ -194,7 +194,10 @@ impl Workspace {
     }
 
     pub(crate) async fn list_projects(&self) -> Result<Vec<crate::wire::Project>, Error> {
-        let rows = self.db.read(|conn| store::project_rows(conn)).await?;
+        let rows = self
+            .db
+            .orm_read(async |db| store::project_rows(db).await)
+            .await?;
         let mut projects: Vec<_> =
             futures_util::future::join_all(rows.into_iter().map(store::project_at)).await;
         projects.sort_by_key(|project| {
@@ -210,7 +213,11 @@ impl Workspace {
         let path = path.to_owned();
         let row = self
             .db
-            .read(move |conn| store::project_row(conn, &path))
+            .orm_read(async move |db| {
+                store::StoredProject::require(db, &path)
+                    .await?
+                    .into_project_row()
+            })
             .await?;
         Ok(store::project_at(row).await)
     }
@@ -640,7 +647,7 @@ impl Workspace {
         let root_dir = match root {
             viz_protocol::FileRoot::Thread { thread } => {
                 self.db
-                    .read(move |conn| store::thread_cwd(conn, thread))
+                    .orm_read(async move |db| store::thread_cwd(db, thread).await)
                     .await?
             }
             viz_protocol::FileRoot::Project { project } => {

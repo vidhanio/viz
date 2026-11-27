@@ -44,9 +44,14 @@ impl Workspace {
         mut args: LaunchThread,
     ) -> Result<Launched, Error> {
         if let Some(project) = args.placement.project.clone() {
-            let (_, _, preferences) = self
+            let preferences = self
                 .db
-                .read(move |conn| store::preferences(conn, &project))
+                .orm_read(async move |db| {
+                    Ok(store::StoredProject::require(db, &project)
+                        .await?
+                        .settings
+                        .0)
+                })
                 .await?;
             crate::workspace::decisions::projects::launch_defaults(&mut args, preferences);
         }

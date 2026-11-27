@@ -9,7 +9,10 @@ use toasty::{
 use toasty_driver_sqlite::{Sqlite, Synchronous};
 
 use super::{BUSY_TIMEOUT, READ_POOL_SIZE, open_connection};
-use crate::workspace::drafts::StoredDraft;
+use crate::workspace::{
+    drafts::StoredDraft,
+    store::{StoredProject, StoredThread},
+};
 
 const MIGRATIONS: MigrationSet = MigrationSet::new(&[
     MigrationFile::new(
@@ -51,7 +54,7 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
         .busy_timeout(BUSY_TIMEOUT)
         .synchronous(Synchronous::Normal);
     let mut db = Db::builder()
-        .models(toasty::models!(StoredDraft))
+        .models(toasty::models!(StoredDraft, StoredProject, StoredThread))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)
         .await?;

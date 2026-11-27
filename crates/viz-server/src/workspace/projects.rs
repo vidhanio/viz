@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
+use toasty::Json;
 use viz_protocol::{Patch, ProjectId, ProjectSettingsPatch, ThreadId};
 
 use super::{
     Workspace,
-    sql::{exec, rows},
-    store,
+    store::{self, StoredProject, StoredThread},
 };
 use crate::{error::Error, wire::Project, workspace::decisions::projects};
 
@@ -32,33 +32,32 @@ impl Workspace {
         let path_for_tx = path.clone();
         let project = self
             .db
-            .write_tx(move |tx| {
-                let count = exec(
-                    tx,
-                    "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-                    [
-                        ProjectId::new().into(),
-                        path_for_tx.as_str().into(),
-                        name.as_str().into(),
-                        store::now().into(),
-                    ],
-                )?;
-                if count == 0 {
-                    let (_, _, current) = store::preferences(tx, &path_for_tx)?;
-                    let prefs = projects::edit(
-                        current,
+            .orm_write_tx(async move |tx| {
+                let current = StoredProject::filter_by_path(&path_for_tx)
+                    .first()
+                    .exec(tx)
+                    .await?;
+                let project = if let Some(mut project) = current {
+                    let settings = projects::edit(
+                        project.settings.0.clone(),
                         ProjectSettingsPatch {
                             archived: Some(false),
                             ..ProjectSettingsPatch::default()
                         },
                     )?;
-                    exec(
-                        tx,
-                        "UPDATE projects SET settings = ?2 WHERE path = ?1",
-                        [path_for_tx.as_str().into(), store::json(&prefs)?.into()],
-                    )?;
-                }
-                store::project_row(tx, &path_for_tx)
+                    project.update().settings(Json(settings)).exec(tx).await?;
+                    project
+                } else {
+                    StoredProject::create()
+                        .id(ProjectId::new().as_uuid().as_bytes().to_vec())
+                        .path(path_for_tx)
+                        .name(name)
+                        .created_at(store::now())
+                        .settings(Json(viz_protocol::ProjectSettings::default()))
+                        .exec(tx)
+                        .await?
+                };
+                project.into_project_row()
             })
             .await?;
         self.project_changed(path);
@@ -93,18 +92,16 @@ impl Workspace {
         let path_owned = path.to_owned();
         let path_for_tx = path_owned.clone();
         self.db
-            .write_tx(move |tx| {
-                let (current_name, _, current) = store::preferences(tx, &path_for_tx)?;
-                let updated = projects::edit(current, changes)?;
-                exec(
-                    tx,
-                    "UPDATE projects SET name = ?2, settings = ?3 WHERE path = ?1",
-                    [
-                        path_for_tx.as_str().into(),
-                        name.unwrap_or(current_name).into(),
-                        store::json(&updated)?.into(),
-                    ],
-                )?;
+            .orm_write_tx(async move |tx| {
+                let mut project = StoredProject::require(tx, &path_for_tx).await?;
+                let settings = projects::edit(project.settings.0.clone(), changes)?;
+                let name = name.unwrap_or_else(|| project.name.clone());
+                project
+                    .update()
+                    .name(name)
+                    .settings(Json(settings))
+                    .exec(tx)
+                    .await?;
                 Ok(())
             })
             .await?;
@@ -117,23 +114,21 @@ impl Workspace {
         let project_for_tx = project_owned.clone();
         let threads: Vec<ThreadId> = self
             .db
-            .write_tx(move |tx| {
-                let threads: Vec<ThreadId> = rows(
-                    tx,
-                    "SELECT id FROM threads WHERE project = ?1",
-                    [project_for_tx.as_str().into()],
-                )?
-                .map(|row| row.id(0))
-                .collect::<Result<_, _>>()?;
-                let count = exec(
-                    tx,
-                    "DELETE FROM projects WHERE path = ?1",
-                    [project_for_tx.as_str().into()],
-                )?;
-                if count == 0 {
-                    return Err(Error::NoProject(project_for_tx));
-                }
-                Ok(threads)
+            .orm_write_tx(async move |tx| {
+                let project = StoredProject::require(tx, &project_for_tx).await?;
+                let fields = StoredThread::fields();
+                let ids = StoredThread::filter(fields.project().eq(Some(project_for_tx)))
+                    .select(fields.id())
+                    .exec(tx)
+                    .await?;
+                project.delete().exec(tx).await?;
+                ids.into_iter()
+                    .map(|id| {
+                        Ok(ThreadId::from_uuid(
+                            uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?,
+                        ))
+                    })
+                    .collect()
             })
             .await?;
         self.project_removed(project_owned);
