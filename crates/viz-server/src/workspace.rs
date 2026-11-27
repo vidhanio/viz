@@ -54,7 +54,7 @@ use self::{
     reconcile::ResourceLeases,
     requests::Requests,
     runs::NewRun,
-    sql::{Conn, Database, Value, exec, row, rows},
+    sql::{Conn, Database, rows},
     worker::Workers,
 };
 use crate::{
@@ -715,22 +715,27 @@ impl Workspace {
         self.dir.join("attachments").join(thread.to_string())
     }
 
-    /// Record a task's wake and whatever `then` stores with it, in one
-    /// synchronous write transaction. A wake already recorded is not repeated.
+    /// Records a task wake and the caller's resulting state transition in a
+    /// single transaction. Replays return the recorded wake.
     pub(crate) async fn wake<T: Send + 'static>(
         self: &Arc<Self>,
         wake: NewWake,
-        then: impl FnOnce(&Conn, &Woken) -> Result<T, Error> + Send + 'static,
+        then: impl for<'a> FnOnce(
+            &'a mut dyn toasty::Executor,
+            Woken,
+        ) -> futures_util::future::BoxFuture<'a, Result<T, Error>>
+        + Send
+        + 'static,
     ) -> Result<T, Error> {
         let thread = wake.thread;
         let ws = Arc::clone(self);
         let (result, woken) = self
             .db
-            .write(move |conn| {
-                let tx = sql::immediate(conn)?;
-                let woken = ws.append_wake(&tx, &wake)?;
-                let result = then(&tx, &woken)?;
-                tx.commit()?;
+            .orm_write(async move |mut db| {
+                let mut tx = sql::orm_immediate(&mut db).await?;
+                let woken = ws.append_wake(&mut tx, &wake).await?;
+                let result = then(&mut tx, woken).await?;
+                tx.commit().await?;
                 if matches!(woken, Woken::Run(_)) {
                     ws.kick(wake.thread, false);
                 }
@@ -743,31 +748,45 @@ impl Workspace {
         Ok(result)
     }
 
-    fn append_wake(&self, db: &Conn, wake: &NewWake) -> Result<Woken, Error> {
+    async fn append_wake(
+        &self,
+        db: &mut dyn toasty::Executor,
+        wake: &NewWake,
+    ) -> Result<Woken, Error> {
+        use crate::tasks::store::StoredWake;
+
         let NewWake {
             thread,
-            ref task,
+            task,
             source,
-            ref text,
+            text,
             mode,
-        } = *wake;
-        let previous = row(
-            db,
-            "SELECT run FROM task_wakes WHERE thread = ?1 AND task = ?2 AND sequence = ?3",
-            [
-                thread.into(),
-                task.into(),
-                Value::wake_sequence(source.sequence()),
-            ],
-        )?
-        .map(|row| row.opt_id(0))
-        .transpose()?;
-        let exists = match store::require(db, thread) {
-            Ok(()) => true,
-            Err(Error::NoThread(_)) => false,
+        } = wake;
+        let key = thread.as_uuid().as_bytes().to_vec();
+        let task_key = task.as_uuid().as_bytes().to_vec();
+        let sequence = source
+            .sequence()
+            .map_or_else(Vec::new, |run| run.as_uuid().as_bytes().to_vec());
+        let previous =
+            StoredWake::filter_by_thread_and_task_and_sequence(&key, &task_key, &sequence)
+                .select(StoredWake::fields().run())
+                .first()
+                .exec(db)
+                .await?
+                .map(|run| {
+                    run.as_deref()
+                        .map(uuid::Uuid::from_slice)
+                        .transpose()
+                        .map(|run| run.map(RunId::from_uuid))
+                })
+                .transpose()
+                .map_err(Error::corrupt)?;
+        let mut record = match store::StoredThread::require(db, *thread).await {
+            Ok(record) => Some(record),
+            Err(Error::NoThread(_)) => None,
             Err(error) => return Err(error),
         };
-        let mode = match tasks::wake(previous, exists, mode) {
+        let mode = match tasks::wake(previous, record.is_some(), *mode) {
             Wake::Replay(Some(run)) => return Ok(Woken::Run(run)),
             Wake::Replay(None) => return Ok(Woken::Entry),
             Wake::MissingThread => return Ok(Woken::Deleted),
@@ -777,7 +796,7 @@ impl Workspace {
             task: *task,
             text: text.clone(),
         };
-        let entry = store::append(db, thread, &result)?;
+        let entry = store::append_entry(db, &self.blobs, *thread, &result).await?;
         let run = if mode == WakeMode::Prompt {
             let prompt = viz_protocol::Prompt::new(text);
             let run = NewRun {
@@ -785,25 +804,26 @@ impl Workspace {
                 by_agent: true,
                 ..NewRun::new(&prompt)
             };
-            Some(runs::enqueue(db, thread, run)?)
+            Some(runs::enqueue_record(db, *thread, run).await?)
         } else {
-            let watched = self.is_watched(thread);
-            store::touch(db, thread, |current| Lifecycle {
-                unread: current.unread || !watched,
-                ..current.clone()
-            })?;
+            let watched = self.is_watched(*thread);
+            record
+                .as_mut()
+                .ok_or(Error::NoThread(*thread))?
+                .touch(db, |current| Lifecycle {
+                    unread: current.unread || !watched,
+                    ..current.clone()
+                })
+                .await?;
             None
         };
-        exec(
-            db,
-            "INSERT INTO task_wakes (thread, task, sequence, run) VALUES (?1, ?2, ?3, ?4)",
-            [
-                thread.into(),
-                task.into(),
-                Value::wake_sequence(source.sequence()),
-                run.into(),
-            ],
-        )?;
+        StoredWake::create()
+            .thread(key)
+            .task(task_key)
+            .sequence(sequence)
+            .run(run.map(|run| run.as_uuid().as_bytes().to_vec()))
+            .exec(db)
+            .await?;
         Ok(run.map_or(Woken::Entry, Woken::Run))
     }
 

@@ -20,7 +20,10 @@ use crate::{
         reconcile::{StoredBlobRelease, StoredWorktreeRelease},
         runs::StoredRun,
         sessions::StoredCatalog,
-        store::{StoredEntry, StoredProject, StoredProjectAccess, StoredRequest, StoredThread},
+        store::{
+            SearchEntry, StoredEntry, StoredProject, StoredProjectAccess, StoredRequest,
+            StoredThread,
+        },
         thread::StoredLaunch,
     },
 };
@@ -92,7 +95,8 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredFork,
             StoredWorktreeRelease,
             StoredWake,
-            StoredBlobRelease
+            StoredBlobRelease,
+            SearchEntry
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)

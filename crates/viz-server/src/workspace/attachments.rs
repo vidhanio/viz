@@ -48,7 +48,7 @@ pub(super) struct StoredThreadAttachment {
     mime: String,
 }
 
-async fn record_blob(
+pub(super) async fn record_blob(
     db: &mut dyn Executor,
     id: String,
     size: u64,

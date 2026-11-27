@@ -34,8 +34,7 @@ impl Payload {
         }
         let bytes = serialized.len() as u64;
         let mut projected = data.clone();
-        shorten(&mut projected, true);
-        bound_tool_content(&mut projected);
+        project(&mut projected);
         let blob = sha256_hex(serialized.as_bytes());
         let root = root(db)?;
         let rel = blob_rel_path(&blob)?;
@@ -55,6 +54,11 @@ impl Payload {
             bytes: Some(bytes),
         })
     }
+}
+
+pub(super) fn project(entry: &mut EntryData) {
+    shorten(entry, true);
+    bound_tool_content(entry);
 }
 
 fn root(db: &Conn) -> Result<Root, Error> {

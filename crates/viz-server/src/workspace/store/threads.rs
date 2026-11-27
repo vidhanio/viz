@@ -177,7 +177,7 @@ pub(in crate::workspace) struct StoredThread {
     parent_environment: Option<String>,
     archived: bool,
     unread: bool,
-    updated_at: i64,
+    pub(in crate::workspace) updated_at: i64,
     session: String,
     model: Option<String>,
     thinking: Option<String>,
@@ -204,6 +204,71 @@ impl StoredThread {
             .exec(db)
             .await?
             .ok_or(Error::NoThread(id))
+    }
+
+    const fn lifecycle(&self) -> viz_protocol::Lifecycle {
+        use viz_protocol::{AutoSettle, Lifecycle, SettledBy, Standing};
+        let standing = match (self.settled_at, self.settled_by.as_ref()) {
+            (Some(at), Some(reason)) => Standing::Settled {
+                at,
+                by: match reason {
+                    SettlementReason::User => SettledBy::User,
+                    SettlementReason::Inactivity => SettledBy::Inactivity,
+                },
+            },
+            _ if self.kept => Standing::Kept,
+            _ => Standing::Open,
+        };
+        Lifecycle {
+            standing,
+            snoozed_until: self.snoozed_until,
+            auto_settle: match self.auto_settle {
+                AutomaticSettlement::Follow => AutoSettle::Follow,
+                AutomaticSettlement::Never => AutoSettle::Never,
+            },
+            archived: self.archived,
+            unread: self.unread,
+        }
+    }
+
+    pub(in crate::workspace) async fn touch(
+        &mut self,
+        db: &mut dyn Executor,
+        change: impl FnOnce(&viz_protocol::Lifecycle) -> viz_protocol::Lifecycle,
+    ) -> Result<(), Error> {
+        use viz_protocol::{AutoSettle, SettledBy, Standing};
+        let current = self.lifecycle();
+        let next = change(&current);
+        let update = self.update().updated_at(now());
+        let update = if next == current {
+            update
+        } else {
+            let (settled_at, settled_by, kept) = match next.standing {
+                Standing::Open => (None, None, false),
+                Standing::Kept => (None, None, true),
+                Standing::Settled { at, by } => (
+                    Some(at),
+                    Some(match by {
+                        SettledBy::User => SettlementReason::User,
+                        SettledBy::Inactivity => SettlementReason::Inactivity,
+                    }),
+                    false,
+                ),
+            };
+            update
+                .settled_at(settled_at)
+                .settled_by(settled_by)
+                .kept(kept)
+                .snoozed_until(next.snoozed_until)
+                .auto_settle(match next.auto_settle {
+                    AutoSettle::Follow => AutomaticSettlement::Follow,
+                    AutoSettle::Never => AutomaticSettlement::Never,
+                })
+                .archived(next.archived)
+                .unread(next.unread)
+        };
+        update.exec(db).await?;
+        Ok(())
     }
 
     pub(in crate::workspace) fn into_binding(self) -> Result<Binding, Error> {

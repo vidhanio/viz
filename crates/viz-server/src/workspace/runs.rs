@@ -200,6 +200,59 @@ impl<'a> NewRun<'a> {
     }
 }
 
+pub(super) async fn enqueue_record(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    new: NewRun<'_>,
+) -> Result<RunId, Error> {
+    let fields = StoredRun::fields();
+    let order = match new.place {
+        Place::Front => fields.position().asc(),
+        Place::End => fields.position().desc(),
+    };
+    let boundary = StoredRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(fields.status().eq(StoredRunStatus::Queued)),
+    )
+    .order_by(order)
+    .select(fields.position())
+    .first()
+    .exec(db)
+    .await?;
+    let position = new
+        .place
+        .position(boundary.map(|pos| (pos, pos)))
+        .ok_or_else(|| Error::corrupt("run queue position overflow"))?;
+    let id = RunId::new();
+    StoredRun::create()
+        .id(id.as_uuid().as_bytes().to_vec())
+        .thread(thread.as_uuid().as_bytes().to_vec())
+        .kind(StoredRunKind::Prompt)
+        .status(StoredRunStatus::Queued)
+        .position(position)
+        .prompt(Json(new.prompt.clone()))
+        .request_id(new.request_id.map(str::to_owned))
+        .prompt_entry(
+            new.existing_entry
+                .map(|entry| entry.as_uuid().as_bytes().to_vec()),
+        )
+        .exec(db)
+        .await?;
+    let mut record = StoredThread::require(db, thread).await?;
+    let title = titles::enqueue(record.title.clone(), &new.prompt.display_text());
+    record.update().title(title).exec(db).await?;
+    if new.by_agent {
+        record.touch(db, lifecycle::on_agent_activity).await?;
+    } else {
+        record.touch(db, lifecycle::on_input).await?;
+        let at = record.updated_at;
+        record.update().last_input_at(Some(at)).exec(db).await?;
+    }
+    Ok(id)
+}
+
 pub(super) fn enqueue(db: &Conn, thread: ThreadId, new: NewRun<'_>) -> Result<RunId, Error> {
     let position = queue_position(db, thread, new.place)?;
     let run = row(

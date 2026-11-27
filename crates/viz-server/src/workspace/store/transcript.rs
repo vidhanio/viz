@@ -47,6 +47,80 @@ pub(in crate::workspace) struct StoredEntry {
     payload_bytes: Option<i64>,
 }
 
+/// The FTS5 virtual table is created by the workspace migrations.
+#[derive(Debug, Model)]
+#[table = "search_entries"]
+pub(in crate::workspace) struct SearchEntry {
+    #[key]
+    #[column("rowid")]
+    seq: i64,
+    text: String,
+}
+
+impl From<&NewEntry> for StoredEntryKind {
+    fn from(data: &NewEntry) -> Self {
+        match data {
+            NewEntry::Prompt { .. } => Self::Prompt,
+            NewEntry::Transcript(_) => Self::Transcript,
+            NewEntry::ToolUpdate { .. } => Self::ToolUpdate,
+            NewEntry::Run(_) => Self::Run,
+            NewEntry::Continued => Self::Continued,
+            NewEntry::Resumed => Self::Resumed,
+            NewEntry::TaskResult { .. } => Self::TaskResult,
+        }
+    }
+}
+
+pub(in crate::workspace) async fn append_entry(
+    db: &mut dyn Executor,
+    blobs: &super::super::blobs::BlobStore,
+    thread: ThreadId,
+    data: &NewEntry,
+) -> Result<EntryId, Error> {
+    let full = serde_json::to_vec(data)?;
+    let (text, blob, size) = if full.len() <= limits::ENTRY_WIRE_BUDGET {
+        (String::from_utf8(full).map_err(Error::corrupt)?, None, None)
+    } else {
+        let mut projected = data.clone();
+        entry_payload::project(&mut projected);
+        let (blob, size, permit) = blobs.put(full).await?;
+        super::super::attachments::record_blob(
+            db,
+            blob.clone(),
+            size,
+            "application/json".to_owned(),
+            super::now(),
+        )
+        .await?;
+        drop(permit);
+        (
+            serde_json::to_string(&projected)?,
+            Some(blob),
+            Some(i64::try_from(size).map_err(Error::corrupt)?),
+        )
+    };
+    let id = EntryId::new();
+    let entry = StoredEntry::create()
+        .id(id.as_uuid().as_bytes().to_vec())
+        .thread(thread.as_uuid().as_bytes().to_vec())
+        .data(text)
+        .rev(0)
+        .kind(StoredEntryKind::from(data))
+        .payload_blob(blob)
+        .payload_bytes(size)
+        .exec(db)
+        .await?;
+    if let Some(text) = indexed_text(data).filter(|text| !text.trim().is_empty()) {
+        let text = text.replace(['\0', '\u{1}', '\u{2}'], " ");
+        SearchEntry::create()
+            .seq(entry.seq)
+            .text(text)
+            .exec(db)
+            .await?;
+    }
+    Ok(id)
+}
+
 pub(super) struct EntryPayload {
     pub(super) data: String,
     pub(super) blob: Option<String>,
@@ -223,19 +297,24 @@ fn append_indexed(
     session: Option<&str>,
 ) -> Result<EntryId, Error> {
     let (id, rowid) = insert(db, thread, data, session)?;
-    let text = match data {
+    if let Some(text) = indexed_text(data) {
+        index(db, rowid, text)?;
+    }
+    Ok(id)
+}
+
+fn indexed_text(data: &NewEntry) -> Option<&str> {
+    Some(match data {
         NewEntry::Prompt { prompt, .. } => &prompt.text,
         NewEntry::TaskResult { text, .. } => text,
         NewEntry::Transcript(entry) => match &entry.body {
             Body::Text(segment) | Body::Thought(segment) => &segment.text,
             Body::Tool(tool) => &tool.title,
             Body::Compaction(compaction) => &compaction.summary,
-            Body::Plan(_) | Body::Media(_) => return Ok(id),
+            Body::Plan(_) | Body::Media(_) => return None,
         },
-        _ => return Ok(id),
-    };
-    index(db, rowid, text)?;
-    Ok(id)
+        _ => return None,
+    })
 }
 
 /// Indexes an entry's text under the entry's rowid, which search joins back

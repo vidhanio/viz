@@ -412,12 +412,6 @@ pub(super) struct New<'a> {
     pub(super) request_id: Option<&'a str>,
 }
 
-/// Remove a task nothing can refer to.
-pub(super) fn remove(db: &Conn, id: &TaskId) -> Result<(), Error> {
-    sql::exec(db, "DELETE FROM agent_tasks WHERE id = ?1", [id.into()])?;
-    Ok(())
-}
-
 /// Release what a deleted thread delegated, and its stop requests. Tasks still
 /// under way are stopped first (see [`decisions::orphan`]).
 pub(crate) async fn release(db: &mut dyn Executor, parent: ThreadId) -> Result<(), Error> {
@@ -456,52 +450,6 @@ pub(super) async fn insert(db: &mut dyn Executor, new: New<'_>) -> Result<(), Er
         .dismissed(false)
         .exec(db)
         .await?;
-    Ok(())
-}
-
-/// Store a task's new state, dropping the payload once its offer is over.
-pub(super) fn save(db: &Conn, id: &TaskId, task: &decisions::Task) -> Result<(), Error> {
-    let phase = match task.phase {
-        Phase::Pending => "pending",
-        Phase::Offered => "offered",
-        Phase::Retracting => "retracting",
-        Phase::Accepted(_) => "accepted",
-        Phase::Cancelling(_) => "cancelling",
-        Phase::Settled(_) => "settled",
-    };
-    let status = match task.status {
-        TaskStatus::Queued => "queued",
-        TaskStatus::Running => "running",
-        TaskStatus::Completed => "completed",
-        TaskStatus::Failed => "failed",
-        TaskStatus::Cancelled => "cancelled",
-    };
-    let (delivery, wake) = match task.delivery {
-        Delivery::Owed(WakeMode::Prompt) => ("prompt", None),
-        Delivery::Owed(WakeMode::EntryOnly) => ("entry_only", None),
-        Delivery::Delivered(wake) => ("delivered", wake),
-    };
-    let receipt = task.phase.receipt();
-    sql::exec(
-        db,
-        "UPDATE agent_tasks SET phase = ?2, thread = ?3, run = ?4, status = ?5, delivery = ?6,
-            wake_run = ?7, result = ?8, error = ?9, payload = CASE WHEN ?10 THEN payload END,
-            dismissed = ?11
-         WHERE id = ?1",
-        [
-            id.into(),
-            phase.into(),
-            receipt.map(|receipt| receipt.thread).into(),
-            receipt.map(|receipt| receipt.run).into(),
-            status.into(),
-            delivery.into(),
-            wake.into(),
-            task.result.as_deref().into(),
-            task.error.as_deref().into(),
-            task.phase.offerable().into(),
-            task.dismissed.into(),
-        ],
-    )?;
     Ok(())
 }
 

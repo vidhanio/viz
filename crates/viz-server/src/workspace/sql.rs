@@ -495,14 +495,6 @@ sql_ids!(
     ProjectId
 );
 
-impl Value {
-    /// A wake's `task_wakes.sequence` key: the empty blob for a task's result,
-    /// which sorts before every continuation run's id.
-    pub(crate) fn wake_sequence(run: Option<RunId>) -> Self {
-        run.map_or_else(|| Self::Sql(SqlValue::Bytes(Vec::new())), Into::into)
-    }
-}
-
 impl From<usize> for Value {
     fn from(value: usize) -> Self {
         Self::Unsigned(value as u64)

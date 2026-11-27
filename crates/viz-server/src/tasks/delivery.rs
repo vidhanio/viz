@@ -48,18 +48,21 @@ impl Tasks {
         let deleted = self
             .workspace
             .wake(wake, move |tx, woken| {
-                let run = match woken {
-                    Woken::Run(run) => Some(*run),
-                    Woken::Entry => None,
-                    Woken::Deleted => {
-                        store::remove(tx, &id)?;
-                        return Ok(true);
+                Box::pin(async move {
+                    let run = match woken {
+                        Woken::Run(run) => Some(run),
+                        Woken::Entry => None,
+                        Woken::Deleted => {
+                            store::StoredTask::delete_by_id(tx, id.as_uuid().as_bytes().to_vec())
+                                .await?;
+                            return Ok(true);
+                        }
+                    };
+                    if let Some(next) = decisions::decide(&state, Command::Delivered(run)) {
+                        store::save_task(tx, id, next).await?;
                     }
-                };
-                if let Some(next) = decisions::decide(&state, Command::Delivered(run)) {
-                    store::save(tx, &id, &next)?;
-                }
-                Ok(false)
+                    Ok(false)
+                })
             })
             .await?;
         if deleted {
@@ -165,7 +168,9 @@ impl Tasks {
             text,
             mode,
         };
-        self.workspace.wake(wake, |_, _| Ok(())).await?;
+        self.workspace
+            .wake(wake, |_, _| Box::pin(async { Ok(()) }))
+            .await?;
         self.signal_upsert(&task_id, Some(parent));
         Ok(true)
     }
