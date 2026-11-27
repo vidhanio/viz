@@ -316,21 +316,17 @@ impl Workspace {
         for path in paths {
             let reservation = self
                 .db
-                .write({
+                .orm_write({
                     let path = path.clone();
                     let reservations = Arc::clone(&self.reservations);
                     let workers = Arc::clone(&self.workers);
-                    move |conn| {
-                        match Self::require_unused(conn, &path, None) {
+                    async move |mut db| {
+                        match Self::require_unused(&mut db, &path, None).await {
                             Ok(()) => {}
                             Err(Error::Placement(
                                 crate::workspace::decisions::placement::Rejection::InUse { .. },
                             )) => {
-                                exec(
-                                    conn,
-                                    "DELETE FROM worktree_releases WHERE path = ?1",
-                                    [path.into()],
-                                )?;
+                                StoredWorktreeRelease::delete_by_path(&mut db, path).await?;
                                 return Ok(None);
                             }
                             Err(error) => return Err(error),

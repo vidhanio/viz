@@ -14,7 +14,7 @@ use crate::{
             self as decisions, Delivery, Family, Orphan, Phase, WakeEdge, WakeMode,
         },
         runs::{by_ids, read_run},
-        sql::{self, Conn, Row},
+        sql::{self, Conn},
     },
 };
 
@@ -412,67 +412,6 @@ pub(super) struct New<'a> {
     pub(super) request_id: Option<&'a str>,
 }
 
-macro_rules! select_task {
-    ($condition:literal) => {
-        concat!(
-            "SELECT id, parent, parent_run, environment, title, phase, thread, run, status, ",
-            "delivery, wake_run, result, error, dismissed FROM agent_tasks WHERE ",
-            $condition,
-        )
-    };
-}
-
-fn decode(mut row: Row) -> Result<Stored, Error> {
-    let receipt = match (row.opt_id(6)?, row.opt_id(7)?) {
-        (Some(thread), Some(run)) => Some(Received { thread, run }),
-        (None, None) => None,
-        _ => return Err(Error::corrupt("half a task receipt")),
-    };
-    let phase = match (row.str(5)?.as_str(), receipt) {
-        ("pending", None) => Phase::Pending,
-        ("offered", None) => Phase::Offered,
-        ("retracting", None) => Phase::Retracting,
-        ("accepted", Some(receipt)) => Phase::Accepted(receipt),
-        ("cancelling", Some(receipt)) => Phase::Cancelling(receipt),
-        ("settled", receipt) => Phase::Settled(receipt),
-        (phase, _) => return Err(Error::corrupt(format_args!("task phase {phase}"))),
-    };
-    let delivery = decode_delivery(&mut row, 9)?;
-    let status = match row.str(8)?.as_str() {
-        "queued" => TaskStatus::Queued,
-        "running" => TaskStatus::Running,
-        "completed" => TaskStatus::Completed,
-        "failed" => TaskStatus::Failed,
-        "cancelled" => TaskStatus::Cancelled,
-        status => return Err(Error::corrupt(format_args!("task status {status}"))),
-    };
-    Ok(Stored {
-        id: row.id(0)?,
-        parent: row.id(1)?,
-        parent_run: row.opt_id(2)?,
-        environment: row.str(3)?,
-        title: row.str(4)?,
-        state: decisions::Task {
-            phase,
-            status,
-            delivery,
-            result: row.opt_str(11)?,
-            error: row.opt_str(12)?,
-            dismissed: row.flag(13)?,
-        },
-    })
-}
-
-/// Read the delivery column and the wake column after it.
-fn decode_delivery(row: &mut Row, column: usize) -> Result<Delivery, Error> {
-    match row.str(column)?.as_str() {
-        "prompt" => Ok(Delivery::Owed(WakeMode::Prompt)),
-        "entry_only" => Ok(Delivery::Owed(WakeMode::EntryOnly)),
-        "delivered" => Ok(Delivery::Delivered(row.opt_id(column + 1)?)),
-        delivery => Err(Error::corrupt(format_args!("task delivery {delivery}"))),
-    }
-}
-
 /// Remove a task nothing can refer to.
 pub(super) fn remove(db: &Conn, id: &TaskId) -> Result<(), Error> {
     sql::exec(db, "DELETE FROM agent_tasks WHERE id = ?1", [id.into()])?;
@@ -481,21 +420,24 @@ pub(super) fn remove(db: &Conn, id: &TaskId) -> Result<(), Error> {
 
 /// Release what a deleted thread delegated, and its stop requests. Tasks still
 /// under way are stopped first (see [`decisions::orphan`]).
-pub(crate) fn release(db: &Conn, parent: ThreadId) -> Result<(), Error> {
-    let tasks = sql::rows(db, select_task!("parent = ?1"), [parent.into()])?
-        .map(decode)
-        .collect::<Result<Vec<_>, Error>>()?;
+pub(crate) async fn release(db: &mut dyn Executor, parent: ThreadId) -> Result<(), Error> {
+    let key = parent.as_uuid().as_bytes().to_vec();
+    let tasks = StoredTask::filter(StoredTask::fields().parent().eq(key.clone()))
+        .exec(db)
+        .await?;
     for task in tasks {
+        let task = task.into_record()?;
         match decisions::orphan(&task.state) {
-            Orphan::Remove => remove(db, &task.id)?,
-            Orphan::Stop(next) => save(db, &task.id, &next)?,
+            Orphan::Remove => {
+                StoredTask::delete_by_id(db, task.id.as_uuid().as_bytes().to_vec()).await?;
+            }
+            Orphan::Stop(next) => save_task(db, task.id, next).await?,
         }
     }
-    sql::exec(
-        db,
-        "DELETE FROM stopped_task_runs WHERE thread = ?1",
-        [parent.into()],
-    )?;
+    StoppedTaskRun::filter(StoppedTaskRun::fields().thread().eq(key))
+        .delete()
+        .exec(db)
+        .await?;
     Ok(())
 }
 

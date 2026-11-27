@@ -13,9 +13,10 @@ use super::{
     Workspace,
     admission::selection,
     attachments,
+    reconcile::StoredWorktreeRelease,
     runs::{self, NewRun},
     sql::{self, Conn, exec, row},
-    store::{self, NewThread, SavedSession},
+    store::{self, NewThread, SavedSession, StoredThread},
     worker::Intent,
     worktree::{self, Placement},
 };
@@ -454,8 +455,8 @@ impl Workspace {
         let reserved = if remove_worktree {
             let path = self
                 .db
-                .read(move |conn| {
-                    let binding = store::binding(conn, thread)?;
+                .orm_read(async move |db| {
+                    let binding = StoredThread::require(db, thread).await?.into_binding()?;
                     binding
                         .checkout
                         .worktree
@@ -469,13 +470,15 @@ impl Workspace {
             let ws = Arc::clone(self);
             let (reservation, idle_driver) = self
                 .db
-                .write(move |conn| {
-                    let binding = store::binding(conn, thread)?;
+                .orm_write(async move |mut db| {
+                    let binding = StoredThread::require(&mut db, thread)
+                        .await?
+                        .into_binding()?;
                     if binding.checkout.worktree.as_deref() != Some(path_for_write.as_str()) {
                         return Err(threads::Rejection::Moved.into());
                     }
-                    runs::idle(conn, thread)?;
-                    Self::require_unused(conn, &path_for_write, Some(thread))?;
+                    runs::require_idle(&mut db, thread).await?;
+                    Self::require_unused(&mut db, &path_for_write, Some(thread)).await?;
                     let reservation = ws.reserve(Path::new(&path_for_write))?;
                     let driver = ws.workers.remove(thread);
                     Ok((reservation, driver))
@@ -496,28 +499,24 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (driver, binding) = self
             .db
-            .write(move |conn| {
-                let tx = sql::immediate(conn)?;
-                let binding = store::binding(&tx, thread)?;
+            .orm_write(async move |mut db| {
+                let mut tx = sql::orm_immediate(&mut db).await?;
+                let record = StoredThread::require(&mut tx, thread).await?;
+                let binding = record.into_binding()?;
                 if let Some((path, token)) = release {
                     if binding.checkout.worktree.as_deref() != Some(path.as_str()) {
                         return Err(threads::Rejection::Moved.into());
                     }
-                    runs::idle(&tx, thread)?;
-                    Self::require_unused(&tx, &path, Some(thread))?;
-                    exec(
-                        &tx,
-                        "INSERT INTO worktree_releases (path, token) VALUES (?1, ?2)
-                         ON CONFLICT (path) DO UPDATE SET token = excluded.token",
-                        [path.into(), token.into()],
-                    )?;
+                    runs::require_idle(&mut tx, thread).await?;
+                    Self::require_unused(&mut tx, &path, Some(thread)).await?;
+                    StoredWorktreeRelease::upsert_by_path(path)
+                        .token(token)
+                        .exec(&mut tx)
+                        .await?;
                 }
-                tasks::store::release(&tx, thread)?;
-                let count = exec(&tx, "DELETE FROM threads WHERE id = ?1", [thread.into()])?;
-                if count == 0 {
-                    return Err(Error::NoThread(thread));
-                }
-                tx.commit()?;
+                tasks::store::release(&mut tx, thread).await?;
+                StoredThread::delete_by_id(&mut tx, thread.as_uuid().as_bytes().to_vec()).await?;
+                tx.commit().await?;
                 updates.remove(thread);
                 let driver = workers.remove(thread);
                 Ok((driver, binding))

@@ -632,6 +632,28 @@ pub(super) fn cancel(
     Ok(cancellation.active)
 }
 
+pub(super) async fn require_idle(db: &mut dyn Executor, thread: ThreadId) -> Result<(), Error> {
+    let fields = StoredRun::fields();
+    let status = StoredRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(
+                fields
+                    .status()
+                    .in_list([StoredRunStatus::Queued, StoredRunStatus::Running]),
+            ),
+    )
+    .select(fields.status())
+    .first()
+    .exec(db)
+    .await?;
+    if status.is_some() {
+        return Err(decisions::Busy.into());
+    }
+    Ok(())
+}
+
 pub(super) fn idle(db: &Conn, thread: ThreadId) -> Result<(), Error> {
     let queued = queued(db, thread)?;
     Ok(decisions::idle(queued, active(db, thread)?)?)

@@ -11,7 +11,7 @@ use viz_protocol::{MoveThread, Moved, ThreadId, Worktree, WorktreeList, Worktree
 
 use super::{
     Workspace, runs,
-    sql::{Conn, exec, row, rows},
+    sql::{exec, row, rows},
     store::{self, Handoff},
     worktree::{self, Placement},
 };
@@ -146,21 +146,34 @@ impl Workspace {
     }
 
     /// Checks that no thread other than `except` runs in `path`.
-    pub(super) fn require_unused(
-        db: &Conn,
+    /// Uses a binary range for descendants whose paths begin with `path/`.
+    pub(super) async fn require_unused(
+        db: &mut dyn toasty::Executor,
         path: &str,
         except: Option<ThreadId>,
     ) -> Result<(), Error> {
-        let user = row(
-            db,
-            "SELECT id FROM threads
-             WHERE id IS NOT ?2 AND (
-                 worktree = ?1 OR cwd = ?1 OR substr(cwd, 1, length(?1) + 1) = ?1 || '/'
-             ) LIMIT 1",
-            [path.into(), except.into()],
-        )?
-        .map(|row| row.id(0))
-        .transpose()?;
+        let fields = store::StoredThread::fields();
+        let mut query = store::StoredThread::filter(
+            fields
+                .worktree()
+                .eq(Some(path.to_owned()))
+                .or(fields.cwd().eq(path))
+                .or(fields
+                    .cwd()
+                    .ge(format!("{path}/"))
+                    .and(fields.cwd().lt(format!("{path}0")))),
+        );
+        if let Some(except) = except {
+            query = query.filter(fields.id().ne(except.as_uuid().as_bytes().to_vec()));
+        }
+        let user = query
+            .select(fields.id())
+            .first()
+            .exec(db)
+            .await?
+            .map(|id| uuid::Uuid::from_slice(&id).map(ThreadId::from_uuid))
+            .transpose()
+            .map_err(Error::corrupt)?;
         Ok(placement::removable(path, true, user)?)
     }
 
@@ -180,8 +193,8 @@ impl Workspace {
                 let ws = Arc::clone(&workspace);
                 let reservation = workspace
                     .db
-                    .write(move |conn| {
-                        Self::require_unused(conn, &path_for_write, None)?;
+                    .orm_write(async move |mut db| {
+                        Self::require_unused(&mut db, &path_for_write, None).await?;
                         ws.reserve(Path::new(&path_for_write))
                     })
                     .await?;
