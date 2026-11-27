@@ -167,11 +167,11 @@ pub(in crate::workspace) enum AutomaticSettlement {
 pub(in crate::workspace) struct StoredThread {
     #[key]
     id: Vec<u8>,
-    title: String,
+    pub(in crate::workspace) title: String,
     user_title: bool,
     harness: String,
     cwd: String,
-    project: Option<String>,
+    pub(in crate::workspace) project: Option<String>,
     worktree: Option<String>,
     parent: Option<Vec<u8>>,
     parent_environment: Option<String>,

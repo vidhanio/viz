@@ -12,12 +12,16 @@ use super::{BUSY_TIMEOUT, READ_POOL_SIZE, open_connection};
 use crate::{
     tasks::store::{StoppedTaskRun, StoredFollowUp, StoredTask},
     workspace::{
+        admission::{StoredTaskReceipt, StoredTaskRetraction},
         attachments::{StoredBlob, StoredThreadAttachment},
         drafts::StoredDraft,
+        fork::StoredFork,
         harnesses::StoredHarnessStatus,
+        reconcile::StoredWorktreeRelease,
         runs::StoredRun,
         sessions::StoredCatalog,
         store::{StoredEntry, StoredProject, StoredProjectAccess, StoredRequest, StoredThread},
+        thread::StoredLaunch,
     },
 };
 
@@ -81,7 +85,12 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredRequest,
             StoredProjectAccess,
             StoredHarnessStatus,
-            StoredCatalog
+            StoredCatalog,
+            StoredTaskReceipt,
+            StoredTaskRetraction,
+            StoredLaunch,
+            StoredFork,
+            StoredWorktreeRelease
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)

@@ -26,15 +26,24 @@ use std::{
 };
 
 use anyhow::Context as _;
+use toasty::Model;
 use tokio::sync::{RwLock, RwLockReadGuard};
 use viz_fs::{FsError, Root};
 
 use super::{
     Workspace, blobs,
-    sql::{Database, exec, immediate, row, rows},
+    sql::{Database, exec, immediate, rows},
     worktree,
 };
 use crate::error::Error;
+
+#[derive(Debug, Model)]
+#[table = "worktree_releases"]
+pub(super) struct StoredWorktreeRelease {
+    #[key]
+    path: String,
+    token: String,
+}
 
 const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
 
@@ -297,10 +306,11 @@ impl Workspace {
     pub(super) async fn release_worktrees(&self) -> Result<(), Error> {
         let paths = self
             .db
-            .read(|conn| {
-                rows(conn, "SELECT path FROM worktree_releases", [])?
-                    .map(|mut row| row.str(0))
-                    .collect::<Result<Vec<_>, _>>()
+            .orm_read(async |db| {
+                Ok(StoredWorktreeRelease::all()
+                    .select(StoredWorktreeRelease::fields().path())
+                    .exec(db)
+                    .await?)
             })
             .await?;
         for path in paths {
@@ -345,19 +355,15 @@ impl Workspace {
     /// Removes an explicitly released worktree while the caller holds its
     /// exclusive reservation. An already absent checkout completes the intent.
     pub(super) async fn remove_released_worktree(&self, path: &str) -> Result<(), Error> {
+        let path_for_read = path.to_owned();
         let token = self
             .db
-            .read({
-                let path = path.to_owned();
-                move |conn| {
-                    row(
-                        conn,
-                        "SELECT token FROM worktree_releases WHERE path = ?1",
-                        [path.into()],
-                    )?
-                    .map(|mut row| row.str(0))
-                    .transpose()
-                }
+            .orm_read(async move |db| {
+                Ok(StoredWorktreeRelease::filter_by_path(path_for_read)
+                    .select(StoredWorktreeRelease::fields().token())
+                    .first()
+                    .exec(db)
+                    .await?)
             })
             .await?;
         let Some(token) = token else {
@@ -366,12 +372,8 @@ impl Workspace {
         worktree::remove_released(&self.worktrees, path, &token).await?;
         let path = path.to_owned();
         self.db
-            .write(move |conn| {
-                exec(
-                    conn,
-                    "DELETE FROM worktree_releases WHERE path = ?1",
-                    [path.into()],
-                )?;
+            .orm_write(async move |mut db| {
+                StoredWorktreeRelease::delete_by_path(&mut db, path).await?;
                 Ok(())
             })
             .await

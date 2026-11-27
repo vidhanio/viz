@@ -2,12 +2,13 @@
 
 use std::{path::Path, sync::Arc};
 
-use viz_protocol::{ForkPoint, ForkThread, Forked};
+use toasty::{Executor, Json, Model};
+use viz_protocol::{ForkPoint, ForkThread, Forked, Prompt, ThreadId};
 
 use super::{
     Workspace,
     sql::{self, Conn, exec, row},
-    store::{self, Handoff, NewThread, SavedSession},
+    store::{self, Handoff, NewThread, SavedSession, StoredThread},
     worktree::{self, Placement},
 };
 use crate::{
@@ -18,6 +19,40 @@ use crate::{
         threads::{self, Title},
     },
 };
+
+#[derive(Debug, Model)]
+#[table = "fork_requests"]
+pub(super) struct StoredFork {
+    #[key]
+    request_id: String,
+    thread: Vec<u8>,
+    #[column(type = text)]
+    prompt: Option<Json<Prompt>>,
+}
+
+impl StoredFork {
+    async fn read(
+        db: &mut dyn Executor,
+        request_id: Option<&str>,
+    ) -> Result<Option<Forked>, Error> {
+        let Some(request_id) = request_id else {
+            return Ok(None);
+        };
+        Self::filter_by_request_id(request_id)
+            .first()
+            .exec(db)
+            .await?
+            .map(|row| {
+                Ok(Forked {
+                    thread: ThreadId::from_uuid(
+                        uuid::Uuid::from_slice(&row.thread).map_err(Error::corrupt)?,
+                    ),
+                    prompt: row.prompt.map(|prompt| prompt.0),
+                })
+            })
+            .transpose()
+    }
+}
 
 impl Workspace {
     /// A worktree is created before the fork is recorded, and removed again if
@@ -32,18 +67,20 @@ impl Workspace {
         let request_id = args.request_id.clone();
         let precheck = self
             .db
-            .read_snapshot(move |tx| {
-                if let Some(found) = by_request(
+            .orm_snapshot(async move |tx| {
+                if let Some(found) = StoredFork::read(
                     tx,
                     request_id
                         .as_ref()
                         .map(viz_protocol::IdempotencyKey::as_str),
-                )? {
+                )
+                .await?
+                {
                     return Ok(Err(found));
                 }
-                let binding = store::binding(tx, source_thread)?;
-                let (metadata, _) = store::metadata(tx, source_thread)?;
-                Ok(Ok((binding, metadata.title().to_owned())))
+                let record = StoredThread::require(tx, source_thread).await?;
+                let title = record.title.clone();
+                Ok(Ok((record.into_binding()?, title)))
             })
             .await?;
         let (binding, title) = match precheck {
@@ -91,22 +128,22 @@ impl Workspace {
             let custom_title = args.title.clone();
             let precheck = self
                 .db
-                .read_snapshot(move |tx| {
-                    if let Some(found) = by_request(
+                .orm_snapshot(async move |tx| {
+                    if let Some(found) = StoredFork::read(
                         tx,
                         request_id
                             .as_ref()
                             .map(viz_protocol::IdempotencyKey::as_str),
-                    )? {
+                    )
+                    .await?
+                    {
                         return Ok(Err(found));
                     }
-                    let binding = store::binding(tx, source_thread)?;
-                    let title = if binding.project.is_none() {
-                        let (metadata, _) = store::metadata(tx, source_thread)?;
-                        Some(custom_title.unwrap_or_else(|| metadata.title().to_owned()))
-                    } else {
-                        None
-                    };
+                    let record = StoredThread::require(tx, source_thread).await?;
+                    let title = record
+                        .project
+                        .is_none()
+                        .then(|| custom_title.unwrap_or(record.title));
                     Ok(Ok(title))
                 })
                 .await?;

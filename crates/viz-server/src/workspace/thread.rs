@@ -3,6 +3,7 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
+use toasty::{Executor, Model};
 use viz_protocol::{
     LaunchThread, Launched, RunId, SendInput, SendMode, Sent, ThreadId, ThreadUpdated,
     UpdateThread, Withdrawal,
@@ -29,6 +30,45 @@ use crate::{
         titles,
     },
 };
+
+#[derive(Debug, Model)]
+#[table = "launch_requests"]
+pub(super) struct StoredLaunch {
+    #[key]
+    request_id: String,
+    thread: Vec<u8>,
+    run: Option<Vec<u8>>,
+}
+
+impl StoredLaunch {
+    async fn read(
+        db: &mut dyn Executor,
+        request_id: Option<&str>,
+    ) -> Result<Option<Launched>, Error> {
+        let Some(request_id) = request_id else {
+            return Ok(None);
+        };
+        Self::filter_by_request_id(request_id)
+            .first()
+            .exec(db)
+            .await?
+            .map(|row| {
+                Ok(Launched {
+                    thread: ThreadId::from_uuid(
+                        uuid::Uuid::from_slice(&row.thread).map_err(Error::corrupt)?,
+                    ),
+                    run: row
+                        .run
+                        .as_deref()
+                        .map(uuid::Uuid::from_slice)
+                        .transpose()
+                        .map_err(Error::corrupt)?
+                        .map(RunId::from_uuid),
+                })
+            })
+            .transpose()
+    }
+}
 
 /// The hidden instruction a resumed run sends the agent.
 const RESUME_PROMPT: &str = "Continue from where you left off.";
@@ -70,16 +110,18 @@ impl Workspace {
         let project_for_read = project.clone();
         if let Some(found) = self
             .db
-            .read_snapshot(move |tx| {
-                if let Some(found) = launched(
+            .orm_snapshot(async move |tx| {
+                if let Some(found) = StoredLaunch::read(
                     tx,
                     request_id
                         .as_ref()
                         .map(viz_protocol::IdempotencyKey::as_str),
-                )? {
+                )
+                .await?
+                {
                     return Ok(Some(found));
                 }
-                store::require_project(tx, &project_for_read)?;
+                store::StoredProject::require(tx, &project_for_read).await?;
                 Ok(None)
             })
             .await?

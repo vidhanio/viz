@@ -3,8 +3,9 @@
 
 use std::{path::Path, sync::Arc};
 
+use toasty::{Executor, Model};
 use viz_protocol::{
-    TaskId, ThreadId,
+    RunId, TaskId, ThreadId,
     peer::{ReceiveTask, Received, RetractTask},
 };
 
@@ -12,7 +13,7 @@ use super::{
     Workspace, attachments,
     runs::{self, NewRun},
     sql::{self, Conn, exec, row},
-    store::{self, Binding, NewThread, SavedSession},
+    store::{self, Binding, NewThread, SavedSession, StoredThread},
     worktree::{self, Placement},
 };
 use crate::{
@@ -24,6 +25,48 @@ use crate::{
         titles,
     },
 };
+
+#[derive(Debug, Model)]
+#[table = "task_receipts"]
+#[key(environment, task)]
+pub(super) struct StoredTaskReceipt {
+    environment: String,
+    task: Vec<u8>,
+    thread: Vec<u8>,
+    run: Vec<u8>,
+}
+
+#[derive(Debug, Model)]
+#[table = "task_retractions"]
+#[key(environment, task)]
+pub(super) struct StoredTaskRetraction {
+    environment: String,
+    task: Vec<u8>,
+}
+
+impl StoredTaskReceipt {
+    async fn read(
+        db: &mut dyn Executor,
+        environment: &str,
+        task: TaskId,
+    ) -> Result<Option<Received>, Error> {
+        Self::filter_by_environment_and_task(environment, task.as_uuid().as_bytes().to_vec())
+            .first()
+            .exec(db)
+            .await?
+            .map(|receipt| {
+                Ok(Received {
+                    thread: ThreadId::from_uuid(
+                        uuid::Uuid::from_slice(&receipt.thread).map_err(Error::corrupt)?,
+                    ),
+                    run: RunId::from_uuid(
+                        uuid::Uuid::from_slice(&receipt.run).map_err(Error::corrupt)?,
+                    ),
+                })
+            })
+            .transpose()
+    }
+}
 
 impl Workspace {
     /// Resolve a worktree target before taking the write transaction, in a
@@ -44,12 +87,12 @@ impl Workspace {
         let local_env = self.environment.clone();
         let precheck = self
             .db
-            .read_snapshot(move |tx| {
-                if let Some(found) = receipt(tx, (&origin_env, &task_id))? {
+            .orm_snapshot(async move |tx| {
+                if let Some(found) = StoredTaskReceipt::read(tx, &origin_env, task_id).await? {
                     return Ok(Err(found));
                 }
                 let binding = if origin_env == local_env {
-                    Some(store::binding(tx, parent_id)?)
+                    Some(StoredThread::require(tx, parent_id).await?.into_binding()?)
                 } else {
                     None
                 };
@@ -103,12 +146,12 @@ impl Workspace {
             let local_env = self.environment.clone();
             let precheck = self
                 .db
-                .read_snapshot(move |tx| {
-                    if let Some(found) = receipt(tx, (&origin_env, &task_id))? {
+                .orm_snapshot(async move |tx| {
+                    if let Some(found) = StoredTaskReceipt::read(tx, &origin_env, task_id).await? {
                         return Ok(Err(found));
                     }
                     let binding = if origin_env == local_env {
-                        Some(store::binding(tx, parent_id)?)
+                        Some(StoredThread::require(tx, parent_id).await?.into_binding()?)
                     } else {
                         None
                     };
@@ -293,16 +336,31 @@ impl Workspace {
 
     pub(crate) async fn retract(&self, args: RetractTask) -> Result<Option<Received>, Error> {
         self.db
-            .write_tx(move |tx| {
-                if let Some(found) = receipt(tx, (&args.origin_environment, &args.task))? {
-                    return Ok(Some(found));
-                }
-                exec(
-                    tx,
-                    "INSERT INTO task_retractions (environment, task) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-                    [args.origin_environment.into(), args.task.into()],
-                )?;
-                Ok(None)
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    if let Some(found) =
+                        StoredTaskReceipt::read(tx, &args.origin_environment, args.task).await?
+                    {
+                        return Ok(Some(found));
+                    }
+                    let key = args.task.as_uuid().as_bytes().to_vec();
+                    if StoredTaskRetraction::filter_by_environment_and_task(
+                        &args.origin_environment,
+                        &key,
+                    )
+                    .count()
+                    .exec(tx)
+                    .await?
+                        == 0
+                    {
+                        StoredTaskRetraction::create()
+                            .environment(args.origin_environment)
+                            .task(key)
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok(None)
+                })
             })
             .await
     }
