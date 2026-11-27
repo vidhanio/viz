@@ -481,19 +481,20 @@ impl Workspace {
         let root = self.turn_root(thread).await?;
         let driver_for_write = Arc::clone(driver);
         let reservations = Arc::clone(&self.reservations);
+        let blobs = self.blobs.clone();
         let (claim, recovered) = self
             .db
-            .write(move |conn| {
+            .orm_write(async move |mut db| {
                 if driver_for_write.lifetime.is_cancelled() {
                     return Ok((None, false));
                 }
                 let occupancy = reservations.occupy(root.as_deref());
-                let tx = sql::immediate(conn)?;
+                let mut tx = sql::orm_immediate(&mut db).await?;
                 let found = match &occupancy {
-                    Some(_) => runs::claim(&tx, thread)?,
+                    Some(_) => runs::claim(&mut tx, &blobs, thread).await?,
                     None => runs::Found::default(),
                 };
-                tx.commit()?;
+                tx.commit().await?;
                 let claim = found.claimed.zip(occupancy).map(|(claim, occupancy)| {
                     let turn = driver_for_write.begin(claim.id);
                     (claim, turn, occupancy)

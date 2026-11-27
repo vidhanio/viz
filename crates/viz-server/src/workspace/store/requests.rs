@@ -7,7 +7,7 @@ use viz_protocol::{
 };
 
 use super::{
-    super::sql::{Conn, Row, exec, row, rows},
+    super::sql::{Conn, row},
     from_json, json, now,
     threads::StoredThread,
 };
@@ -132,19 +132,6 @@ pub(in crate::workspace) async fn read_chosen_access(
     Ok((chosen.map(|mode| mode.0), project))
 }
 
-const COLUMNS: &str = "id, thread, run, created_at, body, state";
-
-fn decode(mut row: Row) -> Result<RunRequest, Error> {
-    Ok(RunRequest {
-        id: row.id(0)?,
-        thread: row.id(1)?,
-        run: row.id(2)?,
-        created_at: row.i64(3)?,
-        body: from_json(&row.str(4)?)?,
-        state: from_json(&row.str(5)?)?,
-    })
-}
-
 /// Records a request that waits for an answer.
 pub(in crate::workspace) fn insert_request(
     db: &Conn,
@@ -177,15 +164,6 @@ pub(in crate::workspace) fn insert_request(
     })
 }
 
-pub(in crate::workspace) fn save_request(db: &Conn, request: &RunRequest) -> Result<(), Error> {
-    exec(
-        db,
-        "UPDATE run_requests SET state = ?2 WHERE id = ?1",
-        [request.id.into(), json(&request.state)?.into()],
-    )?;
-    Ok(())
-}
-
 pub(in crate::workspace) async fn withdraw_pending(
     db: &mut dyn Executor,
     run: Option<RunId>,
@@ -209,41 +187,6 @@ pub(in crate::workspace) async fn withdraw_pending(
         ) {
             request.state = state;
             StoredRequest::save_state(db, &request).await?;
-            if !threads.contains(&request.thread) {
-                threads.push(request.thread);
-            }
-        }
-    }
-    Ok(threads)
-}
-
-/// Withdraws the waiting requests of one run, or of every run, and returns
-/// the threads they belonged to.
-pub(in crate::workspace) fn withdraw_requests(
-    db: &Conn,
-    run: Option<RunId>,
-    reason: Withdrawal,
-) -> Result<Vec<ThreadId>, Error> {
-    let pending = rows(
-        db,
-        &format!("SELECT {COLUMNS} FROM run_requests WHERE pending AND (?1 IS NULL OR run = ?1)"),
-        [run.into()],
-    )?
-    .map(decode)
-    .collect::<Result<Vec<_>, Error>>()?;
-    let at = now();
-    let mut threads = Vec::new();
-    for mut request in pending {
-        let asker = requests::Asker { parent: None };
-        if let Ok(state) = requests::decide(
-            &request.state,
-            &request.body,
-            asker,
-            Command::Withdraw(reason),
-            at,
-        ) {
-            request.state = state;
-            save_request(db, &request)?;
             if !threads.contains(&request.thread) {
                 threads.push(request.thread);
             }

@@ -54,7 +54,7 @@ use self::{
     reconcile::ResourceLeases,
     requests::Requests,
     runs::NewRun,
-    sql::{Conn, Database, rows},
+    sql::{Conn, Database},
     worker::Workers,
 };
 use crate::{
@@ -147,7 +147,11 @@ impl Workspace {
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
         let db = Database::open(dir.join("workspace.sqlite3")).await?;
         reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
-        db.write_tx(|tx| runs::recover(tx)).await?;
+        let recovery_blobs = blobs.clone();
+        db.orm_write_tx(move |tx| {
+            Box::pin(async move { runs::recover(tx, &recovery_blobs).await })
+        })
+        .await?;
         Ok(Arc::new(Self {
             db,
             environment: config.environment.clone(),
@@ -174,17 +178,9 @@ impl Workspace {
 
     pub(crate) async fn resume(self: &Arc<Self>) -> Result<(), Error> {
         self.release_worktrees().await?;
-        let queued: Vec<ThreadId> = self
+        let queued = self
             .db
-            .read(|conn| {
-                rows(
-                    conn,
-                    "SELECT DISTINCT thread FROM runs WHERE status = 'queued'",
-                    [],
-                )?
-                .map(|row| row.id(0))
-                .collect()
-            })
+            .orm_read(async |db| runs::queued_threads(db).await)
             .await?;
         for thread in queued {
             self.kick(thread, false);

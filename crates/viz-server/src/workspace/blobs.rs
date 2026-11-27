@@ -21,7 +21,7 @@ use crate::error::Error;
 /// On-disk content-addressed blob directory backed by [`ResourceLeases`] so
 /// background garbage collection never unlinks a blob before its SQLite
 /// reference commits.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct BlobStore {
     root: PathBuf,
     leases: Arc<ResourceLeases>,

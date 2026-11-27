@@ -6,7 +6,8 @@ use toasty::{Embed, Executor, Json, Model};
 use viz_protocol::{Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
 
 use super::{
-    sql::{Conn, Row, exec, row, rows},
+    blobs::BlobStore,
+    sql::{Conn, row},
     store::{self, StoredThread},
 };
 use crate::{
@@ -47,6 +48,19 @@ impl From<StoredRunStatus> for RunStatus {
             StoredRunStatus::Failed => Self::Failed,
             StoredRunStatus::Cancelled => Self::Cancelled,
             StoredRunStatus::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+impl From<RunStatus> for StoredRunStatus {
+    fn from(status: RunStatus) -> Self {
+        match status {
+            RunStatus::Queued => Self::Queued,
+            RunStatus::Running => Self::Running,
+            RunStatus::Completed => Self::Completed,
+            RunStatus::Failed => Self::Failed,
+            RunStatus::Cancelled => Self::Cancelled,
+            RunStatus::Interrupted => Self::Interrupted,
         }
     }
 }
@@ -105,7 +119,7 @@ pub(super) async fn read_queue(
     let last = if working || setup_failed {
         None
     } else {
-        runs.filter(fields.end_entry().ne(None::<Vec<u8>>))
+        runs.filter(fields.end_entry().is_some())
             .order_by(fields.end_entry().desc())
             .select(fields.status())
             .first()
@@ -277,16 +291,6 @@ pub(super) async fn by_request(
     .transpose()
 }
 
-pub(crate) fn run_from(db: &Conn, thread: ThreadId, run: RunId) -> Result<Option<Run>, Error> {
-    row(
-        db,
-        "SELECT id, status, answer, error, kind, usage FROM runs WHERE thread = ?1 AND id = ?2",
-        [thread.into(), run.into()],
-    )?
-    .map(|row| decode_run(thread, row))
-    .transpose()
-}
-
 pub(crate) async fn by_ids(
     db: &mut dyn Executor,
     thread: ThreadId,
@@ -359,27 +363,6 @@ pub(super) fn active(db: &Conn, thread: ThreadId) -> Result<Option<RunId>, Error
     .transpose()
 }
 
-fn decode_run(thread: ThreadId, mut row: Row) -> Result<Run, Error> {
-    let id = row.id(0)?;
-    let status = decode_status(&row.str(1)?)?;
-    let state = run_state(status, row.opt_str(2)?, row.opt_str(3)?);
-    Ok(Run {
-        id,
-        thread,
-        kind: if row.str(4)? == "unprompted" {
-            RunKind::Unprompted
-        } else {
-            RunKind::Prompt
-        },
-        state,
-        usage: row
-            .opt_str(5)?
-            .as_deref()
-            .map(store::from_json)
-            .transpose()?,
-    })
-}
-
 fn run_state(status: RunStatus, answer: Option<String>, error: Option<String>) -> RunState {
     match status {
         RunStatus::Queued => RunState::Queued,
@@ -391,26 +374,19 @@ fn run_state(status: RunStatus, answer: Option<String>, error: Option<String>) -
     }
 }
 
-pub(super) fn status(db: &Conn, thread: ThreadId, run: RunId) -> Result<Option<RunStatus>, Error> {
-    row(
-        db,
-        "SELECT status FROM runs WHERE thread = ?1 AND id = ?2",
-        [thread.into(), run.into()],
-    )?
-    .map(|mut row| decode_status(&row.str(0)?))
-    .transpose()
-}
-
-/// The name stored in `runs.status`.
-const fn status_name(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Queued => "queued",
-        RunStatus::Running => "running",
-        RunStatus::Completed => "completed",
-        RunStatus::Failed => "failed",
-        RunStatus::Cancelled => "cancelled",
-        RunStatus::Interrupted => "interrupted",
-    }
+pub(super) async fn status(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<Option<RunStatus>, Error> {
+    let fields = StoredRun::fields();
+    Ok(StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
+        .filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()))
+        .select(fields.status())
+        .first()
+        .exec(db)
+        .await?
+        .map(Into::into))
 }
 
 pub(super) fn decode_status(value: &str) -> Result<RunStatus, Error> {
@@ -445,144 +421,218 @@ pub(super) struct Found {
 
 /// Commit the claim and corresponding prompt together before starting any
 /// external operation.
-pub(super) fn claim(db: &Conn, thread: ThreadId) -> Result<Found, Error> {
-    let active = active(db, thread)?;
-    let next = row(
-        db,
-        "SELECT id FROM runs WHERE thread = ?1 AND status = 'queued' ORDER BY position, id LIMIT 1",
-        [thread.into()],
-    )?
-    .map(|row| row.id(0))
+pub(super) async fn claim(
+    db: &mut dyn Executor,
+    blobs: &BlobStore,
+    thread: ThreadId,
+) -> Result<Found, Error> {
+    let active = active_run_from(db, thread).await?;
+    let fields = StoredRun::fields();
+    let next = StoredRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(fields.status().eq(StoredRunStatus::Queued)),
+    )
+    .order_by((fields.position().asc(), fields.id().asc()))
+    .select(fields.id())
+    .first()
+    .exec(db)
+    .await?
+    .map(|id| run_id(&id))
     .transpose()?;
     let (id, recovered) = match decisions::claim(active, next) {
         Claim::Nothing => (None, false),
         Claim::Start(id) => (Some(id), false),
         Claim::Orphan(run) => {
-            settle(db, thread, run, Settlement::orphaned(), false)?;
+            settle(db, blobs, thread, run, Settlement::orphaned(), false).await?;
             (next, true)
         }
     };
-    let claimed = match id {
-        Some(id) => Some(start(db, thread, id)?),
-        None => None,
+    let claimed = if let Some(id) = id {
+        Some(start(db, blobs, thread, id).await?)
+    } else {
+        None
     };
     Ok(Found { claimed, recovered })
 }
 
-fn start(db: &Conn, thread: ThreadId, id: RunId) -> Result<Claimed, Error> {
-    let mut row = row(
-        db,
-        "UPDATE runs SET status = 'running' WHERE id = ?1
-        RETURNING prompt, prompt_entry",
-        [id.into()],
-    )?
-    .expect("claimed run exists under the write transaction");
-    let prompt: Prompt = store::from_json(&row.str(0)?)?;
-    let entry = if let Some(entry) = row.opt_id(1)? {
-        entry
+fn run_id(id: &[u8]) -> Result<RunId, Error> {
+    uuid::Uuid::from_slice(id)
+        .map(RunId::from_uuid)
+        .map_err(Error::corrupt)
+}
+
+fn entry_id(id: &[u8]) -> Result<EntryId, Error> {
+    uuid::Uuid::from_slice(id)
+        .map(EntryId::from_uuid)
+        .map_err(Error::corrupt)
+}
+
+async fn start(
+    db: &mut dyn Executor,
+    blobs: &BlobStore,
+    thread: ThreadId,
+    id: RunId,
+) -> Result<Claimed, Error> {
+    let mut run = StoredRun::filter_by_id(id.as_uuid().as_bytes().to_vec())
+        .first()
+        .exec(db)
+        .await?
+        .ok_or(Error::NoRun { thread, run: id })?;
+    let prompt = run.prompt.0.clone();
+    let entry = if let Some(entry) = run.prompt_entry.as_deref() {
+        entry_id(entry)?
     } else {
-        let entry = store::append(
+        store::append_entry(
             db,
+            blobs,
             thread,
             &NewEntry::Prompt {
                 prompt: prompt.clone(),
             },
-        )?;
-        exec(
-            db,
-            "UPDATE runs SET prompt_entry = ?2 WHERE id = ?1",
-            [id.into(), entry.into()],
-        )?;
-        entry
+        )
+        .await?
     };
+    run.update()
+        .status(StoredRunStatus::Running)
+        .prompt_entry(Some(entry.as_uuid().as_bytes().to_vec()))
+        .exec(db)
+        .await?;
     Ok(Claimed { id, entry, prompt })
 }
 
-/// Starts an unprompted run: the agent sent transcript content with no turn
-/// open. It is created `running`, with a `continued` entry in place of a
-/// prompt, and returns the run and that entry. Its caller holds the worker's
-/// slot, so the `runs_active` index cannot conflict.
-pub(super) fn begin_unprompted(db: &Conn, thread: ThreadId) -> Result<(RunId, EntryId), Error> {
-    let entry = store::append(db, thread, &NewEntry::Continued)?;
-    let run = row(
-        db,
-        "INSERT INTO runs (id, thread, kind, status, position, prompt_entry, prompt)
-        VALUES (?4, ?1, 'unprompted', 'running', 0, ?2, ?3) RETURNING id",
-        [
-            thread.into(),
-            entry.into(),
-            store::json(&Prompt::default())?.into(),
-            RunId::new().into(),
-        ],
-    )?
-    .expect("run INSERT RETURNING yielded one row")
-    .id(0)?;
-    store::touch(db, thread, lifecycle::on_agent_activity)?;
+/// Opens a continuation run and its synthetic entry atomically.
+pub(super) async fn begin_unprompted(
+    db: &mut dyn Executor,
+    blobs: &BlobStore,
+    thread: ThreadId,
+) -> Result<(RunId, EntryId), Error> {
+    let entry = store::append_entry(db, blobs, thread, &NewEntry::Continued).await?;
+    let run = RunId::new();
+    StoredRun::create()
+        .id(run.as_uuid().as_bytes().to_vec())
+        .thread(thread.as_uuid().as_bytes().to_vec())
+        .kind(StoredRunKind::Unprompted)
+        .status(StoredRunStatus::Running)
+        .position(0)
+        .prompt(Json(Prompt::default()))
+        .prompt_entry(Some(entry.as_uuid().as_bytes().to_vec()))
+        .exec(db)
+        .await?;
+    StoredThread::require(db, thread)
+        .await?
+        .touch(db, lifecycle::on_agent_activity)
+        .await?;
     Ok((run, entry))
 }
 
-/// Whether inputs are waiting on the thread.
-pub(super) fn queued(db: &Conn, thread: ThreadId) -> Result<bool, Error> {
-    Ok(row(
-        db,
-        "SELECT 1 FROM runs WHERE thread = ?1 AND status = 'queued' LIMIT 1",
-        [thread.into()],
-    )?
+pub(super) async fn has_queue(db: &mut dyn Executor, thread: ThreadId) -> Result<bool, Error> {
+    let fields = StoredRun::fields();
+    Ok(StoredRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(fields.status().eq(StoredRunStatus::Queued)),
+    )
+    .select(fields.id())
+    .first()
+    .exec(db)
+    .await?
     .is_some())
 }
 
-pub(super) fn settle(
-    db: &Conn,
+pub(super) async fn settle(
+    db: &mut dyn Executor,
+    blobs: &BlobStore,
     thread: ThreadId,
     run: RunId,
     settlement: Settlement,
     watched: bool,
 ) -> Result<(), Error> {
-    let ended = settlement.status.into();
-    let status = status_name(ended);
+    let ended: RunStatus = settlement.status.into();
     let data = NewEntry::Run(settlement.end);
-    let entry = store::append(db, thread, &data)?;
+    let entry = store::append_entry(db, blobs, thread, &data).await?;
     let NewEntry::Run(end) = data else {
         unreachable!()
     };
-    exec(
-        db,
-        "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5, usage = ?6 WHERE id = ?1",
-        [
-            run.into(),
-            status.into(),
-            end.answer.into(),
-            end.error.into(),
-            entry.into(),
-            end.usage.as_ref().map(store::json).transpose()?.into(),
-        ],
-    )?;
-    store::withdraw_requests(
+    StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
+        .update()
+        .status(StoredRunStatus::from(ended))
+        .answer(end.answer)
+        .error(end.error)
+        .end_entry(Some(entry.as_uuid().as_bytes().to_vec()))
+        .usage(end.usage.map(Json))
+        .exec(db)
+        .await?;
+    store::withdraw_pending(
         db,
         Some(run),
         crate::workspace::decisions::requests::on_settle(ended),
-    )?;
-    store::touch(db, thread, |current| {
-        lifecycle::on_run_end(current, ended, watched)
-    })?;
-    exec(
-        db,
-        "UPDATE threads SET setup_failed = 0 WHERE id = ?1",
-        [thread.into()],
-    )?;
-    super::follow_ups::record(db, thread, run)
+    )
+    .await?;
+    let mut record = StoredThread::require(db, thread).await?;
+    record
+        .touch(db, |current| lifecycle::on_run_end(current, ended, watched))
+        .await?;
+    record.update().setup_failed(false).exec(db).await?;
+    super::follow_ups::record(db, thread, run).await
 }
 
-pub(super) fn recover(db: &Conn) -> Result<(), Error> {
-    store::withdraw_requests(db, None, viz_protocol::Withdrawal::Restarted)?;
-    for row in rows(
-        db,
-        "SELECT id, thread FROM runs WHERE status = 'running'",
-        [],
-    )? {
-        settle(db, row.id(1)?, row.id(0)?, Settlement::interrupted(), false)?;
+pub(super) async fn mark_failed(
+    db: &mut dyn Executor,
+    run: RunId,
+    message: String,
+) -> Result<(), Error> {
+    let fields = StoredRun::fields();
+    StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
+        .filter(fields.status().eq(StoredRunStatus::Running))
+        .update()
+        .status(StoredRunStatus::Failed)
+        .error(Some(message))
+        .exec(db)
+        .await?;
+    store::withdraw_pending(db, Some(run), viz_protocol::Withdrawal::TurnEnded).await?;
+    Ok(())
+}
+
+pub(super) async fn recover(db: &mut dyn Executor, blobs: &BlobStore) -> Result<(), Error> {
+    store::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
+    let fields = StoredRun::fields();
+    let running = StoredRun::filter(fields.status().eq(StoredRunStatus::Running))
+        .select((fields.id(), fields.thread()))
+        .exec(db)
+        .await?;
+    for (id, thread) in running {
+        let thread = ThreadId::from_uuid(uuid::Uuid::from_slice(&thread).map_err(Error::corrupt)?);
+        settle(
+            db,
+            blobs,
+            thread,
+            run_id(&id)?,
+            Settlement::interrupted(),
+            false,
+        )
+        .await?;
     }
     Ok(())
+}
+
+pub(super) async fn queued_threads(db: &mut dyn Executor) -> Result<HashSet<ThreadId>, Error> {
+    let fields = StoredRun::fields();
+    let seen: HashSet<Vec<u8>> = StoredRun::filter(fields.status().eq(StoredRunStatus::Queued))
+        .select(fields.thread())
+        .exec(db)
+        .await?
+        .into_iter()
+        .collect();
+    seen.into_iter()
+        .map(|id| {
+            uuid::Uuid::from_slice(&id)
+                .map(ThreadId::from_uuid)
+                .map_err(Error::corrupt)
+        })
+        .collect()
 }
 
 async fn queue(db: &mut dyn Executor, thread: ThreadId) -> Result<Vec<RunId>, Error> {
@@ -695,7 +745,12 @@ pub(super) async fn require_idle(db: &mut dyn Executor, thread: ThreadId) -> Res
 }
 
 pub(super) fn idle(db: &Conn, thread: ThreadId) -> Result<(), Error> {
-    let queued = queued(db, thread)?;
+    let queued = row(
+        db,
+        "SELECT 1 FROM runs WHERE thread = ?1 AND status = 'queued' LIMIT 1",
+        [thread.into()],
+    )?
+    .is_some();
     Ok(decisions::idle(queued, active(db, thread)?)?)
 }
 

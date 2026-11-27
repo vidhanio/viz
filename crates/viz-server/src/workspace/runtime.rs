@@ -5,7 +5,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use tokio::time::{Instant, sleep_until};
-use viz_protocol::{ThreadId, Withdrawal};
+use viz_protocol::ThreadId;
 
 use super::{
     Workspace, attachments,
@@ -121,7 +121,7 @@ impl Workspace {
                             }
                             break;
                         }
-                        if idle && self.db.read(move |conn| runs::queued(conn, thread)).await? {
+                        if idle && self.db.orm_read(async move |db| runs::has_queue(db, thread).await).await? {
                             break 'continuation ContinuationEnd::Quiet;
                         }
                         tokio::select! {
@@ -179,17 +179,18 @@ impl Workspace {
         let root = self.turn_root(thread).await?;
         let driver_for_write = Arc::clone(driver);
         let reservations = Arc::clone(&self.reservations);
+        let blobs = self.blobs.clone();
         self.db
-            .write(move |conn| {
+            .orm_write(async move |mut db| {
                 if driver_for_write.lifetime.is_cancelled() {
                     return Ok(None);
                 }
                 let Some(occupancy) = reservations.occupy(root.as_deref()) else {
                     return Ok(None);
                 };
-                let tx = sql::immediate(conn)?;
-                let (run, entry) = runs::begin_unprompted(&tx, thread)?;
-                tx.commit()?;
+                let mut tx = sql::orm_immediate(&mut db).await?;
+                let (run, entry) = runs::begin_unprompted(&mut tx, &blobs, thread).await?;
+                tx.commit().await?;
                 let turn = driver_for_write.begin(run);
                 Ok(Some((turn, entry, occupancy)))
             })
@@ -211,9 +212,10 @@ impl Workspace {
         let steered = turn.steer.clone();
         let requests = Arc::clone(&self.requests);
         let updates = Arc::clone(&self.updates);
+        let blobs = self.blobs.clone();
         self.db
-            .write(move |conn| {
-                if runs::status(conn, thread, run)? != Some(RunStatus::Running) {
+            .orm_write(async move |mut db| {
+                if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
                     requests.release_run(run);
                     let _ = updates.live(thread, None);
                     return Ok(());
@@ -227,9 +229,17 @@ impl Workspace {
                     signals,
                     end.map_err(|error| format!("{:#}", anyhow::Error::new(error))),
                 );
-                let tx = sql::immediate(conn)?;
-                runs::settle(&tx, thread, run, settlement, updates.is_watched(thread))?;
-                tx.commit()?;
+                let mut tx = sql::orm_immediate(&mut db).await?;
+                runs::settle(
+                    &mut tx,
+                    &blobs,
+                    thread,
+                    run,
+                    settlement,
+                    updates.is_watched(thread),
+                )
+                .await?;
+                tx.commit().await?;
                 requests.release_run(run);
                 let _ = updates.live(thread, None);
                 Ok(())
@@ -248,37 +258,33 @@ impl Workspace {
         self.requests.release_run(run);
         let message = format!("settling the run failed: {error}");
         let updates = Arc::clone(&self.updates);
+        let blobs = self.blobs.clone();
         let failed = self
             .db
-            .write(move |conn| {
-                let settled = (|| -> Result<(), Error> {
-                    if runs::status(conn, thread, run)? != Some(RunStatus::Running) {
-                        return Ok(());
+            .orm_write(async move |mut db| {
+                let settled = async {
+                    if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
+                        return Ok::<_, Error>(());
                     }
-                    let tx = sql::immediate(conn)?;
+                    let mut tx = sql::orm_immediate(&mut db).await?;
                     runs::settle(
-                        &tx,
+                        &mut tx,
+                        &blobs,
                         thread,
                         run,
                         Settlement::orphaned(),
                         updates.is_watched(thread),
-                    )?;
-                    tx.commit()?;
+                    )
+                    .await?;
+                    tx.commit().await?;
                     Ok(())
-                })();
+                }
+                .await;
                 let outcome = match settled {
                     Ok(()) => Ok(()),
                     Err(settling) => {
                         tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
-                        match exec(
-                            conn,
-                            "UPDATE runs SET status = 'failed', error = ?2 WHERE id = ?1 AND status = 'running'",
-                            [run.into(), message.into()],
-                        ) {
-                            Ok(_) => store::withdraw_requests(conn, Some(run), Withdrawal::TurnEnded)
-                                .map(drop),
-                            Err(error) => Err(error),
-                        }
+                        runs::mark_failed(&mut db, run, message).await
                     }
                 };
                 let _ = updates.live(thread, None);

@@ -1,79 +1,120 @@
 //! Record a continuation's outbox rows in the same transaction as its run end.
 //! The receiver deduplicates each wake by the continuation's run ID.
 
-use viz_protocol::{RunId, RunKind, ThreadId};
+use std::collections::{HashMap, HashSet};
+
+use toasty::Executor;
+use viz_protocol::{RunId, RunKind, TaskId, ThreadId};
 
 use super::{
-    runs,
-    sql::{Conn, exec, row, rows},
+    admission::StoredTaskReceipt,
+    runs::{self, StoredRun, StoredRunKind},
 };
 use crate::{
     error::Error,
+    tasks::store::{StoppedTaskRun, StoredFollowUp, StoredTask, StoredWake},
     workspace::decisions::tasks::{self, Receipt, WakeEdge},
 };
 
-pub(super) fn record(db: &Conn, thread: ThreadId, run: RunId) -> Result<(), Error> {
-    let Some(continuation) = runs::run_from(db, thread, run)? else {
+pub(super) async fn record(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<(), Error> {
+    let Some(continuation) = runs::read_run(db, thread, Some(run)).await? else {
         return Ok(());
     };
     if continuation.kind != RunKind::Unprompted {
         return Ok(());
     }
-    let preceding = row(
-        db,
-        "SELECT p.id, p.status FROM runs u JOIN runs p ON p.thread = u.thread
-         WHERE u.id = ?1 AND p.kind = 'prompt' AND p.end_entry < u.prompt_entry
-         ORDER BY p.end_entry DESC LIMIT 1",
-        [run.into()],
-    )?
-    .map(|mut row| Ok::<_, Error>((row.id(0)?, runs::decode_status(&row.str(1)?)?)))
-    .transpose()?;
-    let edges = rows(
-        db,
-        "SELECT a.parent_run, w.run FROM task_wakes w
-         JOIN agent_tasks a ON a.id = w.task AND a.parent = w.thread
-         WHERE w.thread = ?1 AND w.run IS NOT NULL AND a.parent_run IS NOT NULL",
-        [thread.into()],
-    )?
-    .map(|row| {
-        Ok(WakeEdge {
-            parent: row.id(0)?,
-            wake: row.id(1)?,
+    let key = thread.as_uuid().as_bytes().to_vec();
+    let fields = StoredRun::fields();
+    let start = StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
+        .select(fields.prompt_entry())
+        .first()
+        .exec(db)
+        .await?
+        .flatten();
+    let preceding = if let Some(start) = start {
+        StoredRun::filter(
+            fields
+                .thread()
+                .eq(key.clone())
+                .and(fields.kind().eq(StoredRunKind::Prompt))
+                .and(fields.end_entry().lt(Some(start))),
+        )
+        .order_by(fields.end_entry().desc())
+        .select((fields.id(), fields.status()))
+        .first()
+        .exec(db)
+        .await?
+        .map(|(id, status)| Ok::<_, Error>((run_id(&id)?, status.into())))
+        .transpose()?
+    } else {
+        None
+    };
+    let fields = StoredTask::fields();
+    let parents: HashMap<_, _> = StoredTask::filter(fields.parent().eq(key.clone()))
+        .select((fields.id(), fields.parent_run()))
+        .exec(db)
+        .await?
+        .into_iter()
+        .filter_map(|(id, parent)| parent.map(|parent| (id, parent)))
+        .collect();
+    let fields = StoredWake::fields();
+    let mut edges = Vec::new();
+    for (task, wake) in StoredWake::filter(fields.thread().eq(key.clone()))
+        .select((fields.task(), fields.run()))
+        .exec(db)
+        .await?
+    {
+        if let (Some(parent), Some(wake)) = (parents.get(&task), wake) {
+            edges.push(WakeEdge {
+                parent: run_id(parent)?,
+                wake: run_id(&wake)?,
+            });
+        }
+    }
+    let fields = StoppedTaskRun::fields();
+    let stopped: HashSet<_> = StoppedTaskRun::filter(fields.thread().eq(key.clone()))
+        .select(fields.run())
+        .exec(db)
+        .await?
+        .into_iter()
+        .collect();
+    let fields = StoredTaskReceipt::fields();
+    let receipts = StoredTaskReceipt::filter(fields.thread().eq(key.clone()))
+        .select((fields.environment(), fields.task(), fields.run()))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|(environment, task, run)| {
+            Ok(Receipt {
+                environment,
+                task: TaskId::from_uuid(uuid::Uuid::from_slice(&task).map_err(Error::corrupt)?),
+                run: run_id(&run)?,
+                stopped: stopped.contains(&run),
+            })
         })
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
-    let receipts = rows(
-        db,
-        "SELECT tr.environment, tr.task, tr.run,
-            EXISTS(SELECT 1 FROM stopped_task_runs s WHERE s.thread = tr.thread AND s.run = tr.run)
-         FROM task_receipts tr WHERE tr.thread = ?1",
-        [thread.into()],
-    )?
-    .map(|mut row| {
-        Ok(Receipt {
-            environment: row.str(0)?,
-            task: row.id(1)?,
-            run: row.id(2)?,
-            stopped: row.flag(3)?,
-        })
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
+        .collect::<Result<Vec<_>, Error>>()?;
     let Some((text, owed)) = tasks::continued(&continuation, preceding, edges, receipts) else {
         return Ok(());
     };
     for receipt in owed {
-        exec(
-            db,
-            "INSERT OR IGNORE INTO task_follow_ups (environment, task, run, thread, text)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            [
-                receipt.environment.into(),
-                receipt.task.into(),
-                run.into(),
-                thread.into(),
-                text.into(),
-            ],
-        )?;
+        let task = receipt.task.as_uuid().as_bytes().to_vec();
+        let run = run.as_uuid().as_bytes().to_vec();
+        StoredFollowUp::upsert_by_environment_and_task_and_run(receipt.environment, task, run)
+            .thread(key.clone())
+            .text(text)
+            .or_ignore()
+            .exec(db)
+            .await?;
     }
     Ok(())
+}
+
+fn run_id(id: &[u8]) -> Result<RunId, Error> {
+    uuid::Uuid::from_slice(id)
+        .map(RunId::from_uuid)
+        .map_err(Error::corrupt)
 }

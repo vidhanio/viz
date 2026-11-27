@@ -559,7 +559,7 @@ async fn family(db: &mut dyn Executor, thread: ThreadId, run: RunId) -> Result<F
         tasks
             .parent()
             .eq(key.clone())
-            .and(tasks.parent_run().ne(None::<Vec<u8>>)),
+            .and(tasks.parent_run().is_some()),
     )
     .select((
         tasks.id(),
@@ -588,7 +588,7 @@ async fn family(db: &mut dyn Executor, thread: ThreadId, run: RunId) -> Result<F
         wake.thread()
             .eq(key)
             .and(wake.sequence().ne(Vec::<u8>::new()))
-            .and(wake.run().ne(None::<Vec<u8>>)),
+            .and(wake.run().is_some()),
     )
     .select((wake.task(), wake.run()))
     .exec(db)
