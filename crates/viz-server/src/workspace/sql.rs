@@ -12,6 +12,7 @@ pub(super) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 use std::{
     cell::RefCell,
     ops::Deref,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -80,6 +81,7 @@ impl Conn {
 }
 
 const READ_POOL_SIZE: usize = 4;
+const WRITE_QUEUE_CAPACITY: usize = 64;
 
 type WriteJob = Box<dyn FnOnce(&mut Conn) + Send>;
 
@@ -119,7 +121,7 @@ impl Drop for PooledReader {
 /// Concurrent WAL read pool + serialized synchronous writer actor.
 #[derive(Debug)]
 pub(crate) struct Database {
-    writer: mpsc::UnboundedSender<WriteJob>,
+    writer: mpsc::Sender<WriteJob>,
     readers: Arc<ReadPool>,
     orm: toasty::Db,
 }
@@ -127,7 +129,7 @@ pub(crate) struct Database {
 impl Database {
     pub(super) async fn open(path: PathBuf) -> anyhow::Result<Self> {
         let orm = migrations::open(&path).await?;
-        let (writer, mut inbox) = mpsc::unbounded_channel::<WriteJob>();
+        let (writer, mut inbox) = mpsc::channel::<WriteJob>(WRITE_QUEUE_CAPACITY);
         let (ready, initialized) = oneshot::channel();
         let writer_path = path.clone();
         let writer_schema = Arc::clone(orm.schema());
@@ -149,7 +151,12 @@ impl Database {
                     }
                 };
                 while let Some(job) = inbox.blocking_recv() {
-                    job(&mut db);
+                    if catch_unwind(AssertUnwindSafe(|| job(&mut db))).is_err() {
+                        tracing::error!(
+                            "workspace write panicked; aborting to recover SQLite state"
+                        );
+                        std::process::abort();
+                    }
                 }
             })?;
         initialized.await??;
@@ -241,6 +248,7 @@ impl Database {
             .send(Box::new(move |db| {
                 let _ = reply.send(operation(db));
             }))
+            .await
             .map_err(|_| Error::WriterStopped)?;
         result.await.map_err(|_| Error::WriterStopped)?
     }

@@ -42,7 +42,9 @@ struct Waiter {
 
 impl Requests {
     fn waiters(&self) -> std::sync::MutexGuard<'_, HashMap<HarnessRequestId, Waiter>> {
-        self.waiters.lock().expect("request waiters poisoned")
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Lets go of a run's waiters: the harness sees each request cancelled.

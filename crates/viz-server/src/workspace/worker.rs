@@ -40,14 +40,19 @@ impl Workers {
     pub(super) fn get(&self, thread: ThreadId) -> Option<Arc<Driver>> {
         self.0
             .lock()
-            .expect("worker registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&thread)
             .cloned()
     }
 
     /// Asks every worker to look at its queue again.
     pub(super) fn wake_all(&self) {
-        for driver in self.0.lock().expect("worker registry poisoned").values() {
+        for driver in self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
             driver.wake(false);
         }
     }
@@ -55,7 +60,7 @@ impl Workers {
     pub(super) fn remove(&self, thread: ThreadId) -> Option<Arc<Driver>> {
         self.0
             .lock()
-            .expect("worker registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&thread)
     }
 }
@@ -269,7 +274,11 @@ impl Workspace {
     /// The caller holds the workspace write lease while resolving a thread so
     /// deletion cannot race insertion of its driver.
     pub(super) fn driver(self: &Arc<Self>, thread: ThreadId) -> Result<Arc<Driver>, Error> {
-        let mut workers = self.workers.0.lock().expect("worker registry poisoned");
+        let mut workers = self
+            .workers
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closing.is_cancelled() {
             return Err(worker_closed());
         }
@@ -292,7 +301,11 @@ impl Workspace {
 
     pub(crate) async fn shutdown(&self) {
         {
-            let _workers = self.workers.0.lock().expect("worker registry poisoned");
+            let _workers = self
+                .workers
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.closing.cancel();
             self.jobs.close();
         }
@@ -301,7 +314,7 @@ impl Workspace {
         self.workers
             .0
             .lock()
-            .expect("worker registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 

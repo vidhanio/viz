@@ -59,7 +59,11 @@ impl Workspace {
         };
         let (send, state) = watch::channel(initial.clone());
         let cancel = self.closing.child_token();
-        let mut operations = self.clones.0.lock().expect("clone operations poisoned");
+        let mut operations = self
+            .clones
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if operations.len() >= 64 {
             let oldest = operations
                 .iter()
@@ -121,7 +125,10 @@ enum CloneRequest {
 
 impl Clones {
     fn status(&self, id: CloneId, request: CloneRequest) -> Result<CloneStatus, Error> {
-        let operations = self.0.lock().expect("clone operations poisoned");
+        let operations = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let operation = operations
             .get(&id)
             .ok_or_else(|| Error::not_found("unknown clone operation"))?;

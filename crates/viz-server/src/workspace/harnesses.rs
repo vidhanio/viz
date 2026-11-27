@@ -94,7 +94,7 @@ impl Workspace {
             .checks
             .0
             .lock()
-            .expect("harness checks poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(name.to_owned())
         {
             return;
@@ -109,7 +109,7 @@ impl Workspace {
                 .checks
                 .0
                 .lock()
-                .expect("harness checks poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&name);
         });
     }

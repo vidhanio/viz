@@ -74,7 +74,9 @@ pub(super) struct Held {
 
 impl Reservations {
     fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.0.lock().expect("checkout reservations poisoned")
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Validates a thread's destination synchronously without filesystem I/O.

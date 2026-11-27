@@ -567,11 +567,13 @@ fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
     }
 }
 
-pub(in crate::workspace) fn search(
-    db: &Conn,
+pub(in crate::workspace) async fn search(
+    db: &mut toasty::Db,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>, Error> {
+    use toasty::stmt::Value;
+
     let mut terms = String::new();
     for term in query
         .split(|ch: char| !ch.is_alphanumeric())
@@ -587,18 +589,35 @@ pub(in crate::workspace) fn search(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    rows(
-        db,
+    let limit =
+        i64::try_from(limit).map_err(|_| Error::invalid("search limit exceeds SQLite range"))?;
+    toasty::sql::query(
         "SELECT e.thread, e.id, snippet(search_entries, 0, char(1), char(2), '…', 32)
         FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
         WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.id DESC LIMIT ?2",
-        [terms.into(), limit.into()],
-    )?
-    .map(|mut row| {
+    )
+    .bind(terms)
+    .bind(limit)
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let Value::Record(row) = row else {
+            return Err(Error::corrupt("expected an FTS search result record"));
+        };
+        let [
+            Value::Bytes(thread),
+            Value::Bytes(entry),
+            Value::String(snippet),
+        ] = <[Value; 3]>::try_from(row.fields)
+            .map_err(|_| Error::corrupt("unexpected FTS search result width"))?
+        else {
+            return Err(Error::corrupt("unexpected FTS search result types"));
+        };
         Ok(SearchHit {
-            thread: row.id(0)?,
-            entry: row.id(1)?,
-            snippet: row.str(2)?,
+            thread: ThreadId::from_uuid(uuid::Uuid::from_slice(&thread).map_err(Error::corrupt)?),
+            entry: EntryId::from_uuid(uuid::Uuid::from_slice(&entry).map_err(Error::corrupt)?),
+            snippet,
         })
     })
     .collect()

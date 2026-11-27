@@ -66,7 +66,7 @@ impl Drop for Awaited {
         self.tasks
             .awaited
             .lock()
-            .expect("awaited tasks lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
     }
 }
@@ -251,7 +251,7 @@ impl Tasks {
     fn held(&self, id: &TaskId) -> bool {
         self.awaited
             .lock()
-            .expect("awaited tasks lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(id)
     }
 
@@ -445,7 +445,7 @@ fn hold_admission(tasks: &Arc<Tasks>, id: &TaskId) -> Awaited {
     tasks
         .awaited
         .lock()
-        .expect("awaited tasks lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(*id);
     Awaited {
         tasks: Arc::clone(tasks),

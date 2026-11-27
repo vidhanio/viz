@@ -40,7 +40,7 @@ handlers! {
             let limit = page_limit(limit, 50)?;
             let hits = workspace
                 .db
-                .read(move |conn| store::search(conn, &query, limit))
+                .orm_read(async move |db| store::search(db, &query, limit).await)
                 .await?;
             Ok(SearchHits { hits })
         }
