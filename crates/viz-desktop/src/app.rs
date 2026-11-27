@@ -394,22 +394,20 @@ impl Desktop {
             return false;
         }
         self.update_draft_outline();
+        self.dispatch_local(Msg::Composer(crate::update::ComposerMsg::DraftChanged));
         true
     }
 
-    /// Lends the editor buffer and derived marks to the reducer for draft
-    /// transitions. The reducer can move them into a saved draft, while edit
-    /// effects apply replacements to the widget and rebuild the outline.
+    /// Captures a plain draft snapshot for the reducer. Edit commands apply
+    /// changes to the widget after the transition.
     pub(crate) fn reduce(&mut self, msg: Msg) -> Vec<effects::Effect> {
-        self.refresh_draft_marks();
-        let draft = &mut self.model.composer.draft;
-        draft.text = std::mem::take(&mut self.widgets.draft.text);
-        draft.pills = std::mem::take(&mut self.widgets.draft_outline.pills);
-        let effects = update::update(&mut self.model, msg);
-        let draft = &mut self.model.composer.draft;
-        self.widgets.draft.text = std::mem::take(&mut draft.text);
-        self.widgets.draft_outline.pills = std::mem::take(&mut draft.pills);
-        effects
+        let snapshot = msg
+            .uses_draft()
+            .then(|| crate::model::composer_state::DraftSnapshot {
+                text: self.widgets.draft.text.clone(),
+                pills: self.widgets.draft_outline.pills.clone(),
+            });
+        update::update(&mut self.model, msg, snapshot)
     }
 }
 

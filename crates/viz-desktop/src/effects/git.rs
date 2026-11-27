@@ -44,7 +44,7 @@ impl Session<'_> {
 pub(super) async fn execute(
     client: Client,
     thread: ThreadId,
-    serial: u64,
+    serial: crate::model::Ticket,
     request: Request,
 ) -> ServerMsg {
     let result = git_request(&client, request)

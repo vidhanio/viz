@@ -3,8 +3,8 @@
 
 use viz_client::protocol::{
     ConfigOption, Entry, EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileContent,
-    FileSearchMatch, Forked, Harness, HarnessRequestId, Lifecycle, LiveDelta, Project, SearchHit,
-    Task, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
+    FileSearchMatch, Forked, Harness, HarnessRequestId, LiveDelta, Project, SearchHit, Task,
+    ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
 };
 
 use crate::{
@@ -87,14 +87,20 @@ pub enum ServerMsg {
         tasks: Vec<Task>,
     },
     /// Harness catalog refreshed after a server `harnesses.changed` push.
-    HarnessesSynced(Vec<Harness>),
+    HarnessesChanged,
+    HarnessesSynced {
+        ticket: crate::model::Ticket,
+        result: Result<Vec<Harness>, String>,
+    },
     /// Latest authoritative state of a watched thread.
     ThreadState {
+        generation: crate::model::Ticket,
         thread: ThreadId,
         state: Box<ThreadState>,
     },
     /// Incremental ACP live turn delta for a watched thread.
     ThreadLive {
+        generation: crate::model::Ticket,
         /// Watched thread id.
         thread: ThreadId,
         /// Delta to apply to the thread's live turn state.
@@ -102,6 +108,7 @@ pub enum ServerMsg {
     },
     /// Transcript reset or incremental entries for a watched thread.
     ThreadView {
+        generation: crate::model::Ticket,
         /// Watched thread id.
         thread: ThreadId,
         /// Entries in ascending id order.
@@ -113,6 +120,8 @@ pub enum ServerMsg {
     },
     /// Anchored transcript page finished loading.
     HistoryLoaded {
+        generation: crate::model::Ticket,
+        ticket: crate::model::Ticket,
         /// Thread id.
         thread: ThreadId,
         /// Anchor that was requested.
@@ -123,6 +132,7 @@ pub enum ServerMsg {
     /// Watching a newly selected thread failed; restore the prior watched
     /// thread.
     SelectFailed {
+        generation: crate::model::Ticket,
         /// Thread that failed to watch.
         failed: ThreadId,
         /// Previously watched thread, if any.
@@ -130,15 +140,10 @@ pub enum ServerMsg {
         /// Error detail for toast.
         error: String,
     },
-    /// Fresh harness catalog for a local draft finished loading.
-    DraftHarnessesLoaded {
-        /// Local draft sequence id.
-        draft: viz_client::protocol::DraftId,
-        /// `None` when offline; `Some(result)` when queried from the server.
-        result: Option<Result<Vec<Harness>, String>>,
-    },
     /// Model-specific options finished loading for `harness`.
+    Configured(crate::model::Ticket),
     HarnessOptionsLoaded {
+        ticket: crate::model::Ticket,
         /// Environment id.
         environment: String,
         /// Harness id.
@@ -148,44 +153,28 @@ pub enum ServerMsg {
         /// Fresh config options or error string.
         result: Result<Vec<ConfigOption>, String>,
     },
-    /// First send on a local draft created a real server thread.
-    ThreadCreated {
-        /// Local draft sequence id.
-        draft: viz_client::protocol::DraftId,
-        /// New server thread id.
-        thread: ThreadId,
+    DraftsWritten {
+        written: Vec<(viz_client::protocol::DraftId, crate::model::Ticket)>,
+        rev: u64,
     },
-    /// Launching a local draft failed; restore prompt and attachments.
-    LaunchFailed {
-        /// Local draft sequence id.
-        draft: viz_client::protocol::DraftId,
-        /// Submitted editor state.
-        recovery: Box<crate::model::DraftData>,
-        /// Toast title.
-        title: String,
-        /// Optional toast detail.
-        detail: Option<String>,
+    SubmissionFinished {
+        key: crate::model::submission::SubmissionKey,
+        outcome: crate::model::submission::SubmissionOutcome,
     },
-    /// Sending input to an existing thread failed; restore prompt and
-    /// attachments.
-    SendFailed {
-        /// Destination thread.
-        thread: ThreadId,
-        /// Original editor snapshot, when submitted from the composer.
-        recovery: Option<Box<crate::effects::DraftRecovery>>,
-        /// Toast title.
-        title: String,
-        /// Optional toast detail.
-        detail: Option<String>,
+    QueuedEditFailed {
+        run: viz_client::protocol::RunId,
+        recovery: Box<crate::effects::DraftRecovery>,
+        detail: String,
     },
     /// Server registered a new project.
     ProjectPalette {
         environment: String,
-        request: u64,
+        request: crate::model::Ticket,
         result: Box<Result<crate::model::projects::ProjectReply, String>>,
     },
     /// Git branches and worktrees finished loading for `project`.
     CheckoutsLoaded {
+        ticket: crate::model::Ticket,
         /// Environment id.
         environment: String,
         /// Project path.
@@ -196,14 +185,14 @@ pub enum ServerMsg {
     /// `@file` completion search finished.
     FileSearchResult {
         /// Monotonic completion request id.
-        request: u64,
+        request: crate::model::Ticket,
         /// Matching ranked file results or error string.
         result: Result<Vec<FileSearchMatch>, String>,
     },
     /// Palette full-text transcript search finished.
     ThreadSearchResult {
         /// Monotonic palette request id.
-        request: u64,
+        request: crate::model::Ticket,
         /// Matching hits or error string.
         result: Result<Vec<SearchHit>, String>,
     },
@@ -219,29 +208,12 @@ pub enum ServerMsg {
     /// Optimistic mutation succeeded on the server.
     MutationOk {
         /// Optimistic mutation id.
-        op_id: u64,
+        op_id: crate::model::Ticket,
     },
     /// Thread triage mutation succeeded with authoritative server lifecycle.
-    ThreadTriaged {
-        /// Optimistic mutation id, if recorded.
-        op_id: Option<u64>,
-        /// Target thread id.
-        thread: ThreadId,
-        /// Authoritative post-triage lifecycle.
-        lifecycle: Box<Lifecycle>,
-    },
-    /// Server regenerated a thread's title.
-    ThreadRetitled {
-        /// Target thread id.
-        thread: ThreadId,
-        /// Regenerated title.
-        title: String,
-    },
-    /// Optimistic mutation failed on the server; roll back local cache and
-    /// toast.
     MutationFailed {
         /// Optimistic mutation id.
-        op_id: u64,
+        op_id: crate::model::Ticket,
         /// Toast title.
         title: String,
         /// Error detail.
@@ -291,7 +263,7 @@ pub enum ServerMsg {
         /// Optional preview modal request serial (when `Some`, bytes are
         /// [`viz_client::protocol::ContentVariant::Original`]; when `None`,
         /// bytes are a 1024 px inline preview).
-        preview_request: Option<u64>,
+        preview_request: crate::model::timeline::AttachmentRead,
         /// Loaded `(mime, bytes)` or error string.
         result: Result<(String, Vec<u8>), String>,
     },

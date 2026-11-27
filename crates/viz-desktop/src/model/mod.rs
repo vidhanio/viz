@@ -25,6 +25,9 @@ pub mod requests;
 pub mod sidebar;
 pub mod sidebar_outline;
 pub mod state;
+pub mod submission;
+mod ticket;
+pub use ticket::Ticket;
 pub mod subagents;
 pub mod time;
 pub mod timeline;
@@ -74,16 +77,15 @@ pub use self::{
     sidebar::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED,
         SHELF_SNOOZED, SnoozePreset, UndoTriage, apply_optimistic_triage, format_wake_label,
-        sync_summary_derived,
     },
     sidebar_outline::{
         DraftPreview, ProjectFilterOption, SidebarOutline, nth_visible_thread,
         project_filter_options, sidebar_positions,
     },
     state::{
-        ConnectionState, ContextMenu, DisclosureState, NewThread, OptimisticLedger, OptimisticUndo,
-        PaneSwitch, PanelsState, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
-        SelectionState, SessionId, SidebarEdit, SidebarState, Status, WINDOW_SIZE,
+        ConnectionState, ContextMenu, DisclosureState, NewThread, PaneSwitch, PanelsState,
+        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState, SessionId,
+        SidebarEdit, SidebarState, Status, WINDOW_SIZE,
     },
     subagents::{
         AgentStanding, SubagentCall, child_link, delegated_task, local_child, spawned_subagent,
@@ -129,6 +131,9 @@ pub const fn step_index(current: Option<usize>, len: usize, down: bool) -> Optio
 pub struct Model {
     pub requests: requests::Requests,
     pub git: git::GitState,
+    ticket: Ticket,
+    pub submissions:
+        std::collections::HashMap<submission::SubmissionKey, submission::PendingSubmission>,
     /// Connection status, endpoint, active session, and environment roster.
     pub connection: ConnectionState,
     /// Per-environment server workspace state, drafts, folds, and prompt
@@ -149,8 +154,6 @@ pub struct Model {
     /// Per-thread timeline fold memory, scroll tracking, and chunk
     /// loads.
     pub timeline: TimelineState,
-    /// In-flight optimistic updates carrying undo snapshots for rollback.
-    pub optimistic: OptimisticLedger,
 }
 
 impl Default for Model {
@@ -165,6 +168,8 @@ impl Model {
     pub fn new(now_ms: i64) -> Self {
         let mut model = Self {
             git: git::GitState::default(),
+            ticket: Ticket::default(),
+            submissions: std::collections::HashMap::new(),
             connection: ConnectionState::default(),
             envs: BTreeMap::new(),
             selection: SelectionState::default(),
@@ -178,10 +183,13 @@ impl Model {
                 ..DisclosureState::default()
             },
             timeline: TimelineState::default(),
-            optimistic: OptimisticLedger::default(),
         };
         model.composer.draft_focused = true;
         model
+    }
+
+    pub const fn ticket(&mut self) -> Ticket {
+        self.ticket.next()
     }
 
     /// Active environment key used to index [`Self::envs`].
@@ -318,7 +326,9 @@ impl Model {
     /// Whether an older page of entries is currently being fetched.
     #[must_use]
     pub fn history_request(&self) -> Option<viz_client::protocol::EntryAnchor> {
-        self.open_thread()?.history_request
+        self.open_thread()?
+            .history_request
+            .map(|(anchor, _)| anchor)
     }
 
     /// Whether the viewport is showing a detached search window.
@@ -379,6 +389,26 @@ impl Model {
         )
     }
 
+    pub fn launch_sending(&self) -> bool {
+        self.selection
+            .new_thread
+            .as_ref()
+            .is_some_and(|draft| self.submission_pending(AttachmentTarget::Draft(draft.id)))
+    }
+
+    fn submission_pending(&self, target: AttachmentTarget) -> bool {
+        self.submissions
+            .keys()
+            .any(|key| key.environment == self.active_env_key() && key.target == target)
+    }
+
+    pub fn editable_launch(&mut self) -> Option<&mut NewThread> {
+        if self.launch_sending() {
+            return None;
+        }
+        self.selection.new_thread.as_mut()
+    }
+
     /// Current composer target accepting attachments, if ready.
     #[must_use]
     pub fn attachment_target(&self) -> Option<AttachmentTarget> {
@@ -386,10 +416,17 @@ impl Model {
             return None;
         }
         if let Some(thread) = &self.selection.new_thread {
-            return (!thread.sending).then_some(AttachmentTarget::Draft(thread.id));
+            return (!self.launch_sending()).then_some(AttachmentTarget::Draft(thread.id));
         }
         self.thread_state()?;
-        self.selection.selected.map(AttachmentTarget::Thread)
+        let thread = self.selection.selected?;
+        Some(self.composer.editing_queued.as_ref().map_or(
+            AttachmentTarget::Thread(thread),
+            |edit| AttachmentTarget::Queued {
+                thread,
+                run: edit.run,
+            },
+        ))
     }
 
     /// Whether the composer can start attaching files right now.
@@ -412,6 +449,11 @@ impl Model {
         }
         if self.composer.editing_queued.is_some() {
             return self.connected() && self.selection.selected.is_some();
+        }
+        if self.submissions.keys().any(|key| {
+            key.environment == self.active_env_key() && self.attachment_target() == Some(key.target)
+        }) {
+            return false;
         }
         let ready = if self.selection.new_thread.is_some() || self.selection.selected.is_some() {
             self.can_attach()

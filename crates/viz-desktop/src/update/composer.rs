@@ -147,6 +147,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
     let mut effects = Vec::new();
     match msg {
         ComposerMsg::DraftChanged => {
+            model.composer.draft_dirty |= model.composer.editing_queued.is_none();
             model.composer.history_cursor = None;
             model.composer.history_stash = None;
             if model.selection.selected.is_none()
@@ -218,6 +219,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
                 {
                     *open -= 1;
                 }
+                model.composer.draft_dirty |= model.composer.editing_queued.is_none();
                 let draft = &mut model.composer.draft;
                 let id = file.id.to_string();
                 crate::composer::codec::remove(
@@ -254,7 +256,12 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         ComposerMsg::EditQueued(run) => edit_queued(model, run, &mut effects),
         ComposerMsg::CancelEditQueued => cancel_edit_queued(model, &mut effects),
         ComposerMsg::RemoveQueued(run) => {
-            if model.composer.editing_queued == Some(run) {
+            if model
+                .composer
+                .editing_queued
+                .as_ref()
+                .is_some_and(|edit| edit.run == run)
+            {
                 cancel_edit_queued(model, &mut effects);
             }
             if model.connected()
@@ -305,12 +312,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         }
         ComposerMsg::DraftBranchKey(key) => handle_draft_branch_key(model, key, &mut effects),
         ComposerMsg::TogglePicker(key) => {
-            let blocked_draft = key == HOME_PROJECT_PICKER
-                && model
-                    .selection
-                    .new_thread
-                    .as_ref()
-                    .is_some_and(|thread| thread.sending);
+            let blocked_draft = key == HOME_PROJECT_PICKER && model.launch_sending();
             if model.composer.open_picker.as_deref() == Some(key.as_str()) || blocked_draft {
                 model.composer.open_picker = None;
             } else {
@@ -319,16 +321,12 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         }
         ComposerMsg::ToggleCheckoutPicker { key, project } => {
             let blocked_draft = key == "draft-checkout"
-                && model
-                    .selection
-                    .new_thread
-                    .as_ref()
-                    .is_none_or(|draft| draft.sending);
+                && (model.selection.new_thread.is_none() || model.launch_sending());
             if model.composer.open_picker.as_deref() == Some(key.as_str()) || blocked_draft {
                 model.composer.open_picker = None;
             } else {
                 model.composer.open_picker = Some(key);
-                effects.push(Effect::Server(ServerEffect::LoadCheckouts(project)));
+                super::load_checkouts(model, project, &mut effects);
             }
         }
         ComposerMsg::ClosePicker => {

@@ -16,8 +16,8 @@ mod timeline_rpc;
 use std::{path::PathBuf, time::Duration};
 
 use viz_client::protocol::{
-    EntryAnchor, EntryId, ForkPoint, ForkThread, LaunchThread, OptionValue, RunId, SendInput,
-    ThreadId, TriageAction, WorktreeTarget,
+    EntryAnchor, EntryId, ForkPoint, ForkThread, OptionValue, RunId, SendInput, ThreadId,
+    TriageAction, WorktreeTarget,
 };
 
 use crate::model::{AttachmentTarget, DraftAttachment, DraftData, DraftPill, Prefs, UndoTriage};
@@ -253,11 +253,11 @@ pub enum ServerEffect {
     Answer(viz_client::protocol::AnswerRequest),
     Git {
         thread: ThreadId,
-        serial: u64,
+        serial: crate::model::Ticket,
         request: git::Request,
     },
     /// Watch this thread instead.
-    Select(ThreadId),
+    Select(ThreadId, crate::model::Ticket),
     /// Stop watching the active thread.
     ClearSelection,
     /// Reconnect against another environment, optionally opening `thread`.
@@ -269,26 +269,22 @@ pub enum ServerEffect {
     },
     /// Cancel a delegated task.
     CancelTask(viz_client::protocol::TaskId),
-    /// Launch a new thread from a fresh draft and send its first prompt.
-    Create {
-        /// Local draft sequence id.
-        draft: viz_client::protocol::DraftId,
-        /// Launch parameters.
-        params: Box<LaunchThread>,
-        /// Submitted composer state retained until the RPC settles.
-        recovery: Box<DraftData>,
+    Submit {
+        session: crate::model::SessionId,
+        key: crate::model::submission::SubmissionKey,
+        request: crate::model::submission::Submission,
+        attachments: Vec<DraftAttachment>,
     },
     /// Fetch thinking levels for a specific `(harness, model)` pair.
     HarnessOptions {
+        ticket: crate::model::Ticket,
         /// Harness configuration id.
         harness: String,
         /// Selected model value.
         model: String,
     },
     /// Refresh harness choices for a fresh draft.
-    LoadDraft(viz_client::protocol::DraftId),
-    /// Refresh the harness catalog in the background (model picker open).
-    Harnesses,
+    LoadHarnesses(crate::model::Ticket),
     /// Choose a thread's access mode; `None` returns it to the project default.
     Access {
         /// Target thread id.
@@ -300,7 +296,7 @@ pub enum ServerEffect {
     /// `op_id`.
     Update {
         /// Optimistic mutation id for ack/rollback tracking.
-        op_id: Option<u64>,
+        op_id: Option<crate::model::Ticket>,
         /// Target thread id.
         thread: ThreadId,
         /// Requested thread mutation.
@@ -316,7 +312,10 @@ pub enum ServerEffect {
         remove_worktree: bool,
     },
     /// Load branches and worktrees for `project`.
-    LoadCheckouts(String),
+    LoadCheckouts {
+        project: String,
+        ticket: crate::model::Ticket,
+    },
     /// Move an idle thread to another Git worktree.
     Move {
         /// Target thread id.
@@ -326,6 +325,7 @@ pub enum ServerEffect {
     },
     /// Apply an ACP config option on an active thread.
     Configure {
+        ticket: crate::model::Ticket,
         /// Target thread id.
         thread: ThreadId,
         /// Option identifier.
@@ -338,13 +338,16 @@ pub enum ServerEffect {
     /// Ask the agent to continue where its last turn stopped.
     Resume(ThreadId),
     /// Keep a draft on the server; saves are throttled per draft.
-    SaveDraft(viz_client::protocol::Draft),
-    /// Discard a draft's server copy.
-    DeleteDraft(viz_client::protocol::DraftId),
+    WriteDraft {
+        session: crate::model::SessionId,
+        ticket: crate::model::Ticket,
+        id: viz_client::protocol::DraftId,
+        draft: Option<viz_client::protocol::Draft>,
+    },
     /// Update a project pin.
     Project {
         /// Optional optimistic mutation id.
-        op_id: Option<u64>,
+        op_id: Option<crate::model::Ticket>,
         /// Requested project mutation.
         change: ProjectChange,
     },
@@ -353,7 +356,7 @@ pub enum ServerEffect {
         /// Checkout or project directory to search.
         root: viz_client::protocol::FileRoot,
         /// Monotonic completion request id.
-        request: u64,
+        request: crate::model::Ticket,
         /// File query string.
         query: String,
     },
@@ -379,28 +382,24 @@ pub enum ServerEffect {
         run: RunId,
     },
     /// Full-text search across transcripts for the command palette.
-    ProjectPalette(u64, projects::ProjectRequest),
+    ProjectPalette(crate::model::Ticket, projects::ProjectRequest),
     SearchThreads {
         /// Monotonic palette request id.
-        request: u64,
+        request: crate::model::Ticket,
         /// Search query string.
         query: String,
     },
     /// Fetch an anchored page for the timeline viewport.
     LoadHistory {
+        generation: crate::model::Ticket,
+        ticket: crate::model::Ticket,
         /// Target thread id.
         thread: ThreadId,
         /// Requested page position.
         anchor: EntryAnchor,
     },
     /// Send a prompt or steering message to an existing thread.
-    SendInput {
-        /// Wire request.
-        input: SendInput,
-        /// Local editor snapshot and destination environment, for composer
-        /// submissions.
-        recovery: Option<Box<DraftRecovery>>,
-    },
+    SendInput(SendInput),
     /// Fork a thread from a specific transcript point.
     Fork {
         /// Fork parameters.
@@ -448,7 +447,7 @@ pub enum ServerEffect {
         /// SHA-256 attachment id.
         id: String,
         /// Optional preview request serial when opened directly in the modal.
-        preview_request: Option<u64>,
+        preview_request: crate::model::timeline::AttachmentRead,
     },
     /// Reconnect immediately instead of waiting for the retry timer.
     Reconnect,

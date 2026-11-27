@@ -7,16 +7,18 @@ pub use super::server_msg::ServerMsg;
 use super::{
     selection::{clear_selection, focus_draft, show_thread},
     server_sync::{
-        apply_attachments_loaded, apply_history_loaded, apply_launch_failed, apply_select_failed,
-        apply_send_failed, apply_thread_created, apply_thread_state, apply_thread_triaged,
-        apply_thread_view, apply_workspace_delta, apply_workspace_sync, is_active_env,
-        rollback_optimistic,
+        apply_attachments_loaded, apply_history_loaded, apply_select_failed, apply_thread_state,
+        apply_thread_view, apply_workspace_delta, apply_workspace_sync, finish_submission,
+        is_active_env, recover_submissions,
     },
     timeline::{apply_entry_loaded, apply_thread_forked},
 };
 use crate::{
     effects::{Effect, ServerEffect},
-    model::{AsyncSlot, Model, PaletteSearch, SessionId, Status},
+    model::{
+        AsyncSlot, Model, PaletteSearch, SessionId, Status,
+        state::{ThreadWatch, WatchPhase},
+    },
 };
 
 #[expect(
@@ -25,6 +27,17 @@ use crate::{
 )]
 pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
     let mut effects = Vec::new();
+    if let Some((watch, baseline)) = watch_scope(&msg) {
+        if baseline && model.selection.watch.requested() == Some(watch) {
+            model.selection.watch = WatchPhase::Live(watch);
+            show_thread(model, watch.thread, &mut effects);
+        }
+        if model.selection.watch.live() != Some(watch)
+            || model.selection.selected != Some(watch.thread)
+        {
+            return effects;
+        }
+    }
     match msg {
         ServerMsg::Git(msg) => return super::git::update(model, msg),
         ServerMsg::Endpoint(endpoint) => {
@@ -32,7 +45,12 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         }
         ServerMsg::StatusChanged(status) => {
             if matches!(status, Status::Error(_)) {
+                recover_submissions(model, &mut effects);
+                model.cache_mut().clear_edits();
+                model.composer.model_menu.levels_ticket = None;
+                model.composer.model_menu.loading_levels = None;
                 model.connection.reset_session(SessionId(0));
+                model.selection.watch = WatchPhase::Closed;
             }
             model.connection.status = status;
         }
@@ -59,21 +77,34 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 return effects;
             }
             model.connection.reset_session(session);
+            model.selection.watch = crate::model::state::WatchPhase::Closed;
             model.connection.live.local_host = local_host;
             model.connection.status = Status::Connected { version };
             model.connection.environment = Some(environment);
+            model
+                .cache_mut()
+                .draft_writes
+                .retain(|_, write| write.ack.is_none());
             model.connection.environments = environments;
             refresh_harnesses(model, harnesses);
+            if let Some(thread) = model.selection.new_thread.as_mut() {
+                thread.loading_choices = false;
+            }
             if model.selection.new_thread.is_none() {
                 if let Some(thread) = watched {
                     show_thread(model, thread, &mut effects);
+                    model.selection.watch.begin(ThreadWatch {
+                        thread,
+                        generation: crate::model::Ticket::default(),
+                    });
                     effects.push(focus_draft());
                 } else {
                     clear_selection(model, &mut effects);
                 }
             }
             apply_workspace_sync(model, rev, projects, threads, tasks, &mut effects);
-            restore_drafts(model, drafts, &mut effects);
+            restore_drafts(model, drafts, rev, &mut effects);
+            super::drafts::resend(model, &mut effects);
         }
         ServerMsg::RequestAnswered { request, result } => {
             return super::requests::update(
@@ -91,7 +122,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         } if is_active_env(model, &environment) => {
             model.connection.environment.get_or_insert(environment);
             apply_workspace_sync(model, rev, projects, threads, tasks, &mut effects);
-            restore_drafts(model, drafts, &mut effects);
+            restore_drafts(model, drafts, rev, &mut effects);
         }
         ServerMsg::WorkspaceDelta {
             environment,
@@ -108,13 +139,27 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         ServerMsg::WorkspaceSynced { .. }
         | ServerMsg::WorkspaceDelta { .. }
         | ServerMsg::TasksSynced { .. } => {}
-        ServerMsg::HarnessesSynced(harnesses) => {
-            refresh_harnesses(model, harnesses);
+        ServerMsg::HarnessesChanged => super::load_harnesses(model, &mut effects),
+        ServerMsg::HarnessesSynced { ticket, result } => {
+            if model.connection.live.harness_request != Some(ticket) {
+                return effects;
+            }
+            model.connection.live.harness_request = None;
+            match result {
+                Ok(harnesses) => refresh_harnesses(model, harnesses),
+                Err(detail) => effects.push(Effect::Toast {
+                    title: "Couldn’t load harnesses".into(),
+                    detail: Some(detail),
+                }),
+            }
+            if let Some(thread) = model.selection.new_thread.as_mut() {
+                thread.loading_choices = false;
+            }
         }
-        ServerMsg::ThreadState { thread, state } => {
+        ServerMsg::ThreadState { thread, state, .. } => {
             apply_thread_state(model, thread, *state, &mut effects);
         }
-        ServerMsg::ThreadLive { thread, delta } => {
+        ServerMsg::ThreadLive { thread, delta, .. } => {
             let open = model.cache_mut().open_thread_mut(thread);
             open.transcript.apply_live_delta(*delta);
             if model.selection.selected == Some(thread) && model.timeline.far_from_bottom {
@@ -126,6 +171,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             entries,
             reset,
             before,
+            ..
         } => {
             if !reset && model.selection.selected == Some(thread) && model.timeline.far_from_bottom
             {
@@ -134,44 +180,38 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             apply_thread_view(model, thread, &entries, reset, before, &mut effects);
         }
         ServerMsg::HistoryLoaded {
+            ticket,
             thread,
             anchor,
             page,
+            ..
         } => {
-            apply_history_loaded(model, thread, anchor, page, &mut effects);
+            apply_history_loaded(model, thread, (anchor, ticket), page, &mut effects);
         }
         ServerMsg::SelectFailed {
+            generation,
             failed,
             previous,
             error,
-        } => apply_select_failed(model, failed, previous, error, &mut effects),
-        ServerMsg::DraftHarnessesLoaded { draft, result } => {
-            if model
-                .selection
-                .new_thread
-                .as_ref()
-                .is_none_or(|thread| thread.id != draft)
-            {
-                return effects;
-            }
-            match result {
-                Some(Ok(harnesses)) => refresh_harnesses(model, harnesses),
-                Some(Err(error)) => effects.push(Effect::Toast {
-                    title: "Couldn’t load harnesses".into(),
-                    detail: Some(error),
-                }),
-                None => {}
-            }
-            if let Some(thread) = model
-                .selection
-                .new_thread
-                .as_mut()
-                .filter(|thread| thread.id == draft)
-            {
-                thread.loading_choices = false;
+        } => apply_select_failed(
+            model,
+            ThreadWatch {
+                thread: failed,
+                generation,
+            },
+            previous,
+            error,
+            &mut effects,
+        ),
+        ServerMsg::Configured(ticket) => {
+            let menu = &mut model.composer.model_menu;
+            if menu.levels_ticket == Some(ticket) {
+                menu.levels_ticket = None;
+                menu.loading_levels = None;
             }
         }
         ServerMsg::HarnessOptionsLoaded {
+            ticket,
             environment,
             harness,
             model: requested_model,
@@ -180,10 +220,15 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             if model.connection.environment.as_deref() != Some(environment.as_str()) {
                 return effects;
             }
-            let current = crate::model::picker_scope(model)
-                .is_some_and(|scope| scope.harness == harness)
+            let current = model.composer.model_menu.levels_ticket == Some(ticket)
+                && crate::model::picker_scope(model).is_some_and(|scope| scope.harness == harness)
                 && model.composer.model_menu.loading_levels.as_deref()
                     == Some(requested_model.as_str());
+            if !current {
+                return effects;
+            }
+            model.composer.model_menu.levels_ticket = None;
+            model.composer.model_menu.loading_levels = None;
             match result {
                 Ok(options) => {
                     if let Some(runner) = model
@@ -194,42 +239,40 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                     {
                         retain_model_effort(&mut runner.options, &options);
                     }
-                    if current {
-                        model.composer.model_menu.loading_levels = None;
-                    }
                 }
-                Err(error) if current => {
-                    model.composer.model_menu.loading_levels = None;
+                Err(error) => {
                     effects.push(Effect::Toast {
                         title: "Couldn’t load model options".into(),
                         detail: Some(error),
                     });
                 }
-                Err(_) => {}
             }
         }
-        ServerMsg::ThreadCreated { draft, thread } => {
-            apply_thread_created(model, draft, thread, &mut effects);
+        ServerMsg::DraftsWritten { written, rev } => {
+            for (id, ticket) in written {
+                if let Some(write) = model.cache_mut().draft_writes.get_mut(&id)
+                    && write.ticket == ticket
+                {
+                    write.ack = Some(rev);
+                    write.draft = None;
+                }
+            }
         }
-        ServerMsg::LaunchFailed {
-            draft,
+        ServerMsg::SubmissionFinished { key, outcome } => {
+            finish_submission(model, key, outcome, &mut effects);
+        }
+        ServerMsg::QueuedEditFailed {
+            run,
             recovery,
-            title,
             detail,
-        } => apply_launch_failed(model, draft, *recovery, title, detail, &mut effects),
-        ServerMsg::SendFailed {
-            thread,
-            recovery,
-            title,
-            detail,
-        } => apply_send_failed(
-            model,
-            thread,
-            recovery.map(|recovery| *recovery),
-            title,
-            detail,
-            &mut effects,
-        ),
+        } => {
+            let cache = model.envs.entry(recovery.environment).or_default();
+            cache.queued_drafts.entry(run).or_insert(recovery.draft);
+            effects.push(Effect::Toast {
+                title: "Couldn’t update queued input".into(),
+                detail: Some(detail),
+            });
+        }
         ServerMsg::ProjectPalette {
             environment,
             request,
@@ -240,11 +283,21 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             }
         }
         ServerMsg::CheckoutsLoaded {
+            ticket,
             environment,
             project,
             result,
         } => {
             if model.connection.environment.as_deref() != Some(environment.as_str()) {
+                return effects;
+            }
+            if model
+                .cache()
+                .checkouts
+                .get(&project)
+                .and_then(AsyncSlot::ticket)
+                != Some(ticket)
+            {
                 return effects;
             }
             match result {
@@ -267,7 +320,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             }
         }
         ServerMsg::FileSearchResult { request, result } => {
-            if model.composer.completion.request == request {
+            if model.composer.completion.request == Some(request) {
                 model.composer.completion.files_query = model
                     .composer
                     .completion
@@ -279,7 +332,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         }
         ServerMsg::ThreadSearchResult { request, result } => {
             if model.palette.open
-                && model.palette.request == request
+                && model.palette.search_ticket == Some(request)
                 && matches!(model.palette.search, PaletteSearch::Pending)
             {
                 model.palette.search = PaletteSearch::Complete(result);
@@ -290,27 +343,13 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             target,
             loaded,
         } => apply_attachments_loaded(model, scope, target, loaded, &mut effects),
-        ServerMsg::MutationOk { op_id } => model.optimistic.commit(op_id),
-        ServerMsg::ThreadTriaged {
-            op_id,
-            thread,
-            lifecycle,
-        } => {
-            apply_thread_triaged(model, op_id, thread, *lifecycle);
-        }
-        ServerMsg::ThreadRetitled { thread, title } => {
-            if let Some(summary) = model.cache_mut().summary_mut(thread) {
-                summary.title = title;
-            }
-        }
+        ServerMsg::MutationOk { op_id } => model.cache_mut().finish_edit(op_id),
         ServerMsg::MutationFailed {
             op_id,
             title,
             detail,
         } => {
-            if let Some(undo) = model.optimistic.take(op_id) {
-                rollback_optimistic(model, undo);
-            }
+            model.cache_mut().finish_edit(op_id);
             effects.push(Effect::Toast {
                 title,
                 detail: Some(detail),
@@ -439,11 +478,11 @@ fn apply_thread_attachment_loaded(
     model: &mut Model,
     thread: ThreadId,
     id: String,
-    preview_request: Option<u64>,
+    preview_request: crate::model::timeline::AttachmentRead,
     result: Result<(String, Vec<u8>), String>,
     effects: &mut Vec<Effect>,
 ) {
-    if let Some(req) = preview_request {
+    if let crate::model::timeline::AttachmentRead::Preview(req) = preview_request {
         match result {
             Ok((mime, bytes)) => {
                 if model
@@ -468,6 +507,17 @@ fn apply_thread_attachment_loaded(
         return;
     }
 
+    let crate::model::timeline::AttachmentRead::Inline(ticket) = preview_request else {
+        return;
+    };
+    if model
+        .open_thread()
+        .and_then(|open| open.media_slots.get(&id))
+        .and_then(AsyncSlot::ticket)
+        != Some(ticket)
+    {
+        return;
+    }
     let env = model.active_env_key().to_owned();
     let next = model
         .connection
@@ -499,11 +549,15 @@ fn apply_thread_attachment_loaded(
     }
     if let Some((next_thread, next_id)) = next
         && model.connected()
+        && let Some(ticket) = model
+            .open_thread()
+            .and_then(|open| open.media_slots.get(&next_id))
+            .and_then(AsyncSlot::ticket)
     {
         effects.push(Effect::Server(ServerEffect::ReadAttachment {
             thread: next_thread,
             id: next_id,
-            preview_request: None,
+            preview_request: crate::model::timeline::AttachmentRead::Inline(ticket),
         }));
     }
 }
@@ -545,9 +599,10 @@ fn retain_model_effort(target: &mut [ConfigOption], source: &[ConfigOption]) {
 fn restore_drafts(
     model: &mut Model,
     drafts: Vec<viz_client::protocol::Draft>,
+    rev: u64,
     effects: &mut Vec<Effect>,
 ) {
-    if model.set_drafts(drafts) {
+    if model.set_drafts(drafts, rev) {
         effects.push(Effect::SyncEdit(
             crate::effects::EditSync::ReplaceDraftWithPills {
                 text: model.composer.draft.text.clone(),
@@ -555,4 +610,26 @@ fn restore_drafts(
             },
         ));
     }
+}
+
+const fn watch_scope(msg: &ServerMsg) -> Option<(ThreadWatch, bool)> {
+    let (&thread, &generation, baseline) = match msg {
+        ServerMsg::ThreadView {
+            thread,
+            generation,
+            reset,
+            ..
+        } => (thread, generation, *reset),
+        ServerMsg::ThreadState {
+            thread, generation, ..
+        }
+        | ServerMsg::ThreadLive {
+            thread, generation, ..
+        }
+        | ServerMsg::HistoryLoaded {
+            thread, generation, ..
+        } => (thread, generation, false),
+        _ => return None,
+    };
+    Some((ThreadWatch { thread, generation }, baseline))
 }

@@ -7,7 +7,7 @@ pub enum AsyncSlot<T> {
     #[default]
     Idle,
     /// A request is currently in flight.
-    Loading,
+    Loading(super::Ticket),
     /// The latest request succeeded with `T`.
     Ready(T),
     /// The latest request failed with a user-visible reason.
@@ -20,18 +20,26 @@ impl<T> AsyncSlot<T> {
     pub const fn as_ready(&self) -> Option<&T> {
         match self {
             Self::Ready(value) => Some(value),
-            Self::Idle | Self::Loading | Self::Error(_) => None,
+            Self::Idle | Self::Loading(_) | Self::Error(_) => None,
         }
     }
 
     /// Transitions an idle or failed slot into [`Self::Loading`], returning
     /// `true` if a new request should be started.
-    pub fn begin(&mut self) -> bool {
-        if matches!(self, Self::Loading | Self::Ready(_)) {
+    pub fn begin(&mut self, ticket: super::Ticket) -> bool {
+        if matches!(self, Self::Loading(_) | Self::Ready(_)) {
             return false;
         }
-        *self = Self::Loading;
+        *self = Self::Loading(ticket);
         true
+    }
+
+    pub const fn ticket(&self) -> Option<super::Ticket> {
+        if let Self::Loading(ticket) = self {
+            Some(*ticket)
+        } else {
+            None
+        }
     }
 
     /// Marks the slot as resolved with `value`.

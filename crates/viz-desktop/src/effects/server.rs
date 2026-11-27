@@ -18,7 +18,7 @@ use viz_client::{
 use super::{ServerEffect, git, offline, platform};
 use crate::{
     app::Desktop,
-    model::{SessionId, Status},
+    model::{SessionId, Status, Ticket},
     update::{Msg, ServerMsg},
 };
 
@@ -218,6 +218,9 @@ async fn session(
         environment: Arc::from(hello.environment.as_str()),
         workspace_rev: 0,
         watched: None,
+        watch_generation: Ticket::default(),
+        retiring_watch: None,
+        awaiting_baseline: false,
         git_watched: None,
         jobs: JoinSet::new(),
     };
@@ -238,7 +241,7 @@ pub(super) enum BackgroundReply {
         msg: Option<ServerMsg>,
         result: viz_client::Result<()>,
     },
-    Configured(viz_client::Result<()>),
+    Configured(Ticket, viz_client::Result<()>),
     Git {
         reply: ServerMsg,
         refresh: bool,
@@ -250,7 +253,7 @@ pub(super) enum BackgroundReply {
 /// every [`DraftOutbox::INTERVAL`], so typing costs one request per interval.
 #[derive(Default)]
 struct DraftOutbox {
-    pending: HashMap<DraftId, Draft>,
+    pending: HashMap<DraftId, (Ticket, Option<Draft>)>,
     due: Option<tokio::time::Instant>,
 }
 
@@ -267,21 +270,44 @@ impl DraftOutbox {
         }
     }
 
-    fn save(&mut self, draft: Draft) {
-        self.pending.insert(draft.id, draft);
+    fn write(&mut self, id: DraftId, ticket: Ticket, draft: Option<Draft>) {
+        self.pending.insert(id, (ticket, draft));
         self.due
             .get_or_insert_with(|| tokio::time::Instant::now() + Self::INTERVAL);
     }
 
-    async fn delete(&mut self, client: &Client, draft: DraftId) -> viz_client::Result<()> {
-        self.pending.remove(&draft);
-        client.request(&DeleteDraft { draft }).await.map(drop)
-    }
-
-    async fn flush(&mut self, client: &Client) -> viz_client::Result<()> {
+    async fn flush(&mut self, session: &Session<'_>) -> viz_client::Result<()> {
         self.due = None;
-        for (_, draft) in self.pending.drain() {
-            client.request(&SaveDraft { draft }).await?;
+        let mut written = Vec::new();
+        for (&id, (ticket, draft)) in &self.pending {
+            let result = if let Some(draft) = draft {
+                session
+                    .client
+                    .request(&SaveDraft {
+                        draft: draft.clone(),
+                    })
+                    .await
+            } else {
+                session.client.request(&DeleteDraft { draft: id }).await
+            };
+            match result {
+                Ok(_) => written.push((id, *ticket)),
+                Err(Error::Closed) => return Err(Error::Closed),
+                Err(error) => tracing::warn!(%id, %error, "draft write failed"),
+            }
+        }
+        if !self.pending.is_empty() {
+            self.due = Some(tokio::time::Instant::now() + Self::INTERVAL);
+        }
+        if !written.is_empty() {
+            let rev = session.client.request(&ListDrafts {}).await?.rev;
+            for &(id, _) in &written {
+                self.pending.remove(&id);
+            }
+            session.dispatch(ServerMsg::DraftsWritten { written, rev });
+        }
+        if self.pending.is_empty() {
+            self.due = None;
         }
         Ok(())
     }
@@ -295,6 +321,9 @@ pub(super) struct Session<'a> {
     pub(super) environment: Arc<str>,
     pub(super) workspace_rev: u64,
     pub(super) watched: Option<ThreadId>,
+    pub(super) watch_generation: Ticket,
+    retiring_watch: Option<(ThreadId, Ticket)>,
+    awaiting_baseline: bool,
     pub(super) git_watched: Option<ThreadId>,
     pub(super) jobs: JoinSet<BackgroundReply>,
 }
@@ -305,6 +334,7 @@ impl Session<'_> {
         self.content.close();
     }
 
+    #[expect(clippy::too_many_lines, reason = "single connection event loop")]
     async fn drive(
         &mut self,
         mut notifications: mpsc::Receiver<Notification>,
@@ -312,6 +342,7 @@ impl Session<'_> {
         selected: &mut Option<ThreadId>,
     ) -> Ended {
         let mut configs: std::collections::VecDeque<(
+            Ticket,
             ThreadId,
             String,
             viz_client::protocol::OptionValue,
@@ -319,7 +350,7 @@ impl Session<'_> {
         let mut configuring = false;
         let mut drafts = DraftOutbox::default();
         loop {
-            if !configuring && let Some((thread, option, value)) = configs.pop_front() {
+            if !configuring && let Some((ticket, thread, option, value)) = configs.pop_front() {
                 configuring = true;
                 let client = self.client.clone();
                 self.jobs.spawn(async move {
@@ -330,12 +361,12 @@ impl Session<'_> {
                             value,
                         })
                         .await;
-                    BackgroundReply::Configured(result)
+                    BackgroundReply::Configured(ticket, result)
                 });
             }
             let result = tokio::select! {
                 () = drafts.due(), if drafts.is_pending() => {
-                    drafts.flush(&self.client).await
+                    drafts.flush(self).await
                 }
                 notification = notifications.recv() => match notification {
                     Some(notification) => self.on_notification(notification).await,
@@ -355,8 +386,9 @@ impl Session<'_> {
                         }
                         result
                     }
-                    Some(Ok(BackgroundReply::Configured(result))) => {
+                    Some(Ok(BackgroundReply::Configured(ticket, result))) => {
                         configuring = false;
+                        self.dispatch(ServerMsg::Configured(ticket));
                         result
                     }
                     Some(Ok(BackgroundReply::Git { reply, refresh })) => {
@@ -368,16 +400,17 @@ impl Session<'_> {
                         return Ended::Lost(Error::Closed);
                     }
                 },
-                command = commands.recv() => match command {
+                command = commands.recv(), if !self.awaiting_baseline => match command {
                     Some(ServerEffect::Environment { environment, thread }) => {
-                        let _ = drafts.flush(&self.client).await;
+                        let _ = drafts.flush(self).await;
                         return Ended::Environment { target: environment, thread };
                     }
-                    Some(ServerEffect::SaveDraft(draft)) => {
-                        drafts.save(draft);
+                    Some(ServerEffect::WriteDraft { session, id, ticket, draft }) => {
+                        if session == self.id {
+                            drafts.write(id, ticket, draft);
+                        }
                         Ok(())
                     }
-                    Some(ServerEffect::DeleteDraft(draft)) => drafts.delete(&self.client, draft).await,
                     Some(ServerEffect::Git { request: git::Request::Watch(next), .. }) => self.watch_git(next).await,
                     Some(ServerEffect::Git { thread, serial, request }) => {
                         if self.watched == Some(thread) {
@@ -390,13 +423,13 @@ impl Session<'_> {
                         }
                         Ok(())
                     }
-                    Some(ServerEffect::Configure { thread, option, value }) => {
-                        configs.push_back((thread, option, value));
+                    Some(ServerEffect::Configure { ticket, thread, option, value }) => {
+                        configs.push_back((ticket, thread, option, value));
                         Ok(())
                     }
                     Some(command) => self.on_command(command, selected).await,
                     None => {
-                        let _ = drafts.flush(&self.client).await;
+                        let _ = drafts.flush(self).await;
                         return Ended::Quit;
                     }
                 },
@@ -512,8 +545,8 @@ impl Session<'_> {
                 self.answer(answer);
                 Ok(())
             }
-            ServerEffect::Select(thread) => {
-                self.select(thread).await?;
+            ServerEffect::Select(thread, generation) => {
+                self.select(thread, generation).await?;
                 *selected = self.watched;
                 Ok(())
             }
@@ -522,12 +555,15 @@ impl Session<'_> {
                 *selected = None;
                 Ok(())
             }
-            ServerEffect::Create {
-                draft,
-                params,
-                recovery,
+            ServerEffect::Submit {
+                session,
+                key,
+                request,
+                attachments,
             } => {
-                self.launch(draft, *params, recovery);
+                if session == self.id {
+                    self.submit(key, request, attachments);
+                }
                 Ok(())
             }
             ServerEffect::CancelTask(task) => {
@@ -550,23 +586,20 @@ impl Session<'_> {
                 });
                 Ok(())
             }
-            ServerEffect::Environment { .. } => {
-                unreachable!("environment changes replace the session")
-            }
-            ServerEffect::LoadDraft(id) => {
-                self.load_draft(id);
-                Ok(())
-            }
-            ServerEffect::Harnesses => {
-                self.refresh_harnesses();
+            ServerEffect::LoadHarnesses(ticket) => {
+                self.refresh_harnesses(ticket);
                 Ok(())
             }
             ServerEffect::Access { thread, access } => {
                 self.set_access(thread, access);
                 Ok(())
             }
-            ServerEffect::HarnessOptions { harness, model } => {
-                self.harness_options(harness, model);
+            ServerEffect::HarnessOptions {
+                ticket,
+                harness,
+                model,
+            } => {
+                self.harness_options(ticket, harness, model);
                 Ok(())
             }
             ServerEffect::Update {
@@ -596,8 +629,8 @@ impl Session<'_> {
                 });
                 Ok(())
             }
-            ServerEffect::LoadCheckouts(project) => {
-                self.load_checkouts(project);
+            ServerEffect::LoadCheckouts { project, ticket } => {
+                self.load_checkouts(project, ticket);
                 Ok(())
             }
             ServerEffect::Move { thread, worktree } => {
@@ -614,9 +647,6 @@ impl Session<'_> {
                 let client = self.client.clone();
                 self.spawn_done(async move { client.stop_thread(id).await });
                 Ok(())
-            }
-            ServerEffect::SaveDraft(_) | ServerEffect::DeleteDraft(_) => {
-                unreachable!("the session loop sends drafts")
             }
             ServerEffect::Resume(thread) => {
                 let client = self.client.clone();
@@ -665,8 +695,13 @@ impl Session<'_> {
                 self.search_threads(request, query);
                 Ok(())
             }
-            ServerEffect::LoadHistory { thread, anchor } => {
-                self.load_history(thread, anchor);
+            ServerEffect::LoadHistory {
+                generation,
+                ticket,
+                thread,
+                anchor,
+            } => {
+                self.load_history(generation, ticket, thread, anchor);
                 Ok(())
             }
             ServerEffect::Notify {
@@ -685,8 +720,9 @@ impl Session<'_> {
                 platform::spawn_attach(self.ui, scope, target, source);
                 Ok(())
             }
-            ServerEffect::SendInput { input, recovery } => {
-                self.send_input(input, recovery);
+            ServerEffect::SendInput(input) => {
+                let client = self.client.clone();
+                self.spawn_done(async move { client.send(&input).await.map(drop) });
                 Ok(())
             }
             ServerEffect::Fork {
@@ -725,17 +761,24 @@ impl Session<'_> {
                 self.read_thread_attachment(thread, id, preview_request);
                 Ok(())
             }
-            ServerEffect::Reconnect | ServerEffect::Git { .. } | ServerEffect::Configure { .. } => {
-                Ok(())
-            }
+            ServerEffect::Reconnect
+            | ServerEffect::Git { .. }
+            | ServerEffect::Configure { .. }
+            | ServerEffect::Environment { .. }
+            | ServerEffect::WriteDraft { .. } => Ok(()),
         }
     }
 
-    async fn select(&mut self, thread: ThreadId) -> viz_client::Result<()> {
-        if let Err(error) = self.switch(Some(thread)).await {
+    async fn select(&mut self, thread: ThreadId, generation: Ticket) -> viz_client::Result<()> {
+        if self.watched == Some(thread) {
+            self.client.unwatch(thread).await?;
+            self.watched = None;
+        }
+        if let Err(error) = self.client.watch(thread).await {
             let previous = self.watched;
             let closed = matches!(error, Error::Closed);
             self.dispatch(ServerMsg::SelectFailed {
+                generation,
                 failed: thread,
                 previous,
                 error: error.to_string(),
@@ -745,7 +788,23 @@ impl Session<'_> {
             }
             return Ok(());
         }
+        if let Some(old) = self.retiring_watch.take() {
+            self.client.unwatch(old.0).await?;
+        }
+        self.retiring_watch = self.watched.map(|old| (old, self.watch_generation));
+        self.watched = Some(thread);
+        self.watch_generation = generation;
+        self.awaiting_baseline = true;
         Ok(())
+    }
+
+    fn generation_for(&self, thread: ThreadId) -> Option<Ticket> {
+        if self.watched == Some(thread) && !self.awaiting_baseline {
+            return Some(self.watch_generation);
+        }
+        self.retiring_watch
+            .filter(|(old, _)| *old == thread)
+            .map(|(_, generation)| generation)
     }
 
     async fn on_notification(&mut self, notification: Notification) -> viz_client::Result<()> {
@@ -775,18 +834,23 @@ impl Session<'_> {
                 }
             }
             Notification::HarnessesChanged(_) => {
-                self.refresh_harnesses();
+                self.dispatch(ServerMsg::HarnessesChanged);
                 Ok(())
             }
             Notification::ThreadState { thread, state } => {
-                if self.watched == Some(thread) {
-                    self.dispatch(ServerMsg::ThreadState { thread, state });
+                if let Some(generation) = self.generation_for(thread) {
+                    self.dispatch(ServerMsg::ThreadState {
+                        generation,
+                        thread,
+                        state,
+                    });
                 }
                 Ok(())
             }
             Notification::ThreadLive { thread, delta } => {
-                if self.watched == Some(thread) {
+                if let Some(generation) = self.generation_for(thread) {
                     self.dispatch(ServerMsg::ThreadLive {
+                        generation,
                         thread,
                         delta: Box::new(delta),
                     });
@@ -799,13 +863,23 @@ impl Session<'_> {
                 reset,
                 before,
             } => {
-                if self.watched == Some(thread) {
+                if reset && self.watched == Some(thread) {
+                    self.awaiting_baseline = false;
+                }
+                if let Some(generation) = self.generation_for(thread) {
                     self.dispatch(ServerMsg::ThreadView {
+                        generation,
                         thread,
                         entries,
                         reset,
                         before,
                     });
+                    if reset
+                        && self.watched == Some(thread)
+                        && let Some((old, _)) = self.retiring_watch.take()
+                    {
+                        self.client.unwatch(old).await?;
+                    }
                 }
                 Ok(())
             }
@@ -821,6 +895,9 @@ impl Session<'_> {
     }
 
     async fn switch(&mut self, thread: Option<ThreadId>) -> viz_client::Result<()> {
+        if let Some((old, _)) = self.retiring_watch.take() {
+            self.client.unwatch(old).await?;
+        }
         if thread == self.watched {
             return Ok(());
         }

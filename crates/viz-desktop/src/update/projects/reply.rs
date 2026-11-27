@@ -14,18 +14,19 @@ use crate::{
 
 pub(in crate::update) fn reply(
     model: &mut Model,
-    request: u64,
+    request: crate::model::Ticket,
     result: Result<ProjectReply, String>,
     effects: &mut Vec<Effect>,
 ) {
-    let valid = if let Some(current) = page_mut(model).filter(|page| page.request == request) {
+    let valid = if let Some(current) = page_mut(model).filter(|page| page.request == Some(request))
+    {
         current.pending = false;
         current.write_pending = false;
         true
     } else {
         model.palette.open
             && model.palette.pages.stack.is_empty()
-            && request == model.palette.pages.request
+            && Some(request) == model.palette.pages.request
     };
     let result = match result {
         Ok(result) => result,

@@ -8,52 +8,72 @@ use viz_client::protocol::{Draft, DraftId};
 use super::selection::{clear_selection, focus_draft};
 use crate::{
     effects::{EditSync, Effect, ServerEffect},
-    model::{LaunchDraft, Model, PaneSwitch, drafts::is_blank, time::now_ms},
+    model::{
+        LaunchDraft, Model, PaneSwitch,
+        drafts::{is_blank, wire_prompt},
+        time::now_ms,
+    },
 };
 
 /// Saves the open draft when it changed since the server last saw it, and
 /// discards the server copy once it is emptied (sent or cleared).
 pub(super) fn sync(model: &mut Model, effects: &mut Vec<Effect>) {
-    if !model.connected() {
+    if model.composer.editing_queued.is_some() {
         return;
     }
-    let Some(open) = model.open_draft() else {
+    let Some((id, target)) = model.open_draft_target() else {
         return;
     };
-    if model
-        .composer
-        .synced
-        .as_ref()
-        .is_some_and(|(id, ..)| *id != open.0)
-    {
-        model.composer.synced = None;
-    }
-    if is_blank(&open.2) {
-        if let Some((id, ..)) = model.composer.synced.take() {
-            effects.push(Effect::Server(ServerEffect::DeleteDraft(id)));
-        }
+    let previous = model.composer.draft_target.as_ref();
+    if !model.composer.draft_dirty && previous.is_none_or(|(_, previous)| *previous == target) {
         return;
     }
-    if model.composer.synced.as_ref() != Some(&open) {
-        let (id, target, prompt) = open.clone();
-        effects.push(Effect::Server(ServerEffect::SaveDraft(Draft {
+    model.composer.draft_dirty = false;
+    let prompt = wire_prompt(&model.composer.draft);
+    if is_blank(&prompt) {
+        if model.composer.draft_target.take().is_some() {
+            write(model, id, None, effects);
+        }
+    } else {
+        model.composer.draft_target = Some((id, target.clone()));
+        save(model, id, target, prompt, effects);
+    }
+}
+
+pub(super) fn save(
+    model: &mut Model,
+    id: DraftId,
+    target: viz_client::protocol::DraftTarget,
+    prompt: viz_client::protocol::Prompt,
+    effects: &mut Vec<Effect>,
+) {
+    if is_blank(&prompt) {
+        return;
+    }
+    write(
+        model,
+        id,
+        Some(Draft {
             id,
             target,
             prompt,
             updated_at: now_ms(),
-        })));
-        model.composer.synced = Some(open);
-    }
+        }),
+        effects,
+    );
 }
 
 /// Puts the open draft away: flushes it, then parks the selected thread's
 /// composer text or the unlaunched thread in the cache.
 pub(super) fn leave(model: &mut Model, effects: &mut Vec<Effect>) {
+    super::composer_actions::leave_queued(model);
     sync(model, effects);
-    model.composer.synced = None;
+    model.composer.draft_target = None;
+    model.composer.draft_dirty = false;
     let draft = mem::take(&mut model.composer.draft);
+    let sending = model.launch_sending();
     if let Some(thread) = model.selection.new_thread.take() {
-        if !draft.is_empty() && !thread.sending {
+        if !draft.is_empty() && !sending {
             model
                 .cache_mut()
                 .launch_drafts
@@ -70,9 +90,10 @@ pub(super) fn leave(model: &mut Model, effects: &mut Vec<Effect>) {
 
 /// Marks the composer's freshly restored draft as what the server holds.
 pub(super) fn entered(model: &mut Model) {
-    model.composer.synced = model
-        .open_draft()
-        .filter(|(_, _, prompt)| !is_blank(prompt));
+    model.composer.draft_dirty = false;
+    model.composer.draft_target = (!model.composer.draft.is_empty())
+        .then(|| model.open_draft_target())
+        .flatten();
 }
 
 /// Reopens a waiting unlaunched thread's draft in the composer.
@@ -92,7 +113,7 @@ pub(super) fn open(model: &mut Model, id: DraftId, effects: &mut Vec<Effect>) {
     clear_selection(model, effects);
     effects.push(Effect::Server(ServerEffect::ClearSelection));
     thread.loading_choices = true;
-    effects.push(Effect::Server(ServerEffect::LoadDraft(id)));
+    super::load_harnesses(model, effects);
     effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
         text: draft.text.clone(),
         pills: draft.pills.clone(),
@@ -112,7 +133,8 @@ pub(super) fn discard(model: &mut Model, id: DraftId, effects: &mut Vec<Effect>)
         .is_some_and(|thread| thread.id == id)
     {
         model.selection.new_thread = None;
-        model.composer.synced = None;
+        model.composer.draft_target = None;
+        model.composer.draft_dirty = false;
         clear_selection(model, effects);
     } else {
         model
@@ -120,5 +142,38 @@ pub(super) fn discard(model: &mut Model, id: DraftId, effects: &mut Vec<Effect>)
             .launch_drafts
             .retain(|waiting| waiting.thread.id != id);
     }
-    effects.push(Effect::Server(ServerEffect::DeleteDraft(id)));
+    write(model, id, None, effects);
+}
+
+fn write(model: &mut Model, id: DraftId, draft: Option<Draft>, effects: &mut Vec<Effect>) {
+    let ticket = model.ticket();
+    model.cache_mut().draft_writes.insert(
+        id,
+        crate::model::drafts::DraftWrite {
+            ticket,
+            draft: draft.clone(),
+            ack: None,
+        },
+    );
+    if model.connected() {
+        effects.push(Effect::Server(ServerEffect::WriteDraft {
+            session: model.connection.live.id,
+            ticket,
+            id,
+            draft,
+        }));
+    }
+}
+
+pub(super) fn resend(model: &Model, effects: &mut Vec<Effect>) {
+    for (&id, write) in &model.cache().draft_writes {
+        if write.ack.is_none() {
+            effects.push(Effect::Server(ServerEffect::WriteDraft {
+                session: model.connection.live.id,
+                ticket: write.ticket,
+                id,
+                draft: write.draft.clone(),
+            }));
+        }
+    }
 }

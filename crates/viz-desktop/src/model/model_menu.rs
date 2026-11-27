@@ -109,6 +109,7 @@ pub struct ModelMenuState {
     pub expanded: BTreeSet<String>,
     /// Model value whose thinking levels are being fetched.
     pub loading_levels: Option<String>,
+    pub levels_ticket: Option<super::Ticket>,
     /// Whether the footer's access-mode popover is open.
     pub access_open: bool,
     /// Access mode hovered or focused in the access popover.
@@ -162,7 +163,7 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
     if let Some(draft) = &model.selection.new_thread {
         let entry = draft
             .active_harness(model.harnesses())
-            .filter(|_| !draft.sending)?;
+            .filter(|_| !model.launch_sending())?;
         return Some(PickerScope {
             target: OptionTarget::Draft(draft),
             harness: &entry.id,

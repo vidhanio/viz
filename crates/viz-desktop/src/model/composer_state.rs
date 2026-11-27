@@ -105,6 +105,12 @@ impl DraftData {
     }
 }
 
+/// Editor content captured for a reducer transition.
+pub struct DraftSnapshot {
+    pub text: String,
+    pub pills: Vec<DraftPill>,
+}
+
 /// Which composer target initiated an asynchronous attachment read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttachmentTarget {
@@ -112,6 +118,10 @@ pub enum AttachmentTarget {
     Draft(viz_client::protocol::DraftId),
     /// Existing server thread.
     Thread(ThreadId),
+    Queued {
+        thread: ThreadId,
+        run: RunId,
+    },
 }
 
 /// Kind of inline composer completion trigger.
@@ -158,7 +168,8 @@ pub struct CompletionState {
     pub token: Option<CompletionToken>,
     /// Monotonic request id matching asynchronous file search
     /// replies.
-    pub request: u64,
+    pub request: Option<super::Ticket>,
+    pub root: Option<viz_client::protocol::FileRoot>,
     /// Clock deadline for debounced server search.
     pub due: Option<f64>,
     /// Latest ranked file-search outcome for `request`.
@@ -179,7 +190,7 @@ impl CompletionState {
     /// Resets completion state and invalidates any in-flight search.
     pub fn reset(&mut self) {
         self.token = None;
-        self.request = self.request.wrapping_add(1);
+        self.request = None;
         self.due = None;
         self.files = None;
         self.files_query = None;
@@ -197,7 +208,7 @@ impl CompletionState {
             .is_some_and(|prev| prev.kind == token.kind);
         if same_kind {
             self.token = Some(token);
-            self.request = self.request.wrapping_add(1);
+            self.request = None;
             self.due = None;
             self.highlighted = 0;
             self.thinking_index = None;
@@ -295,6 +306,12 @@ pub struct DraftBranchPickerState {
     pub highlighted: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct QueuedEdit {
+    pub run: RunId,
+    pub ordinary: DraftData,
+}
+
 /// Pure composer state: active draft, pickers, completions, and model
 /// favorites.
 ///
@@ -307,11 +324,14 @@ pub struct DraftBranchPickerState {
     reason = "four independent composer UI state flags"
 )]
 pub struct ComposerState {
-    /// Active attachment state. Desktop lends the widget's live text and
-    /// outline marks to the reducer for transitions that consume a draft.
+    /// Active attachment state with an editor snapshot during draft
+    /// transitions.
     pub draft: DraftData,
-    /// What the server holds for the open draft.
-    pub synced: super::drafts::Synced,
+    pub draft_dirty: bool,
+    pub draft_target: Option<(
+        viz_client::protocol::DraftId,
+        viz_client::protocol::DraftTarget,
+    )>,
     /// Whether the composer text field currently has keyboard focus.
     pub draft_focused: bool,
     /// True while files are being dragged over the composer drop zone.
@@ -335,9 +355,7 @@ pub struct ComposerState {
     /// Unsent draft stashed when entering prompt history recall.
     pub history_stash: Option<DraftData>,
     /// Queued run currently loaded into the composer for inline editing.
-    pub editing_queued: Option<RunId>,
-    /// Draft stashed while editing a queued message.
-    pub editing_stash: Option<DraftData>,
+    pub editing_queued: Option<QueuedEdit>,
     /// Whether queued messages past the first 3 are expanded.
     pub queued_expanded: bool,
     /// Optional compact-before-send toggle when context usage is high.
@@ -428,17 +446,16 @@ pub struct PaletteState {
     pub filter: String,
     /// Keyboard-highlighted choice, if explicitly moved.
     pub active: Option<PaletteChoice>,
-    /// Monotonic request counter rejecting stale search replies.
-    pub request: u64,
     /// Server transcript search phase.
     pub search: PaletteSearch,
+    pub search_ticket: Option<super::Ticket>,
 }
 
 impl PaletteState {
     /// Invalidates any pending transcript search.
     pub fn invalidate(&mut self) {
-        self.request = self.request.wrapping_add(1);
         self.search = PaletteSearch::Idle;
+        self.search_ticket = None;
     }
 
     /// Completed transcript search hits, or empty while pending/errored.

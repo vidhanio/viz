@@ -151,7 +151,7 @@ pub(super) fn close(model: &mut Model, effects: &mut Vec<Effect>) {
     model.palette.open = false;
     model.palette.pages.stack.clear();
     model.palette.pages.due = None;
-    model.palette.pages.request = model.palette.pages.request.wrapping_add(1);
+    model.palette.pages.request = None;
     model.palette.query.clear();
     model.palette.filter.clear();
     model.palette.active = None;
@@ -180,8 +180,9 @@ fn poll(model: &mut Model, clock: f64, effects: &mut Vec<Effect>) {
     match model.palette.search {
         PaletteSearch::Idle => schedule_debounce(model, clock, effects),
         PaletteSearch::Debouncing(due) if clock >= due => {
-            let request = model.palette.request;
+            let request = model.ticket();
             let query = model.palette.query.trim().to_owned();
+            model.palette.search_ticket = Some(request);
             model.palette.search = PaletteSearch::Pending;
             effects.push(Effect::Server(ServerEffect::SearchThreads {
                 request,
@@ -357,6 +358,14 @@ pub(super) fn continue_message_jump(model: &mut Model, effects: &mut Vec<Effect>
         return;
     };
     if model.selection.selected != Some(thread) {
+        if model
+            .selection
+            .watch
+            .requested()
+            .is_some_and(|requested| requested.thread == thread)
+        {
+            return;
+        }
         model.palette.message_jump = None;
         return;
     }
@@ -380,12 +389,25 @@ pub(super) fn request_history(
     anchor: EntryAnchor,
     effects: &mut Vec<Effect>,
 ) {
-    let open = model.cache_mut().open_thread_mut(thread);
-    if open.history_request == Some(anchor) {
+    if model.history_request() == Some(anchor) {
         return;
     }
-    open.history_request = Some(anchor);
-    effects.push(Effect::Server(ServerEffect::LoadHistory { thread, anchor }));
+    let Some(watch) = model
+        .selection
+        .watch
+        .live()
+        .filter(|watch| watch.thread == thread)
+    else {
+        return;
+    };
+    let ticket = model.ticket();
+    model.cache_mut().open_thread_mut(thread).history_request = Some((anchor, ticket));
+    effects.push(Effect::Server(ServerEffect::LoadHistory {
+        generation: watch.generation,
+        ticket,
+        thread,
+        anchor,
+    }));
 }
 
 pub(super) fn reveal_message(

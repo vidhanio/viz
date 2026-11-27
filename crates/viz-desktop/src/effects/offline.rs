@@ -56,7 +56,7 @@ pub(super) enum Offline {
 )]
 pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
     match command {
-        ServerEffect::Select(thread) => Offline::Select(thread),
+        ServerEffect::Select(thread, _) => Offline::Select(thread),
         ServerEffect::ClearSelection => Offline::ClearSelection,
         ServerEffect::Environment {
             environment,
@@ -66,36 +66,25 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
             thread,
         },
         ServerEffect::Reconnect => Offline::Reconnect,
-        ServerEffect::Create {
-            draft, recovery, ..
-        } => Offline::Dispatch(Msg::Server(ServerMsg::LaunchFailed {
-            draft,
-            recovery,
-            title: "Offline".into(),
-            detail: None,
-        })),
-        ServerEffect::LoadDraft(draft) => {
-            Offline::Dispatch(Msg::Server(ServerMsg::DraftHarnessesLoaded {
-                draft,
-                result: None,
+        ServerEffect::Submit { key, .. } => {
+            Offline::Dispatch(Msg::Server(ServerMsg::SubmissionFinished {
+                key,
+                outcome: crate::model::submission::SubmissionOutcome::Unknown,
             }))
         }
-        ServerEffect::SendInput {
-            input, recovery, ..
-        } => Offline::Dispatch(Msg::Server(ServerMsg::SendFailed {
-            thread: input.thread,
-            recovery,
-            title: "Offline".into(),
-            detail: None,
-        })),
-        ServerEffect::UpdateQueued {
-            thread, recovery, ..
-        } => Offline::Dispatch(Msg::Server(ServerMsg::SendFailed {
-            thread,
-            recovery: Some(recovery),
-            title: "Offline".into(),
-            detail: None,
-        })),
+        ServerEffect::LoadHarnesses(ticket) => {
+            Offline::Dispatch(Msg::Server(ServerMsg::HarnessesSynced {
+                ticket,
+                result: Err("Server disconnected".into()),
+            }))
+        }
+        ServerEffect::UpdateQueued { run, recovery, .. } => {
+            Offline::Dispatch(Msg::Server(ServerMsg::QueuedEditFailed {
+                run,
+                recovery,
+                detail: "Server disconnected".into(),
+            }))
+        }
         ServerEffect::ProjectPalette(request, _) => {
             Offline::Dispatch(Msg::Server(ServerMsg::ProjectPalette {
                 environment: active_env.to_owned(),
@@ -109,13 +98,18 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
                 result: Err("Offline".into()),
             }))
         }
-        ServerEffect::LoadHistory { thread, anchor } => {
-            Offline::Dispatch(Msg::Server(ServerMsg::HistoryLoaded {
-                thread,
-                anchor,
-                page: None,
-            }))
-        }
+        ServerEffect::LoadHistory {
+            generation,
+            ticket,
+            thread,
+            anchor,
+        } => Offline::Dispatch(Msg::Server(ServerMsg::HistoryLoaded {
+            generation,
+            ticket,
+            thread,
+            anchor,
+            page: None,
+        })),
         ServerEffect::ReadEntry { thread, key, entry } => {
             Offline::Dispatch(Msg::Server(ServerMsg::EntryLoaded {
                 thread,
@@ -150,6 +144,9 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
             title: "Offline".into(),
             detail: "Server disconnected".into(),
         })),
+        ServerEffect::Configure { ticket, .. } => {
+            Offline::Dispatch(Msg::Server(ServerMsg::Configured(ticket)))
+        }
         ServerEffect::Answer(answer) => Offline::Dispatch(Msg::Requests(
             crate::update::requests::RequestMsg::Finished(
                 answer.request,
@@ -175,15 +172,13 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
             body,
         },
         ServerEffect::SearchFiles { .. }
-        | ServerEffect::LoadCheckouts(_)
+        | ServerEffect::LoadCheckouts { .. }
         | ServerEffect::HarnessOptions { .. }
-        | ServerEffect::Harnesses
         | ServerEffect::Git { .. }
-        | ServerEffect::SaveDraft(_)
-        | ServerEffect::DeleteDraft(_) => Offline::Ignore,
-        ServerEffect::CancelTask(_)
+        | ServerEffect::WriteDraft { .. } => Offline::Ignore,
+        ServerEffect::SendInput(_)
+        | ServerEffect::CancelTask(_)
         | ServerEffect::Access { .. }
-        | ServerEffect::Configure { .. }
         | ServerEffect::Retitle(_)
         | ServerEffect::Delete { .. }
         | ServerEffect::Move { .. }

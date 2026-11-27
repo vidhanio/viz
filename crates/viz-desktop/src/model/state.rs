@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use viz_client::protocol::{
     AccessMode, DraftId, EntryId, Environment, Harness, OptionValue, Project, ThreadId,
-    ThreadSummary, WorktreeTarget,
+    WorktreeTarget,
 };
 
 use super::{
@@ -72,6 +72,7 @@ pub const MAX_CONCURRENT_ENTRY_FETCHES: usize = 2;
 /// WebSocket drops or switches environments.
 #[derive(Debug, Clone, Default)]
 pub struct LiveSession {
+    pub harness_request: Option<super::Ticket>,
     /// Active connection session id (`SessionId(0)` when disconnected).
     pub id: SessionId,
     /// Whether the local desktop shares the active server's machine.
@@ -286,11 +287,62 @@ impl NewThread {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadWatch {
+    pub thread: ThreadId,
+    pub generation: super::Ticket,
+}
+
+/// A replacement watch keeps its predecessor live until the new baseline.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum WatchPhase {
+    #[default]
+    Closed,
+    Loading {
+        requested: ThreadWatch,
+        previous: Option<ThreadWatch>,
+    },
+    Live(ThreadWatch),
+}
+
+impl WatchPhase {
+    pub const fn live(self) -> Option<ThreadWatch> {
+        match self {
+            Self::Closed => None,
+            Self::Loading { previous, .. } => previous,
+            Self::Live(watch) => Some(watch),
+        }
+    }
+
+    pub const fn requested(self) -> Option<ThreadWatch> {
+        match self {
+            Self::Loading { requested, .. } => Some(requested),
+            Self::Closed | Self::Live(_) => None,
+        }
+    }
+
+    pub const fn begin(&mut self, requested: ThreadWatch) {
+        *self = Self::Loading {
+            requested,
+            previous: self.live(),
+        };
+    }
+
+    pub fn fail(&mut self, requested: ThreadWatch) -> bool {
+        if self.requested() != Some(requested) {
+            return false;
+        }
+        *self = self.live().map_or(Self::Closed, Self::Live);
+        true
+    }
+}
+
 /// Active thread, draft, switch direction, and back/forward navigation stacks.
 #[derive(Debug, Clone, Default)]
 pub struct SelectionState {
     /// Currently open thread in the main pane.
     pub selected: Option<ThreadId>,
+    pub watch: WatchPhase,
     /// Active unsent new-thread draft, mutually exclusive with `selected`.
     pub new_thread: Option<NewThread>,
     /// How the most recent thread change moves the main pane and title.
@@ -506,93 +558,5 @@ impl Default for DisclosureState {
             tool_clock: 0,
             focused: true,
         }
-    }
-}
-
-/// Undo snapshot recorded before an optimistic cache mutation.
-#[derive(Debug, Clone)]
-pub enum OptimisticUndo {
-    /// Restores a thread summary's prior fields after a failed update/triage.
-    ThreadSummary {
-        /// Environment cache key where the mutation ran.
-        env: String,
-        /// Thread id.
-        id: ThreadId,
-        /// Snapshot of the summary prior to optimistic mutation.
-        prior: Box<ThreadSummary>,
-    },
-    /// Restores a project's prior pinned state after a failed pin toggle.
-    ProjectPin {
-        /// Environment cache key.
-        env: String,
-        /// Project path.
-        path: String,
-        /// Pinned flag before toggle.
-        prior_pinned: bool,
-    },
-}
-
-#[derive(Debug, Clone)]
-struct PendingOptimistic {
-    base_rev: u64,
-    undo: OptimisticUndo,
-}
-
-/// Tracks in-flight optimistic edits so server failures roll back cleanly and
-/// superseding revisioned server deltas retire stale snapshots automatically.
-#[derive(Debug, Clone, Default)]
-pub struct OptimisticLedger {
-    next_id: u64,
-    pending: BTreeMap<u64, PendingOptimistic>,
-}
-
-impl OptimisticLedger {
-    /// Records an undo snapshot anchored at `base_rev` and returns its unique
-    /// mutation id.
-    pub fn record(&mut self, base_rev: u64, undo: OptimisticUndo) -> u64 {
-        self.next_id = self.next_id.wrapping_add(1);
-        let id = self.next_id;
-        self.pending
-            .insert(id, PendingOptimistic { base_rev, undo });
-        id
-    }
-
-    /// Drops the undo snapshot once the server acknowledges the mutation.
-    pub fn commit(&mut self, id: u64) {
-        self.pending.remove(&id);
-    }
-
-    /// Takes the undo snapshot when the server rejects the mutation.
-    pub fn take(&mut self, id: u64) -> Option<OptimisticUndo> {
-        self.pending.remove(&id).map(|entry| entry.undo)
-    }
-
-    /// Retires optimistic thread edits superseded by an authoritative server
-    /// delta for `(env, thread)` at `rev > base_rev`.
-    pub fn retire_thread(&mut self, env: &str, thread: ThreadId, rev: u64) {
-        self.pending.retain(|_, entry| {
-            !(rev > entry.base_rev
-                && matches!(
-                    &entry.undo,
-                    OptimisticUndo::ThreadSummary { env: e, id, .. } if e == env && *id == thread
-                ))
-        });
-    }
-
-    /// Retires optimistic project pin edits superseded by an authoritative
-    /// server delta for `(env, path)` at `rev > base_rev`.
-    pub fn retire_project(&mut self, env: &str, path: &str, rev: u64) {
-        self.pending.retain(|_, entry| {
-            !(rev > entry.base_rev
-                && matches!(
-                    &entry.undo,
-                    OptimisticUndo::ProjectPin { env: e, path: p, .. } if e == env && p == path
-                ))
-        });
-    }
-
-    /// Clears all pending rollbacks (e.g., on environment switch).
-    pub fn clear(&mut self) {
-        self.pending.clear();
     }
 }

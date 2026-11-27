@@ -4,7 +4,7 @@
 use super::{NavKey, selection::focus_draft};
 use crate::{
     effects::{EditSync, EditTarget, Effect, ProjectChange, ServerEffect},
-    model::{Model, OptimisticUndo, draft_branch_options, home_project_options, step_index},
+    model::{Model, draft_branch_options, home_project_options, step_index},
 };
 
 /// Element key of the Home hero Project Picker search input.
@@ -23,11 +23,7 @@ pub const DRAFT_BRANCH_PICKER: &str = "draft-branch";
 pub const HOME_ENV_PICKER: &str = "home-env";
 
 pub(super) fn toggle_home_project_picker(model: &mut Model, effects: &mut Vec<Effect>) {
-    let blocked = model
-        .selection
-        .new_thread
-        .as_ref()
-        .is_some_and(|thread| thread.sending);
+    let blocked = model.launch_sending();
     if model.composer.open_picker.as_deref() == Some(HOME_PROJECT_PICKER) || blocked {
         close_home_project_picker(model, effects);
     } else {
@@ -96,29 +92,19 @@ pub(super) fn toggle_project_pin(model: &mut Model, path: String, effects: &mut 
     if !model.connected() {
         return;
     }
-    let env = model.active_env_key().to_owned();
-    let Some(prior_pinned) = model.cache_mut().project_mut(&path).map(|project| {
-        let prior = project.settings.pinned;
-        project.settings.pinned = !prior;
-        prior
-    }) else {
+    let Some(mut project) = model.cache().project(&path).cloned() else {
         return;
     };
-    let base_rev = model.cache().rev;
-    let op_id = model.optimistic.record(
-        base_rev,
-        OptimisticUndo::ProjectPin {
-            env,
-            path: path.clone(),
-            prior_pinned,
-        },
-    );
+    let pinned = !project.settings.pinned;
+    project.settings.pinned = pinned;
+    let op_id = model.ticket();
+    model
+        .cache_mut()
+        .project_edits
+        .insert(path.clone(), (op_id, project));
     effects.push(Effect::Server(ServerEffect::Project {
         op_id: Some(op_id),
-        change: ProjectChange::Pin {
-            id: path,
-            pinned: !prior_pinned,
-        },
+        change: ProjectChange::Pin { id: path, pinned },
     }));
 }
 
@@ -127,11 +113,7 @@ pub(super) fn toggle_draft_branch_picker(
     project: String,
     effects: &mut Vec<Effect>,
 ) {
-    let blocked = model
-        .selection
-        .new_thread
-        .as_ref()
-        .is_some_and(|draft| draft.sending);
+    let blocked = model.launch_sending();
     if model.composer.open_picker.as_deref() == Some(DRAFT_BRANCH_PICKER) || blocked {
         model.composer.open_picker = None;
         model.composer.draft_branch.query.clear();
@@ -146,7 +128,7 @@ pub(super) fn toggle_draft_branch_picker(
         effects.push(Effect::SyncEdit(EditSync::Clear(
             EditTarget::DraftBranchQuery,
         )));
-        effects.push(Effect::Server(ServerEffect::LoadCheckouts(project)));
+        super::load_checkouts(model, project, effects);
         effects.push(Effect::Focus {
             key: DRAFT_BRANCH_SEARCH,
             select_all: false,

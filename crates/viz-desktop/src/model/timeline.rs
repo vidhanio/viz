@@ -8,6 +8,13 @@ use viz_client::protocol::{EntryId, FileRoot, ThreadId};
 
 use super::{Model, Tool, state::SessionId};
 
+/// Correlates an inline media slot or the open overlay.
+#[derive(Debug, Clone, Copy)]
+pub enum AttachmentRead {
+    Inline(super::Ticket),
+    Preview(u64),
+}
+
 /// Active file or attachment preview overlay state.
 #[derive(Debug, Clone)]
 pub struct FilePreview {
@@ -184,8 +191,6 @@ pub struct TimelineState {
     pub entry_actions: HashMap<(ThreadId, EntryId), EntryAction>,
     /// Open file or attachment preview overlay, if any.
     pub file_preview: Option<FilePreview>,
-    /// Monotonic serial for [`Self::file_preview`] requests.
-    pub file_preview_seq: u64,
 }
 
 impl TimelineState {

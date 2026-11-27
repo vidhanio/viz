@@ -76,8 +76,9 @@ fn page_mut(model: &mut Model) -> Option<&mut ProjectPage> {
 }
 
 fn send(model: &mut Model, command: ProjectRequest, effects: &mut Vec<Effect>) {
+    let ticket = model.ticket();
     let pages = &mut model.palette.pages;
-    pages.request = pages.request.wrapping_add(1);
+    pages.request = Some(ticket);
     if let Some(page) = pages.stack.last_mut() {
         page.request = pages.request;
         page.pending = true;
@@ -90,8 +91,7 @@ fn send(model: &mut Model, command: ProjectRequest, effects: &mut Vec<Effect>) {
         page.error = None;
     }
     effects.push(Effect::Server(ServerEffect::ProjectPalette(
-        pages.request,
-        command,
+        ticket, command,
     )));
 }
 
@@ -102,7 +102,7 @@ pub(super) fn query(model: &mut Model, text: String, clock: f64, effects: &mut V
     current.query = text;
     current.active = None;
     if matches!(current.view, ProjectView::Folders(_)) {
-        current.request = 0;
+        current.request = None;
         current.data = None;
         current.error = None;
         current.pending = true;
@@ -394,12 +394,7 @@ fn submit(model: &mut Model, effects: &mut Vec<Effect>) {
 
 fn open_project(model: &mut Model, project: &Project, effects: &mut Vec<Effect>) {
     palette::close(model, effects);
-    if let Some(draft) = model
-        .selection
-        .new_thread
-        .as_mut()
-        .filter(|draft| !draft.sending)
-    {
+    if let Some(draft) = model.editable_launch() {
         draft.set_project(Some(project));
         effects.push(focus_draft());
         return;

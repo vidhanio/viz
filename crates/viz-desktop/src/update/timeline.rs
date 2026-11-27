@@ -540,6 +540,7 @@ pub(super) fn apply_thread_forked(
     let Forked { thread, prompt } = forked;
     open_thread(model, thread, effects);
     if load_prompt && let Some(prompt) = prompt {
+        super::selection::show_thread(model, thread, effects);
         super::composer_actions::load_prompt(model, &prompt, effects);
         effects.push(focus_draft());
     }
@@ -675,8 +676,7 @@ fn open_entry_preview(
     let Some(thread) = model.selection.selected.filter(|_| model.connected()) else {
         return;
     };
-    model.timeline.file_preview_seq = model.timeline.file_preview_seq.wrapping_add(1);
-    let request = model.timeline.file_preview_seq;
+    let request = model.ticket().number();
     model.timeline.file_preview = Some(FilePreview {
         request,
         path: title,
@@ -739,8 +739,7 @@ fn open_file_preview(
     lines: Option<(usize, usize)>,
     effects: &mut Vec<Effect>,
 ) {
-    model.timeline.file_preview_seq = model.timeline.file_preview_seq.wrapping_add(1);
-    let request = model.timeline.file_preview_seq;
+    let request = model.ticket().number();
     effects.push(Effect::ClearPreviewImage);
     let mut preview = FilePreview {
         request,
@@ -869,8 +868,7 @@ fn open_attachment_preview(
     mime: &str,
     effects: &mut Vec<Effect>,
 ) {
-    model.timeline.file_preview_seq = model.timeline.file_preview_seq.wrapping_add(1);
-    let request = model.timeline.file_preview_seq;
+    let request = model.ticket().number();
     effects.push(Effect::ClearPreviewImage);
     model.timeline.file_preview = Some(crate::model::FilePreview {
         request,
@@ -892,7 +890,7 @@ fn open_attachment_preview(
     effects.push(Effect::Server(ServerEffect::ReadAttachment {
         thread,
         id,
-        preview_request: Some(request),
+        preview_request: crate::model::timeline::AttachmentRead::Preview(request),
     }));
 }
 

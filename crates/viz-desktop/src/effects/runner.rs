@@ -13,6 +13,7 @@ impl Desktop {
         reason = "single exhaustive interpreter over every Effect variant"
     )]
     pub(crate) fn apply_effects(&mut self, effects: Vec<Effect>, mut tx: Option<&mut Tx>) {
+        let mut draft_changed = false;
         for effect in effects {
             match effect {
                 Effect::Server(command) => self.send_server(command, tx.as_deref_mut()),
@@ -139,7 +140,15 @@ impl Desktop {
                         tx.wake_after(duration);
                     }
                 }
-                Effect::SyncEdit(sync) => self.apply_edit_sync(sync),
+                Effect::SyncEdit(sync) => {
+                    draft_changed |= matches!(
+                        sync,
+                        EditSync::InsertDraftRefs(_)
+                            | EditSync::InsertDraftPill { .. }
+                            | EditSync::ReplaceDraftRange { .. }
+                    );
+                    self.apply_edit_sync(sync);
+                }
                 Effect::SyncSidebarPane { open, width } => {
                     if let Some(width) = width {
                         self.widgets.sidebar_pane.set_width(width);
@@ -149,6 +158,11 @@ impl Desktop {
                     }
                 }
             }
+        }
+        if draft_changed {
+            let msg = crate::update::Msg::Composer(crate::update::ComposerMsg::DraftChanged);
+            let follow_up = self.reduce(msg);
+            self.apply_effects(follow_up, tx);
         }
     }
 

@@ -13,7 +13,7 @@ impl Session<'_> {
     pub(super) fn search_files(
         &mut self,
         root: viz_client::protocol::FileRoot,
-        request: u64,
+        request: crate::model::Ticket,
         query: String,
     ) {
         let client = self.client.clone();
@@ -71,11 +71,10 @@ impl Session<'_> {
             .await;
             if let Err(error) = outcome {
                 let closed = matches!(error, viz_client::Error::Closed);
-                let msg = ServerMsg::SendFailed {
-                    thread,
-                    recovery: Some(recovery),
-                    title: "Couldn’t update queued input".into(),
-                    detail: Some(error.to_string()),
+                let msg = ServerMsg::QueuedEditFailed {
+                    run,
+                    recovery,
+                    detail: error.to_string(),
                 };
                 return (Some(msg), if closed { Err(error) } else { Ok(()) });
             }

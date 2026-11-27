@@ -32,7 +32,7 @@ pub struct OpenThread {
     /// Detached search window while the watched transcript continues updating.
     pub history: Option<HistoryWindow>,
     /// Anchor of the outstanding viewport request.
-    pub history_request: Option<EntryAnchor>,
+    pub history_request: Option<(EntryAnchor, super::Ticket)>,
     /// Per-attachment inline preview fetch lifecycle, keyed by attachment id.
     ///
     /// Decoded GPU textures live outside the pure model in `ShellWidgets`,
@@ -56,8 +56,10 @@ pub struct EnvState {
     pub rev: u64,
     projects: BTreeMap<String, Project>,
     project_order: Vec<String>,
+    pub(crate) project_edits: HashMap<String, (super::Ticket, Project)>,
     threads: BTreeMap<ThreadId, ThreadSummary>,
     thread_order: Vec<ThreadId>,
+    pub(crate) thread_edits: HashMap<ThreadId, (super::Ticket, ThreadSummary)>,
     /// Active open transcript and live state (at most one thread at a time).
     open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
@@ -69,6 +71,8 @@ pub struct EnvState {
     pub tasks: Vec<Task>,
     /// Waiting composer drafts keyed by thread id.
     pub drafts: BTreeMap<ThreadId, DraftData>,
+    pub queued_drafts: HashMap<viz_client::protocol::RunId, DraftData>,
+    pub draft_writes: HashMap<viz_client::protocol::DraftId, super::drafts::DraftWrite>,
     /// Waiting drafts of threads not yet launched.
     pub launch_drafts: Vec<super::LaunchDraft>,
     /// Per-thread disclosure overrides (`true` = open, `false` = closed).
@@ -83,6 +87,7 @@ impl EnvState {
     /// overrides, and prompt history.
     pub fn clear_server_data(&mut self) {
         self.rev = 0;
+        self.clear_edits();
         self.projects.clear();
         self.project_order.clear();
         self.threads.clear();
@@ -91,6 +96,18 @@ impl EnvState {
         self.checkouts.clear();
         self.harnesses.clear();
         self.tasks.clear();
+    }
+
+    pub(crate) fn clear_edits(&mut self) {
+        self.project_edits.clear();
+        self.thread_edits.clear();
+    }
+
+    pub(crate) fn finish_edit(&mut self, ticket: super::Ticket) {
+        self.project_edits
+            .retain(|_, (current, _)| *current != ticket);
+        self.thread_edits
+            .retain(|_, (current, _)| *current != ticket);
     }
 
     /// Replaces the cached projects while preserving caller order.
@@ -147,7 +164,10 @@ impl EnvState {
     /// Looks up a project by its absolute path.
     #[must_use]
     pub fn project(&self, path: &str) -> Option<&Project> {
-        self.projects.get(path)
+        self.project_edits
+            .get(path)
+            .map(|(_, project)| project)
+            .or_else(|| self.projects.get(path))
     }
 
     /// Mutable lookup for a project by path (used by optimistic updates).
@@ -159,7 +179,7 @@ impl EnvState {
     pub fn projects(&self) -> impl Iterator<Item = &Project> {
         self.project_order
             .iter()
-            .filter_map(|path| self.projects.get(path))
+            .filter_map(|path| self.project(path))
     }
 
     /// Whether any projects are cached.
@@ -257,7 +277,10 @@ impl EnvState {
     /// Looks up a thread summary by id.
     #[must_use]
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
-        self.threads.get(&id)
+        self.thread_edits
+            .get(&id)
+            .map(|(_, thread)| thread)
+            .or_else(|| self.threads.get(&id))
     }
 
     /// Mutable lookup for a thread summary by id.
@@ -267,9 +290,7 @@ impl EnvState {
 
     /// Thread summaries in display order.
     pub fn threads(&self) -> impl Iterator<Item = &ThreadSummary> {
-        self.thread_order
-            .iter()
-            .filter_map(|id| self.threads.get(id))
+        self.thread_order.iter().filter_map(|id| self.summary(*id))
     }
 
     /// Number of cached threads.

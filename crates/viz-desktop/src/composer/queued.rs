@@ -77,7 +77,12 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
 
 fn queued_card(s: &Desktop, item: &QueuedInput, t: &Theme) -> El {
     let run = item.run;
-    let editing = s.model.composer.editing_queued == Some(run);
+    let editing = s
+        .model
+        .composer
+        .editing_queued
+        .as_ref()
+        .is_some_and(|edit| edit.run == run);
     let connected = s.model.connected();
     let display = item.prompt.display_text();
     let attachment_count = item.prompt.attachments().count();

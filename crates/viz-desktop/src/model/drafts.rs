@@ -21,9 +21,19 @@ pub struct LaunchDraft {
     pub draft: DraftData,
 }
 
-/// What the server holds for the open draft, compared after each update to
-/// decide whether to save or discard it.
-pub type Synced = Option<(DraftId, DraftTarget, Prompt)>;
+/// Latest local intent and its server snapshot fence.
+#[derive(Debug, Clone)]
+pub struct DraftWrite {
+    pub ticket: super::Ticket,
+    pub draft: Option<Draft>,
+    pub ack: Option<u64>,
+}
+
+impl DraftWrite {
+    pub fn protects(&self, rev: u64) -> bool {
+        self.ack.is_none_or(|ack| rev <= ack)
+    }
+}
 
 /// The id of `thread`'s composer draft.
 #[must_use]
@@ -87,6 +97,7 @@ pub fn new_thread_from(id: DraftId, launch: DraftLaunch) -> NewThread {
 fn merged(local: Option<DraftData>, prompt: &Prompt) -> DraftData {
     let mut draft = codec::decode(prompt);
     if let Some(local) = local {
+        draft.retry_submission = local.retry_submission;
         draft.attachments = local.attachments;
         draft.attachment_statuses = local.attachment_statuses;
     }
@@ -94,19 +105,14 @@ fn merged(local: Option<DraftData>, prompt: &Prompt) -> DraftData {
 }
 
 impl Model {
-    /// The open draft as the server would hold it, if any is open.
+    /// Where the editor content is persisted.
     #[must_use]
-    pub fn open_draft(&self) -> Option<(DraftId, DraftTarget, Prompt)> {
-        let prompt = wire_prompt(&self.composer.draft);
+    pub fn open_draft_target(&self) -> Option<(DraftId, DraftTarget)> {
         if let Some(thread) = &self.selection.new_thread {
-            return Some((
-                thread.id,
-                DraftTarget::Launch(Box::new(launch_of(thread))),
-                prompt,
-            ));
+            return Some((thread.id, DraftTarget::Launch(Box::new(launch_of(thread)))));
         }
         let thread = self.selection.selected?;
-        Some((thread_draft(thread), DraftTarget::Thread { thread }, prompt))
+        Some((thread_draft(thread), DraftTarget::Thread { thread }))
     }
 
     /// Whether `id` is the draft open in the composer.
@@ -120,8 +126,8 @@ impl Model {
 
     /// Records a draft the server saved, unless it is open here: the composer
     /// is the newer copy.
-    pub fn upsert_draft(&mut self, draft: Draft) {
-        if self.is_open_draft(draft.id) {
+    pub fn upsert_draft(&mut self, draft: Draft, rev: u64) {
+        if self.protects_draft(draft.id, rev) || self.is_open_draft(draft.id) {
             return;
         }
         let cache = self.cache_mut();
@@ -145,8 +151,8 @@ impl Model {
     }
 
     /// Forgets a draft the server discarded, unless it is open here.
-    pub fn remove_draft(&mut self, id: DraftId) {
-        if self.is_open_draft(id) {
+    pub fn remove_draft(&mut self, id: DraftId, rev: u64) {
+        if self.protects_draft(id, rev) || self.is_open_draft(id) {
             return;
         }
         let cache = self.cache_mut();
@@ -156,22 +162,39 @@ impl Model {
             .retain(|waiting| waiting.thread.id != id);
     }
 
-    /// Replaces every waiting draft with the server's list.
-    pub fn set_drafts(&mut self, drafts: Vec<Draft>) -> bool {
+    fn protects_draft(&self, id: DraftId, rev: u64) -> bool {
+        self.cache()
+            .draft_writes
+            .get(&id)
+            .is_some_and(|write| write.protects(rev))
+    }
+
+    /// Replaces waiting drafts underneath newer local writes.
+    pub fn set_drafts(&mut self, drafts: Vec<Draft>, rev: u64) -> bool {
         let mut restored = false;
-        let open = self.open_draft();
-        self.composer.synced = open.and_then(|(id, ..)| {
-            drafts
+        let open = self.open_draft_target();
+        if !self.composer.draft_dirty
+            && self.composer.editing_queued.is_none()
+            && let Some((id, _)) = &open
+            && !self.protects_draft(*id, rev)
+        {
+            self.composer.draft_target = drafts
                 .iter()
-                .find(|draft| draft.id == id)
-                .map(|draft| (draft.id, draft.target.clone(), draft.prompt.clone()))
-        });
+                .find(|draft| draft.id == *id)
+                .map(|draft| (draft.id, draft.target.clone()));
+        }
         let cache = self.cache_mut();
         let mut local_threads = std::mem::take(&mut cache.drafts);
         let mut local_launches = std::mem::take(&mut cache.launch_drafts);
         for draft in drafts {
+            if self.protects_draft(draft.id, rev) {
+                continue;
+            }
             if self.is_open_draft(draft.id) {
-                if self.composer.draft.is_empty() {
+                if self.composer.draft.is_empty()
+                    && !self.composer.draft_dirty
+                    && self.composer.editing_queued.is_none()
+                {
                     self.composer.draft = codec::decode(&draft.prompt);
                     if let DraftTarget::Launch(launch) = draft.target {
                         self.selection.new_thread = Some(new_thread_from(draft.id, *launch));
@@ -198,6 +221,26 @@ impl Model {
                 }
             }
         }
+        let cache = self.cache_mut();
+        let protects = |id| {
+            cache
+                .draft_writes
+                .get(&id)
+                .is_some_and(|write| write.protects(rev))
+        };
+        local_threads.retain(|thread, draft| {
+            protects(thread_draft(*thread))
+                || !draft.attachments.is_empty()
+                || draft.retry_submission.is_some()
+        });
+        local_launches.retain(|draft| {
+            protects(draft.thread.id)
+                || !draft.draft.attachments.is_empty()
+                || draft.draft.retry_submission.is_some()
+        });
+        cache.drafts.append(&mut local_threads);
+        cache.launch_drafts.append(&mut local_launches);
+        cache.draft_writes.retain(|_, write| write.protects(rev));
         restored
     }
 }

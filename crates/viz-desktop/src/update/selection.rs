@@ -5,7 +5,7 @@ use viz_client::protocol::{ThreadId, TriageAction, WorktreeTarget};
 
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
-    model::{Model, NewThread, OptimisticUndo, PaneSwitch, Status, apply_optimistic_triage},
+    model::{Model, NewThread, PaneSwitch, Status, apply_optimistic_triage},
 };
 
 /// Messages governing the active thread, draft, checkout target, and
@@ -71,23 +71,13 @@ pub(super) fn update(model: &mut Model, msg: SelectionMsg) -> Vec<Effect> {
         SelectionMsg::StartWithoutProject => start_without_project(model, &mut effects),
         SelectionMsg::ChooseDraftWorktree(target) => {
             model.composer.open_picker = None;
-            if let Some(draft) = model
-                .selection
-                .new_thread
-                .as_mut()
-                .filter(|draft| !draft.sending)
-            {
+            if let Some(draft) = model.editable_launch() {
                 draft.worktree = (target != WorktreeTarget::Local).then_some(target);
             }
             effects.push(focus_draft());
         }
         SelectionMsg::ToggleDraftRemoteBase => {
-            if let Some(draft) = model
-                .selection
-                .new_thread
-                .as_mut()
-                .filter(|draft| !draft.sending)
-            {
+            if let Some(draft) = model.editable_launch() {
                 draft.remote_base = !draft.remote_base;
             }
         }
@@ -126,12 +116,7 @@ fn choose_draft_project(model: &mut Model, path: Option<&str>, effects: &mut Vec
         EditTarget::HomeProjectQuery,
     )));
     let project = path.and_then(|p| model.cache().project(p)).cloned();
-    if let Some(thread) = model
-        .selection
-        .new_thread
-        .as_mut()
-        .filter(|thread| !thread.sending)
-    {
+    if let Some(thread) = model.editable_launch() {
         thread.set_project(project.as_ref());
     } else if model.selection.selected.is_none() && model.connected() {
         let mut draft = NewThread::new(project.as_ref());
@@ -139,7 +124,7 @@ fn choose_draft_project(model: &mut Model, path: Option<&str>, effects: &mut Vec
         model.selection.new_thread = Some(draft);
     }
     if let Some(project) = project.filter(|project| project.git) {
-        effects.push(Effect::Server(ServerEffect::LoadCheckouts(project.path)));
+        super::load_checkouts(model, project.path, effects);
     }
     effects.push(focus_draft());
 }
@@ -151,12 +136,7 @@ fn start_without_project(model: &mut Model, effects: &mut Vec<Effect>) {
     effects.push(Effect::SyncEdit(EditSync::Clear(
         EditTarget::HomeProjectQuery,
     )));
-    if let Some(thread) = model
-        .selection
-        .new_thread
-        .as_mut()
-        .filter(|thread| !thread.sending)
-    {
+    if let Some(thread) = model.editable_launch() {
         thread.set_project(None);
     } else if model.connected() {
         let draft = NewThread::new(None);
@@ -178,12 +158,7 @@ fn choose_draft_branch(
     effects.push(Effect::SyncEdit(EditSync::Clear(
         EditTarget::DraftBranchQuery,
     )));
-    if let Some(draft) = model
-        .selection
-        .new_thread
-        .as_mut()
-        .filter(|draft| !draft.sending)
-    {
+    if let Some(draft) = model.editable_launch() {
         let base = if draft.remote_base {
             upstream.unwrap_or_else(|| {
                 if name.contains('/') {
@@ -246,9 +221,8 @@ fn travel(model: &mut Model, back: bool, effects: &mut Vec<Effect>) {
 
 pub(super) fn open_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec<Effect>) {
     model.git.popup = None;
-    show_thread(model, thread, effects);
+    request_watch(model, thread, effects);
     effects.push(focus_draft());
-    effects.push(Effect::Server(ServerEffect::Select(thread)));
     if model.connected()
         && model
             .summary(thread)
@@ -262,6 +236,31 @@ pub(super) fn open_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
             effects,
         );
     }
+}
+
+pub(super) fn request_watch(model: &mut Model, thread: ThreadId, effects: &mut Vec<Effect>) {
+    if model.selection.watch.requested().map_or_else(
+        || {
+            model
+                .selection
+                .watch
+                .live()
+                .is_some_and(|watch| watch.thread == thread)
+        },
+        |watch| watch.thread == thread,
+    ) {
+        return;
+    }
+    let generation = model.ticket();
+    if model.connected() {
+        model
+            .selection
+            .watch
+            .begin(crate::model::state::ThreadWatch { thread, generation });
+    } else {
+        show_thread(model, thread, effects);
+    }
+    effects.push(Effect::Server(ServerEffect::Select(thread, generation)));
 }
 
 /// Switches visible selection to `thread`, swapping saved drafts and setting
@@ -279,7 +278,13 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
             .map_or(PaneSwitch::Cut, |from| model.switch_direction(from, thread))
     };
     super::drafts::leave(model, effects);
-    model.palette.message_jump = None;
+    if model
+        .palette
+        .message_jump
+        .is_some_and(|(target, _)| target != thread)
+    {
+        model.palette.message_jump = None;
+    }
     model.selection.selected = Some(thread);
     let restored = model.cache_mut().drafts.remove(&thread).unwrap_or_default();
     let text = restored.text.clone();
@@ -299,7 +304,8 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
 }
 
 pub(super) fn clear_selection(model: &mut Model, effects: &mut Vec<Effect>) {
-    let had_text = !model.composer.draft.text.is_empty();
+    model.selection.watch = crate::model::state::WatchPhase::Closed;
+    let had_text = !model.composer.draft.text.is_empty() || model.composer.editing_queued.is_some();
     super::drafts::leave(model, effects);
     reset_active_view(model);
     if had_text {
@@ -316,7 +322,6 @@ pub(super) fn reset_active_view(model: &mut Model) {
     model.composer.history_cursor = None;
     model.composer.history_stash = None;
     model.composer.editing_queued = None;
-    model.composer.editing_stash = None;
     model.composer.queued_expanded = false;
     model.composer.compact_before_send = false;
 }
@@ -326,7 +331,7 @@ pub(super) fn prepare_draft(model: &mut Model, mut thread: NewThread, effects: &
         return;
     }
     thread.loading_choices = true;
-    effects.push(Effect::Server(ServerEffect::LoadDraft(thread.id)));
+    super::load_harnesses(model, effects);
     model.selection.switch = PaneSwitch::Fade;
     clear_selection(model, effects);
     effects.push(Effect::Server(ServerEffect::ClearSelection));
@@ -347,15 +352,17 @@ pub(super) fn open_in_environment(
         }
         return;
     }
+    super::server_sync::recover_submissions(model, effects);
     super::drafts::leave(model, effects);
     model.connection.reset_session(crate::model::SessionId(0));
     model.connection.status = Status::Connecting;
     model.connection.environment = Some(environment.clone());
     model.connection.epoch = model.connection.epoch.wrapping_add(1);
     model.selection.switch = PaneSwitch::Cut;
+    model.selection.watch = crate::model::state::WatchPhase::Closed;
     model.selection.back.clear();
     model.selection.forward.clear();
-    model.optimistic.clear();
+    model.cache_mut().clear_edits();
     model.cache_mut().clear_server_data();
     model.timeline.file_preview = None;
     model.sidebar.dismiss_overlays();
@@ -371,7 +378,8 @@ pub(super) fn open_in_environment(
 }
 
 /// Applies a thread metadata/triage change optimistically to the cache,
-/// recording its undo snapshot and emitting the corresponding server RPC.
+/// exposing the local edit until a server update or matching reply and emitting
+/// the corresponding server RPC.
 pub(super) fn apply_thread_change(
     model: &mut Model,
     thread: ThreadId,
@@ -379,24 +387,18 @@ pub(super) fn apply_thread_change(
     now_ms: i64,
     effects: &mut Vec<Effect>,
 ) {
-    let env = model.active_env_key().to_owned();
-    let base_rev = model.cache().rev;
-    let op_id = model.summary(thread).cloned().map(|prior| {
-        if let Some(summary) = model.cache_mut().summary_mut(thread) {
-            match &change {
-                ThreadChange::Title(title) => summary.title.clone_from(title),
-                ThreadChange::Triage(action) => apply_optimistic_triage(summary, action, now_ms),
-                ThreadChange::Project(project) => summary.project.clone_from(project),
-            }
+    let op_id = model.summary(thread).cloned().map(|mut summary| {
+        match &change {
+            ThreadChange::Title(title) => summary.title.clone_from(title),
+            ThreadChange::Triage(action) => apply_optimistic_triage(&mut summary, action, now_ms),
+            ThreadChange::Project(project) => summary.project.clone_from(project),
         }
-        model.optimistic.record(
-            base_rev,
-            OptimisticUndo::ThreadSummary {
-                env,
-                id: thread,
-                prior: Box::new(prior),
-            },
-        )
+        let ticket = model.ticket();
+        model
+            .cache_mut()
+            .thread_edits
+            .insert(thread, (ticket, summary));
+        ticket
     });
     effects.push(Effect::Server(ServerEffect::Update {
         op_id,

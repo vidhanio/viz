@@ -19,6 +19,7 @@ use crate::{
         BuiltinCommand, CompletionChoice, CompletionKind, DraftCursor, Item, Model, NewThread,
         completion_choice_at, completion_count, completion_model_choice, completion_token_at,
         matching_models, step_index,
+        submission::{self, PendingSubmission, Submission, SubmissionKey, SubmissionTarget},
     },
 };
 
@@ -33,55 +34,34 @@ pub(super) fn send_input(
     if !model.can_send(&model.composer.draft.text) {
         return;
     }
-    if let Some(run) = model.composer.editing_queued.take() {
-        if let Some(thread) = model.selection.selected {
-            let prompt = crate::composer::codec::encode(&model.composer.draft);
-            let restored = model.composer.editing_stash.take().unwrap_or_default();
-            let restore_text = restored.text.clone();
-            let restore_pills = restored.pills.clone();
-            let submitted = mem::replace(&mut model.composer.draft, restored);
-            model.composer.completion.reset();
-            effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
-                text: restore_text,
-                pills: restore_pills,
-            }));
-            effects.push(Effect::Server(ServerEffect::UpdateQueued {
-                thread,
-                run,
-                prompt,
-                recovery: Box::new(crate::effects::DraftRecovery {
-                    environment: model.active_env_key().to_owned(),
-                    draft: submitted,
-                }),
-            }));
-            effects.push(focus_draft());
-        }
+    if model.composer.editing_queued.is_some() {
+        submit_queued_edit(model, effects);
         return;
     }
     if model.selection.selected.is_none() && model.selection.new_thread.is_none() {
         let draft = NewThread::new(None);
         model.selection.new_thread = Some(draft);
     }
-    let submitted = mem::take(&mut model.composer.draft);
+    model.composer.draft_dirty = true;
+    let mut submitted = mem::take(&mut model.composer.draft);
     let prompt = crate::composer::codec::encode(&submitted);
-    let command = if let Some(thread) = &mut model.selection.new_thread {
-        thread.sending = true;
-        ServerEffect::Create {
-            draft: thread.id,
-            recovery: Box::new(submitted),
-            params: Box::new(LaunchThread {
-                placement: viz_client::protocol::Placement {
-                    project: thread.project.clone(),
-                    worktree: thread.worktree.clone(),
-                    harness: thread.harness.clone(),
-                    ..viz_client::protocol::Placement::default()
-                },
-                options: thread.options.clone(),
-                access: thread.access.clone(),
-                prompt: Some(prompt),
-                ..LaunchThread::default()
-            }),
-        }
+    let environment = model.active_env_key().to_owned();
+    let (target, request, identity) = if let Some(thread) = &model.selection.new_thread {
+        let params = LaunchThread {
+            placement: viz_client::protocol::Placement {
+                project: thread.project.clone(),
+                worktree: thread.worktree.clone(),
+                harness: thread.harness.clone(),
+                ..viz_client::protocol::Placement::default()
+            },
+            options: thread.options.clone(),
+            access: thread.access.clone(),
+            prompt: Some(prompt),
+            ..LaunchThread::default()
+        };
+        let identity = submission::identify(&environment, &params, &submitted);
+        let target = SubmissionTarget::Launch(Box::new(thread.clone()));
+        (target, Submission::Launch(Box::new(params)), identity)
     } else if let Some(thread) = model.selection.selected {
         if submitted.attachments.is_empty() {
             record_prompt_history(model, thread, &prompt);
@@ -91,21 +71,42 @@ pub(super) fn send_input(
         } else {
             None
         };
-        ServerEffect::SendInput {
-            recovery: Some(Box::new(crate::effects::DraftRecovery {
-                environment: model.active_env_key().to_owned(),
-                draft: submitted,
-            })),
-            input: SendInput {
-                thread,
-                prompt,
-                request_id: None,
-                mode,
-            },
-        }
+        let mut input = SendInput {
+            thread,
+            prompt,
+            request_id: None,
+            mode: None,
+        };
+        let identity = submission::identify(&environment, &input, &submitted);
+        input.mode = mode;
+        (
+            SubmissionTarget::Thread(thread),
+            Submission::Send(input),
+            identity,
+        )
     } else {
         return;
     };
+    let (id, fingerprint) = identity;
+    submitted.retry_submission = Some((id.clone(), fingerprint));
+    let key = SubmissionKey {
+        environment,
+        target: target.destination(),
+        id,
+    };
+    let command = ServerEffect::Submit {
+        session: model.connection.live.id,
+        key: key.clone(),
+        request,
+        attachments: submitted.attachments.clone(),
+    };
+    model.submissions.insert(
+        key,
+        PendingSubmission {
+            target,
+            draft: submitted,
+        },
+    );
     model.composer.completion.reset();
     model.composer.open_picker = None;
     model.composer.history_cursor = None;
@@ -115,6 +116,34 @@ pub(super) fn send_input(
     effects.push(Effect::ScrollToBottom(model.timeline_page_key()));
     effects.push(Effect::Server(command));
     effects.push(Effect::SavePrefs(model.to_prefs()));
+}
+
+fn submit_queued_edit(model: &mut Model, effects: &mut Vec<Effect>) {
+    let (Some(thread), Some(edit)) = (
+        model.selection.selected,
+        model.composer.editing_queued.take(),
+    ) else {
+        return;
+    };
+    let prompt = crate::composer::codec::encode(&model.composer.draft);
+    let text = edit.ordinary.text.clone();
+    let pills = edit.ordinary.pills.clone();
+    let draft = mem::replace(&mut model.composer.draft, edit.ordinary);
+    model.composer.completion.reset();
+    effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
+        text,
+        pills,
+    }));
+    effects.push(Effect::Server(ServerEffect::UpdateQueued {
+        thread,
+        run: edit.run,
+        prompt,
+        recovery: Box::new(crate::effects::DraftRecovery {
+            environment: model.active_env_key().to_owned(),
+            draft,
+        }),
+    }));
+    effects.push(focus_draft());
 }
 
 fn record_prompt_history(
@@ -138,6 +167,7 @@ pub(super) fn poll_completion(
     effects: &mut Vec<Effect>,
 ) {
     model.composer.draft_focused = cursor.focused;
+    reconcile_completion_scope(model);
     if !model.connected() || model.composer.open_picker.is_some() {
         if model.composer.completion.token.is_some() {
             model.composer.completion.reset();
@@ -191,18 +221,28 @@ pub(super) fn poll_completion(
     }
 }
 
-fn dispatch_file_search(model: &Model, query: String, effects: &mut Vec<Effect>) {
-    let request = model.composer.completion.request;
+pub(super) fn reconcile_completion_scope(model: &mut Model) {
+    let root = model.selection.selected.map_or_else(
+        || {
+            model.project_path().map(|project| FileRoot::Project {
+                project: project.to_owned(),
+            })
+        },
+        |thread| Some(FileRoot::Thread { thread }),
+    );
+    let completion = &mut model.composer.completion;
+    if completion.root != root {
+        completion.reset();
+        completion.root = root;
+    }
+}
 
-    let root = if let Some(thread) = model.selection.selected {
-        FileRoot::Thread { thread }
-    } else if let Some(project) = model.project_path() {
-        FileRoot::Project {
-            project: project.to_owned(),
-        }
-    } else {
+fn dispatch_file_search(model: &mut Model, query: String, effects: &mut Vec<Effect>) {
+    let Some(root) = model.composer.completion.root.clone() else {
         return;
     };
+    let request = model.ticket();
+    model.composer.completion.request = Some(request);
     effects.push(Effect::Server(ServerEffect::SearchFiles {
         root,
         request,
@@ -338,15 +378,12 @@ fn apply_completion_choice(
         CompletionChoice::Builtin(BuiltinCommand::Compact) => {
             if let Some(thread) = model.selection.selected.filter(|_| !model.busy()) {
                 clear_token_range(start, end, effects);
-                effects.push(Effect::Server(ServerEffect::SendInput {
-                    recovery: None,
-                    input: SendInput {
-                        thread,
-                        prompt: viz_client::protocol::Prompt::new("/compact"),
-                        request_id: None,
-                        mode: None,
-                    },
-                }));
+                effects.push(Effect::Server(ServerEffect::SendInput(SendInput {
+                    thread,
+                    prompt: viz_client::protocol::Prompt::new("/compact"),
+                    request_id: None,
+                    mode: None,
+                })));
                 effects.push(focus_draft());
             } else {
                 replace_plain(start, end, "/compact", needs_space, effects);
@@ -421,6 +458,7 @@ pub(super) fn step_history(model: &mut Model, up: bool, effects: &mut Vec<Effect
         let text = stashed.text.clone();
         let pills = stashed.pills.clone();
         model.composer.draft = stashed;
+        model.composer.draft_dirty |= model.composer.editing_queued.is_none();
         effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
             text,
             pills,
@@ -459,12 +497,28 @@ pub(super) fn edit_queued(model: &mut Model, run: RunId, effects: &mut Vec<Effec
     else {
         return;
     };
-    if model.composer.editing_queued.is_none() {
-        model.composer.editing_stash = Some(model.composer.draft.clone());
+    if model
+        .composer
+        .editing_queued
+        .as_ref()
+        .is_some_and(|edit| edit.run == run)
+    {
+        return;
     }
-    model.composer.editing_queued = Some(run);
+    leave_queued(model);
+    let draft = model
+        .cache_mut()
+        .queued_drafts
+        .remove(&run)
+        .unwrap_or_else(|| crate::composer::codec::decode(&prompt));
+    let ordinary = mem::replace(&mut model.composer.draft, draft);
+    model.composer.editing_queued =
+        Some(crate::model::composer_state::QueuedEdit { run, ordinary });
     model.composer.completion.reset();
-    load_prompt(model, &prompt, effects);
+    effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
+        text: model.composer.draft.text.clone(),
+        pills: model.composer.draft.pills.clone(),
+    }));
     effects.push(focus_draft());
 }
 
@@ -474,6 +528,7 @@ pub(super) fn load_prompt(
     effects: &mut Vec<Effect>,
 ) {
     model.composer.draft = crate::composer::codec::decode(prompt);
+    model.composer.draft_dirty |= model.composer.editing_queued.is_none();
     effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
         text: model.composer.draft.text.clone(),
         pills: model.composer.draft.pills.clone(),
@@ -481,10 +536,10 @@ pub(super) fn load_prompt(
 }
 
 pub(super) fn cancel_edit_queued(model: &mut Model, effects: &mut Vec<Effect>) {
-    if model.composer.editing_queued.take().is_none() {
+    let Some(edit) = model.composer.editing_queued.take() else {
         return;
-    }
-    let restored = model.composer.editing_stash.take().unwrap_or_default();
+    };
+    let restored = edit.ordinary;
     let text = restored.text.clone();
     let pills = restored.pills.clone();
     model.composer.draft = restored;
@@ -493,4 +548,12 @@ pub(super) fn cancel_edit_queued(model: &mut Model, effects: &mut Vec<Effect>) {
         pills,
     }));
     effects.push(focus_draft());
+}
+
+/// Ends the active queued edit and puts the ordinary draft back before parking.
+pub(super) fn leave_queued(model: &mut Model) {
+    if let Some(edit) = model.composer.editing_queued.take() {
+        let queued = mem::replace(&mut model.composer.draft, edit.ordinary);
+        model.cache_mut().queued_drafts.insert(edit.run, queued);
+    }
 }

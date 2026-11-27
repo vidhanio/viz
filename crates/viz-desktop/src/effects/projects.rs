@@ -35,7 +35,11 @@ pub enum ProjectRequest {
 }
 
 impl Session<'_> {
-    pub(super) fn project_palette(&mut self, request: u64, command: ProjectRequest) {
+    pub(super) fn project_palette(
+        &mut self,
+        request: crate::model::Ticket,
+        command: ProjectRequest,
+    ) {
         let client = self.client.clone();
         let environment = self.environment.to_string();
         self.spawn_msg(async move {

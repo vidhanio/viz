@@ -92,10 +92,57 @@ pub enum Msg {
     Shell(ShellMsg),
 }
 
+impl Msg {
+    pub(crate) fn uses_draft(&self) -> bool {
+        match self {
+            Self::Composer(_)
+            | Self::Selection(_)
+            | Self::Sidebar(_)
+            | Self::Palette(_)
+            | Self::ModelPicker(_) => true,
+            Self::Timeline(msg) => matches!(
+                msg,
+                TimelineMsg::OpenThreadLink { .. }
+                    | TimelineMsg::OpenUrl(_)
+                    | TimelineMsg::ReplyTo(_)
+            ),
+            Self::Git(_) | Self::Requests(_) | Self::Shell(_) => false,
+            Self::Server(msg) => msg.uses_draft(),
+            Self::Session { msg, .. } => msg.uses_draft(),
+        }
+    }
+}
+
+impl ServerMsg {
+    const fn uses_draft(&self) -> bool {
+        matches!(
+            self,
+            Self::StatusChanged(_)
+                | Self::Connected { .. }
+                | Self::WorkspaceSynced { .. }
+                | Self::WorkspaceDelta { .. }
+                | Self::ThreadView { reset: true, .. }
+                | Self::SubmissionFinished { .. }
+                | Self::ThreadForked { .. }
+                | Self::ProjectPalette { .. }
+                | Self::SelectFailed { .. }
+        )
+    }
+}
+
 /// Pure reducer applying `msg` to `model` and returning side effects to run at
 /// the shell edge.
 #[must_use]
-pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
+pub fn update(
+    model: &mut Model,
+    msg: Msg,
+    snapshot: Option<crate::model::composer_state::DraftSnapshot>,
+) -> Vec<Effect> {
+    let has_snapshot = snapshot.is_some();
+    if let Some(snapshot) = snapshot {
+        model.composer.draft.text = snapshot.text;
+        model.composer.draft.pills = snapshot.pills;
+    }
     let mut effects = match msg {
         Msg::Requests(msg) => requests::update(model, msg),
         Msg::Git(msg) => git::update(model, msg),
@@ -114,8 +161,36 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::Palette(msg) => palette::update(model, msg),
         Msg::Shell(msg) => shell::update(model, msg),
     };
+    let sending = model.launch_sending();
+    if let Some(draft) = model.selection.new_thread.as_mut() {
+        draft.sending = sending;
+    }
+    composer_actions::reconcile_completion_scope(model);
     git::reconcile(model, &mut effects);
     requests::reconcile(model);
-    drafts::sync(model, &mut effects);
+    if has_snapshot {
+        drafts::sync(model, &mut effects);
+        model.composer.draft.text = String::new();
+        model.composer.draft.pills = Vec::new();
+    }
     effects
+}
+
+fn load_checkouts(model: &mut Model, project: String, effects: &mut Vec<Effect>) {
+    let ticket = model.ticket();
+    model
+        .cache_mut()
+        .checkouts
+        .insert(project.clone(), crate::model::AsyncSlot::Loading(ticket));
+    effects.push(Effect::Server(
+        crate::effects::ServerEffect::LoadCheckouts { project, ticket },
+    ));
+}
+
+fn load_harnesses(model: &mut Model, effects: &mut Vec<Effect>) {
+    let ticket = model.ticket();
+    model.connection.live.harness_request = Some(ticket);
+    effects.push(Effect::Server(crate::effects::ServerEffect::LoadHarnesses(
+        ticket,
+    )));
 }

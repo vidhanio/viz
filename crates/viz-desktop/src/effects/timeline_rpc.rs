@@ -114,11 +114,14 @@ impl Session<'_> {
         &mut self,
         thread: ThreadId,
         id: String,
-        preview_request: Option<u64>,
+        preview_request: crate::model::timeline::AttachmentRead,
     ) {
         let content_client: ContentClient = self.content.clone();
         self.spawn_msg(async move {
-            let variant = if preview_request.is_some() {
+            let variant = if matches!(
+                preview_request,
+                crate::model::timeline::AttachmentRead::Preview(_)
+            ) {
                 ContentVariant::Original
             } else {
                 ContentVariant::Preview { max_px: 1024 }

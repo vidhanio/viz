@@ -2,16 +2,17 @@
 //! send recovery, attachment ingestion, and optimistic rollback.
 
 use viz_client::protocol::{
-    Entry, EntryAnchor, EntryData, EntryId, EntryPage, Lifecycle, Project, Task, ThreadId,
-    ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange,
+    Entry, EntryAnchor, EntryData, EntryId, EntryPage, Project, Task, ThreadId, ThreadState,
+    ThreadStatus, ThreadSummary, WorkspaceChange,
 };
 
-use super::selection::{clear_selection, focus_draft, select_thread, show_thread};
+use super::selection::{clear_selection, focus_draft, request_watch, select_thread};
 use crate::{
     effects::{ATTACHMENT_TOTAL_BYTES, EditSync, Effect, LoadedAttachments, ServerEffect},
     model::{
-        AttachmentStatus, AttachmentTarget, DraftData, Model, OptimisticUndo, PaneSwitch,
-        Transcript, sync_summary_derived, thread_title,
+        AttachmentStatus, AttachmentTarget, DraftData, Model, PaneSwitch, Transcript,
+        submission::{PendingSubmission, SubmissionKey, SubmissionOutcome, SubmissionTarget},
+        thread_title,
     },
 };
 
@@ -55,6 +56,7 @@ pub(super) fn apply_workspace_sync(
         });
     let cache = model.cache_mut();
     cache.rev = cache.rev.max(rev);
+    cache.clear_edits();
     cache.set_projects(projects);
     cache.set_threads(threads);
     cache.tasks = tasks;
@@ -82,7 +84,10 @@ pub(super) fn apply_workspace_delta(
     changes: Vec<WorkspaceChange>,
     effects: &mut Vec<Effect>,
 ) {
-    let env = model.active_env_key().to_owned();
+    model
+        .cache_mut()
+        .draft_writes
+        .retain(|_, write| write.protects(rev));
     let mut selected_removed = false;
     let mut fallback = None;
     for change in changes {
@@ -92,7 +97,7 @@ pub(super) fn apply_workspace_delta(
                 let id = thread.id;
                 maybe_notify_thread_finished(model, &thread, effects);
                 model.cache_mut().upsert_thread(thread);
-                model.optimistic.retire_thread(&env, id, rev);
+                model.cache_mut().thread_edits.remove(&id);
             }
             WorkspaceChange::ThreadRemoved { thread } => {
                 if model.selection.selected == Some(thread) {
@@ -101,20 +106,20 @@ pub(super) fn apply_workspace_delta(
                 }
                 model.cache_mut().remove_thread(thread);
                 model.cache_mut().drafts.remove(&thread);
-                model.optimistic.retire_thread(&env, thread, rev);
+                model.cache_mut().thread_edits.remove(&thread);
             }
             WorkspaceChange::ProjectUpsert { project } => {
                 let project = *project;
                 let path = project.path.clone();
                 model.cache_mut().upsert_project(project);
-                model.optimistic.retire_project(&env, &path, rev);
+                model.cache_mut().project_edits.remove(&path);
             }
             WorkspaceChange::ProjectRemoved { project } => {
                 model.cache_mut().remove_project(&project);
-                model.optimistic.retire_project(&env, &project, rev);
+                model.cache_mut().project_edits.remove(&project);
             }
-            WorkspaceChange::DraftUpsert { draft } => model.upsert_draft(*draft),
-            WorkspaceChange::DraftRemoved { draft } => model.remove_draft(draft),
+            WorkspaceChange::DraftUpsert { draft } => model.upsert_draft(*draft, rev),
+            WorkspaceChange::DraftRemoved { draft } => model.remove_draft(draft, rev),
             WorkspaceChange::TaskUpsert { task } => {
                 model.cache_mut().upsert_task(*task);
             }
@@ -191,9 +196,6 @@ pub(super) fn apply_thread_state(
     let open = model.cache_mut().open_thread_mut(thread);
     open.transcript.sync_acp(live.as_ref());
     open.state = Some(state);
-    if model.selection.selected == Some(thread) {
-        model.composer.model_menu.loading_levels = None;
-    }
 }
 
 pub(super) fn apply_thread_view(
@@ -216,6 +218,8 @@ pub(super) fn apply_thread_view(
         open.loading = false;
         open.history_request = None;
         open.media_slots.clear();
+        model.connection.live.pending_media.clear();
+        model.connection.live.queued_media.clear();
     } else {
         open.transcript.append(entries.iter());
     }
@@ -230,11 +234,13 @@ pub(super) fn apply_thread_view(
 pub(super) fn apply_history_loaded(
     model: &mut Model,
     thread: ThreadId,
-    anchor: EntryAnchor,
+    request: (EntryAnchor, crate::model::Ticket),
     page: Option<EntryPage>,
     effects: &mut Vec<Effect>,
 ) {
-    if model.selection.selected != Some(thread) || model.history_request() != Some(anchor) {
+    if model.selection.selected != Some(thread)
+        || model.open_thread().and_then(|open| open.history_request) != Some(request)
+    {
         return;
     }
     let open = model.cache_mut().open_thread_mut(thread);
@@ -246,7 +252,7 @@ pub(super) fn apply_history_loaded(
         });
         return;
     };
-    match anchor {
+    match request.0 {
         EntryAnchor::Before { .. } => {
             let transcript = open
                 .history
@@ -301,17 +307,23 @@ pub(super) fn apply_history_loaded(
 
 pub(super) fn apply_select_failed(
     model: &mut Model,
-    failed: ThreadId,
+    request: crate::model::state::ThreadWatch,
     previous: Option<ThreadId>,
     error: String,
     effects: &mut Vec<Effect>,
 ) {
-    if model.selection.selected == Some(failed) {
-        if let Some(previous) = previous {
-            show_thread(model, previous, effects);
-            model.cache_mut().open_thread_mut(previous).history_request = None;
-        } else {
-            clear_selection(model, effects);
+    if !model.selection.watch.fail(request) {
+        return;
+    }
+    if model.selection.selected == Some(request.thread) && model.selection.watch.live().is_none() {
+        clear_selection(model, effects);
+    }
+    if model.selection.selected != previous {
+        if let Some(current) = model.selection.selected {
+            model.selection.watch = crate::model::state::WatchPhase::Closed;
+            request_watch(model, current, effects);
+        } else if previous.is_some() {
+            effects.push(Effect::Server(ServerEffect::ClearSelection));
         }
     }
     effects.push(Effect::Toast {
@@ -336,6 +348,7 @@ pub(super) fn apply_thread_created(
     }
     model.selection.new_thread = None;
     model.selection.selected = Some(thread);
+    model.composer.draft_target = None;
     model.selection.switch = PaneSwitch::Cut;
     let open = model.cache_mut().open_thread_mut(thread);
     open.transcript = Transcript::default();
@@ -343,71 +356,106 @@ pub(super) fn apply_thread_created(
     open.loading = true;
     open.history_request = None;
     effects.push(focus_draft());
-    effects.push(Effect::Server(ServerEffect::Select(thread)));
-}
-
-pub(super) fn apply_thread_triaged(
-    model: &mut Model,
-    op_id: Option<u64>,
-    thread: ThreadId,
-    lifecycle: Lifecycle,
-) {
-    if let Some(op_id) = op_id {
-        model.optimistic.commit(op_id);
-    }
-    let now = model.disclosure.tool_clock;
-    if let Some(summary) = model.cache_mut().summary_mut(thread) {
-        summary.lifecycle = lifecycle;
-        sync_summary_derived(summary, now);
+    if model.selection.watch.requested().is_none() {
+        request_watch(model, thread, effects);
     }
 }
 
-pub(super) fn apply_launch_failed(
+pub(super) fn finish_submission(
     model: &mut Model,
-    draft: viz_client::protocol::DraftId,
-    recovery: DraftData,
-    title: String,
-    detail: Option<String>,
+    key: SubmissionKey,
+    outcome: SubmissionOutcome,
     effects: &mut Vec<Effect>,
 ) {
-    if let Some(thread) = model
-        .selection
-        .new_thread
-        .as_mut()
-        .filter(|thread| thread.id == draft)
-    {
-        thread.sending = false;
-        restore_active_draft(model, recovery, effects);
+    let Some(mut pending) = model.submissions.remove(&key) else {
+        return;
+    };
+    match outcome {
+        SubmissionOutcome::Created(thread) => {
+            if let SubmissionTarget::Launch(draft) = pending.target {
+                apply_thread_created(model, draft.id, thread, effects);
+            }
+        }
+        SubmissionOutcome::Sent => {}
+        SubmissionOutcome::Rejected(detail) => {
+            pending.draft.retry_submission = None;
+            restore_submission(model, key.environment, pending, effects);
+            effects.push(Effect::Toast {
+                title: "Request failed".into(),
+                detail: Some(detail),
+            });
+        }
+        SubmissionOutcome::Unknown => restore_submission(model, key.environment, pending, effects),
     }
-    effects.push(Effect::Toast { title, detail });
 }
 
-pub(super) fn apply_send_failed(
+pub(super) fn recover_submissions(model: &mut Model, effects: &mut Vec<Effect>) {
+    for (key, pending) in std::mem::take(&mut model.submissions) {
+        restore_submission(model, key.environment, pending, effects);
+    }
+}
+
+fn restore_submission(
     model: &mut Model,
-    thread: ThreadId,
-    recovery: Option<crate::effects::DraftRecovery>,
-    title: String,
-    detail: Option<String>,
+    environment: String,
+    pending: PendingSubmission,
     effects: &mut Vec<Effect>,
 ) {
-    if let Some(recovery) = recovery {
-        if model.active_env_key() == recovery.environment
-            && model.selection.selected == Some(thread)
-        {
-            restore_active_draft(model, recovery.draft, effects);
-        } else {
+    let active = model.active_env_key() == environment;
+    match pending.target {
+        SubmissionTarget::Launch(thread) => {
+            if active
+                && model
+                    .selection
+                    .new_thread
+                    .as_ref()
+                    .is_some_and(|open| open.id == thread.id)
+            {
+                restore_active_draft(model, pending.draft, effects);
+            } else {
+                if active {
+                    let target = viz_client::protocol::DraftTarget::Launch(Box::new(
+                        crate::model::drafts::launch_of(&thread),
+                    ));
+                    let prompt = crate::model::drafts::wire_prompt(&pending.draft);
+                    super::drafts::save(model, thread.id, target, prompt, effects);
+                }
+                model
+                    .envs
+                    .entry(environment)
+                    .or_default()
+                    .launch_drafts
+                    .push(crate::model::LaunchDraft {
+                        thread: *thread,
+                        draft: pending.draft,
+                    });
+            }
+        }
+        SubmissionTarget::Thread(thread) if active && model.selection.selected == Some(thread) => {
+            restore_active_draft(model, pending.draft, effects);
+        }
+        SubmissionTarget::Thread(thread) => {
             let saved = model
                 .envs
-                .entry(recovery.environment)
+                .entry(environment)
                 .or_default()
                 .drafts
                 .entry(thread)
                 .or_default();
-            prepend_draft(saved, recovery.draft);
+            prepend_draft(saved, pending.draft);
+            if active {
+                let prompt = crate::model::drafts::wire_prompt(saved);
+                super::drafts::save(
+                    model,
+                    crate::model::drafts::thread_draft(thread),
+                    viz_client::protocol::DraftTarget::Thread { thread },
+                    prompt,
+                    effects,
+                );
+            }
         }
-        effects.push(Effect::SavePrefs(model.to_prefs()));
     }
-    effects.push(Effect::Toast { title, detail });
+    effects.push(Effect::SavePrefs(model.to_prefs()));
 }
 
 pub(super) fn apply_attachments_loaded(
@@ -435,8 +483,28 @@ pub(super) fn apply_attachments_loaded(
                 }
                 (true, &mut model.composer.draft)
             }
-            AttachmentTarget::Thread(id) if model.selection.selected == Some(id) => {
+            AttachmentTarget::Thread(id) if model.selection.selected == Some(id) => model
+                .composer
+                .editing_queued
+                .as_mut()
+                .map_or((true, &mut model.composer.draft), |edit| {
+                    (false, &mut edit.ordinary)
+                }),
+            AttachmentTarget::Queued { thread, run }
+                if model.selection.selected == Some(thread)
+                    && model
+                        .composer
+                        .editing_queued
+                        .as_ref()
+                        .is_some_and(|edit| edit.run == run) =>
+            {
                 (true, &mut model.composer.draft)
+            }
+            AttachmentTarget::Queued { run, .. } => {
+                let Some(draft) = model.cache_mut().queued_drafts.get_mut(&run) else {
+                    return;
+                };
+                (false, draft)
             }
             AttachmentTarget::Thread(id) => (
                 false,
@@ -483,30 +551,12 @@ pub(super) fn apply_attachments_loaded(
     }
 }
 
-pub(super) fn rollback_optimistic(model: &mut Model, undo: OptimisticUndo) {
-    match undo {
-        OptimisticUndo::ThreadSummary { env, id, prior } => {
-            if let Some(cache) = model.envs.get_mut(&env)
-                && let Some(current) = cache.summary_mut(id)
-            {
-                *current = *prior;
-            }
-        }
-        OptimisticUndo::ProjectPin {
-            env,
-            path,
-            prior_pinned,
-        } => {
-            if let Some(cache) = model.envs.get_mut(&env)
-                && let Some(project) = cache.project_mut(&path)
-            {
-                project.settings.pinned = prior_pinned;
-            }
-        }
-    }
-}
-
 fn restore_active_draft(model: &mut Model, recovery: DraftData, effects: &mut Vec<Effect>) {
+    model.composer.draft_dirty = true;
+    if let Some(edit) = model.composer.editing_queued.as_mut() {
+        prepend_draft(&mut edit.ordinary, recovery);
+        return;
+    }
     let draft = &mut model.composer.draft;
     prepend_draft(draft, recovery);
     effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
@@ -558,18 +608,19 @@ pub(super) fn queue_entry_image_attachments(
         }
     }
     for id in ids {
+        let ticket = model.ticket();
         let should_fetch = model
             .cache_mut()
             .open_thread_mut(thread)
             .media_slots
             .entry(id.clone())
             .or_default()
-            .begin();
+            .begin(ticket);
         if should_fetch && model.connection.live.request_media(thread, id.clone()) {
             effects.push(Effect::Server(ServerEffect::ReadAttachment {
                 thread,
                 id,
-                preview_request: None,
+                preview_request: crate::model::timeline::AttachmentRead::Inline(ticket),
             }));
         }
     }

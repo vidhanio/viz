@@ -1,32 +1,35 @@
 //! Asynchronous RPC request helpers dispatched by [`super::server::Session`].
 
-use std::io;
-
-use sha2::{Digest, Sha256};
 use viz_client::{
     ContentClient, Error, Result,
     protocol::{
-        EntryAnchor, HarnessOptions, LaunchThread, ListBranches, ListEntries, ListTasks,
-        ListWorktrees, Patch, ProjectSettingsPatch, Prompt, PromptRef, RetitleThread,
-        SearchThreads, SendInput, ThreadId, TriageThread, UpdateProject, UpdateThread,
+        EntryAnchor, HarnessOptions, ListBranches, ListEntries, ListTasks, ListWorktrees, Patch,
+        ProjectSettingsPatch, Prompt, PromptRef, RetitleThread, SearchThreads, ThreadId,
+        TriageThread, UpdateProject, UpdateThread,
     },
 };
 
 use super::{ProjectChange, ThreadChange, server::Session};
 use crate::{
-    model::{Checkouts, DraftAttachment},
+    model::{
+        Checkouts, DraftAttachment,
+        submission::{Submission, SubmissionKey, SubmissionOutcome},
+    },
     update::ServerMsg,
 };
 
 impl Session<'_> {
     /// Relists harnesses so the model picker's catalog stays current.
-    pub(super) fn refresh_harnesses(&mut self) {
+    pub(super) fn refresh_harnesses(&mut self, ticket: crate::model::Ticket) {
         let client = self.client.clone();
         self.spawn_outcome(async move {
-            match client.list_harnesses().await {
-                Ok(harnesses) => (Some(ServerMsg::HarnessesSynced(harnesses)), Ok(())),
-                Err(error) => (None, Err(error)),
-            }
+            let result = client.list_harnesses().await;
+            let closed = matches!(result, Err(Error::Closed));
+            let msg = ServerMsg::HarnessesSynced {
+                ticket,
+                result: result.map_err(|error| error.to_string()),
+            };
+            (Some(msg), if closed { Err(Error::Closed) } else { Ok(()) })
         });
     }
 
@@ -45,103 +48,50 @@ impl Session<'_> {
         });
     }
 
-    pub(super) fn launch(
+    pub(super) fn submit(
         &mut self,
-        draft: viz_client::protocol::DraftId,
-        mut params: LaunchThread,
-        mut recovery: Box<crate::model::DraftData>,
+        key: SubmissionKey,
+        request: Submission,
+        attachments: Vec<DraftAttachment>,
     ) {
         let client = self.client.clone();
         let content = self.content.clone();
-        let environment = std::sync::Arc::clone(&self.environment);
         self.spawn_outcome(async move {
-            let outcome = async {
-                if let Some(prompt) = &mut params.prompt {
-                    stage_into_prompt(&content, &recovery.attachments, prompt).await?;
+            let result = async {
+                match request {
+                    Submission::Launch(mut params) => {
+                        params.request_id = Some(key.id.clone());
+                        if let Some(prompt) = &mut params.prompt {
+                            stage_into_prompt(&content, &attachments, prompt).await?;
+                        }
+                        client
+                            .launch_thread(&params)
+                            .await
+                            .map(SubmissionOutcome::Created)
+                    }
+                    Submission::Send(mut input) => {
+                        input.request_id = Some(key.id.clone());
+                        stage_into_prompt(&content, &attachments, &mut input.prompt).await?;
+                        client.send(&input).await.map(|_| SubmissionOutcome::Sent)
+                    }
                 }
-                let fingerprint = submission_fingerprint(&environment, &params);
-                params.request_id = Some(submission_id(&mut recovery, fingerprint));
-                client.launch_thread(&params).await
             }
             .await;
-            match outcome {
-                Ok(thread) => (Some(ServerMsg::ThreadCreated { draft, thread }), Ok(())),
-                Err(error) => {
-                    let detail = error.to_string();
-                    let closed = matches!(error, Error::Closed);
-                    if !closed {
-                        recovery.retry_submission = None;
-                    }
-                    let msg = ServerMsg::LaunchFailed {
-                        draft,
-                        recovery,
-                        title: "Request failed".into(),
-                        detail: Some(detail),
-                    };
-                    (Some(msg), if closed { Err(error) } else { Ok(()) })
-                }
-            }
-        });
-    }
-
-    pub(super) fn send_input(
-        &mut self,
-        mut input: SendInput,
-        mut recovery: Option<Box<super::DraftRecovery>>,
-    ) {
-        let client = self.client.clone();
-        let content = self.content.clone();
-        let environment = std::sync::Arc::clone(&self.environment);
-        self.spawn_outcome(async move {
-            let outcome = async {
-                if let Some(recovery) = &mut recovery {
-                    stage_into_prompt(&content, &recovery.draft.attachments, &mut input.prompt)
-                        .await?;
-                    let mode = input.mode.take();
-                    let fingerprint = submission_fingerprint(&environment, &input);
-                    input.mode = mode;
-                    input.request_id = Some(submission_id(&mut recovery.draft, fingerprint));
-                }
-                client.send(&input).await
-            }
-            .await;
-            match outcome {
-                Ok(_) => (None, Ok(())),
-                Err(error) => {
-                    let detail = error.to_string();
-                    let closed = matches!(error, Error::Closed);
-                    if !closed && let Some(recovery) = &mut recovery {
-                        recovery.draft.retry_submission = None;
-                    }
-                    let msg = ServerMsg::SendFailed {
-                        thread: input.thread,
-                        recovery,
-                        title: "Request failed".into(),
-                        detail: Some(detail),
-                    };
-                    (Some(msg), if closed { Err(error) } else { Ok(()) })
-                }
-            }
-        });
-    }
-
-    pub(super) fn load_draft(&mut self, draft: viz_client::protocol::DraftId) {
-        let client = self.client.clone();
-        self.spawn_msg(async move {
-            let result = client
-                .list_harnesses()
-                .await
-                .map_err(|error| error.to_string());
-            ServerMsg::DraftHarnessesLoaded {
-                draft,
-                result: Some(result),
-            }
+            let (outcome, connection) = match result {
+                Ok(outcome) => (outcome, Ok(())),
+                Err(Error::Closed) => (SubmissionOutcome::Unknown, Err(Error::Closed)),
+                Err(error) => (SubmissionOutcome::Rejected(error.to_string()), Ok(())),
+            };
+            (
+                Some(ServerMsg::SubmissionFinished { key, outcome }),
+                connection,
+            )
         });
     }
 
     pub(super) fn update_thread(
         &mut self,
-        op_id: Option<u64>,
+        op_id: Option<crate::model::Ticket>,
         thread: ThreadId,
         change: ThreadChange,
     ) {
@@ -151,14 +101,7 @@ impl Session<'_> {
                 ThreadChange::Triage(action) => {
                     let request = TriageThread { thread, action };
                     match client.request(&request).await {
-                        Ok(triaged) => (
-                            Some(ServerMsg::ThreadTriaged {
-                                op_id,
-                                thread,
-                                lifecycle: Box::new(triaged.lifecycle),
-                            }),
-                            Ok(()),
-                        ),
+                        Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
                         Err(error) => mutation_failure(op_id, error),
                     }
                 }
@@ -190,21 +133,10 @@ impl Session<'_> {
 
     pub(super) fn retitle_thread(&mut self, thread: ThreadId) {
         let client = self.client.clone();
-        self.spawn_outcome(async move {
-            match client.request(&RetitleThread { thread }).await {
-                Ok(updated) => (
-                    Some(ServerMsg::ThreadRetitled {
-                        thread,
-                        title: updated.title,
-                    }),
-                    Ok(()),
-                ),
-                Err(error) => (None, Err(error)),
-            }
-        });
+        self.spawn_done(async move { client.request(&RetitleThread { thread }).await.map(drop) });
     }
 
-    pub(super) fn project(&mut self, op_id: Option<u64>, change: ProjectChange) {
+    pub(super) fn project(&mut self, op_id: Option<crate::model::Ticket>, change: ProjectChange) {
         let client = self.client.clone();
         self.spawn_outcome(async move {
             let result = match &change {
@@ -228,8 +160,14 @@ impl Session<'_> {
         });
     }
 
-    pub(super) fn load_history(&mut self, thread: ThreadId, anchor: EntryAnchor) {
-        let watched = self.watched == Some(thread);
+    pub(super) fn load_history(
+        &mut self,
+        generation: crate::model::Ticket,
+        ticket: crate::model::Ticket,
+        thread: ThreadId,
+        anchor: EntryAnchor,
+    ) {
+        let watched = self.watched == Some(thread) && self.watch_generation == generation;
         let client = self.client.clone();
         self.spawn_outcome(async move {
             let result = if watched {
@@ -250,6 +188,8 @@ impl Session<'_> {
             };
             (
                 Some(ServerMsg::HistoryLoaded {
+                    generation,
+                    ticket,
                     thread,
                     anchor,
                     page,
@@ -259,7 +199,7 @@ impl Session<'_> {
         });
     }
 
-    pub(super) fn load_checkouts(&mut self, project: String) {
+    pub(super) fn load_checkouts(&mut self, project: String, ticket: crate::model::Ticket) {
         let client = self.client.clone();
         let environment = self.environment.to_string();
         self.spawn_msg(async move {
@@ -294,6 +234,7 @@ impl Session<'_> {
             .await
             .map_err(|error| error.to_string());
             ServerMsg::CheckoutsLoaded {
+                ticket,
                 environment,
                 project,
                 result,
@@ -301,7 +242,12 @@ impl Session<'_> {
         });
     }
 
-    pub(super) fn harness_options(&mut self, harness: String, model: String) {
+    pub(super) fn harness_options(
+        &mut self,
+        ticket: crate::model::Ticket,
+        harness: String,
+        model: String,
+    ) {
         let client = self.client.clone();
         let environment = self.environment.to_string();
         self.spawn_msg(async move {
@@ -314,6 +260,7 @@ impl Session<'_> {
                 .map(|reply| reply.options)
                 .map_err(|error| error.to_string());
             ServerMsg::HarnessOptionsLoaded {
+                ticket,
                 environment,
                 harness,
                 model,
@@ -323,7 +270,7 @@ impl Session<'_> {
     }
 
     /// Runs a transcript full-text search for the command palette.
-    pub(super) fn search_threads(&mut self, request: u64, query: String) {
+    pub(super) fn search_threads(&mut self, request: crate::model::Ticket, query: String) {
         let client = self.client.clone();
         self.spawn_msg(async move {
             let result = client
@@ -378,7 +325,10 @@ impl Session<'_> {
     }
 }
 
-fn mutation_failure(op_id: Option<u64>, error: Error) -> (Option<ServerMsg>, Result<()>) {
+fn mutation_failure(
+    op_id: Option<crate::model::Ticket>,
+    error: Error,
+) -> (Option<ServerMsg>, Result<()>) {
     let Some(op_id) = op_id else {
         return (None, Err(error));
     };
@@ -416,38 +366,4 @@ pub(super) async fn stage_into_prompt(
         }
     }
     Ok(())
-}
-
-/// Writes serialized parameters straight into a digest so large attachments
-/// need no additional JSON allocation for retry identity.
-struct SubmissionHash(Sha256);
-
-impl io::Write for SubmissionHash {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn submission_fingerprint(environment: &str, payload: &impl serde::Serialize) -> Option<[u8; 32]> {
-    let mut writer = SubmissionHash(Sha256::new());
-    serde_json::to_writer(&mut writer, &(environment, payload)).ok()?;
-    Some(writer.0.finalize().into())
-}
-
-fn submission_id(
-    draft: &mut crate::model::DraftData,
-    fingerprint: Option<[u8; 32]>,
-) -> viz_client::protocol::IdempotencyKey {
-    let id = draft
-        .retry_submission
-        .take()
-        .filter(|(_, previous)| Some(*previous) == fingerprint)
-        .map_or_else(|| uuid::Uuid::new_v4().into(), |(id, _)| id);
-    draft.retry_submission = fingerprint.map(|fingerprint| (id.clone(), fingerprint));
-    id
 }

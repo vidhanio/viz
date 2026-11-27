@@ -128,7 +128,7 @@ pub struct ProjectPage {
     pub pending: bool,
     pub write_pending: bool,
     pub show_hidden: bool,
-    pub request: u64,
+    pub request: Option<super::Ticket>,
     pub active: Option<usize>,
 }
 
@@ -142,7 +142,7 @@ impl ProjectPage {
             pending: false,
             write_pending: false,
             show_hidden: false,
-            request: 0,
+            request: None,
             active: None,
         }
     }
@@ -152,7 +152,7 @@ impl ProjectPage {
 pub struct ProjectPages {
     pub stack: Vec<ProjectPage>,
     pub revision: u64,
-    pub request: u64,
+    pub request: Option<super::Ticket>,
     pub backwards: bool,
     pub due: Option<f64>,
     pub clock: f64,

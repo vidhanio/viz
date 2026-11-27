@@ -175,7 +175,7 @@ fn open(model: &mut Model, fx: &mut Vec<Effect>) {
             item: selected.row_key(),
         });
     }
-    fx.push(Effect::Server(ServerEffect::Harnesses));
+    super::load_harnesses(model, fx);
 }
 
 /// Closes the model picker and returns focus to the composer.
@@ -288,8 +288,11 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
             .iter()
             .any(|option| option.id == id && option.value != chosen);
         if changed {
+            let ticket = model.ticket();
+            model.composer.model_menu.levels_ticket = Some(ticket);
             model.composer.model_menu.loading_levels = Some(row.value.clone());
             fx.push(Effect::Server(ServerEffect::Configure {
+                ticket,
                 thread,
                 option: id,
                 value: chosen,
@@ -331,13 +334,17 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
         draft.options.remove(&level);
     }
     if fetch {
+        let ticket = model.ticket();
+        model.composer.model_menu.levels_ticket = Some(ticket);
         model.composer.model_menu.loading_levels = Some(row.value.clone());
         fx.push(Effect::Server(ServerEffect::HarnessOptions {
+            ticket,
             harness: row.harness.clone(),
             model: row.value.clone(),
         }));
     } else {
         model.composer.model_menu.loading_levels = None;
+        model.composer.model_menu.levels_ticket = None;
     }
     true
 }
@@ -368,7 +375,9 @@ pub(super) fn apply_option(
     if let Some(draft) = model.selection.new_thread.as_mut() {
         draft.options.insert(option, value);
     } else if let Some(thread) = model.selection.selected {
+        let ticket = model.ticket();
         fx.push(Effect::Server(ServerEffect::Configure {
+            ticket,
             thread,
             option,
             value,

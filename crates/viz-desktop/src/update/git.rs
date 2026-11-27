@@ -31,7 +31,7 @@ pub enum GitMsg {
     Status(ThreadId, Option<GitStatus>),
     Reply {
         thread: ThreadId,
-        serial: u64,
+        serial: crate::model::Ticket,
         result: Result<Reply, String>,
     },
 }
@@ -63,11 +63,10 @@ pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
         .as_ref()
         .or(model.git.watch.as_ref())
         .map(|(id, _)| *id);
-    let serial = model.git.serial + 1;
+    let serial = model.ticket();
     let branch_choices_rev = model.git.branch_choices_rev.wrapping_add(1);
     model.git = GitState {
         watch: next,
-        serial,
         branch_choices_rev,
         ..GitState::default()
     };
@@ -84,7 +83,7 @@ fn send(model: &mut Model, request: Request, effects: &mut Vec<Effect>) {
     let Some(thread) = model.selection.selected.filter(|_| model.connected()) else {
         return;
     };
-    let serial = model.git.serial + 1;
+    let serial = model.ticket();
     match &request {
         Request::Watch(_) => unreachable!("watch is reconciled separately"),
         Request::Branches { .. } => model.git.branch_request = serial,
@@ -97,7 +96,6 @@ fn send(model: &mut Model, request: Request, effects: &mut Vec<Effect>) {
             model.git.error = None;
         }
     }
-    model.git.serial = serial;
     effects.push(Effect::Server(ServerEffect::Git {
         thread,
         serial,
@@ -169,7 +167,7 @@ fn choose_branch(
 
 fn accept_reply(
     model: &mut Model,
-    serial: u64,
+    serial: crate::model::Ticket,
     result: Result<Reply, String>,
     effects: &mut Vec<Effect>,
 ) {
@@ -275,9 +273,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             if initial {
                 branches(model, None, &mut effects);
                 if let Some(project) = model.project() {
-                    effects.push(Effect::Server(ServerEffect::LoadCheckouts(
-                        project.path.clone(),
-                    )));
+                    super::load_checkouts(model, project.path.clone(), &mut effects);
                 }
             }
         }
