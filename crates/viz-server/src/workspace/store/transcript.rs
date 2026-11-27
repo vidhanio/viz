@@ -1,6 +1,7 @@
 //! Transcript entries, tool patches, turn-aligned anchored pagination, and the
 //! full-text search index.
 
+use toasty::{Embed, Executor, Model};
 use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits};
 
 use super::{
@@ -14,6 +15,72 @@ use crate::{
     error::Error,
     wire::{Entry, EntryId, EntryPage, NewEntry, SearchHit, ThreadId, ToolCallStatus},
 };
+
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(in crate::workspace) enum StoredEntryKind {
+    Prompt,
+    Transcript,
+    ToolUpdate,
+    Run,
+    Continued,
+    Resumed,
+    TaskResult,
+}
+
+#[derive(Debug, Model)]
+#[table = "entries"]
+pub(in crate::workspace) struct StoredEntry {
+    #[key]
+    #[auto]
+    seq: i64,
+    #[unique]
+    id: Vec<u8>,
+    thread: Vec<u8>,
+    tool_session: Option<String>,
+    data: String,
+    rev: i64,
+    kind: StoredEntryKind,
+    tool_call: Option<String>,
+    payload_blob: Option<String>,
+    payload_bytes: Option<i64>,
+}
+
+pub(super) struct EntryPayload {
+    pub(super) data: String,
+    pub(super) blob: Option<String>,
+    pub(super) size: Option<u64>,
+    pub(super) rev: u64,
+}
+
+pub(super) async fn entry_payload(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    entry: EntryId,
+) -> Result<EntryPayload, Error> {
+    let fields = StoredEntry::fields();
+    let (data, blob, size, rev) = StoredEntry::filter_by_id(entry.as_uuid().as_bytes().to_vec())
+        .filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()))
+        .select((
+            fields.data(),
+            fields.payload_blob(),
+            fields.payload_bytes(),
+            fields.rev(),
+        ))
+        .first()
+        .exec(db)
+        .await?
+        .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
+    Ok(EntryPayload {
+        data,
+        blob,
+        size: size
+            .map(u64::try_from)
+            .transpose()
+            .map_err(Error::corrupt)?,
+        rev: u64::try_from(rev).map_err(Error::corrupt)?,
+    })
+}
 
 pub(in crate::workspace) fn publish(
     db: &Conn,
@@ -205,19 +272,32 @@ pub(in crate::workspace) fn latest_entry_id(
 
 /// Reads a single stored entry without wire projection trimming (used by MCP
 /// `thread_read` whole-entry inspection).
-pub(in crate::workspace) fn read_entry_raw(
-    db: &Conn,
+pub(in crate::workspace) async fn read_entry_raw(
+    workspace: &super::super::Workspace,
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<Entry, Error> {
-    row(
-        db,
-        "SELECT id, data, payload_blob, payload_bytes FROM entries WHERE thread = ?1 AND id = ?2",
-        [thread.into(), entry.into()],
-    )?
-    .map(|row| decode_raw_entry(db, row))
-    .transpose()?
-    .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))
+    let _files = workspace.leases.read_blob_files().await;
+    let stored = workspace
+        .db
+        .orm_read(async move |db| entry_payload(db, thread, entry).await)
+        .await?;
+    let data = match (stored.blob, stored.size) {
+        (Some(blob), Some(size)) => {
+            let bytes =
+                workspace.blobs.read(&blob, size).await.map_err(|error| {
+                    Error::unavailable(format!("reading entry payload: {error}"))
+                })?;
+            serde_json::from_slice(&bytes).map_err(Error::corrupt)?
+        }
+        (None, None) => from_json(&stored.data)?,
+        _ => return Err(Error::corrupt("incomplete transcript payload reference")),
+    };
+    Ok(Entry {
+        id: entry,
+        full: None,
+        data,
+    })
 }
 
 /// Reads an anchored, turn-aligned page of projected entries bounded safely

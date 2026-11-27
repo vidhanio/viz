@@ -337,13 +337,7 @@ impl Workspace {
         thread: ThreadId,
         entry: EntryId,
     ) -> Result<Entry, Error> {
-        let leases = Arc::clone(&self.leases);
-        self.db
-            .read(move |conn| {
-                let _files = leases.read_blob_files();
-                store::read_entry_raw(conn, thread, entry)
-            })
-            .await
+        store::read_entry_raw(self, thread, entry).await
     }
 
     /// Reads one binary chunk of a stored transcript entry.

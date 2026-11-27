@@ -32,7 +32,8 @@ pub(super) use self::{
         updated,
     },
     transcript::{
-        append, entries, entries_after, latest_entry_id, publish, read_entry_raw, search,
+        StoredEntry, append, entries, entries_after, latest_entry_id, publish, read_entry_raw,
+        search,
     },
 };
 use crate::error::Error;

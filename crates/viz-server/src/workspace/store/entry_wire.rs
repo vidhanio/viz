@@ -1,7 +1,7 @@
 //! Per-kind wire projection for transcript entries (never omitting entire
 //! cards) and range reads for entries kept in the blob store.
 
-use std::{io, sync::Arc};
+use std::io;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -10,10 +10,7 @@ use viz_protocol::{
     ToolContent, ToolDiff, TranscriptEntry, limits,
 };
 
-use super::{
-    super::{Workspace, sql::row},
-    entry_payload,
-};
+use super::{super::Workspace, transcript::entry_payload};
 use crate::error::Error;
 
 const ENTRY_BUDGET: usize = limits::ENTRY_WIRE_BUDGET;
@@ -288,39 +285,34 @@ pub(in crate::workspace) async fn read_entry_chunk(
     offset: u64,
     len: usize,
 ) -> Result<(Vec<u8>, u64, u64), Error> {
-    let leases = Arc::clone(&workspace.leases);
-    workspace
+    let _files = workspace.leases.read_blob_files().await;
+    let stored = workspace
         .db
-        .read(move |db| {
-            let _files = leases.read_blob_files();
-            let mut stored = row(
-                db,
-                "SELECT rev, payload_blob, CASE WHEN payload_blob IS NULL THEN data END
-                 FROM entries WHERE thread = ?1 AND id = ?2",
-                [thread.into(), entry.into()],
-            )?
-            .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
-            let rev = stored.u64(0)?;
-            if expected_rev.is_some_and(|wanted| wanted != rev) {
-                return Err(Error::unavailable(
-                    "entry changed between reads; restart at offset zero",
-                ));
-            }
-            let (chunk, total_size) = if let Some(blob) = stored.opt_str(1)? {
-                entry_payload::read_range(db, &blob, offset, len)?
-            } else {
-                let bytes = stored.str(2)?.into_bytes();
-                let total = bytes.len() as u64;
-                let from = usize::try_from(offset)
-                    .unwrap_or(usize::MAX)
-                    .min(bytes.len());
-                let through = from.saturating_add(len).min(bytes.len());
-                (bytes[from..through].to_vec(), total)
-            };
-            if offset > total_size {
-                return Err(Error::invalid("entry offset is past end of row"));
-            }
-            Ok((chunk, total_size, rev))
-        })
-        .await
+        .orm_read(async move |db| entry_payload(db, thread, entry).await)
+        .await?;
+    let rev = stored.rev;
+    if expected_rev.is_some_and(|wanted| wanted != rev) {
+        return Err(Error::unavailable(
+            "entry changed between reads; restart at offset zero",
+        ));
+    }
+    let (chunk, total_size) = if let Some(blob) = stored.blob {
+        workspace
+            .blobs
+            .read_range(&blob, offset, len)
+            .await
+            .map_err(|error| Error::unavailable(format!("reading entry payload: {error}")))?
+    } else {
+        let bytes = stored.data.into_bytes();
+        let total = bytes.len() as u64;
+        let from = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let through = from.saturating_add(len).min(bytes.len());
+        (bytes[from..through].to_vec(), total)
+    };
+    if offset > total_size {
+        return Err(Error::invalid("entry offset is past end of row"));
+    }
+    Ok((chunk, total_size, rev))
 }

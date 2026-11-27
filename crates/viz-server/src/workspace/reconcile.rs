@@ -21,11 +21,12 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use viz_fs::{FsError, Root};
 
 use super::{
@@ -122,10 +123,8 @@ impl ResourceLeases {
 
     /// Keeps files reachable from a transcript snapshot openable until the
     /// snapshot's reader has finished using them.
-    pub(super) fn read_blob_files(&self) -> RwLockReadGuard<'_, ()> {
-        self.blob_files
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub(super) async fn read_blob_files(&self) -> RwLockReadGuard<'_, ()> {
+        self.blob_files.read().await
     }
 
     /// Acquires a permit before checking for or publishing the digest on disk.
@@ -270,10 +269,7 @@ impl Workspace {
             exec(&tx, "DELETE FROM blob_releases WHERE id IN (SELECT id FROM blobs)", [])?;
             tx.commit()?;
 
-            let _files = leases
-                .blob_files
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _files = leases.blob_files.blocking_write();
             let tx = immediate(conn)?;
             for mut row in rows(&tx, "SELECT id FROM blob_releases", [])? {
                 let id = row.str(0)?;

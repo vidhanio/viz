@@ -15,7 +15,7 @@ use crate::{
         attachments::{StoredBlob, StoredThreadAttachment},
         drafts::StoredDraft,
         runs::StoredRun,
-        store::{StoredProject, StoredThread},
+        store::{StoredEntry, StoredProject, StoredThread},
     },
 };
 
@@ -73,7 +73,8 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredBlob,
             StoredThreadAttachment,
             StoredTask,
-            StoppedTaskRun
+            StoppedTaskRun,
+            StoredEntry
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)
