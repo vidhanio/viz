@@ -9,11 +9,14 @@ use toasty::{
 use toasty_driver_sqlite::{Sqlite, Synchronous};
 
 use super::{BUSY_TIMEOUT, READ_POOL_SIZE, open_connection};
-use crate::workspace::{
-    attachments::{StoredBlob, StoredThreadAttachment},
-    drafts::StoredDraft,
-    runs::StoredRun,
-    store::{StoredProject, StoredThread},
+use crate::{
+    tasks::store::StoredTask,
+    workspace::{
+        attachments::{StoredBlob, StoredThreadAttachment},
+        drafts::StoredDraft,
+        runs::StoredRun,
+        store::{StoredProject, StoredThread},
+    },
 };
 
 const MIGRATIONS: MigrationSet = MigrationSet::new(&[
@@ -62,7 +65,8 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredThread,
             StoredRun,
             StoredBlob,
-            StoredThreadAttachment
+            StoredThreadAttachment,
+            StoredTask
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)

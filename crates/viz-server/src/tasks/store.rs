@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use toasty::{Embed, Executor, Model};
 use viz_protocol::{TaskId, peer::Received};
 
 use crate::{
@@ -16,6 +17,165 @@ use crate::{
         sql::{self, Conn, Row},
     },
 };
+
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(crate) enum StoredPhase {
+    Pending,
+    Offered,
+    Retracting,
+    Accepted,
+    Cancelling,
+    Settled,
+}
+
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(crate) enum StoredDelivery {
+    Prompt,
+    EntryOnly,
+    Delivered,
+}
+
+#[derive(Debug, Embed)]
+#[column(type = text)]
+pub(crate) enum StoredTaskStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Model)]
+#[table = "agent_tasks"]
+pub(crate) struct StoredTask {
+    #[key]
+    id: Vec<u8>,
+    /// Existing insertion order used by the task list.
+    #[column("rowid")]
+    sequence: i64,
+    parent: Vec<u8>,
+    parent_run: Option<Vec<u8>>,
+    environment: String,
+    thread: Option<Vec<u8>>,
+    run: Option<Vec<u8>>,
+    status: StoredTaskStatus,
+    title: String,
+    result: Option<String>,
+    error: Option<String>,
+    payload: Option<String>,
+    request_id: Option<String>,
+    phase: StoredPhase,
+    delivery: StoredDelivery,
+    wake_run: Option<Vec<u8>>,
+    dismissed: bool,
+}
+
+impl StoredTask {
+    fn into_record(self) -> Result<Stored, Error> {
+        Ok(Stored {
+            id: TaskId::from_uuid(uuid::Uuid::from_slice(&self.id).map_err(Error::corrupt)?),
+            parent: ThreadId::from_uuid(
+                uuid::Uuid::from_slice(&self.parent).map_err(Error::corrupt)?,
+            ),
+            parent_run: self.parent_run.as_deref().map(run_id).transpose()?,
+            environment: self.environment,
+            title: self.title,
+            state: decisions::Task {
+                phase: self
+                    .phase
+                    .into_phase(self.thread.as_deref(), self.run.as_deref())?,
+                status: match self.status {
+                    StoredTaskStatus::Queued => TaskStatus::Queued,
+                    StoredTaskStatus::Running => TaskStatus::Running,
+                    StoredTaskStatus::Completed => TaskStatus::Completed,
+                    StoredTaskStatus::Failed => TaskStatus::Failed,
+                    StoredTaskStatus::Cancelled => TaskStatus::Cancelled,
+                },
+                delivery: match self.delivery {
+                    StoredDelivery::Prompt => Delivery::Owed(WakeMode::Prompt),
+                    StoredDelivery::EntryOnly => Delivery::Owed(WakeMode::EntryOnly),
+                    StoredDelivery::Delivered => {
+                        Delivery::Delivered(self.wake_run.as_deref().map(run_id).transpose()?)
+                    }
+                },
+                result: self.result,
+                error: self.error,
+                dismissed: self.dismissed,
+            },
+        })
+    }
+}
+
+impl StoredPhase {
+    fn into_phase(self, thread: Option<&[u8]>, run: Option<&[u8]>) -> Result<Phase, Error> {
+        let receipt = match (thread, run) {
+            (Some(thread), Some(run)) => Some(Received {
+                thread: ThreadId::from_uuid(
+                    uuid::Uuid::from_slice(thread).map_err(Error::corrupt)?,
+                ),
+                run: run_id(run)?,
+            }),
+            (None, None) => None,
+            _ => return Err(Error::corrupt("half a task receipt")),
+        };
+        match (self, receipt) {
+            (Self::Pending, None) => Ok(Phase::Pending),
+            (Self::Offered, None) => Ok(Phase::Offered),
+            (Self::Retracting, None) => Ok(Phase::Retracting),
+            (Self::Accepted, Some(receipt)) => Ok(Phase::Accepted(receipt)),
+            (Self::Cancelling, Some(receipt)) => Ok(Phase::Cancelling(receipt)),
+            (Self::Settled, receipt) => Ok(Phase::Settled(receipt)),
+            (phase, _) => Err(Error::corrupt(format_args!("task phase {phase:?}"))),
+        }
+    }
+}
+
+fn run_id(bytes: &[u8]) -> Result<RunId, Error> {
+    uuid::Uuid::from_slice(bytes)
+        .map(RunId::from_uuid)
+        .map_err(Error::corrupt)
+}
+
+pub(super) async fn read_task(
+    db: &mut dyn Executor,
+    id: TaskId,
+    parent: Option<ThreadId>,
+) -> Result<Stored, Error> {
+    let mut query = StoredTask::filter_by_id(id.as_uuid().as_bytes().to_vec());
+    if let Some(parent) = parent {
+        query = query.filter(
+            StoredTask::fields()
+                .parent()
+                .eq(parent.as_uuid().as_bytes().to_vec()),
+        );
+    }
+    query
+        .first()
+        .exec(db)
+        .await?
+        .ok_or(Error::NoTask(id))?
+        .into_record()
+}
+
+pub(super) async fn list_tasks(
+    db: &mut dyn Executor,
+    parent: Option<ThreadId>,
+) -> Result<Vec<Stored>, Error> {
+    let fields = StoredTask::fields();
+    let mut query = StoredTask::filter(fields.dismissed().eq(false));
+    if let Some(parent) = parent {
+        query = query.filter(fields.parent().eq(parent.as_uuid().as_bytes().to_vec()));
+    }
+    query
+        .order_by(fields.sequence().desc())
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(StoredTask::into_record)
+        .collect()
+}
 
 /// A task as stored: its identity, and the state decisions are made on.
 pub(super) struct Stored {

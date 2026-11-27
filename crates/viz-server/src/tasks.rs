@@ -145,7 +145,7 @@ impl Tasks {
         let stored = self
             .workspace
             .db
-            .read(move |conn| store::list(conn, parent))
+            .orm_read(async move |db| store::list_tasks(db, parent).await)
             .await?;
         Ok(stored.into_iter().map(|task| self.task(task)).collect())
     }
@@ -336,7 +336,7 @@ impl Tasks {
         let current = self
             .workspace
             .db
-            .read(move |conn| store::read(conn, &task_owned, parent))
+            .orm_read(async move |db| store::read_task(db, task_owned, parent).await)
             .await?;
         if is_settled(current.state.status) {
             return Ok(self.task(current));
@@ -387,7 +387,7 @@ impl Tasks {
         let stored = self
             .workspace
             .db
-            .read(move |conn| store::read(conn, &id, parent))
+            .orm_read(async move |db| store::read_task(db, id, parent).await)
             .await?;
         Ok(self.task(stored))
     }
@@ -397,7 +397,7 @@ impl Tasks {
         let stored = self
             .workspace
             .db
-            .read(move |conn| match store::read(conn, &id, None) {
+            .orm_read(async move |db| match store::read_task(db, id, None).await {
                 Ok(task) => Ok(Some(task)),
                 Err(Error::NoTask(_)) => Ok(None),
                 Err(error) => Err(error),

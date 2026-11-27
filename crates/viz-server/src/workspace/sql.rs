@@ -178,7 +178,7 @@ impl Database {
     }
 
     /// Runs typed reads through Toasty’s connection pool.
-    pub(super) async fn orm_read<T: Send + 'static>(
+    pub(crate) async fn orm_read<T: Send + 'static>(
         &self,
         operation: impl AsyncFnOnce(&mut toasty::Db) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
