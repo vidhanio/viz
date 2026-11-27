@@ -103,8 +103,10 @@ pub(super) async fn stage_committed(
     let mime_for_write = mime.clone();
     workspace
         .db
-        .orm_write_tx(async move |tx| {
-            record_blob(tx, blob_for_write, size, mime_for_write, now).await
+        .orm_write_tx(move |tx| {
+            Box::pin(
+                async move { record_blob(tx, blob_for_write, size, mime_for_write, now).await },
+            )
         })
         .await?;
     workspace.leases.mark_client_staged(principal_key, &blob_id);
@@ -190,22 +192,24 @@ pub(super) async fn ensure_preview(
     let preview_mime_tx = preview_mime.clone();
     workspace
         .db
-        .orm_write_tx(async move |tx| {
-            record_blob(
-                tx,
-                preview_for_tx.clone(),
-                preview_size,
-                preview_mime_tx.clone(),
-                now,
-            )
-            .await?;
-            StoredBlob::filter_by_id(parent_id)
-                .update()
-                .preview(Some(preview_for_tx))
-                .preview_mime(Some(preview_mime_tx))
-                .exec(tx)
+        .orm_write_tx(move |tx| {
+            Box::pin(async move {
+                record_blob(
+                    tx,
+                    preview_for_tx.clone(),
+                    preview_size,
+                    preview_mime_tx.clone(),
+                    now,
+                )
                 .await?;
-            Ok(())
+                StoredBlob::filter_by_id(parent_id)
+                    .update()
+                    .preview(Some(preview_for_tx))
+                    .preview_mime(Some(preview_mime_tx))
+                    .exec(tx)
+                    .await?;
+                Ok(())
+            })
         })
         .await?;
     drop(permit);
@@ -216,12 +220,12 @@ async fn mark_preview_original(workspace: &Workspace, blob_id: &str) -> Result<(
     let id = blob_id.to_owned();
     workspace
         .db
-        .orm_write(async move |db| {
+        .orm_write(async move |mut db| {
             StoredBlob::filter_by_id(id)
                 .update()
                 .preview(None::<String>)
                 .preview_mime(Some(thumbs::PREVIEW_ORIGINAL_SENTINEL.to_owned()))
-                .exec(db)
+                .exec(&mut db)
                 .await?;
             Ok(())
         })
@@ -568,37 +572,39 @@ pub(super) async fn store_committed(
     let mime_for_tx = mime.clone();
     workspace
         .db
-        .orm_write_tx(async move |tx| {
-            let key = thread.as_uuid().as_bytes().to_vec();
-            if StoredThread::filter_by_id(&key).count().exec(tx).await? == 0 {
-                return Err(Error::NoThread(thread));
-            }
-            record_blob(tx, blob_for_tx.clone(), size, mime_for_tx.clone(), now).await?;
-            let fields = StoredThreadAttachment::fields();
-            let query = StoredThreadAttachment::filter(
-                fields
-                    .thread()
-                    .eq(key.clone())
-                    .and(fields.id().eq(blob_for_tx.clone())),
-            );
-            if let Some(mut existing) = query.first().exec(tx).await? {
-                existing
-                    .update()
-                    .name(name_for_tx)
-                    .mime(mime_for_tx)
-                    .exec(tx)
-                    .await?;
-            } else {
-                StoredThreadAttachment::create()
-                    .thread(key)
-                    .id(blob_for_tx.clone())
-                    .blob(blob_for_tx)
-                    .name(name_for_tx)
-                    .mime(mime_for_tx)
-                    .exec(tx)
-                    .await?;
-            }
-            Ok(())
+        .orm_write_tx(move |tx| {
+            Box::pin(async move {
+                let key = thread.as_uuid().as_bytes().to_vec();
+                if StoredThread::filter_by_id(&key).count().exec(tx).await? == 0 {
+                    return Err(Error::NoThread(thread));
+                }
+                record_blob(tx, blob_for_tx.clone(), size, mime_for_tx.clone(), now).await?;
+                let fields = StoredThreadAttachment::fields();
+                let query = StoredThreadAttachment::filter(
+                    fields
+                        .thread()
+                        .eq(key.clone())
+                        .and(fields.id().eq(blob_for_tx.clone())),
+                );
+                if let Some(mut existing) = query.first().exec(tx).await? {
+                    existing
+                        .update()
+                        .name(name_for_tx)
+                        .mime(mime_for_tx)
+                        .exec(tx)
+                        .await?;
+                } else {
+                    StoredThreadAttachment::create()
+                        .thread(key)
+                        .id(blob_for_tx.clone())
+                        .blob(blob_for_tx)
+                        .name(name_for_tx)
+                        .mime(mime_for_tx)
+                        .exec(tx)
+                        .await?;
+                }
+                Ok(())
+            })
         })
         .await?;
     if thumbs::is_raster_image_mime(&mime) {

@@ -32,32 +32,34 @@ impl Workspace {
         let path_for_tx = path.clone();
         let project = self
             .db
-            .orm_write_tx(async move |tx| {
-                let current = StoredProject::filter_by_path(&path_for_tx)
-                    .first()
-                    .exec(tx)
-                    .await?;
-                let project = if let Some(mut project) = current {
-                    let settings = projects::edit(
-                        project.settings.0.clone(),
-                        ProjectSettingsPatch {
-                            archived: Some(false),
-                            ..ProjectSettingsPatch::default()
-                        },
-                    )?;
-                    project.update().settings(Json(settings)).exec(tx).await?;
-                    project
-                } else {
-                    StoredProject::create()
-                        .id(ProjectId::new().as_uuid().as_bytes().to_vec())
-                        .path(path_for_tx)
-                        .name(name)
-                        .created_at(store::now())
-                        .settings(Json(viz_protocol::ProjectSettings::default()))
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let current = StoredProject::filter_by_path(&path_for_tx)
+                        .first()
                         .exec(tx)
-                        .await?
-                };
-                project.into_project_row()
+                        .await?;
+                    let project = if let Some(mut project) = current {
+                        let settings = projects::edit(
+                            project.settings.0.clone(),
+                            ProjectSettingsPatch {
+                                archived: Some(false),
+                                ..ProjectSettingsPatch::default()
+                            },
+                        )?;
+                        project.update().settings(Json(settings)).exec(tx).await?;
+                        project
+                    } else {
+                        StoredProject::create()
+                            .id(ProjectId::new().as_uuid().as_bytes().to_vec())
+                            .path(path_for_tx)
+                            .name(name)
+                            .created_at(store::now())
+                            .settings(Json(viz_protocol::ProjectSettings::default()))
+                            .exec(tx)
+                            .await?
+                    };
+                    project.into_project_row()
+                })
             })
             .await?;
         self.project_changed(path);
@@ -92,17 +94,19 @@ impl Workspace {
         let path_owned = path.to_owned();
         let path_for_tx = path_owned.clone();
         self.db
-            .orm_write_tx(async move |tx| {
-                let mut project = StoredProject::require(tx, &path_for_tx).await?;
-                let settings = projects::edit(project.settings.0.clone(), changes)?;
-                let name = name.unwrap_or_else(|| project.name.clone());
-                project
-                    .update()
-                    .name(name)
-                    .settings(Json(settings))
-                    .exec(tx)
-                    .await?;
-                Ok(())
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let mut project = StoredProject::require(tx, &path_for_tx).await?;
+                    let settings = projects::edit(project.settings.0.clone(), changes)?;
+                    let name = name.unwrap_or_else(|| project.name.clone());
+                    project
+                        .update()
+                        .name(name)
+                        .settings(Json(settings))
+                        .exec(tx)
+                        .await?;
+                    Ok(())
+                })
             })
             .await?;
         self.project_changed(path_owned);
@@ -114,21 +118,23 @@ impl Workspace {
         let project_for_tx = project_owned.clone();
         let threads: Vec<ThreadId> = self
             .db
-            .orm_write_tx(async move |tx| {
-                let project = StoredProject::require(tx, &project_for_tx).await?;
-                let fields = StoredThread::fields();
-                let ids = StoredThread::filter(fields.project().eq(Some(project_for_tx)))
-                    .select(fields.id())
-                    .exec(tx)
-                    .await?;
-                project.delete().exec(tx).await?;
-                ids.into_iter()
-                    .map(|id| {
-                        Ok(ThreadId::from_uuid(
-                            uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?,
-                        ))
-                    })
-                    .collect()
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let project = StoredProject::require(tx, &project_for_tx).await?;
+                    let fields = StoredThread::fields();
+                    let ids = StoredThread::filter(fields.project().eq(Some(project_for_tx)))
+                        .select(fields.id())
+                        .exec(tx)
+                        .await?;
+                    project.delete().exec(tx).await?;
+                    ids.into_iter()
+                        .map(|id| {
+                            Ok(ThreadId::from_uuid(
+                                uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?,
+                            ))
+                        })
+                        .collect()
+                })
             })
             .await?;
         self.project_removed(project_owned);

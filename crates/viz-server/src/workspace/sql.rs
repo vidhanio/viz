@@ -1,6 +1,6 @@
 //! Workspace database access through the Toasty SQLite driver.
 //!
-//! One dedicated thread serializes writes and their post-commit side effects.
+//! One bounded queue serializes writes and their post-commit side effects.
 //! A bounded pool serves independent read snapshots on blocking threads.
 //! Raw SQL covers SQLite-specific operations such as FTS and recursive CTEs
 //! while normal typed operations can use the same database's Toasty models.
@@ -11,14 +11,15 @@ pub(super) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 use std::{
     cell::RefCell,
+    future::Future,
     ops::Deref,
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    thread,
 };
 
 use anyhow::Context as _;
+use futures_util::{FutureExt as _, future::BoxFuture};
 use toasty_core::{
     Schema,
     driver::{
@@ -83,7 +84,15 @@ impl Conn {
 const READ_POOL_SIZE: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
 
-type WriteJob = Box<dyn FnOnce(&mut Conn) + Send>;
+enum WriteJob {
+    Driver(Box<dyn FnOnce(&mut Conn) + Send>),
+    Model(BoxFuture<'static, ()>),
+}
+
+fn abort_writer(context: &str) -> ! {
+    tracing::error!(%context, "workspace writer failed; aborting to recover SQLite state");
+    std::process::abort()
+}
 
 #[derive(Debug)]
 struct ReadPool {
@@ -118,7 +127,7 @@ impl Drop for PooledReader {
     }
 }
 
-/// Concurrent WAL read pool + serialized synchronous writer actor.
+/// Concurrent WAL snapshots and a serialized write queue.
 #[derive(Debug)]
 pub(crate) struct Database {
     writer: mpsc::Sender<WriteJob>,
@@ -130,36 +139,30 @@ impl Database {
     pub(super) async fn open(path: PathBuf) -> anyhow::Result<Self> {
         let orm = migrations::open(&path).await?;
         let (writer, mut inbox) = mpsc::channel::<WriteJob>(WRITE_QUEUE_CAPACITY);
-        let (ready, initialized) = oneshot::channel();
         let writer_path = path.clone();
         let writer_schema = Arc::clone(orm.schema());
-        let runtime = tokio::runtime::Handle::current();
-        thread::Builder::new()
-            .name("viz-sqlite".into())
-            .spawn(move || {
-                let _runtime = runtime.enter();
-                let mut db = match open_connection(writer_path, writer_schema, false) {
-                    Ok(db) => {
-                        if ready.send(Ok(())).is_err() {
-                            return;
+        let mut conn =
+            tokio::task::spawn_blocking(move || open_connection(writer_path, writer_schema, false))
+                .await??;
+        tokio::spawn(async move {
+            while let Some(job) = inbox.recv().await {
+                match job {
+                    WriteJob::Driver(job) => {
+                        conn = tokio::task::spawn_blocking(move || {
+                            job(&mut conn);
+                            conn
+                        })
+                        .await
+                        .unwrap_or_else(|error| abort_writer(&error.to_string()));
+                    }
+                    WriteJob::Model(job) => {
+                        if AssertUnwindSafe(job).catch_unwind().await.is_err() {
+                            abort_writer("typed write job panicked");
                         }
-                        db
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
-                };
-                while let Some(job) = inbox.blocking_recv() {
-                    if catch_unwind(AssertUnwindSafe(|| job(&mut db))).is_err() {
-                        tracing::error!(
-                            "workspace write panicked; aborting to recover SQLite state"
-                        );
-                        std::process::abort();
                     }
                 }
-            })?;
-        initialized.await??;
+            }
+        });
         let read_schema = Arc::clone(orm.schema());
         let reader_conns = tokio::task::spawn_blocking(move || {
             (0..READ_POOL_SIZE)
@@ -186,24 +189,37 @@ impl Database {
         operation(&mut db).await
     }
 
-    /// Orders ORM writes with existing workspace mutations on the writer
-    /// thread.
-    pub(super) async fn orm_write<T: Send + 'static>(
+    /// Runs a typed write to completion once it is accepted into the queue.
+    pub(super) async fn orm_write<T, F>(
         &self,
-        operation: impl AsyncFnOnce(&mut toasty::Db) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        let mut db = self.orm.clone();
-        self.write(move |_| tokio::runtime::Handle::current().block_on(operation(&mut db)))
+        operation: impl FnOnce(toasty::Db) -> F + Send + 'static,
+    ) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        let (reply, result) = oneshot::channel();
+        let db = self.orm.clone();
+        self.writer
+            .send(WriteJob::Model(Box::pin(async move {
+                let _ = reply.send(operation(db).await);
+            })))
             .await
+            .map_err(|_| Error::WriterStopped)?;
+        result.await.map_err(|_| Error::WriterStopped)?
     }
 
     /// Runs a typed mutation in an immediate transaction on the serialized
     /// write path.
     pub(super) async fn orm_write_tx<T: Send + 'static>(
         &self,
-        operation: impl AsyncFnOnce(&mut toasty::Transaction<'_>) -> Result<T, Error> + Send + 'static,
+        operation: impl for<'a, 'db> FnOnce(
+            &'a mut toasty::Transaction<'db>,
+        ) -> BoxFuture<'a, Result<T, Error>>
+        + Send
+        + 'static,
     ) -> Result<T, Error> {
-        self.orm_write(async move |db| {
+        self.orm_write(async move |mut db| {
             let mut tx = db
                 .transaction_builder()
                 .mode(TransactionMode::Immediate)
@@ -255,8 +271,8 @@ impl Database {
         .await
     }
 
-    /// Executes a synchronous write closure on the dedicated SQLite writer
-    /// thread. Use this when a post-commit in-memory update must serialize
+    /// Executes a synchronous write closure on a Tokio blocking worker. Use
+    /// this when a post-commit in-memory update must serialize
     /// before the next write begins.
     pub(crate) async fn write<T: Send + 'static>(
         &self,
@@ -264,16 +280,16 @@ impl Database {
     ) -> Result<T, Error> {
         let (reply, result) = oneshot::channel();
         self.writer
-            .send(Box::new(move |db| {
+            .send(WriteJob::Driver(Box::new(move |db| {
                 let _ = reply.send(operation(db));
-            }))
+            })))
             .await
             .map_err(|_| Error::WriterStopped)?;
         result.await.map_err(|_| Error::WriterStopped)?
     }
 
     /// Executes a synchronous write closure inside an `IMMEDIATE` transaction
-    /// on the dedicated SQLite writer thread, committing on `Ok` and rolling
+    /// in the write queue, committing on `Ok` and rolling
     /// back automatically on `Err`.
     pub(crate) async fn write_tx<T: Send + 'static>(
         &self,

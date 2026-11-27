@@ -56,7 +56,7 @@ impl Workspace {
         let id = draft.id;
         let replaced = self
             .db
-            .orm_write(async move |db| {
+            .orm_write(async move |mut db| {
                 let mut tx = db
                     .transaction_builder()
                     .mode(TransactionMode::Immediate)
@@ -113,8 +113,8 @@ impl Workspace {
 
     pub(crate) async fn delete_draft(&self, draft: DraftId) -> Result<(), Error> {
         self.db
-            .orm_write(async move |db| {
-                StoredDraft::delete_by_id(db, draft.as_uuid().as_bytes().to_vec()).await?;
+            .orm_write(async move |mut db| {
+                StoredDraft::delete_by_id(&mut db, draft.as_uuid().as_bytes().to_vec()).await?;
                 Ok(())
             })
             .await?;
