@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use toasty::{Embed, Executor, Model};
 use viz_protocol::{TaskId, peer::Received};
 
+use super::Job;
 use crate::{
     error::Error,
     wire::{RunId, TaskStatus, ThreadId},
@@ -76,10 +77,8 @@ pub(crate) struct StoredTask {
 impl StoredTask {
     fn into_record(self) -> Result<Stored, Error> {
         Ok(Stored {
-            id: TaskId::from_uuid(uuid::Uuid::from_slice(&self.id).map_err(Error::corrupt)?),
-            parent: ThreadId::from_uuid(
-                uuid::Uuid::from_slice(&self.parent).map_err(Error::corrupt)?,
-            ),
+            id: task_id(&self.id)?,
+            parent: thread_id(&self.parent)?,
             parent_run: self.parent_run.as_deref().map(run_id).transpose()?,
             environment: self.environment,
             title: self.title,
@@ -187,6 +186,126 @@ pub(crate) struct StoppedTaskRun {
     handled: bool,
 }
 
+#[derive(Debug, Model)]
+#[table = "task_follow_ups"]
+#[key(environment, task, run)]
+pub(crate) struct StoredFollowUp {
+    environment: String,
+    task: Vec<u8>,
+    run: Vec<u8>,
+    thread: Vec<u8>,
+    text: String,
+}
+
+impl StoredFollowUp {
+    pub(super) async fn message(
+        db: &mut dyn Executor,
+        environment: &str,
+        task: TaskId,
+        run: RunId,
+    ) -> Result<Option<(ThreadId, String)>, Error> {
+        Self::filter_by_environment_and_task_and_run(
+            environment,
+            task.as_uuid().as_bytes().to_vec(),
+            run.as_uuid().as_bytes().to_vec(),
+        )
+        .first()
+        .exec(db)
+        .await?
+        .map(|record| Ok((thread_id(&record.thread)?, record.text)))
+        .transpose()
+    }
+
+    pub(super) async fn acknowledge(
+        db: &mut dyn Executor,
+        environment: &str,
+        task: TaskId,
+        run: RunId,
+    ) -> Result<(), Error> {
+        Self::delete_by_environment_and_task_and_run(
+            db,
+            environment,
+            task.as_uuid().as_bytes().to_vec(),
+            run.as_uuid().as_bytes().to_vec(),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+pub(super) async fn pending_jobs(db: &mut toasty::Db) -> Result<Vec<Job>, Error> {
+    let mut tx = db.transaction().await?;
+    let tasks = StoredTask::fields();
+    let stopped = StoppedTaskRun::fields();
+    let pending_tasks = StoredTask::filter(tasks.delivery().ne(StoredDelivery::Delivered))
+        .select(tasks.id())
+        .exec(&mut tx)
+        .await?;
+    let pending_stops = StoppedTaskRun::filter(stopped.handled().eq(false))
+        .select((stopped.thread(), stopped.run()))
+        .exec(&mut tx)
+        .await?;
+    let follow_ups = first_follow_ups(&mut tx).await?;
+    tx.commit().await?;
+    let mut jobs = Vec::with_capacity(pending_tasks.len() + pending_stops.len() + follow_ups.len());
+    for id in pending_tasks {
+        jobs.push(Job::Task(task_id(&id)?));
+    }
+    for (thread, run) in pending_stops {
+        jobs.push(Job::Stop {
+            thread: thread_id(&thread)?,
+            run: run_id(&run)?,
+        });
+    }
+    jobs.extend(follow_ups);
+    Ok(jobs)
+}
+
+/// SQLite selects one continuation per outbox stream without reading the entire
+/// backlog. Toasty's typed queries cannot express a grouped minimum.
+async fn first_follow_ups(db: &mut dyn Executor) -> Result<Vec<Job>, Error> {
+    use toasty::stmt::Value;
+
+    toasty::sql::query(
+        "SELECT environment, task, min(run) FROM task_follow_ups GROUP BY environment, task",
+    )
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let Value::Record(row) = row else {
+            return Err(Error::corrupt("expected a task outbox row"));
+        };
+        let [
+            Value::String(environment),
+            Value::Bytes(task),
+            Value::Bytes(run),
+        ] = <[Value; 3]>::try_from(row.fields)
+            .map_err(|_| Error::corrupt("unexpected task outbox row width"))?
+        else {
+            return Err(Error::corrupt("unexpected task outbox row types"));
+        };
+        Ok(Job::FollowUp {
+            environment,
+            task: task_id(&task)?,
+            run: run_id(&run)?,
+        })
+    })
+    .collect()
+}
+
+fn thread_id(bytes: &[u8]) -> Result<ThreadId, Error> {
+    uuid::Uuid::from_slice(bytes)
+        .map(ThreadId::from_uuid)
+        .map_err(Error::corrupt)
+}
+
+fn task_id(bytes: &[u8]) -> Result<TaskId, Error> {
+    uuid::Uuid::from_slice(bytes)
+        .map(TaskId::from_uuid)
+        .map_err(Error::corrupt)
+}
+
 pub(super) async fn is_stopping(
     db: &mut dyn Executor,
     thread: ThreadId,
@@ -218,11 +337,7 @@ pub(super) async fn find_request(
     .first()
     .exec(db)
     .await?
-    .map(|id| {
-        uuid::Uuid::from_slice(&id)
-            .map(TaskId::from_uuid)
-            .map_err(Error::corrupt)
-    })
+    .map(|id| task_id(&id))
     .transpose()
 }
 

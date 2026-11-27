@@ -10,7 +10,7 @@ use toasty_driver_sqlite::{Sqlite, Synchronous};
 
 use super::{BUSY_TIMEOUT, READ_POOL_SIZE, open_connection};
 use crate::{
-    tasks::store::{StoppedTaskRun, StoredTask},
+    tasks::store::{StoppedTaskRun, StoredFollowUp, StoredTask},
     workspace::{
         attachments::{StoredBlob, StoredThreadAttachment},
         drafts::StoredDraft,
@@ -74,7 +74,8 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredThreadAttachment,
             StoredTask,
             StoppedTaskRun,
-            StoredEntry
+            StoredEntry,
+            StoredFollowUp
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)

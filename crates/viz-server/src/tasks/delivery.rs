@@ -30,7 +30,7 @@ impl Tasks {
         let task = self
             .workspace
             .db
-            .read(move |conn| store::read(conn, &task_id, None))
+            .orm_read(async move |db| store::read_task(db, task_id, None).await)
             .await?;
         let Step::Deliver(mode) = decisions::next(&task.state) else {
             return Ok(());
@@ -84,14 +84,8 @@ impl Tasks {
         let Some((thread, text)) = self
             .workspace
             .db
-            .read(move |conn| {
-                sql::row(
-                    conn,
-                    "SELECT thread, text FROM task_follow_ups WHERE environment = ?1 AND task = ?2 AND run = ?3",
-                    [env_owned.as_str().into(), (&task_owned).into(), run.into()],
-                )?
-                .map(|mut row| Ok::<_, Error>((row.id(0)?, row.str(1)?)))
-                .transpose()
+            .orm_read(async move |db| {
+                store::StoredFollowUp::message(db, &env_owned, task_owned, run).await
             })
             .await?
         else {
@@ -116,13 +110,8 @@ impl Tasks {
             let task_owned = *task;
             self.workspace
                 .db
-                .write(move |conn| {
-                    sql::exec(
-                        conn,
-                        "DELETE FROM task_follow_ups WHERE environment = ?1 AND task = ?2 AND run = ?3",
-                        [env_owned.as_str().into(), (&task_owned).into(), run.into()],
-                    )?;
-                    Ok(acknowledged)
+                .orm_write(async move |mut db| {
+                    store::StoredFollowUp::acknowledge(&mut db, &env_owned, task_owned, run).await
                 })
                 .await?;
         }

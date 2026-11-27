@@ -22,7 +22,6 @@ use crate::{
             runs::is_open,
             tasks::{self as decisions, Command, Step},
         },
-        sql,
     },
 };
 
@@ -71,37 +70,7 @@ impl Tasks {
     async fn pending_jobs(&self) -> Result<Vec<Job>, Error> {
         self.workspace
             .db
-            .read_snapshot(|tx| {
-                let mut jobs = sql::rows(
-                    tx,
-                    "SELECT id FROM agent_tasks WHERE delivery != 'delivered'",
-                    [],
-                )?
-                .map(|row| Ok(Job::Task(row.id(0)?)))
-                .collect::<Result<Vec<_>, Error>>()?;
-                for row in sql::rows(
-                    tx,
-                    "SELECT thread, run FROM stopped_task_runs WHERE handled = 0",
-                    [],
-                )? {
-                    jobs.push(Job::Stop {
-                        thread: row.id(0)?,
-                        run: row.id(1)?,
-                    });
-                }
-                for mut row in sql::rows(
-                    tx,
-                    "SELECT environment, task, min(run) FROM task_follow_ups GROUP BY environment, task",
-                    [],
-                )? {
-                    jobs.push(Job::FollowUp {
-                        environment: row.str(0)?,
-                        task: row.id(1)?,
-                        run: row.id(2)?,
-                    });
-                }
-                Ok(jobs)
-            })
+            .orm_read(async |db| store::pending_jobs(db).await)
             .await
     }
 
