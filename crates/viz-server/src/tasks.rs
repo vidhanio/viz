@@ -22,7 +22,7 @@ use viz_protocol::{
     TaskId, TaskList, TaskResult, TaskStatusRequest, TaskStatusResult, peer::ReceiveTask,
 };
 
-use self::store::{New, Stored, prior_request, stop_exists};
+use self::store::{New, Stored, find_request, is_stopping};
 use crate::{
     environments::Peers,
     error::Error,
@@ -170,7 +170,7 @@ impl Tasks {
             && let Some(id) = self
                 .workspace
                 .db
-                .read(move |conn| prior_request(conn, parent, request_id.as_str()))
+                .orm_read(async move |db| find_request(db, parent, request_id.as_str()).await)
                 .await?
         {
             return self.admitted(&id, parent).await;
@@ -185,23 +185,23 @@ impl Tasks {
         let (id, awaited, created) = self
             .workspace
             .db
-            .write(move |conn| {
-                let tx = sql::immediate(conn)?;
+            .orm_write(async move |mut db| {
+                let mut tx = sql::orm_immediate(&mut db).await?;
                 let prior = if let Some(request_id) = input
                     .request_id
                     .as_ref()
                     .map(viz_protocol::IdempotencyKey::as_str)
                 {
-                    prior_request(&tx, parent, request_id)?
+                    find_request(&mut tx, parent, request_id).await?
                 } else {
                     None
                 };
                 if let Some(id) = prior {
                     return Ok((id, None, false));
                 }
-                let active = active_run_from(&tx, parent)?;
+                let active = active_run_from(&mut tx, parent).await?;
                 let stopping = match active {
-                    Some(run) => stop_exists(&tx, parent, run)?,
+                    Some(run) => is_stopping(&mut tx, parent, run).await?,
                     None => false,
                 };
                 let parent_run = decisions::open(Delegator { active, stopping }, turn)?;
@@ -217,7 +217,7 @@ impl Tasks {
                     attachments,
                 })?;
                 store::insert(
-                    &tx,
+                    &mut tx,
                     New {
                         id: &id,
                         parent,
@@ -230,8 +230,9 @@ impl Tasks {
                             .as_ref()
                             .map(viz_protocol::IdempotencyKey::as_str),
                     },
-                )?;
-                tx.commit()?;
+                )
+                .await?;
+                tx.commit().await?;
                 let awaited = turn.map(|_| hold_admission(&tasks, &id));
                 Ok((id, awaited, true))
             })
@@ -265,10 +266,12 @@ impl Tasks {
         let owner = self
             .workspace
             .db
-            .write_tx(move |tx| {
-                let stored = store::read(tx, &task_owned, parent)?;
-                store::save(tx, &task_owned, &decisions::dismiss(&stored.state)?)?;
-                Ok(stored.parent)
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let stored = store::read_task(tx, task_owned, parent).await?;
+                    store::save_task(tx, task_owned, decisions::dismiss(&stored.state)?).await?;
+                    Ok(stored.parent)
+                })
             })
             .await?;
         self.signal_removed(task, Some(owner));
@@ -280,15 +283,17 @@ impl Tasks {
         let removed: Vec<TaskId> = self
             .workspace
             .db
-            .write_tx(move |tx| {
-                let mut removed = Vec::new();
-                for task in store::list(tx, Some(parent))? {
-                    if let Ok(next) = decisions::dismiss(&task.state) {
-                        store::save(tx, &task.id, &next)?;
-                        removed.push(task.id);
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let mut removed = Vec::new();
+                    for task in store::list_tasks(tx, Some(parent)).await? {
+                        if let Ok(next) = decisions::dismiss(&task.state) {
+                            store::save_task(tx, task.id, next).await?;
+                            removed.push(task.id);
+                        }
                     }
-                }
-                Ok(removed)
+                    Ok(removed)
+                })
             })
             .await?;
         let count = removed.len();

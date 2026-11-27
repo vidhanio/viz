@@ -10,7 +10,7 @@ use toasty_driver_sqlite::{Sqlite, Synchronous};
 
 use super::{BUSY_TIMEOUT, READ_POOL_SIZE, open_connection};
 use crate::{
-    tasks::store::StoredTask,
+    tasks::store::{StoppedTaskRun, StoredTask},
     workspace::{
         attachments::{StoredBlob, StoredThreadAttachment},
         drafts::StoredDraft,
@@ -53,6 +53,12 @@ const REMOVE_INTEGRATIONS: MigrationSet = MigrationSet::new(&[MigrationFile::new
     include_str!("../../../migrations/0024_remove_integrations.sql"),
 )]);
 
+const TASK_SEQUENCE: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+    25,
+    "0025_task_sequence",
+    include_str!("../../../migrations/0025_task_sequence.sql"),
+)]);
+
 pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
     let driver = Sqlite::open(path)
         .foreign_keys(true)
@@ -66,7 +72,8 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
             StoredRun,
             StoredBlob,
             StoredThreadAttachment,
-            StoredTask
+            StoredTask,
+            StoppedTaskRun
         ))
         .max_pool_size(READ_POOL_SIZE)
         .build(driver)
@@ -89,6 +96,7 @@ pub(super) async fn open(path: &Path) -> anyhow::Result<Db> {
         .await??;
     }
     REMOVE_INTEGRATIONS.apply(&db).await?;
+    TASK_SEQUENCE.apply(&db).await?;
     toasty::sql::query("PRAGMA journal_mode = WAL")
         .exec(&mut db)
         .await?;

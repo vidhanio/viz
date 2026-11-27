@@ -184,7 +184,7 @@ impl Tasks {
         let task = match self
             .workspace
             .db
-            .read(move |conn| store::read(conn, &id_owned, None))
+            .orm_read(async move |db| store::read_task(db, id_owned, None).await)
             .await
         {
             Ok(task) => task,
@@ -357,13 +357,15 @@ impl Tasks {
         let parent = self
             .workspace
             .db
-            .write_tx(move |tx| {
-                let task = store::read(tx, &id_owned, None)?;
-                let next = decisions::decide(&task.state, owned.as_command());
-                if let Some(next) = &next {
-                    store::save(tx, &id_owned, next)?;
-                }
-                Ok(next.map(|_| task.parent))
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let task = store::read_task(tx, id_owned, None).await?;
+                    let Some(next) = decisions::decide(&task.state, owned.as_command()) else {
+                        return Ok(None);
+                    };
+                    store::save_task(tx, id_owned, next).await?;
+                    Ok(Some(task.parent))
+                })
             })
             .await?;
         if let Some(parent) = parent {

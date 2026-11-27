@@ -224,9 +224,31 @@ pub(crate) fn by_ids(
     .collect()
 }
 
-pub(crate) fn active_run_from(db: &Conn, thread: ThreadId) -> Result<Option<RunId>, Error> {
-    store::require(db, thread)?;
-    active(db, thread)
+pub(crate) async fn active_run_from(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+) -> Result<Option<RunId>, Error> {
+    let key = thread.as_uuid().as_bytes().to_vec();
+    if StoredThread::filter_by_id(&key).count().exec(db).await? == 0 {
+        return Err(Error::NoThread(thread));
+    }
+    let fields = StoredRun::fields();
+    StoredRun::filter(
+        fields
+            .thread()
+            .eq(key)
+            .and(fields.status().eq(StoredRunStatus::Running)),
+    )
+    .select(fields.id())
+    .first()
+    .exec(db)
+    .await?
+    .map(|id| {
+        uuid::Uuid::from_slice(&id)
+            .map(RunId::from_uuid)
+            .map_err(Error::corrupt)
+    })
+    .transpose()
 }
 
 pub(super) fn active(db: &Conn, thread: ThreadId) -> Result<Option<RunId>, Error> {

@@ -50,11 +50,12 @@ pub(crate) enum StoredTaskStatus {
 #[derive(Debug, Model)]
 #[table = "agent_tasks"]
 pub(crate) struct StoredTask {
+    /// Keeps the insertion order used by the task list.
     #[key]
+    #[auto]
+    seq: i64,
+    #[unique]
     id: Vec<u8>,
-    /// Existing insertion order used by the task list.
-    #[column("rowid")]
-    sequence: i64,
     parent: Vec<u8>,
     parent_run: Option<Vec<u8>>,
     environment: String,
@@ -169,12 +170,106 @@ pub(super) async fn list_tasks(
         query = query.filter(fields.parent().eq(parent.as_uuid().as_bytes().to_vec()));
     }
     query
-        .order_by(fields.sequence().desc())
+        .order_by(fields.seq().desc())
         .exec(db)
         .await?
         .into_iter()
         .map(StoredTask::into_record)
         .collect()
+}
+
+#[derive(Debug, Model)]
+#[table = "stopped_task_runs"]
+#[key(thread, run)]
+pub(crate) struct StoppedTaskRun {
+    thread: Vec<u8>,
+    run: Vec<u8>,
+    handled: bool,
+}
+
+pub(super) async fn is_stopping(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<bool, Error> {
+    let fields = StoppedTaskRun::fields();
+    let query = StoppedTaskRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(fields.run().eq(run.as_uuid().as_bytes().to_vec())),
+    );
+    Ok(query.count().exec(db).await? != 0)
+}
+
+pub(super) async fn find_request(
+    db: &mut dyn Executor,
+    parent: ThreadId,
+    request: &str,
+) -> Result<Option<TaskId>, Error> {
+    let fields = StoredTask::fields();
+    StoredTask::filter(
+        fields
+            .parent()
+            .eq(parent.as_uuid().as_bytes().to_vec())
+            .and(fields.request_id().eq(Some(request.to_owned()))),
+    )
+    .select(fields.id())
+    .first()
+    .exec(db)
+    .await?
+    .map(|id| {
+        uuid::Uuid::from_slice(&id)
+            .map(TaskId::from_uuid)
+            .map_err(Error::corrupt)
+    })
+    .transpose()
+}
+
+pub(super) async fn save_task(
+    db: &mut dyn Executor,
+    id: TaskId,
+    task: decisions::Task,
+) -> Result<(), Error> {
+    let phase = match task.phase {
+        Phase::Pending => StoredPhase::Pending,
+        Phase::Offered => StoredPhase::Offered,
+        Phase::Retracting => StoredPhase::Retracting,
+        Phase::Accepted(_) => StoredPhase::Accepted,
+        Phase::Cancelling(_) => StoredPhase::Cancelling,
+        Phase::Settled(_) => StoredPhase::Settled,
+    };
+    let status = match task.status {
+        TaskStatus::Queued => StoredTaskStatus::Queued,
+        TaskStatus::Running => StoredTaskStatus::Running,
+        TaskStatus::Completed => StoredTaskStatus::Completed,
+        TaskStatus::Failed => StoredTaskStatus::Failed,
+        TaskStatus::Cancelled => StoredTaskStatus::Cancelled,
+    };
+    let (delivery, wake) = match task.delivery {
+        Delivery::Owed(WakeMode::Prompt) => (StoredDelivery::Prompt, None),
+        Delivery::Owed(WakeMode::EntryOnly) => (StoredDelivery::EntryOnly, None),
+        Delivery::Delivered(wake) => (StoredDelivery::Delivered, wake),
+    };
+    let receipt = task.phase.receipt();
+    let update = StoredTask::filter_by_id(id.as_uuid().as_bytes().to_vec())
+        .update()
+        .phase(phase)
+        .thread(receipt.map(|taken| taken.thread.as_uuid().as_bytes().to_vec()))
+        .run(receipt.map(|taken| taken.run.as_uuid().as_bytes().to_vec()))
+        .status(status)
+        .delivery(delivery)
+        .wake_run(wake.map(|run| run.as_uuid().as_bytes().to_vec()))
+        .result(task.result)
+        .error(task.error)
+        .dismissed(task.dismissed);
+    let update = if task.phase.offerable() {
+        update
+    } else {
+        update.payload(None::<String>)
+    };
+    update.exec(db).await?;
+    Ok(())
 }
 
 /// A task as stored: its identity, and the state decisions are made on.
@@ -219,17 +314,6 @@ pub(super) fn read(db: &Conn, id: &TaskId, parent: Option<ThreadId>) -> Result<S
     .map(decode)
     .transpose()?
     .ok_or_else(|| Error::NoTask(*id))
-}
-
-/// The tasks listed under `parent`, or under any thread, newest first.
-pub(super) fn list(db: &Conn, parent: Option<ThreadId>) -> Result<Vec<Stored>, Error> {
-    sql::rows(
-        db,
-        select_task!("dismissed = 0 AND (?1 IS NULL OR parent = ?1) ORDER BY rowid DESC"),
-        [parent.into()],
-    )?
-    .map(decode)
-    .collect()
 }
 
 fn decode(mut row: Row) -> Result<Stored, Error> {
@@ -309,21 +393,21 @@ pub(crate) fn release(db: &Conn, parent: ThreadId) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn insert(db: &Conn, new: New<'_>) -> Result<(), Error> {
-    sql::exec(
-        db,
-        "INSERT INTO agent_tasks (id, parent, parent_run, environment, status, title, payload, request_id, phase, delivery)
-         VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, 'pending', 'prompt')",
-        [
-            new.id.into(),
-            new.parent.into(),
-            new.parent_run.into(),
-            new.environment.into(),
-            new.title.into(),
-            new.payload.into(),
-            new.request_id.into(),
-        ],
-    )?;
+pub(super) async fn insert(db: &mut dyn Executor, new: New<'_>) -> Result<(), Error> {
+    StoredTask::create()
+        .id(new.id.as_uuid().as_bytes().to_vec())
+        .parent(new.parent.as_uuid().as_bytes().to_vec())
+        .parent_run(new.parent_run.map(|run| run.as_uuid().as_bytes().to_vec()))
+        .environment(new.environment)
+        .title(new.title)
+        .payload(Some(new.payload.to_owned()))
+        .request_id(new.request_id.map(str::to_owned))
+        .phase(StoredPhase::Pending)
+        .status(StoredTaskStatus::Queued)
+        .delivery(StoredDelivery::Prompt)
+        .dismissed(false)
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -381,20 +465,6 @@ pub(super) fn payload(db: &Conn, id: &TaskId) -> Result<Option<String>, Error> {
         [id.into()],
     )?
     .map_or(Ok(None), |mut row| row.opt_str(0))
-}
-
-pub(super) fn prior_request(
-    db: &Conn,
-    parent: ThreadId,
-    request: &str,
-) -> Result<Option<TaskId>, Error> {
-    sql::row(
-        db,
-        "SELECT id FROM agent_tasks WHERE parent = ?1 AND request_id = ?2",
-        [parent.into(), request.into()],
-    )?
-    .map(|row| row.id(0))
-    .transpose()
 }
 
 pub(super) fn stop_exists(db: &Conn, thread: ThreadId, run: RunId) -> Result<bool, Error> {

@@ -190,7 +190,7 @@ impl Database {
     }
 
     /// Runs a typed write to completion once it is accepted into the queue.
-    pub(super) async fn orm_write<T, F>(
+    pub(crate) async fn orm_write<T, F>(
         &self,
         operation: impl FnOnce(toasty::Db) -> F + Send + 'static,
     ) -> Result<T, Error>
@@ -211,7 +211,7 @@ impl Database {
 
     /// Runs a typed mutation in an immediate transaction on the serialized
     /// write path.
-    pub(super) async fn orm_write_tx<T: Send + 'static>(
+    pub(crate) async fn orm_write_tx<T: Send + 'static>(
         &self,
         operation: impl for<'a, 'db> FnOnce(
             &'a mut toasty::Transaction<'db>,
@@ -220,11 +220,7 @@ impl Database {
         + 'static,
     ) -> Result<T, Error> {
         self.orm_write(async move |mut db| {
-            let mut tx = db
-                .transaction_builder()
-                .mode(TransactionMode::Immediate)
-                .begin()
-                .await?;
+            let mut tx = orm_immediate(&mut db).await?;
             let value = operation(&mut tx).await?;
             tx.commit().await?;
             Ok(value)
@@ -303,6 +299,14 @@ impl Database {
         })
         .await
     }
+}
+
+pub(crate) async fn orm_immediate(db: &mut toasty::Db) -> Result<toasty::Transaction<'_>, Error> {
+    Ok(db
+        .transaction_builder()
+        .mode(TransactionMode::Immediate)
+        .begin()
+        .await?)
 }
 
 /// Opens a driver connection whose operations run on the workspace's workers.
