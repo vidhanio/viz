@@ -15,7 +15,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     reconcile::{BlobPermit, ResourceLeases},
-    sql::{Conn, exec, row},
+    sql::{Conn, exec},
     store::{self, StoredThread},
     thumbs,
 };
@@ -234,8 +234,8 @@ async fn mark_preview_original(workspace: &Workspace, blob_id: &str) -> Result<(
 
 /// Links each referenced blob and charges it against the prompt attachment
 /// budget.
-pub(super) fn claim_prompt(
-    db: &Conn,
+pub(super) async fn claim_prompt(
+    db: &mut dyn Executor,
     leases: &ResourceLeases,
     principal_key: &str,
     thread: ThreadId,
@@ -249,7 +249,7 @@ pub(super) fn claim_prompt(
             && seen.insert(anchor.index)
         {
             validate_name(name)?;
-            if lookup(db, thread, id)?.is_some() {
+            if lookup(db, thread, id).await?.is_some() {
                 stored.push(id.clone());
             } else {
                 staged.push(BlobRef {
@@ -263,15 +263,15 @@ pub(super) fn claim_prompt(
     if seen.len() != prompt.attachments().count() {
         return Err(Error::invalid("each attachment needs an inline reference"));
     }
-    claim_staged(db, leases, principal_key, thread, &staged, &stored)?;
+    claim_staged(db, leases, principal_key, thread, &staged, &stored).await?;
     Ok(())
 }
 
 /// Authorizes and links content-plane staged blobs and thread-owned stored
 /// attachment ids into `thread_attachments` under one unified `TOTAL_LIMIT`
 /// prompt byte budget.
-pub(super) fn claim_staged(
-    db: &Conn,
+async fn claim_staged(
+    db: &mut dyn Executor,
     leases: &ResourceLeases,
     principal_key: &str,
     thread: ThreadId,
@@ -283,35 +283,31 @@ pub(super) fn claim_staged(
     for item in staged {
         validate_name(&item.name)?;
         let authorized = leases.has_client_stage(principal_key, item.blob.as_str())
-            || lookup(db, thread, item.blob.as_str())?.is_some();
+            || lookup(db, thread, item.blob.as_str()).await?.is_some();
         if !authorized {
             return Err(Error::invalid(format!(
                 "attachment blob {} is not staged by this client or owned by thread {thread}",
                 item.blob
             )));
         }
-        let stored_size = row(
-            db,
-            "SELECT size FROM blobs WHERE id = ?1",
-            [item.blob.as_str().into()],
-        )?
-        .ok_or_else(|| Error::invalid(format!("attachment blob {} is not stored", item.blob)))?
-        .u64(0)?;
+        let stored_size = StoredBlob::filter_by_id(item.blob.as_str())
+            .select(StoredBlob::fields().size())
+            .first()
+            .exec(db)
+            .await?
+            .ok_or_else(|| {
+                Error::invalid(format!("attachment blob {} is not stored", item.blob))
+            })?;
         let size = usize::try_from(stored_size).map_err(|_| too_large())?;
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
-        exec(
+        link_attachment(
             db,
-            "INSERT INTO thread_attachments (thread, id, blob, name, mime)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(thread, id) DO UPDATE SET name = excluded.name, mime = excluded.mime",
-            [
-                thread.into(),
-                item.blob.as_str().into(),
-                item.blob.as_str().into(),
-                item.name.as_str().into(),
-                item.mime.as_str().into(),
-            ],
-        )?;
+            thread,
+            item.blob.to_string(),
+            item.name.clone(),
+            item.mime.clone(),
+        )
+        .await?;
         attachments.push(PromptAttachment {
             id: item.blob.to_string(),
             name: item.name.clone(),
@@ -319,7 +315,7 @@ pub(super) fn claim_staged(
         });
     }
     for id in stored_ids {
-        let info = owned(db, thread, id)?;
+        let info = owned(db, thread, id).await?;
         let size = usize::try_from(info.size).map_err(|_| too_large())?;
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
         attachments.push(PromptAttachment {
@@ -641,22 +637,25 @@ pub(super) async fn prepare_delegated(
     let leases = std::sync::Arc::clone(&workspace.leases);
     let out = workspace
         .db
-        .write_tx(move |tx| {
-            store::require(tx, parent)?;
-            let refs = claim_staged(tx, &leases, &principal_key, parent, &uploads, &stored_ids)?;
-            let mut out = Vec::with_capacity(refs.len());
-            for item in refs {
-                let info = owned(tx, parent, &item.id)?;
-                out.push(PeerAttachment {
-                    reference: BlobRef {
-                        blob: info.reference.blob,
-                        name: item.name,
-                        mime: item.mime,
-                    },
-                    size: info.size,
-                });
-            }
-            Ok(out)
+        .orm_write_tx(move |tx| {
+            Box::pin(async move {
+                StoredThread::require(tx, parent).await?;
+                let refs = claim_staged(tx, &leases, &principal_key, parent, &uploads, &stored_ids)
+                    .await?;
+                let mut out = Vec::with_capacity(refs.len());
+                for item in refs {
+                    let info = owned(tx, parent, &item.id).await?;
+                    out.push(PeerAttachment {
+                        reference: BlobRef {
+                            blob: info.reference.blob,
+                            name: item.name,
+                            mime: item.mime,
+                        },
+                        size: info.size,
+                    });
+                }
+                Ok(out)
+            })
         })
         .await?;
     Ok(out)
@@ -679,32 +678,13 @@ pub(super) async fn stat(
     {
         return Err(Error::NoThread(thread));
     }
-    let fields = StoredThreadAttachment::fields();
-    let attachment =
-        StoredThreadAttachment::filter(fields.thread().eq(key).and(fields.id().eq(id)))
-            .first()
-            .exec(&mut tx)
-            .await?
-            .ok_or_else(|| {
-                Error::not_found(format!(
-                    "attachment {id} does not belong to thread {thread}"
-                ))
-            })?;
-    let size = StoredBlob::filter_by_id(&attachment.blob)
-        .select(StoredBlob::fields().size())
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(|| Error::corrupt("thread attachment has no blob"))?;
-    Ok(BlobInfo {
-        id: attachment.id,
-        reference: BlobRef {
-            blob: digest(attachment.blob)?,
-            name: attachment.name,
-            mime: attachment.mime,
-        },
-        size: u64::try_from(size).map_err(Error::corrupt)?,
-    })
+    let attachment = lookup(&mut tx, thread, id).await?.ok_or_else(|| {
+        Error::not_found(format!(
+            "attachment {id} does not belong to thread {thread}"
+        ))
+    })?;
+    tx.commit().await?;
+    Ok(attachment)
 }
 
 /// Materializes isolated read-only copies of a run's attachments on disk for
@@ -720,10 +700,10 @@ pub(super) async fn materialize(
     }
     let resolved = workspace
         .db
-        .read_snapshot(move |tx| {
+        .orm_snapshot(async move |tx| {
             let mut resolved = Vec::with_capacity(refs.len());
             for item in refs {
-                let info = owned(tx, thread, &item.id)?;
+                let info = owned(tx, thread, &item.id).await?;
                 resolved.push((item, info.reference.blob, info.size));
             }
             Ok(resolved)
@@ -758,34 +738,41 @@ pub(super) async fn materialize(
     Ok(saved)
 }
 
-fn owned(db: &Conn, thread: ThreadId, id: &str) -> Result<BlobInfo, Error> {
-    lookup(db, thread, id)?.ok_or_else(|| {
+async fn owned(db: &mut dyn Executor, thread: ThreadId, id: &str) -> Result<BlobInfo, Error> {
+    lookup(db, thread, id).await?.ok_or_else(|| {
         Error::invalid(format!(
             "attachment {id} does not belong to thread {thread}"
         ))
     })
 }
 
-fn lookup(db: &Conn, thread: ThreadId, id: &str) -> Result<Option<BlobInfo>, Error> {
-    let Some(mut row) = row(
-        db,
-        "SELECT ta.id, ta.blob, ta.name, ta.mime, b.size
-         FROM thread_attachments AS ta
-         JOIN blobs AS b ON b.id = ta.blob
-         WHERE ta.thread = ?1 AND ta.id = ?2",
-        [thread.into(), id.into()],
-    )?
+async fn lookup(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    id: &str,
+) -> Result<Option<BlobInfo>, Error> {
+    let Some(attachment) =
+        StoredThreadAttachment::filter_by_thread_and_id(thread.as_uuid().as_bytes().to_vec(), id)
+            .first()
+            .exec(db)
+            .await?
     else {
         return Ok(None);
     };
+    let size = StoredBlob::filter_by_id(&attachment.blob)
+        .select(StoredBlob::fields().size())
+        .first()
+        .exec(db)
+        .await?
+        .ok_or_else(|| Error::corrupt("thread attachment has no blob"))?;
     Ok(Some(BlobInfo {
-        id: row.str(0)?,
+        id: attachment.id,
         reference: BlobRef {
-            blob: digest(row.str(1)?)?,
-            name: row.str(2)?,
-            mime: row.str(3)?,
+            blob: digest(attachment.blob)?,
+            name: attachment.name,
+            mime: attachment.mime,
         },
-        size: row.u64(4)?,
+        size: u64::try_from(size).map_err(Error::corrupt)?,
     }))
 }
 

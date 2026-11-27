@@ -24,7 +24,8 @@ pub(super) use self::{
     },
     requests::{
         StoredProjectAccess, StoredRequest, access, chosen_access, insert_request,
-        read_chosen_access, save_project_access, save_thread_access, withdraw_requests,
+        read_chosen_access, save_project_access, save_thread_access, withdraw_pending,
+        withdraw_requests,
     },
     threads::{
         Binding, Handoff, NewThread, SavedSession, StoredThread, binding, create_thread,

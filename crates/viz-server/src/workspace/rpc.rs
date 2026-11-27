@@ -194,10 +194,10 @@ handlers! {
         RemoveQueuedInput, |workspace, RemoveQueuedInput { thread, run }| {
             workspace
                 .db
-                .write_tx(move |tx| {
-                    store::require(tx, thread)?;
-                    runs::remove(tx, thread, run)
-                })
+                .orm_write_tx(move |tx| Box::pin(async move {
+                    store::StoredThread::require(tx, thread).await?;
+                    runs::remove(tx, thread, run).await
+                }))
                 .await?;
             workspace.settled(thread);
             Ok(Empty {})
@@ -251,12 +251,21 @@ impl Workspace {
         } = input;
         let leases = Arc::clone(&self.leases);
         self.db
-            .write_tx(move |tx| {
-                store::require(tx, thread)?;
-                if let Some(prompt) = &prompt {
-                    super::attachments::claim_prompt(tx, &leases, &principal_key, thread, prompt)?;
-                }
-                runs::update_queue(tx, thread, run, prompt.as_ref(), before)
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    store::StoredThread::require(tx, thread).await?;
+                    if let Some(prompt) = &prompt {
+                        super::attachments::claim_prompt(
+                            tx,
+                            &leases,
+                            &principal_key,
+                            thread,
+                            prompt,
+                        )
+                        .await?;
+                    }
+                    runs::update_queue(tx, thread, run, prompt.as_ref(), before).await
+                })
             })
             .await?;
         self.changed(Some(thread));
@@ -268,15 +277,19 @@ impl Workspace {
         let run = input.run;
         let ws = Arc::clone(self);
         self.db
-            .write(move |conn| {
-                let tx = super::sql::immediate(conn)?;
-                store::require(&tx, thread)?;
-                let active = runs::active(&tx, thread)?;
-                runs::promote(&tx, thread, run)?;
+            .orm_write(async move |mut db| {
+                let mut tx = super::sql::orm_immediate(&mut db).await?;
+                let active = runs::active_run_from(&mut tx, thread).await?;
+                runs::promote(&mut tx, thread, run).await?;
                 if let Some(active) = active {
-                    store::withdraw_requests(&tx, Some(active), viz_protocol::Withdrawal::Steered)?;
+                    store::withdraw_pending(
+                        &mut tx,
+                        Some(active),
+                        viz_protocol::Withdrawal::Steered,
+                    )
+                    .await?;
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 if let Some(active) = active {
                     ws.steer_active(thread, active);
                 }

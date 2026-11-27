@@ -804,7 +804,7 @@ impl Workspace {
                 by_agent: true,
                 ..NewRun::new(&prompt)
             };
-            Some(runs::enqueue_record(db, *thread, run).await?)
+            Some(runs::enqueue(db, *thread, run).await?)
         } else {
             let watched = self.is_watched(*thread);
             record

@@ -186,6 +186,37 @@ pub(in crate::workspace) fn save_request(db: &Conn, request: &RunRequest) -> Res
     Ok(())
 }
 
+pub(in crate::workspace) async fn withdraw_pending(
+    db: &mut dyn Executor,
+    run: Option<RunId>,
+    reason: Withdrawal,
+) -> Result<Vec<ThreadId>, Error> {
+    let fields = StoredRequest::fields();
+    let mut query = StoredRequest::filter(fields.pending().eq(true));
+    if let Some(run) = run {
+        query = query.filter(fields.run().eq(run.as_uuid().as_bytes().to_vec()));
+    }
+    let at = now();
+    let mut threads = Vec::new();
+    for record in query.exec(db).await? {
+        let mut request = record.into_request()?;
+        if let Ok(state) = requests::decide(
+            &request.state,
+            &request.body,
+            requests::Asker { parent: None },
+            Command::Withdraw(reason),
+            at,
+        ) {
+            request.state = state;
+            StoredRequest::save_state(db, &request).await?;
+            if !threads.contains(&request.thread) {
+                threads.push(request.thread);
+            }
+        }
+    }
+    Ok(threads)
+}
+
 /// Withdraws the waiting requests of one run, or of every run, and returns
 /// the threads they belonged to.
 pub(in crate::workspace) fn withdraw_requests(

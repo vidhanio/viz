@@ -6,7 +6,7 @@ use toasty::{Embed, Executor, Json, Model};
 use viz_protocol::{Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
 
 use super::{
-    sql::{Conn, Row, exec, id_array, row, rows},
+    sql::{Conn, Row, exec, row, rows},
     store::{self, StoredThread},
 };
 use crate::{
@@ -200,7 +200,7 @@ impl<'a> NewRun<'a> {
     }
 }
 
-pub(super) async fn enqueue_record(
+pub(super) async fn enqueue(
     db: &mut dyn Executor,
     thread: ThreadId,
     new: NewRun<'_>,
@@ -253,59 +253,27 @@ pub(super) async fn enqueue_record(
     Ok(id)
 }
 
-pub(super) fn enqueue(db: &Conn, thread: ThreadId, new: NewRun<'_>) -> Result<RunId, Error> {
-    let position = queue_position(db, thread, new.place)?;
-    let run = row(
-        db,
-        "INSERT INTO runs (id, thread, status, position, prompt, request_id, prompt_entry)
-        VALUES (?6, ?1, 'queued', ?2, ?3, ?4, ?5) RETURNING id",
-        [
-            thread.into(),
-            position.into(),
-            store::json(new.prompt)?.into(),
-            new.request_id.into(),
-            new.existing_entry.into(),
-            RunId::new().into(),
-        ],
-    )?
-    .expect("run INSERT RETURNING yielded one row")
-    .id(0)?;
-    let mut thread_row = row(
-        db,
-        "SELECT title FROM threads WHERE id = ?1",
-        [thread.into()],
-    )?
-    .ok_or_else(|| Error::NoThread(thread))?;
-    let title = titles::enqueue(thread_row.str(0)?, &new.prompt.display_text());
-    exec(
-        db,
-        "UPDATE threads SET title = ?2 WHERE id = ?1",
-        [thread.into(), title.into()],
-    )?;
-    if new.by_agent {
-        store::touch(db, thread, lifecycle::on_agent_activity)?;
-    } else {
-        store::touch(db, thread, lifecycle::on_input)?;
-        exec(
-            db,
-            "UPDATE threads SET last_input_at = updated_at WHERE id = ?1",
-            [thread.into()],
-        )?;
-    }
-    Ok(run)
-}
-
-pub(super) fn by_request(
-    db: &Conn,
+pub(super) async fn by_request(
+    db: &mut dyn Executor,
     thread: ThreadId,
     request_id: &str,
 ) -> Result<Option<RunId>, Error> {
-    row(
-        db,
-        "SELECT id FROM runs WHERE thread = ?1 AND request_id = ?2",
-        [thread.into(), request_id.into()],
-    )?
-    .map(|row| row.id(0))
+    let fields = StoredRun::fields();
+    StoredRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(fields.request_id().eq(Some(request_id.to_owned()))),
+    )
+    .select(fields.id())
+    .first()
+    .exec(db)
+    .await?
+    .map(|id| {
+        uuid::Uuid::from_slice(&id)
+            .map(RunId::from_uuid)
+            .map_err(Error::corrupt)
+    })
     .transpose()
 }
 
@@ -617,71 +585,90 @@ pub(super) fn recover(db: &Conn) -> Result<(), Error> {
     Ok(())
 }
 
-fn queue_position(db: &Conn, thread: ThreadId, place: Place) -> Result<i64, Error> {
-    let bounds = row(
-        db,
-        "SELECT min(position), max(position) FROM runs
-        WHERE thread = ?1 AND status = 'queued'",
-        [thread.into()],
-    )?
-    .expect("aggregate query returns a row");
-    let bounds = bounds.opt_i64(0)?.zip(bounds.opt_i64(1)?);
-    place
-        .position(bounds)
-        .ok_or_else(|| Error::corrupt("run queue position overflow"))
-}
-
-/// The queued runs in dispatch order.
-fn queue(db: &Conn, thread: ThreadId) -> Result<Vec<RunId>, Error> {
-    rows(
-        db,
-        "SELECT id FROM runs WHERE thread = ?1 AND status = 'queued' ORDER BY position, id",
-        [thread.into()],
-    )?
-    .map(|row| row.id(0))
+async fn queue(db: &mut dyn Executor, thread: ThreadId) -> Result<Vec<RunId>, Error> {
+    let fields = StoredRun::fields();
+    StoredRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(fields.status().eq(StoredRunStatus::Queued)),
+    )
+    .order_by((fields.position().asc(), fields.id().asc()))
+    .select(fields.id())
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|key| {
+        uuid::Uuid::from_slice(&key)
+            .map(RunId::from_uuid)
+            .map_err(Error::corrupt)
+    })
     .collect()
 }
 
-fn save_order(db: &Conn, queue: &[RunId]) -> Result<(), Error> {
-    exec(
-        db,
+/// Updates a variable-length queue permutation in one SQLite statement.
+async fn save_order(db: &mut dyn Executor, queue: &[RunId]) -> Result<(), Error> {
+    let keys: Vec<_> = queue
+        .iter()
+        .map(|id| id.as_uuid().simple().to_string())
+        .collect();
+    toasty::sql::statement(
         "UPDATE runs AS r SET position = j.key FROM json_each(?1) AS j
          WHERE r.id = unhex(j.value) AND r.position <> j.key",
-        [id_array(queue)],
-    )?;
+    )
+    .bind(store::json(&keys)?)
+    .exec(db)
+    .await?;
     Ok(())
 }
 
-fn cancel_queued(db: &Conn, runs: &[RunId], reason: &str) -> Result<(), Error> {
-    exec(
-        db,
-        "UPDATE runs SET status = 'cancelled', error = ?2
-         WHERE id IN (SELECT unhex(value) FROM json_each(?1))",
-        [id_array(runs), reason.into()],
-    )?;
+async fn cancel_queued(db: &mut dyn Executor, runs: &[RunId], reason: &str) -> Result<(), Error> {
+    let fields = StoredRun::fields();
+    for batch in runs.chunks(512) {
+        let keys: Vec<_> = batch
+            .iter()
+            .map(|id| id.as_uuid().as_bytes().to_vec())
+            .collect();
+        StoredRun::filter(fields.id().in_list(keys))
+            .update()
+            .status(StoredRunStatus::Cancelled)
+            .error(Some(reason.to_owned()))
+            .exec(db)
+            .await?;
+    }
     Ok(())
 }
 
-/// Move a queued run to the front, keeping its identity and payload.
-pub(super) fn promote(db: &Conn, thread: ThreadId, run: RunId) -> Result<(), Error> {
-    let order = decisions::promote(&queue(db, thread)?, run)?;
-    save_order(db, &order)
+pub(super) async fn promote(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<(), Error> {
+    let order = decisions::promote(&queue(db, thread).await?, run)?;
+    save_order(db, &order).await
 }
 
-pub(super) fn remove(db: &Conn, thread: ThreadId, run: RunId) -> Result<(), Error> {
-    let run = decisions::remove(&queue(db, thread)?, run)?;
-    cancel_queued(db, &[run], "removed from queue")
+pub(super) async fn remove(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<(), Error> {
+    let run = decisions::remove(&queue(db, thread).await?, run)?;
+    cancel_queued(db, &[run], "removed from queue").await
 }
 
-/// Cancel the queued runs a stop covers, and return the running one for the
-/// worker to stop.
-pub(super) fn cancel(
-    db: &Conn,
+/// Cancels the queued runs the stop covers and returns the active run.
+pub(super) async fn cancel(
+    db: &mut dyn Executor,
     thread: ThreadId,
     wanted: Option<RunId>,
 ) -> Result<Option<RunId>, Error> {
-    let cancellation = decisions::cancel(queue(db, thread)?, active(db, thread)?, wanted);
-    cancel_queued(db, &cancellation.queued, "cancelled before dispatch")?;
+    let cancellation = decisions::cancel(
+        queue(db, thread).await?,
+        active_run_from(db, thread).await?,
+        wanted,
+    );
+    cancel_queued(db, &cancellation.queued, "cancelled before dispatch").await?;
     Ok(cancellation.active)
 }
 
@@ -712,8 +699,8 @@ pub(super) fn idle(db: &Conn, thread: ThreadId) -> Result<(), Error> {
     Ok(decisions::idle(queued, active(db, thread)?)?)
 }
 
-pub(super) fn update_queue(
-    db: &Conn,
+pub(super) async fn update_queue(
+    db: &mut dyn Executor,
     thread: ThreadId,
     run: RunId,
     prompt: Option<&Prompt>,
@@ -724,15 +711,15 @@ pub(super) fn update_queue(
         Patch::Clear => Move::End,
         Patch::Keep => Move::Keep,
     };
-    if let Some(order) = decisions::reorder(queue(db, thread)?, run, placement)? {
-        save_order(db, &order)?;
+    if let Some(order) = decisions::reorder(queue(db, thread).await?, run, placement)? {
+        save_order(db, &order).await?;
     }
     if let Some(prompt) = prompt {
-        exec(
-            db,
-            "UPDATE runs SET prompt = ?2 WHERE id = ?1",
-            [run.into(), store::json(prompt)?.into()],
-        )?;
+        StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
+            .update()
+            .prompt(Json(prompt.clone()))
+            .exec(db)
+            .await?;
     }
     Ok(())
 }

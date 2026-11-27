@@ -240,7 +240,7 @@ impl Workspace {
                 {
                     prompt.append_attachment(attachment);
                 }
-                let run = runs::enqueue_record(&mut tx, thread, NewRun::new(&prompt)).await?;
+                let run = runs::enqueue(&mut tx, thread, NewRun::new(&prompt)).await?;
                 StoredTaskReceipt::create()
                     .environment(args.origin_environment)
                     .task(key)

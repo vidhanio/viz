@@ -445,19 +445,6 @@ impl From<u64> for Value {
 /// wire form carries the type prefix.
 pub(crate) trait Id: Copy {
     fn from_uuid(uuid: Uuid) -> Self;
-    fn uuid(self) -> Uuid;
-}
-
-/// A JSON array of ids as hex text, in order, for statements that iterate it
-/// with `json_each` and compare `unhex(value)` against id columns.
-pub(crate) fn id_array<'a, T: Id + 'a>(ids: impl IntoIterator<Item = &'a T>) -> Value {
-    let hex: Vec<String> = ids
-        .into_iter()
-        .map(|id| id.uuid().simple().to_string())
-        .collect();
-    Value::Sql(SqlValue::String(
-        serde_json::to_string(&hex).expect("hex strings serialize"),
-    ))
 }
 
 macro_rules! sql_ids {
@@ -467,9 +454,6 @@ macro_rules! sql_ids {
                 Self::from_uuid(uuid)
             }
 
-            fn uuid(self) -> Uuid {
-                self.as_uuid()
-            }
         }
 
         impl From<$id> for Value {
