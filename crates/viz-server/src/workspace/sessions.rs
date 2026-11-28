@@ -10,7 +10,6 @@ use viz_protocol::ThreadId;
 
 use super::{
     Workspace,
-    sql::{Conn, exec, row},
     store::{self, Binding, Handoff, StoredThread},
 };
 use crate::{
@@ -113,16 +112,8 @@ impl Workspace {
             if session.session_id.as_deref() != Some(running.id()) || handoff.is_some() {
                 let handoff = handoff.as_ref().unwrap_or(&session.handoff);
                 let running_id = running.id().to_owned();
-                let handoff_json = store::json(handoff)?;
-                self.db
-                    .write(move |conn| {
-                        exec(
-                            conn,
-                            "UPDATE threads SET session = json_set(session, '$.session_id', ?2, '$.handoff', json(?3)) WHERE id = ?1",
-                            [thread.into(), running_id.into(), handoff_json.into()],
-                        )?;
-                        Ok(())
-                    })
+                let handoff = handoff.clone();
+                self.persist_session_binding(thread, running_id, handoff)
                     .await?;
             }
             let desired = running
@@ -159,6 +150,30 @@ impl Workspace {
             harness,
             desired,
         })
+    }
+
+    async fn persist_session_binding(
+        &self,
+        thread: ThreadId,
+        running_id: String,
+        handoff: Option<Handoff>,
+    ) -> Result<(), Error> {
+        self.db
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let mut record = StoredThread::require(tx, thread).await?;
+                    let mut session = record.saved_session()?;
+                    session.session_id = Some(running_id);
+                    session.handoff = handoff;
+                    record
+                        .update()
+                        .session(store::json(&session)?)
+                        .exec(tx)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .await
     }
 
     async fn session_setup(
@@ -269,9 +284,11 @@ impl Workspace {
         let harness = harness.to_owned();
         let desired = desired.clone();
         self.db
-            .write_tx(move |tx| {
-                update_catalog(tx, &harness, &snapshot)?;
-                persist_snapshot(tx, thread, snapshot, Some(&desired))
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    update_catalog(tx, &harness, &snapshot).await?;
+                    persist_snapshot(tx, thread, snapshot, Some(&desired)).await
+                })
             })
             .await
     }
@@ -287,7 +304,9 @@ impl Workspace {
         let snapshot = session.snapshot();
         let updated = self
             .db
-            .write(move |conn| persist_snapshot(conn, thread, snapshot, None))
+            .orm_write_tx(move |tx| {
+                Box::pin(async move { persist_snapshot(tx, thread, snapshot, None).await })
+            })
             .await?;
         if updated {
             self.relist(thread);
@@ -372,42 +391,27 @@ impl StoredCatalog {
     }
 }
 
-pub(super) fn catalog(db: &Conn, name: &str) -> Result<Option<Catalog>, Error> {
-    row(
-        db,
-        "SELECT data FROM harness_catalogs WHERE name = ?1",
-        [name.into()],
-    )?
-    .map(|mut row| store::from_json(&row.str(0)?))
-    .transpose()
-}
-
-pub(super) fn save_catalog(db: &Conn, name: &str, catalog: &Catalog) -> Result<(), Error> {
-    exec(
-        db,
-        "INSERT INTO harness_catalogs (name, data) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET data = excluded.data WHERE data <> excluded.data",
-        [name.into(), store::json(catalog)?.into()],
-    )?;
-    Ok(())
-}
-
-fn update_catalog(db: &Conn, name: &str, snapshot: &SessionSnapshot) -> Result<(), Error> {
-    let stored = catalog(db, name)?;
+async fn update_catalog(
+    db: &mut dyn Executor,
+    name: &str,
+    snapshot: &SessionSnapshot,
+) -> Result<(), Error> {
+    let stored = StoredCatalog::load(db, name).await?;
     if let Some(updated) = Catalog::merge(stored.as_ref(), &snapshot.options, &snapshot.opened) {
-        save_catalog(db, name, &updated)?;
+        StoredCatalog::save(db, name, updated).await?;
     }
     if !snapshot.commands.is_empty() {
-        let commands: Vec<_> = snapshot
+        let commands = snapshot
             .commands
             .iter()
             .cloned()
             .map(slash_command)
             .collect();
-        exec(
-            db,
-            "UPDATE harness_catalogs SET commands = ?2 WHERE name = ?1",
-            [name.into(), store::json(&commands)?.into()],
-        )?;
+        StoredCatalog::filter_by_name(name)
+            .update()
+            .commands(Some(Json(commands)))
+            .exec(db)
+            .await?;
     }
     Ok(())
 }
@@ -431,94 +435,78 @@ fn slash_command(command: viz_acp::Command) -> viz_protocol::SlashCommand {
 /// Saves `value` as the thread's choice for `option` while a turn holds the
 /// session, showing it in the thread's options until the harness reports
 /// otherwise. Returns whether the thread's summary labels changed.
-pub(super) fn defer_option(
-    db: &Conn,
+pub(super) async fn defer_option(
+    db: &mut dyn Executor,
     thread: ThreadId,
     option: &str,
     value: OptionValue,
 ) -> Result<bool, Error> {
-    let mut session = store::binding(db, thread)?.session;
-    let before = Labels::from_options(&session.options);
-    let (model, thinking) = (
-        before.model.map(str::to_owned),
-        before.thinking.map(str::to_owned),
-    );
+    let mut record = StoredThread::require(db, thread).await?;
+    let mut session = record.saved_session()?;
     if let Some(shown) = session.options.iter_mut().find(|shown| shown.id == option) {
         shown.value = value.clone();
     }
     session.desired.insert(option.to_owned(), value);
     let after = Labels::from_options(&session.options);
-    exec(
-        db,
-        "UPDATE threads SET session = json_set(session, '$.options', json(?2), '$.desired', json(?3)),
-            model = ?4, thinking = ?5 WHERE id = ?1",
-        [
-            thread.into(),
-            store::json(&session.options)?.into(),
-            store::json(&session.desired)?.into(),
-            after.model.into(),
-            after.thinking.into(),
-        ],
-    )?;
-    Ok(after.model != model.as_deref() || after.thinking != thinking.as_deref())
+    let relist =
+        after.model != record.model.as_deref() || after.thinking != record.thinking.as_deref();
+    record
+        .update()
+        .session(store::json(&session)?)
+        .model(after.model.map(str::to_owned))
+        .thinking(after.thinking.map(str::to_owned))
+        .exec(db)
+        .await?;
+    Ok(relist)
 }
 
-pub(super) fn persist_snapshot(
-    db: &Conn,
+pub(super) async fn persist_snapshot(
+    db: &mut dyn Executor,
     thread: ThreadId,
     snapshot: SessionSnapshot,
     desired: Option<&Desired>,
 ) -> Result<bool, Error> {
-    let commands: Vec<_> = snapshot.commands.into_iter().map(slash_command).collect();
-    let usage = snapshot.usage.map(|usage| viz_protocol::ContextUsage {
-        used: usage.used,
-        size: usage.size,
-    });
-    let Labels { model, thinking } = Labels::from_options(&snapshot.options);
-    let Some(mut prior) = row(
-        db,
-        "SELECT title, user_title, model, thinking, setup_failed FROM threads WHERE id = ?1",
-        [thread.into()],
-    )?
+    let Some(mut record) = StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .first()
+        .exec(db)
+        .await?
     else {
         return Ok(false);
     };
-    let prior_title = prior.str(0)?;
+    let mut session = record.saved_session()?;
     let title = titles::observed(
-        prior_title.clone(),
-        prior.flag(1)?,
+        record.title.clone(),
+        record.user_title,
         snapshot.title.as_deref(),
     );
-    let relist = title != prior_title
-        || prior.opt_str(2)?.as_deref() != model
-        || prior.opt_str(3)?.as_deref() != thinking
-        || prior.flag(4)?;
-    exec(
-        db,
-        "UPDATE threads SET
-          session = json_set(session, '$.session_id', ?2, '$.options', json(?3), '$.commands', json(?4), '$.images', json(?5), '$.usage', json(?6),
-            '$.title', coalesce(?10, json_extract(session, '$.title'))),
-          title = ?7,
-          model = ?8, thinking = ?9, setup_failed = 0 WHERE id = ?1",
-        [
-            thread.into(),
-            snapshot.session_id.into(),
-            store::json(&snapshot.options)?.into(),
-            store::json(&commands)?.into(),
-            if snapshot.images { "true" } else { "false" }.into(),
-            store::json(&usage)?.into(),
-            title.into(),
-            model.into(),
-            thinking.into(),
-            snapshot.title.into(),
-        ],
-    )?;
-    if let Some(desired) = desired {
-        exec(
-            db,
-            "UPDATE threads SET session = json_set(session, '$.desired', json(?2), '$.selection', NULL) WHERE id = ?1",
-            [thread.into(), store::json(desired)?.into()],
-        )?;
+    session.session_id = Some(snapshot.session_id);
+    session.options = snapshot.options;
+    session.commands = snapshot.commands.into_iter().map(slash_command).collect();
+    session.images = snapshot.images;
+    session.usage = snapshot.usage.map(|usage| viz_protocol::ContextUsage {
+        used: usage.used,
+        size: usage.size,
+    });
+    if snapshot.title.is_some() {
+        session.title = snapshot.title;
     }
+    if let Some(desired) = desired {
+        session.desired = desired.clone();
+        session.selection = None;
+    }
+    let Labels { model, thinking } = Labels::from_options(&session.options);
+    let relist = title != record.title
+        || model != record.model.as_deref()
+        || thinking != record.thinking.as_deref()
+        || record.setup_failed;
+    record
+        .update()
+        .session(store::json(&session)?)
+        .title(title)
+        .model(model.map(str::to_owned))
+        .thinking(thinking.map(str::to_owned))
+        .setup_failed(false)
+        .exec(db)
+        .await?;
     Ok(relist)
 }

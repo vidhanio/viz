@@ -70,18 +70,18 @@ pub(super) struct StoredRun {
     #[key]
     id: Vec<u8>,
     thread: Vec<u8>,
-    kind: StoredRunKind,
-    status: StoredRunStatus,
+    pub(super) kind: StoredRunKind,
+    pub(super) status: StoredRunStatus,
     position: i64,
     request_id: Option<String>,
     #[column(type = text)]
-    prompt: Json<Prompt>,
-    prompt_entry: Option<Vec<u8>>,
-    end_entry: Option<Vec<u8>>,
-    answer: Option<String>,
-    error: Option<String>,
+    pub(super) prompt: Json<Prompt>,
+    pub(super) prompt_entry: Option<Vec<u8>>,
+    pub(super) end_entry: Option<Vec<u8>>,
+    pub(super) answer: Option<String>,
+    pub(super) error: Option<String>,
     #[column(type = text)]
-    usage: Option<Json<TurnUsage>>,
+    pub(super) usage: Option<Json<TurnUsage>>,
 }
 
 pub(super) async fn read_queue(
@@ -378,6 +378,41 @@ pub(super) async fn status(
         .map(Into::into))
 }
 
+pub(super) struct ReplayPrompt {
+    pub(super) prompt: String,
+    pub(super) answer: String,
+}
+
+/// The correlated anti-join keeps legacy runs with a null prompt entry.
+pub(super) async fn replay_prompts(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    finished: bool,
+) -> Result<Vec<ReplayPrompt>, Error> {
+    use toasty::stmt::Value;
+
+    toasty::sql::query(
+        "SELECT prompt, coalesce(answer, '') FROM runs WHERE thread = ?1 AND kind = 'prompt'
+           AND (?2 = 0 OR status IN ('completed', 'failed', 'cancelled', 'interrupted'))
+           AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.id = runs.prompt_entry AND e.kind = 'resumed')
+         ORDER BY id DESC LIMIT ?3",
+    )
+    .bind(thread.as_uuid().as_bytes().to_vec())
+    .bind(i64::from(finished))
+    .bind(if finished { -1_i64 } else { 1 })
+    .exec(db).await?.into_iter().map(|value| {
+        let Value::Record(record) = value else {
+            return Err(Error::corrupt("expected replay prompt record"));
+        };
+        let [Value::String(prompt), Value::String(answer)] = <[Value; 2]>::try_from(record.fields)
+            .map_err(|_| Error::corrupt("unexpected replay prompt width"))?
+        else {
+            return Err(Error::corrupt("unexpected replay prompt types"));
+        };
+        Ok(ReplayPrompt { prompt: store::from_json::<Prompt>(&prompt)?.display_text(), answer })
+    }).collect()
+}
+
 pub(super) fn decode_status(value: &str) -> Result<RunStatus, Error> {
     Ok(match value {
         "queued" => RunStatus::Queued,
@@ -453,7 +488,7 @@ pub(super) async fn claim(
     } else {
         None
     };
-    sql::orm_immediate_tx(db, async |tx| {
+    sql::orm_transaction(db, async |tx| {
         if let Some(run) = orphan {
             let settlement = Settlement::orphaned();
             let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;

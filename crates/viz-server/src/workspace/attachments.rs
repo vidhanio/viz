@@ -15,7 +15,6 @@ use viz_protocol::{
 use super::{
     Workspace,
     reconcile::{BlobPermit, ResourceLeases},
-    sql::{Conn, exec},
     store::{self, StoredThread},
     thumbs,
 };
@@ -458,41 +457,55 @@ fn strip_inline_media_data(media: &mut Media) {
 
 /// Commits `blobs` and `thread_attachments` membership rows for agent-emitted
 /// media extracted by [`extract_media_blobs`].
-pub(super) fn link_media_blobs(
-    db: &Conn,
+pub(super) async fn link_media_blobs(
+    db: &mut dyn Executor,
     thread: ThreadId,
     items: &[ExtractedMedia],
 ) -> Result<(), Error> {
-    if items.is_empty() {
-        return Ok(());
-    }
     let now = store::now();
     for item in items {
-        let name = format!("media-{}", &item.blob[..8]);
-        exec(
-            db,
-            "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT DO NOTHING",
-            [
-                item.blob.as_str().into(),
-                item.size.into(),
-                item.mime.as_str().into(),
-                now.into(),
-            ],
-        )?;
-        exec(
-            db,
-            "INSERT INTO thread_attachments (thread, id, blob, name, mime)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(thread, id) DO NOTHING",
-            [
-                thread.into(),
-                item.blob.as_str().into(),
-                item.blob.as_str().into(),
-                name.as_str().into(),
-                item.mime.as_str().into(),
-            ],
-        )?;
+        record_blob(db, item.blob.clone(), item.size, item.mime.clone(), now).await?;
+        StoredThreadAttachment::upsert_by_thread_and_id(
+            thread.as_uuid().as_bytes().to_vec(),
+            &item.blob,
+        )
+        .on_create(|create| {
+            create
+                .blob(&item.blob)
+                .name(format!("media-{}", &item.blob[..8]))
+                .mime(&item.mime)
+        })
+        .or_ignore()
+        .exec(db)
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn copy_prompt_attachments(
+    db: &mut dyn Executor,
+    source: ThreadId,
+    target: ThreadId,
+    attachments: impl Iterator<Item = PromptAttachment> + Send,
+) -> Result<(), Error> {
+    for attachment in attachments {
+        if let Some(row) = StoredThreadAttachment::filter_by_thread_and_id(
+            source.as_uuid().as_bytes().to_vec(),
+            attachment.id.as_str(),
+        )
+        .first()
+        .exec(db)
+        .await?
+        {
+            StoredThreadAttachment::upsert_by_thread_and_id(
+                target.as_uuid().as_bytes().to_vec(),
+                row.id,
+            )
+            .on_create(|create| create.blob(row.blob).name(row.name).mime(row.mime))
+            .or_ignore()
+            .exec(db)
+            .await?;
+        }
     }
     Ok(())
 }

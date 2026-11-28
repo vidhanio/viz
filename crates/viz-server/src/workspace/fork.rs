@@ -7,8 +7,9 @@ use viz_protocol::{ForkPoint, ForkThread, Forked, Prompt, ThreadId};
 
 use super::{
     Workspace,
-    sql::{self, Conn, exec, row},
-    store::{self, Handoff, NewThread, SavedSession, StoredThread},
+    attachments::copy_prompt_attachments,
+    sql,
+    store::{self, Handoff, History, NewThread, SavedSession, StoredThread},
     worktree::{self, Placement},
 };
 use crate::{
@@ -188,23 +189,33 @@ impl Workspace {
         let ws = Arc::clone(self);
         let (forked, created) = self
             .db
-            .write(move |conn| {
-                let tx = sql::immediate(conn)?;
-                if let Some(found) = by_request(&tx, args.request_id.as_ref().map(viz_protocol::IdempotencyKey::as_str))? {
+            .orm_write(async move |mut db| {
+                if let Some(found) = StoredFork::read(
+                    &mut db,
+                    args.request_id
+                        .as_ref()
+                        .map(viz_protocol::IdempotencyKey::as_str),
+                )
+                .await?
+                {
                     return Ok((found, false));
                 }
-                let binding = store::binding(&tx, source)?;
-                let (metadata, _) = store::metadata(&tx, source)?;
+                let record = StoredThread::require(&mut db, source).await?;
+                let metadata = store::metadata(&mut db, source).await?.0;
+                let binding = record.into_binding()?;
                 let prompt = match args.point {
                     ForkPoint::Before { entry } => Some(
-                        store::fork_prompt(&tx, source, entry)?
+                        store::fork_prompt(&mut db, &ws.blobs, source, entry)
+                            .await?
                             .ok_or(fork::Rejection::NotAPrompt(entry))?,
                     ),
                     ForkPoint::Head | ForkPoint::Through { .. } => None,
                 };
-                let (turns, last) = store::turns(&tx, source)?;
+                let (turns, last) = store::turns(&mut db, source).await?;
                 let target_exists = match args.point {
-                    ForkPoint::Through { entry } => store::has_entry(&tx, source, entry)?,
+                    ForkPoint::Through { entry } => {
+                        store::has_entry(&mut db, source, entry).await?
+                    }
                     ForkPoint::Head | ForkPoint::Before { .. } => true,
                 };
                 let cut = fork::cut(&turns, last, args.point, target_exists)?;
@@ -251,41 +262,49 @@ impl Workspace {
                     },
                     ..SavedSession::default()
                 };
-                let thread = store::create_thread(
-                    &ws.reservations,
-                    &tx,
-                    &NewThread {
-                        harness,
-                        checkout: &checkout,
-                        project: binding.project.as_deref(),
-                        parent: None,
-                        parent_environment: None,
-                        title: args.title.as_deref(),
-                        session,
-                    },
-                )?;
-                let shared = store::copy_history(&tx, source, thread, &cut)?;
-                if let Some(prompt) = &prompt {
-                    copy_prompt_attachments(&tx, source, thread, prompt.attachments())?;
-                }
-                exec(
-                    &tx,
-                    "UPDATE threads SET forked_from = ?2, forked_at = ?3 WHERE id = ?1",
-                    [thread.into(), source.into(), shared.into()],
-                )?;
-                if args.title.is_none() {
-                    let title = Title::Derived(metadata.title().to_owned());
-                    let metadata = threads::Metadata { title, ..metadata };
-                    store::save_metadata(&tx, thread, &metadata)?;
-                }
-                if let Some(request_id) = args.request_id {
-                    exec(
-                        &tx,
-                        "INSERT INTO fork_requests (request_id, thread, prompt) VALUES (?1, ?2, ?3)",
-                        [request_id.as_str().into(), thread.into(), prompt.as_ref().map(store::json).transpose()?.into()],
-                    )?;
-                }
-                tx.commit()?;
+                let history = History::prepare(&mut db, &ws.blobs, source, &cut).await?;
+                let thread = sql::orm_transaction(&mut db, async |tx| {
+                    let thread = store::create_thread_record(
+                        &ws.reservations,
+                        tx,
+                        &NewThread {
+                            harness,
+                            checkout: &checkout,
+                            project: binding.project.as_deref(),
+                            parent: None,
+                            parent_environment: None,
+                            title: args.title.as_deref(),
+                            session,
+                        },
+                    )
+                    .await?;
+                    let shared = history.copy_history(tx, source, thread, &cut).await?;
+                    if let Some(prompt) = &prompt {
+                        copy_prompt_attachments(tx, source, thread, prompt.attachments()).await?;
+                    }
+                    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+                        .update()
+                        .forked_from(Some(source.as_uuid().as_bytes().to_vec()))
+                        .forked_at(shared.map(|id| id.as_uuid().as_bytes().to_vec()))
+                        .exec(tx)
+                        .await?;
+                    if args.title.is_none() {
+                        let title = Title::Derived(metadata.title().to_owned());
+                        let metadata = threads::Metadata { title, ..metadata };
+                        store::save_metadata(tx, thread, &metadata).await?;
+                    }
+                    if let Some(request_id) = args.request_id {
+                        StoredFork::create()
+                            .request_id(request_id.as_str())
+                            .thread(thread.as_uuid().as_bytes().to_vec())
+                            .prompt(prompt.clone().map(Json))
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok(thread)
+                })
+                .await?;
+                drop(history);
                 ws.kick(thread, true);
                 Ok((Forked { thread, prompt }, true))
             })
@@ -295,45 +314,4 @@ impl Workspace {
         }
         Ok((forked, created))
     }
-}
-
-fn by_request(db: &Conn, request_id: Option<&str>) -> Result<Option<Forked>, Error> {
-    let Some(request_id) = request_id else {
-        return Ok(None);
-    };
-    row(
-        db,
-        "SELECT thread, prompt FROM fork_requests WHERE request_id = ?1",
-        [request_id.into()],
-    )?
-    .map(|mut receipt| {
-        Ok(Forked {
-            thread: receipt.id(0)?,
-            prompt: receipt
-                .opt_str(1)?
-                .as_deref()
-                .map(store::from_json)
-                .transpose()?,
-        })
-    })
-    .transpose()
-}
-
-fn copy_prompt_attachments(
-    tx: &Conn,
-    source: viz_protocol::ThreadId,
-    target: viz_protocol::ThreadId,
-    attachments: impl Iterator<Item = viz_protocol::PromptAttachment>,
-) -> Result<(), Error> {
-    for attachment in attachments {
-        exec(
-            tx,
-            "INSERT INTO thread_attachments (thread, id, blob, name, mime)
-             SELECT ?1, id, blob, name, mime
-             FROM thread_attachments WHERE thread = ?2 AND id = ?3
-             ON CONFLICT DO NOTHING",
-            [target.into(), source.into(), attachment.id.as_str().into()],
-        )?;
-    }
-    Ok(())
 }

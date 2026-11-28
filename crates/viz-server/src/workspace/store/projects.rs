@@ -8,10 +8,7 @@ use std::{
 use toasty::{Executor, Json, Model};
 use viz_protocol::{ProjectId, ProjectSettings};
 
-use super::super::{
-    sql::{Conn, row},
-    worktree,
-};
+use super::super::worktree;
 use crate::{
     error::Error,
     wire::{Project, ThreadWorktree},
@@ -91,18 +88,6 @@ pub(in crate::workspace) struct ProjectRow {
     pub(in crate::workspace) name: String,
     pub(in crate::workspace) created_at: i64,
     pub(in crate::workspace) settings: ProjectSettings,
-}
-
-pub(in crate::workspace) fn require_project(db: &Conn, path: &str) -> Result<String, Error> {
-    let Some(mut found) = row(
-        db,
-        "SELECT path FROM projects WHERE path = ?1",
-        [path.into()],
-    )?
-    else {
-        return Err(Error::NoProject(path.to_owned()));
-    };
-    found.str(0)
 }
 
 /// A project with its checkout's Git state (runs outside any SQLite closure).

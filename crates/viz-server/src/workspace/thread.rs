@@ -195,7 +195,7 @@ impl Workspace {
         let (launched, created) = self
             .db
             .orm_write(async move |mut db| {
-                let (launched, created) = sql::orm_immediate_tx(&mut db, async |tx| {
+                let (launched, created) = sql::orm_transaction(&mut db, async |tx| {
                     if let Some(found) = StoredLaunch::read(
                         tx,
                         args.request_id
@@ -299,7 +299,7 @@ impl Workspace {
         let (sent, created) = self
             .db
             .orm_write(async move |mut db| {
-                let (sent, created, steer) = sql::orm_immediate_tx(&mut db, async |tx| {
+                let (sent, created, steer) = sql::orm_transaction(&mut db, async |tx| {
                     StoredThread::require(tx, thread).await?;
                     let previous = match &args.request_id {
                         Some(request_id) => {
@@ -411,7 +411,7 @@ impl Workspace {
         let active = self
             .db
             .orm_write(async move |mut db| {
-                let active = sql::orm_immediate_tx(&mut db, async |tx| {
+                let active = sql::orm_transaction(&mut db, async |tx| {
                     StoredThread::require(tx, thread).await?;
                     if let Some(run) = requested
                         && runs::read_run(tx, thread, Some(run)).await?.is_none()
@@ -455,14 +455,16 @@ impl Workspace {
         let changes = threads::Changes { title, project };
         let (current, updated) = self
             .db
-            .write_tx(move |tx| {
-                let (current, in_worktree) = store::metadata(tx, thread)?;
-                if let Patch::Set(project) = &changes.project {
-                    store::require_project(tx, project)?;
-                }
-                let updated = threads::update(current.clone(), in_worktree, changes)?;
-                store::save_metadata(tx, thread, &updated)?;
-                Ok((current, updated))
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let (current, in_worktree) = store::metadata(tx, thread).await?;
+                    if let Patch::Set(project) = &changes.project {
+                        store::StoredProject::require(tx, project).await?;
+                    }
+                    let updated = threads::update(current.clone(), in_worktree, changes)?;
+                    store::save_metadata(tx, thread, &updated).await?;
+                    Ok((current, updated))
+                })
             })
             .await?;
         if let threads::Title::User(title) = &updated.title
@@ -548,7 +550,7 @@ impl Workspace {
         let (driver, binding) = self
             .db
             .orm_write(async move |mut db| {
-                let binding = sql::orm_immediate_tx(&mut db, async |tx| {
+                let binding = sql::orm_transaction(&mut db, async |tx| {
                     let record = StoredThread::require(tx, thread).await?;
                     let binding = record.into_binding()?;
                     if let Some((path, token)) = release {

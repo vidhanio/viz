@@ -1,27 +1,137 @@
 //! Thread lifecycles, and the activity triage is decided on.
 
+use std::collections::HashMap;
+
+use toasty::{Executor, stmt::Value};
 use viz_protocol::{AutoSettle, Lifecycle, RunStatus, SettledBy, Standing, ThreadId, ThreadStatus};
 
-use super::super::{
-    runs,
-    sql::{Conn, Row, exec, row, rows},
+use super::{
+    StoredProject, StoredThread,
+    threads::{AutomaticSettlement, SettlementReason},
 };
 use crate::{
     error::Error,
-    workspace::decisions::lifecycle::{Activity, Awaiting},
+    workspace::{
+        decisions::{
+            lifecycle::{Activity, Awaiting},
+            threads,
+        },
+        runs,
+    },
 };
 
-/// Columns of a thread `t` for [`decode`].
-pub(super) const COLUMNS: &str = "t.settled_at, t.settled_by, t.kept, t.snoozed_until,
-    t.auto_settle, t.archived, t.unread, t.updated_at, t.last_input_at,
-    EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued','running')),
-    t.setup_failed,
-    (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL ORDER BY end_entry DESC LIMIT 1),
-    (SELECT count(*) FROM agent_tasks WHERE parent = t.id AND status IN ('queued','running')),
-    (SELECT json_extract(body, '$.type') FROM run_requests WHERE thread = t.id AND pending ORDER BY id LIMIT 1)";
+pub(super) struct StoredActivity {
+    working: bool,
+    last: Option<RunStatus>,
+    waiting_on: u32,
+    awaiting: Option<Awaiting>,
+}
 
-/// A thread for triage.
-#[derive(Debug)]
+impl StoredActivity {
+    pub(super) fn into_activity(self, thread: &StoredThread) -> (Activity, ThreadStatus) {
+        let status = threads::status(self.working, thread.setup_failed, self.last);
+        (
+            Activity {
+                working: self.working,
+                failed: status == ThreadStatus::Failed,
+                awaiting: self.awaiting,
+                waiting_on: self.waiting_on,
+                updated_at: thread.updated_at,
+                last_input_at: thread.last_input_at,
+            },
+            status,
+        )
+    }
+}
+
+/// Correlated counts and latest rows keep thread listing to a bounded number of
+/// queries.
+pub(super) async fn activities(
+    db: &mut dyn Executor,
+    thread: Option<ThreadId>,
+    archived: Option<bool>,
+    project: Option<&str>,
+) -> Result<HashMap<ThreadId, StoredActivity>, Error> {
+    let mut sql = String::from(
+        "SELECT t.id,
+            EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued','running')),
+            (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL ORDER BY end_entry DESC LIMIT 1),
+            (SELECT count(*) FROM agent_tasks WHERE parent = t.id AND status IN ('queued','running')),
+            (SELECT json_extract(body, '$.type') FROM run_requests WHERE thread = t.id AND pending ORDER BY id LIMIT 1)
+         FROM threads AS t WHERE 1 = 1",
+    );
+    if thread.is_some() {
+        sql.push_str(" AND t.id = ?");
+    }
+    if archived.is_some() {
+        sql.push_str(" AND t.archived = ?");
+    }
+    if project.is_some() {
+        sql.push_str(" AND t.project = ?");
+    }
+    let mut query = toasty::sql::query(sql);
+    if let Some(thread) = thread {
+        query = query.bind(thread.as_uuid().as_bytes().to_vec());
+    }
+    if let Some(archived) = archived {
+        query = query.bind(i64::from(archived));
+    }
+    if let Some(project) = project {
+        query = query.bind(project);
+    }
+    query
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|value| {
+            let Value::Record(record) = value else {
+                return Err(Error::corrupt("expected thread activity record"));
+            };
+            let [
+                Value::Bytes(id),
+                Value::I64(working),
+                last,
+                Value::I64(waiting_on),
+                awaiting,
+            ] = <[Value; 5]>::try_from(record.fields)
+                .map_err(|_| Error::corrupt("unexpected thread activity width"))?
+            else {
+                return Err(Error::corrupt("unexpected thread activity types"));
+            };
+            let last = match last {
+                Value::Null => None,
+                Value::String(status) => Some(runs::decode_status(&status)?),
+                _ => return Err(Error::corrupt("unexpected last run status")),
+            };
+            let awaiting = match awaiting {
+                Value::Null => None,
+                Value::String(kind) if kind == "permission" => Some(Awaiting::Approval),
+                Value::String(_) => Some(Awaiting::Question),
+                _ => return Err(Error::corrupt("unexpected pending request kind")),
+            };
+            Ok((
+                ThreadId::from_uuid(uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?),
+                StoredActivity {
+                    working: working != 0,
+                    last,
+                    waiting_on: u32::try_from(waiting_on).unwrap_or(u32::MAX),
+                    awaiting,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(super) async fn activity(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+) -> Result<StoredActivity, Error> {
+    activities(db, Some(thread), None, None)
+        .await?
+        .remove(&thread)
+        .ok_or(Error::NoThread(thread))
+}
+
 pub(in crate::workspace) struct Standings {
     pub(in crate::workspace) thread: ThreadId,
     pub(in crate::workspace) lifecycle: Lifecycle,
@@ -29,123 +139,84 @@ pub(in crate::workspace) struct Standings {
     pub(in crate::workspace) auto_settle: Option<viz_protocol::ProjectAutoSettle>,
 }
 
-/// Read [`COLUMNS`] starting at column `first`.
-pub(super) fn decode(
-    row: &mut Row,
-    first: usize,
-) -> Result<(Lifecycle, Activity, ThreadStatus), Error> {
-    let standing = match (row.opt_i64(first)?, row.opt_str(first + 1)?) {
-        (Some(at), Some(by)) => Standing::Settled {
-            at,
-            by: match by.as_str() {
-                "user" => SettledBy::User,
-                "inactivity" => SettledBy::Inactivity,
-                by => return Err(Error::corrupt(format_args!("settled by {by}"))),
-            },
-        },
-        _ if row.flag(first + 2)? => Standing::Kept,
-        _ => Standing::Open,
-    };
-    let lifecycle = Lifecycle {
-        standing,
-        snoozed_until: row.opt_i64(first + 3)?,
-        auto_settle: match row.str(first + 4)?.as_str() {
-            "follow" => AutoSettle::Follow,
-            "never" => AutoSettle::Never,
-            mode => return Err(Error::corrupt(format_args!("automatic settlement {mode}"))),
-        },
-        archived: row.flag(first + 5)?,
-        unread: row.flag(first + 6)?,
-    };
-    let working = row.flag(first + 9)?;
-    let last: Option<RunStatus> = row
-        .opt_str(first + 11)?
-        .as_deref()
-        .map(runs::decode_status)
-        .transpose()?;
-    let status = crate::workspace::decisions::threads::status(working, row.flag(first + 10)?, last);
-    let activity = Activity {
-        working,
-        failed: status == ThreadStatus::Failed,
-        awaiting: match row.opt_str(first + 13)?.as_deref() {
-            None => None,
-            Some("permission") => Some(Awaiting::Approval),
-            Some(_) => Some(Awaiting::Question),
-        },
-        waiting_on: u32::try_from(row.u64(first + 12)?).unwrap_or(u32::MAX),
-        updated_at: row.i64(first + 7)?,
-        last_input_at: row.opt_i64(first + 8)?,
-    };
-    Ok((lifecycle, activity, status))
-}
-
-pub(in crate::workspace) fn lifecycle(
-    db: &Conn,
+pub(in crate::workspace) async fn lifecycle(
+    db: &mut dyn Executor,
     thread: ThreadId,
 ) -> Result<(Lifecycle, Activity), Error> {
-    let query = format!("SELECT {COLUMNS} FROM threads AS t WHERE t.id = ?1");
-    let mut row = row(db, &query, [thread.into()])?.ok_or(Error::NoThread(thread))?;
-    let (lifecycle, activity, _) = decode(&mut row, 0)?;
-    Ok((lifecycle, activity))
+    let record = StoredThread::require(db, thread).await?;
+    let (activity, _) = activity(db, thread).await?.into_activity(&record);
+    Ok((record.lifecycle(), activity))
 }
 
 /// Every thread that is not archived.
-pub(in crate::workspace) fn standings(db: &Conn) -> Result<Vec<Standings>, Error> {
-    let query = format!(
-        "SELECT t.id, json_extract(p.settings, '$.autoSettle'), {COLUMNS}
-        FROM threads AS t LEFT JOIN projects AS p ON p.path = t.project WHERE t.archived = 0"
-    );
-    rows(db, &query, [])?
-        .map(|mut row| {
-            let (lifecycle, activity, _) = decode(&mut row, 2)?;
+pub(in crate::workspace) async fn standings(
+    db: &mut dyn Executor,
+) -> Result<Vec<Standings>, Error> {
+    let mut activities = activities(db, None, Some(false), None).await?;
+    let projects: HashMap<_, _> = StoredProject::all()
+        .select((
+            StoredProject::fields().path(),
+            StoredProject::fields().settings(),
+        ))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|(path, settings)| (path, settings.0.auto_settle))
+        .collect();
+    StoredThread::filter(StoredThread::fields().archived().eq(false))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|record| {
+            let thread = record.thread_id()?;
+            let (activity, _) = activities
+                .remove(&thread)
+                .ok_or_else(|| Error::corrupt("missing thread activity"))?
+                .into_activity(&record);
             Ok(Standings {
-                thread: row.id(0)?,
-                auto_settle: row
-                    .opt_str(1)?
-                    .as_deref()
-                    .map(super::from_json)
-                    .transpose()?,
-                lifecycle,
+                thread,
+                lifecycle: record.lifecycle(),
                 activity,
+                auto_settle: record
+                    .project
+                    .as_ref()
+                    .and_then(|path| projects.get(path).copied())
+                    .flatten(),
             })
         })
         .collect()
 }
 
-pub(in crate::workspace) fn save_lifecycle(
-    db: &Conn,
+pub(in crate::workspace) async fn save_lifecycle(
+    db: &mut dyn Executor,
     thread: ThreadId,
     lifecycle: &Lifecycle,
 ) -> Result<(), Error> {
     let (settled_at, settled_by, kept) = match lifecycle.standing {
         Standing::Open => (None, None, false),
         Standing::Kept => (None, None, true),
-        Standing::Settled { at, by } => {
-            let by = match by {
-                SettledBy::User => "user",
-                SettledBy::Inactivity => "inactivity",
-            };
-            (Some(at), Some(by), false)
-        }
+        Standing::Settled { at, by } => (
+            Some(at),
+            Some(match by {
+                SettledBy::User => SettlementReason::User,
+                SettledBy::Inactivity => SettlementReason::Inactivity,
+            }),
+            false,
+        ),
     };
-    let auto_settle = match lifecycle.auto_settle {
-        AutoSettle::Follow => "follow",
-        AutoSettle::Never => "never",
-    };
-    exec(
-        db,
-        "UPDATE threads SET settled_at = ?2, settled_by = ?3, kept = ?4, snoozed_until = ?5,
-            auto_settle = ?6, archived = ?7, unread = ?8 WHERE id = ?1",
-        [
-            thread.into(),
-            settled_at.into(),
-            settled_by.into(),
-            kept.into(),
-            lifecycle.snoozed_until.into(),
-            auto_settle.into(),
-            lifecycle.archived.into(),
-            lifecycle.unread.into(),
-        ],
-    )?;
+    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .update()
+        .settled_at(settled_at)
+        .settled_by(settled_by)
+        .kept(kept)
+        .snoozed_until(lifecycle.snoozed_until)
+        .auto_settle(match lifecycle.auto_settle {
+            AutoSettle::Follow => AutomaticSettlement::Follow,
+            AutoSettle::Never => AutomaticSettlement::Never,
+        })
+        .archived(lifecycle.archived)
+        .unread(lifecycle.unread)
+        .exec(db)
+        .await?;
     Ok(())
 }

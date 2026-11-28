@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
+use toasty::{Executor, stmt::Value};
 use viz_protocol::{EntryId, Prompt, RunId, ThreadId};
 
 use super::{
-    super::sql::{Conn, exec, row, rows},
-    entry_payload, transcript,
+    super::{attachments::copy_prompt_attachments, blobs::BlobStore, runs::StoredRun},
+    transcript::{self, PreparedEntry, StoredEntry, StoredEntryKind},
 };
 use crate::{
     error::Error,
@@ -15,134 +16,186 @@ use crate::{
 };
 
 /// The started runs of a thread, and its last entry.
-pub(in crate::workspace) fn turns(
-    db: &Conn,
+pub(in crate::workspace) async fn turns(
+    db: &mut dyn Executor,
     thread: ThreadId,
 ) -> Result<(Vec<Turn>, Option<EntryId>), Error> {
-    let turns = rows(
-        db,
+    let turns = toasty::sql::query(
         "SELECT r.id, r.prompt_entry, r.end_entry,
             (SELECT max(e.id) FROM entries AS e WHERE e.thread = r.thread AND e.id < r.prompt_entry)
          FROM runs AS r
          WHERE r.thread = ?1 AND r.prompt_entry IS NOT NULL AND (r.end_entry IS NOT NULL OR r.status = 'running')
          ORDER BY r.prompt_entry",
-        [thread.into()],
-    )?
-    .map(|row| {
+    )
+    .bind(thread.as_uuid().as_bytes().to_vec())
+    .exec(db).await?.into_iter().map(|value| {
+        let Value::Record(record) = value else {
+            return Err(Error::corrupt("expected fork turn record"));
+        };
+        let [Value::Bytes(run), Value::Bytes(start), end, previous] = <[Value; 4]>::try_from(record.fields)
+            .map_err(|_| Error::corrupt("unexpected fork turn width"))?
+        else {
+            return Err(Error::corrupt("unexpected fork turn types"));
+        };
         Ok(Turn {
-            run: row.id(0)?,
-            start: row.id(1)?,
-            end: row.opt_id(2)?,
-            previous: row.opt_id(3)?,
+            run: RunId::from_uuid(uuid::Uuid::from_slice(&run).map_err(Error::corrupt)?),
+            start: transcript::entry_id(&start)?,
+            end: optional_entry(end)?,
+            previous: optional_entry(previous)?,
         })
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
-    let last = row(
-        db,
-        "SELECT max(id) FROM entries WHERE thread = ?1",
-        [thread.into()],
-    )?
-    .map_or(Ok(None), |row| row.opt_id(0))?;
-    Ok((turns, last))
+    }).collect::<Result<_, Error>>()?;
+    Ok((turns, transcript::latest_entry_id(db, thread).await?))
 }
 
-/// Whether `entry` belongs to `thread`.
-pub(in crate::workspace) fn has_entry(
-    db: &Conn,
+fn optional_entry(value: Value) -> Result<Option<EntryId>, Error> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bytes(id) => Ok(Some(transcript::entry_id(&id)?)),
+        _ => Err(Error::corrupt("unexpected fork entry ID")),
+    }
+}
+
+pub(in crate::workspace) async fn has_entry(
+    db: &mut dyn Executor,
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<bool, Error> {
-    Ok(row(
-        db,
-        "SELECT 1 FROM entries WHERE thread = ?1 AND id = ?2",
-        [thread.into(), entry.into()],
-    )?
-    .is_some())
-}
-
-/// The user's prompt at an entry.
-pub(in crate::workspace) fn fork_prompt(
-    db: &Conn,
-    thread: ThreadId,
-    entry: EntryId,
-) -> Result<Option<Prompt>, Error> {
-    let Some(mut row) = row(
-        db,
-        "SELECT data, payload_blob, payload_bytes FROM entries WHERE thread = ?1 AND id = ?2 AND kind = 'prompt'",
-        [thread.into(), entry.into()],
-    )?
-    else {
-        return Ok(None);
-    };
+    let fields = StoredEntry::fields();
     Ok(
-        match entry_payload::decode(db, &row.str(0)?, row.opt_str(1)?, row.opt_u64(2)?)? {
-            NewEntry::Prompt { prompt, .. } => Some(prompt),
-            _ => None,
-        },
+        StoredEntry::filter_by_id(entry.as_uuid().as_bytes().to_vec())
+            .filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()))
+            .select(fields.id())
+            .first()
+            .exec(db)
+            .await?
+            .is_some(),
     )
 }
 
-/// Copy the entries, runs and attachments of a cut, and return the last entry
-/// copied. Search finds the originals only.
-pub(in crate::workspace) fn copy_history(
-    db: &Conn,
-    source: ThreadId,
-    fork: ThreadId,
-    cut: &Cut,
-) -> Result<Option<EntryId>, Error> {
-    let Some(through) = cut.through else {
+pub(in crate::workspace) async fn fork_prompt(
+    db: &mut dyn Executor,
+    blobs: &BlobStore,
+    thread: ThreadId,
+    entry: EntryId,
+) -> Result<Option<Prompt>, Error> {
+    let fields = StoredEntry::fields();
+    let Some(row) = StoredEntry::filter_by_id(entry.as_uuid().as_bytes().to_vec())
+        .filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()))
+        .filter(fields.kind().eq(StoredEntryKind::Prompt))
+        .first()
+        .exec(db)
+        .await?
+    else {
         return Ok(None);
     };
-    let mut last = None;
-    let mut copies = HashMap::new();
-    for mut entry in rows(
-        db,
-        "SELECT id, data, payload_blob, payload_bytes FROM entries WHERE thread = ?1 AND id <= ?2 ORDER BY id",
-        [source.into(), through.into()],
-    )? {
-        let mut data =
-            entry_payload::decode(db, &entry.str(1)?, entry.opt_str(2)?, entry.opt_u64(3)?)?;
-        if let NewEntry::ToolUpdate { entry, .. } = &mut data
-            && let Some(copy) = copies.get(entry)
-        {
-            *entry = *copy;
-        }
-        let (copy, _) = transcript::insert(db, fork, &data, None)?;
-        let original = entry.id(0)?;
-        copies.insert(original, copy);
-        last = Some(original);
-    }
-    for &run in &cut.runs {
-        let Some(bounds) = row(
-            db,
-            "SELECT prompt_entry, end_entry FROM runs WHERE id = ?1",
-            [run.into()],
-        )?
-        else {
-            continue;
+    Ok(match row.read_data(blobs).await? {
+        NewEntry::Prompt { prompt } => Some(prompt),
+        _ => None,
+    })
+}
+
+#[derive(Default)]
+pub(in crate::workspace) struct History {
+    entries: Vec<CopiedEntry>,
+    ids: HashMap<EntryId, EntryId>,
+    last: Option<EntryId>,
+}
+
+struct CopiedEntry {
+    id: EntryId,
+    original: StoredEntry,
+    rewritten: Option<(NewEntry, PreparedEntry)>,
+}
+
+impl History {
+    /// Unchanged records share their existing blobs. Tool updates whose
+    /// target changes need their revised payload staged before the write.
+    pub(in crate::workspace) async fn prepare(
+        db: &mut dyn Executor,
+        blobs: &BlobStore,
+        source: ThreadId,
+        cut: &Cut,
+    ) -> Result<Self, Error> {
+        let Some(through) = cut.through else {
+            return Ok(Self::default());
         };
-        let target = |entry: Option<EntryId>| entry.and_then(|entry| copies.get(&entry).copied());
-        exec(
-            db,
-            "INSERT INTO runs (id, thread, kind, status, position, prompt, prompt_entry, end_entry, answer, error, usage)
-             SELECT ?5, ?1, kind, status, 0, prompt, ?3, ?4, answer, error, usage FROM runs WHERE id = ?2",
-            [
-                fork.into(),
-                run.into(),
-                target(bounds.opt_id(0)?).into(),
-                target(bounds.opt_id(1)?).into(),
-                RunId::new().into(),
-            ],
-        )?;
+        let fields = StoredEntry::fields();
+        let rows = transcript::thread_entries(source)
+            .filter(fields.id().le(through.as_uuid().as_bytes().to_vec()))
+            .order_by(fields.id().asc())
+            .exec(db)
+            .await?;
+        let mut history = Self::default();
+        for original in rows {
+            let id = EntryId::new();
+            let original_id = original.entry_id()?;
+            let rewritten = if matches!(original.kind, StoredEntryKind::ToolUpdate)
+                && let NewEntry::ToolUpdate { entry, record } = original.read_data(blobs).await?
+                && let Some(&entry) = history.ids.get(&entry)
+            {
+                let data = NewEntry::ToolUpdate { entry, record };
+                let payload = PreparedEntry::stage(blobs, &data).await?;
+                Some((data, payload))
+            } else {
+                None
+            };
+            history.ids.insert(original_id, id);
+            history.last = Some(original_id);
+            history.entries.push(CopiedEntry {
+                id,
+                original,
+                rewritten,
+            });
+        }
+        Ok(history)
     }
-    exec(
-        db,
-        "INSERT INTO thread_attachments (thread, id, blob, name, mime)
-         SELECT ?1, id, blob, name, mime FROM thread_attachments WHERE thread = ?2 AND id IN
-            (SELECT a.value ->> 'id' FROM runs AS r, json_each(r.prompt, '$.refs') AS a
-             WHERE r.thread = ?1 AND a.value ->> 'type' = 'attachment')
-         ON CONFLICT DO NOTHING",
-        [fork.into(), source.into()],
-    )?;
-    Ok(last)
+
+    /// Search finds the originals only.
+    pub(in crate::workspace) async fn copy_history(
+        &self,
+        db: &mut dyn Executor,
+        source: ThreadId,
+        fork: ThreadId,
+        cut: &Cut,
+    ) -> Result<Option<EntryId>, Error> {
+        for entry in &self.entries {
+            if let Some((data, payload)) = &entry.rewritten {
+                transcript::insert(db, fork, entry.id, data, payload, None).await?;
+            } else {
+                entry.original.copy_to(db, fork, entry.id).await?;
+            }
+        }
+        for run in &cut.runs {
+            let Some(run) = StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
+                .first()
+                .exec(db)
+                .await?
+            else {
+                continue;
+            };
+            let target = |id: Option<&[u8]>| -> Result<_, Error> {
+                Ok(id
+                    .map(transcript::entry_id)
+                    .transpose()?
+                    .and_then(|entry| self.ids.get(&entry))
+                    .map(|id| id.as_uuid().as_bytes().to_vec()))
+            };
+            copy_prompt_attachments(db, source, fork, run.prompt.0.attachments()).await?;
+            StoredRun::create()
+                .id(RunId::new().as_uuid().as_bytes().to_vec())
+                .thread(fork.as_uuid().as_bytes().to_vec())
+                .kind(run.kind)
+                .status(run.status)
+                .position(0)
+                .prompt(run.prompt)
+                .prompt_entry(target(run.prompt_entry.as_deref())?)
+                .end_entry(target(run.end_entry.as_deref())?)
+                .answer(run.answer)
+                .error(run.error)
+                .usage(run.usage)
+                .exec(db)
+                .await?;
+        }
+        Ok(self.last)
+    }
 }

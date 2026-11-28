@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 viz-client.workspace = true
 toasty.workspace = true
-toasty-core.workspace = true
 toasty-driver-sqlite.workspace = true
 jiff.workspace = true
 anyhow.workspace = true

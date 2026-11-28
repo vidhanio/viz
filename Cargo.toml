@@ -61,7 +61,6 @@ toasty = { git = "https://github.com/tokio-rs/toasty", branch = "main", default-
   "migration",
   "serde",
 ] }
-toasty-core = { git = "https://github.com/tokio-rs/toasty", branch = "main" }
 toasty-driver-sqlite = { git = "https://github.com/tokio-rs/toasty", branch = "main" }
 rustix = "1"
 rustls = { version = "0.23", default-features = false }

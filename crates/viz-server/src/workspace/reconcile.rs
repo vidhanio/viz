@@ -354,7 +354,7 @@ impl Workspace {
                         .map(str::to_owned)
                         .collect()
                 };
-                sql::orm_immediate_tx(&mut db, async |tx| collect_blob_metadata(tx, &active).await)
+                sql::orm_transaction(&mut db, async |tx| collect_blob_metadata(tx, &active).await)
                     .await?;
 
                 let ids = StoredBlobRelease::all()
@@ -381,7 +381,7 @@ impl Workspace {
                     Error::unavailable(format!("blob unlink worker failed: {error}"))
                 })??;
                 if !removed.is_empty() {
-                    sql::orm_immediate_tx(&mut db, async |tx| {
+                    sql::orm_transaction(&mut db, async |tx| {
                         for id in removed {
                             StoredBlobRelease::delete_by_id(tx, id).await?;
                         }

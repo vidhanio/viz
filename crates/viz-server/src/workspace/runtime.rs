@@ -11,8 +11,8 @@ use super::{
     Workspace, attachments,
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
-    sql::{self, Conn, exec, rows},
-    store::{self, Handoff, PreparedEntry},
+    sql,
+    store::{self, Handoff, PreparedEntry, Publisher, StoredThread},
     worker::{Driver, Turn},
 };
 use crate::{
@@ -187,7 +187,7 @@ impl Workspace {
                 let Some(occupancy) = reservations.occupy(root.as_deref()) else {
                     return Ok(None);
                 };
-                let (run, entry) = sql::orm_immediate_tx(&mut db, async |tx| {
+                let (run, entry) = sql::orm_transaction(&mut db, async |tx| {
                     runs::begin_unprompted(tx, thread).await
                 })
                 .await?;
@@ -234,7 +234,7 @@ impl Workspace {
                     &crate::wire::NewEntry::Run(settlement.end.clone()),
                 )
                 .await?;
-                sql::orm_immediate_tx(&mut db, async |tx| {
+                sql::orm_transaction(&mut db, async |tx| {
                     runs::settle(
                         tx,
                         thread,
@@ -274,7 +274,7 @@ impl Workspace {
                     let settlement = Settlement::orphaned();
                     let prepared =
                         PreparedEntry::inline(&crate::wire::NewEntry::Run(settlement.end.clone()))?;
-                    sql::orm_immediate_tx(&mut db, async |tx| {
+                    sql::orm_transaction(&mut db, async |tx| {
                         runs::settle(
                             tx,
                             thread,
@@ -320,13 +320,17 @@ impl Workspace {
         let mut prompt = claim.prompt;
         let (cwd, handoff) = self
             .db
-            .read_snapshot(move |tx| {
-                let binding = store::binding(tx, thread)?;
-                let note = match binding.session.handoff {
-                    Some(from) => Some(handoff_note(tx, thread, &binding.checkout.cwd, &from)?),
-                    None => None,
-                };
-                Ok((binding.checkout.cwd, note))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    let binding = StoredThread::require(tx, thread).await?.into_binding()?;
+                    let note = match binding.session.handoff {
+                        Some(from) => {
+                            Some(handoff_note(tx, thread, &binding.checkout.cwd, &from).await?)
+                        }
+                        None => None,
+                    };
+                    Ok((binding.checkout.cwd, note))
+                })
             })
             .await?;
         if let Some(note) = &handoff {
@@ -354,13 +358,18 @@ impl Workspace {
             .await;
         if handoff.is_some() && outcome.is_ok() {
             self.db
-                .write(move |conn| {
-                    exec(
-                        conn,
-                        "UPDATE threads SET session = json_remove(session, '$.handoff') WHERE id = ?1",
-                        [thread.into()],
-                    )?;
-                    Ok(())
+                .orm_write_tx(move |tx| {
+                    Box::pin(async move {
+                        let mut record = StoredThread::require(tx, thread).await?;
+                        let mut session = record.saved_session()?;
+                        session.handoff = None;
+                        record
+                            .update()
+                            .session(store::json(&session)?)
+                            .exec(tx)
+                            .await?;
+                        Ok(())
+                    })
                 })
                 .await?;
         }
@@ -380,9 +389,10 @@ impl Workspace {
         let session = session.to_owned();
         let workers = Arc::clone(&self.workers);
         let updates = Arc::clone(&self.updates);
+        let blobs = self.blobs.clone();
         let (active, persisted, relist, patches, live_delta) = self
             .db
-            .write(move |conn| {
+            .orm_write(async move |mut db| {
                 let current = workers
                     .get(thread)
                     .is_some_and(|driver| driver.is_current(run));
@@ -391,20 +401,36 @@ impl Workspace {
                     return Ok((false, false, false, patches, None));
                 }
                 let persisted = !entries.is_empty() || snapshot.is_some();
-                let mut relist = false;
-                if persisted || !extracted.is_empty() {
-                    let tx = sql::immediate(conn)?;
-                    attachments::link_media_blobs(&tx, thread, &extracted)?;
-                    if let Some(snapshot) = snapshot {
-                        relist = persist_snapshot(&tx, thread, snapshot, None)?;
-                    }
+                let relist = if persisted || !extracted.is_empty() {
+                    let mut publisher = Publisher::default();
+                    let mut prepared = Vec::with_capacity(entries.len());
                     for entry in entries {
-                        if let Some(patch) = store::publish(&tx, thread, &session, entry)? {
-                            patches.push(patch);
-                        }
+                        prepared.push(
+                            publisher
+                                .prepare(&mut db, &blobs, Some(thread), &session, entry)
+                                .await?,
+                        );
                     }
-                    tx.commit()?;
-                }
+                    let relist = sql::orm_transaction(&mut db, async |tx| {
+                        attachments::link_media_blobs(tx, thread, &extracted).await?;
+                        let relist = if let Some(snapshot) = snapshot {
+                            persist_snapshot(tx, thread, snapshot, None).await?
+                        } else {
+                            false
+                        };
+                        for entry in &prepared {
+                            if let Some(patch) = entry.publish(tx, thread, &session).await? {
+                                patches.push(patch);
+                            }
+                        }
+                        Ok(relist)
+                    })
+                    .await?;
+                    drop(prepared);
+                    relist
+                } else {
+                    false
+                };
                 drop(extracted);
                 let delta = updates.live(thread, live);
                 Ok((true, persisted, relist, patches, delta))
@@ -443,26 +469,13 @@ pub(super) fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, Error
 }
 
 /// Load the durable turns for the first prompt after a move.
-fn handoff_note(
-    db: &Conn,
+async fn handoff_note(
+    db: &mut dyn toasty::Executor,
     thread: ThreadId,
     cwd: &str,
     handoff: &Handoff,
 ) -> Result<String, Error> {
-    let turns = rows(
-        db,
-        "SELECT prompt, coalesce(answer, '') FROM runs WHERE thread = ?1 AND kind = 'prompt'
-            AND status IN ('completed', 'failed', 'cancelled', 'interrupted') AND NOT EXISTS (
-                SELECT 1 FROM entries e WHERE e.id = runs.prompt_entry
-                    AND e.kind = 'resumed'
-            ) ORDER BY id DESC",
-        [thread.into()],
-    )?
-    .map(|mut row| {
-        let prompt: viz_protocol::Prompt = store::from_json(&row.str(0)?)?;
-        Ok((prompt.display_text(), row.str(1)?))
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
+    let turns = runs::replay_prompts(db, thread, true).await?;
     let reason = match handoff {
         Handoff::Moved { from } => Reason::Moved { from, to: cwd },
         Handoff::Forked { .. } => Reason::Forked,
@@ -472,6 +485,6 @@ fn handoff_note(
         reason,
         turns
             .iter()
-            .map(|(prompt, answer)| (prompt.as_str(), answer.as_str())),
+            .map(|turn| (turn.prompt.as_str(), turn.answer.as_str())),
     ))
 }

@@ -220,7 +220,7 @@ impl Workspace {
         let (received, created) = self
             .db
             .orm_write(async move |mut db| {
-                let (received, created) = sql::orm_immediate_tx(&mut db, async |tx| {
+                let (received, created) = sql::orm_transaction(&mut db, async |tx| {
                     let key = args.task.as_uuid().as_bytes().to_vec();
                     let found =
                         StoredTaskReceipt::read(tx, &args.origin_environment, args.task).await?;

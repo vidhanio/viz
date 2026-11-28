@@ -188,7 +188,7 @@ impl Tasks {
             .workspace
             .db
             .orm_write(async move |mut db| {
-                let (id, created) = sql::orm_immediate_tx(&mut db, async |tx| {
+                let (id, created) = sql::orm_transaction(&mut db, async |tx| {
                     let prior = if let Some(request_id) = input
                         .request_id
                         .as_ref()

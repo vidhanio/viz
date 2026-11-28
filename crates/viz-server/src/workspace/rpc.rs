@@ -278,7 +278,7 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .orm_write(async move |mut db| {
-                let active = super::sql::orm_immediate_tx(&mut db, async |tx| {
+                let active = super::sql::orm_transaction(&mut db, async |tx| {
                     let active = runs::active_run_from(tx, thread).await?;
                     runs::promote(tx, thread, run).await?;
                     if let Some(active) = active {

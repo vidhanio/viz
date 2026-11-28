@@ -23,7 +23,6 @@ use super::{
     Workspace, runs,
     runtime::turn_end,
     sessions::{self, SessionSlot},
-    sql::exec,
     store,
     worktree::Placement,
 };
@@ -322,8 +321,11 @@ impl Workspace {
         let ws = Arc::clone(self);
         let (driver, options) = self
             .db
-            .write(move |conn| {
-                let options = store::binding(conn, thread)?.session.options;
+            .orm_write(async move |mut db| {
+                let options = store::StoredThread::require(&mut db, thread)
+                    .await?
+                    .saved_session()?
+                    .options;
                 let driver = ws.driver(thread)?;
                 Ok((driver, options))
             })
@@ -349,7 +351,7 @@ impl Workspace {
             true = async { active.wait_for(Option::is_some).await.is_ok() } => {
                 let relist = self
                     .db
-                    .write(move |conn| sessions::defer_option(conn, thread, &option, value))
+                    .orm_write_tx(move |tx| Box::pin(async move { sessions::defer_option(tx, thread, &option, value).await }))
                     .await?;
                 if relist {
                     self.relist(thread);
@@ -518,15 +520,18 @@ impl Workspace {
             tracing::warn!(%thread, %error, "ACP thread setup failed");
             let updates = Arc::clone(&self.updates);
             self.db
-                .write_tx(move |tx| {
-                    exec(
-                        tx,
-                        "UPDATE threads SET setup_failed = 1 WHERE id = ?1",
-                        [thread.into()],
-                    )?;
-                    let (current, _) = store::lifecycle(tx, thread)?;
-                    let next = on_run_end(&current, RunStatus::Failed, updates.is_watched(thread));
-                    store::save_lifecycle(tx, thread, &next)
+                .orm_write_tx(move |tx| {
+                    Box::pin(async move {
+                        store::StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+                            .update()
+                            .setup_failed(true)
+                            .exec(tx)
+                            .await?;
+                        let (current, _) = store::lifecycle(tx, thread).await?;
+                        let next =
+                            on_run_end(&current, RunStatus::Failed, updates.is_watched(thread));
+                        store::save_lifecycle(tx, thread, &next).await
+                    })
                 })
                 .await?;
             self.relist(thread);

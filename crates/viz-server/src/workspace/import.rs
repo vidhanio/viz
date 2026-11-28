@@ -7,14 +7,17 @@
 
 use std::{path::Path, sync::Arc};
 
+use toasty::{Executor, Json, stmt::Value};
 use viz_protocol::{
-    HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions, RunEnd,
+    EntryId, HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions, Prompt,
+    RunEnd, RunId, ThreadId,
 };
 
 use super::{
     Workspace,
-    sql::{self, Conn, exec, row},
-    store::{self, NewThread, SavedSession},
+    runs::{StoredRun, StoredRunKind, StoredRunStatus},
+    sql,
+    store::{self, NewThread, PreparedEntry, Publication, Publisher, SavedSession},
 };
 use crate::{acp, error::Error, wire::NewEntry};
 
@@ -29,7 +32,9 @@ impl Workspace {
         let ws = Arc::clone(self);
         let checkout = self
             .db
-            .read(move |conn| ws.checkout_for(conn, project.as_deref()))
+            .orm_read(move |db| {
+                Box::pin(async move { ws.checkout_for(db, project.as_deref()).await })
+            })
             .await?;
         let Some((saved, next)) = acp::saved_sessions(
             &self.harness_processes,
@@ -47,18 +52,20 @@ impl Workspace {
         };
         let sessions = self
             .db
-            .read_snapshot(move |tx| {
-                let mut sessions = Vec::with_capacity(saved.len());
-                for session in saved {
-                    sessions.push(HarnessSession {
-                        thread: bound(tx, &harness, &session.id)?,
-                        cwd: session.cwd.display().to_string(),
-                        id: session.id,
-                        title: session.title,
-                        updated_at: session.updated_at,
-                    });
-                }
-                Ok(sessions)
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    let mut sessions = Vec::with_capacity(saved.len());
+                    for session in saved {
+                        sessions.push(HarnessSession {
+                            thread: bound(tx, &harness, &session.id).await?,
+                            cwd: session.cwd.display().to_string(),
+                            id: session.id,
+                            title: session.title,
+                            updated_at: session.updated_at,
+                        });
+                    }
+                    Ok(sessions)
+                })
             })
             .await?;
         Ok(HarnessSessions {
@@ -77,11 +84,13 @@ impl Workspace {
         let ws = Arc::clone(self);
         let precheck = self
             .db
-            .read_snapshot(move |tx| {
-                if let Some(thread) = bound(tx, &harness_name, &session_id)? {
-                    return Ok(Err(Launched { thread, run: None }));
-                }
-                Ok(Ok(ws.checkout_for(tx, project.as_deref())?))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    if let Some(thread) = bound(tx, &harness_name, &session_id).await? {
+                        return Ok(Err(Launched { thread, run: None }));
+                    }
+                    Ok(Ok(ws.checkout_for(tx, project.as_deref()).await?))
+                })
             })
             .await?;
         let checkout = match precheck {
@@ -107,31 +116,38 @@ impl Workspace {
         let ws = Arc::clone(self);
         let thread = self
             .db
-            .write(move |conn| {
-                let tx = sql::immediate(conn)?;
+            .orm_write(async move |mut db| {
+                if let Some(thread) = bound(&mut db, &harness_name, &input.session).await? {
+                    return Ok(thread);
+                }
                 let title = input
                     .title
-                    .as_deref()
-                    .or_else(|| turns.first().map(|turn| turn.prompt.as_str()));
-                let thread = store::create_thread(
-                    &ws.reservations,
-                    &tx,
-                    &NewThread {
-                        harness: &harness_name,
-                        checkout: &checkout,
-                        project: input.project.as_deref(),
-                        parent: None,
-                        parent_environment: None,
-                        title,
-                        session: SavedSession {
-                            session_id: Some(input.session.clone()),
-                            ..SavedSession::default()
+                    .or_else(|| turns.first().map(|turn| turn.prompt.clone()));
+                let turns = prepare_turns(&mut db, &ws, &input.session, turns).await?;
+                let thread = sql::orm_transaction(&mut db, async |tx| {
+                    let thread = store::create_thread_record(
+                        &ws.reservations,
+                        tx,
+                        &NewThread {
+                            harness: &harness_name,
+                            checkout: &checkout,
+                            project: input.project.as_deref(),
+                            parent: None,
+                            parent_environment: None,
+                            title: title.as_deref(),
+                            session: SavedSession {
+                                session_id: Some(input.session.clone()),
+                                ..SavedSession::default()
+                            },
                         },
-                    },
-                )?;
-                super::attachments::link_media_blobs(&tx, thread, &extracted)?;
-                persist_turns(&tx, thread, &input.session, turns)?;
-                tx.commit()?;
+                    )
+                    .await?;
+                    super::attachments::link_media_blobs(tx, thread, &extracted).await?;
+                    persist_turns(tx, thread, &input.session, &turns).await?;
+                    Ok(thread)
+                })
+                .await?;
+                drop(turns);
                 drop(extracted);
                 ws.kick(thread, true);
                 Ok(thread)
@@ -142,57 +158,107 @@ impl Workspace {
     }
 }
 
-fn persist_turns(
-    tx: &Conn,
-    thread: viz_protocol::ThreadId,
+struct ImportedTurn {
+    prompt: Prompt,
+    start: (EntryId, NewEntry, PreparedEntry),
+    entries: Vec<Publication>,
+    end: (EntryId, NewEntry, PreparedEntry),
+    answer: String,
+}
+
+async fn prepare_turns(
+    db: &mut dyn Executor,
+    ws: &Workspace,
     session: &str,
     turns: Vec<viz_acp::LoadedTurn>,
+) -> Result<Vec<ImportedTurn>, Error> {
+    let mut publisher = Publisher::default();
+    let mut prepared = Vec::with_capacity(turns.len());
+    for turn in turns {
+        let start_id = EntryId::new();
+        let prompt = Prompt::new(turn.prompt);
+        let start = NewEntry::Prompt {
+            prompt: prompt.clone(),
+        };
+        let end = NewEntry::Run(RunEnd {
+            stop_reason: Some("end_turn".to_owned()),
+            error: None,
+            answer: Some(turn.answer.clone()),
+            usage: None,
+        });
+        let start_payload = PreparedEntry::stage(&ws.blobs, &start).await?;
+        let end_payload = PreparedEntry::stage(&ws.blobs, &end).await?;
+        let mut entries = Vec::with_capacity(turn.entries.len());
+        for output in turn.entries {
+            entries.push(
+                publisher
+                    .prepare(db, &ws.blobs, None, session, output)
+                    .await?,
+            );
+        }
+        prepared.push(ImportedTurn {
+            prompt,
+            start: (start_id, start, start_payload),
+            entries,
+            end: (EntryId::new(), end, end_payload),
+            answer: turn.answer,
+        });
+    }
+    Ok(prepared)
+}
+
+async fn persist_turns(
+    tx: &mut dyn Executor,
+    thread: ThreadId,
+    session: &str,
+    turns: &[ImportedTurn],
 ) -> Result<(), Error> {
     for turn in turns {
-        let prompt = store::append(
-            tx,
-            thread,
-            &NewEntry::Prompt {
-                prompt: viz_protocol::Prompt::new(turn.prompt.clone()),
-            },
-        )?;
-        for entry in turn.entries {
-            store::publish(tx, thread, session, entry)?;
+        let prompt =
+            store::append_prepared(tx, thread, turn.start.0, &turn.start.1, &turn.start.2).await?;
+        for entry in &turn.entries {
+            entry.publish(tx, thread, session).await?;
         }
-        let end = store::append(
-            tx,
-            thread,
-            &NewEntry::Run(RunEnd {
-                stop_reason: Some("end_turn".to_owned()),
-                error: None,
-                answer: Some(turn.answer.clone()),
-                usage: None,
-            }),
-        )?;
-        exec(
-            tx,
-            "INSERT INTO runs (id, thread, kind, status, position, prompt, prompt_entry, end_entry, answer)
-            VALUES (?6, ?1, 'prompt', 'completed', 0, ?2, ?3, ?4, ?5)",
-            [
-                thread.into(),
-                store::json(&viz_protocol::Prompt::new(turn.prompt))?.into(),
-                prompt.into(),
-                end.into(),
-                turn.answer.into(),
-                viz_protocol::RunId::new().into(),
-            ],
-        )?;
+        let end = store::append_prepared(tx, thread, turn.end.0, &turn.end.1, &turn.end.2).await?;
+        StoredRun::create()
+            .id(RunId::new().as_uuid().as_bytes().to_vec())
+            .thread(thread.as_uuid().as_bytes().to_vec())
+            .kind(StoredRunKind::Prompt)
+            .status(StoredRunStatus::Completed)
+            .position(0)
+            .prompt(Json(turn.prompt.clone()))
+            .prompt_entry(Some(prompt.as_uuid().as_bytes().to_vec()))
+            .end_entry(Some(end.as_uuid().as_bytes().to_vec()))
+            .answer(Some(turn.answer.clone()))
+            .exec(tx)
+            .await?;
     }
     Ok(())
 }
 
-/// The thread bound to a harness's session, if any.
-fn bound(db: &Conn, harness: &str, session: &str) -> Result<Option<viz_protocol::ThreadId>, Error> {
-    row(
-        db,
-        "SELECT id FROM threads WHERE harness = ?1 AND json_extract(session, '$.session_id') = ?2",
-        [harness.into(), session.into()],
-    )?
-    .map(|row| row.id(0))
-    .transpose()
+/// Session identity is stored inside the legacy JSON document.
+async fn bound(
+    db: &mut dyn Executor,
+    harness: &str,
+    session: &str,
+) -> Result<Option<ThreadId>, Error> {
+    let rows = toasty::sql::query(
+        "SELECT id FROM threads WHERE harness = ?1 AND json_extract(session, '$.session_id') = ?2 LIMIT 1",
+    ).bind(harness).bind(session).exec(db).await?;
+    rows.into_iter()
+        .next()
+        .map(|value| {
+            let Value::Record(record) = value else {
+                return Err(Error::corrupt("expected bound thread record"));
+            };
+            let [Value::Bytes(id)] = <[Value; 1]>::try_from(record.fields)
+                .map_err(|_| Error::corrupt("unexpected bound thread width"))?
+            else {
+                return Err(Error::corrupt("unexpected bound thread ID type"));
+            };
+            Ok(ThreadId::from_uuid(
+                uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?,
+            ))
+        })
+        .transpose()
 }

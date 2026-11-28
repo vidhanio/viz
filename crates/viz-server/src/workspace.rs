@@ -50,12 +50,8 @@ pub(crate) use self::{
     runs::active_run_from,
 };
 use self::{
-    notifications::Updates,
-    reconcile::ResourceLeases,
-    requests::Requests,
-    runs::NewRun,
-    sql::{Conn, Database},
-    worker::Workers,
+    notifications::Updates, reconcile::ResourceLeases, requests::Requests, runs::NewRun,
+    sql::Database, worker::Workers,
 };
 use crate::{
     acp::Mcp,
@@ -240,7 +236,7 @@ impl Workspace {
     ) -> Result<Option<crate::wire::ThreadSummary>, Error> {
         let Some(mut record) = self
             .db
-            .read_snapshot(move |tx| store::thread_row(tx, thread))
+            .orm_snapshot(move |tx| Box::pin(async move { store::thread_row(tx, thread).await }))
             .await?
         else {
             return Ok(None);
@@ -260,7 +256,9 @@ impl Workspace {
         let project = project.map(str::to_owned);
         let records = self
             .db
-            .read_snapshot(move |tx| store::thread_rows(tx, archived, project.as_deref()))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move { store::thread_rows(tx, archived, project.as_deref()).await })
+            })
             .await?;
         let mut unique_worktrees: Vec<String> = records
             .iter()
@@ -754,7 +752,7 @@ impl Workspace {
                     text: wake.text.clone(),
                 };
                 let prepared = store::PreparedEntry::stage(&ws.blobs, &entry).await?;
-                let (result, woken) = sql::orm_immediate_tx(&mut db, async |tx| {
+                let (result, woken) = sql::orm_transaction(&mut db, async |tx| {
                     let woken = ws.append_wake(tx, &wake, &entry, &prepared).await?;
                     let result = then(tx, woken).await?;
                     Ok((result, woken))
@@ -873,9 +871,13 @@ impl Workspace {
 
     /// The checkout of `project`, or the default directory (pure SQLite check;
     /// zero Git or filesystem I/O).
-    fn checkout_for(&self, db: &Conn, project: Option<&str>) -> Result<Checkout, Error> {
+    async fn checkout_for(
+        &self,
+        db: &mut dyn toasty::Executor,
+        project: Option<&str>,
+    ) -> Result<Checkout, Error> {
         let cwd = match project {
-            Some(project) => store::require_project(db, project)?,
+            Some(project) => store::StoredProject::require(db, project).await?.path,
             None => store::path_text(&self.cwd)?.to_owned(),
         };
         Ok(Checkout {

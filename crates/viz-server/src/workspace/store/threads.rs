@@ -4,13 +4,7 @@ use serde::{Deserialize, Serialize};
 use toasty::{Embed, Executor, Json, Model};
 use viz_protocol::{ForkSource, ThreadUpdated};
 
-use super::{
-    super::{
-        git::Reservations,
-        sql::{Conn, exec, row, rows},
-    },
-    from_json, json, lifecycle, now,
-};
+use super::{super::git::Reservations, from_json, json, lifecycle, now};
 use crate::{
     acp::{Desired, Selection},
     error::Error,
@@ -67,26 +61,6 @@ pub(in crate::workspace) struct Binding {
     pub(in crate::workspace) session: SavedSession,
 }
 
-pub(in crate::workspace) fn binding(db: &Conn, thread: ThreadId) -> Result<Binding, Error> {
-    let mut row = row(
-        db,
-        "SELECT harness, cwd, project, worktree, parent, parent_environment, session FROM threads WHERE id = ?1",
-        [thread.into()],
-    )?
-    .ok_or_else(|| Error::NoThread(thread))?;
-    Ok(Binding {
-        harness: row.str(0)?,
-        checkout: Checkout {
-            cwd: row.str(1)?,
-            worktree: row.opt_str(3)?,
-        },
-        project: row.opt_str(2)?,
-        parent: row.opt_id(4)?,
-        parent_environment: row.opt_str(5)?,
-        session: from_json(&row.str(6)?)?,
-    })
-}
-
 /// A change of metadata as reported to the client.
 pub(in crate::workspace) fn updated(prior: &Metadata, next: &Metadata) -> ThreadUpdated {
     ThreadUpdated {
@@ -98,32 +72,17 @@ pub(in crate::workspace) fn updated(prior: &Metadata, next: &Metadata) -> Thread
 }
 
 /// A thread's user metadata, and whether it runs in a linked worktree.
-pub(in crate::workspace) fn metadata(
-    db: &Conn,
+pub(in crate::workspace) async fn metadata(
+    db: &mut dyn Executor,
     thread: ThreadId,
 ) -> Result<(Metadata, bool), Error> {
-    let mut row = row(
-        db,
-        "SELECT title, user_title, worktree, project FROM threads WHERE id = ?1",
-        [thread.into()],
-    )?
-    .ok_or(Error::NoThread(thread))?;
-    let title = row.str(0)?;
-    Ok((
-        Metadata {
-            title: if row.flag(1)? {
-                Title::User(title)
-            } else {
-                Title::Derived(title)
-            },
-            project: row.opt_str(3)?,
-        },
-        row.opt_str(2)?.is_some(),
-    ))
+    let record = StoredThread::require(db, thread).await?;
+    let linked = record.worktree.is_some();
+    Ok((record.into_metadata(), linked))
 }
 
-pub(in crate::workspace) fn save_metadata(
-    db: &Conn,
+pub(in crate::workspace) async fn save_metadata(
+    db: &mut dyn Executor,
     thread: ThreadId,
     metadata: &Metadata,
 ) -> Result<(), Error> {
@@ -131,16 +90,13 @@ pub(in crate::workspace) fn save_metadata(
         Title::Derived(title) => (title, false),
         Title::User(title) => (title, true),
     };
-    exec(
-        db,
-        "UPDATE threads SET title = ?2, user_title = ?3, project = ?4 WHERE id = ?1",
-        [
-            thread.into(),
-            title.as_str().into(),
-            user.into(),
-            metadata.project.as_deref().into(),
-        ],
-    )?;
+    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .update()
+        .title(title.as_str())
+        .user_title(user)
+        .project(metadata.project.clone())
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -168,7 +124,7 @@ pub(in crate::workspace) struct StoredThread {
     #[key]
     id: Vec<u8>,
     pub(in crate::workspace) title: String,
-    user_title: bool,
+    pub(in crate::workspace) user_title: bool,
     harness: String,
     cwd: String,
     pub(in crate::workspace) project: Option<String>,
@@ -178,16 +134,16 @@ pub(in crate::workspace) struct StoredThread {
     archived: bool,
     pub(in crate::workspace) unread: bool,
     pub(in crate::workspace) updated_at: i64,
-    session: String,
-    model: Option<String>,
-    thinking: Option<String>,
-    setup_failed: bool,
+    pub(in crate::workspace) session: String,
+    pub(in crate::workspace) model: Option<String>,
+    pub(in crate::workspace) thinking: Option<String>,
+    pub(in crate::workspace) setup_failed: bool,
     settled_at: Option<i64>,
     settled_by: Option<SettlementReason>,
     kept: bool,
     snoozed_until: Option<i64>,
     auto_settle: AutomaticSettlement,
-    last_input_at: Option<i64>,
+    pub(super) last_input_at: Option<i64>,
     forked_from: Option<Vec<u8>>,
     forked_at: Option<Vec<u8>>,
     #[column(type = text)]
@@ -206,7 +162,7 @@ impl StoredThread {
             .ok_or(Error::NoThread(id))
     }
 
-    const fn lifecycle(&self) -> viz_protocol::Lifecycle {
+    pub(super) const fn lifecycle(&self) -> viz_protocol::Lifecycle {
         use viz_protocol::{AutoSettle, Lifecycle, SettledBy, Standing};
         let standing = match (self.settled_at, self.settled_by.as_ref()) {
             (Some(at), Some(reason)) => Standing::Settled {
@@ -269,6 +225,21 @@ impl StoredThread {
         };
         update.exec(db).await?;
         Ok(())
+    }
+
+    pub(super) fn into_metadata(self) -> Metadata {
+        Metadata {
+            title: if self.user_title {
+                Title::User(self.title)
+            } else {
+                Title::Derived(self.title)
+            },
+            project: self.project,
+        }
+    }
+
+    pub(in crate::workspace) fn saved_session(&self) -> Result<SavedSession, Error> {
+        from_json(&self.session)
     }
 
     pub(in crate::workspace) fn into_binding(self) -> Result<Binding, Error> {
@@ -344,34 +315,6 @@ pub(in crate::workspace) async fn create_thread_record(
     Ok(id)
 }
 
-pub(in crate::workspace) fn create_thread(
-    reservations: &Reservations,
-    db: &Conn,
-    new: &NewThread<'_>,
-) -> Result<ThreadId, Error> {
-    reservations.admit_checkout(new.checkout)?;
-    let row = row(
-        db,
-        "INSERT INTO threads (id, harness, cwd, project, parent, parent_environment, title, user_title, session, updated_at, worktree)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
-        [
-            ThreadId::new().into(),
-            new.harness.into(),
-            new.checkout.cwd.as_str().into(),
-            new.project.into(),
-            new.parent.into(),
-            new.parent_environment.into(),
-            new.title.unwrap_or_default().into(),
-            new.title.is_some().into(),
-            json(&new.session)?.into(),
-            now().into(),
-            new.checkout.worktree.as_deref().into(),
-        ],
-    )?
-    .expect("thread INSERT RETURNING yielded one row");
-    row.id(0)
-}
-
 /// Raw persisted thread record ready to be enriched with harness labels and
 /// worktree Git branches outside any database lock.
 pub(in crate::workspace) struct ThreadRecord {
@@ -380,82 +323,112 @@ pub(in crate::workspace) struct ThreadRecord {
     pub(in crate::workspace) worktree_path: Option<String>,
 }
 
-pub(in crate::workspace) fn thread_rows(
-    db: &Conn,
+pub(in crate::workspace) async fn thread_rows(
+    db: &mut dyn Executor,
     archived: Option<bool>,
     project: Option<&str>,
 ) -> Result<Vec<ThreadRecord>, Error> {
-    let query = format!(
-        "SELECT t.id, t.title, t.parent, t.parent_environment, t.project, t.harness,
-            t.model, t.thinking, t.worktree, t.forked_from, t.forked_at, {}
-        FROM threads AS t
-        WHERE (?1 IS NULL OR t.archived = ?1) AND (?2 IS NULL OR t.project = ?2)",
-        lifecycle::COLUMNS
-    );
+    let fields = StoredThread::fields();
+    let mut query = StoredThread::all();
+    if let Some(archived) = archived {
+        query = query.filter(fields.archived().eq(archived));
+    }
+    if let Some(project) = project {
+        query = query.filter(fields.project().eq(Some(project.to_owned())));
+    }
+    let mut activities = lifecycle::activities(db, None, archived, project).await?;
     let now = now();
-    rows(db, &query, [archived.into(), project.into()])?
-        .map(|row| decode_thread_record(row, now))
+    query
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|record| {
+            let id = record.thread_id()?;
+            let activity = activities
+                .remove(&id)
+                .ok_or_else(|| Error::corrupt("missing thread activity"))?;
+            record.into_summary(id, activity, now)
+        })
         .collect()
 }
 
-/// Reads one thread's summary row in `O(1)` for incremental `workspace.delta`
-/// fan-out.
-pub(in crate::workspace) fn thread_row(
-    db: &Conn,
+/// Reads one thread's summary in constant queries for incremental deltas.
+pub(in crate::workspace) async fn thread_row(
+    db: &mut dyn Executor,
     thread: ThreadId,
 ) -> Result<Option<ThreadRecord>, Error> {
-    let query = format!(
-        "SELECT t.id, t.title, t.parent, t.parent_environment, t.project, t.harness,
-            t.model, t.thinking, t.worktree, t.forked_from, t.forked_at, {}
-        FROM threads AS t
-        WHERE t.id = ?1",
-        lifecycle::COLUMNS
-    );
-    let now = now();
-    row(db, &query, [thread.into()])?
-        .map(|row| decode_thread_record(row, now))
-        .transpose()
+    let Some(record) = StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+        .first()
+        .exec(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(record.into_summary(
+        thread,
+        lifecycle::activity(db, thread).await?,
+        now(),
+    )?))
 }
 
-fn decode_thread_record(mut row: super::super::sql::Row, now: i64) -> Result<ThreadRecord, Error> {
-    let harness = row.str(5)?;
-    let (lifecycle, activity, status) = lifecycle::decode(&mut row, 11)?;
-    let id = row.id(0)?;
-    let shelf = triage::shelf(&lifecycle, &activity, now);
-    let worktree_path = row.opt_str(8)?;
-    let summary = ThreadSummary {
-        id,
-        title: row.str(1)?,
-        parent: row.opt_id(2)?,
-        parent_environment: row.opt_str(3)?,
-        forked_from: row
-            .opt_id(9)?
-            .map(|thread| {
+impl StoredThread {
+    pub(super) fn thread_id(&self) -> Result<ThreadId, Error> {
+        thread_id(&self.id)
+    }
+
+    fn into_summary(
+        self,
+        id: ThreadId,
+        activity: lifecycle::StoredActivity,
+        now: i64,
+    ) -> Result<ThreadRecord, Error> {
+        let lifecycle = self.lifecycle();
+        let (activity, status) = activity.into_activity(&self);
+        let forked_from = self
+            .forked_from
+            .as_deref()
+            .map(|source| {
                 Ok::<_, Error>(ForkSource {
-                    thread,
-                    entry: row.opt_id(10)?,
+                    thread: thread_id(source)?,
+                    entry: self
+                        .forked_at
+                        .as_deref()
+                        .map(super::transcript::entry_id)
+                        .transpose()?,
                 })
             })
-            .transpose()?,
-        project: row.opt_str(4)?,
-        worktree: None,
-        harness_name: String::new(),
-        harness,
-        status,
-        shelf,
-        attention: triage::attention(&lifecycle, &activity),
-        waiting_on: activity.waiting_on,
-        last_input_at: activity.last_input_at,
-        updated_at: activity.updated_at,
-        model: row.opt_str(6)?,
-        thinking: row.opt_str(7)?,
-        lifecycle,
-    };
-    Ok(ThreadRecord {
-        summary,
-        activity,
-        worktree_path,
-    })
+            .transpose()?;
+        Ok(ThreadRecord {
+            summary: ThreadSummary {
+                id,
+                title: self.title,
+                parent: self.parent.as_deref().map(thread_id).transpose()?,
+                parent_environment: self.parent_environment,
+                forked_from,
+                project: self.project,
+                worktree: None,
+                harness_name: String::new(),
+                harness: self.harness,
+                status,
+                shelf: triage::shelf(&lifecycle, &activity, now),
+                attention: triage::attention(&lifecycle, &activity),
+                waiting_on: activity.waiting_on,
+                last_input_at: activity.last_input_at,
+                updated_at: activity.updated_at,
+                model: self.model,
+                thinking: self.thinking,
+                lifecycle,
+            },
+            activity,
+            worktree_path: self.worktree,
+        })
+    }
+}
+
+fn thread_id(bytes: &[u8]) -> Result<ThreadId, Error> {
+    uuid::Uuid::from_slice(bytes)
+        .map(ThreadId::from_uuid)
+        .map_err(Error::corrupt)
 }
 
 /// Reads persisted thread state within the caller's snapshot. The caller

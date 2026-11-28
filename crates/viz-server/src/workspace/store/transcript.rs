@@ -1,12 +1,13 @@
 //! Transcript entries, tool patches, turn-aligned anchored pagination, and the
 //! full-text search index.
 
+use std::collections::HashMap;
+
 use toasty::{Embed, Executor, Model};
 use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits};
 
 use super::{
-    super::sql::{Conn, Row, exec, row},
-    entry_payload::{self, Payload},
+    entry_payload,
     entry_wire::{preview, serialized_len},
     from_json,
     threads::StoredThread,
@@ -17,7 +18,7 @@ use crate::{
     wire::{Entry, EntryId, EntryPage, NewEntry, SearchHit, ThreadId, ToolCallStatus},
 };
 
-#[derive(Debug, Embed)]
+#[derive(Debug, Clone, Copy, Embed)]
 #[column(type = text)]
 pub(in crate::workspace) enum StoredEntryKind {
     Prompt,
@@ -41,7 +42,7 @@ pub(in crate::workspace) struct StoredEntry {
     tool_session: Option<String>,
     data: String,
     rev: i64,
-    kind: StoredEntryKind,
+    pub(super) kind: StoredEntryKind,
     tool_call: Option<String>,
     payload_blob: Option<String>,
     payload_bytes: Option<i64>,
@@ -112,7 +113,31 @@ pub(in crate::workspace) async fn append_entry(
     data: &NewEntry,
     prepared: &PreparedEntry,
 ) -> Result<EntryId, Error> {
-    let (blob, size) = if let Some((blob, size, _lease)) = &prepared.blob {
+    append_prepared(db, thread, EntryId::new(), data, prepared).await
+}
+
+pub(in crate::workspace) async fn append_prepared(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    id: EntryId,
+    data: &NewEntry,
+    prepared: &PreparedEntry,
+) -> Result<EntryId, Error> {
+    let entry = insert(db, thread, id, data, prepared, None).await?;
+    if let Some(text) = indexed_text(data) {
+        index(db, entry.seq, text).await?;
+    }
+    Ok(id)
+}
+
+impl PreparedEntry {
+    async fn record_blob(
+        &self,
+        db: &mut dyn Executor,
+    ) -> Result<(Option<String>, Option<i64>), Error> {
+        let Some((blob, size, _lease)) = &self.blob else {
+            return Ok((None, None));
+        };
         super::super::attachments::record_blob(
             db,
             blob.clone(),
@@ -121,33 +146,41 @@ pub(in crate::workspace) async fn append_entry(
             super::now(),
         )
         .await?;
-        (
+        Ok((
             Some(blob.clone()),
             Some(i64::try_from(*size).map_err(Error::corrupt)?),
-        )
-    } else {
-        (None, None)
+        ))
+    }
+}
+
+pub(super) async fn insert(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    id: EntryId,
+    data: &NewEntry,
+    prepared: &PreparedEntry,
+    session: Option<&str>,
+) -> Result<StoredEntry, Error> {
+    let (blob, size) = prepared.record_blob(db).await?;
+    let tool = match data {
+        NewEntry::Transcript(TranscriptEntry {
+            body: Body::Tool(call),
+            ..
+        }) => Some(call.id.clone()),
+        _ => None,
     };
-    let id = EntryId::new();
-    let entry = StoredEntry::create()
+    Ok(StoredEntry::create()
         .id(id.as_uuid().as_bytes().to_vec())
         .thread(thread.as_uuid().as_bytes().to_vec())
         .data(prepared.data.as_str())
         .rev(0)
         .kind(StoredEntryKind::from(data))
+        .tool_session(session.filter(|_| tool.is_some()).map(str::to_owned))
+        .tool_call(tool)
         .payload_blob(blob)
         .payload_bytes(size)
         .exec(db)
-        .await?;
-    if let Some(text) = indexed_text(data).filter(|text| !text.trim().is_empty()) {
-        let text = text.replace(['\0', '\u{1}', '\u{2}'], " ");
-        SearchEntry::create()
-            .seq(entry.seq)
-            .text(text)
-            .exec(db)
-            .await?;
-    }
-    Ok(id)
+        .await?)
 }
 
 pub(super) struct EntryPayload {
@@ -186,150 +219,151 @@ pub(super) async fn entry_payload(
     })
 }
 
-pub(in crate::workspace) fn publish(
-    db: &Conn,
-    thread: ThreadId,
-    session: &str,
-    output: Output,
-) -> Result<Option<(String, ToolCallStatus)>, Error> {
-    let (entry, patch) = match output {
-        Output::Entry(entry) => (NewEntry::Transcript(*entry), None),
-        Output::ToolPatch(report) => {
-            let report_key = report.key.clone();
-            let report_order = report.order;
-            let previous = row(
-                db,
-                "SELECT id, data, payload_blob, payload_bytes, rowid FROM entries WHERE thread = ?1 AND tool_session = ?2
-                 AND tool_call = ?3 ORDER BY id DESC LIMIT 1",
-                [thread.into(), session.into(), report.id.as_str().into()],
-            )?
-            .map(|row| Ok::<_, Error>((row.i64(4)?, decode_raw_entry(db, row)?)))
-            .transpose()?;
-            if let Some((
-                rowid,
-                Entry {
-                    id,
-                    data: NewEntry::Transcript(mut original),
-                    ..
-                },
-            )) = previous
-                && let Body::Tool(record) = &mut original.body
-            {
-                let updated = report.apply((**record).clone());
-                let patch = Some((updated.id.clone(), updated.status));
-                if updated == **record {
-                    return Ok(patch);
+type ToolPatch = (String, ToolCallStatus);
+
+pub(in crate::workspace) struct Publication {
+    entry: Option<PublicationEntry>,
+    revision: Option<(EntryId, PreparedEntry, Option<String>)>,
+    patch: Option<ToolPatch>,
+}
+
+struct PublicationEntry {
+    id: EntryId,
+    data: NewEntry,
+    prepared: PreparedEntry,
+}
+
+#[derive(Default)]
+pub(in crate::workspace) struct Publisher {
+    tools: HashMap<String, (EntryId, TranscriptEntry)>,
+}
+
+impl Publisher {
+    /// The writer queue serializes the lookup and staging with the later
+    /// transaction. Repeated patches in a batch see earlier staged revisions.
+    pub(in crate::workspace) async fn prepare(
+        &mut self,
+        db: &mut dyn Executor,
+        blobs: &super::super::blobs::BlobStore,
+        thread: Option<ThreadId>,
+        session: &str,
+        output: Output,
+    ) -> Result<Publication, Error> {
+        let mut revision = None;
+        let mut patch = None;
+        let id = EntryId::new();
+        let data = match output {
+            Output::Entry(entry) => NewEntry::Transcript(*entry),
+            Output::ToolPatch(report) => {
+                if let (Some(thread), false) = (thread, self.tools.contains_key(&report.id)) {
+                    let fields = StoredEntry::fields();
+                    if let Some(previous) = thread_entries(thread)
+                        .filter(fields.tool_session().eq(Some(session.to_owned())))
+                        .filter(fields.tool_call().eq(Some(report.id.clone())))
+                        .order_by(fields.id().desc())
+                        .first()
+                        .exec(db)
+                        .await?
+                        && let NewEntry::Transcript(entry) = previous.read_data(blobs).await?
+                        && matches!(entry.body, Body::Tool(_))
+                    {
+                        self.tools
+                            .insert(report.id.clone(), (entry_id(&previous.id)?, entry));
+                    }
                 }
-                let title_changed = updated.title != record.title;
-                **record = updated.clone();
-                let payload = Payload::store(db, &NewEntry::Transcript(original))?;
-                exec(
-                    db,
-                    "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
-                     rev = rev + 1 WHERE id = ?1",
-                    [
-                        id.into(),
-                        payload.data.into(),
-                        payload.blob.into(),
-                        payload.bytes.into(),
-                    ],
-                )?;
-                if title_changed {
-                    exec(
-                        db,
-                        "DELETE FROM search_entries WHERE rowid = ?1",
-                        [rowid.into()],
-                    )?;
-                    index(db, rowid, &updated.title)?;
-                }
-                (
+                if let Some((prior, original)) = self.tools.get_mut(&report.id)
+                    && let Body::Tool(record) = &mut original.body
+                {
+                    let updated = report.apply((**record).clone());
+                    patch = Some((updated.id.clone(), updated.status));
+                    if updated == **record {
+                        return Ok(Publication {
+                            entry: None,
+                            revision: None,
+                            patch,
+                        });
+                    }
+                    let title = (updated.title != record.title).then(|| updated.title.clone());
+                    **record = updated.clone();
+                    let prepared =
+                        PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone()))
+                            .await?;
+                    revision = Some((*prior, prepared, title));
                     NewEntry::ToolUpdate {
-                        entry: id,
+                        entry: *prior,
                         record: Box::new(updated),
-                    },
-                    patch,
-                )
-            } else {
-                let call = ToolCall::new(report.id.clone());
-                let record = report.apply(call);
-                let patch = Some((record.id.clone(), record.status));
-                let entry = TranscriptEntry {
-                    key: report_key,
-                    order: report_order,
-                    body: Body::Tool(Box::new(record)),
-                };
-                (NewEntry::Transcript(entry), patch)
+                    }
+                } else {
+                    let key = report.key.clone();
+                    let order = report.order;
+                    let call = ToolCall::new(report.id.clone());
+                    let record = report.apply(call);
+                    patch = Some((record.id.clone(), record.status));
+                    NewEntry::Transcript(TranscriptEntry {
+                        key,
+                        order,
+                        body: Body::Tool(Box::new(record)),
+                    })
+                }
+            }
+        };
+        if let NewEntry::Transcript(entry) = &data
+            && let Body::Tool(call) = &entry.body
+        {
+            self.tools.insert(call.id.clone(), (id, entry.clone()));
+        }
+        let prepared = PreparedEntry::stage(blobs, &data).await?;
+        Ok(Publication {
+            entry: Some(PublicationEntry { id, data, prepared }),
+            revision,
+            patch,
+        })
+    }
+}
+
+impl Publication {
+    pub(in crate::workspace) async fn publish(
+        &self,
+        db: &mut dyn Executor,
+        thread: ThreadId,
+        session: &str,
+    ) -> Result<Option<ToolPatch>, Error> {
+        if let Some((id, prepared, title)) = &self.revision {
+            let mut row = StoredEntry::filter_by_id(id.as_uuid().as_bytes().to_vec())
+                .first()
+                .exec(db)
+                .await?
+                .ok_or_else(|| Error::corrupt("missing tool entry"))?;
+            let (blob, bytes) = prepared.record_blob(db).await?;
+            let rev = row.rev + 1;
+            row.update()
+                .data(prepared.data.as_str())
+                .payload_blob(blob)
+                .payload_bytes(bytes)
+                .rev(rev)
+                .exec(db)
+                .await?;
+            if let Some(title) = title {
+                SearchEntry::delete_by_seq(db, row.seq).await?;
+                index(db, row.seq, title).await?;
             }
         }
-    };
-    append_indexed(db, thread, &entry, Some(session))?;
-    Ok(patch)
-}
-
-pub(in crate::workspace) fn append(
-    db: &Conn,
-    thread: ThreadId,
-    data: &NewEntry,
-) -> Result<EntryId, Error> {
-    append_indexed(db, thread, data, None)
-}
-
-/// Inserts the entry and records the fields used to find it in the transcript.
-pub(super) fn insert(
-    db: &Conn,
-    thread: ThreadId,
-    data: &NewEntry,
-    session: Option<&str>,
-) -> Result<(EntryId, i64), Error> {
-    let kind = match data {
-        NewEntry::Prompt { .. } => "prompt",
-        NewEntry::Transcript(_) => "transcript",
-        NewEntry::ToolUpdate { .. } => "tool_update",
-        NewEntry::Run(_) => "run",
-        NewEntry::Continued => "continued",
-        NewEntry::Resumed => "resumed",
-        NewEntry::TaskResult { .. } => "task_result",
-    };
-    let tool = match data {
-        NewEntry::Transcript(TranscriptEntry {
-            body: Body::Tool(call),
-            ..
-        }) => Some(call.id.as_str()),
-        _ => None,
-    };
-    let id = EntryId::new();
-    let payload = Payload::store(db, data)?;
-    let rowid = row(
-        db,
-        "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob, payload_bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING rowid",
-        [
-            id.into(),
-            thread.into(),
-            payload.data.into(),
-            kind.into(),
-            session.filter(|_| tool.is_some()).into(),
-            tool.into(),
-            payload.blob.into(),
-            payload.bytes.into(),
-        ],
-    )?
-    .expect("entry INSERT RETURNING yielded one row")
-    .i64(0)?;
-    Ok((id, rowid))
-}
-
-fn append_indexed(
-    db: &Conn,
-    thread: ThreadId,
-    data: &NewEntry,
-    session: Option<&str>,
-) -> Result<EntryId, Error> {
-    let (id, rowid) = insert(db, thread, data, session)?;
-    if let Some(text) = indexed_text(data) {
-        index(db, rowid, text)?;
+        if let Some(entry) = &self.entry {
+            let row = insert(
+                db,
+                thread,
+                entry.id,
+                &entry.data,
+                &entry.prepared,
+                Some(session),
+            )
+            .await?;
+            if let Some(text) = indexed_text(&entry.data) {
+                index(db, row.seq, text).await?;
+            }
+        }
+        Ok(self.patch.clone())
     }
-    Ok(id)
 }
 
 fn indexed_text(data: &NewEntry) -> Option<&str> {
@@ -348,18 +382,13 @@ fn indexed_text(data: &NewEntry) -> Option<&str> {
 
 /// Indexes an entry's text under the entry's rowid, which search joins back
 /// to `entries`.
-fn index(db: &Conn, rowid: i64, text: &str) -> Result<(), Error> {
+async fn index(db: &mut dyn Executor, rowid: i64, text: &str) -> Result<(), Error> {
     if !text.trim().is_empty() {
-        let text = if text.contains(['\0', '\u{1}', '\u{2}']) {
-            text.replace(['\0', '\u{1}', '\u{2}'], " ").into()
-        } else {
-            text.into()
-        };
-        exec(
-            db,
-            "INSERT INTO search_entries (rowid, text) VALUES (?1, ?2)",
-            [rowid.into(), text],
-        )?;
+        SearchEntry::create()
+            .seq(rowid)
+            .text(text.replace(['\0', '\u{1}', '\u{2}'], " "))
+            .exec(db)
+            .await?;
     }
     Ok(())
 }
@@ -723,15 +752,49 @@ pub(in crate::workspace) async fn entries_after(
     Ok((entries, has_more))
 }
 
-fn decode_raw_entry(db: &Conn, mut row: Row) -> Result<Entry, Error> {
-    Ok(Entry {
-        id: row.id(0)?,
-        full: None,
-        data: entry_payload::decode(db, &row.str(1)?, row.opt_str(2)?, row.opt_u64(3)?)?,
-    })
+impl StoredEntry {
+    pub(super) async fn read_data(
+        &self,
+        blobs: &super::super::blobs::BlobStore,
+    ) -> Result<NewEntry, Error> {
+        match (&self.payload_blob, self.payload_bytes) {
+            (Some(blob), Some(bytes)) => {
+                let bytes = u64::try_from(bytes).map_err(Error::corrupt)?;
+                serde_json::from_slice(&blobs.read(blob, bytes).await?).map_err(Error::corrupt)
+            }
+            (None, None) => from_json(&self.data),
+            _ => Err(Error::corrupt("incomplete transcript payload reference")),
+        }
+    }
+
+    pub(super) async fn copy_to(
+        &self,
+        db: &mut dyn Executor,
+        thread: ThreadId,
+        id: EntryId,
+    ) -> Result<(), Error> {
+        Self::create()
+            .id(id.as_uuid().as_bytes().to_vec())
+            .thread(thread.as_uuid().as_bytes().to_vec())
+            .data(self.data.as_str())
+            .rev(0)
+            .kind(self.kind)
+            .tool_call(self.tool_call.clone())
+            .payload_blob(self.payload_blob.clone())
+            .payload_bytes(self.payload_bytes)
+            .exec(db)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn entry_id(&self) -> Result<EntryId, Error> {
+        entry_id(&self.id)
+    }
 }
 
-fn thread_entries(thread: ThreadId) -> toasty::stmt::Query<toasty::stmt::List<StoredEntry>> {
+pub(super) fn thread_entries(
+    thread: ThreadId,
+) -> toasty::stmt::Query<toasty::stmt::List<StoredEntry>> {
     toasty::stmt::Query::<toasty::stmt::List<StoredEntry>>::all().filter(
         StoredEntry::fields()
             .thread()
@@ -743,7 +806,7 @@ fn visible_entries(thread: ThreadId) -> toasty::stmt::Query<toasty::stmt::List<S
     thread_entries(thread).filter(StoredEntry::fields().kind().ne(StoredEntryKind::ToolUpdate))
 }
 
-fn entry_id(id: &[u8]) -> Result<EntryId, Error> {
+pub(super) fn entry_id(id: &[u8]) -> Result<EntryId, Error> {
     uuid::Uuid::from_slice(id)
         .map(EntryId::from_uuid)
         .map_err(Error::corrupt)

@@ -158,7 +158,7 @@ impl Workspace {
                     return Ok(Admitted::Answer(answer));
                 }
                 let watched = updates.is_watched(thread);
-                let request = sql::orm_immediate_tx(&mut db, async |tx| {
+                let request = sql::orm_transaction(&mut db, async |tx| {
                     let request = store::insert_request(tx, thread, run, body).await?;
                     StoredThread::require(tx, thread)
                         .await?
