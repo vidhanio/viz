@@ -5,15 +5,13 @@ use rune::{El, KeyEvent, Tx};
 use rune_kit::Placement;
 use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
-use super::context_strip::{close_picker, strip_pill, worktree_branch_name};
+use super::context_strip::{close_picker, strip_pill};
 use crate::{
     app::Desktop,
-    model::{NewThread, draft_branch_options},
+    model::{NewThread, Picker, draft_branch_options, worktree_label},
     theme::{S6, Theme},
     ui::{self, RowDensity},
-    update::{
-        ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH, Msg, SelectionMsg,
-    },
+    update::{ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, Msg, SelectionMsg},
 };
 
 const BRANCH_POPOVER_WIDTH: f32 = 280.0;
@@ -31,7 +29,7 @@ pub(super) fn selector(
     const TRIGGER: &str = "draft-branch-trigger";
     let m = &s.model;
     let sending = m.launch_sending();
-    let open = m.composer.open_picker.as_deref() == Some(DRAFT_BRANCH_PICKER) && !sending;
+    let open = m.composer.open_picker == Some(Picker::DraftBranch) && !sending;
     let checkouts = m.checkouts(&project.path);
     let is_new_worktree =
         draft.is_some_and(|d| matches!(d.worktree, Some(WorktreeTarget::New { .. })));
@@ -39,7 +37,7 @@ pub(super) fn selector(
     let current_ref = match draft.and_then(|d| d.worktree.as_ref()) {
         Some(WorktreeTarget::New { base, .. }) => base.as_deref().or(project.branch.as_deref()),
         Some(WorktreeTarget::Existing { path }) => {
-            let name = worktree_branch_name(checkouts, path);
+            let name = worktree_label(checkouts, path);
             return strip_pill(
                 TRIGGER,
                 &format!("Branch: {name}"),

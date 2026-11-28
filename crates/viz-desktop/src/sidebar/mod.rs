@@ -31,7 +31,7 @@ use crate::{
 /// Builds the unified triage workspace sidebar and mounts its overlays into
 /// `layer`.
 pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>) -> El {
-    let now = crate::model::time::now_ms();
+    let now = s.model.clock_ms();
     let outline = SidebarOutline::with_draft(&s.model, now, &s.widgets.draft.text);
 
     let titlebar = titlebar_wordmark(titlebar_inset, t);
@@ -63,13 +63,12 @@ pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>)
 /// context menus independently of whether the sidebar is visible.
 pub fn overlays(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     if let Some(context) = &s.model.sidebar.menu
-        && let Some(raw_id) = context.key.strip_prefix("header-thread-")
-        && let Ok(id) = raw_id.parse()
+        && let crate::model::ContextMenuTarget::HeaderThread(id) = context.target
         && let Some(thread) = s.model.summary(id)
     {
-        let now = crate::model::time::now_ms();
+        let now = s.model.clock_ms();
         let shelf = crate::model::sidebar::effective_shelf(thread, now);
-        menu::thread_context_menu(s, thread, &context.key, shelf, now, t, layer);
+        menu::thread_context_menu(s, thread, context.target, shelf, now, t, layer);
     }
     actions::dialog(s, t, layer);
 }

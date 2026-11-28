@@ -70,7 +70,7 @@ fn workspace(s: &Desktop, density: Density, t: &Theme) -> Option<El> {
     }
     let state = s.model.thread_state()?;
     let path = state.cwd.clone();
-    let environment = s.model.connection.environment.as_deref().unwrap_or("local");
+    let environment = s.model.active_env_key();
     let (title, detail) = if density == Density::Full {
         (environment, Some(path.as_str()))
     } else {
@@ -355,9 +355,7 @@ impl SubagentRow<'_> {
                                     .max_lines(3)
                             }))
                     },
-                    |child| {
-                        crate::sidebar::thread_preview(s, child, crate::model::time::now_ms(), t)
-                    },
+                    |child| crate::sidebar::thread_preview(s, child, s.model.clock_ms(), t),
                 )
             },
             t,

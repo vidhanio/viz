@@ -174,7 +174,7 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     let mut actions = Vec::new();
     if active.len() == 1 {
         if let Some(child) = first.thread {
-            let env = (first.environment != "local").then(|| first.environment.clone());
+            let env = (!m.is_local_env(&first.environment)).then(|| first.environment.clone());
             actions.push(inline_action(
                 "open-delegated-task",
                 "Open",
@@ -249,11 +249,7 @@ fn sync_line(s: &Desktop, t: &Theme) -> Option<El> {
 
 fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El> {
     let m = &s.model;
-    let now = if m.disclosure.tool_clock > 0 {
-        m.disclosure.tool_clock
-    } else {
-        time::now_ms()
-    };
+    let now = m.clock_ms();
     let thread = summary.id;
     let disabled = !m.connected();
 

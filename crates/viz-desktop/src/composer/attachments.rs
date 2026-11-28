@@ -3,7 +3,7 @@
 //! non-media file rows).
 
 use rune::{El, SurfaceFit, col, el, icon, row, text};
-use rune_kit::{IconButtonVariant, Preview};
+use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
@@ -96,7 +96,7 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
                     .a11y_hidden()
             },
         );
-    let mut tile = el()
+    let tile = el()
         .key(format!("attachment-media-{}", attachment.id))
         .role("button")
         .label(format!("Preview {}", attachment.name))
@@ -116,10 +116,6 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         })
         .child(preview);
 
-    if let Some(message) = decode_error {
-        tile = tile.child(retry_thumbnail(index, &message, t));
-    }
-
     let close = row()
         .key("media-close")
         .role("button")
@@ -129,7 +125,7 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         .size(MEDIA_CLOSE, MEDIA_CLOSE)
         .center()
         .radius(RADIUS_PILL)
-        .fill(t.canvas.alpha(0.85))
+        .fill(t.surface_raised)
         .border(HAIRLINE, t.border_overlay)
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
@@ -140,7 +136,11 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         .child(icon(&ui::CLOSE, 11.0).color(t.text_strong).a11y_hidden());
 
     let insert = insert_reference(index, &attachment.name, t).pin(Some(S4), None, None, Some(S4));
-    tile.child(insert).child(close)
+    let mut tile = tile.child(insert).child(close);
+    if let Some(message) = decode_error {
+        tile = tile.child(retry_thumbnail(index, &message, t));
+    }
+    tile
 }
 
 fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
@@ -157,7 +157,7 @@ fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
 
 fn file_row(_s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
     let bytes = attachment.bytes.len();
-    let size_label = (bytes > 0).then(|| compact_bytes(bytes));
+    let size_label = (bytes > 0).then(|| compact_bytes(bytes as u64));
     let glyph = rune_kit::file_icon(&attachment.name);
 
     let mut item = row()
@@ -242,23 +242,20 @@ pub fn lightbox(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
             },
         );
     let window = [s.model.panels.window_width, s.model.panels.window_height];
-    layer.push(
-        el().key("lightbox-scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(t.scrim)
-            .transition(motion::scrim()),
-    );
-    let preview = Preview::new(
-        |s: &mut Desktop| &mut s.widgets.image_zoom,
+    ui::image_lightbox(
+        "lightbox-scrim",
+        window,
         natural,
         picture,
-    )
-    .icons(&ui::MINUS, &ui::PLUS)
-    .on_close(|s: &mut Desktop, tx| {
-        s.dispatch(Msg::Composer(ComposerMsg::OpenLightbox(None)), tx);
-    })
-    .build(&s.widgets.image_zoom, &t.overlay, window, reduced);
-    layer.push(preview);
+        &s.widgets.image_zoom,
+        |s: &mut Desktop, tx| {
+            s.dispatch(Msg::Composer(ComposerMsg::OpenLightbox(None)), tx);
+        },
+        None,
+        reduced,
+        t,
+        layer,
+    );
 }
 
 #[expect(
@@ -274,18 +271,20 @@ fn image_decode_error(s: &Desktop, index: usize) -> Option<String> {
     Some(error.to_string())
 }
 
-/// A retry badge over a thumbnail whose decoder reported an error.
+/// A retry badge over a thumbnail whose decoder reported an error, pinned at
+/// bottom-right so it never overlaps the bottom-left insert button or top-right
+/// close badge.
 fn retry_thumbnail(index: usize, message: &str, t: &Theme) -> El {
     row()
         .key("retry")
         .role("button")
         .label("Retry attachment")
         .help(format!("Retry ({message})"))
-        .pin(Some(S4), None, None, Some(S4))
+        .pin(None, None, Some(S4), Some(S4))
         .size(MEDIA_CLOSE, MEDIA_CLOSE)
         .center()
         .radius(RADIUS_PILL)
-        .fill(t.canvas.alpha(0.85))
+        .fill(t.surface_raised)
         .border(HAIRLINE, t.danger)
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)

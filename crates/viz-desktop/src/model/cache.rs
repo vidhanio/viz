@@ -49,6 +49,19 @@ pub struct HistoryWindow {
     pub at_bottom: Option<bool>,
 }
 
+/// Maximum cached checkout entries kept per environment.
+pub(super) const MAX_CHECKOUT_CACHE: usize = 32;
+/// Maximum threads retaining per-thread disclosure overrides.
+pub(super) const MAX_FOLD_THREADS: usize = 64;
+/// Maximum disclosure override keys stored for one thread.
+pub(super) const MAX_FOLDS_PER_THREAD: usize = 256;
+/// Maximum threads retaining local prompt recall history.
+pub(super) const MAX_HISTORY_THREADS: usize = 64;
+/// Maximum sent prompts retained per thread.
+pub(super) const MAX_HISTORY_PER_THREAD: usize = 50;
+/// Maximum queued-input recovery drafts retained per environment.
+pub(super) const MAX_QUEUED_DRAFTS: usize = 32;
+
 /// Consolidated server-synchronized and client-local state for one environment.
 #[derive(Debug, Clone, Default)]
 pub struct EnvState {
@@ -209,6 +222,9 @@ impl EnvState {
     pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
         let removed = self.threads.remove(&id)?;
         self.thread_order.retain(|known| *known != id);
+        self.folds.remove(&id);
+        self.prompt_history.remove(&id);
+        self.drafts.remove(&id);
         if self
             .open_thread
             .as_ref()
@@ -217,6 +233,49 @@ impl EnvState {
             self.open_thread = None;
         }
         Some(removed)
+    }
+
+    /// Inserts a checkout slot for `project` while keeping [`Self::checkouts`]
+    /// bounded to [`MAX_CHECKOUT_CACHE`].
+    pub fn insert_checkout(&mut self, project: String, slot: AsyncSlot<Checkouts>) {
+        if !self.checkouts.contains_key(&project) {
+            while self.checkouts.len() >= MAX_CHECKOUT_CACHE {
+                self.checkouts.pop_first();
+            }
+        }
+        self.checkouts.insert(project, slot);
+    }
+
+    /// Inserts a queued-edit recovery draft while keeping
+    /// [`Self::queued_drafts`] bounded to [`MAX_QUEUED_DRAFTS`].
+    pub fn insert_queued_draft(&mut self, run: viz_client::protocol::RunId, draft: DraftData) {
+        if self.queued_drafts.contains_key(&run) {
+            return;
+        }
+        if self.queued_drafts.len() >= MAX_QUEUED_DRAFTS
+            && let Some(&evict) = self.queued_drafts.keys().next()
+        {
+            self.queued_drafts.remove(&evict);
+        }
+        self.queued_drafts.insert(run, draft);
+    }
+
+    /// Appends `prompt` to `thread`'s recall history while enforcing per-thread
+    /// and total-thread bounds.
+    pub fn push_prompt_history(&mut self, thread: ThreadId, prompt: viz_client::protocol::Prompt) {
+        if !self.prompt_history.contains_key(&thread) {
+            while self.prompt_history.len() >= MAX_HISTORY_THREADS {
+                self.prompt_history.pop_first();
+            }
+        }
+        let history = self.prompt_history.entry(thread).or_default();
+        if history.last() != Some(&prompt) {
+            history.push(prompt);
+            if history.len() > MAX_HISTORY_PER_THREAD {
+                let excess = history.len() - MAX_HISTORY_PER_THREAD;
+                history.drain(..excess);
+            }
+        }
     }
 
     /// Inserts or updates a single delegated task (newest first on insert).

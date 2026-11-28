@@ -11,10 +11,9 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    checkout,
     model::{
-        ContextMenu, ContextSubmenu, DraftAttachment, NewThread, PaletteSearch, ProjectFilter,
-        SidebarEdit, Status, Transcript,
+        ContextMenu, ContextMenuTarget, ContextSubmenu, DraftAttachment, NewThread, PaletteSearch,
+        Picker, ProjectFilter, SidebarEdit, Status, Transcript,
     },
 };
 
@@ -69,7 +68,7 @@ pub(super) fn new_agent(s: &mut Desktop) {
 pub(super) fn context_menu(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
-        format!("thread-{}", ThreadId::from_u128(9)),
+        ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
         120.0,
         280.0,
         Some(ContextSubmenu::MoveToProject),
@@ -82,7 +81,7 @@ pub(super) fn context_menu(s: &mut Desktop) {
 pub(super) fn context_menu_edge(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
-        format!("thread-{}", ThreadId::from_u128(9)),
+        ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
         s.model.panels.window_width - 12.0,
         s.model.panels.window_height - 12.0,
         Some(ContextSubmenu::Snooze),
@@ -205,7 +204,7 @@ pub(super) fn draft_worktree(s: &mut Desktop) {
             branch: None,
         });
     }
-    s.model.composer.open_picker = Some(checkout::DRAFT_CHECKOUT.into());
+    s.model.composer.open_picker = Some(Picker::DraftCheckout);
     s.sync_widgets_from_model();
 }
 
@@ -216,7 +215,7 @@ pub(super) fn move_thread(s: &mut Desktop) {
     let open = s.model.cache_mut().open_thread_mut(ThreadId::from_u128(10));
     open.transcript = transcript(&[]);
     open.loading = false;
-    s.model.composer.open_picker = Some(checkout::THREAD_CHECKOUT.into());
+    s.model.composer.open_picker = Some(Picker::ThreadCheckout);
     s.sync_widgets_from_model();
 }
 
@@ -261,17 +260,17 @@ pub(super) fn delete(s: &mut Desktop) {
 pub(super) fn overflow(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     if let Some(thread) = s.model.cache_mut().summary_mut(THREAD) {
-        thread.title = "Which Rust edition does /home/vidhanio/Projects/viz/Cargo.toml use, and \
+        thread.title = "Which Rust edition does /work/workbench/Cargo.toml use, and \
                       does every crate in the workspace inherit it?"
             .into();
     }
     s.model.sidebar.edit = Some(SidebarEdit::DeleteThread(THREAD));
     s.sync_widgets_from_model();
     s.preview_toast(
-        "Couldn’t open /home/vidhanio/Projects/viz/crates/viz-desktop/src/sidebar/actions.rs \
+        "Couldn’t open /work/workbench/crates/viz-desktop/src/sidebar/actions.rs \
          for writing",
         "error: failed to write \
-         /home/vidhanio/Projects/viz/target/preview/export-markdown-notes-4f1c2a/crates/\
+         /work/workbench/target/preview/export-markdown-notes-4f1c2a/crates/\
          viz-desktop/src/ui/mod.rs: Permission denied (os error 13)\nhint: check the \
          directory’s owner\nhint: or remove it and start the thread again\nnote: the server \
          kept the previous version on disk",

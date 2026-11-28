@@ -183,10 +183,34 @@ pub struct TimelineState {
     pub file_preview: Option<FilePreview>,
 }
 
+/// Maximum code-block wrap keys retained per viewport.
+const MAX_WRAPPED_CODE: usize = 256;
+/// Maximum dismissed inline error keys retained per viewport.
+const MAX_DISMISSED_ERRORS: usize = 128;
+
 impl TimelineState {
     /// Increments [`Self::fold_rev`] after a disclosure or visibility change.
     pub const fn bump_fold_rev(&mut self) {
         self.fold_rev = self.fold_rev.wrapping_add(1);
+    }
+
+    /// Toggles word-wrap on `key` while keeping [`Self::wrapped_code`] bounded.
+    pub fn toggle_wrapped_code(&mut self, key: String) {
+        if !self.wrapped_code.remove(&key) {
+            if self.wrapped_code.len() >= MAX_WRAPPED_CODE {
+                self.wrapped_code.clear();
+            }
+            self.wrapped_code.insert(key);
+        }
+    }
+
+    /// Records a dismissed inline error banner while keeping
+    /// [`Self::dismissed_errors`] bounded.
+    pub fn dismiss_error(&mut self, key: String) {
+        if self.dismissed_errors.len() >= MAX_DISMISSED_ERRORS {
+            self.dismissed_errors.clear();
+        }
+        self.dismissed_errors.insert(key);
     }
 
     /// Clears transient per-viewport state when switching threads while keeping
@@ -196,6 +220,8 @@ impl TimelineState {
         self.unseen_activity = false;
         self.open_plan_menu = None;
         self.copied_key = None;
+        self.wrapped_code.clear();
+        self.dismissed_errors.clear();
         self.entry_actions.clear();
     }
 }

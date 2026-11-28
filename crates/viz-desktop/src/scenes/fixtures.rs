@@ -16,6 +16,7 @@ use crate::model::{AsyncSlot, Checkouts, Model, PaneSwitch, Status, Transcript};
 
 /// Populates the baseline connected workspace model.
 pub(super) fn seed_workspace(m: &mut Model) {
+    m.disclosure.tool_clock = now_ms();
     m.connection.status = Status::Connected {
         version: "preview".into(),
     };

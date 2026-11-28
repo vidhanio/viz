@@ -301,28 +301,8 @@ pub(super) fn colors(project: &str, glyph: &str) -> Vec<OptionRow> {
     .collect()
 }
 
-pub fn mark(project: &Project, size: f32, t: &Theme) -> El {
-    match &project.settings.icon {
-        ProjectIcon::Emoji { emoji } => row()
-            .size(size, size)
-            .center()
-            .child(text(emoji).font(t.ui)),
-        ProjectIcon::Lucide { name, color } => ui::project_icon(
-            &project.name,
-            GLYPHS
-                .iter()
-                .find(|(id, _)| id == name)
-                .map(|(_, glyph)| *glyph),
-            size,
-            color.parse().ok(),
-            t,
-        ),
-        ProjectIcon::Automatic => ui::project_monogram(&project.name, size, None, t),
-    }
-}
-
 pub(super) fn preview(project: &Project, t: &Theme) -> El {
-    let icon = mark(project, S24, t);
+    let icon = ui::project_mark(Some(project), S24, t);
     row()
         .center_y()
         .gap(S8)

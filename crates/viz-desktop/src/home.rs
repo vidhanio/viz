@@ -28,7 +28,7 @@ use crate::{
         S10, S16, S20, S24, Size, Theme,
     },
     ui,
-    update::{ComposerMsg, HOME_PROJECT_PICKER, Msg, SelectionMsg, SidebarMsg},
+    update::{ComposerMsg, Msg, SelectionMsg, SidebarMsg},
 };
 
 /// Element key for the hero project selector trigger.
@@ -419,5 +419,5 @@ fn hover_underline(always_visible: bool, open_color: Color, hover_color: Color) 
 
 fn is_project_picker_open(s: &Desktop) -> bool {
     let sending = s.model.launch_sending();
-    s.model.composer.open_picker.as_deref() == Some(HOME_PROJECT_PICKER) && !sending
+    s.model.composer.open_picker == Some(crate::model::Picker::HomeProject) && !sending
 }

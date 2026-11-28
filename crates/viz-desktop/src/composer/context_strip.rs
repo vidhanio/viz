@@ -1,8 +1,6 @@
 //! Home screen bottom Context Strip: environment selector, Git worktree mode
 //! selector, branch / base-ref selector, and right Access Mode trigger.
 
-use std::path::Path;
-
 use rune::{Color, El, Icon, icon, row, text};
 use rune_kit::{Menu, MenuItem, Placement};
 use viz_client::protocol::{EnvironmentStatus, Project, WorktreeTarget};
@@ -10,12 +8,11 @@ use viz_client::protocol::{EnvironmentStatus, Project, WorktreeTarget};
 use super::branch_picker;
 use crate::{
     app::Desktop,
-    checkout::DRAFT_CHECKOUT,
-    model::{Checkouts, NewThread},
+    model::{Checkouts, NewThread, Picker, worktree_label},
     motion,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SM, S4, S6, S8, S24, S28, Theme},
-    ui::{self},
-    update::{ComposerMsg, HOME_ENV_PICKER, Msg, SelectionMsg},
+    ui,
+    update::{ComposerMsg, Msg, SelectionMsg},
 };
 
 const ENV_POPOVER_WIDTH: f32 = 224.0;
@@ -58,13 +55,12 @@ pub fn home_strip(s: &Desktop, compact_width: f32, t: &Theme, layer: &mut Vec<El
 }
 
 fn should_show_env(s: &Desktop) -> bool {
-    let envs = &s.model.connection.environments;
-    envs.len() >= 2
-        || s.model
-            .connection
+    let m = &s.model;
+    m.connection.environments.len() >= 2
+        || m.connection
             .environment
             .as_deref()
-            .is_some_and(|env| env != "local")
+            .is_some_and(|env| !m.is_local_env(env))
 }
 
 /// Shared low-chroma context-strip pill trigger (`24px` height, `12px` icon,
@@ -144,18 +140,11 @@ pub(super) fn strip_pill(
 fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> El {
     const TRIGGER: &str = "home-env-trigger";
     let m = &s.model;
-    let open = m.composer.open_picker.as_deref() == Some(HOME_ENV_PICKER);
-    let current = m.connection.environment.as_deref().unwrap_or("local");
-    let display = if current == "local" {
-        "This device"
-    } else {
-        current
-    };
-    let glyph = if current == "local" {
-        &ui::LAPTOP
-    } else {
-        &ui::SERVER
-    };
+    let open = m.composer.open_picker == Some(Picker::HomeEnv);
+    let current = m.active_env_key();
+    let is_local = m.is_local_env(current);
+    let display = if is_local { "This device" } else { current };
+    let glyph = if is_local { &ui::LAPTOP } else { &ui::SERVER };
     let trigger = strip_pill(
         TRIGGER,
         &format!("Environment: {display}"),
@@ -167,13 +156,11 @@ fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> E
         t,
     )
     .on_press(|s: &mut Desktop| {
-        s.dispatch_local(Msg::Composer(ComposerMsg::TogglePicker(
-            HOME_ENV_PICKER.to_owned(),
-        )));
+        s.dispatch_local(Msg::Composer(ComposerMsg::TogglePicker(Picker::HomeEnv)));
     });
     let items = m.connection.environments.iter().map(|env| {
         let offline = env.status == EnvironmentStatus::Unreachable;
-        let name = if env.id == "local" {
+        let name = if env.status == EnvironmentStatus::Local {
             "This device"
         } else {
             env.id.as_str()
@@ -223,14 +210,14 @@ fn worktree_mode_selector(
     const TRIGGER: &str = "draft-checkout-trigger";
     let m = &s.model;
     let sending = m.launch_sending();
-    let open = m.composer.open_picker.as_deref() == Some(DRAFT_CHECKOUT) && !sending;
+    let open = m.composer.open_picker == Some(Picker::DraftCheckout) && !sending;
     let checkouts = m.checkouts(&project.path);
     let current = draft.and_then(|d| d.worktree.as_ref());
     let (label, glyph) = match current {
         None | Some(WorktreeTarget::Local) => ("Current checkout".to_owned(), &ui::FOLDER),
         Some(WorktreeTarget::New { .. }) => ("New worktree".to_owned(), &ui::GIT_BRANCH),
         Some(WorktreeTarget::Existing { path }) => {
-            let branch = worktree_branch_name(checkouts, path);
+            let branch = worktree_label(checkouts, path);
             (format!("Current worktree ({branch})"), &ui::GIT_BRANCH)
         }
     };
@@ -248,7 +235,7 @@ fn worktree_mode_selector(
     .on_press_tx(move |s: &mut Desktop, tx| {
         s.dispatch(
             Msg::Composer(ComposerMsg::ToggleCheckoutPicker {
-                key: DRAFT_CHECKOUT.to_owned(),
+                picker: Picker::DraftCheckout,
                 project: path.clone(),
             }),
             tx,
@@ -294,7 +281,7 @@ fn mode_items(
     ];
     if let Some(checkouts) = checkouts {
         for worktree in checkouts.worktrees.iter().filter(|w| !w.main) {
-            let name = worktree_branch_name(Some(checkouts), &worktree.path);
+            let name = worktree_label(Some(checkouts), &worktree.path);
             let active = matches!(
                 current,
                 Some(WorktreeTarget::Existing { path }) if path == &worktree.path
@@ -329,21 +316,6 @@ fn mode_item(
                 Msg::Selection(SelectionMsg::ChooseDraftWorktree(target.clone())),
                 tx,
             );
-        })
-}
-
-/// Resolves the branch label for a worktree path from cached checkouts or the
-/// folder basename.
-pub(super) fn worktree_branch_name(checkouts: Option<&Checkouts>, path: &str) -> String {
-    checkouts
-        .and_then(|c| c.worktrees.iter().find(|w| w.path == path))
-        .and_then(|w| w.branch.clone())
-        .unwrap_or_else(|| {
-            Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path)
-                .to_owned()
         })
 }
 

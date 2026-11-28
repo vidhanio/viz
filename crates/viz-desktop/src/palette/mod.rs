@@ -5,13 +5,12 @@
 mod page;
 
 use rune::{El, Icon, KeyEvent, ScrollSpec, Span, Tx, col, icon, rich, row, text};
-use rune_kit::{Keybind, TextInput};
+use rune_kit::TextInput;
 
 use crate::{
     app::Desktop,
     model::{PaletteChoice, PaletteCommand, PaletteRow, PaletteSearch, palette_rows, thread_title},
-    projects,
-    theme::{DIALOG_INSET, ICON, PALETTE_WIDTH, S4, S8, S16, S32, Size, Theme},
+    theme::{ICON, PALETTE_WIDTH, S8, S16, S32, Size, Theme},
     ui,
     update::{Msg, NavKey, PaletteMsg},
 };
@@ -84,7 +83,7 @@ fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> E
         PaletteRow::Message(hit) => (&ui::SEARCH, m.title(hit.thread)),
     };
     let mark = match result {
-        PaletteRow::Project(_, project) => projects::mark(project, ICON, t),
+        PaletteRow::Project(_, project) => ui::project_mark(Some(project), ICON, t),
         _ => icon(glyph, ICON)
             .color(if active { t.accent_text } else { t.muted })
             .group_color(if active { t.accent_text } else { t.text }),
@@ -147,30 +146,16 @@ fn search_note(s: &Desktop, any_choices: bool, t: &Theme) -> Option<El> {
 }
 
 fn footer(t: &Theme) -> El {
-    key_hints(
+    ui::hint_bar(
         [
             (&["↑", "↓"][..], "Navigate"),
             (&["↵"][..], "Open"),
             (&["Esc"][..], "Close"),
         ],
+        None,
+        false,
         t,
     )
-}
-
-fn key_hints<'a>(hints: impl IntoIterator<Item = (&'a [&'a str], &'a str)>, t: &Theme) -> El {
-    row()
-        .w_full()
-        .h(Size::Large.height())
-        .px(DIALOG_INSET)
-        .gap(S16)
-        .center_y()
-        .children(hints.into_iter().map(|(keys, name)| {
-            row()
-                .gap(S4)
-                .center_y()
-                .child(Keybind::new(keys).build(&t.overlay))
-                .child(text(name).font(t.small).color(t.faint))
-        }))
 }
 
 /// Mounts the searchable field and its result list in the shell overlay layer.

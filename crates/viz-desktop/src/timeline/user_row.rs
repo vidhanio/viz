@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, fmt::Write as _, path::Path};
 
-use rune::{Color, El, Image, TextStyle, Tx, col, icon, row, text};
+use rune::{El, Image, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle};
 use viz_client::protocol::{PromptRef, ThreadId, VizUri};
 
@@ -301,24 +301,17 @@ fn user_markdown_style(t: &Theme) -> MarkdownStyle {
     } else {
         t.border_control
     };
-    t.markdown()
+    let style = t
+        .markdown()
+        .body_font(t.body)
+        .text(t.text)
         .inline_code_bg(code_bg)
         .inline_code_pad(4.0)
         .code_block(code_bg, code_border)
         .code_block_padding(S12, 8.0)
         .code_margin(6.0, 8.0)
-        .text_width(2.0_f32.mul_add(-CARD_INSET, BUBBLE_MAX_W))
-        .table_outline(None)
-        .table_header_fill(Color::TRANSPARENT)
-        .table_header_text(t.text_strong)
-        .table_header_weight(600.0)
-        .table_rules(t.hairline)
-        .table_flush_left(true)
-        .table_font(table_font)
-        .table_cell_padding(10.0, 6.0)
-        .table_header_pad(10.0, 6.0)
-        .table_margin(6.0, 8.0)
-        .table_scroll_bar(t.faint.alpha(0.35), t.muted.alpha(0.55))
+        .text_width(2.0_f32.mul_add(-CARD_INSET, BUBBLE_MAX_W));
+    timeline_md::with_table_style(style, table_font, (10.0, 6.0), (6.0, 8.0), false, t)
 }
 
 /// Resolves canonical prompt anchors to timeline links and images.

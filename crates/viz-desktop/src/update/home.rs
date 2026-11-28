@@ -4,7 +4,7 @@
 use super::{NavKey, selection::focus_draft};
 use crate::{
     effects::{EditSync, EditTarget, Effect, ProjectChange, ServerEffect},
-    model::{Model, draft_branch_options, home_project_options, step_index},
+    model::{Model, Picker, draft_branch_options, home_project_options, step_index},
 };
 
 /// Element key of the Home hero Project Picker search input.
@@ -15,19 +15,13 @@ pub const DRAFT_BRANCH_SEARCH: &str = "draft-branch-search";
 pub const HOME_PROJECT_LIST: &str = "home-project-list";
 /// Scroll list key of the Home context strip branch picker combobox.
 pub const DRAFT_BRANCH_LIST: &str = "draft-branch-list";
-/// `open_picker` key for the Home hero Project Picker.
-pub const HOME_PROJECT_PICKER: &str = "draft-project";
-/// `open_picker` key for the Home context strip branch/base-ref picker.
-pub const DRAFT_BRANCH_PICKER: &str = "draft-branch";
-/// `open_picker` key for the Home environment selector popover.
-pub const HOME_ENV_PICKER: &str = "home-env";
 
 pub(super) fn toggle_home_project_picker(model: &mut Model, effects: &mut Vec<Effect>) {
     let blocked = model.launch_sending();
-    if model.composer.open_picker.as_deref() == Some(HOME_PROJECT_PICKER) || blocked {
+    if model.composer.open_picker == Some(Picker::HomeProject) || blocked {
         close_home_project_picker(model, effects);
     } else {
-        model.composer.open_picker = Some(HOME_PROJECT_PICKER.to_owned());
+        model.composer.open_picker = Some(Picker::HomeProject);
         model.composer.home_project.query.clear();
         model.composer.home_project.highlighted = 0;
         effects.push(Effect::SyncEdit(EditSync::Clear(
@@ -42,7 +36,7 @@ pub(super) fn toggle_home_project_picker(model: &mut Model, effects: &mut Vec<Ef
 }
 
 pub(super) fn close_home_project_picker(model: &mut Model, effects: &mut Vec<Effect>) {
-    if model.composer.open_picker.as_deref() == Some(HOME_PROJECT_PICKER) {
+    if model.composer.open_picker == Some(Picker::HomeProject) {
         model.composer.open_picker = None;
     }
     model.composer.home_project.query.clear();
@@ -114,7 +108,7 @@ pub(super) fn toggle_draft_branch_picker(
     effects: &mut Vec<Effect>,
 ) {
     let blocked = model.launch_sending();
-    if model.composer.open_picker.as_deref() == Some(DRAFT_BRANCH_PICKER) || blocked {
+    if model.composer.open_picker == Some(Picker::DraftBranch) || blocked {
         model.composer.open_picker = None;
         model.composer.draft_branch.query.clear();
         model.composer.draft_branch.highlighted = 0;
@@ -122,7 +116,7 @@ pub(super) fn toggle_draft_branch_picker(
             EditTarget::DraftBranchQuery,
         )));
     } else {
-        model.composer.open_picker = Some(DRAFT_BRANCH_PICKER.to_owned());
+        model.composer.open_picker = Some(Picker::DraftBranch);
         model.composer.draft_branch.query.clear();
         model.composer.draft_branch.highlighted = 0;
         effects.push(Effect::SyncEdit(EditSync::Clear(

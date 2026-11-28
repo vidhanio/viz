@@ -14,7 +14,7 @@ use viz_client::protocol::{AccessKind, AccessMode};
 use super::send;
 use crate::{
     app::Desktop,
-    model::{ACCESS_PICKER, access_summary, access_view},
+    model::{Picker, access_summary, access_view},
     theme::{
         HAIRLINE, ICON, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S10, S12, S32, Theme,
     },
@@ -96,7 +96,7 @@ pub(super) fn footer_trigger(s: &Desktop, t: &Theme) -> Option<El> {
 /// that mounts its popover into `layer` while open.
 pub fn access_trigger(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let view = access_view(&s.model)?;
-    let open = s.model.composer.open_picker.as_deref() == Some(ACCESS_PICKER);
+    let open = s.model.composer.open_picker == Some(Picker::Access);
     if open {
         layer.extend(popover(s, STRIP_TRIGGER, t));
     }

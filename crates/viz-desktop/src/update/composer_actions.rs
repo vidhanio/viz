@@ -154,13 +154,9 @@ fn record_prompt_history(
     thread: viz_client::protocol::ThreadId,
     prompt: &viz_client::protocol::Prompt,
 ) {
-    let list = model.cache_mut().prompt_history.entry(thread).or_default();
-    if list.last() != Some(prompt) {
-        list.push(prompt.clone());
-        if list.len() > 50 {
-            list.remove(0);
-        }
-    }
+    model
+        .cache_mut()
+        .push_prompt_history(thread, prompt.clone());
 }
 
 pub(super) fn poll_completion(
@@ -557,6 +553,6 @@ pub(super) fn cancel_edit_queued(model: &mut Model, effects: &mut Vec<Effect>) {
 pub(super) fn leave_queued(model: &mut Model) {
     if let Some(edit) = model.composer.editing_queued.take() {
         let queued = mem::replace(&mut model.composer.draft, edit.ordinary);
-        model.cache_mut().queued_drafts.insert(edit.run, queued);
+        model.cache_mut().insert_queued_draft(edit.run, queued);
     }
 }

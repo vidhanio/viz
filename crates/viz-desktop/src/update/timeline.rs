@@ -170,9 +170,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             }
         }
         TimelineMsg::ToggleCodeWrap(key) => {
-            if !model.timeline.wrapped_code.remove(&key) {
-                model.timeline.wrapped_code.insert(key);
-            }
+            model.timeline.toggle_wrapped_code(key);
         }
         TimelineMsg::TogglePlanMenu(key) => {
             if model.timeline.open_plan_menu.as_deref() == Some(key.as_str()) {
@@ -377,7 +375,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             effects.push(Effect::ClearPreviewImage);
         }
         TimelineMsg::DismissError(key) => {
-            model.timeline.dismissed_errors.insert(key);
+            model.timeline.dismiss_error(key);
             model.timeline.bump_fold_rev();
         }
         TimelineMsg::Resume => {
@@ -438,12 +436,14 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
                     effects.push(Effect::Toast {
                         title: "Delegated task has no thread yet".into(),
                         detail: Some(task.short()),
+                        tone: crate::ui::Tone::Neutral,
                     });
                 }
                 None => {
                     effects.push(Effect::Toast {
                         title: "Delegated task not found".into(),
                         detail: Some(task.short()),
+                        tone: crate::ui::Tone::Warning,
                     });
                 }
             }
@@ -456,6 +456,7 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
                 effects.push(Effect::Toast {
                     title: "Open a thread to jump to this entry".into(),
                     detail: Some(entry.short()),
+                    tone: crate::ui::Tone::Neutral,
                 });
             }
         }
@@ -478,6 +479,7 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
                 effects.push(Effect::Toast {
                     title: "Project not found in this environment".into(),
                     detail: Some(project.short()),
+                    tone: crate::ui::Tone::Warning,
                 });
             }
         }
@@ -507,18 +509,21 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
             effects.push(Effect::Toast {
                 title: "Model reference".into(),
                 detail: Some(detail),
+                tone: crate::ui::Tone::Neutral,
             });
         }
         VizUri::Run { run } => {
             effects.push(Effect::Toast {
                 title: "Run reference".into(),
                 detail: Some(run.short()),
+                tone: crate::ui::Tone::Neutral,
             });
         }
         VizUri::Request { request } => {
             effects.push(Effect::Toast {
                 title: "Request reference".into(),
                 detail: Some(request.short()),
+                tone: crate::ui::Tone::Neutral,
             });
         }
     }
@@ -626,6 +631,7 @@ pub(super) fn apply_entry_loaded(
                 effects.push(Effect::Toast {
                     title: "Couldn’t load full entry".into(),
                     detail: Some(error),
+                    tone: crate::ui::Tone::Danger,
                 });
             }
         }

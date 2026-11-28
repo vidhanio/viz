@@ -219,25 +219,15 @@ fn assistant_markdown_style(t: &Theme) -> MarkdownStyle {
         line_height: 20.0,
         ..t.body
     };
-    t.markdown()
+    let style = t
+        .markdown()
         .inline_code_bg(t.chip_fill)
         .inline_code_pad(4.0)
         .code_block(Color::TRANSPARENT, Color::TRANSPARENT)
         .code_block_padding(S12, 10.0)
         .code_margin(10.0, 12.0)
-        .text_width(2.0_f32.mul_add(-CHAT_LANE_PADDING_X, CHAT_CONTENT_MAX_WIDTH))
-        .table_outline(None)
-        .table_header_fill(Color::TRANSPARENT)
-        .table_header_text(t.text_strong)
-        .table_header_weight(600.0)
-        .table_rules(t.hairline)
-        .table_flush_left(true)
-        .table_full_width(true)
-        .table_font(table_font)
-        .table_cell_padding(12.0, 8.0)
-        .table_header_pad(12.0, 8.0)
-        .table_margin(10.0, 12.0)
-        .table_scroll_bar(t.faint.alpha(0.35), t.muted.alpha(0.55))
+        .text_width(2.0_f32.mul_add(-CHAT_LANE_PADDING_X, CHAT_CONTENT_MAX_WIDTH));
+    super::markdown::with_table_style(style, table_font, (12.0, 8.0), (10.0, 12.0), true, t)
 }
 
 fn code_frame_card(

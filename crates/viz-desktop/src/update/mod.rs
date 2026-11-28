@@ -25,8 +25,8 @@ mod timeline;
 
 pub use self::{
     composer::{
-        COMPLETION_LIST, ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH,
-        HOME_ENV_PICKER, HOME_PROJECT_LIST, HOME_PROJECT_PICKER, HOME_PROJECT_SEARCH,
+        COMPLETION_LIST, ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, HOME_PROJECT_LIST,
+        HOME_PROJECT_SEARCH,
     },
     model_picker::ModelPickerMsg,
     model_picker_keys::PickerKey,
@@ -174,8 +174,7 @@ fn load_checkouts(model: &mut Model, project: String, effects: &mut Vec<Effect>)
     let ticket = model.ticket();
     model
         .cache_mut()
-        .checkouts
-        .insert(project.clone(), crate::model::AsyncSlot::Loading(ticket));
+        .insert_checkout(project.clone(), crate::model::AsyncSlot::Loading(ticket));
     effects.push(Effect::Server(
         crate::effects::ServerEffect::LoadCheckouts { project, ticket },
     ));

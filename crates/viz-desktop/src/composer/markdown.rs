@@ -57,7 +57,9 @@ impl DraftOutline {
         );
         let themes = [Theme::get(false), Theme::get(true)];
         for (_, def) in parser.reference_definitions().iter() {
-            if let Some(close) = text[def.span.clone()].find("]:") {
+            if let Some(slice) = text.get(def.span.clone())
+                && let Some(close) = slice.find("]:")
+            {
                 let start = def.span.start;
                 let end = start + close + 2;
                 for (style, theme) in out.decorations.iter_mut().zip(themes) {
@@ -517,50 +519,58 @@ struct Fence {
 
 impl Fence {
     fn new(text: &str, block: Range<usize>, body_end: usize) -> Self {
-        let (line_start, opening_end) = line_bounds(text, block.start);
-        let body_start = (opening_end + 1).min(block.end);
-        let marker = text.as_bytes()[block.start];
-        let marker_end = text[..block.end].trim_end_matches(' ').len();
-        let marker_len = text[..marker_end]
-            .bytes()
-            .rev()
-            .take_while(|&b| b == marker)
-            .count();
-        let marker_start = marker_end - marker_len;
-        let closed = opening_end < marker_start && marker_len >= 3 && body_end <= marker_start;
-        let (closing_line, _) = line_bounds(text, marker_start);
+        let block_start = text.floor_char_boundary(block.start.min(text.len()));
+        let block_end = text.floor_char_boundary(block.end.clamp(block_start, text.len()));
+        let (line_start, opening_end) = line_bounds(text, block_start);
+        let opening_slice = text
+            .get(block_start..opening_end.min(block_end))
+            .unwrap_or("");
+        let (marker, open_len) = opening_fence_marker(opening_slice);
+        let body_start = (opening_end + 1).min(block_end);
+
+        let trimmed_end = text
+            .get(..block_end)
+            .map_or(block_end, |s| s.trim_end_matches(['\r', '\n']).len());
+        let (closing_line, closing_line_end) =
+            line_bounds(text, trimmed_end.saturating_sub(1).max(block_start));
+        let closing_range = (closing_line > opening_end && body_end <= closing_line)
+            .then(|| {
+                let line = text.get(closing_line..closing_line_end.min(block_end))?;
+                let marker_offset = closing_fence_offset(line, marker, open_len)?;
+                Some((closing_line + marker_offset)..block_end)
+            })
+            .flatten();
+
+        let closed = closing_range.is_some();
         let end = if closed {
             closing_line
         } else {
-            block.end + usize::from(block.end == text.len())
+            block_end + usize::from(block_end == text.len())
         };
-        let prefix = text[line_start..block.start]
+        let prefix = text
+            .get(line_start..block_start)
+            .unwrap_or("")
             .chars()
             .map(|ch| if ch == '>' || ch == '\t' { ch } else { ' ' })
             .collect();
         Self {
             editable: line_start..end,
-            opening: block.start..opening_end.min(block.end),
-            body: body_start..if closed { closing_line } else { block.end },
-            closing: if closed {
-                marker_start..block.end
-            } else {
-                block.end..block.end
-            },
+            opening: block_start..opening_end.min(block_end),
+            body: body_start..if closed { closing_line } else { block_end },
+            closing: closing_range.unwrap_or(block_end..block_end),
             prefix,
         }
     }
 
     fn decorate(&self, text: &str, info: &str, styles: &mut [Decorations; 2], themes: [&Theme; 2]) {
-        let opening = &text[self.opening.clone()];
-        let ticks = opening
-            .bytes()
-            .take_while(|&byte| byte == opening.as_bytes()[0])
-            .count();
-        let label = opening[ticks..].trim_start();
-        let label_start = self.opening.end - label.len();
+        let opening = text.get(self.opening.clone()).unwrap_or("");
+        let first = opening.as_bytes().first().copied().unwrap_or(b'`');
+        let ticks = opening.bytes().take_while(|&byte| byte == first).count();
+        let label = opening.get(ticks..).unwrap_or("").trim_start();
+        let label_start = self.opening.end.saturating_sub(label.len());
         let label_end = label_start + label.split_whitespace().next().map_or(0, str::len);
-        let syntax = highlight(info.split_whitespace().next(), &text[self.body.clone()]);
+        let body_slice = text.get(self.body.clone()).unwrap_or("");
+        let syntax = highlight(info.split_whitespace().next(), body_slice);
         for (style, theme) in styles.iter_mut().zip(themes) {
             for range in [
                 self.opening.start..label_start,
@@ -594,6 +604,41 @@ impl Fence {
             }
         }
     }
+}
+
+/// Extracts the opening fence marker character (`` ` `` or `~`) and its count
+/// from the opening fence line.
+fn opening_fence_marker(opening: &str) -> (u8, usize) {
+    let bytes = opening.as_bytes();
+    let indent = bytes.iter().take(3).take_while(|&&b| b == b' ').count();
+    let rest = bytes.get(indent..).unwrap_or(&[]);
+    let marker = rest
+        .first()
+        .copied()
+        .filter(|&b| matches!(b, b'`' | b'~'))
+        .unwrap_or(b'`');
+    let len = rest.iter().take_while(|&&b| b == marker).count().max(3);
+    (marker, len)
+}
+
+/// Validates a `CommonMark` closing code fence line: optional blockquote
+/// prefix, up to 3 leading spaces, at least `open_len` repetitions of `marker`,
+/// and only trailing spaces/tabs/`\r`. Returns the byte offset of the fence
+/// run.
+fn closing_fence_offset(line: &str, marker: u8, open_len: usize) -> Option<usize> {
+    let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+    let quote = parse_quote_prefix(trimmed).unwrap_or(0);
+    let after_quote = trimmed.get(quote..)?.as_bytes();
+    let spaces = after_quote
+        .iter()
+        .take(3)
+        .take_while(|&&b| b == b' ')
+        .count();
+    let fence = after_quote.get(spaces..)?;
+    if fence.len() < open_len || !fence.iter().all(|&b| b == marker) {
+        return None;
+    }
+    Some(quote + spaces)
 }
 
 const fn find_closing_bracket(slice: &str) -> Option<usize> {
@@ -685,16 +730,20 @@ fn handle_shortcut(edit: &mut TextEdit, ch: &str, shift: bool) -> bool {
 }
 
 fn handle_enter(edit: &mut TextEdit, outline: &DraftOutline, newline_mod: bool) -> bool {
-    let caret = edit.focus;
+    let caret = edit
+        .text
+        .floor_char_boundary(edit.focus.min(edit.text.len()));
     if let Some(fence) = outline.fence_at(caret) {
         let (start, end) = line_bounds(&edit.text, caret);
-        let line = &edit.text[start..end];
+        let line = edit.text.get(start..end).unwrap_or("");
         let marker_prefix = parse_quote_prefix(line).unwrap_or(0);
-        let whitespace = line[marker_prefix..]
+        let whitespace = line
+            .get(marker_prefix..)
+            .unwrap_or("")
             .bytes()
             .take_while(|&b| b == b' ' || b == b'\t')
             .count();
-        let prefix = &line[..marker_prefix + whitespace];
+        let prefix = line.get(..marker_prefix + whitespace).unwrap_or("");
         let indent = if prefix.len() >= fence.prefix.len() {
             prefix
         } else {
@@ -710,10 +759,12 @@ fn handle_enter(edit: &mut TextEdit, outline: &DraftOutline, newline_mod: bool) 
         return false;
     }
     let (line_start, line_end) = line_bounds(&edit.text, caret);
-    let line = &edit.text[line_start..line_end];
+    let line = edit.text.get(line_start..line_end).unwrap_or("");
 
-    if let Some(cont) = outline.continuations.get(&line_start) {
-        let rest_trimmed = line[cont.prefix_len..].trim();
+    if let Some(cont) = outline.continuations.get(&line_start)
+        && let Some(rest) = line.get(cont.prefix_len..)
+    {
+        let rest_trimmed = rest.trim();
         if rest_trimmed.is_empty() && caret >= line_start + cont.prefix_len {
             edit.undo_group(|e| {
                 e.set_selection(line_start, line_end);
@@ -733,10 +784,12 @@ fn handle_enter(edit: &mut TextEdit, outline: &DraftOutline, newline_mod: bool) 
 }
 
 fn handle_tab(edit: &mut TextEdit, outline: &DraftOutline, outdent: bool) -> bool {
-    let caret = edit.focus;
+    let caret = edit
+        .text
+        .floor_char_boundary(edit.focus.min(edit.text.len()));
     let in_fence = outline.in_fence(caret);
     let (line_start, line_end) = line_bounds(&edit.text, caret);
-    let line = &edit.text[line_start..line_end];
+    let line = edit.text.get(line_start..line_end).unwrap_or("");
     let is_list = outline
         .continuations
         .get(&line_start)
@@ -778,9 +831,19 @@ fn handle_tab(edit: &mut TextEdit, outline: &DraftOutline, outdent: bool) -> boo
     true
 }
 
+fn selection_bounds(edit: &TextEdit) -> (usize, usize) {
+    let raw_a = edit.anchor.min(edit.focus).min(edit.text.len());
+    let raw_b = edit.anchor.max(edit.focus).min(edit.text.len());
+    let a = edit.text.floor_char_boundary(raw_a);
+    let b = edit.text.floor_char_boundary(raw_b).max(a);
+    (a, b)
+}
+
 fn wrap_selection(edit: &mut TextEdit, delim: &str) {
-    let (a, b) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
-    let selected = edit.text[a..b].to_owned();
+    let (a, b) = selection_bounds(edit);
+    let Some(selected) = edit.text.get(a..b).map(str::to_owned) else {
+        return;
+    };
     let dlen = delim.len();
     let mut wrapped = String::with_capacity(selected.len() + dlen * 2);
     wrapped.push_str(delim);
@@ -794,7 +857,7 @@ fn wrap_selection(edit: &mut TextEdit, delim: &str) {
 }
 
 fn toggle_wrap(edit: &mut TextEdit, delim: &str) {
-    let (a, b) = (edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
+    let (a, b) = selection_bounds(edit);
     let dlen = delim.len();
     if a == b {
         let mut pair = String::with_capacity(dlen * 2);
@@ -812,7 +875,9 @@ fn toggle_wrap(edit: &mut TextEdit, delim: &str) {
         && edit.text.get(a - dlen..a) == Some(delim)
         && edit.text.get(b..b + dlen) == Some(delim);
     if wrapped_outside {
-        let inner = edit.text[a..b].to_owned();
+        let Some(inner) = edit.text.get(a..b).map(str::to_owned) else {
+            return;
+        };
         edit.undo_group(|e| {
             e.set_selection(a - dlen, b + dlen);
             e.insert(&inner);
@@ -821,9 +886,12 @@ fn toggle_wrap(edit: &mut TextEdit, delim: &str) {
         return;
     }
 
-    let selected = &edit.text[a..b];
-    if selected.len() >= dlen * 2 && selected.starts_with(delim) && selected.ends_with(delim) {
-        let inner = selected[dlen..selected.len() - dlen].to_owned();
+    if let Some(selected) = edit.text.get(a..b)
+        && selected.len() >= dlen * 2
+        && selected.starts_with(delim)
+        && selected.ends_with(delim)
+        && let Some(inner) = selected.get(dlen..selected.len() - dlen).map(str::to_owned)
+    {
         edit.undo_group(|e| {
             e.set_selection(a, b);
             e.insert(&inner);
@@ -890,7 +958,7 @@ fn list_continuation(line: &str, list: &ListPrefix) -> (usize, String) {
 }
 
 fn line_bounds(text: &str, caret: usize) -> (usize, usize) {
-    let caret = caret.min(text.len());
+    let caret = text.floor_char_boundary(caret.min(text.len()));
     let start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
     let end = text[caret..]
         .find('\n')

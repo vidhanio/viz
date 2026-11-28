@@ -16,8 +16,8 @@ use super::{
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
     model::{
-        ContextMenu, ContextSubmenu, Model, NewThread, ProjectFilter, SETTLED_PAGE_SIZE,
-        SidebarEdit, SnoozePreset, UndoTriage, nth_visible_thread,
+        ContextMenu, ContextMenuTarget, ContextSubmenu, Model, NewThread, ProjectFilter,
+        SETTLED_PAGE_SIZE, SidebarEdit, SnoozePreset, UndoTriage, nth_visible_thread,
     },
 };
 
@@ -85,8 +85,8 @@ pub enum SidebarMsg {
     CloseInfoMenu,
     /// Open the thread context menu at pointer coordinates `(x, y)`.
     OpenRowMenuAt {
-        /// Row element key (`thread-<id>`).
-        key: String,
+        /// Which thread surface opened the menu.
+        target: ContextMenuTarget,
         /// Horizontal pointer coordinate.
         x: f32,
         /// Vertical pointer coordinate.
@@ -263,11 +263,11 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
             model.sidebar.info_menu = open;
         }
         SidebarMsg::CloseInfoMenu => model.sidebar.info_menu = false,
-        SidebarMsg::OpenRowMenuAt { key, x, y } => {
+        SidebarMsg::OpenRowMenuAt { target, x, y } => {
             if model.connected() {
                 model.sidebar.hover_card = None;
                 model.sidebar.snooze_popover = None;
-                model.sidebar.menu = Some(ContextMenu::at(key, x, y));
+                model.sidebar.menu = Some(ContextMenu::at(target, x, y));
             }
         }
         SidebarMsg::CloseRowMenu => model.sidebar.menu = None,
@@ -343,6 +343,7 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
             effects.push(Effect::Toast {
                 title: format!("{label} copied"),
                 detail: None,
+                tone: crate::ui::Tone::Neutral,
             });
         }
         SidebarMsg::MoveThreadToProject { thread, project } => {

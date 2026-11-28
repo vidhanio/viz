@@ -52,7 +52,8 @@ pub(super) fn thread_card(
             || m.sidebar.snooze_popover == Some(id)
             || m.sidebar.hover_card == Some(id));
 
-    menu::thread_context_menu(s, thread, &key, shelf, outline.now, t, layer);
+    let menu_target = crate::model::ContextMenuTarget::SidebarThread(id);
+    menu::thread_context_menu(s, thread, menu_target, shelf, outline.now, t, layer);
 
     let title = title_row(s, thread, shelf, selected, renaming, t);
     let status = row_status(s, outline, thread, shelf, show_actions, t, layer);
@@ -103,10 +104,9 @@ pub(super) fn thread_card(
         });
     }
     if m.connected() && !renaming {
-        let menu_key = key.clone();
         card = card.on_secondary_press(move |s: &mut Desktop, at, _| {
             s.dispatch_local(Msg::Sidebar(SidebarMsg::OpenRowMenuAt {
-                key: menu_key.clone(),
+                target: menu_target,
                 x: at.x,
                 y: at.y,
             }));

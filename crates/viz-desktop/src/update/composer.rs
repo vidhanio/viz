@@ -18,14 +18,11 @@ use super::{
 };
 pub use super::{
     composer_actions::COMPLETION_LIST,
-    home::{
-        DRAFT_BRANCH_LIST, DRAFT_BRANCH_PICKER, DRAFT_BRANCH_SEARCH, HOME_ENV_PICKER,
-        HOME_PROJECT_LIST, HOME_PROJECT_PICKER, HOME_PROJECT_SEARCH,
-    },
+    home::{DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH},
 };
 use crate::{
     effects::{AttachmentSource, EditSync, Effect, ServerEffect},
-    model::{DraftCursor, Model, NewThread},
+    model::{DraftCursor, Model, NewThread, Picker},
 };
 
 /// Guard interval in seconds preventing accidental double-click re-send right
@@ -123,12 +120,12 @@ pub enum ComposerMsg {
     DraftBranchQueryChanged(String),
     /// Keyboard navigation inside the Home context strip branch picker.
     DraftBranchKey(NavKey),
-    /// Open or close an inline picker menu by key.
-    TogglePicker(String),
+    /// Open or close an inline picker menu.
+    TogglePicker(Picker),
     /// Open or close a checkout picker, loading branches/worktrees on open.
     ToggleCheckoutPicker {
-        /// Picker key (`draft-checkout` or `thread-checkout`).
-        key: String,
+        /// Checkout picker to toggle (`DraftCheckout` or `ThreadCheckout`).
+        picker: Picker,
         /// Project path whose branches and worktrees should load.
         project: String,
     },
@@ -304,21 +301,21 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
             model.composer.draft_branch.highlighted = 0;
         }
         ComposerMsg::DraftBranchKey(key) => handle_draft_branch_key(model, key, &mut effects),
-        ComposerMsg::TogglePicker(key) => {
-            let blocked_draft = key == HOME_PROJECT_PICKER && model.launch_sending();
-            if model.composer.open_picker.as_deref() == Some(key.as_str()) || blocked_draft {
+        ComposerMsg::TogglePicker(picker) => {
+            let blocked_draft = picker == Picker::HomeProject && model.launch_sending();
+            if model.composer.open_picker == Some(picker) || blocked_draft {
                 model.composer.open_picker = None;
             } else {
-                model.composer.open_picker = Some(key);
+                model.composer.open_picker = Some(picker);
             }
         }
-        ComposerMsg::ToggleCheckoutPicker { key, project } => {
-            let blocked_draft = key == "draft-checkout"
+        ComposerMsg::ToggleCheckoutPicker { picker, project } => {
+            let blocked_draft = picker == Picker::DraftCheckout
                 && (model.selection.new_thread().is_none() || model.launch_sending());
-            if model.composer.open_picker.as_deref() == Some(key.as_str()) || blocked_draft {
+            if model.composer.open_picker == Some(picker) || blocked_draft {
                 model.composer.open_picker = None;
             } else {
-                model.composer.open_picker = Some(key);
+                model.composer.open_picker = Some(picker);
                 super::load_checkouts(model, project, &mut effects);
             }
         }

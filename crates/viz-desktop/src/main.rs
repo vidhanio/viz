@@ -20,11 +20,10 @@
 
 mod app;
 mod attachments;
-mod git;
-use git::toolbar as checkout;
 mod composer;
 mod config;
 mod effects;
+mod git;
 mod header;
 mod home;
 mod model;
@@ -192,24 +191,20 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         matches!(item, model::TimelineItem::Tool(tool) if tool.status == model::ToolBadge::Running
             && tool.record.started_at.is_some() && tool.timeout_ms.is_some())
     });
-    let tick_ms: Option<i64> = if has_tool_timeout {
-        Some(500)
+    let tick_ms: i64 = if has_tool_timeout {
+        500
     } else if s.model.busy() {
-        Some(1_000)
+        1_000
     } else {
-        None
+        15_000
     };
-    let tool_timer = if let Some(interval_ms) = tick_ms {
-        let now = crate::model::time::now_ms();
-        tx.wake_after(Duration::from_millis(
-            u64::try_from(interval_ms).unwrap_or(1_000),
-        ));
-        if now.saturating_sub(s.model.disclosure.tool_clock) >= interval_ms {
-            s.dispatch(Msg::Timeline(TimelineMsg::TickToolClock(now)), tx);
-            true
-        } else {
-            false
-        }
+    let now = crate::model::time::now_ms();
+    tx.wake_after(Duration::from_millis(
+        u64::try_from(tick_ms).unwrap_or(1_000),
+    ));
+    let tool_timer = if now.saturating_sub(s.model.disclosure.tool_clock) >= tick_ms {
+        s.dispatch(Msg::Timeline(TimelineMsg::TickToolClock(now)), tx);
+        true
     } else {
         false
     };
@@ -393,6 +388,7 @@ fn main() {
                 Msg::Shell(ShellMsg::ShowToast {
                     title: "Invalid desktop configuration".into(),
                     detail: Some(detail),
+                    tone: ui::Tone::Warning,
                 }),
                 tx,
             );

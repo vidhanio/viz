@@ -17,8 +17,8 @@ use super::{
 use crate::{
     app::Desktop,
     model::{
-        ContextMenu, ContextSubmenu, InlineRename, Model, NewThread, ProjectFilter, SHELF_SETTLED,
-        SHELF_SNOOZED, UndoTriage,
+        ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, Model, NewThread,
+        ProjectFilter, SHELF_SETTLED, SHELF_SNOOZED, UndoTriage,
         time::{HOUR_MS, MINUTE_MS},
     },
 };
@@ -65,7 +65,7 @@ pub(super) fn hover(s: &mut Desktop) {
 pub(super) fn context(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
-        format!("thread-{}", ThreadId::from_u128(32)),
+        ContextMenuTarget::SidebarThread(ThreadId::from_u128(32)),
         132.0,
         248.0,
         Some(ContextSubmenu::Snooze),

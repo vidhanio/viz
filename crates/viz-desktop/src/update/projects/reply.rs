@@ -41,6 +41,7 @@ pub(in crate::update) fn reply(
                 effects.push(Effect::Toast {
                     title: "Project request failed".into(),
                     detail: Some(error),
+                    tone: crate::ui::Tone::Danger,
                 });
             }
             return;

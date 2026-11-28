@@ -8,7 +8,7 @@ use viz_client::protocol::{AutoSettle, Project, Shelf, ThreadId, ThreadSummary, 
 
 use crate::{
     app::Desktop,
-    model::{ContextSubmenu, ProjectFilter, SidebarEdit, SnoozePreset},
+    model::{ContextMenuTarget, ContextSubmenu, ProjectFilter, SidebarEdit, SnoozePreset},
     theme::{S16, Theme},
     ui,
     update::{Msg, SidebarMsg},
@@ -69,7 +69,7 @@ fn submenu(
 pub(super) fn thread_context_menu(
     s: &Desktop,
     thread: &ThreadSummary,
-    key: &str,
+    target: ContextMenuTarget,
     shelf: Shelf,
     now: i64,
     t: &Theme,
@@ -80,10 +80,11 @@ pub(super) fn thread_context_menu(
         .sidebar
         .menu
         .as_ref()
-        .filter(|context| context.key == key && m.connected())
+        .filter(|context| context.target == target && m.connected())
     else {
         return;
     };
+    let key = target.key();
     let id = thread.id;
     let open = context.submenu;
     let project = thread

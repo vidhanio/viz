@@ -59,6 +59,8 @@ pub enum Effect {
         title: String,
         /// Optional multi-line detail.
         detail: Option<String>,
+        /// Explicit semantic tone rather than inferring from `detail`.
+        tone: crate::ui::Tone,
     },
     /// Show a floating undo toast with an inline `Undo` button restoring prior
     /// thread triage state.

@@ -38,8 +38,7 @@ pub fn drop_files(s: &mut Desktop, paths: &[PathBuf], tx: &mut Tx) {
 /// Intercepts pasted files or clipboard images and converts them into pure
 /// attachment messages.
 pub fn paste(s: &mut Desktop, clip: &ClipboardContent, tx: &mut Tx) -> bool {
-    let can_attach =
-        s.model.can_attach() || (s.model.connected() && s.model.selection.selected().is_none());
+    let can_attach = s.model.can_attach_here();
     if !clip.files().is_empty() {
         if !can_attach {
             return false;
@@ -78,8 +77,7 @@ pub fn button(s: &Desktop, t: &Theme) -> El {
     } else {
         "Attach files"
     };
-    let can_attach =
-        s.model.can_attach() || (s.model.connected() && s.model.selection.selected().is_none());
+    let can_attach = s.model.can_attach_here();
     rune_kit::IconButton::new(&ui::PAPERCLIP)
         .help(title)
         .variant(IconButtonVariant::GhostMuted)
@@ -90,18 +88,24 @@ pub fn button(s: &Desktop, t: &Theme) -> El {
         .key("attach")
 }
 
-/// Formats byte sizes compactly (`512 B`, `14 KB`, `1.4 MB`).
+/// Formats byte sizes compactly (`512 B`, `14 KB`, `1.4 MB`, `2.1 GB`) without
+/// overflowing on large counts.
 #[must_use]
-pub fn compact_bytes(bytes: usize) -> String {
-    const KIB: usize = 1024;
-    const MIB: usize = KIB * KIB;
-    if bytes < KIB {
-        format!("{bytes} B")
-    } else if bytes < MIB {
-        format!("{} KB", (bytes + KIB / 2) / KIB)
-    } else {
-        let tenths = (bytes * 10 + MIB / 2) / MIB;
+pub fn compact_bytes(bytes: u64) -> String {
+    const KIB: u128 = 1024;
+    const MIB: u128 = KIB * KIB;
+    const GIB: u128 = MIB * KIB;
+    let n = u128::from(bytes);
+    if n < KIB {
+        format!("{n} B")
+    } else if n < MIB {
+        format!("{} KB", (n + KIB / 2) / KIB)
+    } else if n < GIB {
+        let tenths = (n * 10 + MIB / 2) / MIB;
         format!("{}.{} MB", tenths / 10, tenths % 10)
+    } else {
+        let tenths = (n * 10 + GIB / 2) / GIB;
+        format!("{}.{} GB", tenths / 10, tenths % 10)
     }
 }
 

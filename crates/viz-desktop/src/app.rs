@@ -186,6 +186,7 @@ impl Desktop {
     pub(crate) fn dispatch_inner(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
         let before_selected = self.model.selection.selected();
         let effects = self.reduce(msg);
+        self.apply_effects(effects, tx.as_deref_mut());
         if self.model.selection.selected() != before_selected
             && let Some(id) = self.model.selection.selected()
         {
@@ -195,14 +196,13 @@ impl Desktop {
         crate::requests::sync(self);
         self.decode_draft_attachments();
         crate::timeline::sync_rows(self);
-        if let Some(tx) = tx.as_deref_mut() {
+        if let Some(tx) = tx {
             let title = self.model.window_title();
             if self.last_window_title != Some(title) {
                 self.last_window_title = Some(title);
                 tx.set_title(title);
             }
         }
-        self.apply_effects(effects, tx);
     }
 
     /// Window focus hook called by Rune's window lifecycle.
@@ -238,10 +238,10 @@ impl Desktop {
 
         self.widgets.home_project_query = TextEdit::new(&self.model.composer.home_project.query);
         self.widgets.home_project_query.focused =
-            self.model.composer.open_picker.as_deref() == Some(update::HOME_PROJECT_PICKER);
+            self.model.composer.open_picker == Some(crate::model::Picker::HomeProject);
         self.widgets.draft_branch_query = TextEdit::new(&self.model.composer.draft_branch.query);
         self.widgets.draft_branch_query.focused =
-            self.model.composer.open_picker.as_deref() == Some(update::DRAFT_BRANCH_PICKER);
+            self.model.composer.open_picker == Some(crate::model::Picker::DraftBranch);
         self.decode_draft_attachments();
 
         self.widgets.project_filter_query = TextEdit::new(&self.model.sidebar.filter_query);
@@ -268,7 +268,7 @@ impl Desktop {
 
         self.widgets.model_query = TextEdit::new(&self.model.composer.model_menu.query);
         self.widgets.model_query.focused =
-            self.model.composer.open_picker.as_deref() == Some("model");
+            self.model.composer.open_picker == Some(crate::model::Picker::Model);
 
         self.widgets
             .sidebar_pane

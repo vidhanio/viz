@@ -397,34 +397,26 @@ fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
     let key = tool.key.clone();
     let title = format!("{} output", tool.name);
     Some(
-        rune_kit::Button::new(format!("View full output ({})", format_bytes(full)))
-            .variant(rune_kit::ButtonVariant::GhostMuted)
-            .control_size(crate::theme::Size::Micro.kit())
-            .disabled(!s.model.connected())
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::OpenEntryPreview {
-                        key: key.clone(),
-                        entry,
-                        title: title.clone(),
-                    }),
-                    tx,
-                );
-            })
-            .build(&t.k)
-            .key("view-full-output"),
+        rune_kit::Button::new(format!(
+            "View full output ({})",
+            crate::attachments::compact_bytes(full)
+        ))
+        .variant(rune_kit::ButtonVariant::GhostMuted)
+        .control_size(crate::theme::Size::Micro.kit())
+        .disabled(!s.model.connected())
+        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
+            s.dispatch(
+                Msg::Timeline(TimelineMsg::OpenEntryPreview {
+                    key: key.clone(),
+                    entry,
+                    title: title.clone(),
+                }),
+                tx,
+            );
+        })
+        .build(&t.k)
+        .key("view-full-output"),
     )
-}
-
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        let tenths = bytes.saturating_mul(10) / (1024 * 1024);
-        format!("{}.{} MB", tenths / 10, tenths % 10)
-    } else if bytes >= 1024 {
-        format!("{} KB", bytes / 1024)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 fn exit_footer_text(tool: &ToolRow) -> Option<String> {

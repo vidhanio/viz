@@ -128,14 +128,10 @@ impl Desktop {
         tx: &mut Tx,
         title: impl Into<String>,
         detail: Option<String>,
+        tone: Tone,
     ) {
         let title = title.into();
         let key = format!("{title}\n{}", detail.as_deref().unwrap_or_default());
-        let tone = if detail.is_some() {
-            Tone::Danger
-        } else {
-            Tone::Neutral
-        };
         let content = ToastContent {
             title,
             detail,

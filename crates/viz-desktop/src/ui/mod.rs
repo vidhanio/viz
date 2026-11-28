@@ -36,12 +36,12 @@ pub use self::{
         STAR_FILLED, STOP, TERMINAL, TEXT_WRAP, THREAD, TIMER, TRASH, TRIANGLE_ALERT, UNLOCK,
         WRENCH, ZAP, harness_icon, harness_mark, kit_glyphs, swap_kit_icon,
     },
-    project_icon::{project_icon, project_mark, project_monogram},
+    project_icon::{project_icon, project_mark},
     row::{RowDensity, list_header, list_row},
     surface::{
         Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode,
-        anchored_popover, combobox_shell, hint_bar, menu_items, picker_chevron, picker_trigger,
-        popover_frame, scroll_viewport, tucked_drawer,
+        anchored_popover, combobox_shell, hint_bar, image_lightbox, menu_items, picker_chevron,
+        picker_trigger, popover_frame, scroll_viewport, tucked_drawer,
     },
 };
 use crate::{

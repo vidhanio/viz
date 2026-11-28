@@ -12,9 +12,9 @@ use super::{
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect},
     model::{
-        ACCESS_PICKER, ExtraNav, MODEL_PICKER, Model, ModelMenuState, ModelPicker, ModelRef,
-        OptionRole, OptionTarget, PickerColumn, RailTab, access_view, option_role, picker_nav,
-        picker_scope, speed, thinking_ids, unseen_model_levels,
+        ExtraNav, Model, ModelMenuState, ModelPicker, ModelRef, OptionRole, OptionTarget, Picker,
+        PickerColumn, RailTab, access_view, option_role, picker_nav, picker_scope, speed,
+        thinking_ids, unseen_model_levels,
     },
 };
 
@@ -82,7 +82,7 @@ pub(super) fn update(model: &mut Model, msg: ModelPickerMsg) -> Vec<Effect> {
     let fx = &mut effects;
     match msg {
         ModelPickerMsg::Toggle => {
-            if model.composer.open_picker.as_deref() == Some(MODEL_PICKER) {
+            if model.composer.open_picker == Some(Picker::Model) {
                 close(model, fx);
             } else {
                 open(model, fx);
@@ -138,14 +138,14 @@ pub(super) fn update(model: &mut Model, msg: ModelPickerMsg) -> Vec<Effect> {
         }
         ModelPickerMsg::Key(key) => on_key(model, key, fx),
         ModelPickerMsg::ToggleAccess => {
-            if model.composer.open_picker.as_deref() == Some(MODEL_PICKER) {
+            if model.composer.open_picker == Some(Picker::Model) {
                 let menu = &mut model.composer.model_menu;
                 menu.access_open = !menu.access_open;
                 menu.access_preview = None;
-            } else if model.composer.open_picker.as_deref() == Some(ACCESS_PICKER) {
+            } else if model.composer.open_picker == Some(Picker::Access) {
                 model.composer.open_picker = None;
             } else {
-                model.composer.open_picker = Some(ACCESS_PICKER.to_owned());
+                model.composer.open_picker = Some(Picker::Access);
                 model.composer.model_menu.access_preview = None;
             }
         }
@@ -160,7 +160,7 @@ pub(super) fn update(model: &mut Model, msg: ModelPickerMsg) -> Vec<Effect> {
 }
 
 fn open(model: &mut Model, fx: &mut Vec<Effect>) {
-    model.composer.open_picker = Some(MODEL_PICKER.to_owned());
+    model.composer.open_picker = Some(Picker::Model);
     model.composer.model_menu = ModelMenuState::default();
     let selected = picker_scope(model).and_then(|scope| scope.selected());
     fx.push(Effect::SyncEdit(EditSync::Clear(EditTarget::ModelQuery)));
@@ -187,7 +187,7 @@ pub(super) fn close(model: &mut Model, fx: &mut Vec<Effect>) {
 }
 
 pub(super) fn close_access(model: &mut Model) {
-    if model.composer.open_picker.as_deref() == Some(ACCESS_PICKER) {
+    if model.composer.open_picker == Some(Picker::Access) {
         model.composer.open_picker = None;
     }
     model.composer.model_menu.access_open = false;

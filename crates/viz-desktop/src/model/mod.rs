@@ -52,14 +52,14 @@ pub use self::{
     composer_state::{
         AttachmentTarget, CompletionKind, CompletionToken, ComposerState, DraftAttachment,
         DraftCursor, DraftData, DraftPill, PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT, PaletteChoice,
-        PaletteCommand, PaletteSearch, PaletteState,
+        PaletteCommand, PaletteSearch, PaletteState, Picker,
     },
     drafts::LaunchDraft,
     home::{HomeProjectOption, draft_branch_options, home_project_options},
     model_list::{ListEmpty, ListItem, ModelRow, PickerList, picker_list},
     model_menu::{
-        ACCESS_PICKER, Catalog, MODEL_PICKER, ModelMenuState, ModelRef, PickerColumn, PickerScope,
-        RailTab, catalogs, picker_scope, status_note, status_usable,
+        Catalog, ModelMenuState, ModelRef, PickerColumn, PickerScope, RailTab, catalogs,
+        picker_scope, status_note, status_usable,
     },
     model_options::{
         EffortColumn, EffortLevel, ExtraNav, ExtraOption, PickerNav, access_summary, access_view,
@@ -80,9 +80,9 @@ pub use self::{
         project_filter_options, sidebar_positions,
     },
     state::{
-        ConnectionState, ContextMenu, DisclosureState, NewThread, PaneSwitch, PanelsState,
-        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState, SessionId,
-        SidebarEdit, SidebarState, Status, WINDOW_SIZE,
+        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, NewThread, PaneSwitch,
+        PanelsState, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState,
+        SessionId, SidebarEdit, SidebarState, Status, WINDOW_SIZE,
     },
     subagents::{
         AgentStanding, SubagentCall, child_link, delegated_task, local_child, spawned_subagent,
@@ -197,6 +197,27 @@ impl Model {
             .unwrap_or(DEFAULT_ENV_KEY)
     }
 
+    /// Whether `env_id` refers to the local server environment advertised in
+    /// `hello` (or the default fallback before `hello` arrives).
+    #[must_use]
+    pub fn is_local_env(&self, env_id: &str) -> bool {
+        self.connection
+            .environments
+            .iter()
+            .find(|env| env.id == env_id)
+            .map_or_else(
+                || env_id == DEFAULT_ENV_KEY,
+                |env| env.status == viz_client::protocol::EnvironmentStatus::Local,
+            )
+    }
+
+    /// Current model clock in Unix ms, kept deterministic in headless scenes
+    /// and ticked from `main::poll` in live windows.
+    #[must_use]
+    pub const fn clock_ms(&self) -> i64 {
+        self.disclosure.tool_clock
+    }
+
     /// Whether a collapsible timeline fold `key` on the active environment and
     /// thread is currently open.
     #[must_use]
@@ -213,19 +234,28 @@ impl Model {
     }
 
     /// Sets an explicit open/closed state for `key` on the active environment
-    /// and `thread`, bumping [`TimelineState::fold_rev`].
+    /// and `thread`, bumping [`TimelineState::fold_rev`] while keeping fold
+    /// maps bounded.
     pub fn set_fold(&mut self, thread: Option<ThreadId>, key: String, open: bool) {
-        match thread {
-            Some(id) => {
-                self.cache_mut()
-                    .folds
-                    .entry(id)
-                    .or_default()
-                    .insert(key, open);
+        if let Some(id) = thread {
+            let cache = self.cache_mut();
+            if !cache.folds.contains_key(&id) {
+                while cache.folds.len() >= cache::MAX_FOLD_THREADS {
+                    cache.folds.pop_first();
+                }
             }
-            None => {
-                self.timeline.draft_folds.insert(key, open);
+            let map = cache.folds.entry(id).or_default();
+            if !map.contains_key(&key) && map.len() >= cache::MAX_FOLDS_PER_THREAD {
+                map.clear();
             }
+            map.insert(key, open);
+        } else {
+            if !self.timeline.draft_folds.contains_key(&key)
+                && self.timeline.draft_folds.len() >= cache::MAX_FOLDS_PER_THREAD
+            {
+                self.timeline.draft_folds.clear();
+            }
+            self.timeline.draft_folds.insert(key, open);
         }
         self.timeline.bump_fold_rev();
     }
@@ -431,6 +461,13 @@ impl Model {
             .is_some_and(|target| !self.connection.live.attachment_reads.contains(&target))
     }
 
+    /// Whether the active surface (open thread, draft, or connected Home) can
+    /// accept dropped, pasted, or picked attachments.
+    #[must_use]
+    pub fn can_attach_here(&self) -> bool {
+        self.can_attach() || (self.connected() && self.selection.selected().is_none())
+    }
+
     /// Whether the composer can submit the current draft.
     #[must_use]
     pub fn can_send(&self, text: &str) -> bool {
@@ -559,4 +596,20 @@ pub fn thread_title(thread: &ThreadSummary) -> &str {
         return &thread.title;
     }
     "New thread"
+}
+
+/// Resolves a worktree's display label from cached checkouts or falls back to
+/// its directory basename.
+#[must_use]
+pub fn worktree_label(checkouts: Option<&Checkouts>, path: &str) -> String {
+    checkouts
+        .and_then(|c| c.worktrees.iter().find(|w| w.path == path))
+        .and_then(|w| w.branch.clone())
+        .unwrap_or_else(|| {
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path)
+                .to_owned()
+        })
 }

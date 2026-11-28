@@ -148,7 +148,15 @@ pub fn encode(draft: &DraftData) -> Prompt {
     let mut indices = HashMap::new();
     let mut links = Vec::with_capacity(draft.pills.len());
     let mut end = 0;
-    for pill in &draft.pills {
+    let mut pills: Vec<&DraftPill> = draft.pills.iter().collect();
+    pills.sort_by_key(|pill| pill.range.start);
+    for pill in pills {
+        if pill.range.start < end
+            || pill.range.start > pill.range.end
+            || pill.range.end > draft.text.len()
+        {
+            continue;
+        }
         let Some(before) = draft.text.get(end..pill.range.start) else {
             continue;
         };
@@ -166,7 +174,9 @@ pub fn encode(draft: &DraftData) -> Prompt {
         links.push((start..prompt.text.len(), label));
         end = pill.range.end;
     }
-    prompt.text.push_str(&draft.text[end..]);
+    if let Some(tail) = draft.text.get(end..) {
+        prompt.text.push_str(tail);
+    }
     restore_literal_labels(&mut prompt, links);
     prompt
 }
@@ -185,15 +195,23 @@ fn restore_literal_labels(prompt: &mut Prompt, links: Vec<(Range<usize>, &str)>)
     let mut body = String::new();
     let mut end = 0;
     for (range, label) in hidden {
-        prefix.push_str(&prompt.text[range.clone()]);
+        let Some(link_slice) = prompt.text.get(range.clone()) else {
+            continue;
+        };
+        let Some(before) = prompt.text.get(end..range.start) else {
+            continue;
+        };
+        prefix.push_str(link_slice);
         prefix.push_str("\n\n");
-        body.push_str(&prompt.text[end..range.start]);
+        body.push_str(before);
         body.push_str(label);
         end = range.end;
     }
     if !prefix.is_empty() {
         prefix.push_str(&body);
-        prefix.push_str(&prompt.text[end..]);
+        if let Some(tail) = prompt.text.get(end..) {
+            prefix.push_str(tail);
+        }
         prompt.text = prefix;
     }
 }
@@ -205,7 +223,10 @@ pub fn decode(prompt: &Prompt) -> DraftData {
     let mut references = HashMap::new();
     let mut end = 0;
     for anchor in prompt.anchors() {
-        draft.text.push_str(&prompt.text[end..anchor.range.start]);
+        let Some(before) = prompt.text.get(end..anchor.range.start) else {
+            continue;
+        };
+        draft.text.push_str(before);
         let start = draft.text.len();
         draft.text.push_str(&anchor.label);
         if start < draft.text.len() {
@@ -219,28 +240,42 @@ pub fn decode(prompt: &Prompt) -> DraftData {
         }
         end = anchor.range.end;
     }
-    draft.text.push_str(&prompt.text[end..]);
+    if let Some(tail) = prompt.text.get(end..) {
+        draft.text.push_str(tail);
+    }
     draft
 }
 
 /// Removes matching marks and shifts the remaining byte ranges.
 pub fn remove(draft: &mut DraftData, mut matches: impl FnMut(&PromptRef) -> bool) {
+    draft.pills.sort_by_key(|pill| pill.range.start);
     let mut text = String::with_capacity(draft.text.len());
     let mut end = 0;
     draft.pills.retain_mut(|pill| {
         let range = pill.range.clone();
-        text.push_str(&draft.text[end..range.start]);
+        if range.start < end || range.start > range.end || range.end > draft.text.len() {
+            return false;
+        }
+        let (Some(before), Some(label)) = (
+            draft.text.get(end..range.start),
+            draft.text.get(range.clone()),
+        ) else {
+            return false;
+        };
+        text.push_str(before);
         end = range.end;
         if matches(&pill.reference.target) {
             false
         } else {
             let start = text.len();
-            text.push_str(&draft.text[range]);
+            text.push_str(label);
             pill.range = start..text.len();
             true
         }
     });
-    text.push_str(&draft.text[end..]);
+    if let Some(tail) = draft.text.get(end..) {
+        text.push_str(tail);
+    }
     draft.text = text;
 }
 

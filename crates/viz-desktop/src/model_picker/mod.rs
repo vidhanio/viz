@@ -28,7 +28,7 @@ use rune_kit::{Placement, scrim};
 use crate::{
     app::Desktop,
     model::{
-        MODEL_PICKER, PickerColumn, chord::Chord, context_badge, effort_column, picker_list,
+        Picker, PickerColumn, chord::Chord, context_badge, effort_column, picker_list,
         picker_scope, speed,
     },
     theme::{
@@ -64,7 +64,7 @@ fn close(s: &mut Desktop) {
 /// Whether the model picker is open.
 #[must_use]
 pub fn is_open(s: &Desktop) -> bool {
-    s.model.composer.open_picker.as_deref() == Some(MODEL_PICKER)
+    s.model.composer.open_picker == Some(Picker::Model)
 }
 
 /// `Cmd/Ctrl+/` toggles the picker from anywhere in the chat pane.

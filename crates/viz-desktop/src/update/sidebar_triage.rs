@@ -147,7 +147,7 @@ pub(super) fn commit_inline_rename(model: &mut Model, effects: &mut Vec<Effect>)
     }
 }
 
-pub(super) fn open_edit(model: &mut Model, edit: SidebarEdit) {
+pub(super) const fn open_edit(model: &mut Model, edit: SidebarEdit) {
     if !model.connected() {
         return;
     }

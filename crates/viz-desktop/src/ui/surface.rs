@@ -411,6 +411,42 @@ pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, t:
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k))
 }
 
+/// Mounts a full-screen flat image lightbox backed by `rune_kit::Preview` with
+/// scrim, zoom/pan controls, and optional floating overlay children.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared lightbox helper bridges image state, close handler, optional overlay, and theme"
+)]
+pub fn image_lightbox(
+    scrim_key: &'static str,
+    window: [f32; 2],
+    natural: [f32; 2],
+    picture: El,
+    zoom: &rune_kit::ImageZoom,
+    on_close: fn(&mut crate::app::Desktop, &mut rune::Tx),
+    overlay: Option<El>,
+    reduced: bool,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) {
+    layer.push(
+        rune::el()
+            .key(scrim_key)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(t.scrim)
+            .transition(motion::scrim()),
+    );
+    let viewer = rune_kit::Preview::new(
+        |s: &mut crate::app::Desktop| &mut s.widgets.image_zoom,
+        natural,
+        picture,
+    )
+    .icons(&super::MINUS, &super::PLUS)
+    .on_close(on_close)
+    .build(zoom, &t.overlay, window, reduced);
+    layer.push(viewer.children(overlay));
+}
+
 /// Appends an iterator of [`MenuItem`]s onto `menu`.
 pub fn menu_items(menu: Menu, items: impl IntoIterator<Item = MenuItem>) -> Menu {
     items.into_iter().fold(menu, Menu::item)

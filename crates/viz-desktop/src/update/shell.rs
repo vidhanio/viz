@@ -32,6 +32,8 @@ pub enum ShellMsg {
         title: String,
         /// Optional toast detail.
         detail: Option<String>,
+        /// Semantic toast tone.
+        tone: crate::ui::Tone,
     },
 }
 
@@ -79,8 +81,16 @@ pub(super) fn update(model: &mut Model, msg: ShellMsg) -> Vec<Effect> {
                 width: Some(model.panels.sidebar.width),
             });
         }
-        ShellMsg::ShowToast { title, detail } => {
-            effects.push(Effect::Toast { title, detail });
+        ShellMsg::ShowToast {
+            title,
+            detail,
+            tone,
+        } => {
+            effects.push(Effect::Toast {
+                title,
+                detail,
+                tone,
+            });
         }
     }
     effects

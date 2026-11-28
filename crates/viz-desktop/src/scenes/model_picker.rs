@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    model::{MODEL_PICKER, ModelMenuState, ModelRef, NewThread, PickerColumn, RailTab},
+    model::{ModelMenuState, ModelRef, NewThread, Picker, PickerColumn, RailTab},
 };
 
 fn levels(values: &[&str], default: &str) -> DependentOption {
@@ -291,7 +291,7 @@ fn on_draft(s: &mut Desktop, harness: &str) {
 }
 
 fn open(s: &mut Desktop) {
-    s.model.composer.open_picker = Some(MODEL_PICKER.into());
+    s.model.composer.open_picker = Some(Picker::Model);
     s.model.composer.model_menu = ModelMenuState::default();
     s.model.composer.draft_focused = false;
 }

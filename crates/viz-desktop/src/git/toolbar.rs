@@ -1,24 +1,20 @@
 //! Where an open thread runs in its Git project: the project's own checkout
 //! or a linked worktree.
 
-use std::path::Path;
-
 use rune::{El, Icon, Tx, icon, text};
 use rune_kit::{Menu, MenuItem, Placement};
 use viz_client::protocol::{Project, ThreadId, WorktreeTarget};
 
 use crate::{
     app::Desktop,
-    model::Checkouts,
+    model::{Picker, worktree_label},
     theme::{ICON_SMALL, Size, Theme},
     ui,
     update::{ComposerMsg, Msg, SelectionMsg},
 };
 
-/// The `open_picker` value of a draft's checkout picker.
-pub const DRAFT_CHECKOUT: &str = "draft-checkout";
-/// The `open_picker` value of the toolbar's checkout menu.
-pub const THREAD_CHECKOUT: &str = "thread-checkout";
+/// Element key prefix for the toolbar's checkout menu.
+const THREAD_CHECKOUT: &str = "thread-checkout";
 
 /// The open thread's branch in the toolbar, for a Git project; its menu
 /// moves the thread between the project checkout and worktrees.
@@ -31,7 +27,7 @@ pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El>
         .as_deref()
         .and_then(|path| m.cache().project(path))
         .filter(|project| project.git)?;
-    let open = m.composer.open_picker.as_deref() == Some(THREAD_CHECKOUT) && m.connected();
+    let open = m.composer.open_picker == Some(Picker::ThreadCheckout) && m.connected();
     let worktree = thread.worktree.as_ref();
     let branch = worktree.map_or(project.branch.as_deref(), |worktree| {
         worktree.branch.as_deref()
@@ -49,7 +45,7 @@ pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El>
     let disabled = !m.connected() || m.busy();
     let mut trigger = trigger(THREAD_CHECKOUT, label, glyph, open, disabled, t);
     if !disabled {
-        trigger = trigger.on_press_tx(toggle(THREAD_CHECKOUT, &project.path));
+        trigger = trigger.on_press_tx(toggle(Picker::ThreadCheckout, &project.path));
     }
     let mismatch = worktree.is_none()
         && m.git
@@ -149,27 +145,13 @@ fn move_items(
     menu
 }
 
-/// A worktree's branch, or its directory name when detached or unknown.
-fn worktree_label(checkouts: Option<&Checkouts>, path: &str) -> String {
-    checkouts
-        .and_then(|checkouts| checkouts.worktrees.iter().find(|w| w.path == path))
-        .and_then(|worktree| worktree.branch.clone())
-        .unwrap_or_else(|| {
-            Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path)
-                .to_owned()
-        })
-}
-
-/// Opens or closes picker `key`, loading `project`'s checkouts on open.
-fn toggle(key: &'static str, project: &str) -> impl Fn(&mut Desktop, &mut Tx) + 'static {
+/// Opens or closes `picker`, loading `project`'s checkouts on open.
+fn toggle(picker: Picker, project: &str) -> impl Fn(&mut Desktop, &mut Tx) + 'static {
     let project = project.to_owned();
     move |s: &mut Desktop, tx| {
         s.dispatch(
             Msg::Composer(ComposerMsg::ToggleCheckoutPicker {
-                key: key.to_owned(),
+                picker,
                 project: project.clone(),
             }),
             tx,

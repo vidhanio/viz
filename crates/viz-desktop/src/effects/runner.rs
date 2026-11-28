@@ -54,9 +54,13 @@ impl Desktop {
                         _ = tx.open_url(&url);
                     }
                 }
-                Effect::Toast { title, detail } => {
+                Effect::Toast {
+                    title,
+                    detail,
+                    tone,
+                } => {
                     if let Some(tx) = tx.as_deref_mut() {
-                        self.show_toast(tx, title, detail);
+                        self.show_toast(tx, title, detail, tone);
                     }
                 }
                 Effect::UndoToast {
@@ -174,7 +178,7 @@ impl Desktop {
                 }
                 super::offline::Offline::Toast => {
                     if let Some(tx) = tx {
-                        self.show_toast(tx, "Offline", None);
+                        self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
                     }
                 }
                 super::offline::Offline::Attach { .. }
@@ -218,40 +222,11 @@ impl Desktop {
                 end,
                 insertion,
             } => {
-                let draft = &mut self.widgets.draft;
-                draft.set_selection(start, end);
-                draft.insert(&insertion);
-                if !insertion.ends_with(' ')
-                    && let Some(separator) = draft.text[draft.focus..].chars().next()
-                {
-                    draft.set_caret(draft.focus + separator.len_utf8());
-                }
+                replace_draft_range(&mut self.widgets.draft, start, end, &insertion);
                 self.update_draft_outline();
             }
             EditSync::InsertDraftRefs(refs) => {
-                let draft = &mut self.widgets.draft;
-                let start = draft.anchor.min(draft.focus).min(draft.text.len());
-                let leading_space = draft.text[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| !ch.is_whitespace());
-                draft.undo_group(|edit| {
-                    if leading_space {
-                        edit.insert(" ");
-                    }
-                    for (reference, label) in refs {
-                        edit.insert_pill(reference.mark(), &label);
-                        if edit.text[edit.focus..].starts_with(char::is_whitespace) {
-                            let separator = edit.text[edit.focus..]
-                                .chars()
-                                .next()
-                                .expect("whitespace follows pill");
-                            edit.set_caret(edit.focus + separator.len_utf8());
-                        } else {
-                            edit.insert(" ");
-                        }
-                    }
-                });
+                insert_draft_refs(&mut self.widgets.draft, refs);
                 self.update_draft_outline();
             }
             EditSync::InsertDraftPill {
@@ -261,15 +236,14 @@ impl Desktop {
                 label,
                 trailing_space,
             } => {
-                let draft = &mut self.widgets.draft;
-                draft.undo_group(|edit| {
-                    edit.replace_with_pill(start..end, id, &label);
-                    if trailing_space {
-                        edit.insert(" ");
-                    } else if let Some(separator) = edit.text[edit.focus..].chars().next() {
-                        edit.set_caret(edit.focus + separator.len_utf8());
-                    }
-                });
+                insert_draft_pill(
+                    &mut self.widgets.draft,
+                    start,
+                    end,
+                    id,
+                    &label,
+                    trailing_space,
+                );
                 self.update_draft_outline();
             }
         }
@@ -286,4 +260,78 @@ impl Desktop {
             EditTarget::DraftBranchQuery => &mut self.widgets.draft_branch_query,
         }
     }
+}
+
+fn clamp_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let start = text.floor_char_boundary(start.min(text.len()));
+    let end = text.floor_char_boundary(end.clamp(start, text.len()));
+    (start, end)
+}
+
+fn replace_draft_range(draft: &mut TextEdit, start: usize, end: usize, insertion: &str) {
+    let (start, end) = clamp_bounds(&draft.text, start, end);
+    draft.set_selection(start, end);
+    draft.insert(insertion);
+    let focus = draft
+        .text
+        .floor_char_boundary(draft.focus.min(draft.text.len()));
+    if !insertion.ends_with(' ')
+        && let Some(separator) = draft.text.get(focus..).and_then(|s| s.chars().next())
+    {
+        draft.set_caret(focus + separator.len_utf8());
+    }
+}
+
+fn insert_draft_refs(draft: &mut TextEdit, refs: Vec<(viz_client::core::PillRef, String)>) {
+    let start = draft
+        .text
+        .floor_char_boundary(draft.anchor.min(draft.focus).min(draft.text.len()));
+    let leading_space = draft
+        .text
+        .get(..start)
+        .and_then(|s| s.chars().next_back())
+        .is_some_and(|ch| !ch.is_whitespace());
+    draft.undo_group(|edit| {
+        if leading_space {
+            edit.insert(" ");
+        }
+        for (reference, label) in refs {
+            edit.insert_pill(reference.mark(), &label);
+            let focus = edit
+                .text
+                .floor_char_boundary(edit.focus.min(edit.text.len()));
+            if let Some(separator) = edit
+                .text
+                .get(focus..)
+                .and_then(|s| s.chars().next())
+                .filter(|ch| ch.is_whitespace())
+            {
+                edit.set_caret(focus + separator.len_utf8());
+            } else {
+                edit.insert(" ");
+            }
+        }
+    });
+}
+
+fn insert_draft_pill(
+    draft: &mut TextEdit,
+    start: usize,
+    end: usize,
+    id: String,
+    label: &str,
+    trailing_space: bool,
+) {
+    let (start, end) = clamp_bounds(&draft.text, start, end);
+    draft.undo_group(|edit| {
+        edit.replace_with_pill(start..end, id, label);
+        let focus = edit
+            .text
+            .floor_char_boundary(edit.focus.min(edit.text.len()));
+        if trailing_space {
+            edit.insert(" ");
+        } else if let Some(separator) = edit.text.get(focus..).and_then(|s| s.chars().next()) {
+            edit.set_caret(focus + separator.len_utf8());
+        }
+    });
 }

@@ -99,7 +99,7 @@ pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
 
     let card = motion::shared_surface("composer-shell", card);
 
-    if m.can_attach() || (is_home && m.connected()) {
+    if m.can_attach_here() {
         card.on_drop_files(attachment_io::drop_files)
             .on_drop_hover(|s: &mut Desktop, over, tx| {
                 s.dispatch(Msg::Composer(ComposerMsg::SetDragOver(over)), tx);

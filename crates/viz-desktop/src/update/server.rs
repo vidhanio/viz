@@ -174,6 +174,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 Err(detail) => effects.push(Effect::Toast {
                     title: "Couldn’t load harnesses".into(),
                     detail: Some(detail),
+                    tone: crate::ui::Tone::Danger,
                 }),
             }
         }
@@ -279,6 +280,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                     effects.push(Effect::Toast {
                         title: "Couldn’t load model options".into(),
                         detail: Some(error),
+                        tone: crate::ui::Tone::Danger,
                     });
                 }
             }
@@ -290,6 +292,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 effects.push(Effect::Toast {
                     title: "Couldn’t save draft change".into(),
                     detail: Some(detail),
+                    tone: crate::ui::Tone::Danger,
                 });
             }
         }
@@ -310,10 +313,11 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             detail,
         } => {
             let cache = model.envs.entry(recovery.environment).or_default();
-            cache.queued_drafts.entry(run).or_insert(recovery.draft);
+            cache.insert_queued_draft(run, recovery.draft);
             effects.push(Effect::Toast {
                 title: "Couldn’t update queued input".into(),
                 detail: Some(detail),
+                tone: crate::ui::Tone::Danger,
             });
         }
         ServerMsg::ProjectPalette {
@@ -347,17 +351,16 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 Ok(checkouts) => {
                     model
                         .cache_mut()
-                        .checkouts
-                        .insert(project, AsyncSlot::Ready(checkouts));
+                        .insert_checkout(project, AsyncSlot::Ready(checkouts));
                 }
                 Err(error) => {
                     model
                         .cache_mut()
-                        .checkouts
-                        .insert(project, AsyncSlot::Error(error.clone()));
+                        .insert_checkout(project, AsyncSlot::Error(error.clone()));
                     effects.push(Effect::Toast {
                         title: "Couldn’t list branches".into(),
                         detail: Some(error),
+                        tone: crate::ui::Tone::Danger,
                     });
                 }
             }
@@ -398,12 +401,14 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             effects.push(Effect::Toast {
                 title,
                 detail: Some(detail),
+                tone: crate::ui::Tone::Danger,
             });
         }
         ServerMsg::RequestFailed { title, detail } => {
             effects.push(Effect::Toast {
                 title,
                 detail: Some(detail),
+                tone: crate::ui::Tone::Danger,
             });
         }
         ServerMsg::ThreadForked {
@@ -418,6 +423,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                     Err(detail) => effects.push(Effect::Toast {
                         title: "Couldn’t fork thread".into(),
                         detail: Some(detail),
+                        tone: crate::ui::Tone::Danger,
                     }),
                 }
             }

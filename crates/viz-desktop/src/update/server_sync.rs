@@ -190,6 +190,9 @@ pub(super) fn apply_thread_state(
     _effects: &mut Vec<Effect>,
 ) {
     let live = state.live.take();
+    if model.selection.selected() == Some(thread) {
+        model.requests.prune_to_active(&state.requests);
+    }
     let open = model.cache_mut().open_thread_mut(thread);
     open.transcript.sync_acp(live.as_ref());
     open.state = Some(state);
@@ -246,6 +249,7 @@ pub(super) fn apply_history_loaded(
         effects.push(Effect::Toast {
             title: "Couldn’t load message history".into(),
             detail: None,
+            tone: crate::ui::Tone::Danger,
         });
         return;
     };
@@ -283,6 +287,7 @@ pub(super) fn apply_history_loaded(
                 effects.push(Effect::Toast {
                     title: "Message is no longer available".into(),
                     detail: None,
+                    tone: crate::ui::Tone::Warning,
                 });
             }
         }
@@ -339,6 +344,7 @@ pub(super) fn apply_select_failed(
     effects.push(Effect::Toast {
         title: "Request failed".into(),
         detail: Some(error),
+        tone: crate::ui::Tone::Danger,
     });
 }
 
@@ -392,6 +398,7 @@ pub(super) fn finish_submission(
             effects.push(Effect::Toast {
                 title: "Request failed".into(),
                 detail: Some(detail),
+                tone: crate::ui::Tone::Danger,
             });
         }
         SubmissionOutcome::Unknown => restore_submission(model, key.environment, pending, effects),
@@ -555,6 +562,7 @@ pub(super) fn apply_attachments_loaded(
         effects.push(Effect::Toast {
             title: "Couldn’t attach files".into(),
             detail: Some(errors.join("\n")),
+            tone: crate::ui::Tone::Danger,
         });
     }
 }

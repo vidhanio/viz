@@ -82,6 +82,36 @@ pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> Cow<'a, st
     Cow::Owned(out)
 }
 
+/// Applies the shared flat horizontal-rule table styling onto a
+/// `rune_kit::MarkdownStyle` for both user bubbles and assistant prose.
+#[must_use]
+pub fn with_table_style(
+    style: rune_kit::MarkdownStyle,
+    font: rune::TextStyle,
+    cell_pad: (f32, f32),
+    margin: (f32, f32),
+    full_width: bool,
+    t: &Theme,
+) -> rune_kit::MarkdownStyle {
+    let style = style
+        .table_outline(None)
+        .table_header_fill(rune::Color::TRANSPARENT)
+        .table_header_text(t.text_strong)
+        .table_header_weight(600.0)
+        .table_rules(t.hairline)
+        .table_flush_left(true)
+        .table_font(font)
+        .table_cell_padding(cell_pad.0, cell_pad.1)
+        .table_header_pad(cell_pad.0, cell_pad.1)
+        .table_margin(margin.0, margin.1)
+        .table_scroll_bar(t.faint.alpha(0.35), t.muted.alpha(0.55));
+    if full_width {
+        style.table_full_width(true)
+    } else {
+        style
+    }
+}
+
 /// Configures `md` with clickable `file://` and canonical `viz://` entity
 /// pills, routing every link click to [`TimelineMsg::OpenUrl`].
 pub fn with_entity_pills(

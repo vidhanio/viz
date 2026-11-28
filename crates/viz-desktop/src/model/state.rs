@@ -365,11 +365,31 @@ impl Default for PanelsState {
     }
 }
 
-/// Open context menu state for a sidebar thread card.
+/// Target element that opened a thread context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    /// A thread row inside the left sidebar.
+    SidebarThread(ThreadId),
+    /// The thread title inside the top chat header.
+    HeaderThread(ThreadId),
+}
+
+impl ContextMenuTarget {
+    /// Element key identifying the menu anchor.
+    #[must_use]
+    pub fn key(self) -> String {
+        match self {
+            Self::SidebarThread(id) => format!("thread-{id}"),
+            Self::HeaderThread(id) => format!("header-thread-{id}"),
+        }
+    }
+}
+
+/// Open context menu state for a sidebar thread card or header title.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenu {
-    /// Row element key (`thread-<id>`).
-    pub key: String,
+    /// Which thread surface opened the menu.
+    pub target: ContextMenuTarget,
     /// Pointer coordinates when opened via secondary press.
     pub point: (f32, f32),
     /// Currently expanded submenu, if any.
@@ -379,9 +399,9 @@ pub struct ContextMenu {
 impl ContextMenu {
     /// Creates a menu anchored at pointer position `(x, y)`.
     #[must_use]
-    pub fn at(key: impl Into<String>, x: f32, y: f32) -> Self {
+    pub const fn at(target: ContextMenuTarget, x: f32, y: f32) -> Self {
         Self {
-            key: key.into(),
+            target,
             point: (x, y),
             submenu: None,
         }
@@ -389,14 +409,14 @@ impl ContextMenu {
 
     /// Creates a context menu with `submenu` expanded for scene previews.
     #[must_use]
-    pub fn preview(
-        key: impl Into<String>,
+    pub const fn preview(
+        target: ContextMenuTarget,
         x: f32,
         y: f32,
         submenu: Option<ContextSubmenu>,
     ) -> Self {
         Self {
-            key: key.into(),
+            target,
             point: (x, y),
             submenu,
         }

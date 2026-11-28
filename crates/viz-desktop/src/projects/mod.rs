@@ -2,7 +2,7 @@
 
 mod settings;
 use rune::{El, Icon, col, row, text};
-pub use settings::mark;
+use rune_kit::ButtonVariant;
 use viz_client::protocol::{CloneState, EnvironmentStatus, FolderIssue, ImportSession};
 
 use crate::{
@@ -268,38 +268,30 @@ fn session_options(page: &ProjectPage, harness: &str, project: Option<&str>) -> 
         .collect()
 }
 
-pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action)> {
+pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action, ButtonVariant)> {
     Some(match &page.view {
-        View::Folders(destination) if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.issue.is_none()) => {
-            (
-                match destination {
-                    Destination::Add if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.project) => {
-                        "Open project"
-                    }
-                    Destination::Add => "Add project",
-                    Destination::Clone { .. } => "Clone",
-                    Destination::Additional(_) => "Use folder",
-                    Destination::NewProject => "Choose location",
-                },
-                Action::SubmitFolder,
-            )
+        View::Folders(destination) if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.issue.is_none()) =>
+        {
+            let (label, variant) = match destination {
+                Destination::Add if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.project) => {
+                    ("Open project", ButtonVariant::Outline)
+                }
+                Destination::Add => ("Add project", ButtonVariant::Submit),
+                Destination::Clone { .. } => ("Clone", ButtonVariant::Submit),
+                Destination::Additional(_) => ("Use folder", ButtonVariant::Submit),
+                Destination::NewProject => ("Choose location", ButtonVariant::Outline),
+            };
+            (label, Action::SubmitFolder, variant)
         }
-        View::NewFolder | View::NewProject(_) => ("Create", Action::Submit),
-        View::CloneUrl => ("Continue", Action::Submit),
-        View::Edit { .. } => ("Save", Action::Submit),
-        View::Remove(_) => ("Remove project", Action::Submit),
+        View::NewFolder | View::NewProject(_) => ("Create", Action::Submit, ButtonVariant::Submit),
+        View::CloneUrl => ("Continue", Action::Submit, ButtonVariant::Submit),
+        View::Edit { .. } => ("Save", Action::Submit, ButtonVariant::Submit),
+        View::Remove(_) => ("Remove project", Action::Submit, ButtonVariant::Danger),
         _ => return None,
     })
 }
 
-fn button(label: &str, action: Action, disabled: bool, t: &Theme) -> El {
-    let variant = match label {
-        "Remove project" => rune_kit::ButtonVariant::Danger,
-        "Add project" | "Clone" | "Save" | "Create" | "Continue" | "Use folder" => {
-            rune_kit::ButtonVariant::Submit
-        }
-        _ => rune_kit::ButtonVariant::Outline,
-    };
+fn button(label: &str, variant: ButtonVariant, action: Action, disabled: bool, t: &Theme) -> El {
     rune_kit::Button::new(label)
         .variant(variant)
         .control_size(Size::Compact.kit())
@@ -342,13 +334,13 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
             body = body.child(location);
             let mut tools = row().gap(S4);
             for (label, path) in [("Home", &data.home), ("Up", &data.parent)] {
-                if let Some(path) = path { tools = tools.child(button(label, Action::Browse(path.clone()), page.pending(), t)); }
+                if let Some(path) = path { tools = tools.child(button(label, ButtonVariant::Outline, Action::Browse(path.clone()), page.pending(), t)); }
             }
-            tools = tools.child(button(if page.show_hidden { "Hide hidden" } else { "Show hidden" }, Action::Hidden, page.pending(), t));
+            tools = tools.child(button(if page.show_hidden { "Hide hidden" } else { "Show hidden" }, ButtonVariant::Outline, Action::Hidden, page.pending(), t));
             if data.issue.is_none() {
-                tools = tools.child(button("New folder", push(View::NewFolder), page.pending(), t));
+                tools = tools.child(button("New folder", ButtonVariant::Outline, push(View::NewFolder), page.pending(), t));
                 if !data.git && *destination == Destination::Add {
-                    tools = tools.child(button("Initialize Git", Action::Init, page.pending(), t));
+                    tools = tools.child(button("Initialize Git", ButtonVariant::Outline, Action::Init, page.pending(), t));
                 }
             }
             body = body.child(tools);
@@ -366,12 +358,13 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
                         viz_client::protocol::ClonePhase::Resolving => "Resolving deltas",
                         viz_client::protocol::ClonePhase::CheckingOut => "Checking out files",
                     };
-                    body = body.child(status(&percent.map_or_else(|| phase.into(), |pct| format!("{phase} · {pct}%")), t));
-                    if let Some(percent) = percent {
+                    let clamped = percent.map(|pct| pct.min(100));
+                    body = body.child(status(&clamped.map_or_else(|| phase.into(), |pct| format!("{phase} · {pct}%")), t));
+                    if let Some(pct) = clamped {
                         body = body.child(row().h(S4).w_full().radius(S4).fill(t.selected_subtle)
-                            .child(row().h(S4).w_frac(f32::from(*percent) / 100.0).radius(S4).fill(t.accent)));
+                            .child(row().h(S4).w_frac((f32::from(pct) / 100.0).clamp(0.0, 1.0)).radius(S4).fill(t.accent)));
                     }
-                    body = body.child(button("Cancel clone", Action::CancelClone, false, t));
+                    body = body.child(button("Cancel clone", ButtonVariant::Outline, Action::CancelClone, false, t));
                 }
                 CloneState::Completed { project } => body = body.child(status(&format!("Cloned {project}"), t)),
                 CloneState::Failed { message } => body = body.child(status(message, t)),
@@ -394,11 +387,17 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
 }
 
 pub fn footer(page: &ProjectPage, t: &Theme) -> Option<El> {
-    if let Some((label, action)) = submit(page) {
-        return Some(button(label, action, page.pending(), t));
+    if let Some((label, action, variant)) = submit(page) {
+        return Some(button(label, variant, action, page.pending(), t));
     }
     if matches!(&page.data, Some(ProjectReply::Sessions(result)) if result.next.is_some()) {
-        return Some(button("Load more", Action::MoreSessions, page.pending(), t));
+        return Some(button(
+            "Load more",
+            ButtonVariant::Outline,
+            Action::MoreSessions,
+            page.pending(),
+            t,
+        ));
     }
     None
 }

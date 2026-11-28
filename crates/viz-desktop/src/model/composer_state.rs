@@ -205,6 +205,25 @@ pub struct QueuedEdit {
     pub ordinary: DraftData,
 }
 
+/// Typed identifier for whichever inline popover/picker menu is currently open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picker {
+    /// Unified model and options popover.
+    Model,
+    /// Standalone access-mode popover in the Home context strip.
+    Access,
+    /// Home hero searchable project combobox.
+    HomeProject,
+    /// Home context strip environment selector.
+    HomeEnv,
+    /// Home context strip worktree mode menu.
+    DraftCheckout,
+    /// Home context strip branch/base-ref combobox.
+    DraftBranch,
+    /// Active thread toolbar checkout move menu.
+    ThreadCheckout,
+}
+
 /// Pure composer state: active draft, pickers, completions, and model
 /// favorites.
 ///
@@ -239,8 +258,8 @@ pub struct ComposerState {
     pub draft_branch: DraftBranchPickerState,
     /// Model picker popover state.
     pub model_menu: super::ModelMenuState,
-    /// Key of whichever inline picker menu is currently open.
-    pub open_picker: Option<String>,
+    /// Whichever inline picker menu is currently open.
+    pub open_picker: Option<Picker>,
     /// User-starred model identifiers persisted in client preferences.
     pub favorite_models: Vec<String>,
     /// Active index while walking prompt history (`0` = oldest).
@@ -251,7 +270,6 @@ pub struct ComposerState {
     pub editing_queued: Option<QueuedEdit>,
     /// Whether queued messages past the first 3 are expanded.
     pub queued_expanded: bool,
-    /// Optional compact-before-send toggle when context usage is high.
     /// Clock deadline (`s`) until which Stop click guard suppresses accidental
     /// double-presses.
     pub stop_guard_until: Option<f64>,

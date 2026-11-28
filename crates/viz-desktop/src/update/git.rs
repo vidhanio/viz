@@ -195,6 +195,7 @@ fn accept_reply(
             effects.push(Effect::Toast {
                 title: "Git repository initialized".into(),
                 detail: None,
+                tone: crate::ui::Tone::Neutral,
             });
         }
         Err(error) => {
@@ -202,6 +203,7 @@ fn accept_reply(
             effects.push(Effect::Toast {
                 title: "Git request failed".into(),
                 detail: Some(error),
+                tone: crate::ui::Tone::Danger,
             });
         }
     }

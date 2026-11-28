@@ -45,25 +45,25 @@ pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
             model.requests.sending.remove(&id);
             match result {
                 Ok(()) => {
-                    model.requests.forms.remove(&id);
-                    model.requests.resolved.insert(id);
+                    model.requests.mark_resolved(id);
                 }
                 Err(detail) => {
                     return vec![Effect::Toast {
                         title: "Couldn’t answer request".into(),
                         detail: Some(detail),
+                        tone: crate::ui::Tone::Danger,
                     }];
                 }
             }
             return Vec::new();
         }
         RequestMsg::Collapse(id) => {
-            let form = model.requests.forms.entry(id).or_default();
+            let form = model.requests.form_mut(id);
             form.collapsed = !form.collapsed;
             return Vec::new();
         }
         RequestMsg::Back(id) => {
-            let form = model.requests.forms.entry(id).or_default();
+            let form = model.requests.form_mut(id);
             form.step = form.step.saturating_sub(1);
             form.error = None;
             return Vec::new();
@@ -81,7 +81,7 @@ pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
         return Vec::new();
     };
     let steps = question_fields(&schema);
-    let form = model.requests.forms.entry(id).or_default();
+    let form = model.requests.form_mut(id);
     form.error = None;
     if let Some(field) = steps.get(form.step) {
         let name = field.name;

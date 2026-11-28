@@ -145,7 +145,7 @@ fn environment_switcher(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .environment
         .as_deref()
         .or_else(|| m.connection.environments.first().map(|env| env.id.as_str()))
-        .unwrap_or("local");
+        .unwrap_or_else(|| m.active_env_key());
     let active_env = m
         .connection
         .environments

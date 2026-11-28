@@ -59,7 +59,7 @@ pub(super) fn mount(
         .children(list_children);
     let submit = projects::submit(page)
         .filter(|_| !page.pending())
-        .map(|(_, action)| action);
+        .map(|(_, action, _)| action);
     let completion = match &page.data {
         Some(ProjectReply::Folders(data)) if !page.pending() => data.completion.clone(),
         _ => None,
@@ -195,7 +195,7 @@ fn legend(folder: bool, t: &Theme) -> El {
         hints.push((&["Tab"], "Complete"));
     }
     hints.push((&["Esc"], "Close"));
-    super::key_hints(hints, t)
+    ui::hint_bar(hints, None, false, t)
 }
 
 type OptionGroup = (Option<&'static str>, Vec<(usize, projects::OptionRow)>);

@@ -53,7 +53,7 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .connection
         .environment
         .as_deref()
-        .filter(|env| *env != "local");
+        .filter(|env| !m.is_local_env(env));
 
     let items: Vec<El> = options
         .into_iter()

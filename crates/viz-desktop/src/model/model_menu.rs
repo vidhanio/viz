@@ -15,11 +15,6 @@ use viz_client::protocol::{ConfigOption, Harness, HarnessStatus, OptionKind};
 
 use super::{Model, ModelPicker, OptionRole, OptionTarget, option_role};
 
-/// `open_picker` key of the model picker popover.
-pub const MODEL_PICKER: &str = "model";
-/// `open_picker` key of the standalone access-mode popover (Home strip).
-pub const ACCESS_PICKER: &str = "access";
-
 static READY: HarnessStatus = HarnessStatus::Ready;
 
 /// A tab in the picker's harness rail.

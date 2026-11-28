@@ -110,7 +110,7 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                 let rows = items
                     .iter()
                     .enumerate()
-                    .map(|(idx, entry)| thread_mention_row(idx, entry, idx == active, now, t))
+                    .map(|(idx, entry)| thread_mention_row(m, idx, entry, idx == active, now, t))
                     .collect();
                 (
                     "&",
@@ -466,6 +466,7 @@ fn thinking_chip(
     reason = "renders unified thread and delegated-task mention rows"
 )]
 fn thread_mention_row(
+    m: &crate::model::Model,
     index: usize,
     entry: &ThreadMentionEntry,
     active: bool,
@@ -528,7 +529,7 @@ fn thread_mention_row(
                 TaskStatus::Failed => (t.danger, "Failed", BadgeVariant::Subtle),
                 TaskStatus::Cancelled => (t.faint, "Stopped", BadgeVariant::Subtle),
             };
-            let sub = if environment == "local" {
+            let sub = if m.is_local_env(environment) {
                 Some("Task".to_owned())
             } else {
                 Some(format!("Task · {environment}"))

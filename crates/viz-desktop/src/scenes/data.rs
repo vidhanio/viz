@@ -292,7 +292,11 @@ pub(super) fn option(
     }
 }
 
-pub(super) use crate::model::time::now_ms;
+/// Deterministic reference timestamp for headless preview scenes
+/// (`2025-11-28T08:00:00Z`), avoiding wall-clock drift in snapshots.
+pub(super) const fn now_ms() -> i64 {
+    1_764_316_800_000
+}
 
 pub(super) fn preview_thread(
     entries: impl IntoIterator<Item = EntryData>,

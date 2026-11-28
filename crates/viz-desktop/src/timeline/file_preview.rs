@@ -3,7 +3,7 @@
 //! lightbox for images), plus `file://` link parsing.
 
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, rich, row, text};
-use rune_kit::{IconButtonVariant, Preview, ScrollBar, ScrollBarStyle, file_icon};
+use rune_kit::{IconButtonVariant, ScrollBar, ScrollBarStyle, file_icon};
 
 use crate::{
     app::Desktop,
@@ -55,11 +55,15 @@ pub fn path_to_file_url(path: &str) -> Option<String> {
     url::Url::from_file_path(path).ok().map(String::from)
 }
 
-/// Converts a normalized location to the preview's line index type.
+/// Converts a normalized location to the preview's line index type, preserving
+/// single-line jumps when `end_line` is absent.
 #[must_use]
 pub(super) fn line_range(location: viz_client::protocol::Location) -> Option<(usize, usize)> {
-    let start = usize::try_from(location.line?).ok()?;
-    let end = usize::try_from(location.end_line?).ok()?;
+    let start = usize::try_from(location.line?).ok().filter(|&n| n > 0)?;
+    let end = location
+        .end_line
+        .and_then(|end| usize::try_from(end).ok())
+        .map_or(start, |end| end.max(start));
     Some((start, end))
 }
 
@@ -249,23 +253,7 @@ fn mount_image_lightbox(
             },
         );
     let window = [s.model.panels.window_width, s.model.panels.window_height];
-    layer.push(
-        el().key("file-preview-img-scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(t.scrim)
-            .transition(motion::scrim()),
-    );
-    let viewer = Preview::new(
-        |s: &mut Desktop| &mut s.widgets.image_zoom,
-        natural,
-        picture,
-    )
-    .icons(&ui::MINUS, &ui::PLUS)
-    .on_close(|s: &mut Desktop, tx| {
-        s.dispatch(Msg::Timeline(TimelineMsg::CloseFilePreview), tx);
-    })
-    .build(&s.widgets.image_zoom, &t.overlay, window, reduced);
-    layer.push(viewer.children(file_action(s, preview, t).map(|button| {
+    let action_overlay = file_action(s, preview, t).map(|button| {
         row()
             .pin(None, Some(S16), Some(S16), None)
             .padding(S4)
@@ -273,7 +261,21 @@ fn mount_image_lightbox(
             .fill(t.surface_raised)
             .border(HAIRLINE, t.border_overlay)
             .child(button)
-    })));
+    });
+    ui::image_lightbox(
+        "file-preview-img-scrim",
+        window,
+        natural,
+        picture,
+        &s.widgets.image_zoom,
+        |s: &mut Desktop, tx| {
+            s.dispatch(Msg::Timeline(TimelineMsg::CloseFilePreview), tx);
+        },
+        action_overlay,
+        reduced,
+        t,
+        layer,
+    );
 }
 
 #[expect(
@@ -344,8 +346,8 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
     if let Some(size) = match &preview.body {
         FilePreviewBody::Text { size, .. }
         | FilePreviewBody::Binary { size, .. }
-        | FilePreviewBody::Image { size, .. } => usize::try_from(*size).ok(),
-        FilePreviewBody::EntryText { text, .. } => Some(text.len()),
+        | FilePreviewBody::Image { size, .. } => Some(*size),
+        FilePreviewBody::EntryText { text, .. } => Some(text.len() as u64),
         FilePreviewBody::Loading | FilePreviewBody::Error(_) => None,
     } {
         bar = bar.child(text(compact_bytes(size)).font(t.mono_micro).color(t.faint));
@@ -562,7 +564,7 @@ fn loading_body(t: &Theme) -> El {
 }
 
 fn binary_body(path: &str, mime: &str, size: u64, t: &Theme) -> El {
-    let size_text = usize::try_from(size).map_or_else(|_| format!("{size} B"), compact_bytes);
+    let size_text = compact_bytes(size);
     col()
         .key("file-preview-binary")
         .w_full()

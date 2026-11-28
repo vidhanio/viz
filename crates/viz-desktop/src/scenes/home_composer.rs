@@ -16,8 +16,7 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    model::{DraftAttachment, NewThread},
-    update::HOME_PROJECT_PICKER,
+    model::{DraftAttachment, NewThread, Picker},
 };
 
 /// Tiny 8×8 RGB PNG for deterministic attachment thumbnail previews.
@@ -116,7 +115,7 @@ pub(super) fn home_project_menu(s: &mut Desktop) {
         git: false,
         branch: None,
     });
-    s.model.composer.open_picker = Some(HOME_PROJECT_PICKER.into());
+    s.model.composer.open_picker = Some(Picker::HomeProject);
     s.sync_widgets_from_model();
 }
 
