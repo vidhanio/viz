@@ -211,6 +211,7 @@ impl Tasks {
         input: DelegateInput,
         attachments: Vec<viz_protocol::peer::PeerAttachment>,
     ) -> Result<Task, Error> {
+        let environment_for_wake = environment.clone();
         let local_env = self.peers.local.clone();
         let tasks = Arc::clone(self);
         let (id, awaited, created) = self
@@ -271,6 +272,7 @@ impl Tasks {
             })
             .await?;
         if created {
+            self.peers.wake(&environment_for_wake);
             self.signal_upsert(&id, Some(parent));
             self.scan.notify_one();
         }
@@ -382,11 +384,13 @@ impl Tasks {
             return Ok(self.task(current));
         }
         self.apply(task, Command::Cancel).await?;
-        if current.environment == self.peers.local
-            && let Some(receipt) = current.state.phase.receipt()
-        {
-            self.record_and_stop_local(receipt.thread, receipt.run)
-                .await?;
+        if current.environment == self.peers.local {
+            if let Some(receipt) = current.state.phase.receipt() {
+                self.record_and_stop_local(receipt.thread, receipt.run)
+                    .await?;
+            }
+        } else {
+            self.peers.wake(&current.environment);
         }
         self.scan.notify_one();
         Ok(self

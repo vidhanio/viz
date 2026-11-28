@@ -143,8 +143,8 @@ impl Server {
 
 handlers! {
     ROUTES for Server {
-        ListEnvironments, |server, _| {
-            Ok(EnvironmentList { environments: server.peers.list().await })
+        ListEnvironments, sync |server, _| {
+            Ok(EnvironmentList { environments: server.peers.list() })
         }
     }
 }

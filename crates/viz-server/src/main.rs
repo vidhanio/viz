@@ -144,12 +144,14 @@ async fn run(
         &config,
         host,
         Arc::clone(&workspace),
-        peers,
+        Arc::clone(&peers),
         Arc::clone(&tasks),
         stop.clone(),
     ));
     let mut supervisor = None;
+    let mut peer_links = None;
     let result = async {
+        peer_links = Some(peers.resume(&stop));
         workspace.resume().await?;
         supervisor = Some(tasks.resume());
         server.run(&config, unix).await
@@ -160,6 +162,9 @@ async fn run(
     tasks.shutdown();
     if let Some(supervisor) = supervisor {
         let _ = supervisor.await;
+    }
+    if let Some(peer_links) = peer_links {
+        peer_links.wait().await;
     }
     workspace.shutdown().await;
     mcp.stop();

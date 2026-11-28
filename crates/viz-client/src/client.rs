@@ -119,6 +119,11 @@ impl Client {
         self.transport.is_closed()
     }
 
+    /// Completes once this connection closes.
+    pub async fn closed(&self) {
+        self.transport.closed().await;
+    }
+
     /// Closes this WebSocket and fails calls that are still pending.
     pub fn close(&self) {
         self.transport.close();

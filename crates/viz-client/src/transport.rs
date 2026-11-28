@@ -307,6 +307,10 @@ impl<V: Send + 'static> Transport<V> {
         self.cancel.is_cancelled() || self.outgoing.is_closed()
     }
 
+    pub async fn closed(&self) {
+        self.cancel.cancelled().await;
+    }
+
     pub fn next_id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }

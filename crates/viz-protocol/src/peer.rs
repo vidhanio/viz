@@ -72,12 +72,17 @@ impl PeerMethod for RetractTask {
 
 /// Query the assigned run and optionally durably stop its family.
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProgressRequest {
     pub thread: ThreadId,
     pub run: RunId,
     #[serde(default)]
     pub cancel: bool,
+    /// Optional long-poll duration in milliseconds before returning an open
+    /// run; the receiver caps this window and returns earlier if the run
+    /// advances, settles, or is cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
 
 impl PeerMethod for ProgressRequest {}

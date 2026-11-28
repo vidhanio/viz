@@ -160,7 +160,7 @@ impl Tools {
                 let _: Empty = decode(args)?;
                 output(
                     &EnvironmentList {
-                        environments: self.peers.list().await,
+                        environments: self.peers.list(),
                     },
                     None,
                 )

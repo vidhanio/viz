@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::{sync::broadcast, time};
 use viz_protocol::{
-    RunId, TaskId, ThreadId,
+    RunId, RunStatus, TaskId, ThreadId,
     peer::{FollowUp, ProgressRequest, ProgressResult},
 };
 
@@ -17,9 +17,16 @@ use crate::{
     error::Error,
     workspace::{
         Change, EntityChange, NewWake, Woken,
-        decisions::tasks::{self as decisions, Command, Step, WakeSource},
+        decisions::{
+            runs::is_open,
+            tasks::{self as decisions, Command, Step, WakeSource},
+        },
     },
 };
+
+/// Upper bound on server-side long-poll duration for peer `task.progress`
+/// calls.
+const MAX_PROGRESS_WAIT: Duration = Duration::from_secs(30);
 
 impl Tasks {
     /// Give the parent thread a settled result.
@@ -133,7 +140,7 @@ impl Tasks {
         };
         let acknowledged = self
             .peers
-            .call::<FollowUp>(environment, &request, Duration::ZERO)
+            .call_if_connected::<FollowUp>(environment, &request, Duration::ZERO)
             .await?;
         if acknowledged {
             let env_owned = environment.to_owned();
@@ -299,9 +306,50 @@ impl Tasks {
             thread,
             run,
             cancel,
+            wait_ms,
         } = request;
-        let (run_progress, _) = self.progress_once(thread, run, cancel).await?;
-        Ok(ProgressResult { run: run_progress })
+        let wait = wait_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| Duration::from_millis(ms).min(MAX_PROGRESS_WAIT));
+        let mut runs = self.workspace.subscribe();
+        let mut tasks = self.changed.subscribe();
+        let (initial, _) = self.progress_once(thread, run, cancel).await?;
+        let Some(wait) = wait else {
+            return Ok(ProgressResult { run: initial });
+        };
+        let Some(initial_status) = initial
+            .as_ref()
+            .map(|run| run.state.status())
+            .filter(|status| is_open(*status))
+        else {
+            return Ok(ProgressResult { run: initial });
+        };
+        let deadline = time::Instant::now() + wait;
+        let timer = time::sleep_until(deadline);
+        tokio::pin!(timer);
+        loop {
+            let woken = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => false,
+                () = &mut timer => false,
+                () = wait_progress_change(
+                    thread,
+                    initial_status == RunStatus::Queued,
+                    &mut runs,
+                    &mut tasks,
+                ) => true,
+            };
+            let (latest, _) = self.progress_once(thread, run, cancel).await?;
+            if !woken {
+                return Ok(ProgressResult { run: latest });
+            }
+            let unchanged = latest
+                .as_ref()
+                .is_some_and(|run| run.state.status() == initial_status);
+            if !unchanged {
+                return Ok(ProgressResult { run: latest });
+            }
+        }
     }
 
     async fn progress_once(
@@ -444,6 +492,50 @@ async fn decide_follow_up(
     };
     let decision = decisions::follow_up(task.as_ref().map(|task| &task.state), child, stopped)?;
     Ok((task, decision))
+}
+
+async fn wait_progress_change(
+    thread: ThreadId,
+    queued: bool,
+    runs: &mut broadcast::Receiver<Change>,
+    tasks: &mut broadcast::Receiver<()>,
+) {
+    let workspace_event = async {
+        loop {
+            match runs.recv().await {
+                Ok(
+                    Change::Settled(settled)
+                    | Change::Entity {
+                        change: EntityChange::ThreadRemoved(settled),
+                        ..
+                    },
+                ) if settled == thread => return,
+                Ok(Change::Thread(changed)) if queued && changed == thread => return,
+                Ok(Change::Entity {
+                    change:
+                        EntityChange::TaskUpsert(_)
+                        | EntityChange::TaskRemoved(_)
+                        | EntityChange::Resync,
+                    ..
+                })
+                | Err(broadcast::error::RecvError::Lagged(_)) => return,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    };
+    let task_event = async {
+        match tasks.recv().await {
+            Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = workspace_event => {},
+        () = task_event => {},
+    }
 }
 
 async fn wait_stop_change(

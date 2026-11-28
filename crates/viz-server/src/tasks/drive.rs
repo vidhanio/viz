@@ -4,7 +4,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{Semaphore, broadcast},
+    sync::{Semaphore, broadcast, watch},
     task::JoinHandle,
     time,
 };
@@ -15,6 +15,7 @@ use viz_protocol::{
 
 use super::{Job, POLL, Tasks, store};
 use crate::{
+    environments::LinkState,
     error::Error,
     workspace::{
         Change, EntityChange,
@@ -29,6 +30,8 @@ const MAX_CONCURRENT_JOBS: usize = 64;
 /// Reserve capacity for stop and follow-up propagation even during a peer
 /// outage.
 const CONTROL_SLOTS: usize = 2;
+/// Server-side long-poll window requested on remote `task.progress` calls.
+const REMOTE_PROGRESS_WAIT_MS: u64 = 25_000;
 
 impl Tasks {
     /// Tracks pending jobs across waits while limiting the concurrently due
@@ -97,24 +100,7 @@ impl Tasks {
                 tokio::spawn(async move {
                     tokio::select! {
                         () = tasks.shutdown.cancelled() => {},
-                        () = async {
-                            let mut task_changes = tasks.changed.subscribe();
-                            let result = {
-                                let _slot = slots.acquire().await.expect("task slots stay open");
-                                tasks.send_follow_up(&environment, &task, run).await
-                            };
-                            match result {
-                                Ok(true) => {}
-                                Ok(false) if tasks.is_local(&environment) => {
-                                    wait_task_change(&mut task_changes).await;
-                                }
-                                Ok(false) => time::sleep(POLL).await,
-                                Err(error) => {
-                                    tracing::debug!(%task, %run, %error, "delivering task follow-up");
-                                    time::sleep(POLL).await;
-                                }
-                            }
-                        } => {}
+                        () = tasks.drive_follow_up(&environment, &task, run, &slots) => {},
                     }
                     tasks.scan.notify_one();
                 })
@@ -132,18 +118,75 @@ impl Tasks {
         }
     }
 
+    async fn drive_follow_up(
+        &self,
+        environment: &str,
+        task: &TaskId,
+        run: viz_protocol::RunId,
+        slots: &Semaphore,
+    ) {
+        let mut task_changes = self.changed.subscribe();
+        let peer_link = (!self.is_local(environment))
+            .then(|| self.peers.subscribe(environment))
+            .flatten();
+        if let Some(mut link) = peer_link
+            && !link.borrow_and_update().is_connected()
+        {
+            wait_peer_connected(&mut link).await;
+            return;
+        }
+        let result = {
+            let _slot = slots.acquire().await.expect("task slots stay open");
+            self.send_follow_up(environment, task, run).await
+        };
+        match result {
+            Ok(true) => {}
+            Ok(false) if self.is_local(environment) => {
+                wait_task_change(&mut task_changes).await;
+            }
+            Ok(false) => time::sleep(POLL).await,
+            Err(error) => {
+                tracing::debug!(%task, %run, %error, "delivering task follow-up");
+                if let Some(mut link) = self.peers.subscribe(environment)
+                    && !link.borrow_and_update().is_connected()
+                {
+                    wait_peer_connected(&mut link).await;
+                } else {
+                    time::sleep(POLL).await;
+                }
+            }
+        }
+    }
+
     async fn drive_task(&self, id: &TaskId, slots: &Semaphore) {
+        let mut last_reachable: Option<bool> = None;
         loop {
             let next = {
                 let _slot = slots.acquire().await.expect("task slots stay open");
-                self.advance(id).await
+                self.advance(id, &mut last_reachable).await
             };
             match next {
                 Ok(Advance::Done) => return,
                 Ok(Advance::Immediate) => {}
                 Ok(Advance::WaitTaskChange(mut changed)) => wait_task_change(&mut changed).await,
                 Ok(Advance::Settling(settling)) => settling.wait().await,
-                Ok(Advance::PeerPoll) => time::sleep(POLL).await,
+                Ok(Advance::WaitPeer {
+                    mut link,
+                    mut tasks,
+                }) => {
+                    let disconnected = !link.borrow_and_update().is_connected();
+                    if disconnected {
+                        tokio::select! {
+                            () = wait_peer_connected(&mut link) => {},
+                            () = wait_task_change(&mut tasks) => {},
+                        }
+                    } else {
+                        tokio::select! {
+                            () = time::sleep(POLL) => {},
+                            () = wait_task_change(&mut tasks) => {},
+                        }
+                    }
+                }
                 Err(error) => {
                     tracing::error!(task = %id, %error, "advancing durable task");
                     time::sleep(POLL).await;
@@ -153,7 +196,11 @@ impl Tasks {
     }
 
     /// Take the persisted task's next step, and record what came of it.
-    async fn advance(&self, id: &TaskId) -> Result<Advance, Error> {
+    async fn advance(
+        &self,
+        id: &TaskId,
+        last_reachable: &mut Option<bool>,
+    ) -> Result<Advance, Error> {
         let task_changes = self.changed.subscribe();
         let id_owned = *id;
         let task = match self
@@ -167,15 +214,33 @@ impl Tasks {
             Err(error) => return Err(error),
         };
         let target = task.environment.as_str();
-        let was_reachable = self.peers.reachable(target);
-        let advance = match decisions::next(&task.state) {
+        let before = last_reachable.unwrap_or_else(|| self.peers.reachable(target));
+        let now_reachable = self.peers.reachable(target);
+        if before != now_reachable {
+            self.signal_upsert(id, None);
+        }
+        *last_reachable = Some(now_reachable);
+        let step = decisions::next(&task.state);
+        if !self.is_local(target)
+            && matches!(step, Step::Send | Step::Retract | Step::Poll { .. })
+            && let Some(link) = self.peers.subscribe(target)
+            && !link.borrow().is_connected()
+        {
+            return Ok(Advance::WaitPeer {
+                link,
+                tasks: task_changes,
+            });
+        }
+        let advance = match step {
             Step::Offer => {
                 self.apply(id, Command::Offer).await?;
                 Ok(Advance::Immediate)
             }
-            Step::Send => self.offer(id, target).await,
-            Step::Retract => self.retract(id, target).await,
-            Step::Poll { receipt, cancel } => self.poll(id, target, receipt, cancel).await,
+            Step::Send => self.offer(id, target, task_changes).await,
+            Step::Retract => self.retract(id, target, task_changes).await,
+            Step::Poll { receipt, cancel } => {
+                self.poll(id, target, receipt, cancel, task_changes).await
+            }
             Step::Deliver(_) if self.held(id) => Ok(Advance::WaitTaskChange(task_changes)),
             Step::Deliver(_) => {
                 self.deliver(id).await?;
@@ -183,7 +248,9 @@ impl Tasks {
             }
             Step::Done => Ok(Advance::Done),
         };
-        if was_reachable != self.peers.reachable(target) {
+        let after = self.peers.reachable(target);
+        if *last_reachable != Some(after) {
+            *last_reachable = Some(after);
             self.signal_upsert(id, None);
         }
         advance
@@ -191,7 +258,12 @@ impl Tasks {
 
     /// An answer that never arrives decides nothing: the offer is repeated
     /// until the receiver admits or refuses it, or it is retracted.
-    async fn offer(&self, id: &TaskId, target: &str) -> Result<Advance, Error> {
+    async fn offer(
+        &self,
+        id: &TaskId,
+        target: &str,
+        tasks: broadcast::Receiver<()>,
+    ) -> Result<Advance, Error> {
         let id_owned = *id;
         let payload = self
             .workspace
@@ -232,7 +304,7 @@ impl Tasks {
                 Some(error) => Err(error),
                 None => {
                     self.peers
-                        .call::<ReceiveTask>(target, &request, Duration::ZERO)
+                        .call_if_connected::<ReceiveTask>(target, &request, Duration::ZERO)
                         .await
                 }
             }
@@ -242,12 +314,17 @@ impl Tasks {
             Err(error) if error.rejected() => {
                 self.apply(id, Command::Refused(&error.to_string())).await?;
             }
-            Err(_) => return Ok(self.pause(target)),
+            Err(_) => return Ok(self.pause_peer(target, tasks)),
         }
         Ok(Advance::Immediate)
     }
 
-    async fn retract(&self, id: &TaskId, target: &str) -> Result<Advance, Error> {
+    async fn retract(
+        &self,
+        id: &TaskId,
+        target: &str,
+        tasks: broadcast::Receiver<()>,
+    ) -> Result<Advance, Error> {
         let request = RetractTask {
             origin_environment: self.peers.local.clone(),
             task: *id,
@@ -256,13 +333,13 @@ impl Tasks {
             self.workspace.retract(request).await
         } else {
             self.peers
-                .call::<RetractTask>(target, &request, Duration::ZERO)
+                .call_if_connected::<RetractTask>(target, &request, Duration::ZERO)
                 .await
         };
         match result {
             Ok(Some(receipt)) => self.apply(id, Command::Admitted(receipt)).await?,
             Ok(None) => self.apply(id, Command::Retracted).await?,
-            Err(_) => return Ok(self.pause(target)),
+            Err(_) => return Ok(self.pause_peer(target, tasks)),
         }
         Ok(Advance::Immediate)
     }
@@ -273,6 +350,7 @@ impl Tasks {
         target: &str,
         receipt: Received,
         cancel: bool,
+        mut task_changes: broadcast::Receiver<()>,
     ) -> Result<Advance, Error> {
         if self.is_local(target) {
             let runs = self.workspace.subscribe();
@@ -301,39 +379,74 @@ impl Tasks {
             thread: receipt.thread,
             run: receipt.run,
             cancel,
+            wait_ms: Some(REMOTE_PROGRESS_WAIT_MS),
         };
-        let Ok(reply) = self
-            .peers
-            .call::<ProgressRequest>(target, &request, Duration::ZERO)
-            .await
-        else {
-            return Ok(Advance::PeerPoll);
+        let call = self.peers.call_long_poll::<ProgressRequest>(
+            target,
+            &request,
+            Duration::from_millis(REMOTE_PROGRESS_WAIT_MS),
+        );
+        let reply = tokio::select! {
+            reply = call => reply,
+            () = self.wait_step_changed(*id, cancel, &mut task_changes) => {
+                return Ok(Advance::Immediate);
+            }
+        };
+        let Ok(reply) = reply else {
+            return Ok(self.pause_peer(target, task_changes));
         };
         match reply.run {
             None => self.apply(id, Command::Vanished).await?,
             Some(run) if (run.thread, run.id) == (receipt.thread, receipt.run) => {
                 self.apply(id, Command::Progressed(&run)).await?;
-                if is_open(run.state.status()) {
-                    return Ok(Advance::PeerPoll);
-                }
             }
             Some(_) => {
-                self.peers.mark(target, false);
-                return Ok(Advance::PeerPoll);
+                self.peers.disconnect(target);
+                return Ok(self.pause_peer(target, task_changes));
             }
         }
         Ok(Advance::Immediate)
+    }
+
+    /// Completes only when `id` itself changes out of its current poll step
+    /// (for example, cancelled locally while long-polling), so updates to
+    /// unrelated tasks do not abort an in-flight remote long-poll.
+    async fn wait_step_changed(
+        &self,
+        id: TaskId,
+        cancel: bool,
+        events: &mut broadcast::Receiver<()>,
+    ) {
+        loop {
+            wait_task_change(events).await;
+            let transitioned = match self
+                .workspace
+                .db
+                .orm_read(move |db| Box::pin(async move { store::read_task(db, id, None).await }))
+                .await
+            {
+                Ok(task) => !matches!(
+                    decisions::next(&task.state),
+                    Step::Poll { cancel: now, .. } if now == cancel
+                ),
+                Err(Error::NoTask(_)) => true,
+                Err(_) => false,
+            };
+            if transitioned {
+                return;
+            }
+        }
     }
 
     fn is_local(&self, target: &str) -> bool {
         target == self.peers.local
     }
 
-    fn pause(&self, target: &str) -> Advance {
-        if self.is_local(target) {
-            Advance::WaitTaskChange(self.changed.subscribe())
+    fn pause_peer(&self, target: &str, tasks: broadcast::Receiver<()>) -> Advance {
+        if let Some(link) = self.peers.subscribe(target) {
+            Advance::WaitPeer { link, tasks }
         } else {
-            Advance::PeerPoll
+            Advance::WaitTaskChange(tasks)
         }
     }
 
@@ -414,7 +527,12 @@ enum Advance {
     Done,
     Immediate,
     WaitTaskChange(broadcast::Receiver<()>),
-    PeerPoll,
+    /// A remote peer link is disconnected, reconnecting, or stalled: wait on
+    /// its watch channel instead of polling.
+    WaitPeer {
+        link: watch::Receiver<LinkState>,
+        tasks: broadcast::Receiver<()>,
+    },
     /// A local run is still open: wait event-driven until it advances or
     /// settles, or until a task change occurs.
     Settling(Settling),
@@ -464,6 +582,17 @@ impl Settling {
         tokio::select! {
             () = settled => {},
             () = wait_task_change(&mut self.tasks) => {},
+        }
+    }
+}
+
+async fn wait_peer_connected(link: &mut watch::Receiver<LinkState>) {
+    loop {
+        if link.borrow_and_update().is_connected() {
+            return;
+        }
+        if link.changed().await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }

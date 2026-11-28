@@ -929,7 +929,6 @@ async fn proxy(
     let (link, response) = match connected {
         Ok(pair) => pair,
         Err(error) => {
-            server.peers.mark(environment, false);
             let detail = error.to_string();
             let response = if error
                 .downcast_ref::<viz_client::Error>()
@@ -950,7 +949,9 @@ async fn proxy(
     };
     let channel = params.channel;
     let compatible = response.protocol.is_some();
-    server.peers.mark(environment, compatible);
+    if compatible && !server.peers.reachable(environment) {
+        server.peers.wake(environment);
+    }
     session::send_hello(
         &mut socket,
         json_message(&Response::new(id, Ok(response)))?,
