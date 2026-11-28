@@ -474,13 +474,16 @@ pub(crate) struct Family {
 }
 
 impl Family {
-    /// Derive progress from the root and its wakes. A finished family reports
-    /// the most recent wake's outcome unless cancellation won anywhere in the
-    /// family.
+    /// Derive progress from the root and its descendant wakes and steered runs.
+    /// A run that ended `Cancelled` because another run in the family steered
+    /// it (`steered`) counts as a steer handoff rather than a cancellation;
+    /// otherwise cancellation wins anywhere in the family. A finished family
+    /// reports the most recent non-steered descendant's outcome.
     #[must_use]
     pub(crate) fn from_runs(
         mut outcome: Option<Run>,
         mut wakes: Vec<Run>,
+        steered: &HashSet<RunId>,
         pending_delivery: bool,
     ) -> Self {
         let mut active: Vec<RunId> = outcome
@@ -498,11 +501,12 @@ impl Family {
         let cancelled_run = outcome
             .iter()
             .chain(&wakes)
-            .any(|run| matches!(run.state, RunState::Cancelled));
+            .any(|run| matches!(run.state, RunState::Cancelled) && !steered.contains(&run.id));
         if active.is_empty()
             && !pending_delivery
             && !cancelled_run
-            && let (Some(root), Some(wake)) = (&mut outcome, wakes.into_iter().next())
+            && let Some(root) = &mut outcome
+            && let Some(wake) = wakes.into_iter().find(|run| !steered.contains(&run.id))
         {
             root.state = wake.state;
         }

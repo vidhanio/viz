@@ -332,6 +332,7 @@ impl Workspace {
                                 .as_ref()
                                 .map(viz_protocol::IdempotencyKey::as_str),
                             place,
+                            steered_from: steer,
                             ..NewRun::new(&args.prompt)
                         },
                     )

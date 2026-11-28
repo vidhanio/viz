@@ -270,7 +270,7 @@ impl Workspace {
             .orm_write(async move |mut db| {
                 let active = super::sql::orm_transaction(&mut db, async |tx| {
                     let active = runs::active_run_from(tx, thread).await?;
-                    runs::promote(tx, thread, run).await?;
+                    runs::promote(tx, thread, run, active).await?;
                     if let Some(active) = active {
                         store::withdraw_pending(
                             tx,

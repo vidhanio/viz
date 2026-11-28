@@ -34,3 +34,8 @@ snapshot_name = ""
 id = 25
 name = "0025_task_sequence.sql"
 snapshot_name = ""
+
+[[migrations]]
+id = 26
+name = "0026_run_steers.sql"
+snapshot_name = ""

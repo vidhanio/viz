@@ -82,6 +82,9 @@ pub(super) struct StoredRun {
     pub(super) error: Option<String>,
     #[column(type = text)]
     pub(super) usage: Option<Json<TurnUsage>>,
+    /// The active run that this run steered, preserving task family lineage
+    /// across steering handoffs.
+    pub(super) steered_from: Option<Vec<u8>>,
 }
 
 pub(super) async fn read_queue(
@@ -199,6 +202,8 @@ pub(super) struct NewRun<'a> {
     /// user's activity.
     pub(super) by_agent: bool,
     pub(super) place: Place,
+    /// Active run being steered by this new prompt.
+    pub(super) steered_from: Option<RunId>,
 }
 
 impl<'a> NewRun<'a> {
@@ -209,6 +214,7 @@ impl<'a> NewRun<'a> {
             existing_entry: None,
             by_agent: false,
             place: Place::End,
+            steered_from: None,
         }
     }
 }
@@ -250,6 +256,10 @@ pub(super) async fn enqueue(
         .prompt_entry(
             new.existing_entry
                 .map(|entry| entry.as_uuid().as_bytes().to_vec()),
+        )
+        .steered_from(
+            new.steered_from
+                .map(|run| run.as_uuid().as_bytes().to_vec()),
         )
         .exec(db)
         .await?;
@@ -753,9 +763,44 @@ pub(super) async fn promote(
     db: &mut dyn Executor,
     thread: ThreadId,
     run: RunId,
+    steered_from: Option<RunId>,
 ) -> Result<(), Error> {
     let order = decisions::promote(&queue(db, thread).await?, run)?;
-    save_order(db, &order).await
+    save_order(db, &order).await?;
+    if let Some(active) = steered_from {
+        StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
+            .update()
+            .steered_from(Some(active.as_uuid().as_bytes().to_vec()))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Returns `(steered_from, replacement)` edges for all steered runs on
+/// `thread`.
+pub(crate) async fn steer_edges(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+) -> Result<Vec<(RunId, RunId)>, Error> {
+    let fields = StoredRun::fields();
+    StoredRun::filter(
+        fields
+            .thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(fields.steered_from().is_some()),
+    )
+    .select((fields.steered_from(), fields.id()))
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|(from, to)| {
+        let from = from
+            .as_deref()
+            .ok_or_else(|| Error::corrupt("steered run missing steered_from"))?;
+        Ok((run_id(from)?, run_id(&to)?))
+    })
+    .collect()
 }
 
 pub(super) async fn remove(

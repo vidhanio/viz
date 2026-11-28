@@ -13,7 +13,7 @@ use crate::{
         decisions::tasks::{
             self as decisions, Delivery, Family, Orphan, Phase, WakeEdge, WakeMode,
         },
-        runs::{by_ids, read_run},
+        runs::{by_ids, read_run, steer_edges},
     },
 };
 
@@ -530,7 +530,7 @@ pub(super) async fn snapshot(
         .any(|task| matches!(task.delivery, Delivery::Owed(_)));
     let wakes = by_ids(db, thread, &family.wakes).await?;
     Ok((
-        Family::from_runs(root, wakes, pending_delivery),
+        Family::from_runs(root, wakes, &family.steered, pending_delivery),
         family.tasks,
     ))
 }
@@ -538,6 +538,7 @@ pub(super) async fn snapshot(
 struct FamilyRows {
     tasks: Vec<Member>,
     wakes: HashSet<RunId>,
+    steered: HashSet<RunId>,
 }
 
 /// What a family needs to know of a task, which excludes its result.
@@ -610,11 +611,26 @@ async fn family(db: &mut dyn Executor, thread: ThreadId, run: RunId) -> Result<F
             wake: wake?,
         })
     }));
+    let steers = steer_edges(db, thread).await?;
+    edges.extend(
+        steers
+            .iter()
+            .map(|&(parent, wake)| WakeEdge { parent, wake }),
+    );
     let mut wakes = decisions::descendants(run, edges);
+    let steered = steers
+        .into_iter()
+        .filter(|(from, _)| wakes.contains(from))
+        .map(|(from, _)| from)
+        .collect();
     let tasks = tasks
         .into_iter()
         .filter(|task| wakes.contains(&task.parent))
         .collect();
     wakes.remove(&run);
-    Ok(FamilyRows { tasks, wakes })
+    Ok(FamilyRows {
+        tasks,
+        wakes,
+        steered,
+    })
 }

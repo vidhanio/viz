@@ -75,6 +75,9 @@ pub(super) async fn record(
             });
         }
     }
+    for (parent, wake) in runs::steer_edges(db, thread).await? {
+        edges.push(WakeEdge { parent, wake });
+    }
     let fields = StoppedTaskRun::fields();
     let stopped: HashSet<_> = StoppedTaskRun::filter(fields.thread().eq(key.clone()))
         .select(fields.run())
