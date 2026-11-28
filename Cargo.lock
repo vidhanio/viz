@@ -6494,7 +6494,6 @@ dependencies = [
  "listenfd",
  "mime_guess",
  "parking_lot",
- "pulldown-cmark",
  "rustls",
  "schemars 1.2.3",
  "sd-notify",

@@ -221,8 +221,8 @@ impl Database {
         result.await.map_err(|_| Error::WriterStopped)?
     }
 
-    /// Runs a typed mutation in an transaction on the serialized
-    /// write path, committing on `Ok` and awaiting rollback on `Err`.
+    /// Runs a typed mutation on the serialized write path, committing on
+    /// `Ok` and awaiting rollback on `Err`.
     pub(crate) async fn orm_write_tx<T: Send + 'static>(
         &self,
         operation: impl for<'a, 'db> FnOnce(
@@ -240,7 +240,8 @@ impl Database {
 
 /// Executes `operation` in a write transaction, committing on `Ok` and
 /// awaiting an explicit rollback on `Err` so the SQLite write lock is released
-/// before the connection returns to the pool.
+/// before the connection returns to the pool. The writer queue serializes
+/// reads and writes even before a deferred transaction takes the write lock.
 pub(crate) async fn orm_transaction<T>(
     db: &mut toasty::Db,
     operation: impl AsyncFnOnce(&mut toasty::Transaction<'_>) -> Result<T, Error>,

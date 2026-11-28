@@ -383,34 +383,54 @@ pub(super) struct ReplayPrompt {
     pub(super) answer: String,
 }
 
-/// The correlated anti-join keeps legacy runs with a null prompt entry.
+/// Legacy runs can have a null prompt entry. Those still carry prompts.
 pub(super) async fn replay_prompts(
     db: &mut dyn Executor,
     thread: ThreadId,
     finished: bool,
 ) -> Result<Vec<ReplayPrompt>, Error> {
-    use toasty::stmt::Value;
+    use toasty::stmt::{Expr, IntoExpr as _};
 
-    toasty::sql::query(
-        "SELECT prompt, coalesce(answer, '') FROM runs WHERE thread = ?1 AND kind = 'prompt'
-           AND (?2 = 0 OR status IN ('completed', 'failed', 'cancelled', 'interrupted'))
-           AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.id = runs.prompt_entry AND e.kind = 'resumed')
-         ORDER BY id DESC LIMIT ?3",
+    let key = thread.as_uuid().as_bytes().to_vec();
+    let entry = store::StoredEntry::fields();
+    let entry_id: Expr<Vec<u8>> = entry.id().into_expr();
+    let resumed = store::StoredEntry::filter(
+        entry
+            .thread()
+            .eq(key.clone())
+            .and(entry.kind().eq(store::StoredEntryKind::Resumed)),
     )
-    .bind(thread.as_uuid().as_bytes().to_vec())
-    .bind(i64::from(finished))
-    .bind(if finished { -1_i64 } else { 1 })
-    .exec(db).await?.into_iter().map(|value| {
-        let Value::Record(record) = value else {
-            return Err(Error::corrupt("expected replay prompt record"));
-        };
-        let [Value::String(prompt), Value::String(answer)] = <[Value; 2]>::try_from(record.fields)
-            .map_err(|_| Error::corrupt("unexpected replay prompt width"))?
-        else {
-            return Err(Error::corrupt("unexpected replay prompt types"));
-        };
-        Ok(ReplayPrompt { prompt: store::from_json::<Prompt>(&prompt)?.display_text(), answer })
-    }).collect()
+    .select(entry_id.cast::<Option<Vec<u8>>>());
+    let fields = StoredRun::fields();
+    let query = StoredRun::filter(fields.thread().eq(key))
+        .filter(fields.kind().eq(StoredRunKind::Prompt))
+        .filter(
+            fields
+                .prompt_entry()
+                .is_none()
+                .or(fields.prompt_entry().in_query(resumed).not()),
+        )
+        .order_by(fields.id().desc());
+    let query = if finished {
+        query.filter(fields.status().in_list(Expr::list([
+            StoredRunStatus::Completed,
+            StoredRunStatus::Failed,
+            StoredRunStatus::Cancelled,
+            StoredRunStatus::Interrupted,
+        ])))
+    } else {
+        query.limit(1)
+    };
+    Ok(query
+        .select((fields.prompt(), fields.answer()))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|(prompt, answer)| ReplayPrompt {
+            prompt: prompt.0.display_text(),
+            answer: answer.unwrap_or_default(),
+        })
+        .collect())
 }
 
 pub(super) fn decode_status(value: &str) -> Result<RunStatus, Error> {

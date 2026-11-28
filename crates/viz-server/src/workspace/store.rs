@@ -1,6 +1,5 @@
 //! Shared persistence helpers and aggregate-specific stores.
 
-mod entry_payload;
 mod entry_wire;
 mod fork;
 mod lifecycle;
@@ -27,8 +26,9 @@ pub(super) use self::{
         save_metadata, state_row, thread_cwd, thread_row, thread_rows, updated,
     },
     transcript::{
-        PreparedEntry, Publication, Publisher, SearchEntry, StoredEntry, append_entry,
-        append_prepared, entries, entries_after, latest_entry_id, read_entry_raw, search,
+        PreparedEntry, Publication, Publisher, SearchEntry, StoredEntry, StoredEntryKind,
+        append_entry, append_prepared, entries, entries_after, latest_entry_id, read_entry_raw,
+        search,
     },
 };
 use crate::error::Error;

@@ -443,13 +443,15 @@ pub(super) async fn defer_option(
 ) -> Result<bool, Error> {
     let mut record = StoredThread::require(db, thread).await?;
     let mut session = record.saved_session()?;
+    let before = Labels::from_options(&session.options);
+    let model = before.model.map(str::to_owned);
+    let thinking = before.thinking.map(str::to_owned);
     if let Some(shown) = session.options.iter_mut().find(|shown| shown.id == option) {
         shown.value = value.clone();
     }
     session.desired.insert(option.to_owned(), value);
     let after = Labels::from_options(&session.options);
-    let relist =
-        after.model != record.model.as_deref() || after.thinking != record.thinking.as_deref();
+    let relist = after.model != model.as_deref() || after.thinking != thinking.as_deref();
     record
         .update()
         .session(store::json(&session)?)

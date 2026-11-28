@@ -374,7 +374,8 @@ impl Workspace {
                         viz_protocol::EntryAnchor::Latest,
                         limit,
                         viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
-                    ).await?;
+                    )
+                    .await?;
                     let last = store::latest_entry_id(tx, thread).await?;
                     let (mut state, worktree_path) = store::state_row(tx, thread).await?;
                     let (revision, version, live) = updates.live_snapshot(thread);
@@ -400,7 +401,8 @@ impl Workspace {
             .db
             .orm_snapshot(move |tx| {
                 Box::pin(async move {
-                    let (entries, has_more) = store::entries_after(tx, thread, after, limit).await?;
+                    let (entries, has_more) =
+                        store::entries_after(tx, thread, after, limit).await?;
                     if has_more {
                         return Ok((entries, None));
                     }

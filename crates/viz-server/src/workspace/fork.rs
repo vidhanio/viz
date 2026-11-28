@@ -201,7 +201,7 @@ impl Workspace {
                     return Ok((found, false));
                 }
                 let record = StoredThread::require(&mut db, source).await?;
-                let metadata = store::metadata(&mut db, source).await?.0;
+                let metadata = record.metadata();
                 let binding = record.into_binding()?;
                 let prompt = match args.point {
                     ForkPoint::Before { entry } => Some(

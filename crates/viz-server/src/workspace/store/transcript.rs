@@ -7,8 +7,7 @@ use toasty::{Embed, Executor, Model};
 use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits};
 
 use super::{
-    entry_payload,
-    entry_wire::{preview, serialized_len},
+    entry_wire::{bound_tool_content, preview, serialized_len, shorten},
     from_json,
     threads::StoredThread,
 };
@@ -99,7 +98,8 @@ impl PreparedEntry {
             });
         }
         let mut projected = data.clone();
-        entry_payload::project(&mut projected);
+        shorten(&mut projected, true);
+        bound_tool_content(&mut projected);
         Ok(Self {
             data: serde_json::to_string(&projected)?,
             blob: Some(blobs.put(full.into_bytes()).await?),

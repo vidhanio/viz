@@ -55,7 +55,7 @@ impl Workspace {
                 Box::pin(async move {
                     let record = store::StoredThread::require(tx, thread).await?;
                     let harness = record.saved_session()?.title;
-                    let (prior, _) = store::metadata(tx, thread).await?;
+                    let prior = record.metadata();
                     let prompt = runs::replay_prompts(tx, thread, false)
                         .await?
                         .pop()

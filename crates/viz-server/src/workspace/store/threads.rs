@@ -78,7 +78,7 @@ pub(in crate::workspace) async fn metadata(
 ) -> Result<(Metadata, bool), Error> {
     let record = StoredThread::require(db, thread).await?;
     let linked = record.worktree.is_some();
-    Ok((record.into_metadata(), linked))
+    Ok((record.metadata(), linked))
 }
 
 pub(in crate::workspace) async fn save_metadata(
@@ -227,14 +227,14 @@ impl StoredThread {
         Ok(())
     }
 
-    pub(super) fn into_metadata(self) -> Metadata {
+    pub(in crate::workspace) fn metadata(&self) -> Metadata {
         Metadata {
             title: if self.user_title {
-                Title::User(self.title)
+                Title::User(self.title.clone())
             } else {
-                Title::Derived(self.title)
+                Title::Derived(self.title.clone())
             },
-            project: self.project,
+            project: self.project.clone(),
         }
     }
 
