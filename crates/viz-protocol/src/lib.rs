@@ -106,13 +106,13 @@ pub use tool::{
     ToolCallStatus, ToolContent, ToolDiff, ToolPayload, VizLink,
 };
 pub use transcript::{
-    Body, Compaction, CompactionStatus, ContentBlock, ContentKind, LiveDelta, LiveTurn, Media,
-    MediaBlob, Plan, PlanContent, Segment, TextKind, TranscriptEntry,
+    Body, Compaction, CompactionStatus, ContentBlock, ContentKind, LiveDelta, LiveTextAppend,
+    LiveTurn, Media, MediaBlob, Plan, PlanContent, Segment, TextKind, TranscriptEntry,
 };
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The range implemented by this build.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {

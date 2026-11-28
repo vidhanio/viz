@@ -212,7 +212,8 @@ pub(super) fn apply_thread_view(
     let open = model.cache_mut().open_thread_mut(thread);
     if reset {
         let mut transcript = Transcript::from_entries(entries.iter(), before);
-        transcript.rev = open.transcript.rev.wrapping_add(1);
+        transcript.committed_full_rev = open.transcript.committed_full_rev.wrapping_add(1);
+        transcript.live_rev = open.transcript.live_rev.wrapping_add(1);
         open.transcript = transcript;
         open.history = None;
         open.loading = false;

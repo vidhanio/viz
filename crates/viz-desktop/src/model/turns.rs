@@ -28,8 +28,6 @@ pub struct TurnView<'a> {
     pub end: Option<&'a RunSummaryRow>,
     /// Files modified by tool calls in this turn, aggregated with line stats.
     pub changed_files: Vec<ChangedFile>,
-    /// Whether this turn is currently running live.
-    pub live: bool,
     /// Whether this turn was interrupted/cancelled by the user.
     pub interrupted: bool,
     /// Earliest known timestamp in Unix ms for elapsed/duration labels.
@@ -85,11 +83,255 @@ pub struct ChangedFile {
 }
 
 /// An index into the displayed committed and live item stream.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TurnSpec {
     pub key: String,
     pub start: usize,
     pub end: usize,
+}
+
+/// Owned turn projection computed once when a turn is indexed so rendering
+/// multiple rows of the same turn (working header, earlier header, work fold,
+/// summary, answer) never re-scans the turn or re-aggregates changed files.
+#[derive(Debug, Clone)]
+pub struct ProjectedTurn {
+    /// Turn boundary in the displayed item stream.
+    pub spec: TurnSpec,
+    /// True when the turn began via `Continued` rather than a user prompt.
+    pub continued: bool,
+    /// Item indices belonging to the work log `(index, streaming)`.
+    pub work: Vec<(usize, bool)>,
+    /// Whether compaction is active or completed in this turn.
+    pub compaction: Option<CompactionStatus>,
+    /// Item indices belonging to assistant prose `(index, streaming)`.
+    pub prose: Vec<(usize, bool)>,
+    /// Item indices of non-default stop-reason dividers.
+    pub statuses: Vec<usize>,
+    /// Item indices of inline error banners.
+    pub notices: Vec<usize>,
+    /// Item index of the settled run boundary, if any.
+    pub end: Option<usize>,
+    /// Aggregated file changes across tool calls in this turn.
+    pub changed_files: Vec<ChangedFile>,
+    /// Whether this turn is currently running live.
+    pub live: bool,
+    /// Whether this turn was interrupted/cancelled by the user.
+    pub interrupted: bool,
+    /// Earliest known timestamp in Unix ms for elapsed/duration labels.
+    pub started_at: Option<i64>,
+    /// Latest known timestamp in Unix ms for completed duration & clock labels.
+    pub ended_at: Option<i64>,
+}
+
+impl ProjectedTurn {
+    /// Projects one turn in a single pass, including aggregated file stats and
+    /// live/interrupted flags.
+    #[must_use]
+    pub fn build(model: &Model, transcript: &Transcript, spec: TurnSpec, last: bool) -> Self {
+        let mut acc = TurnAccumulator::default();
+        for (offset, (item, streaming)) in turn_items(transcript, spec.start, spec.end).enumerate()
+        {
+            acc.push(model, spec.start + offset, item, streaming);
+        }
+
+        let live = last
+            && !model.detached()
+            && acc.end.is_none()
+            && (model.busy() || acc.has_live_activity);
+        let changed_files = acc
+            .files
+            .into_iter()
+            .map(|(path, (added, removed))| ChangedFile {
+                path,
+                added,
+                removed,
+            })
+            .collect();
+
+        Self {
+            spec,
+            continued: acc.continued,
+            work: acc.work,
+            compaction: acc.compaction,
+            prose: acc.prose,
+            statuses: acc.statuses,
+            notices: acc.notices,
+            end: acc.end,
+            changed_files,
+            live,
+            interrupted: acc.interrupted,
+            started_at: acc.started_at,
+            ended_at: acc.ended_at,
+        }
+    }
+
+    /// Borrows a [`TurnView`] directly from this pre-projected turn without
+    /// re-scanning items or recomputing diff stats.
+    #[must_use]
+    pub fn to_view<'a>(&'a self, transcript: &'a Transcript) -> TurnView<'a> {
+        let item_at = |index: usize| item_by_index(transcript, index);
+        TurnView {
+            key: self.spec.key.clone(),
+            continued: self.continued,
+            work: self
+                .work
+                .iter()
+                .filter_map(|&(idx, streaming)| Some((item_at(idx)?, streaming)))
+                .collect(),
+            compaction: self.compaction,
+            prose: self
+                .prose
+                .iter()
+                .filter_map(|&(idx, streaming)| Some((item_at(idx)?, streaming)))
+                .collect(),
+            statuses: self
+                .statuses
+                .iter()
+                .filter_map(|&idx| match item_at(idx)? {
+                    TimelineItem::TurnStatus {
+                        key,
+                        stop_reason,
+                        text,
+                    } => Some((key.as_str(), stop_reason, text.as_str())),
+                    _ => None,
+                })
+                .collect(),
+            notices: self
+                .notices
+                .iter()
+                .filter_map(|&idx| match item_at(idx)? {
+                    TimelineItem::Notice { key, kind, text } => {
+                        Some((key.as_str(), *kind, text.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            end: self.end.and_then(|idx| match item_at(idx)? {
+                TimelineItem::TurnEnd(run_end) => Some(run_end),
+                _ => None,
+            }),
+            changed_files: self.changed_files.clone(),
+            interrupted: self.interrupted,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnAccumulator {
+    continued: bool,
+    work: Vec<(usize, bool)>,
+    compaction: Option<CompactionStatus>,
+    prose: Vec<(usize, bool)>,
+    statuses: Vec<usize>,
+    notices: Vec<usize>,
+    end: Option<usize>,
+    files: BTreeMap<String, (u32, u32)>,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
+    interrupted: bool,
+    has_live_activity: bool,
+}
+
+impl TurnAccumulator {
+    fn push(&mut self, model: &Model, index: usize, item: &TimelineItem, streaming: bool) {
+        match item {
+            TimelineItem::Continued { .. } => self.continued = true,
+            TimelineItem::Text {
+                started_at,
+                ended_at,
+                ..
+            } => {
+                record_span_opt(
+                    &mut self.started_at,
+                    &mut self.ended_at,
+                    *started_at,
+                    *ended_at,
+                );
+                self.has_live_activity |= streaming;
+                self.prose.push((index, streaming));
+            }
+            TimelineItem::Thinking {
+                started_at,
+                ended_at,
+                ..
+            } => {
+                record_span_opt(
+                    &mut self.started_at,
+                    &mut self.ended_at,
+                    *started_at,
+                    *ended_at,
+                );
+                self.has_live_activity |= streaming;
+                self.work.push((index, streaming));
+            }
+            TimelineItem::Tool(tool) => {
+                if tool.record.review.is_some() && tool.status != ToolBadge::Failed {
+                    return;
+                }
+                record_span_opt(
+                    &mut self.started_at,
+                    &mut self.ended_at,
+                    tool.record.started_at,
+                    tool.record.ended_at,
+                );
+                self.has_live_activity |=
+                    streaming || matches!(tool.status, ToolBadge::Pending | ToolBadge::Running);
+                for diff in tool.record.diffs() {
+                    let rel = relative_path(model, &diff.path).to_owned();
+                    let entry = self.files.entry(rel).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(diff.added);
+                    entry.1 = entry.1.saturating_add(diff.removed);
+                }
+                self.work.push((index, streaming));
+            }
+            TimelineItem::Plan(plan) => {
+                record_span_opt(&mut self.started_at, &mut self.ended_at, plan.at, plan.at);
+            }
+            TimelineItem::Compaction(notice) => {
+                let s = (notice.started_at > 0).then_some(notice.started_at);
+                let e = (notice.ended_at > 0).then_some(notice.ended_at);
+                record_span_opt(&mut self.started_at, &mut self.ended_at, s, e);
+                if self.compaction != Some(CompactionStatus::InProgress) {
+                    self.compaction = Some(notice.status);
+                }
+            }
+            TimelineItem::TurnStatus { stop_reason, .. } => {
+                if *stop_reason == viz_client::protocol::StopReason::Cancelled {
+                    self.interrupted = true;
+                }
+                self.statuses.push(index);
+            }
+            TimelineItem::Notice { .. } => self.notices.push(index),
+            TimelineItem::TurnEnd(run_end) => {
+                record_span_opt(
+                    &mut self.started_at,
+                    &mut self.ended_at,
+                    run_end.started_at,
+                    run_end.ended_at,
+                );
+                if run_end.end.stop_reason.as_ref()
+                    == Some(&viz_client::protocol::StopReason::Cancelled)
+                {
+                    self.interrupted = true;
+                }
+                self.end = Some(index);
+            }
+            TimelineItem::User(_) | TimelineItem::TaskResult(_) | TimelineItem::Media(_) => {}
+        }
+    }
+}
+
+/// Returns the displayed item at flat stream index `index` in O(1).
+#[must_use]
+pub fn item_by_index(transcript: &Transcript, index: usize) -> Option<&TimelineItem> {
+    let history = transcript.displayed_history();
+    if index < history.len() {
+        history.get(index)
+    } else {
+        transcript.acp_partial.get(index - history.len())
+    }
 }
 
 pub fn turn_items(
@@ -109,12 +351,18 @@ pub fn turn_items(
         )
 }
 
-/// Indexes turn boundaries without inspecting the contents of tools or prose.
-pub fn turn_specs(transcript: &Transcript) -> Vec<TurnSpec> {
+/// Indexes turn boundaries starting from `start_offset` in the displayed item
+/// stream without inspecting the contents of tools or prose.
+#[must_use]
+pub fn turn_specs_from(transcript: &Transcript, start_offset: usize) -> Vec<TurnSpec> {
     let count = transcript.displayed_history().len() + transcript.acp_partial.len();
+    if start_offset >= count {
+        return Vec::new();
+    }
     let mut specs: Vec<TurnSpec> = Vec::new();
     let mut stack_users = false;
-    for (index, (item, _)) in turn_items(transcript, 0, count).enumerate() {
+    for (offset, (item, _)) in turn_items(transcript, start_offset, count).enumerate() {
+        let index = start_offset + offset;
         let starts_turn = match item {
             TimelineItem::User(_) => !stack_users,
             TimelineItem::Continued { .. } | TimelineItem::TaskResult(_) => true,
@@ -150,147 +398,23 @@ pub fn turn_specs(transcript: &Transcript) -> Vec<TurnSpec> {
     specs
 }
 
-/// Projects a mounted turn, including its file statistics and live state.
-pub fn project_turn<'a>(
-    model: &Model,
-    transcript: &'a Transcript,
-    spec: &TurnSpec,
-    last: bool,
-    with_files: bool,
-) -> TurnView<'a> {
-    let mut turn: TurnView<'a> = new_turn(spec.key.clone());
-    for (item, streaming) in turn_items(transcript, spec.start, spec.end) {
-        match item {
-            TimelineItem::Continued { .. } => turn.continued = true,
-            other => push_turn_item(&mut turn, other, streaming),
-        }
-    }
-
-    if with_files {
-        turn.changed_files = changed_files(model, &turn.work);
-    }
-    turn.interrupted = turn
-        .end
-        .and_then(|end| end.end.stop_reason.as_ref())
-        .is_some_and(|r| *r == viz_client::protocol::StopReason::Cancelled)
-        || turn
-            .statuses
-            .iter()
-            .any(|(_, reason, _)| **reason == viz_client::protocol::StopReason::Cancelled);
-    turn.live = last && !model.detached() && turn.end.is_none() && (model.busy()
-        || turn.work.iter().any(|(item, streaming)| {
-            *streaming
-                || matches!(
-                    item,
-                    TimelineItem::Tool(tool) if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
-                )
-        }) || turn.prose.iter().any(|(_, streaming)| *streaming));
-    turn
+/// Indexes turn boundaries across the entire displayed item stream.
+#[must_use]
+pub fn turn_specs(transcript: &Transcript) -> Vec<TurnSpec> {
+    turn_specs_from(transcript, 0)
 }
 
-fn changed_files(model: &Model, work: &[(&TimelineItem, bool)]) -> Vec<ChangedFile> {
-    let mut files: BTreeMap<String, (u32, u32)> = BTreeMap::new();
-    for (item, _) in work {
-        if let TimelineItem::Tool(tool) = item {
-            for diff in tool.record.diffs() {
-                let rel = relative_path(model, &diff.path).to_owned();
-                let entry = files.entry(rel).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(diff.added);
-                entry.1 = entry.1.saturating_add(diff.removed);
-            }
-        }
-    }
-    files
-        .into_iter()
-        .map(|(path, (added, removed))| ChangedFile {
-            path,
-            added,
-            removed,
-        })
-        .collect()
-}
-
-const fn new_turn(key: String) -> TurnView<'static> {
-    TurnView {
-        key,
-        continued: false,
-        work: Vec::new(),
-        compaction: None,
-        prose: Vec::new(),
-        statuses: Vec::new(),
-        notices: Vec::new(),
-        end: None,
-        changed_files: Vec::new(),
-        live: false,
-        interrupted: false,
-        started_at: None,
-        ended_at: None,
-    }
-}
-
-fn push_turn_item<'a>(turn: &mut TurnView<'a>, item: &'a TimelineItem, streaming: bool) {
-    match item {
-        TimelineItem::Text {
-            started_at,
-            ended_at,
-            ..
-        } => {
-            record_span(turn, *started_at, *ended_at);
-            turn.prose.push((item, streaming));
-        }
-        TimelineItem::Thinking {
-            started_at,
-            ended_at,
-            ..
-        } => {
-            record_span(turn, *started_at, *ended_at);
-            turn.work.push((item, streaming));
-        }
-        TimelineItem::Tool(tool) => {
-            if tool.record.review.is_some() && tool.status != ToolBadge::Failed {
-                return;
-            }
-            record_span(turn, tool.record.started_at, tool.record.ended_at);
-            turn.work.push((item, streaming));
-        }
-        TimelineItem::Plan(plan) => {
-            record_span(turn, plan.at, plan.at);
-        }
-        TimelineItem::Compaction(notice) => {
-            let s = (notice.started_at > 0).then_some(notice.started_at);
-            let e = (notice.ended_at > 0).then_some(notice.ended_at);
-            record_span(turn, s, e);
-            if turn.compaction != Some(CompactionStatus::InProgress) {
-                turn.compaction = Some(notice.status);
-            }
-        }
-        TimelineItem::TurnStatus {
-            key,
-            stop_reason,
-            text,
-        } => turn
-            .statuses
-            .push((key.as_str(), stop_reason, text.as_str())),
-        TimelineItem::Notice { key, kind, text } => {
-            turn.notices.push((key.as_str(), *kind, text.as_str()));
-        }
-        TimelineItem::TurnEnd(end) => {
-            record_span(turn, end.started_at, end.ended_at);
-            turn.end = Some(end);
-        }
-        TimelineItem::User(_)
-        | TimelineItem::Continued { .. }
-        | TimelineItem::TaskResult(_)
-        | TimelineItem::Media(_) => {}
-    }
-}
-
-fn record_span(turn: &mut TurnView<'_>, start: Option<i64>, end: Option<i64>) {
+fn record_span_opt(
+    started_at: &mut Option<i64>,
+    ended_at: &mut Option<i64>,
+    start: Option<i64>,
+    end: Option<i64>,
+) {
     if let Some(s) = start.filter(|&v| v > 0) {
-        turn.started_at = Some(turn.started_at.map_or(s, |prev| prev.min(s)));
+        *started_at = Some(started_at.map_or(s, |prev| prev.min(s)));
     }
     if let Some(e) = end.or(start).filter(|&v| v > 0) {
-        turn.ended_at = Some(turn.ended_at.map_or(e, |prev| prev.max(e)));
+        *ended_at = Some(ended_at.map_or(e, |prev| prev.max(e)));
     }
 }
 

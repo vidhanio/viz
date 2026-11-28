@@ -98,8 +98,8 @@ pub use self::{
     },
     turn_format::{format_clock_hm, format_cost, format_turn_duration, work_group_summary},
     turns::{
-        ChangedFile, MessageTarget, TurnSpec, TurnView, answer_key, item_row_key, message_row,
-        project_turn, turn_items, turn_specs,
+        ChangedFile, MessageTarget, ProjectedTurn, TurnView, item_by_index, item_row_key,
+        message_row, turn_items, turn_specs_from,
     },
 };
 

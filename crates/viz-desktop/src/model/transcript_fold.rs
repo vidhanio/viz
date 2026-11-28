@@ -17,14 +17,27 @@ use super::{
 };
 
 impl Transcript {
-    /// Increments [`Self::rev`] after mutating committed or live state.
-    pub(super) const fn bump_rev(&mut self) {
-        self.rev = self.rev.wrapping_add(1);
+    /// Increments [`Self::committed_full_rev`] after a reset, prepend, or
+    /// in-place mutation of committed history.
+    pub(super) const fn bump_committed_full_rev(&mut self) {
+        self.committed_full_rev = self.committed_full_rev.wrapping_add(1);
+    }
+
+    /// Increments [`Self::committed_append_rev`] after appending committed
+    /// entries strictly to the tail.
+    pub(super) const fn bump_committed_append_rev(&mut self) {
+        self.committed_append_rev = self.committed_append_rev.wrapping_add(1);
+    }
+
+    /// Increments [`Self::live_rev`] after mutating the live ACP tail.
+    pub(super) const fn bump_live_rev(&mut self) {
+        self.live_rev = self.live_rev.wrapping_add(1);
     }
 
     /// Applies an incremental [`LiveDelta`] directly to [`Self::acp_partial`],
-    /// updating only the changed entries in place without re-projecting
-    /// untouched tools or reallocating committed prose prefixes.
+    /// appending text suffixes and updating only changed entries in place
+    /// without re-projecting untouched tools or reallocating committed
+    /// prefixes.
     pub fn apply_live_delta(&mut self, delta: LiveDelta) {
         let Some(turn) = delta.turn.filter(|turn| {
             !self.ended_run && self.acp_turn.as_ref().is_none_or(|active| active == turn)
@@ -33,7 +46,7 @@ impl Transcript {
                 self.acp_partial.clear();
                 self.live_meta.clear();
                 self.live_turn = None;
-                self.bump_rev();
+                self.bump_live_rev();
             }
             return;
         };
@@ -49,12 +62,27 @@ impl Transcript {
             self.retain_live(|meta, _| !removing.contains(meta.wire_key.as_str()));
         }
 
+        for patch in &delta.append {
+            if let Some(idx) = self
+                .live_meta
+                .iter()
+                .position(|meta| meta.wire_key == patch.key)
+                && let TimelineItem::Text { text, ended_at, .. }
+                | TimelineItem::Thinking { text, ended_at, .. } = &mut self.acp_partial[idx]
+            {
+                text.push_str(&patch.text);
+                if patch.ended_at.is_some() {
+                    *ended_at = patch.ended_at;
+                }
+            }
+        }
+
         for entry in &delta.upsert {
             self.upsert_live_entry(&turn, entry);
         }
 
         self.sort_live_entries();
-        self.bump_rev();
+        self.bump_live_rev();
     }
 
     /// Replaces the live uncommitted ACP tail from a full [`LiveTurn`]
@@ -66,7 +94,7 @@ impl Transcript {
             !self.ended_run && self.acp_turn.as_ref().is_none_or(|turn| turn == &live.turn)
         }) else {
             self.live_turn = None;
-            self.bump_rev();
+            self.bump_live_rev();
             return;
         };
         self.live_turn = Some(live.turn.clone());
@@ -74,7 +102,7 @@ impl Transcript {
             self.upsert_live_entry(&live.turn, entry);
         }
         self.sort_live_entries();
-        self.bump_rev();
+        self.bump_live_rev();
     }
 
     /// Prunes live entries that were superseded by newly committed entries in
@@ -93,11 +121,11 @@ impl Transcript {
             self.acp_partial.clear();
             self.live_meta.clear();
             self.live_turn = None;
+            self.bump_live_rev();
             return;
         }
-        let acp_start = self.acp_start;
         let committed_text = self.acp_text_index;
-        let items = &self.items;
+        let committed_tools = &self.committed_turn_tools;
         let mut keep = 0usize;
         for i in 0..self.acp_partial.len() {
             let remove = match &self.acp_partial[i] {
@@ -105,9 +133,7 @@ impl Transcript {
                     .is_some_and(|c| {
                         text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= c)
                     }),
-                TimelineItem::Tool(tool) => items[acp_start..].iter().any(
-                    |item| matches!(item, TimelineItem::Tool(t) if t.record.id == tool.record.id),
-                ),
+                TimelineItem::Tool(tool) => committed_tools.contains(&tool.record.id),
                 _ => false,
             };
             if !remove {
@@ -118,8 +144,11 @@ impl Transcript {
                 keep += 1;
             }
         }
-        self.acp_partial.truncate(keep);
-        self.live_meta.truncate(keep);
+        if keep != self.acp_partial.len() {
+            self.acp_partial.truncate(keep);
+            self.live_meta.truncate(keep);
+            self.bump_live_rev();
+        }
         self.refresh_leading_live_text_prefix();
     }
 
@@ -249,10 +278,7 @@ impl Transcript {
                 self.upsert_live_text(entry, segment, thinking, existing_idx);
             }
             Body::Tool(record) => {
-                let committed = self.items[self.acp_start..].iter().any(
-                    |item| matches!(item, TimelineItem::Tool(tool) if tool.record.id == record.id),
-                );
-                if committed {
+                if self.committed_turn_tools.contains(&record.id) {
                     if let Some(idx) = existing_idx {
                         self.acp_partial.remove(idx);
                         self.live_meta.remove(idx);
@@ -369,7 +395,7 @@ impl Transcript {
         before: Option<EntryId>,
     ) -> Self {
         let mut transcript = Self {
-            rev: 1,
+            committed_full_rev: 1,
             before,
             ..Self::default()
         };
@@ -381,13 +407,18 @@ impl Transcript {
     /// the live ACP tail without dropping unaffected live entries.
     pub fn append<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) {
         let mut any = false;
+        let mut mutated_existing = false;
         for entry in entries {
             any = true;
-            self.entry(entry);
+            mutated_existing |= self.entry(entry);
         }
         if any {
             self.reconcile_live_after_commit();
-            self.bump_rev();
+            if mutated_existing {
+                self.bump_committed_full_rev();
+            } else {
+                self.bump_committed_append_rev();
+            }
         }
     }
 
@@ -401,7 +432,7 @@ impl Transcript {
     pub fn prepend(&mut self, page: &EntryPage) {
         self.before = page.before;
         if page.entries.is_empty() {
-            self.bump_rev();
+            self.bump_committed_full_rev();
             return;
         }
 
@@ -440,9 +471,11 @@ impl Transcript {
             prefix.acp_partial = std::mem::take(&mut self.acp_partial);
             prefix.live_meta = std::mem::take(&mut self.live_meta);
             prefix.live_turn = self.live_turn.take();
-            prefix.rev = self.rev;
+            prefix.committed_full_rev = self.committed_full_rev;
+            prefix.committed_append_rev = self.committed_append_rev;
+            prefix.live_rev = self.live_rev;
             prefix.reconcile_live_after_commit();
-            prefix.bump_rev();
+            prefix.bump_committed_full_rev();
             *self = prefix;
             return;
         }
@@ -465,7 +498,7 @@ impl Transcript {
         let mut combined = prefix.items;
         combined.append(&mut self.items);
         self.items = combined;
-        self.bump_rev();
+        self.bump_committed_full_rev();
     }
 
     /// Hydrates a trimmed stored entry in place after
@@ -536,11 +569,14 @@ impl Transcript {
             EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => {}
         }
         if changed {
-            self.bump_rev();
+            self.bump_committed_full_rev();
         }
     }
 
-    fn entry(&mut self, entry: &Entry) {
+    /// Folds one committed entry into [`Self::items`], returning `true` if an
+    /// earlier committed item was mutated in place (`ToolUpdate`,
+    /// plan/compaction merge) rather than purely appended.
+    fn entry(&mut self, entry: &Entry) -> bool {
         let is_turn_start = viz_client::protocol::starts_turn(&entry.data);
         if !self.has_entries {
             self.has_entries = true;
@@ -552,7 +588,7 @@ impl Transcript {
         }
 
         let Entry { id, full, data } = entry;
-        match data {
+        let mutated_existing = match data {
             EntryData::Prompt { prompt } => {
                 let steered = self.acp_turn.is_some() && !self.ended_run;
                 if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
@@ -567,6 +603,7 @@ impl Transcript {
                     }));
                 }
                 self.start(*id);
+                false
             }
             EntryData::Continued | EntryData::Resumed => {
                 self.items.push(TimelineItem::Continued {
@@ -574,6 +611,7 @@ impl Transcript {
                     resumed: matches!(data, EntryData::Resumed),
                 });
                 self.start(*id);
+                false
             }
             EntryData::TaskResult { task, text } => {
                 self.message_rows.insert(*id, format!("e{id}"));
@@ -587,32 +625,48 @@ impl Transcript {
                         text,
                     )));
                 self.start(*id);
+                false
             }
-            EntryData::ToolUpdate { entry, record } => self.update_tool(*entry, record, *full),
+            EntryData::ToolUpdate { entry, record } => {
+                self.update_tool(*entry, record, *full);
+                true
+            }
             EntryData::Transcript(entry) => self.transcript_entry(*id, *full, entry),
-            EntryData::Run(end) => self.finish_run(*id, end),
-        }
+            EntryData::Run(end) => {
+                self.finish_run(*id, end);
+                false
+            }
+        };
 
         if record_leading && !is_turn_start {
             self.leading_item_count = self.items.len();
         }
+        mutated_existing
     }
 
-    fn transcript_entry(&mut self, id: EntryId, full: Option<u64>, entry: &TranscriptEntry) {
+    fn transcript_entry(
+        &mut self,
+        id: EntryId,
+        full: Option<u64>,
+        entry: &TranscriptEntry,
+    ) -> bool {
         match &entry.body {
             Body::Text(segment) | Body::Thought(segment) => {
                 self.commit_text(&entry.key, segment, matches!(entry.body, Body::Thought(_)));
                 if let Some(item) = self.items.last() {
                     self.message_rows.insert(id, item.key().to_owned());
                 }
+                false
             }
             Body::Tool(record) => {
                 let mut tool = project_tool(self.acp_turn.as_deref(), record, full.is_none());
                 tool.entry = Some(id);
                 tool.full = full;
+                self.committed_turn_tools.insert(record.id.clone());
                 self.message_rows.insert(id, tool.key.clone());
                 self.entry_indices.insert(id, self.items.len());
                 self.items.push(TimelineItem::Tool(Box::new(tool)));
+                false
             }
             Body::Plan(plan) => {
                 let projected = PlanRow::from_wire(format!("e{id}"), Some(id), full, plan);
@@ -625,11 +679,13 @@ impl Transcript {
                     existing.data.at = projected.at.or(existing.at);
                     existing.data.content = projected.data.content;
                     self.entry_indices.insert(id, *index);
+                    true
                 } else {
                     let index = self.items.len();
                     self.plan = Some((plan.id.clone(), index));
                     self.entry_indices.insert(id, index);
                     self.items.push(TimelineItem::Plan(projected));
+                    false
                 }
             }
             Body::Compaction(c) => {
@@ -652,19 +708,24 @@ impl Transcript {
                         self.message_rows.insert(id, existing.key.clone());
                         self.entry_indices.insert(id, index);
                     }
+                    true
                 } else {
                     let index = self.items.len();
                     self.message_rows.insert(id, projected.key.clone());
                     self.entry_indices.insert(id, index);
                     self.items.push(TimelineItem::Compaction(projected));
+                    false
                 }
             }
-            Body::Media(m) => self.items.push(TimelineItem::Media(MediaRow::from_wire(
-                format!("e{id}"),
-                Some(id),
-                full,
-                m,
-            ))),
+            Body::Media(m) => {
+                self.items.push(TimelineItem::Media(MediaRow::from_wire(
+                    format!("e{id}"),
+                    Some(id),
+                    full,
+                    m,
+                )));
+                false
+            }
         }
     }
 
@@ -710,6 +771,7 @@ impl Transcript {
         }
         self.acp_turn = None;
         self.ended_run = true;
+        self.committed_turn_tools.clear();
         self.plan = None;
         if let Some(text) = &end.error {
             self.items.push(TimelineItem::Notice {
@@ -775,6 +837,7 @@ impl Transcript {
         self.ended_run = false;
         self.acp_start = self.items.len();
         self.acp_text_index = None;
+        self.committed_turn_tools.clear();
         self.plan = None;
     }
 

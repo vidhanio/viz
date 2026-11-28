@@ -26,14 +26,14 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
-use viz_client::protocol::{ForkSource, RequestBody, ThreadId};
+use viz_client::protocol::{ForkSource, RequestBody};
 
 use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
     app::{Desktop, motion_switch},
     model::{
-        TimelineItem, ToolBadge, TurnSpec, TurnView, answer_key, item_row_key, project_turn,
-        turn_items, turn_specs,
+        ProjectedTurn, TimelineItem, ToolBadge, TurnView, item_by_index, item_row_key, turn_items,
+        turn_specs_from,
     },
     motion,
     theme::{
@@ -72,24 +72,80 @@ pub fn lane(child: El) -> El {
 /// [`scroll_to_end_button`].
 const FAR_FROM_BOTTOM_PX: f32 = 120.0;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct RowRevision {
-    epoch: u64,
-    page: String,
-    transcript_rev: u64,
-    fold_rev: u64,
-    busy: bool,
-    forked_from: Option<ThreadId>,
-    has_pending_requests: bool,
-    has_status: bool,
+/// Typed identity for every row in the timeline's flat virtual growth stack.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RowKey {
+    ForkedFrom,
+    UserRow(String),
+    ContinuedRow(String),
+    Item(String),
+    LiveWorking(String),
+    LiveEarlier(String),
+    WorkFold(String),
+    WorkGroupSummary(String),
+    WorkEntry(String),
+    WorkToolInspector(String),
+    WorkThoughtInspector(String),
+    WorkThoughtPreview(String),
+    WorkGroupEnd(String),
+    Answer(String),
+    BareWorking,
+    PendingRequests,
+    StatusLines,
 }
 
-/// Indexed timeline rows kept in sync after every dispatch so Rune can anchor
-/// the viewport on prepend and glide disclosures directly inside the single
-/// growth stack without view-time interior mutability.
+impl RowKey {
+    fn for_item(item: &TimelineItem) -> Self {
+        match item {
+            TimelineItem::User(_) => Self::UserRow(item.key().to_owned()),
+            TimelineItem::Continued { key, .. } => Self::ContinuedRow(key.clone()),
+            _ => Self::Item(item.key().to_owned()),
+        }
+    }
+
+    fn to_element_key(&self) -> String {
+        match self {
+            Self::ForkedFrom => "forked-from".to_owned(),
+            Self::UserRow(key) => format!("{key}-row"),
+            Self::ContinuedRow(key) => format!("turn-{key}-continued"),
+            Self::Item(key) | Self::WorkEntry(key) => key.clone(),
+            Self::LiveWorking(turn) => format!("{turn}-working"),
+            Self::LiveEarlier(turn) => format!("{turn}-live-earlier"),
+            Self::WorkFold(turn) => format!("{turn}-fold"),
+            Self::WorkGroupSummary(turn) => format!("{turn}-group-summary"),
+            Self::WorkToolInspector(key) => format!("{key}-inspector"),
+            Self::WorkThoughtInspector(key) => format!("{key}-thought-detail"),
+            Self::WorkThoughtPreview(key) => format!("{key}-live-preview"),
+            Self::WorkGroupEnd(turn) => format!("{turn}-workgroup-end"),
+            Self::Answer(turn) => format!("{turn}-answer"),
+            Self::BareWorking => "working-bare".to_owned(),
+            Self::PendingRequests => "pending-requests".to_owned(),
+            Self::StatusLines => "thread-status-lines".to_owned(),
+        }
+    }
+}
+
+/// Active thread/window scope for [`TimelineRows`]; a change forces a reset.
+#[derive(Clone, PartialEq, Eq)]
+struct TimelineScope {
+    epoch: u64,
+    page: String,
+}
+
+/// Indexed timeline rows maintained incrementally across state transitions:
+/// settled committed prefix turns stay untouched while live streaming tokens or
+/// tail appends update only the trailing turn and bookends.
 #[derive(Default)]
 pub struct TimelineRows {
-    rev: Option<RowRevision>,
+    scope: Option<TimelineScope>,
+    committed_full_rev: u64,
+    committed_append_rev: u64,
+    live_rev: u64,
+    fold_rev: u64,
+    busy: bool,
+    forked_from: Option<ForkSource>,
+    has_pending_requests: bool,
+    has_status: bool,
     version: u64,
     index: RowIndex,
     /// Precomputed [`FileDiff`]s for tool rows in the active transcript, keyed
@@ -115,271 +171,257 @@ impl TimelineRows {
     }
 }
 
+/// One settled turn in [`RowIndex::prefix_turns`] paired with the starting
+/// offset of its rows inside [`RowIndex::prefix_rows`].
+struct PrefixTurn {
+    turn: ProjectedTurn,
+    row_start: usize,
+}
+
 #[derive(Default)]
 struct RowIndex {
-    turns: Vec<TurnSpec>,
-    rows: Vec<RowSpec>,
+    /// Settled committed turns strictly before the final (potentially live)
+    /// turn.
+    prefix_turns: Vec<PrefixTurn>,
+    /// Flat rows for `forked_from` + `prefix_turns`.
+    prefix_rows: Vec<RowSpec>,
+    /// Final turn (may contain live `acp_partial` entries or receive new
+    /// committed appends).
+    tail_turn: Option<ProjectedTurn>,
+    /// Flat rows for `tail_turn` + bookends (`BareWorking`, `PendingRequests`,
+    /// `StatusLines`).
+    tail_rows: Vec<RowSpec>,
 }
 
 struct RowSpec {
-    key: String,
+    key: RowKey,
     kind: RowKind,
+}
+
+/// Identifies a turn inside [`RowIndex`] without copying strings or scanning.
+#[derive(Clone, Copy)]
+enum TurnSlot {
+    Prefix(usize),
+    Tail,
 }
 
 #[derive(Clone, Copy)]
 enum RowKind {
     ForkedFrom(ForkSource),
     Item(usize, StackPos),
-    LiveWorkingHeader(usize),
-    LiveEarlierHeader(usize),
-    WorkFoldHeader(usize),
-    WorkGroupSummary(usize),
+    LiveWorkingHeader(TurnSlot),
+    LiveEarlierHeader(TurnSlot),
+    WorkFoldHeader(TurnSlot),
+    WorkGroupSummary(TurnSlot),
     WorkEntry { item: usize, in_fold: bool },
     WorkInspector(usize),
     WorkThoughtPreview(usize),
-    WorkGroupEnd(usize),
-    Answer(usize),
+    WorkGroupEnd(TurnSlot),
+    Answer(TurnSlot),
     BareWorking,
     PendingRequests,
     StatusLines,
 }
 
 impl RowIndex {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "flattens all timeline items, work folds, inspectors, and bookends into one virtual growth stack"
-    )]
-    fn new(
+    const fn len(&self) -> usize {
+        self.prefix_rows.len() + self.tail_rows.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&RowSpec> {
+        if index < self.prefix_rows.len() {
+            self.prefix_rows.get(index)
+        } else {
+            self.tail_rows.get(index - self.prefix_rows.len())
+        }
+    }
+
+    fn prefix_item_end(&self) -> usize {
+        self.prefix_turns
+            .last()
+            .map_or(0, |entry| entry.turn.spec.end)
+    }
+
+    fn turn(&self, slot: TurnSlot) -> Option<(&ProjectedTurn, bool)> {
+        match slot {
+            TurnSlot::Prefix(idx) => self.prefix_turns.get(idx).map(|entry| (&entry.turn, false)),
+            TurnSlot::Tail => self.tail_turn.as_ref().map(|turn| (turn, true)),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.prefix_turns.clear();
+        self.prefix_rows.clear();
+        self.tail_turn = None;
+        self.tail_rows.clear();
+    }
+
+    fn rebuild_all(
+        &mut self,
         s: &Desktop,
         forked_from: Option<ForkSource>,
         has_pending_requests: bool,
         has_status: bool,
-    ) -> Self {
-        let m = &s.model;
-        let transcript = m.transcript();
-        let turns = turn_specs(transcript);
-        let mut rows = Vec::new();
+    ) {
+        self.clear();
         if let Some(source) = forked_from {
-            rows.push(RowSpec {
-                key: "forked-from".to_owned(),
+            self.prefix_rows.push(RowSpec {
+                key: RowKey::ForkedFrom,
                 kind: RowKind::ForkedFrom(source),
             });
         }
-        for (turn_index, turn) in turns.iter().enumerate() {
-            let last = turn_index + 1 == turns.len();
-            let user_count = turn_items(transcript, turn.start, turn.end)
-                .filter(|(item, _)| matches!(item, TimelineItem::User(_)))
-                .count();
-            let mut users = 0;
-            let mut cards = Vec::new();
-            let mut work = Vec::new();
-            let mut has_end = false;
-            let mut interrupted = false;
-            let mut any_live_work = false;
-            let mut any_streaming_prose = false;
+        self.reindex_from_tail(s, has_pending_requests, has_status);
+    }
 
-            for (offset, (item, streaming)) in
-                turn_items(transcript, turn.start, turn.end).enumerate()
-            {
-                let index = turn.start + offset;
-                let pos = if matches!(item, TimelineItem::User(_)) {
-                    users += 1;
-                    match (users, user_count) {
-                        (1, 1) => StackPos::Single,
-                        (1, _) => StackPos::First,
-                        (i, n) if i == n => StackPos::Last,
-                        _ => StackPos::Middle,
-                    }
-                } else {
-                    StackPos::Single
-                };
-                let row = || RowSpec {
-                    key: item_row_key(item),
-                    kind: RowKind::Item(index, pos),
-                };
-                match item {
-                    TimelineItem::User(_)
-                    | TimelineItem::Continued { .. }
-                    | TimelineItem::TaskResult(_)
-                    | TimelineItem::Compaction(_) => {
-                        rows.push(row());
-                    }
-                    TimelineItem::Plan(_) => cards.push((false, row())),
-                    TimelineItem::Media(_) => cards.push((true, row())),
-                    TimelineItem::Thinking { .. } => {
-                        any_live_work |= fold::is_live_work_item(item, streaming);
-                        work.push((index, item, streaming));
-                    }
-                    TimelineItem::Tool(tool) => {
-                        if tool.record.review.is_none() || tool.status == ToolBadge::Failed {
-                            any_live_work |= fold::is_live_work_item(item, streaming);
-                            work.push((index, item, streaming));
-                        }
-                    }
-                    TimelineItem::Text { .. } => {
-                        any_streaming_prose |= streaming;
-                    }
-                    TimelineItem::TurnStatus { stop_reason, .. } => {
-                        if *stop_reason == viz_client::protocol::StopReason::Cancelled {
-                            interrupted = true;
-                        }
-                    }
-                    TimelineItem::TurnEnd(end) => {
-                        has_end = true;
-                        if end.end.stop_reason.as_ref()
-                            == Some(&viz_client::protocol::StopReason::Cancelled)
-                        {
-                            interrupted = true;
-                        }
-                    }
-                    TimelineItem::Notice { .. } => {}
-                }
+    /// Rebuilds rows from existing pre-projected turns after a fold toggle
+    /// without re-scanning transcript items, changed files, or tool diffs.
+    fn rebuild_rows_for_folds(
+        &mut self,
+        s: &Desktop,
+        forked_from: Option<ForkSource>,
+        has_pending_requests: bool,
+        has_status: bool,
+    ) {
+        self.prefix_rows.clear();
+        if let Some(source) = forked_from {
+            self.prefix_rows.push(RowSpec {
+                key: RowKey::ForkedFrom,
+                kind: RowKind::ForkedFrom(source),
+            });
+        }
+        let transcript = s.model.transcript();
+        for (turn_idx, entry) in self.prefix_turns.iter_mut().enumerate() {
+            entry.row_start = self.prefix_rows.len();
+            push_turn_rows(
+                s,
+                transcript,
+                &entry.turn,
+                TurnSlot::Prefix(turn_idx),
+                &mut self.prefix_rows,
+            );
+        }
+        self.tail_rows.clear();
+        if let Some(tail) = &self.tail_turn {
+            push_turn_rows(s, transcript, tail, TurnSlot::Tail, &mut self.tail_rows);
+        }
+        push_bookends(
+            &s.model,
+            has_pending_requests,
+            has_status,
+            &mut self.tail_rows,
+        );
+    }
+
+    /// Re-indexes only from [`Self::prefix_item_end`] onward, promoting any
+    /// newly settled turns into [`Self::prefix_turns`] / [`Self::prefix_rows`]
+    /// and rebuilding only [`Self::tail_turn`] / [`Self::tail_rows`].
+    ///
+    /// Returns the starting item index that was re-indexed so callers only
+    /// refresh `tool_diffs` for newly indexed items.
+    fn reindex_from_tail(
+        &mut self,
+        s: &Desktop,
+        has_pending_requests: bool,
+        has_status: bool,
+    ) -> usize {
+        let m = &s.model;
+        let transcript = m.transcript();
+        let history_len = transcript.displayed_history().len();
+        while self.prefix_item_end() > history_len {
+            if let Some(popped) = self.prefix_turns.pop() {
+                self.prefix_rows.truncate(popped.row_start);
+            } else {
+                break;
             }
-
-            let live = last
-                && !m.detached()
-                && !has_end
-                && (m.busy() || any_live_work || any_streaming_prose);
-            if live {
-                rows.push(RowSpec {
-                    key: format!("{}-working", turn.key),
-                    kind: RowKind::LiveWorkingHeader(turn_index),
-                });
-                if !work.is_empty() {
-                    let mut active = Vec::new();
-                    let mut settled = Vec::new();
-                    for entry in work {
-                        if fold::is_live_work_item(entry.1, entry.2) {
-                            active.push(entry);
-                        } else {
-                            settled.push(entry);
-                        }
-                    }
-                    if settled.len() > 3 {
-                        let fold_key = format!("{}-live-earlier", turn.key);
-                        let open = m.is_fold_open(&fold_key, false);
-                        rows.push(RowSpec {
-                            key: fold_key,
-                            kind: RowKind::LiveEarlierHeader(turn_index),
-                        });
-                        if open {
-                            for (index, item, streaming) in settled {
-                                push_work_entry(s, &mut rows, index, item, streaming, true);
-                            }
-                        }
-                    } else {
-                        for (index, item, streaming) in settled {
-                            push_work_entry(s, &mut rows, index, item, streaming, false);
-                        }
-                    }
-                    for (index, item, streaming) in active {
-                        push_work_entry(s, &mut rows, index, item, streaming, false);
-                    }
-                }
-            } else if !work.is_empty() {
-                let fold_key = format!("{}-fold", turn.key);
-                let open = m.is_fold_open(&fold_key, interrupted);
-                rows.push(RowSpec {
-                    key: fold_key,
-                    kind: RowKind::WorkFoldHeader(turn_index),
-                });
-                if open {
-                    rows.push(RowSpec {
-                        key: format!("{}-group-summary", turn.key),
-                        kind: RowKind::WorkGroupSummary(turn_index),
-                    });
-                    for (index, item, streaming) in work {
-                        push_work_entry(s, &mut rows, index, item, streaming, true);
-                    }
-                    rows.push(RowSpec {
-                        key: format!("{}-workgroup-end", turn.key),
-                        kind: RowKind::WorkGroupEnd(turn_index),
-                    });
-                }
-            }
-
-            cards.sort_by_key(|(media, _)| *media);
-            rows.extend(cards.into_iter().map(|(_, row)| row));
-            rows.push(RowSpec {
-                key: answer_key(turn),
-                kind: RowKind::Answer(turn_index),
+        }
+        let start_offset = self.prefix_item_end();
+        let mut specs = turn_specs_from(transcript, start_offset);
+        let tail_spec = specs.pop();
+        for spec in specs {
+            let turn_idx = self.prefix_turns.len();
+            let projected = ProjectedTurn::build(m, transcript, spec, false);
+            let row_start = self.prefix_rows.len();
+            push_turn_rows(
+                s,
+                transcript,
+                &projected,
+                TurnSlot::Prefix(turn_idx),
+                &mut self.prefix_rows,
+            );
+            self.prefix_turns.push(PrefixTurn {
+                turn: projected,
+                row_start,
             });
         }
-        if transcript.items.is_empty() && transcript.acp_partial.is_empty() && m.busy() {
-            rows.push(RowSpec {
-                key: "working-bare".to_owned(),
-                kind: RowKind::BareWorking,
-            });
-        }
-        if has_pending_requests {
-            rows.push(RowSpec {
-                key: "pending-requests".to_owned(),
-                kind: RowKind::PendingRequests,
-            });
-        }
-        if has_status {
-            rows.push(RowSpec {
-                key: "thread-status-lines".to_owned(),
-                kind: RowKind::StatusLines,
-            });
-        }
-        Self { turns, rows }
+        self.tail_rows.clear();
+        self.tail_turn = tail_spec.map(|spec| {
+            let projected = ProjectedTurn::build(m, transcript, spec, true);
+            push_turn_rows(
+                s,
+                transcript,
+                &projected,
+                TurnSlot::Tail,
+                &mut self.tail_rows,
+            );
+            projected
+        });
+        push_bookends(m, has_pending_requests, has_status, &mut self.tail_rows);
+        start_offset
     }
 
     fn build(&self, s: &Desktop, index: usize, t: &Theme) -> El {
         let transcript = s.model.transcript();
-        let kind = self.rows[index].kind;
+        let Some(spec) = self.get(index) else {
+            return rune::el();
+        };
+        let kind = spec.kind;
         match kind {
             RowKind::ForkedFrom(source) => lane(dividers::forked_from_divider(s, source, t)),
             RowKind::Item(item_index, pos) => {
-                let (item, _) = turn_items(transcript, item_index, item_index + 1)
-                    .next()
-                    .expect("indexed item exists");
+                let Some(item) = item_by_index(transcript, item_index) else {
+                    return rune::el();
+                };
                 render_item(s, item, pos, t)
             }
-            RowKind::LiveWorkingHeader(turn_index)
-            | RowKind::LiveEarlierHeader(turn_index)
-            | RowKind::WorkFoldHeader(turn_index)
-            | RowKind::WorkGroupSummary(turn_index)
-            | RowKind::Answer(turn_index) => {
-                let last = turn_index + 1 == self.turns.len();
-                let turn = project_turn(
-                    &s.model,
-                    transcript,
-                    &self.turns[turn_index],
-                    last,
-                    matches!(kind, RowKind::Answer(_)),
-                );
+            RowKind::LiveWorkingHeader(slot)
+            | RowKind::LiveEarlierHeader(slot)
+            | RowKind::WorkFoldHeader(slot)
+            | RowKind::WorkGroupSummary(slot)
+            | RowKind::Answer(slot) => {
+                let Some((projected, is_latest)) = self.turn(slot) else {
+                    return rune::el();
+                };
+                let turn = projected.to_view(transcript);
                 match kind {
                     RowKind::LiveWorkingHeader(_) => fold::live_working_header(s, &turn, t),
                     RowKind::LiveEarlierHeader(_) => fold::live_earlier_header(s, &turn, t),
                     RowKind::WorkFoldHeader(_) => fold::completed_fold_header(s, &turn, t),
                     RowKind::WorkGroupSummary(_) => work_log::work_group_summary_row(&turn, t),
-                    RowKind::Answer(_) => render_answer(s, &turn, last, t),
+                    RowKind::Answer(_) => render_answer(s, &turn, is_latest, t),
                     _ => unreachable!(),
                 }
             }
             RowKind::WorkEntry { item, in_fold } => {
-                let (entry, streaming) = turn_items(transcript, item, item + 1)
-                    .next()
-                    .expect("indexed work item exists");
+                let Some((entry, streaming)) = turn_items(transcript, item, item + 1).next() else {
+                    return rune::el();
+                };
                 work_log::entry_header_row(s, entry, streaming, in_fold, t)
             }
             RowKind::WorkInspector(item) => {
-                let (entry, streaming) = turn_items(transcript, item, item + 1)
-                    .next()
-                    .expect("indexed work inspector exists");
+                let Some((entry, streaming)) = turn_items(transcript, item, item + 1).next() else {
+                    return rune::el();
+                };
                 work_log::entry_inspector_row(s, entry, streaming, t)
             }
             RowKind::WorkThoughtPreview(item) => {
-                let (entry, _) = turn_items(transcript, item, item + 1)
-                    .next()
-                    .expect("indexed thought preview exists");
+                let Some(entry) = item_by_index(transcript, item) else {
+                    return rune::el();
+                };
                 work_log::thought_live_preview_row(entry, t)
             }
-            RowKind::WorkGroupEnd(turn_index) => {
-                work_log::work_group_end_row(&self.turns[turn_index].key)
-            }
+            RowKind::WorkGroupEnd(slot) => self.turn(slot).map_or_else(rune::el, |(turn, _)| {
+                work_log::work_group_end_row(&turn.spec.key)
+            }),
             RowKind::BareWorking => lane(bare_working(t)),
             RowKind::PendingRequests => {
                 let approvals: Vec<El> = crate::requests::approval_rows(s, t).collect();
@@ -401,6 +443,163 @@ impl RowIndex {
     }
 }
 
+fn push_bookends(
+    m: &crate::model::Model,
+    has_pending_requests: bool,
+    has_status: bool,
+    rows: &mut Vec<RowSpec>,
+) {
+    let transcript = m.transcript();
+    if transcript.items.is_empty() && transcript.acp_partial.is_empty() && m.busy() {
+        rows.push(RowSpec {
+            key: RowKey::BareWorking,
+            kind: RowKind::BareWorking,
+        });
+    }
+    if has_pending_requests {
+        rows.push(RowSpec {
+            key: RowKey::PendingRequests,
+            kind: RowKind::PendingRequests,
+        });
+    }
+    if has_status {
+        rows.push(RowSpec {
+            key: RowKey::StatusLines,
+            kind: RowKind::StatusLines,
+        });
+    }
+}
+
+fn push_turn_rows(
+    s: &Desktop,
+    transcript: &crate::model::Transcript,
+    projected: &ProjectedTurn,
+    slot: TurnSlot,
+    rows: &mut Vec<RowSpec>,
+) {
+    let turn = &projected.spec;
+    let user_count = turn_items(transcript, turn.start, turn.end)
+        .filter(|(item, _)| matches!(item, TimelineItem::User(_)))
+        .count();
+    let mut users = 0;
+    let mut cards = Vec::new();
+
+    for (offset, (item, _)) in turn_items(transcript, turn.start, turn.end).enumerate() {
+        let index = turn.start + offset;
+        let pos = if matches!(item, TimelineItem::User(_)) {
+            users += 1;
+            match (users, user_count) {
+                (1, 1) => StackPos::Single,
+                (1, _) => StackPos::First,
+                (i, n) if i == n => StackPos::Last,
+                _ => StackPos::Middle,
+            }
+        } else {
+            StackPos::Single
+        };
+        let row = || RowSpec {
+            key: RowKey::for_item(item),
+            kind: RowKind::Item(index, pos),
+        };
+        match item {
+            TimelineItem::User(_)
+            | TimelineItem::Continued { .. }
+            | TimelineItem::TaskResult(_)
+            | TimelineItem::Compaction(_) => {
+                rows.push(row());
+            }
+            TimelineItem::Plan(_) => cards.push((false, row())),
+            TimelineItem::Media(_) => cards.push((true, row())),
+            TimelineItem::Thinking { .. }
+            | TimelineItem::Tool(_)
+            | TimelineItem::Text { .. }
+            | TimelineItem::TurnStatus { .. }
+            | TimelineItem::TurnEnd(_)
+            | TimelineItem::Notice { .. } => {}
+        }
+    }
+
+    push_turn_work_rows(s, transcript, projected, slot, rows);
+    cards.sort_by_key(|(media, _)| *media);
+    rows.extend(cards.into_iter().map(|(_, row)| row));
+    rows.push(RowSpec {
+        key: RowKey::Answer(turn.key.clone()),
+        kind: RowKind::Answer(slot),
+    });
+}
+
+fn push_turn_work_rows(
+    s: &Desktop,
+    transcript: &crate::model::Transcript,
+    projected: &ProjectedTurn,
+    slot: TurnSlot,
+    rows: &mut Vec<RowSpec>,
+) {
+    let m = &s.model;
+    let turn = &projected.spec;
+    if projected.live {
+        rows.push(RowSpec {
+            key: RowKey::LiveWorking(turn.key.clone()),
+            kind: RowKind::LiveWorkingHeader(slot),
+        });
+        if !projected.work.is_empty() {
+            let mut active = Vec::new();
+            let mut settled = Vec::new();
+            for &(index, streaming) in &projected.work {
+                if let Some(item) = item_by_index(transcript, index) {
+                    if fold::is_live_work_item(item, streaming) {
+                        active.push((index, item, streaming));
+                    } else {
+                        settled.push((index, item, streaming));
+                    }
+                }
+            }
+            if settled.len() > 3 {
+                let fold_key = format!("{}-live-earlier", turn.key);
+                let open = m.is_fold_open(&fold_key, false);
+                rows.push(RowSpec {
+                    key: RowKey::LiveEarlier(turn.key.clone()),
+                    kind: RowKind::LiveEarlierHeader(slot),
+                });
+                if open {
+                    for (index, item, streaming) in settled {
+                        push_work_entry(s, rows, index, item, streaming, true);
+                    }
+                }
+            } else {
+                for (index, item, streaming) in settled {
+                    push_work_entry(s, rows, index, item, streaming, false);
+                }
+            }
+            for (index, item, streaming) in active {
+                push_work_entry(s, rows, index, item, streaming, false);
+            }
+        }
+    } else if !projected.work.is_empty() {
+        let fold_key = format!("{}-fold", turn.key);
+        let open = m.is_fold_open(&fold_key, projected.interrupted);
+        rows.push(RowSpec {
+            key: RowKey::WorkFold(turn.key.clone()),
+            kind: RowKind::WorkFoldHeader(slot),
+        });
+        if open {
+            rows.push(RowSpec {
+                key: RowKey::WorkGroupSummary(turn.key.clone()),
+                kind: RowKind::WorkGroupSummary(slot),
+            });
+            for &(index, streaming) in &projected.work {
+                if let Some(item) = item_by_index(transcript, index) {
+                    push_work_entry(s, rows, index, item, streaming, true);
+                }
+            }
+            rows.push(RowSpec {
+                key: RowKey::WorkGroupEnd(turn.key.clone()),
+                kind: RowKind::WorkGroupEnd(slot),
+            });
+        }
+    }
+}
+
 fn push_work_entry(
     s: &Desktop,
     rows: &mut Vec<RowSpec>,
@@ -409,8 +608,9 @@ fn push_work_entry(
     streaming: bool,
     in_fold: bool,
 ) {
+    let key = item.key().to_owned();
     rows.push(RowSpec {
-        key: item.key().to_owned(),
+        key: RowKey::WorkEntry(key.clone()),
         kind: RowKind::WorkEntry {
             item: index,
             in_fold,
@@ -418,20 +618,87 @@ fn push_work_entry(
     });
     if let Some(detail) = work_log::entry_detail(s, item, streaming) {
         match detail {
-            EntryDetail::Inspector(key) => rows.push(RowSpec {
-                key,
+            EntryDetail::ToolInspector => rows.push(RowSpec {
+                key: RowKey::WorkToolInspector(key),
                 kind: RowKind::WorkInspector(index),
             }),
-            EntryDetail::ThoughtPreview(key) => rows.push(RowSpec {
-                key,
+            EntryDetail::ThoughtInspector => rows.push(RowSpec {
+                key: RowKey::WorkThoughtInspector(key),
+                kind: RowKind::WorkInspector(index),
+            }),
+            EntryDetail::ThoughtPreview => rows.push(RowSpec {
+                key: RowKey::WorkThoughtPreview(key),
                 kind: RowKind::WorkThoughtPreview(index),
             }),
         }
     }
 }
 
-/// Recomputes [`TimelineRows`] after a state transition whenever the active
-/// thread, transcript, fold state, or bookend visibility changed.
+fn diff_signature(tool: &crate::model::ToolRow) -> ToolDiffKey {
+    ToolDiffKey {
+        status: tool.status,
+        count: tool.record.diffs().count(),
+        bytes: tool
+            .record
+            .diffs()
+            .map(|d| {
+                d.new_text.len() + d.old_text.as_ref().map_or(0, String::len) + d.skip as usize
+            })
+            .sum(),
+    }
+}
+
+fn sync_tool_diffs_range(
+    transcript: &crate::model::Transcript,
+    start_offset: usize,
+    diffs: &mut HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
+) {
+    let end = transcript.displayed_history().len() + transcript.acp_partial.len();
+    for (item, _) in turn_items(transcript, start_offset, end) {
+        if let TimelineItem::Tool(tool) = item
+            && tool.record.diffs().next().is_some()
+        {
+            let sig = diff_signature(tool);
+            let unchanged = diffs
+                .get(&tool.key)
+                .is_some_and(|(prev_sig, _)| *prev_sig == sig);
+            if !unchanged {
+                let files = tool.record.diffs().map(diff_card::projected_diff).collect();
+                diffs.insert(tool.key.clone(), (sig, files));
+            }
+        }
+    }
+}
+
+fn rebuild_tool_diffs_all(
+    transcript: &crate::model::Transcript,
+    prev: &mut HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
+) -> HashMap<String, (ToolDiffKey, Vec<FileDiff>)> {
+    let mut next = HashMap::new();
+    for item in transcript.items.iter().chain(&transcript.acp_partial) {
+        if let TimelineItem::Tool(tool) = item
+            && tool.record.diffs().next().is_some()
+        {
+            let sig = diff_signature(tool);
+            let entry = match prev.remove(&tool.key) {
+                Some((prev_sig, files)) if prev_sig == sig => (prev_sig, files),
+                _ => (
+                    sig,
+                    tool.record.diffs().map(diff_card::projected_diff).collect(),
+                ),
+            };
+            next.insert(tool.key.clone(), entry);
+        }
+    }
+    next
+}
+
+/// Synchronizes [`TimelineRows`] incrementally after a state transition:
+/// - Skips all work when no timeline-visible state changed.
+/// - Rebuilds only the live tail turn and bookends on streaming token deltas or
+///   tail-only committed appends, leaving settled prefix turns untouched.
+/// - Rebuilds only row visibility (skipping turn projection and diffing) on
+///   fold toggles.
 pub fn sync_rows(s: &mut Desktop) {
     let m = &s.model;
     let thread = m.transcript();
@@ -448,58 +715,71 @@ pub fn sync_rows(s: &mut Desktop) {
                 .and_then(|sum| sum.forked_from)
         })
         .flatten();
-    let rev = RowRevision {
+    let scope = TimelineScope {
         epoch: m.connection.epoch,
         page: m.timeline_page_key(),
-        transcript_rev: thread.rev,
-        fold_rev: m.timeline.fold_rev,
-        busy: m.busy(),
-        forked_from: forked_from.map(|source| source.thread),
-        has_pending_requests,
-        has_status,
     };
-    if s.widgets.timeline_rows.rev.as_ref() == Some(&rev) {
+    let committed_full_rev = thread.committed_full_rev;
+    let committed_append_rev = thread.committed_append_rev;
+    let live_rev = thread.live_rev;
+    let fold_rev = m.timeline.fold_rev;
+    let busy = m.busy();
+
+    let rows = &s.widgets.timeline_rows;
+    let same_scope = rows.scope.as_ref() == Some(&scope);
+    let same_committed_full = same_scope
+        && rows.committed_full_rev == committed_full_rev
+        && rows.forked_from == forked_from;
+    let same_committed = same_committed_full && rows.committed_append_rev == committed_append_rev;
+    let same_live = rows.live_rev == live_rev
+        && rows.busy == busy
+        && rows.has_pending_requests == has_pending_requests
+        && rows.has_status == has_status;
+    let same_folds = rows.fold_rev == fold_rev;
+
+    if same_committed && same_live && same_folds {
         return;
     }
-    let index = RowIndex::new(s, forked_from, has_pending_requests, has_status);
-    let thread = s.model.transcript();
-    let mut next_diffs = HashMap::new();
-    for item in thread.items.iter().chain(&thread.acp_partial) {
-        if let TimelineItem::Tool(tool) = item
-            && tool.record.diffs().next().is_some()
-        {
-            let sig = ToolDiffKey {
-                status: tool.status,
-                count: tool.record.diffs().count(),
-                bytes: tool
-                    .record
-                    .diffs()
-                    .map(|d| {
-                        d.new_text.len()
-                            + d.old_text.as_ref().map_or(0, String::len)
-                            + d.skip as usize
-                    })
-                    .sum(),
-            };
-            let entry = match s.widgets.timeline_rows.tool_diffs.remove(&tool.key) {
-                Some((prev_sig, files)) if prev_sig == sig => (prev_sig, files),
-                _ => (
-                    sig,
-                    tool.record.diffs().map(diff_card::projected_diff).collect(),
-                ),
-            };
-            next_diffs.insert(tool.key.clone(), entry);
-        }
+
+    let mut index = std::mem::take(&mut s.widgets.timeline_rows.index);
+    let mut tool_diffs = std::mem::take(&mut s.widgets.timeline_rows.tool_diffs);
+
+    if !same_scope {
+        tool_diffs.clear();
+        index.rebuild_all(s, forked_from, has_pending_requests, has_status);
+        tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
+    } else if !same_committed_full || s.model.transcript().acp_start < index.prefix_item_end() {
+        index.rebuild_all(s, forked_from, has_pending_requests, has_status);
+        tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
+    } else if same_committed && same_live && !same_folds {
+        index.rebuild_rows_for_folds(s, forked_from, has_pending_requests, has_status);
+    } else if !same_folds {
+        index.rebuild_rows_for_folds(s, forked_from, has_pending_requests, has_status);
+        let start = index.reindex_from_tail(s, has_pending_requests, has_status);
+        sync_tool_diffs_range(s.model.transcript(), start, &mut tool_diffs);
+    } else {
+        let start = index.reindex_from_tail(s, has_pending_requests, has_status);
+        sync_tool_diffs_range(s.model.transcript(), start, &mut tool_diffs);
     }
-    s.widgets.timeline_rows.tool_diffs = next_diffs;
-    s.widgets.timeline_rows.rev = Some(rev);
-    s.widgets.timeline_rows.version = s.widgets.timeline_rows.version.wrapping_add(1);
-    s.widgets.timeline_rows.index = index;
+
+    let state = &mut s.widgets.timeline_rows;
+    state.scope = Some(scope);
+    state.committed_full_rev = committed_full_rev;
+    state.committed_append_rev = committed_append_rev;
+    state.live_rev = live_rev;
+    state.fold_rev = fold_rev;
+    state.busy = busy;
+    state.forked_from = forked_from;
+    state.has_pending_requests = has_pending_requests;
+    state.has_status = has_status;
+    state.version = state.version.wrapping_add(1);
+    state.index = index;
+    state.tool_diffs = tool_diffs;
 }
 
 fn build_rows(s: &Desktop, t: &'static Theme) -> El {
     let rows = &s.widgets.timeline_rows;
-    let count = rows.index.rows.len();
+    let count = rows.index.len();
     let version = rows.version;
     motion::fold_container(
         col()
@@ -519,9 +799,11 @@ fn build_rows(s: &Desktop, t: &'static Theme) -> El {
             s.widgets
                 .timeline_rows
                 .index
-                .rows
                 .get(i)
-                .map_or_else(|| format!("row-missing-{i}"), |row| row.key.clone())
+                .map_or_else(
+                    || format!("row-missing-{i}"),
+                    |row| row.key.to_element_key(),
+                )
                 .into()
         },
         move |s: &Desktop, i| s.widgets.timeline_rows.index.build(s, i, t),
@@ -541,11 +823,12 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
         s.dispatch_local(Msg::Timeline(TimelineMsg::LoadEarlier));
     }
     let mut seen = HashSet::new();
-    let rows = &s.widgets.timeline_rows.index.rows;
-    let clamped = range.start.min(rows.len())..range.end.min(rows.len());
-    let requests: Vec<_> = rows[clamped]
-        .iter()
-        .filter_map(|spec| {
+    let index = &s.widgets.timeline_rows.index;
+    let total = index.len();
+    let clamped = range.start.min(total)..range.end.min(total);
+    let requests: Vec<_> = clamped
+        .filter_map(|row_idx| {
+            let spec = index.get(row_idx)?;
             let (RowKind::Item(item_index, _)
             | RowKind::WorkEntry {
                 item: item_index, ..
@@ -554,7 +837,7 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
             else {
                 return None;
             };
-            let (item, _) = turn_items(s.model.transcript(), item_index, item_index + 1).next()?;
+            let item = item_by_index(s.model.transcript(), item_index)?;
             let thread = s.model.selection.selected()?;
             let (entry, full) = item.partial_entry()?;
             let open = match item {

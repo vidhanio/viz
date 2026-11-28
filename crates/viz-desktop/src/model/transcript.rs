@@ -1,7 +1,7 @@
 //! Pure transcript data model: user prompts, assistant prose/reasoning,
 //! rich tool records, plans, compactions, media, and run ends.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use viz_client::protocol::{
     Compaction, Entry, EntryId, Media, Plan, RunEnd, Segment, TaskId, ToolCall,
@@ -20,9 +20,15 @@ pub(super) struct LiveEntryMeta {
 /// A thread's transcript window and live uncommitted ACP tail.
 #[derive(Debug, Clone, Default)]
 pub struct Transcript {
-    /// Monotonic revision bumped on every mutation to items, cursors, or the
-    /// live tail, used for memoization and virtual list invalidation.
-    pub rev: u64,
+    /// Monotonic revision bumped when committed history is reset, prepended, or
+    /// mutated in place (hydration, `ToolUpdate`, in-place plan/compaction
+    /// merge), requiring committed prefix rows to re-index.
+    pub committed_full_rev: u64,
+    /// Monotonic revision bumped when committed entries are appended strictly
+    /// at the tail, allowing already-settled prefix turns to stay untouched.
+    pub committed_append_rev: u64,
+    /// Monotonic revision bumped when the live uncommitted ACP tail changes.
+    pub live_rev: u64,
     /// Committed timeline items in transcript order.
     pub items: Vec<TimelineItem>,
     /// Exclusive cursor for the next page of older entries.
@@ -31,10 +37,15 @@ pub struct Transcript {
     /// O(1) index from committed [`EntryId`] to its slot in [`Self::items`],
     /// eliminating linear scans on `ToolUpdate` and content-plane hydration.
     pub(super) entry_indices: HashMap<EntryId, usize>,
+    /// Tool call ids already committed in the active turn (`acp_start..`),
+    /// giving O(1) deduplication in `reconcile_live_after_commit` and
+    /// `upsert_live_entry` instead of an O(T²) scan.
+    pub(super) committed_turn_tools: HashSet<String>,
     pub(super) plan: Option<(Option<String>, usize)>,
     pub(super) ended_run: bool,
     pub(super) acp_turn: Option<String>,
-    pub(super) acp_start: usize,
+    /// Index in [`Self::items`] where the current uncommitted/active run began.
+    pub acp_start: usize,
     pub(super) acp_text_index: Option<usize>,
     /// Active turn id for [`Self::acp_partial`].
     pub(super) live_turn: Option<String>,

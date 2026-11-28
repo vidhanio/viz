@@ -20,17 +20,19 @@ use crate::{
 
 /// Expanded detail row paired beneath a work-log entry header in the flat
 /// timeline growth stack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryDetail {
-    /// Fold-gliding tool or reasoning inspector row.
-    Inspector(String),
+    /// Fold-gliding tool inspector row.
+    ToolInspector,
+    /// Fold-gliding reasoning trace inspector row.
+    ThoughtInspector,
     /// Compact streaming reasoning preview shown while the thought row is
     /// collapsed.
-    ThoughtPreview(String),
+    ThoughtPreview,
 }
 
-/// Returns the optional detail row key for a work-log entry when its inspector
-/// is expanded or when a streaming thought shows its live preview.
+/// Returns the optional detail row variant for a work-log entry when its
+/// inspector is expanded or when a streaming thought shows its live preview.
 pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option<EntryDetail> {
     match item {
         TimelineItem::Thinking {
@@ -38,9 +40,9 @@ pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option
         } => {
             let expandable = !body.trim().is_empty();
             if expandable && s.model.is_fold_open(key, false) {
-                Some(EntryDetail::Inspector(format!("{key}-thought-detail")))
+                Some(EntryDetail::ThoughtInspector)
             } else if streaming && expandable {
-                Some(EntryDetail::ThoughtPreview(format!("{key}-live-preview")))
+                Some(EntryDetail::ThoughtPreview)
             } else {
                 None
             }
@@ -48,7 +50,7 @@ pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option
         TimelineItem::Tool(tool) => match subagent_call(tool) {
             Some(call) if call != SubagentCall::Spawn && tool.status != ToolBadge::Failed => None,
             _ => (inspector::has_inspector(tool) && s.model.is_fold_open(&tool.key, false))
-                .then(|| EntryDetail::Inspector(format!("{}-inspector", tool.key))),
+                .then_some(EntryDetail::ToolInspector),
         },
         _ => None,
     }
@@ -198,14 +200,7 @@ fn thinking_header(
     t: &Theme,
 ) -> El {
     let preview = first_non_empty_line(trimmed)
-        .map(|line| {
-            line.replace("**", "")
-                .replace("__", "")
-                .replace('`', "")
-                .trim_start_matches(['#', '>', '-', '*', ' '])
-                .trim()
-                .to_owned()
-        })
+        .map(inspector::strip_thought_markup)
         .filter(|line| !line.is_empty());
     let label_text = if streaming && !open && expandable {
         "Thinking".to_owned()

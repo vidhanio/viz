@@ -164,12 +164,33 @@ pub enum ContentKind {
     Other,
 }
 
-/// Changes to a previously delivered live snapshot. Entries replace values
-/// with matching keys. A changed turn discards the previous tail.
+/// Incremental suffix appended to an existing live [`Body::Text`] or
+/// [`Body::Thought`] segment so streaming tokens send only new bytes rather
+/// than resending the accumulated prose string on every chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTextAppend {
+    /// Key of the existing live [`TranscriptEntry`] to append to.
+    pub key: String,
+    /// Newly appended UTF-8 suffix.
+    pub text: String,
+    /// Updated Unix millisecond timestamp of the last observed chunk, if
+    /// present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+}
+
+/// Changes to a previously delivered live snapshot.
+///
+/// Entries in [`Self::upsert`] replace values with matching keys,
+/// [`Self::append`] extends existing live text/thought segments in place, and
+/// [`Self::remove`] drops keys. A changed turn discards the previous tail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LiveDelta {
     pub turn: Option<String>,
     pub upsert: Vec<TranscriptEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub append: Vec<LiveTextAppend>,
     pub remove: Vec<String>,
 }
 
@@ -181,6 +202,7 @@ impl LiveDelta {
             return Self {
                 turn: None,
                 upsert: Vec::new(),
+                append: Vec::new(),
                 remove: Vec::new(),
             };
         };
@@ -195,14 +217,25 @@ impl LiveDelta {
             .iter()
             .map(|entry| entry.key.as_str())
             .collect::<std::collections::HashSet<_>>();
+        let mut upsert = Vec::new();
+        let mut append = Vec::new();
+        for entry in &next.entries {
+            match previous.get(entry.key.as_str()).copied() {
+                Some(prev) if prev == entry => {}
+                Some(prev) => {
+                    if let Some(patch) = text_append_between(prev, entry) {
+                        append.push(patch);
+                    } else {
+                        upsert.push(entry.clone());
+                    }
+                }
+                None => upsert.push(entry.clone()),
+            }
+        }
         Self {
             turn: Some(next.turn.clone()),
-            upsert: next
-                .entries
-                .iter()
-                .filter(|entry| previous.get(entry.key.as_str()).copied() != Some(*entry))
-                .cloned()
-                .collect(),
+            upsert,
+            append,
             remove: prior
                 .into_iter()
                 .flat_map(|prior| &prior.entries)
@@ -229,8 +262,38 @@ impl LiveDelta {
         entries.retain(|entry| {
             !replacing.contains(entry.key.as_str()) && !removing.contains(entry.key.as_str())
         });
+        for patch in self.append {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.key == patch.key)
+                && let Body::Text(seg) | Body::Thought(seg) = &mut entry.body
+            {
+                seg.text.push_str(&patch.text);
+                if patch.ended_at.is_some() {
+                    seg.ended_at = patch.ended_at;
+                }
+            }
+        }
         entries.extend(self.upsert);
         entries.sort_unstable_by_key(|entry| entry.order);
         *live = Some(LiveTurn { turn, entries });
     }
+}
+
+fn text_append_between(prior: &TranscriptEntry, next: &TranscriptEntry) -> Option<LiveTextAppend> {
+    if prior.order != next.order {
+        return None;
+    }
+    let ((Body::Text(prev), Body::Text(curr)) | (Body::Thought(prev), Body::Thought(curr))) =
+        (&prior.body, &next.body)
+    else {
+        return None;
+    };
+    if prev.message != curr.message || prev.started_at != curr.started_at {
+        return None;
+    }
+    let suffix = curr.text.strip_prefix(&prev.text)?;
+    Some(LiveTextAppend {
+        key: next.key.clone(),
+        text: suffix.to_owned(),
+        ended_at: curr.ended_at,
+    })
 }

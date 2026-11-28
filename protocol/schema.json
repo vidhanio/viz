@@ -1,5 +1,5 @@
 {
-  "protocol": 9,
+  "protocol": 10,
   "contentProtocol": 1,
   "methods": {
     "hello": {
@@ -20473,7 +20473,7 @@
         ]
       },
       "LiveDelta": {
-        "description": "Changes to a previously delivered live snapshot. Entries replace values\nwith matching keys. A changed turn discards the previous tail.",
+        "description": "Changes to a previously delivered live snapshot.\n\nEntries in [`Self::upsert`] replace values with matching keys,\n[`Self::append`] extends existing live text/thought segments in place, and\n[`Self::remove`] drops keys. A changed turn discards the previous tail.",
         "type": "object",
         "properties": {
           "turn": {
@@ -20488,6 +20488,12 @@
               "$ref": "#/$defs/TranscriptEntry"
             }
           },
+          "append": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LiveTextAppend"
+            }
+          },
           "remove": {
             "type": "array",
             "items": {
@@ -20498,6 +20504,32 @@
         "required": [
           "upsert",
           "remove"
+        ]
+      },
+      "LiveTextAppend": {
+        "description": "Incremental suffix appended to an existing live [`Body::Text`] or\n[`Body::Thought`] segment so streaming tokens send only new bytes rather\nthan resending the accumulated prose string on every chunk.",
+        "type": "object",
+        "properties": {
+          "key": {
+            "description": "Key of the existing live [`TranscriptEntry`] to append to.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Newly appended UTF-8 suffix.",
+            "type": "string"
+          },
+          "endedAt": {
+            "description": "Updated Unix millisecond timestamp of the last observed chunk, if\npresent.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        },
+        "required": [
+          "key",
+          "text"
         ]
       },
       "Delta2": {

@@ -93,16 +93,21 @@ pub(super) fn thought_preview(body: &str, t: &Theme) -> El {
         .max_lines(4)
 }
 
+/// Strips inline Markdown emphasis, backticks, and leading heading/quote/list
+/// markers from one reasoning line for compact header and preview text.
+pub(super) fn strip_thought_markup(line: &str) -> String {
+    line.replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .trim_start_matches(['#', '>', '-', '*', ' '])
+        .trim()
+        .to_owned()
+}
+
 fn compact_thought_preview(body: &str) -> String {
     let mut lines = Vec::new();
     for raw in body.lines() {
-        let cleaned = raw
-            .replace("**", "")
-            .replace("__", "")
-            .replace('`', "")
-            .trim_start_matches(['#', '>', ' '])
-            .trim()
-            .to_owned();
+        let cleaned = strip_thought_markup(raw);
         if !cleaned.is_empty() {
             lines.push(cleaned);
             if lines.len() >= 8 {
