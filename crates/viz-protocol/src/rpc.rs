@@ -12,7 +12,6 @@ use serde_json::Value;
 pub struct ErrorCode(pub i32);
 
 impl ErrorCode {
-    pub const CONFLICT: Self = Self(-32004);
     pub const HELLO_REQUIRED: Self = Self(-32000);
     pub const INTERNAL: Self = Self(-32603);
     pub const INVALID_PARAMS: Self = Self(-32602);

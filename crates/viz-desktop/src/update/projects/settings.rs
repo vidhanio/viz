@@ -1,6 +1,6 @@
 //! Convert an edited project setting into a typed server patch.
 
-use viz_client::protocol::{Patch, ProjectAutoSettle, ProjectIconChange, ProjectSettingsPatch};
+use viz_client::protocol::{Patch, ProjectAutoSettle, ProjectIcon, ProjectSettingsPatch};
 
 use crate::{effects::projects::ProjectRequest, model::projects::Field};
 
@@ -39,7 +39,7 @@ pub(super) fn edit(project: String, field: &Field, value: &str) -> Result<Projec
         }
         Field::Emoji if value.is_empty() => return Err("Enter an emoji.".into()),
         Field::Emoji => {
-            patch.icon = Some(ProjectIconChange::Emoji {
+            patch.icon = Some(ProjectIcon::Emoji {
                 emoji: value.into(),
             });
         }

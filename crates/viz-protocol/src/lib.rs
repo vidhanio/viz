@@ -9,7 +9,7 @@
 
 mod catalog;
 mod connections;
-pub mod content;
+mod content;
 mod drafts;
 mod fold;
 mod folders;
@@ -45,8 +45,7 @@ pub use connections::{
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ConnectionChannel, ContentFrameError, ContentRequest,
-    ContentResponse, ContentVariant, decode_content_frame, decode_content_frame_offset,
-    encode_content_frame,
+    ContentResponse, ContentVariant, decode_content_frame_offset, encode_content_frame,
 };
 pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftList, DraftTarget, ListDrafts, SaveDraft};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
@@ -57,8 +56,8 @@ pub use folders::{
 pub use fork::{ForkPoint, ForkSource, ForkThread, Forked};
 pub use form::{FieldKind, QuestionField, question_fields};
 pub use git::{
-    GitChanges, GitChangesFile, GitChangesRequest, GitFailure, GitFileKind, GitLineStats,
-    GitStatus, GitStatusRequest, UnwatchGit, WatchGit,
+    GitChanges, GitChangesFile, GitFailure, GitFileKind, GitLineStats, GitStatus, UnwatchGit,
+    WatchGit,
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, ListEntries,
@@ -80,8 +79,7 @@ pub use lifecycle::{
     TriageAction, TriageThread, Triaged,
 };
 pub use project_settings::{
-    DefaultCheckout, ProjectAutoSettle, ProjectIcon, ProjectIconChange, ProjectSettings,
-    ProjectSettingsPatch,
+    DefaultCheckout, ProjectAutoSettle, ProjectIcon, ProjectSettings, ProjectSettingsPatch,
 };
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
@@ -90,7 +88,7 @@ pub use requests::{
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
     ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, PromoteThread,
     PromotedThread, ReadFile, RemoveProject, RemoveWorktree, ResumeThread, SearchFiles, SendInput,
-    SendMode, Sent, StatBlob, StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
+    SendMode, Sent, StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -217,6 +215,14 @@ mod private {
     pub trait Sealed {}
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+pub(crate) const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 const OP: MethodScope = MethodScope::OPERATOR;
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER_TOOL);
 
@@ -300,8 +306,6 @@ methods! {
     UpdateProject => "project.update", Empty, OP_PEER, revisioned;
     BrowseFolders => "folders.browse", FolderEntries, OP;
     CreateFolder => "folder.create", FolderCreated, OP;
-    GitStatusRequest => "git.status", GitStatus, OP;
-    GitChangesRequest => "git.changes", GitChanges, OP;
     WatchGit => "git.watch", GitSnapshot, OP;
     UnwatchGit => "git.unwatch", Empty, OP;
     InitRepository => "git.init", FolderCreated, OP;
@@ -315,7 +319,6 @@ methods! {
     ImportSession => "thread.import", Launched, OP;
     SearchFiles => "files.search", FileList, OP;
     ReadFile => "files.read", FileContent, OP;
-    StatBlob => "blob.stat", BlobInfo, OP;
     LaunchThread => "thread.launch", Launched, OP_PEER;
     ForkThread => "thread.fork", Forked, OP_PEER;
     SendInput => "thread.send", Sent, OP_PEER;

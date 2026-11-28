@@ -1,5 +1,5 @@
-//! Dedicated binary content-plane WebSocket framing (`[u32
-//! header_len][JSON][payload]`).
+//! Dedicated binary content-plane WebSocket framing (`[u8 version][u32 BE
+//! header_len][JSON header][payload]`).
 //!
 //! Content connections upgrade on `/v2/rpc` with the same `hello` handshake and
 //! authenticated principal, setting [`ConnectionChannel::Content`]. Separating
@@ -123,7 +123,7 @@ pub enum ContentRequest {
     },
     /// Commit a streamed upload into the content-addressed blob store with a
     /// principal-scoped lease so a subsequent `thread.launch`, `thread.send`,
-    /// `task.delegate`, or `project.update` can claim it without base64.
+    /// or `task.delegate` can claim it without base64.
     UploadStage {
         /// Caller-assigned request id echoed on the reply.
         id: u64,
@@ -236,20 +236,12 @@ impl ContentResponse {
     }
 }
 
-/// Versioned header wrapper serialized inside binary content frames.
-#[derive(Debug, Serialize, Deserialize)]
-struct Envelope<T> {
-    v: u8,
-    #[serde(flatten)]
-    body: T,
-}
-
 /// Framing errors for binary content-plane envelopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentFrameError {
     /// Frame exceeded [`limits::MAX_CONTENT_FRAME_BYTES`].
     FrameTooLarge { len: usize },
-    /// Frame was shorter than the 4-byte big-endian header length prefix.
+    /// Frame was shorter than the 5-byte version and header length prefix.
     TruncatedPrefix,
     /// Declared JSON header length exceeded
     /// [`limits::MAX_CONTENT_HEADER_BYTES`].
@@ -258,7 +250,7 @@ pub enum ContentFrameError {
     TruncatedHeader,
     /// Payload suffix exceeded [`limits::CONTENT_CHUNK_BYTES`].
     PayloadTooLarge { len: usize },
-    /// Envelope version did not match [`CONTENT_PROTOCOL_VERSION`].
+    /// Prefix version byte did not match [`CONTENT_PROTOCOL_VERSION`].
     UnsupportedVersion(u8),
     /// JSON encoding or decoding of the envelope header failed.
     Json(String),
@@ -268,7 +260,9 @@ impl fmt::Display for ContentFrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::FrameTooLarge { len } => write!(f, "content frame too large ({len} bytes)"),
-            Self::TruncatedPrefix => write!(f, "content frame missing 4-byte length prefix"),
+            Self::TruncatedPrefix => {
+                write!(f, "content frame missing 5-byte version and length prefix")
+            }
             Self::HeaderTooLarge { len } => write!(f, "content header too large ({len} bytes)"),
             Self::TruncatedHeader => write!(f, "content frame truncated inside header"),
             Self::PayloadTooLarge { len } => write!(f, "content payload too large ({len} bytes)"),
@@ -280,8 +274,8 @@ impl fmt::Display for ContentFrameError {
 
 impl std::error::Error for ContentFrameError {}
 
-/// Encodes a versioned binary content-plane frame: `[u32 BE
-/// header_len][JSON][payload]`.
+/// Encodes a versioned binary content-plane frame:
+/// `[u8 version][u32 BE header_len][JSON header][payload]`.
 ///
 /// # Errors
 ///
@@ -295,11 +289,8 @@ pub fn encode_content_frame<T: Serialize>(
     if payload.len() > limits::CONTENT_CHUNK_BYTES {
         return Err(ContentFrameError::PayloadTooLarge { len: payload.len() });
     }
-    let header_bytes = serde_json::to_vec(&Envelope {
-        v: CONTENT_PROTOCOL_VERSION,
-        body: header,
-    })
-    .map_err(|error| ContentFrameError::Json(error.to_string()))?;
+    let header_bytes =
+        serde_json::to_vec(header).map_err(|error| ContentFrameError::Json(error.to_string()))?;
     if header_bytes.len() > limits::MAX_CONTENT_HEADER_BYTES {
         return Err(ContentFrameError::HeaderTooLarge {
             len: header_bytes.len(),
@@ -309,7 +300,9 @@ pub fn encode_content_frame<T: Serialize>(
         u32::try_from(header_bytes.len()).map_err(|_| ContentFrameError::HeaderTooLarge {
             len: header_bytes.len(),
         })?;
-    let mut frame = Vec::with_capacity(4 + header_bytes.len() + payload.len());
+    let mut frame =
+        Vec::with_capacity(limits::CONTENT_FRAME_PREFIX_BYTES + header_bytes.len() + payload.len());
+    frame.push(CONTENT_PROTOCOL_VERSION);
     frame.extend_from_slice(&header_len.to_be_bytes());
     frame.extend_from_slice(&header_bytes);
     frame.extend_from_slice(payload);
@@ -318,27 +311,32 @@ pub fn encode_content_frame<T: Serialize>(
 
 /// Decodes a binary content-plane frame and returns `(header, payload_offset)`.
 ///
-/// Validates all header, payload, and version bounds so callers owning a shared
-/// byte buffer can slice the payload without copying.
+/// Checks the leading version byte and all framing bounds before deserializing
+/// JSON so incompatible versions fail deterministically, and returns the
+/// payload byte offset so callers owning a shared byte buffer can slice without
+/// copying.
 ///
 /// # Errors
 ///
 /// Returns [`ContentFrameError`] on oversized frames, truncated buffers,
-/// unsupported envelope versions, or invalid JSON headers.
+/// unsupported protocol versions, or invalid JSON headers.
 pub fn decode_content_frame_offset<T: DeserializeOwned>(
     frame: &[u8],
 ) -> Result<(T, usize), ContentFrameError> {
     if frame.len() > limits::MAX_CONTENT_FRAME_BYTES {
         return Err(ContentFrameError::FrameTooLarge { len: frame.len() });
     }
-    if frame.len() < 4 {
+    if frame.len() < limits::CONTENT_FRAME_PREFIX_BYTES {
         return Err(ContentFrameError::TruncatedPrefix);
     }
-    let header_len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if frame[0] != CONTENT_PROTOCOL_VERSION {
+        return Err(ContentFrameError::UnsupportedVersion(frame[0]));
+    }
+    let header_len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
     if header_len > limits::MAX_CONTENT_HEADER_BYTES {
         return Err(ContentFrameError::HeaderTooLarge { len: header_len });
     }
-    let payload_start = 4usize
+    let payload_start = limits::CONTENT_FRAME_PREFIX_BYTES
         .checked_add(header_len)
         .ok_or(ContentFrameError::TruncatedHeader)?;
     if frame.len() < payload_start {
@@ -348,24 +346,8 @@ pub fn decode_content_frame_offset<T: DeserializeOwned>(
     if payload_len > limits::CONTENT_CHUNK_BYTES {
         return Err(ContentFrameError::PayloadTooLarge { len: payload_len });
     }
-    let envelope: Envelope<T> = serde_json::from_slice(&frame[4..payload_start])
-        .map_err(|error| ContentFrameError::Json(error.to_string()))?;
-    if envelope.v != CONTENT_PROTOCOL_VERSION {
-        return Err(ContentFrameError::UnsupportedVersion(envelope.v));
-    }
-    Ok((envelope.body, payload_start))
-}
-
-/// Decodes a versioned binary content-plane frame and validates all header,
-/// payload, and version bounds before returning `(header, payload_slice)`.
-///
-/// # Errors
-///
-/// Returns [`ContentFrameError`] on oversized frames, truncated buffers,
-/// unsupported envelope versions, or invalid JSON headers.
-pub fn decode_content_frame<T: DeserializeOwned>(
-    frame: &[u8],
-) -> Result<(T, &[u8]), ContentFrameError> {
-    let (body, payload_start) = decode_content_frame_offset(frame)?;
-    Ok((body, &frame[payload_start..]))
+    let header: T =
+        serde_json::from_slice(&frame[limits::CONTENT_FRAME_PREFIX_BYTES..payload_start])
+            .map_err(|error| ContentFrameError::Json(error.to_string()))?;
+    Ok((header, payload_start))
 }

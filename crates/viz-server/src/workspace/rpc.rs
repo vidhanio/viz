@@ -10,14 +10,14 @@ use viz_fs::{FsError, LineWindowSpec, RelPath, Root, sniff_mime};
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, CancelClone, ConfigureThread, CreateFolder,
     CreateProject, DeleteDraft, DeleteThread, DraftList, Empty, FileBody, FileContent, FileList,
-    FileRoot, ForkThread, GitChangesRequest, GitStatusRequest, HarnessList, HarnessOptions,
-    HarnessOptionsResult, ImportSession, InitRepository, LaunchThread, ListBranches, ListDrafts,
-    ListEntries, ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees,
-    MoveThread, ProjectList, ProjectResult, PromoteThread, ReadClone, ReadFile, ReadProject,
-    ReadThreadState, RemoveProject, RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread,
-    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, SetProjectAccess,
-    SetThreadAccess, StartClone, StatBlob, SteerQueuedInput, StopThread, ThreadList,
-    ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
+    FileRoot, ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession,
+    InitRepository, LaunchThread, ListBranches, ListDrafts, ListEntries, ListHarnessSessions,
+    ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread, ProjectList,
+    ProjectResult, PromoteThread, ReadClone, ReadFile, ReadProject, ReadThreadState, RemoveProject,
+    RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft, SearchFiles,
+    SearchHits, SearchThreads, SendInput, SetProjectAccess, SetThreadAccess, StartClone,
+    SteerQueuedInput, StopThread, ThreadList, ThreadStateResult, TriageThread, UpdateProject,
+    UpdateQueuedInput, UpdateThread, WaitThread,
 };
 
 use super::{Workspace, runs, store};
@@ -69,9 +69,6 @@ handlers! {
         ReadFile, |workspace, args| {
             workspace.read_file_preview(args).await
         }
-        StatBlob, |workspace, StatBlob { thread, id }| {
-            workspace.stat_blob(thread, &id).await
-        }
         ListDrafts, |workspace, _| {
             let rev = workspace.revision();
             let drafts = workspace.list_drafts().await?;
@@ -105,13 +102,6 @@ handlers! {
         }
         BrowseFolders, |workspace, args| { workspace.browse_folders(args).await }
         CreateFolder, |workspace, args| { workspace.create_folder(args).await }
-        GitStatusRequest, |workspace, args| {
-            let repo = workspace.git_repository(args.thread).await?;
-            workspace.git_status(&repo).await
-        }
-        GitChangesRequest, |workspace, args| {
-            workspace.git_changes(args).await
-        }
         InitRepository, |workspace, args| { workspace.init_repository(args).await }
         StartClone, |workspace, args| { workspace.start_clone(args).await }
         ReadClone, sync |workspace, ReadClone { id }| { workspace.clone_status(id) }

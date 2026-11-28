@@ -114,16 +114,8 @@ pub struct DeleteThread {
     pub thread: ThreadId,
     /// Also remove the worktree viz created for the thread, when it is clean
     /// and no other thread uses it. Its branch is kept.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "crate::is_false")]
     pub remove_worktree: bool,
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-const fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// Move an idle thread to another checkout of its project's repository. The
@@ -219,7 +211,7 @@ pub struct RemoveWorktree {
     /// Absolute path of the worktree root.
     pub path: String,
     /// Discard uncommitted changes and untracked files in it.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "crate::is_false")]
     pub force: bool,
 }
 
@@ -416,15 +408,6 @@ pub enum FileBody {
         #[serde(default)]
         too_large: bool,
     },
-}
-
-/// Read metadata for one stored attachment belonging to a thread (`blob.stat`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct StatBlob {
-    /// Thread owning the attachment.
-    pub thread: ThreadId,
-    /// Attachment identifier within the thread.
-    pub id: String,
 }
 
 /// Metadata for one content-addressed attachment visible to a thread.

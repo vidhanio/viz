@@ -8,9 +8,7 @@ use std::{
 };
 
 use viz_git::Repository;
-use viz_protocol::{
-    GitChanges, GitChangesFile, GitChangesRequest, GitFileKind, GitLineStats, GitStatus, ThreadId,
-};
+use viz_protocol::{GitChanges, GitChangesFile, GitFileKind, GitLineStats, GitStatus, ThreadId};
 
 use super::{Workspace, store, worker::Workers};
 use crate::error::Error;
@@ -48,14 +46,6 @@ impl Workspace {
             Err(Error::Git(viz_git::Error::NotRepository) | Error::NoThread(_)) => Ok(None),
             Err(error) => Err(error),
         }
-    }
-
-    pub(super) async fn git_changes(
-        &self,
-        request: GitChangesRequest,
-    ) -> Result<GitChanges, Error> {
-        let repo = self.git_repository(request.thread).await?;
-        Ok(wire_changes(repo.changes(&self.closing).await?))
     }
 }
 

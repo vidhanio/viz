@@ -92,7 +92,6 @@ impl Session<'_> {
                             viz_client::protocol::rpc::ErrorCode::INVALID_PARAMS
                             | viz_client::protocol::rpc::ErrorCode::NOT_FOUND
                             | viz_client::protocol::rpc::ErrorCode::UNAUTHORIZED
-                            | viz_client::protocol::rpc::ErrorCode::CONFLICT
                             | viz_client::protocol::rpc::ErrorCode::METHOD_NOT_FOUND,
                         ..
                     },

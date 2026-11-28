@@ -30,7 +30,7 @@ pub struct ProjectSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProjectSettingsPatch {
-    pub icon: Option<ProjectIconChange>,
+    pub icon: Option<ProjectIcon>,
     pub pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub order: Patch<i64>,
@@ -82,16 +82,4 @@ pub enum ProjectIcon {
     Emoji {
         emoji: String,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum ProjectIconChange {
-    Automatic,
-    Lucide { name: String, color: String },
-    Emoji { emoji: String },
 }

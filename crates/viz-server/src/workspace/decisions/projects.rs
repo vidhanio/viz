@@ -1,8 +1,8 @@
 //! Pure project editing and launch preferences.
 
 use viz_protocol::{
-    DefaultCheckout, LaunchThread, Patch, ProjectAutoSettle, ProjectIcon, ProjectIconChange,
-    ProjectSettings, ProjectSettingsPatch, WorktreeTarget,
+    DefaultCheckout, LaunchThread, Patch, ProjectAutoSettle, ProjectIcon, ProjectSettings,
+    ProjectSettingsPatch, WorktreeTarget,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -42,16 +42,16 @@ pub(crate) fn edit(
     }
     if let Some(icon) = patch.icon {
         settings.icon = match icon {
-            ProjectIconChange::Automatic => ProjectIcon::Automatic,
-            ProjectIconChange::Lucide { name, color }
+            ProjectIcon::Automatic => ProjectIcon::Automatic,
+            ProjectIcon::Lucide { name, color }
                 if !name.is_empty() && name.len() <= 80 && color.len() <= 32 =>
             {
                 ProjectIcon::Lucide { name, color }
             }
-            ProjectIconChange::Emoji { emoji } if !emoji.trim().is_empty() && emoji.len() <= 64 => {
+            ProjectIcon::Emoji { emoji } if !emoji.trim().is_empty() && emoji.len() <= 64 => {
                 ProjectIcon::Emoji { emoji }
             }
-            ProjectIconChange::Lucide { .. } | ProjectIconChange::Emoji { .. } => {
+            ProjectIcon::Lucide { .. } | ProjectIcon::Emoji { .. } => {
                 return Err(Rejection::Icon);
             }
         };

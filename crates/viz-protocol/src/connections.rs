@@ -230,7 +230,7 @@ pub enum TaskStatus {
 pub struct TaskStatusRequest {
     #[schemars(length(min = 1))]
     pub task: TaskId,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "crate::is_false")]
     pub wait: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = 120_000))]
@@ -318,12 +318,4 @@ pub struct DelegateTask {
     pub parent: ThreadId,
     #[serde(flatten)]
     pub input: DelegateInput,
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-const fn is_false(value: &bool) -> bool {
-    !*value
 }

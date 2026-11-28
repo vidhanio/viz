@@ -70,9 +70,15 @@ fn main() -> Result<()> {
         Command::Schema { output } => {
             let schema = serde_json::json!({
                 "protocol": wire::PROTOCOL_VERSION,
+                "contentProtocol": viz_protocol::CONTENT_PROTOCOL_VERSION,
                 "methods": viz_protocol::method_schemas(),
                 "notification": schemars::schema_for!(wire::Notification),
                 "gitErrorData": schemars::schema_for!(viz_protocol::GitFailure),
+                "content": {
+                    "request": schemars::schema_for!(viz_protocol::ContentRequest),
+                    "response": schemars::schema_for!(viz_protocol::ContentResponse),
+                    "variant": schemars::schema_for!(viz_protocol::ContentVariant),
+                },
             });
             let mut json = serde_json::to_string_pretty(&schema)?;
             json.push('\n');

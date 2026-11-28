@@ -1,5 +1,6 @@
 {
   "protocol": 8,
+  "contentProtocol": 1,
   "methods": {
     "hello": {
       "scopes": [
@@ -7062,7 +7063,7 @@
               "icon": {
                 "anyOf": [
                   {
-                    "$ref": "#/$defs/ProjectIconChange"
+                    "$ref": "#/$defs/ProjectIcon"
                   },
                   {
                     "type": "null"
@@ -7135,7 +7136,8 @@
               }
             }
           },
-          "ProjectIconChange": {
+          "ProjectIcon": {
+            "description": "Icon selection advertised in project summaries.",
             "oneOf": [
               {
                 "type": "object",
@@ -7454,269 +7456,6 @@
         "required": [
           "path"
         ]
-      }
-    },
-    "git.status": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitStatusRequest",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          }
-        },
-        "required": [
-          "thread"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitStatus",
-        "type": "object",
-        "properties": {
-          "checkout": {
-            "type": "string"
-          },
-          "branch": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "changes": {
-            "$ref": "#/$defs/GitChanges"
-          }
-        },
-        "required": [
-          "checkout",
-          "changes"
-        ],
-        "$defs": {
-          "GitChanges": {
-            "type": "object",
-            "properties": {
-              "stats": {
-                "$ref": "#/$defs/GitLineStats"
-              },
-              "incomplete": {
-                "type": "boolean"
-              },
-              "files": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/GitChangesFile"
-                }
-              }
-            },
-            "required": [
-              "stats",
-              "incomplete",
-              "files"
-            ]
-          },
-          "GitLineStats": {
-            "type": "object",
-            "properties": {
-              "added": {
-                "type": "integer",
-                "format": "uint",
-                "minimum": 0
-              },
-              "removed": {
-                "type": "integer",
-                "format": "uint",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "added",
-              "removed"
-            ]
-          },
-          "GitChangesFile": {
-            "type": "object",
-            "properties": {
-              "old_path": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "new_path": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "kind": {
-                "$ref": "#/$defs/GitFileKind"
-              },
-              "incomplete": {
-                "type": "boolean"
-              },
-              "stats": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GitLineStats"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "incomplete"
-            ]
-          },
-          "GitFileKind": {
-            "type": "string",
-            "enum": [
-              "added",
-              "deleted",
-              "modified",
-              "renamed",
-              "copied",
-              "type_changed",
-              "conflicted",
-              "untracked",
-              "other"
-            ]
-          }
-        }
-      }
-    },
-    "git.changes": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitChangesRequest",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          }
-        },
-        "required": [
-          "thread"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "GitChanges",
-        "type": "object",
-        "properties": {
-          "stats": {
-            "$ref": "#/$defs/GitLineStats"
-          },
-          "incomplete": {
-            "type": "boolean"
-          },
-          "files": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/GitChangesFile"
-            }
-          }
-        },
-        "required": [
-          "stats",
-          "incomplete",
-          "files"
-        ],
-        "$defs": {
-          "GitLineStats": {
-            "type": "object",
-            "properties": {
-              "added": {
-                "type": "integer",
-                "format": "uint",
-                "minimum": 0
-              },
-              "removed": {
-                "type": "integer",
-                "format": "uint",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "added",
-              "removed"
-            ]
-          },
-          "GitChangesFile": {
-            "type": "object",
-            "properties": {
-              "old_path": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "new_path": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "kind": {
-                "$ref": "#/$defs/GitFileKind"
-              },
-              "incomplete": {
-                "type": "boolean"
-              },
-              "stats": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/GitLineStats"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "incomplete"
-            ]
-          },
-          "GitFileKind": {
-            "type": "string",
-            "enum": [
-              "added",
-              "deleted",
-              "modified",
-              "renamed",
-              "copied",
-              "type_changed",
-              "conflicted",
-              "untracked",
-              "other"
-            ]
-          }
-        }
       }
     },
     "git.watch": {
@@ -9649,81 +9388,6 @@
                 ]
               }
             ]
-          }
-        }
-      }
-    },
-    "blob.stat": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "StatBlob",
-        "description": "Read metadata for one stored attachment belonging to a thread (`blob.stat`).",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "description": "Thread owning the attachment.",
-            "$ref": "#/$defs/ThreadId"
-          },
-          "id": {
-            "description": "Attachment identifier within the thread.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "thread",
-          "id"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "BlobInfo",
-        "description": "Metadata for one content-addressed attachment visible to a thread.",
-        "type": "object",
-        "properties": {
-          "id": {
-            "description": "Attachment identifier within the thread.",
-            "type": "string"
-          },
-          "blob": {
-            "description": "Canonical lowercase SHA-256 hex digest returned by `UploadStage` or\n`UploadFinish`.",
-            "$ref": "#/$defs/BlobDigest"
-          },
-          "name": {
-            "description": "Display name.",
-            "type": "string"
-          },
-          "mime": {
-            "description": "Media type.",
-            "type": "string"
-          },
-          "size": {
-            "description": "Decoded byte length on disk.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          }
-        },
-        "required": [
-          "id",
-          "blob",
-          "name",
-          "mime",
-          "size"
-        ],
-        "$defs": {
-          "BlobDigest": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
           }
         }
       }
@@ -21902,5 +21566,635 @@
       "command",
       "unavailable"
     ]
+  },
+  "content": {
+    "request": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "ContentRequest",
+      "description": "Client-to-server request header inside a binary content-plane frame.",
+      "oneOf": [
+        {
+          "description": "Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a thread-owned\nattachment or its preview thumbnail.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "get_attachment"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "thread": {
+              "description": "Thread owning the attachment (membership verified on every read).",
+              "$ref": "#/$defs/ThreadId"
+            },
+            "attachment": {
+              "description": "Attachment identifier within `thread`.",
+              "type": "string"
+            },
+            "variant": {
+              "description": "Original bytes or thumbnail variant.",
+              "$ref": "#/$defs/ContentVariant",
+              "default": {
+                "kind": "original"
+              }
+            },
+            "offset": {
+              "description": "Byte offset within the resolved variant stream.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "len": {
+              "description": "Maximum chunk bytes requested (clamped server-side to 256 KiB).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "thread",
+            "attachment",
+            "offset",
+            "len"
+          ]
+        },
+        {
+          "description": "Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a workspace-confined\nfile or its preview thumbnail.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "get_file"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "root": {
+              "description": "Workspace root confining `path`.",
+              "$ref": "#/$defs/FileRoot"
+            },
+            "path": {
+              "description": "Relative path inside `root`.",
+              "type": "string"
+            },
+            "variant": {
+              "description": "Original bytes or thumbnail variant.",
+              "$ref": "#/$defs/ContentVariant",
+              "default": {
+                "kind": "original"
+              }
+            },
+            "offset": {
+              "description": "Byte offset within the resolved variant stream.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "len": {
+              "description": "Maximum chunk bytes requested (clamped server-side to 256 KiB).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "root",
+            "path",
+            "offset",
+            "len"
+          ]
+        },
+        {
+          "description": "Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a stored transcript\nentry's serialized payload.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "get_entry"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "thread": {
+              "description": "Thread owning the entry (membership verified on every read).",
+              "$ref": "#/$defs/ThreadId"
+            },
+            "entry": {
+              "description": "Stored entry row id.",
+              "$ref": "#/$defs/EntryId"
+            },
+            "rev": {
+              "description": "Expected row revision from the first chunk; mismatches fail so the\ncaller restarts cleanly at offset 0.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "offset": {
+              "description": "Byte offset within the raw JSON payload.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "len": {
+              "description": "Maximum chunk bytes requested (clamped server-side to 256 KiB).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "thread",
+            "entry",
+            "offset",
+            "len"
+          ]
+        },
+        {
+          "description": "Stream one contiguous payload chunk (at most 256 KiB) into an in-flight\nblob upload identified by `upload`.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "upload_chunk"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "upload": {
+              "description": "Connection-local upload identifier chosen by the client.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "offset": {
+              "description": "Byte offset of this chunk (must equal bytes received so far).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "upload",
+            "offset"
+          ]
+        },
+        {
+          "description": "Commit a streamed upload into the content-addressed blob store with a\nprincipal-scoped lease so a subsequent `thread.launch`, `thread.send`,\nor `task.delegate` can claim it without base64.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "upload_stage"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "upload": {
+              "description": "Connection-local upload identifier.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "name": {
+              "description": "Original filename.",
+              "type": "string"
+            },
+            "mime": {
+              "description": "MIME media type.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "upload",
+            "name",
+            "mime"
+          ]
+        },
+        {
+          "description": "Commit a streamed upload directly into `thread`'s attachments and\nreturn its [`BlobInfo`].",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "upload_finish"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "upload": {
+              "description": "Connection-local upload identifier.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "thread": {
+              "description": "Thread receiving ownership of the uploaded attachment.",
+              "$ref": "#/$defs/ThreadId"
+            },
+            "name": {
+              "description": "Original filename.",
+              "type": "string"
+            },
+            "mime": {
+              "description": "MIME media type.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "upload",
+            "thread",
+            "name",
+            "mime"
+          ]
+        },
+        {
+          "description": "Discard an in-flight streamed upload.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "upload_abort"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "upload": {
+              "description": "Connection-local upload identifier.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "upload"
+          ]
+        }
+      ],
+      "$defs": {
+        "ThreadId": {
+          "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+          "type": "string",
+          "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "ContentVariant": {
+          "description": "Requested representation of a stored attachment or workspace image file.",
+          "oneOf": [
+            {
+              "description": "Original unmodified bytes.",
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "original"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "description": "Server-rendered raster thumbnail constrained to fit within\n`max_px × max_px` (`64..=2048`). Non-raster images such as SVG return\noriginal bytes unmodified.",
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "preview"
+                },
+                "maxPx": {
+                  "description": "Maximum width and height in physical pixels.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "kind",
+                "maxPx"
+              ]
+            }
+          ]
+        },
+        "FileRoot": {
+          "description": "Root directory confining a workspace file read.",
+          "oneOf": [
+            {
+              "description": "Confine reads to the thread's working directory.",
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "thread"
+                },
+                "thread": {
+                  "description": "Owning thread id.",
+                  "$ref": "#/$defs/ThreadId"
+                }
+              },
+              "required": [
+                "kind",
+                "thread"
+              ]
+            },
+            {
+              "description": "Confine reads to a registered project directory.",
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "project"
+                },
+                "project": {
+                  "description": "Registered project path.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "project"
+              ]
+            }
+          ]
+        },
+        "EntryId": {
+          "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
+          "type": "string",
+          "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        }
+      }
+    },
+    "response": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "ContentResponse",
+      "description": "Server-to-client response header inside a binary content-plane frame.",
+      "oneOf": [
+        {
+          "description": "One downloaded chunk; raw bytes follow in the binary payload suffix.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "chunk"
+            },
+            "id": {
+              "description": "Echoed request id.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "totalSize": {
+              "description": "Total byte length of the resolved variant.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "mime": {
+              "description": "MIME media type of the resolved variant.",
+              "type": "string"
+            },
+            "offset": {
+              "description": "Starting byte offset of this chunk.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "eof": {
+              "description": "Whether this chunk reaches the end of the variant.",
+              "type": "boolean"
+            },
+            "rev": {
+              "description": "Optimistic row revision for [`ContentRequest::GetEntry`].",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "totalSize",
+            "mime",
+            "offset",
+            "eof"
+          ]
+        },
+        {
+          "description": "Acknowledgement for an [`ContentRequest::UploadChunk`] or\n[`ContentRequest::UploadAbort`].",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "upload_ack"
+            },
+            "id": {
+              "description": "Echoed request id.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "upload": {
+              "description": "Connection-local upload identifier.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "received": {
+              "description": "Total bytes buffered so far for `upload`.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "upload",
+            "received"
+          ]
+        },
+        {
+          "description": "Result of [`ContentRequest::UploadStage`] or\n[`ContentRequest::UploadFinish`].",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "uploaded"
+            },
+            "id": {
+              "description": "Echoed request id.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "info": {
+              "description": "Persisted content-addressed blob metadata.",
+              "$ref": "#/$defs/BlobInfo"
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "info"
+          ]
+        },
+        {
+          "description": "Error reply for a failed content-plane operation.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "error"
+            },
+            "id": {
+              "description": "Echoed request id (or `0` for malformed frames without an id).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "code": {
+              "description": "Numeric JSON-RPC-compatible error code.",
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "message": {
+              "description": "Human-readable error message.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "code",
+            "message"
+          ]
+        }
+      ],
+      "$defs": {
+        "BlobInfo": {
+          "description": "Metadata for one content-addressed attachment visible to a thread.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "Attachment identifier within the thread.",
+              "type": "string"
+            },
+            "blob": {
+              "description": "Canonical lowercase SHA-256 hex digest returned by `UploadStage` or\n`UploadFinish`.",
+              "$ref": "#/$defs/BlobDigest"
+            },
+            "name": {
+              "description": "Display name.",
+              "type": "string"
+            },
+            "mime": {
+              "description": "Media type.",
+              "type": "string"
+            },
+            "size": {
+              "description": "Decoded byte length on disk.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "id",
+            "blob",
+            "name",
+            "mime",
+            "size"
+          ]
+        },
+        "BlobDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ErrorCode": {
+          "description": "Numeric error code, preserving codes returned by a peer.",
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "variant": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "ContentVariant",
+      "description": "Requested representation of a stored attachment or workspace image file.",
+      "oneOf": [
+        {
+          "description": "Original unmodified bytes.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "original"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Server-rendered raster thumbnail constrained to fit within\n`max_px × max_px` (`64..=2048`). Non-raster images such as SVG return\noriginal bytes unmodified.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "preview"
+            },
+            "maxPx": {
+              "description": "Maximum width and height in physical pixels.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "maxPx"
+          ]
+        }
+      ]
+    }
   }
 }

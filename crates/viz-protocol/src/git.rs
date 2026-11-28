@@ -5,11 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ThreadId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct GitStatusRequest {
-    pub thread: ThreadId,
-}
-
 /// Subscribe to checkout status on the current WebSocket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WatchGit {
@@ -43,11 +38,6 @@ pub enum GitFailure {
     HostKey,
     Command,
     Unavailable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct GitChangesRequest {
-    pub thread: ThreadId,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

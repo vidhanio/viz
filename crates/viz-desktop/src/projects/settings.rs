@@ -3,7 +3,7 @@
 use rune::{El, Icon, row, text};
 use viz_client::protocol::{
     DefaultCheckout, Patch as FieldPatch, Project, ProjectAutoSettle, ProjectIcon,
-    ProjectIconChange, ProjectSettingsPatch as Patch,
+    ProjectSettingsPatch as Patch,
 };
 
 use super::{OptionRow, push};
@@ -38,7 +38,7 @@ fn edit(project: &str, field: Field, value: String) -> Action {
     )
 }
 
-fn icon(project: &str, icon: ProjectIconChange) -> Action {
+fn icon(project: &str, icon: ProjectIcon) -> Action {
     save(
         project,
         Patch {
@@ -253,7 +253,7 @@ pub(super) fn icons(project: &str) -> Vec<OptionRow> {
         OptionRow::new(
             "Automatic",
             &ui::FOLDER,
-            icon(project, ProjectIconChange::Automatic),
+            icon(project, ProjectIcon::Automatic),
         ),
         OptionRow::new(
             "Emoji",
@@ -290,7 +290,7 @@ pub(super) fn colors(project: &str, glyph: &str) -> Vec<OptionRow> {
             mark,
             icon(
                 project,
-                ProjectIconChange::Lucide {
+                ProjectIcon::Lucide {
                     name: glyph.into(),
                     color: i.to_string(),
                 },
