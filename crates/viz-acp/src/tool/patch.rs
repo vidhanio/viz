@@ -176,7 +176,7 @@ impl ToolReport for ToolCall {
             self.locations = locations
                 .into_iter()
                 .map(|location| FileTarget {
-                    path: location.path,
+                    path: location.path.to_string_lossy().into_owned(),
                     location: normalize::location(location.line, None),
                 })
                 .collect();

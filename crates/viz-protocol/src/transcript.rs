@@ -6,8 +6,6 @@
 //! call can be committed after text that started later;
 //! [`TranscriptEntry::order`] recovers the start order.
 
-use std::path::PathBuf;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -134,7 +132,7 @@ pub struct Plan {
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum PlanContent {
     Items { entries: Vec<PlanEntry> },
-    Markdown { text: String, path: Option<PathBuf> },
+    Markdown { text: String, path: Option<String> },
 }
 
 /// The running turn's uncommitted entries, in start order.

@@ -482,7 +482,12 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
             }
         }
         VizUri::File { path, lines } => {
-            open_file_preview(model, path, lines, effects);
+            open_file_preview(
+                model,
+                path,
+                lines.map(|(start, end)| (start.get() as usize, end.get() as usize)),
+                effects,
+            );
         }
         VizUri::Attachment { thread, id } => {
             let (name, mime) = lookup_attachment_meta(model, thread, &id);

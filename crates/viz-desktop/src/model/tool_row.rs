@@ -40,7 +40,7 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
     let target = record.payload.targets().first();
     let summary = first_line(
         detail
-            .or_else(|| target.and_then(|target| target.path.to_str()))
+            .or_else(|| target.map(|target| target.path.as_str()))
             .or_else(|| (record.title != record.id).then_some(record.title.as_str()))
             .unwrap_or_default(),
         SUMMARY_CHARS,

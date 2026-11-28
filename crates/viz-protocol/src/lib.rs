@@ -54,7 +54,7 @@ pub use folders::{
     FolderCreated, FolderEntries, FolderEntry, FolderIssue, InitRepository, ReadClone, StartClone,
 };
 pub use fork::{ForkPoint, ForkSource, ForkThread, Forked};
-pub use form::{FieldKind, QuestionField, question_fields};
+pub use form::{FieldKind, FieldOption, FormParseError, QuestionField, question_fields};
 pub use git::{
     GitChanges, GitChangesFile, GitFailure, GitFileKind, GitLineStats, GitStatus, UnwatchGit,
     WatchGit,

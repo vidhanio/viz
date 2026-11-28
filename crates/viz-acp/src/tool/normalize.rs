@@ -75,7 +75,7 @@ pub(super) fn normalize_input(call: &mut ToolCall) {
             let target = file_target(path, start.or(offset), end);
             if let Some(existing) = targets
                 .iter_mut()
-                .find(|item| item.path.ends_with(&target.path))
+                .find(|item| std::path::Path::new(&item.path).ends_with(&target.path))
             {
                 let line = existing.location.line.or(target.location.line);
                 let end = target.location.end_line.or(existing.location.end_line);

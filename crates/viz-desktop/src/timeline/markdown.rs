@@ -437,7 +437,10 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
                 (None, None) => display_model.to_owned(),
             }
         }
-        VizUri::File { path, lines } => format_file_preview_help(path, *lines),
+        VizUri::File { path, lines } => format_file_preview_help(
+            path,
+            lines.map(|(start, end)| (start.get() as usize, end.get() as usize)),
+        ),
         VizUri::Attachment { .. } => "Preview attachment".into(),
         VizUri::Run { run } => format!("Run {}", run.short()),
         VizUri::Request { request } => format!("Request {}", request.short()),
@@ -451,7 +454,10 @@ fn fallback_viz_tooltip(uri: &VizUri) -> String {
         VizUri::Task { .. } => "Open delegated task".into(),
         VizUri::Entry { .. } => "Jump to message".into(),
         VizUri::Project { .. } => "Filter by project".into(),
-        VizUri::File { path, lines } => format_file_preview_help(path, *lines),
+        VizUri::File { path, lines } => format_file_preview_help(
+            path,
+            lines.map(|(start, end)| (start.get() as usize, end.get() as usize)),
+        ),
         VizUri::Attachment { .. } => "Preview attachment".into(),
         VizUri::Model { .. } => "Model reference".into(),
         VizUri::Run { .. } => "Run reference".into(),

@@ -1,7 +1,5 @@
 //! A tool call as the fold keeps it, and the short text a plain client shows.
 
-use std::path::PathBuf;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,7 +87,7 @@ impl ToolCallStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FileTarget {
-    pub path: PathBuf,
+    pub path: String,
     #[serde(flatten)]
     pub location: Location,
 }

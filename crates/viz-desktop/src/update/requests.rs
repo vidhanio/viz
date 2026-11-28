@@ -1,7 +1,8 @@
 //! Resolve pending harness requests and advance structured form steps.
 
 use viz_client::protocol::{
-    AnswerRequest, FormValue, HarnessRequestId, RequestAnswer, RequestBody, question_fields,
+    AnswerRequest, FormParseError, FormValue, HarnessRequestId, RequestAnswer, RequestBody,
+    question_fields,
 };
 
 use crate::{
@@ -97,7 +98,14 @@ pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
                         form.fields.insert(name.to_owned(), value);
                     }
                     Err(error) => {
-                        form.error = Some(error.to_owned());
+                        form.error = Some(
+                            match error {
+                                FormParseError::InvalidInteger => "Enter a whole number.",
+                                FormParseError::InvalidNumber => "Enter a number.",
+                                FormParseError::SelectionRequired => "Select an offered value.",
+                            }
+                            .into(),
+                        );
                         return Vec::new();
                     }
                 }

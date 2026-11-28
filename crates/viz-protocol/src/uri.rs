@@ -6,7 +6,7 @@
 //! Free-form segments (attachment ids, harness and model names, thinking
 //! levels) are percent-encoded outside RFC 3986's unreserved set.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, num::NonZeroU32, str::FromStr};
 
 use url::Url;
 
@@ -40,7 +40,7 @@ pub enum VizUri {
     /// `#L<start>-L<end>`.
     File {
         path: String,
-        lines: Option<(usize, usize)>,
+        lines: Option<(NonZeroU32, NonZeroU32)>,
     },
     /// `viz://attachment/<thr_…>/<id>`.
     Attachment { thread: ThreadId, id: String },
@@ -57,6 +57,9 @@ impl VizUri {
     /// Parses a canonical URI, or `None` when `text` is not one.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
+        if text.trim() != text || text.chars().any(char::is_control) {
+            return None;
+        }
         let url = Url::parse(text).ok()?;
         if url.scheme() != "viz"
             || !url.username().is_empty()
@@ -98,15 +101,22 @@ impl VizUri {
             "project" => Self::Project {
                 project: plain_id?.parse().ok()?,
             },
-            "file" => parse_file_uri(&url, rest)?,
+            "file" => parse_file_uri(&url, text, rest)?,
             "attachment" => {
                 if url.query().is_some() || url.fragment().is_some() {
                     return None;
                 }
                 let (thread, id) = rest.split_once('/')?;
+                if id.contains('/') {
+                    return None;
+                }
+                let id = decode(id)?;
+                if id.is_empty() || id.chars().any(char::is_control) {
+                    return None;
+                }
                 Self::Attachment {
                     thread: thread.parse().ok()?,
-                    id: decode(id)?,
+                    id,
                 }
             }
             "model" => parse_model_uri(&url, rest)?,
@@ -115,13 +125,36 @@ impl VizUri {
     }
 }
 
-fn parse_file_uri(url: &Url, rest: &str) -> Option<VizUri> {
+fn parse_file_uri(url: &Url, raw: &str, rest: &str) -> Option<VizUri> {
     if url.query().is_some() || rest.is_empty() {
+        return None;
+    }
+    let raw_after_scheme = raw.strip_prefix(SCHEME)?;
+    let raw_path = raw_after_scheme
+        .split_once('/')?
+        .1
+        .split(['?', '#'])
+        .next()?;
+    if raw_path.is_empty()
+        || raw_path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\'))
+    {
         return None;
     }
     let mut decoded_segments = Vec::new();
     for segment in rest.split('/') {
-        decoded_segments.push(decode(segment)?);
+        let decoded = decode(segment)?;
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || decoded
+                .chars()
+                .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+        {
+            return None;
+        }
+        decoded_segments.push(decoded);
     }
     let path = decoded_segments.join("/");
     if path.is_empty() {
@@ -139,6 +172,9 @@ fn parse_model_uri(url: &Url, rest: &str) -> Option<VizUri> {
         return None;
     }
     let (harness, model) = rest.split_once('/')?;
+    if harness.is_empty() || model.contains('/') {
+        return None;
+    }
     let thinking = match url.query() {
         Some(raw_query) => {
             if !has_valid_escapes(raw_query) {
@@ -146,7 +182,11 @@ fn parse_model_uri(url: &Url, rest: &str) -> Option<VizUri> {
             }
             let mut pairs = url.query_pairs();
             let (key, value) = pairs.next()?;
-            if key != "thinking" || pairs.next().is_some() {
+            if key != "thinking"
+                || pairs.next().is_some()
+                || value.is_empty()
+                || value.chars().any(char::is_control)
+            {
                 return None;
             }
             Some(value.into_owned())
@@ -154,13 +194,17 @@ fn parse_model_uri(url: &Url, rest: &str) -> Option<VizUri> {
         None => None,
     };
     let model = decode(model)?;
-    if model.is_empty() || harness.is_empty() {
+    if model.is_empty() || model.chars().any(char::is_control) {
         return None;
     }
     let harness = if harness == ANY_HARNESS {
         None
     } else {
-        Some(decode(harness)?)
+        let decoded = decode(harness)?;
+        if decoded.is_empty() || decoded.chars().any(char::is_control) {
+            return None;
+        }
+        Some(decoded)
     };
     Some(VizUri::Model {
         harness,
@@ -321,26 +365,26 @@ impl fmt::Display for EntityRef {
 }
 
 /// Parses a `#L10`, `#L10-L25`, `#L10-25`, `#10`, or `#10-25` line fragment.
-fn parse_line_fragment(frag: &str) -> Option<(usize, usize)> {
-    let trimmed = frag.trim();
-    if trimmed.is_empty() {
+fn parse_line_fragment(frag: &str) -> Option<(NonZeroU32, NonZeroU32)> {
+    if frag.is_empty() {
         return None;
     }
     let parse_num = |token: &str| {
-        token
+        let digits = token
             .strip_prefix('L')
             .or_else(|| token.strip_prefix('l'))
-            .unwrap_or(token)
-            .parse::<usize>()
-            .ok()
-            .filter(|&line| line > 0)
+            .unwrap_or(token);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<NonZeroU32>().ok()
     };
-    if let Some((start, end)) = trimmed.split_once('-') {
+    if let Some((start, end)) = frag.split_once('-') {
         let a = parse_num(start)?;
         let b = parse_num(end)?;
         Some((a.min(b), a.max(b)))
     } else {
-        let line = parse_num(trimmed)?;
+        let line = parse_num(frag)?;
         Some((line, line))
     }
 }

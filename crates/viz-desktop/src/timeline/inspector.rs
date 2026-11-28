@@ -292,7 +292,7 @@ fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) ->
     let copied = tool.output.clone();
     let header_title = tool.target.as_ref().filter(|_| mono).map_or_else(
         || "Output".to_owned(),
-        |target| relative_path(&s.model, &target.path.to_string_lossy()).to_owned(),
+        |target| relative_path(&s.model, &target.path).to_owned(),
     );
     let head = row()
         .w_full()

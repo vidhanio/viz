@@ -1,8 +1,6 @@
 //! Headless preview scenes for rich timeline cards, dividers,
 //! subagent groups, proposed plan cards, and error banners.
 
-use std::path::PathBuf;
-
 use viz_client::protocol::{
     Body, Compaction, CompactionStatus, EntryData, ForkSource, Plan, PlanContent, PlanEntry,
     PlanPriority, PlanStatus, Task, TaskId, TaskStatus, ThreadId, ToolCall, ToolCallStatus,
@@ -173,7 +171,7 @@ fn cards_entries() -> Vec<EntryData> {
                 at: Some(BASE_TS + 5_000),
                 content: PlanContent::Markdown {
                     text: long_plan_md.into(),
-                    path: Some(PathBuf::from("/work/workbench/plan.md")),
+                    path: Some("/work/workbench/plan.md".into()),
                 },
             }),
         )),

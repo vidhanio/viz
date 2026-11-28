@@ -77,13 +77,13 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
     let (display, snippet, glyph, link) = match hit {
         SearchMatch::Web { url, snippet } => (url.clone(), snippet, &ui::EXTERNAL_LINK, true),
         SearchMatch::File { target, snippet } => {
-            let path = target.path.to_string_lossy();
-            let rel = relative_path(&s.model, &path);
+            let path = &target.path;
+            let rel = relative_path(&s.model, path);
             let display = target
                 .location
                 .line
                 .map_or_else(|| rel.to_owned(), |line| format!("{rel}:{line}"));
-            (display, snippet, rune_kit::file_icon(&path), false)
+            (display, snippet, rune_kit::file_icon(path), false)
         }
     };
     let mut r = row()
@@ -125,7 +125,7 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
                 s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(url.clone())), tx);
             });
     } else if let SearchMatch::File { target, .. } = hit {
-        let path = target.path.to_string_lossy().into_owned();
+        let path = target.path.clone();
         let lines = line_range(target.location);
         r = r
             .role("button")

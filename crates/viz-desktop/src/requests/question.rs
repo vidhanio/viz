@@ -104,7 +104,7 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     };
     if app.widgets.draft.text.is_empty()
-        && let Some(value) = numeric_choice(event, field.options.iter().map(|(value, ..)| *value))
+        && let Some(value) = numeric_choice(event, field.options.iter().map(|option| option.value))
     {
         let value = value.to_owned();
         select(app, id, field.kind, &value, tx);
@@ -170,39 +170,41 @@ fn editor(
     let kind = field.kind;
     let keyboard: Vec<_> = options
         .iter()
-        .map(|(value, ..)| (*value).to_owned())
+        .map(|option| option.value.to_owned())
         .collect();
     col()
         .gap(S4)
         .child(text(label).font(t.small).color(t.text))
-        .children(options.iter().copied().enumerate().map(
-            |(index, (value, label, description))| {
-                let active = match selected {
-                    Some(FormValue::Choices(values)) => values.iter().any(|entry| entry == value),
-                    Some(FormValue::Text(text)) => text == value,
-                    Some(FormValue::Boolean(flag)) => value == flag.to_string(),
-                    _ => false,
-                };
-                let value = value.to_owned();
-                row()
-                    .key(format!("question-choice-{index}"))
-                    .center_y()
-                    .gap(S8)
-                    .child(
-                        choice_button(label, index, disabled)
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(Size::Small.kit())
-                            .expanded(active)
-                            .on_press_tx(move |app: &mut Desktop, tx| {
-                                select(app, id, kind, &value, tx);
-                            })
-                            .build(&t.k),
-                    )
-                    .children(
-                        description.map(|hint| text(hint).font(t.small).color(t.muted).grow(1.0)),
-                    )
-            },
-        ))
+        .children(options.iter().copied().enumerate().map(|(index, option)| {
+            let active = match selected {
+                Some(FormValue::Choices(values)) => {
+                    values.iter().any(|entry| entry == option.value)
+                }
+                Some(FormValue::Text(text)) => text == option.value,
+                Some(FormValue::Boolean(flag)) => option.value == flag.to_string(),
+                _ => false,
+            };
+            let value = option.value.to_owned();
+            row()
+                .key(format!("question-choice-{index}"))
+                .center_y()
+                .gap(S8)
+                .child(
+                    choice_button(option.label, index, disabled)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(Size::Small.kit())
+                        .expanded(active)
+                        .on_press_tx(move |app: &mut Desktop, tx| {
+                            select(app, id, kind, &value, tx);
+                        })
+                        .build(&t.k),
+                )
+                .children(
+                    option
+                        .description
+                        .map(|hint| text(hint).font(t.small).color(t.muted).grow(1.0)),
+                )
+        }))
         .on_key(move |app: &mut Desktop, event, tx| {
             if !disabled
                 && let Some(value) = numeric_choice(event, keyboard.iter().map(String::as_str))

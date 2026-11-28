@@ -352,7 +352,7 @@ fn tool_header(
     if expandable {
         head = make_foldable(head, tool.key.clone(), header_key, label, open, t);
     } else if let Some(target) = &tool.target {
-        let preview_path = target.path.to_string_lossy().into_owned();
+        let preview_path = target.path.clone();
         let preview_lines = file_preview::line_range(target.location);
         head = head
             .role("button")
@@ -427,14 +427,14 @@ fn tool_display_label(s: &Desktop, tool: &ToolRow, action: ToolAction) -> (Strin
         return (label, tip);
     }
     if let Some(target) = &tool.target {
-        let path = target.path.to_string_lossy();
-        let rel = relative_path(&s.model, &path);
+        let path = &target.path;
+        let rel = relative_path(&s.model, path);
         let label = match action {
             ToolAction::Read => format!("Read {rel}"),
             ToolAction::Delete => format!("Deleted {rel}"),
             _ => rel.to_owned(),
         };
-        return (label, Some(path.into_owned()));
+        return (label, Some(path.clone()));
     }
     if action == ToolAction::Search && !detail.is_empty() {
         return (format!("Searched for {detail}"), None);

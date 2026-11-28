@@ -158,7 +158,7 @@ impl Transcript {
                             plan.plan_id,
                             PlanContent::Markdown {
                                 text: plan.content,
-                                path: plan.path,
+                                path: plan.path.map(|path| path.to_string_lossy().into_owned()),
                             },
                         ),
                         _ => continue,

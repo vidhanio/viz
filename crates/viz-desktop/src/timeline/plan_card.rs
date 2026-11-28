@@ -163,8 +163,7 @@ fn plan_header_subtitle(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
                 .child(text("completed").font(t.small).color(t.muted))
         }
         PlanContent::Markdown { path, .. } => {
-            let label = path.as_ref().map(|path| path.to_string_lossy());
-            let label = label
+            let label = path
                 .as_deref()
                 .map_or("Proposed plan", |p| relative_path(&s.model, p));
             text(label)
