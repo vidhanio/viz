@@ -122,7 +122,7 @@ fn search_note(s: &Desktop, any_choices: bool, t: &Theme) -> Option<El> {
         return None;
     } else {
         match &m.palette.search {
-            PaletteSearch::Idle | PaletteSearch::Debouncing(_) | PaletteSearch::Pending => {
+            PaletteSearch::Idle | PaletteSearch::Debouncing(_) | PaletteSearch::Pending(_) => {
                 ("Searching messages…", None)
             }
             PaletteSearch::Complete(Ok(hits)) if hits.is_empty() && !any_choices => {

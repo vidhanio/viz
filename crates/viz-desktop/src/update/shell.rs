@@ -42,7 +42,7 @@ pub(super) fn update(model: &mut Model, msg: ShellMsg) -> Vec<Effect> {
             model.disclosure.focused = focused;
             if focused
                 && model.connected()
-                && let Some(id) = model.selection.selected.filter(|&id| {
+                && let Some(id) = model.selection.selected().filter(|&id| {
                     model
                         .summary(id)
                         .is_some_and(|thread| thread.lifecycle.unread)

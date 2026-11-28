@@ -16,8 +16,7 @@ mod timeline_rpc;
 use std::{path::PathBuf, time::Duration};
 
 use viz_client::protocol::{
-    EntryAnchor, EntryId, ForkPoint, ForkThread, OptionValue, RunId, SendInput, ThreadId,
-    TriageAction, WorktreeTarget,
+    EntryAnchor, EntryId, ForkThread, OptionValue, RunId, ThreadId, TriageAction, WorktreeTarget,
 };
 
 use crate::model::{AttachmentTarget, DraftAttachment, DraftData, DraftPill, Prefs, UndoTriage};
@@ -161,8 +160,6 @@ pub enum EditTarget {
     ProjectFilter,
     /// Sidebar inline thread title rename input.
     InlineRename,
-    /// Sidebar rename modal input field.
-    SidebarDialog,
     /// Command palette query input.
     PaletteQuery,
     /// Model picker search input.
@@ -398,10 +395,9 @@ pub enum ServerEffect {
         /// Requested page position.
         anchor: EntryAnchor,
     },
-    /// Send a prompt or steering message to an existing thread.
-    SendInput(SendInput),
     /// Fork a thread from a specific transcript point.
     Fork {
+        ticket: crate::model::Ticket,
         /// Fork parameters.
         params: ForkThread,
         /// Whether to populate the new thread's composer with the excluded
@@ -410,6 +406,7 @@ pub enum ServerEffect {
     },
     /// Lazily download a trimmed transcript entry over the content plane.
     ReadEntry {
+        ticket: crate::model::Ticket,
         /// Thread id owning the entry.
         thread: ThreadId,
         /// Stable UI key for clearing loading state.
@@ -421,7 +418,7 @@ pub enum ServerEffect {
     /// preview modal.
     ReadFile {
         /// Monotonic preview request serial.
-        request: u64,
+        request: crate::model::Ticket,
         /// Workspace root confining the read.
         root: viz_client::protocol::FileRoot,
         /// Relative file path within `root`.
@@ -469,24 +466,6 @@ pub enum ServerEffect {
         /// Short body string.
         body: &'static str,
     },
-}
-
-impl ServerEffect {
-    /// Builds a [`ServerEffect::Fork`] cloning `thread` from its head.
-    #[must_use]
-    pub const fn fork_head(thread: ThreadId) -> Self {
-        Self::Fork {
-            params: ForkThread {
-                thread,
-                point: ForkPoint::Head,
-                worktree: None,
-                harness: None,
-                title: None,
-                request_id: None,
-            },
-            load_prompt: false,
-        }
-    }
 }
 
 /// Thread metadata or lifecycle change sent over RPC.

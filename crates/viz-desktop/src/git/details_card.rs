@@ -25,7 +25,7 @@ pub const ANCHOR: &str = "thread-details-trigger";
 /// Renders the persistent floating thread details card pinned to the top-right
 /// of the main chat area with [`S12`] padding, or `None` when closed.
 pub fn card(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
-    let id = s.model.selection.selected?;
+    let id = s.model.selection.selected()?;
     if !s.model.panels.details_open {
         return None;
     }
@@ -112,7 +112,11 @@ fn changed_files(s: &Desktop, t: &Theme) -> Option<El> {
             "Workspace setup",
             [ui::list_row("initialize-git", "Initialize Git")
                 .leading_icon(&ui::GIT_BRANCH_PLUS)
-                .disabled(!s.model.connected() || s.model.busy() || s.model.git.busy)
+                .disabled(
+                    !s.model.connected()
+                        || s.model.busy()
+                        || s.model.git.mutation_request.is_some(),
+                )
                 .on_press_tx(move |s: &mut Desktop, tx| {
                     super::dispatch(s, GitMsg::Request(Request::Init(path.clone())), tx);
                 })

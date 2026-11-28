@@ -98,11 +98,10 @@ pub(super) fn toggle_project_pin(model: &mut Model, path: String, effects: &mut 
     let pinned = !project.settings.pinned;
     project.settings.pinned = pinned;
     let op_id = model.ticket();
-    model
-        .cache_mut()
-        .edits
-        .projects
-        .insert(path.clone(), (op_id, project));
+    model.cache_mut().edits.projects.insert(
+        path.clone(),
+        viz_client::core::PendingEdit::new(op_id, project),
+    );
     effects.push(Effect::Server(ServerEffect::Project {
         op_id: Some(op_id),
         change: ProjectChange::Pin { id: path, pinned },

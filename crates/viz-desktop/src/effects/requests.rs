@@ -86,7 +86,21 @@ impl Session<'_> {
             let (outcome, connection) = match result {
                 Ok(outcome) => (outcome, Ok(())),
                 Err(Error::Closed) => (SubmissionOutcome::Unknown, Err(Error::Closed)),
-                Err(error) => (SubmissionOutcome::Rejected(error.to_string()), Ok(())),
+                Err(
+                    error @ Error::Rpc {
+                        code:
+                            viz_client::protocol::rpc::ErrorCode::INVALID_PARAMS
+                            | viz_client::protocol::rpc::ErrorCode::NOT_FOUND
+                            | viz_client::protocol::rpc::ErrorCode::UNAUTHORIZED
+                            | viz_client::protocol::rpc::ErrorCode::CONFLICT
+                            | viz_client::protocol::rpc::ErrorCode::METHOD_NOT_FOUND,
+                        ..
+                    },
+                ) => (SubmissionOutcome::Rejected(error.to_string()), Ok(())),
+                Err(error) => {
+                    tracing::warn!(%error, "submission outcome unknown");
+                    (SubmissionOutcome::Unknown, Ok(()))
+                }
             };
             (
                 Some(ServerMsg::SubmissionFinished { key, outcome }),
@@ -106,8 +120,14 @@ impl Session<'_> {
             match change {
                 ThreadChange::Triage(action) => {
                     let request = TriageThread { thread, action };
-                    match client.request(&request).await {
-                        Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                    match client.request_revisioned(&request).await {
+                        Ok(reply) => (
+                            op_id.map(|op_id| ServerMsg::MutationOk {
+                                op_id,
+                                rev: reply.rev,
+                            }),
+                            Ok(()),
+                        ),
                         Err(error) => mutation_failure(op_id, error),
                     }
                 }
@@ -117,8 +137,14 @@ impl Session<'_> {
                         title: Some(title),
                         project: Patch::Keep,
                     };
-                    match client.request(&params).await {
-                        Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                    match client.request_revisioned(&params).await {
+                        Ok(reply) => (
+                            op_id.map(|op_id| ServerMsg::MutationOk {
+                                op_id,
+                                rev: reply.rev,
+                            }),
+                            Ok(()),
+                        ),
                         Err(error) => mutation_failure(op_id, error),
                     }
                 }
@@ -128,8 +154,14 @@ impl Session<'_> {
                         title: None,
                         project: project.map_or(Patch::Clear, Patch::Set),
                     };
-                    match client.request(&params).await {
-                        Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                    match client.request_revisioned(&params).await {
+                        Ok(reply) => (
+                            op_id.map(|op_id| ServerMsg::MutationOk {
+                                op_id,
+                                rev: reply.rev,
+                            }),
+                            Ok(()),
+                        ),
                         Err(error) => mutation_failure(op_id, error),
                     }
                 }
@@ -148,7 +180,7 @@ impl Session<'_> {
             let result = match &change {
                 ProjectChange::Pin { id, pinned } => {
                     client
-                        .request(&UpdateProject {
+                        .request_revisioned(&UpdateProject {
                             changes: Some(ProjectSettingsPatch {
                                 pinned: Some(*pinned),
                                 ..ProjectSettingsPatch::default()
@@ -160,7 +192,13 @@ impl Session<'_> {
                 }
             };
             match result {
-                Ok(_) => (op_id.map(|op_id| ServerMsg::MutationOk { op_id }), Ok(())),
+                Ok(reply) => (
+                    op_id.map(|op_id| ServerMsg::MutationOk {
+                        op_id,
+                        rev: reply.rev,
+                    }),
+                    Ok(()),
+                ),
                 Err(error) => mutation_failure(op_id, error),
             }
         });

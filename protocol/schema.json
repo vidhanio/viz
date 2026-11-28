@@ -1,5 +1,5 @@
 {
-  "protocol": 7,
+  "protocol": 8,
   "methods": {
     "hello": {
       "scopes": [
@@ -4686,35 +4686,55 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "ThreadUpdated",
-        "description": "Result of renaming, refiling or retitling a thread.",
+        "title": "Revisioned",
+        "description": "A successful workspace write and the sequence published by that write.",
         "type": "object",
         "properties": {
-          "title": {
-            "type": "string"
+          "rev": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           },
-          "project": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "priorTitle": {
-            "description": "The title before, for undoing.",
-            "type": "string"
-          },
-          "priorProject": {
-            "description": "The project before, for undoing.",
-            "type": [
-              "string",
-              "null"
-            ]
+          "value": {
+            "$ref": "#/$defs/ThreadUpdated"
           }
         },
         "required": [
-          "title",
-          "priorTitle"
-        ]
+          "rev",
+          "value"
+        ],
+        "$defs": {
+          "ThreadUpdated": {
+            "description": "Result of renaming, refiling or retitling a thread.",
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "priorTitle": {
+                "description": "The title before, for undoing.",
+                "type": "string"
+              },
+              "priorProject": {
+                "description": "The project before, for undoing.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "title",
+              "priorTitle"
+            ]
+          }
+        }
       }
     },
     "thread.retitle": {
@@ -5057,23 +5077,41 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Triaged",
-        "description": "`thread.triage` result.",
+        "title": "Revisioned",
+        "description": "A successful workspace write and the sequence published by that write.",
         "type": "object",
         "properties": {
-          "prior": {
-            "description": "The lifecycle before, for undoing.",
-            "$ref": "#/$defs/Lifecycle"
+          "rev": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           },
-          "lifecycle": {
-            "$ref": "#/$defs/Lifecycle"
+          "value": {
+            "$ref": "#/$defs/Triaged"
           }
         },
         "required": [
-          "prior",
-          "lifecycle"
+          "rev",
+          "value"
         ],
         "$defs": {
+          "Triaged": {
+            "description": "`thread.triage` result.",
+            "type": "object",
+            "properties": {
+              "prior": {
+                "description": "The lifecycle before, for undoing.",
+                "$ref": "#/$defs/Lifecycle"
+              },
+              "lifecycle": {
+                "$ref": "#/$defs/Lifecycle"
+              }
+            },
+            "required": [
+              "prior",
+              "lifecycle"
+            ]
+          },
           "Lifecycle": {
             "description": "A thread's place in triage. Every change returns the lifecycle before it,\nwhich [`TriageAction::Restore`] puts back.",
             "type": "object",
@@ -6613,9 +6651,29 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
+        "title": "Revisioned",
+        "description": "A successful workspace write and the sequence published by that write.",
+        "type": "object",
+        "properties": {
+          "rev": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "value": {
+            "$ref": "#/$defs/Empty"
+          }
+        },
+        "required": [
+          "rev",
+          "value"
+        ],
+        "$defs": {
+          "Empty": {
+            "description": "Empty successful response or notification params.",
+            "type": "object"
+          }
+        }
       }
     },
     "draft.delete": {
@@ -6645,9 +6703,29 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
+        "title": "Revisioned",
+        "description": "A successful workspace write and the sequence published by that write.",
+        "type": "object",
+        "properties": {
+          "rev": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "value": {
+            "$ref": "#/$defs/Empty"
+          }
+        },
+        "required": [
+          "rev",
+          "value"
+        ],
+        "$defs": {
+          "Empty": {
+            "description": "Empty successful response or notification params.",
+            "type": "object"
+          }
+        }
       }
     },
     "project.create": {
@@ -7191,9 +7269,29 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
+        "title": "Revisioned",
+        "description": "A successful workspace write and the sequence published by that write.",
+        "type": "object",
+        "properties": {
+          "rev": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "value": {
+            "$ref": "#/$defs/Empty"
+          }
+        },
+        "required": [
+          "rev",
+          "value"
+        ],
+        "$defs": {
+          "Empty": {
+            "description": "Empty successful response or notification params.",
+            "type": "object"
+          }
+        }
       }
     },
     "folders.browse": {

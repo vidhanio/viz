@@ -385,7 +385,7 @@ fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
             .model
             .connection
             .live
-            .has_entry_fetch(s.model.selection.selected?, entry)
+            .has_entry_fetch(s.model.selection.selected()?, entry)
             .then(|| {
                 text("Loading full output…")
                     .font(t.small)

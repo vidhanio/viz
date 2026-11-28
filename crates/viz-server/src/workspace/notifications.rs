@@ -6,6 +6,7 @@
 //! immediately after commit.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{Arc, Mutex},
 };
@@ -184,6 +185,21 @@ impl Updates {
     }
 }
 
+tokio::task_local! {
+    static MUTATION_REVISION: Cell<Option<u64>>;
+}
+
+/// Captures the revision published by the in-flight RPC. Unrelated calls can
+/// publish between storage completion and reply serialization.
+pub(crate) async fn capture_revision<T>(call: impl Future<Output = T>) -> (T, Option<u64>) {
+    MUTATION_REVISION
+        .scope(Cell::new(None), async {
+            let result = call.await;
+            (result, MUTATION_REVISION.with(Cell::get))
+        })
+        .await
+}
+
 impl Workspace {
     /// Current monotonic workspace revision.
     ///
@@ -211,6 +227,7 @@ impl Workspace {
             .expect("workspace revision poisoned");
         let base_rev = *rev;
         *rev += 1;
+        let _ = MUTATION_REVISION.try_with(|revision| revision.set(Some(*rev)));
         let _ = self.updates.changes.send(Change::Entity {
             base_rev,
             rev: *rev,

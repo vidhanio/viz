@@ -187,7 +187,7 @@ fn build_meta_parts(s: &Desktop, turn: &TurnView<'_>, cost: Option<String>) -> V
     if let Some(summary) = s
         .model
         .selection
-        .selected
+        .selected()
         .and_then(|id| s.model.summary(id))
     {
         let label = summary

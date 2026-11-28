@@ -58,10 +58,10 @@ pub(super) fn mount(
         .instant_changes()
         .children(list_children);
     let submit = projects::submit(page)
-        .filter(|_| !page.pending)
+        .filter(|_| !page.pending())
         .map(|(_, action)| action);
     let completion = match &page.data {
-        Some(ProjectReply::Folders(data)) if !page.pending => data.completion.clone(),
+        Some(ProjectReply::Folders(data)) if !page.pending() => data.completion.clone(),
         _ => None,
     };
     let is_folder = matches!(page.view, ProjectView::Folders(_));
@@ -75,7 +75,7 @@ pub(super) fn mount(
             submit,
             completion,
             is_folder,
-            input_disabled: page.write_pending,
+            input_disabled: page.write_pending(),
         },
         t,
     );

@@ -329,7 +329,7 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
                 .role("alert"),
         );
     }
-    if page.pending && !matches!(page.data, Some(ProjectReply::Clone(_))) {
+    if page.pending() && !matches!(page.data, Some(ProjectReply::Clone(_))) {
         body = body.child(status("Working…", t));
     }
     match (&page.view, &page.data) {
@@ -342,13 +342,13 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
             body = body.child(location);
             let mut tools = row().gap(S4);
             for (label, path) in [("Home", &data.home), ("Up", &data.parent)] {
-                if let Some(path) = path { tools = tools.child(button(label, Action::Browse(path.clone()), page.pending, t)); }
+                if let Some(path) = path { tools = tools.child(button(label, Action::Browse(path.clone()), page.pending(), t)); }
             }
-            tools = tools.child(button(if page.show_hidden { "Hide hidden" } else { "Show hidden" }, Action::Hidden, page.pending, t));
+            tools = tools.child(button(if page.show_hidden { "Hide hidden" } else { "Show hidden" }, Action::Hidden, page.pending(), t));
             if data.issue.is_none() {
-                tools = tools.child(button("New folder", push(View::NewFolder), page.pending, t));
+                tools = tools.child(button("New folder", push(View::NewFolder), page.pending(), t));
                 if !data.git && *destination == Destination::Add {
-                    tools = tools.child(button("Initialize Git", Action::Init, page.pending, t));
+                    tools = tools.child(button("Initialize Git", Action::Init, page.pending(), t));
                 }
             }
             body = body.child(tools);
@@ -395,10 +395,10 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
 
 pub fn footer(page: &ProjectPage, t: &Theme) -> Option<El> {
     if let Some((label, action)) = submit(page) {
-        return Some(button(label, action, page.pending, t));
+        return Some(button(label, action, page.pending(), t));
     }
     if matches!(&page.data, Some(ProjectReply::Sessions(result)) if result.next.is_some()) {
-        return Some(button("Load more", Action::MoreSessions, page.pending, t));
+        return Some(button("Load more", Action::MoreSessions, page.pending(), t));
     }
     None
 }

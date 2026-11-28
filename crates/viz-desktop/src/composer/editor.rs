@@ -11,7 +11,7 @@ use super::{
 use crate::{
     app::Desktop,
     attachments as attachment_io,
-    model::{PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT, available_commands},
+    model::{PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT},
     motion,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SURFACE, S4, S8, S10, S14, S16, S40, S44, Theme},
     ui,
@@ -47,12 +47,11 @@ pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
     };
 
     let attach = (m.connected()
-        && (is_home || m.selection.new_thread.is_some() || m.thread_state().is_some()))
+        && (is_home || m.selection.new_thread().is_some() || m.thread_state().is_some()))
     .then(|| attachment_io::button(s, t));
     let access_chip = (!is_home)
         .then(|| crate::model_picker::access::thread_trigger(s, t, layer))
         .flatten();
-    let compact_toggle = (!is_home).then(|| compact_chip(s, t)).flatten();
 
     let footer = row()
         .key("composer-toolbar")
@@ -74,7 +73,6 @@ pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
                 .shrink()
                 .child(toolbar::toolbar(s, t, layer).shrink().min_w(0.0))
                 .children(access_chip)
-                .children(compact_toggle)
                 .child(primary_actions(s, t)),
         );
 
@@ -267,35 +265,4 @@ fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     false
-}
-
-fn compact_chip(s: &Desktop, t: &Theme) -> Option<El> {
-    let usage = s.model.thread_state()?.usage.as_ref()?;
-    if usage.size == 0 || u128::from(usage.used) * 100 < u128::from(usage.size) * 75 {
-        return None;
-    }
-    let supports_compact = available_commands(&s.model)
-        .iter()
-        .any(|cmd| cmd.name.eq_ignore_ascii_case("compact"));
-    if !supports_compact {
-        return None;
-    }
-    let active = s.model.composer.compact_before_send;
-    Some(
-        ui::toggle_chip(
-            "compact-toggle",
-            Some(&ui::MINIMIZE2),
-            if active { "Compact" } else { "Keep" },
-            active,
-            t.warning,
-            t,
-        )
-        .label("Compact before send")
-        .a11y_value(if active { "On" } else { "Off" })
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::ToggleCompactBeforeSend), tx);
-        }),
-    )
 }

@@ -31,9 +31,15 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         if baseline && model.selection.watch.requested() == Some(watch) {
             model.selection.watch = WatchPhase::Live(watch);
             show_thread(model, watch.thread, &mut effects);
+            if let Some((target, prompt)) = model.selection.fork_prompt.take()
+                && target == watch.thread
+            {
+                super::composer_actions::load_prompt(model, &prompt, &mut effects);
+                model.composer.draft_dirty = true;
+            }
         }
         if model.selection.watch.live() != Some(watch)
-            || model.selection.selected != Some(watch.thread)
+            || model.selection.selected() != Some(watch.thread)
         {
             return effects;
         }
@@ -46,8 +52,29 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         ServerMsg::StatusChanged(status) => {
             if matches!(status, Status::Error(_) | Status::Incompatible(_)) {
                 recover_submissions(model, &mut effects);
+                model.selection.fork_request = None;
+                model.selection.fork_prompt = None;
+                model.timeline.entry_actions.clear();
+                model.palette.invalidate();
+                model.palette.pages.request = None;
+                for page in &mut model.palette.pages.stack {
+                    use crate::model::projects::PagePhase;
+                    if !matches!(page.phase, PagePhase::Idle) {
+                        page.phase = PagePhase::Idle;
+                        page.error = Some("Server disconnected".into());
+                    }
+                }
+                if let Some(preview) = &mut model.timeline.file_preview
+                    && matches!(
+                        preview.body,
+                        crate::model::timeline::FilePreviewBody::Loading
+                    )
+                {
+                    preview.body = crate::model::timeline::FilePreviewBody::Error(
+                        "Server disconnected".into(),
+                    );
+                }
                 model.cache_mut().edits.clear();
-                model.composer.model_menu.levels_ticket = None;
                 model.composer.model_menu.loading_levels = None;
                 model.connection.reset_session(SessionId(0));
                 model.selection.watch = WatchPhase::Closed;
@@ -87,10 +114,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 .retain(|_, write| write.ack.is_none());
             model.connection.environments = environments;
             refresh_harnesses(model, harnesses);
-            if let Some(thread) = model.selection.new_thread.as_mut() {
-                thread.loading_choices = false;
-            }
-            if model.selection.new_thread.is_none() {
+            if model.selection.new_thread().is_none() {
                 if let Some(thread) = watched {
                     show_thread(model, thread, &mut effects);
                     model.selection.watch.begin(ThreadWatch {
@@ -152,9 +176,6 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                     detail: Some(detail),
                 }),
             }
-            if let Some(thread) = model.selection.new_thread.as_mut() {
-                thread.loading_choices = false;
-            }
         }
         ServerMsg::ThreadState { thread, state, .. } => {
             apply_thread_state(model, thread, *state, &mut effects);
@@ -162,7 +183,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         ServerMsg::ThreadLive { thread, delta, .. } => {
             let open = model.cache_mut().open_thread_mut(thread);
             open.transcript.apply_live_delta(*delta);
-            if model.selection.selected == Some(thread) && model.timeline.far_from_bottom {
+            if model.selection.selected() == Some(thread) && model.timeline.far_from_bottom {
                 model.timeline.unseen_activity = true;
             }
         }
@@ -173,7 +194,9 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             before,
             ..
         } => {
-            if !reset && model.selection.selected == Some(thread) && model.timeline.far_from_bottom
+            if !reset
+                && model.selection.selected() == Some(thread)
+                && model.timeline.far_from_bottom
             {
                 model.timeline.unseen_activity = true;
             }
@@ -205,8 +228,11 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         ),
         ServerMsg::Configured(ticket) => {
             let menu = &mut model.composer.model_menu;
-            if menu.levels_ticket == Some(ticket) {
-                menu.levels_ticket = None;
+            if menu
+                .loading_levels
+                .as_ref()
+                .is_some_and(|(current, _)| *current == ticket)
+            {
                 menu.loading_levels = None;
             }
         }
@@ -220,14 +246,23 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             if model.connection.environment.as_deref() != Some(environment.as_str()) {
                 return effects;
             }
-            let current = model.composer.model_menu.levels_ticket == Some(ticket)
+            let current = model
+                .composer
+                .model_menu
+                .loading_levels
+                .as_ref()
+                .is_some_and(|(current, _)| *current == ticket)
                 && crate::model::picker_scope(model).is_some_and(|scope| scope.harness == harness)
-                && model.composer.model_menu.loading_levels.as_deref()
+                && model
+                    .composer
+                    .model_menu
+                    .loading_levels
+                    .as_ref()
+                    .map(|(_, value)| value.as_str())
                     == Some(requested_model.as_str());
             if !current {
                 return effects;
             }
-            model.composer.model_menu.levels_ticket = None;
             model.composer.model_menu.loading_levels = None;
             match result {
                 Ok(options) => {
@@ -248,14 +283,22 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
                 }
             }
         }
-        ServerMsg::DraftsWritten { written, rev } => {
-            for (id, ticket) in written {
-                if let Some(write) = model.cache_mut().draft_writes.get_mut(&id)
-                    && write.ticket == ticket
-                {
-                    write.ack = Some(rev);
-                    write.draft = None;
-                }
+        ServerMsg::DraftWriteFailed { id, ticket, detail } => {
+            let writes = &mut model.cache_mut().draft_writes;
+            if writes.get(&id).is_some_and(|write| write.ticket == ticket) {
+                writes.remove(&id);
+                effects.push(Effect::Toast {
+                    title: "Couldn’t save draft change".into(),
+                    detail: Some(detail),
+                });
+            }
+        }
+        ServerMsg::DraftWritten { id, ticket, rev } => {
+            if let Some(write) = model.cache_mut().draft_writes.get_mut(&id)
+                && write.ticket == ticket
+            {
+                write.ack = Some(rev);
+                write.draft = None;
             }
         }
         ServerMsg::SubmissionFinished { key, outcome } => {
@@ -278,7 +321,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             request,
             result,
         } => {
-            if model.connection.environment.as_deref().unwrap_or_default() == environment {
+            if is_active_env(model, &environment) {
                 super::projects::reply(model, request, *result, &mut effects);
             }
         }
@@ -332,8 +375,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
         }
         ServerMsg::ThreadSearchResult { request, result } => {
             if model.palette.open
-                && model.palette.search_ticket == Some(request)
-                && matches!(model.palette.search, PaletteSearch::Pending)
+                && matches!(model.palette.search, PaletteSearch::Pending(ticket) if ticket == request)
             {
                 model.palette.search = PaletteSearch::Complete(result);
             }
@@ -343,7 +385,10 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             target,
             loaded,
         } => apply_attachments_loaded(model, scope, target, loaded, &mut effects),
-        ServerMsg::MutationOk { op_id } => model.cache_mut().edits.finish(op_id),
+        ServerMsg::MutationOk { op_id, rev } => {
+            let cache = model.cache_mut();
+            cache.edits.acknowledge(op_id, rev, cache.rev);
+        }
         ServerMsg::MutationFailed {
             op_id,
             title,
@@ -362,15 +407,32 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             });
         }
         ServerMsg::ThreadForked {
-            forked,
+            ticket,
+            result,
             load_prompt,
-        } => apply_thread_forked(model, *forked, load_prompt, &mut effects),
+        } => {
+            if model.selection.fork_request == Some(ticket) {
+                model.selection.fork_request = None;
+                match result {
+                    Ok(forked) => apply_thread_forked(model, *forked, load_prompt, &mut effects),
+                    Err(detail) => effects.push(Effect::Toast {
+                        title: "Couldn’t fork thread".into(),
+                        detail: Some(detail),
+                    }),
+                }
+            }
+        }
         ServerMsg::EntryLoaded {
+            ticket,
             thread,
             key,
             entry,
             result,
-        } => apply_entry_loaded(model, thread, &key, entry, result, &mut effects),
+        } => {
+            if model.connection.live.pending_entries.get(&(thread, entry)) == Some(&ticket) {
+                apply_entry_loaded(model, thread, &key, entry, result, &mut effects);
+            }
+        }
         ServerMsg::FilePreviewLoaded { request, result } => {
             apply_file_preview_loaded(model, request, result, &mut effects);
         }
@@ -395,7 +457,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
 
 fn apply_file_preview_loaded(
     model: &mut Model,
-    request: u64,
+    request: crate::model::Ticket,
     result: Result<(viz_client::protocol::FileContent, Option<Vec<u8>>), String>,
     effects: &mut Vec<Effect>,
 ) {
@@ -418,7 +480,7 @@ fn apply_file_preview_loaded(
                 } => {
                     let start = start_line.saturating_sub(1) as usize;
                     let (known_count, visible) = match &mut preview.body {
-                        crate::model::FilePreviewBody::Text { lines, .. } => {
+                        crate::model::timeline::FilePreviewBody::Text { lines, .. } => {
                             (lines.count, lines.visible_while_pending.take())
                         }
                         _ => (0, None),
@@ -435,8 +497,11 @@ fn apply_file_preview_loaded(
                         );
                         return;
                     }
-                    let initial = matches!(preview.body, crate::model::FilePreviewBody::Loading);
-                    preview.body = crate::model::FilePreviewBody::Text {
+                    let initial = matches!(
+                        preview.body,
+                        crate::model::timeline::FilePreviewBody::Loading
+                    );
+                    preview.body = crate::model::timeline::FilePreviewBody::Text {
                         lines: crate::model::PreviewLines::new(&preview.path, &text, start, count),
                         size: content.size,
                     };
@@ -449,19 +514,20 @@ fn apply_file_preview_loaded(
                 }
                 viz_client::protocol::FileBody::Image {} => {
                     if let Some(bytes) = image_bytes {
-                        preview.body = crate::model::FilePreviewBody::Image { size: content.size };
+                        preview.body =
+                            crate::model::timeline::FilePreviewBody::Image { size: content.size };
                         effects.push(Effect::DecodePreviewImage {
                             media_type: content.mime,
                             bytes,
                         });
                     } else {
-                        preview.body = crate::model::FilePreviewBody::Error(
+                        preview.body = crate::model::timeline::FilePreviewBody::Error(
                             "Couldn’t download preview image".into(),
                         );
                     }
                 }
                 viz_client::protocol::FileBody::Binary { .. } => {
-                    preview.body = crate::model::FilePreviewBody::Binary {
+                    preview.body = crate::model::timeline::FilePreviewBody::Binary {
                         mime: content.mime,
                         size: content.size,
                     };
@@ -469,7 +535,7 @@ fn apply_file_preview_loaded(
             }
         }
         Err(error) => {
-            preview.body = crate::model::FilePreviewBody::Error(error);
+            preview.body = crate::model::timeline::FilePreviewBody::Error(error);
         }
     }
 }
@@ -500,7 +566,7 @@ fn apply_thread_attachment_loaded(
                 if let Some(preview) = model.timeline.file_preview.as_mut()
                     && preview.request == req
                 {
-                    preview.body = crate::model::FilePreviewBody::Error(error);
+                    preview.body = crate::model::timeline::FilePreviewBody::Error(error);
                 }
             }
         }
@@ -522,7 +588,7 @@ fn apply_thread_attachment_loaded(
     let next = model
         .connection
         .live
-        .finish_media(thread, &id, model.selection.selected);
+        .finish_media(thread, &id, model.selection.selected());
     match result {
         Ok((mime, bytes)) => {
             if let Some(open) = model.cache_mut().open_thread_existing_mut(thread) {

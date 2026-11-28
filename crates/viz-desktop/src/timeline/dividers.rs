@@ -324,7 +324,7 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
                 .truncate(),
         );
 
-    if let (Some(thread), Some(blob)) = (s.model.selection.selected, &media.blob) {
+    if let (Some(thread), Some(blob)) = (s.model.selection.selected(), &media.blob) {
         let id = blob.id.clone();
         let mime = blob.mime.clone();
         let preview_name = name.to_owned();

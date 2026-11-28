@@ -147,12 +147,7 @@ pub(super) fn commit_inline_rename(model: &mut Model, effects: &mut Vec<Effect>)
     }
 }
 
-pub(super) fn open_edit(
-    model: &mut Model,
-    edit: SidebarEdit,
-    initial_value: String,
-    effects: &mut Vec<Effect>,
-) {
+pub(super) fn open_edit(model: &mut Model, edit: SidebarEdit) {
     if !model.connected() {
         return;
     }
@@ -160,17 +155,6 @@ pub(super) fn open_edit(
     model.sidebar.hover_card = None;
     model.sidebar.snooze_popover = None;
     model.sidebar.edit = Some(edit);
-    model.sidebar.edit_value.clone_from(&initial_value);
-    effects.push(Effect::SyncEdit(EditSync::Replace {
-        target: EditTarget::SidebarDialog,
-        text: initial_value,
-        select_all: true,
-    }));
-    effects.push(Effect::Focus {
-        key: "edit-value",
-        select_all: false,
-        when_shown: true,
-    });
 }
 
 pub(super) fn submit_edit(model: &mut Model, effects: &mut Vec<Effect>) {

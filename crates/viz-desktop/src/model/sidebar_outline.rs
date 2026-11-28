@@ -113,7 +113,7 @@ impl<'a> SidebarOutline<'a> {
         let filter = &model.sidebar.project_filter;
 
         let mut outline = Self {
-            open: model.selection.selected,
+            open: model.selection.selected(),
             drafts: derive_drafts(model, text, filter, &known_projects),
             working: Vec::new(),
             active: Vec::new(),
@@ -168,8 +168,7 @@ fn derive_drafts<'a>(
 ) -> Vec<DraftPreview<'a>> {
     let open = model
         .selection
-        .new_thread
-        .as_ref()
+        .new_thread()
         .map(|thread| (thread, text, model.composer.draft.attachments.len(), true));
     let waiting = model.cache().launch_drafts.iter().map(|waiting| {
         (

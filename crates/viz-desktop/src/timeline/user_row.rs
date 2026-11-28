@@ -35,7 +35,6 @@ const FADE_HEIGHT: f32 = 28.0;
 const COLLAPSE_LINE_LIMIT: usize = 8;
 /// Approximate wrapped characters per bubble line for collapse estimation.
 const APPROX_LINE_CHARS: usize = 68;
-/// Fixed width of a non-image file attachment card (`256pt`).
 /// Maximum display height of an inline embedded attachment image in a bubble.
 const INLINE_IMAGE_MAX_H: f32 = 220.0;
 /// Maximum display width of an inline embedded attachment image in a bubble.
@@ -140,7 +139,11 @@ fn bubble(
     fold_key: &str,
     t: &Theme,
 ) -> El {
-    let thread = s.model.selection.selected.unwrap_or(ThreadId::from_u128(0));
+    let thread = s
+        .model
+        .selection
+        .selected()
+        .unwrap_or(ThreadId::from_u128(0));
     let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
     let prepared_md = prepare_user_markdown(s, user, thread, cwd);
     let corners = pos.corners();

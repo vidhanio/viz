@@ -110,8 +110,18 @@ impl Driver {
         let Some(command) = transition.command else {
             return Ok(transition);
         };
-        let event = execute(&self.connection.client, command).await?;
-        Ok(self.core.apply(event))
+        let watching_thread = matches!(command, Command::WatchThread(_));
+        match execute(&self.connection.client, command).await {
+            Ok(event) => Ok(self.core.apply(event)),
+            Err(error) => {
+                if matches!(error, crate::Error::Closed) {
+                    self.core.apply(Event::Disconnected);
+                } else if watching_thread {
+                    self.core.apply(Event::WatchThreadFailed);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Waits for the next notification and accepts it or resyncs its stream.

@@ -56,7 +56,7 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                 let files = matching_files(m, &token.query);
                 let active = completion.highlighted.min(files.len().saturating_sub(1));
                 let empty = match &completion.files {
-                    None if m.selection.selected.is_some() || m.project_path().is_some() => {
+                    None if m.selection.selected().is_some() || m.project_path().is_some() => {
                         loading = true;
                         "Searching workspace files…"
                     }

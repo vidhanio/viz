@@ -6,7 +6,7 @@ use viz_client::protocol::{
     ThreadStatus, ThreadSummary, WorkspaceChange,
 };
 
-use super::selection::{clear_selection, focus_draft, request_watch, select_thread};
+use super::selection::{clear_selection, focus_draft, request_watch, select_thread, show_thread};
 use crate::{
     effects::{ATTACHMENT_TOTAL_BYTES, EditSync, Effect, LoadedAttachments, ServerEffect},
     model::{
@@ -37,7 +37,7 @@ pub(super) fn apply_workspace_sync(
     }
     let fallback = model
         .selection
-        .selected
+        .selected()
         .and_then(|id| model.summary(id))
         .filter(|thread| !threads.iter().any(|current| current.id == thread.id))
         .and_then(|old| {
@@ -55,16 +55,16 @@ pub(super) fn apply_workspace_sync(
             None
         });
     let cache = model.cache_mut();
-    cache.rev = cache.rev.max(rev);
-    cache.edits.clear();
+    cache.rev = rev;
+    cache.edits.advance(rev);
     cache.set_projects(projects);
     cache.set_threads(threads);
     cache.tasks = tasks;
     if model.connected()
-        && model.selection.new_thread.is_none()
+        && model.selection.new_thread().is_none()
         && model
             .selection
-            .selected
+            .selected()
             .is_some_and(|id| model.summary(id).is_none())
     {
         if let Some(id) = fallback {
@@ -94,13 +94,11 @@ pub(super) fn apply_workspace_delta(
         match change {
             WorkspaceChange::ThreadUpsert { thread } => {
                 let thread = *thread;
-                let id = thread.id;
                 maybe_notify_thread_finished(model, &thread, effects);
                 model.cache_mut().upsert_thread(thread);
-                model.cache_mut().edits.threads.remove(&id);
             }
             WorkspaceChange::ThreadRemoved { thread } => {
-                if model.selection.selected == Some(thread) {
+                if model.selection.selected() == Some(thread) {
                     selected_removed = true;
                     fallback = ancestor_fallback(model, thread);
                 }
@@ -110,9 +108,7 @@ pub(super) fn apply_workspace_delta(
             }
             WorkspaceChange::ProjectUpsert { project } => {
                 let project = *project;
-                let path = project.path.clone();
                 model.cache_mut().upsert_project(project);
-                model.cache_mut().edits.projects.remove(&path);
             }
             WorkspaceChange::ProjectRemoved { project } => {
                 model.cache_mut().remove_project(&project);
@@ -131,12 +127,13 @@ pub(super) fn apply_workspace_delta(
     }
     let cache = model.cache_mut();
     cache.rev = cache.rev.max(rev);
+    cache.edits.advance(rev);
     if selected_removed
         && model.connected()
-        && model.selection.new_thread.is_none()
+        && model.selection.new_thread().is_none()
         && model
             .selection
-            .selected
+            .selected()
             .is_some_and(|id| model.summary(id).is_none())
     {
         if let Some(id) = fallback.filter(|id| model.summary(*id).is_some()) {
@@ -155,7 +152,7 @@ fn maybe_notify_thread_finished(model: &Model, thread: &ThreadSummary, effects: 
         return;
     };
     let ran = before == Working;
-    let watched = model.disclosure.focused && model.selection.selected == Some(thread.id);
+    let watched = model.disclosure.focused && model.selection.selected() == Some(thread.id);
     let body = match thread.status {
         _ if before == thread.status || watched => return,
         _ if thread.parent.is_some() => return,
@@ -226,7 +223,7 @@ pub(super) fn apply_thread_view(
     if !entries.is_empty() {
         queue_entry_image_attachments(model, thread, entries, effects);
     }
-    if model.selection.selected == Some(thread) {
+    if model.selection.selected() == Some(thread) {
         super::palette::continue_message_jump(model, effects);
     }
 }
@@ -238,7 +235,7 @@ pub(super) fn apply_history_loaded(
     page: Option<EntryPage>,
     effects: &mut Vec<Effect>,
 ) {
-    if model.selection.selected != Some(thread)
+    if model.selection.selected() != Some(thread)
         || model.open_thread().and_then(|open| open.history_request) != Some(request)
     {
         return;
@@ -315,15 +312,28 @@ pub(super) fn apply_select_failed(
     if !model.selection.watch.fail(request) {
         return;
     }
-    if model.selection.selected == Some(request.thread) && model.selection.watch.live().is_none() {
-        clear_selection(model, effects);
-    }
-    if model.selection.selected != previous {
-        if let Some(current) = model.selection.selected {
+    model.selection.fork_prompt = None;
+    match previous {
+        Some(thread)
+            if model
+                .selection
+                .watch
+                .live()
+                .is_some_and(|watch| watch.thread == thread) =>
+        {
+            show_thread(model, thread, effects);
+        }
+        Some(thread) if thread != request.thread => {
             model.selection.watch = crate::model::state::WatchPhase::Closed;
-            request_watch(model, current, effects);
-        } else if previous.is_some() {
-            effects.push(Effect::Server(ServerEffect::ClearSelection));
+            request_watch(model, thread, effects);
+        }
+        _ => {
+            if model.selection.selected().is_some() {
+                clear_selection(model, effects);
+            }
+            if previous.is_some() {
+                effects.push(Effect::Server(ServerEffect::ClearSelection));
+            }
         }
     }
     effects.push(Effect::Toast {
@@ -340,15 +350,15 @@ pub(super) fn apply_thread_created(
 ) {
     if model
         .selection
-        .new_thread
-        .as_ref()
+        .new_thread()
         .is_none_or(|pending| pending.id != draft)
     {
         return;
     }
-    model.selection.new_thread = None;
-    model.selection.selected = Some(thread);
+    model.selection.target = crate::model::state::ActiveTarget::Thread(thread);
     model.composer.draft_target = None;
+    model.composer.draft_dirty = true;
+    super::drafts::sync(model, effects);
     model.selection.switch = PaneSwitch::Cut;
     let open = model.cache_mut().open_thread_mut(thread);
     open.transcript = Transcript::default();
@@ -356,9 +366,7 @@ pub(super) fn apply_thread_created(
     open.loading = true;
     open.history_request = None;
     effects.push(focus_draft());
-    if model.selection.watch.requested().is_none() {
-        request_watch(model, thread, effects);
-    }
+    request_watch(model, thread, effects);
 }
 
 pub(super) fn finish_submission(
@@ -373,6 +381,7 @@ pub(super) fn finish_submission(
     match outcome {
         SubmissionOutcome::Created(thread) => {
             if let SubmissionTarget::Launch(draft) = pending.target {
+                super::drafts::write(model, draft.id, None, effects);
                 apply_thread_created(model, draft.id, thread, effects);
             }
         }
@@ -407,8 +416,7 @@ fn restore_submission(
             if active
                 && model
                     .selection
-                    .new_thread
-                    .as_ref()
+                    .new_thread()
                     .is_some_and(|open| open.id == thread.id)
             {
                 restore_active_draft(model, pending.draft, effects);
@@ -431,7 +439,9 @@ fn restore_submission(
                     });
             }
         }
-        SubmissionTarget::Thread(thread) if active && model.selection.selected == Some(thread) => {
+        SubmissionTarget::Thread(thread)
+            if active && model.selection.selected() == Some(thread) =>
+        {
             restore_active_draft(model, pending.draft, effects);
         }
         SubmissionTarget::Thread(thread) => {
@@ -455,7 +465,6 @@ fn restore_submission(
             }
         }
     }
-    effects.push(Effect::SavePrefs(model.to_prefs()));
 }
 
 pub(super) fn apply_attachments_loaded(
@@ -475,15 +484,14 @@ pub(super) fn apply_attachments_loaded(
             AttachmentTarget::Draft(id) => {
                 if model
                     .selection
-                    .new_thread
-                    .as_ref()
+                    .new_thread()
                     .is_none_or(|thread| thread.id != id)
                 {
                     return;
                 }
                 (true, &mut model.composer.draft)
             }
-            AttachmentTarget::Thread(id) if model.selection.selected == Some(id) => model
+            AttachmentTarget::Thread(id) if model.selection.selected() == Some(id) => model
                 .composer
                 .editing_queued
                 .as_mut()
@@ -491,7 +499,7 @@ pub(super) fn apply_attachments_loaded(
                     (false, &mut edit.ordinary)
                 }),
             AttachmentTarget::Queued { thread, run }
-                if model.selection.selected == Some(thread)
+                if model.selection.selected() == Some(thread)
                     && model
                         .composer
                         .editing_queued
@@ -588,7 +596,7 @@ pub(super) fn queue_entry_image_attachments(
     entries: &[Entry],
     effects: &mut Vec<Effect>,
 ) {
-    if !model.connected() || model.selection.selected != Some(thread) {
+    if !model.connected() || model.selection.selected() != Some(thread) {
         return;
     }
     let mut ids = Vec::new();

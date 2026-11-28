@@ -164,7 +164,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.ctrl
         && !ev.mods.cmd
         && s.model.sidebar.edit.is_none()
-        && let Some(id) = s.model.selection.selected
+        && let Some(id) = s.model.selection.selected()
     {
         s.dispatch(Msg::Sidebar(SidebarMsg::StartInlineRename(id)), tx);
         return true;
@@ -269,7 +269,10 @@ fn poll_completion(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
 
 fn poll_palette(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     if !s.model.palette.pages.stack.is_empty() {
-        if s.model.palette.pages.due.is_some_and(|due| clock >= due) {
+        if s.model.palette.pages.stack.last().is_some_and(|page| {
+            use crate::model::projects::PagePhase;
+            matches!(page.phase, PagePhase::Debouncing(due) | PagePhase::Polling(due) if clock >= due)
+        }) {
             s.dispatch(Msg::Palette(PaletteMsg::Poll(clock)), tx);
             return true;
         }

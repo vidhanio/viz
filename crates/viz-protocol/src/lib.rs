@@ -114,7 +114,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The range implemented by this build.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {
@@ -205,8 +205,12 @@ pub trait Method: Serialize + DeserializeOwned + Send + Sync + private::Sealed {
     const NAME: &'static str;
     /// Caller scopes allowed to invoke this method.
     const SCOPE: MethodScope;
-    /// The `result` of a successful call.
+    /// The value returned by a handler.
     type Response: Clone + DeserializeOwned + Serialize;
+    /// The complete wire result, including a revision for workspace writes.
+    type WireResponse: Clone + DeserializeOwned + Serialize;
+    /// Reads the handler value when the caller does not need the revision.
+    fn response_value(response: Self::WireResponse) -> Self::Response;
 }
 
 mod private {
@@ -216,16 +220,42 @@ mod private {
 const OP: MethodScope = MethodScope::OPERATOR;
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER_TOOL);
 
+/// A successful workspace write and the sequence published by that write.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Revisioned<T> {
+    pub rev: u64,
+    pub value: T,
+}
+
 macro_rules! methods {
-    ($($params:ty => $name:literal, $response:ty, $scope:expr;)*) => {
+    (@wire $response:ty, revisioned) => { Revisioned<$response> };
+    (@wire $response:ty) => { $response };
+    (@value $response:ident, revisioned) => { $response.value };
+    (@value $response:ident) => { $response };
+    (@revisioned revisioned) => { true };
+    (@revisioned) => { false };
+    ($($params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
         $(
         impl private::Sealed for $params {}
         impl Method for $params {
             const NAME: &'static str = $name;
             const SCOPE: MethodScope = $scope;
             type Response = $response;
+            type WireResponse = methods!(@wire $response $(, $revision)?);
+            fn response_value(response: Self::WireResponse) -> Self::Response {
+                methods!(@value response $(, $revision)?)
+            }
         }
         )*
+
+        /// Whether the socket must fence this method's result with its workspace revision.
+        #[must_use]
+        pub fn publishes_revision(method: &str) -> bool {
+            match method {
+                $($name => methods!(@revisioned $($revision)?),)*
+                _ => false,
+            }
+        }
 
         /// Input and output schemas for every public wire method.
         #[must_use]
@@ -234,7 +264,7 @@ macro_rules! methods {
                 $(($name.to_owned(), serde_json::json!({
                     "scopes": (<$params as Method>::SCOPE).names(),
                     "params": schemars::schema_for!($params),
-                    "result": schemars::schema_for!($response),
+                    "result": schemars::schema_for!(<$params as Method>::WireResponse),
                 })),)*
             ].into_iter().collect())
         }
@@ -256,18 +286,18 @@ methods! {
     SteerQueuedInput => "queue.steer", Empty, OP;
     UpdateQueuedInput => "queue.update", Empty, OP;
     ListThreads => "threads.list", ThreadList, OP_PEER;
-    UpdateThread => "thread.update", ThreadUpdated, OP_PEER;
+    UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
     RetitleThread => "thread.retitle", ThreadUpdated, OP_PEER;
-    TriageThread => "thread.triage", Triaged, OP_PEER;
+    TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
     ConfigureThread => "thread.configure", Empty, OP;
     StopThread => "thread.stop", Empty, OP_PEER;
     DeleteThread => "thread.delete", Empty, OP;
     ListProjects => "projects.list", ProjectList, OP_PEER;
     ListDrafts => "drafts.list", DraftList, OP;
-    SaveDraft => "draft.save", Empty, OP;
-    DeleteDraft => "draft.delete", Empty, OP;
+    SaveDraft => "draft.save", Empty, OP, revisioned;
+    DeleteDraft => "draft.delete", Empty, OP, revisioned;
     CreateProject => "project.create", ProjectResult, OP_PEER;
-    UpdateProject => "project.update", Empty, OP_PEER;
+    UpdateProject => "project.update", Empty, OP_PEER, revisioned;
     BrowseFolders => "folders.browse", FolderEntries, OP;
     CreateFolder => "folder.create", FolderCreated, OP;
     GitStatusRequest => "git.status", GitStatus, OP;

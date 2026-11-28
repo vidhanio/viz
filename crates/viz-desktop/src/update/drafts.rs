@@ -11,6 +11,7 @@ use crate::{
     model::{
         LaunchDraft, Model, PaneSwitch,
         drafts::{is_blank, wire_prompt},
+        state::ActiveTarget,
         time::now_ms,
     },
 };
@@ -18,7 +19,7 @@ use crate::{
 /// Saves the open draft when it changed since the server last saw it, and
 /// discards the server copy once it is emptied (sent or cleared).
 pub(super) fn sync(model: &mut Model, effects: &mut Vec<Effect>) {
-    if model.composer.editing_queued.is_some() {
+    if model.composer.editing_queued.is_some() || model.launch_sending() {
         return;
     }
     let Some((id, target)) = model.open_draft_target() else {
@@ -67,24 +68,33 @@ pub(super) fn save(
 /// composer text or the unlaunched thread in the cache.
 pub(super) fn leave(model: &mut Model, effects: &mut Vec<Effect>) {
     super::composer_actions::leave_queued(model);
+    if model.launch_sending()
+        && !model.composer.draft.is_empty()
+        && let Some(draft) = model.selection.new_thread_mut()
+    {
+        draft.id = DraftId::new();
+        model.composer.draft_target = None;
+        model.composer.draft_dirty = true;
+    }
     sync(model, effects);
     model.composer.draft_target = None;
     model.composer.draft_dirty = false;
     let draft = mem::take(&mut model.composer.draft);
-    let sending = model.launch_sending();
-    if let Some(thread) = model.selection.new_thread.take() {
-        if !draft.is_empty() && !sending {
-            model
-                .cache_mut()
-                .launch_drafts
-                .push(LaunchDraft { thread, draft });
+    match mem::take(&mut model.selection.target) {
+        ActiveTarget::Draft(thread) if !draft.is_empty() => {
+            model.cache_mut().launch_drafts.push(LaunchDraft {
+                thread: *thread,
+                draft,
+            });
         }
-    } else if let Some(thread) = model.selection.selected.take() {
-        if draft.is_empty() {
-            model.cache_mut().drafts.remove(&thread);
-        } else {
-            model.cache_mut().drafts.insert(thread, draft);
+        ActiveTarget::Thread(thread) => {
+            if draft.is_empty() {
+                model.cache_mut().drafts.remove(&thread);
+            } else {
+                model.cache_mut().drafts.insert(thread, draft);
+            }
         }
+        _ => {}
     }
 }
 
@@ -106,19 +116,16 @@ pub(super) fn open(model: &mut Model, id: DraftId, effects: &mut Vec<Effect>) {
     else {
         return;
     };
-    let LaunchDraft {
-        mut thread, draft, ..
-    } = cache.launch_drafts.remove(index);
+    let LaunchDraft { thread, draft, .. } = cache.launch_drafts.remove(index);
     model.selection.switch = PaneSwitch::Fade;
     clear_selection(model, effects);
     effects.push(Effect::Server(ServerEffect::ClearSelection));
-    thread.loading_choices = true;
     super::load_harnesses(model, effects);
     effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
         text: draft.text.clone(),
         pills: draft.pills.clone(),
     }));
-    model.selection.new_thread = Some(thread);
+    model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(thread));
     model.composer.draft = draft;
     entered(model);
     effects.push(focus_draft());
@@ -128,11 +135,10 @@ pub(super) fn open(model: &mut Model, id: DraftId, effects: &mut Vec<Effect>) {
 pub(super) fn discard(model: &mut Model, id: DraftId, effects: &mut Vec<Effect>) {
     if model
         .selection
-        .new_thread
-        .as_ref()
+        .new_thread()
         .is_some_and(|thread| thread.id == id)
     {
-        model.selection.new_thread = None;
+        model.selection.target = crate::model::state::ActiveTarget::Home;
         model.composer.draft_target = None;
         model.composer.draft_dirty = false;
         clear_selection(model, effects);
@@ -145,7 +151,12 @@ pub(super) fn discard(model: &mut Model, id: DraftId, effects: &mut Vec<Effect>)
     write(model, id, None, effects);
 }
 
-fn write(model: &mut Model, id: DraftId, draft: Option<Draft>, effects: &mut Vec<Effect>) {
+pub(super) fn write(
+    model: &mut Model,
+    id: DraftId,
+    draft: Option<Draft>,
+    effects: &mut Vec<Effect>,
+) {
     let ticket = model.ticket();
     model.cache_mut().draft_writes.insert(
         id,

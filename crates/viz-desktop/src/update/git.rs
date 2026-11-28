@@ -28,7 +28,7 @@ pub enum GitMsg {
         create: bool,
     },
     Request(Request),
-    Status(ThreadId, Option<GitStatus>),
+    Status(crate::model::Ticket, ThreadId, Option<GitStatus>),
     Reply {
         thread: ThreadId,
         serial: crate::model::Ticket,
@@ -39,7 +39,7 @@ pub enum GitMsg {
 pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
     let next = model
         .selection
-        .selected
+        .selected()
         .filter(|_| model.connected())
         .and_then(|id| {
             let project = model.project().filter(|project| project.git)?;
@@ -66,6 +66,7 @@ pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
     let serial = model.ticket();
     let branch_choices_rev = model.git.branch_choices_rev.wrapping_add(1);
     model.git = GitState {
+        generation: next.as_ref().map(|_| serial),
         watch: next,
         branch_choices_rev,
         ..GitState::default()
@@ -80,19 +81,18 @@ pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
 }
 
 fn send(model: &mut Model, request: Request, effects: &mut Vec<Effect>) {
-    let Some(thread) = model.selection.selected.filter(|_| model.connected()) else {
+    let Some(thread) = model.selection.selected().filter(|_| model.connected()) else {
         return;
     };
     let serial = model.ticket();
     match &request {
         Request::Watch(_) => unreachable!("watch is reconciled separately"),
-        Request::Branches { .. } => model.git.branch_request = serial,
+        Request::Branches { .. } => model.git.branch_request = Some(serial),
         Request::Init(_) => {
-            if model.busy() || model.git.busy {
+            if model.busy() || model.git.mutation_request.is_some() {
                 return;
             }
-            model.git.busy = true;
-            model.git.mutation_request = serial;
+            model.git.mutation_request = Some(serial);
             model.git.error = None;
         }
     }
@@ -126,8 +126,8 @@ fn choose_branch(
 ) {
     let Some(thread) = model
         .selection
-        .selected
-        .filter(|_| model.connected() && !model.busy() && !model.git.busy)
+        .selected()
+        .filter(|_| model.connected() && !model.busy() && model.git.mutation_request.is_none())
     else {
         return;
     };
@@ -172,12 +172,13 @@ fn accept_reply(
     effects: &mut Vec<Effect>,
 ) {
     let current = [model.git.branch_request, model.git.mutation_request];
-    if !current.contains(&serial) {
+    if !current.contains(&Some(serial)) {
         return;
     }
-    let mutation = serial == model.git.mutation_request;
-    if mutation {
-        model.git.busy = false;
+    if model.git.mutation_request == Some(serial) {
+        model.git.mutation_request = None;
+    } else {
+        model.git.branch_request = None;
     }
     match result {
         Ok(Reply::Branches { mut page, append }) => {
@@ -260,12 +261,13 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             create,
         } => choose_branch(model, name, upstream, create, &mut effects),
         GitMsg::Request(request) => send(model, request, &mut effects),
-        GitMsg::Status(thread, status)
-            if model
-                .git
-                .watch
-                .as_ref()
-                .is_some_and(|(id, _)| *id == thread) =>
+        GitMsg::Status(generation, thread, status)
+            if model.git.generation == Some(generation)
+                && model
+                    .git
+                    .watch
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == thread) =>
         {
             let initial = model.git.status.is_none() && status.is_some();
             model.git.status = status;
@@ -281,7 +283,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             thread,
             serial,
             result,
-        } if model.selection.selected == Some(thread) => {
+        } if model.selection.selected() == Some(thread) => {
             accept_reply(model, serial, result, &mut effects);
         }
         GitMsg::Reply { .. } | GitMsg::Status(..) => {}

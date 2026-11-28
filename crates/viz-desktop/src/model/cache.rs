@@ -63,7 +63,6 @@ pub struct EnvState {
     open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
     pub checkouts: BTreeMap<String, AsyncSlot<Checkouts>>,
-    /// Fetched project icon metadata keyed by project path.
     /// Configured ACP harnesses advertised by this environment.
     pub harnesses: Vec<Harness>,
     /// Delegated tasks tracked in this environment.
@@ -138,7 +137,7 @@ impl EnvState {
         self.edits
             .projects
             .get(path)
-            .map(|(_, project)| project)
+            .map(|edit| &edit.value)
             .or_else(|| self.projects.get(path))
     }
 
@@ -252,7 +251,7 @@ impl EnvState {
         self.edits
             .threads
             .get(&id)
-            .map(|(_, thread)| thread)
+            .map(|edit| &edit.value)
             .or_else(|| self.threads.get(&id))
     }
 

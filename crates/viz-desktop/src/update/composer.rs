@@ -55,13 +55,10 @@ pub enum ComposerMsg {
     /// Insert the inline Markdown reference (`![name][img-1]` /
     /// `[name][file-1]`) for attachment `index` at the composer caret.
     InsertAttachmentRef(usize),
-    /// Retry a failed attachment slot (clears its error status).
     /// File drag entered or left the composer card.
     SetDragOver(bool),
     /// Open or close the full-size attachment image lightbox.
     OpenLightbox(Option<usize>),
-    /// Toggle compact-before-send when context usage is high.
-    ToggleCompactBeforeSend,
     /// Step backward (`up = true`) or forward through thread prompt history.
     HistoryStep {
         /// True for `ArrowUp`, false for `ArrowDown`.
@@ -150,13 +147,14 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
             model.composer.draft_dirty |= model.composer.editing_queued.is_none();
             model.composer.history_cursor = None;
             model.composer.history_stash = None;
-            if model.selection.selected.is_none()
-                && model.selection.new_thread.is_none()
+            if model.selection.selected().is_none()
+                && model.selection.new_thread().is_none()
                 && model.connected()
                 && !model.composer.draft.text.is_empty()
             {
+                super::selection::cancel_watch(model, &mut effects);
                 let draft = NewThread::new(None);
-                model.selection.new_thread = Some(draft);
+                model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
             }
         }
         ComposerMsg::SendInput => send_input(model, None, &mut effects),
@@ -164,7 +162,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         ComposerMsg::Abort => {
             if model.connected()
                 && model.busy()
-                && let Some(id) = model.selection.selected
+                && let Some(id) = model.selection.selected()
             {
                 effects.push(Effect::Server(ServerEffect::Abort(id)));
             }
@@ -179,19 +177,20 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
             }
             if model.connected()
                 && model.busy()
-                && let Some(id) = model.selection.selected
+                && let Some(id) = model.selection.selected()
             {
                 model.composer.stop_guard_until = Some(clock + STOP_GUARD_SECS);
                 effects.push(Effect::Server(ServerEffect::Abort(id)));
             }
         }
         ComposerMsg::StartAttachments(source) => {
-            if model.selection.selected.is_none()
-                && model.selection.new_thread.is_none()
+            if model.selection.selected().is_none()
+                && model.selection.new_thread().is_none()
                 && model.connected()
             {
+                super::selection::cancel_watch(model, &mut effects);
                 let draft = NewThread::new(None);
-                model.selection.new_thread = Some(draft);
+                model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
             }
             model.composer.drag_over = false;
             if let Some(target) = model
@@ -239,13 +238,10 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         }
         ComposerMsg::SetDragOver(over) => model.composer.drag_over = over,
         ComposerMsg::OpenLightbox(index) => model.composer.lightbox = index,
-        ComposerMsg::ToggleCompactBeforeSend => {
-            model.composer.compact_before_send = !model.composer.compact_before_send;
-        }
         ComposerMsg::HistoryStep { up } => step_history(model, up, &mut effects),
         ComposerMsg::SteerQueued(run) => {
             if model.connected()
-                && let Some(thread) = model.selection.selected
+                && let Some(thread) = model.selection.selected()
             {
                 effects.push(Effect::Server(ServerEffect::SteerQueued { thread, run }));
             }
@@ -262,7 +258,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
                 cancel_edit_queued(model, &mut effects);
             }
             if model.connected()
-                && let Some(thread) = model.selection.selected
+                && let Some(thread) = model.selection.selected()
             {
                 effects.push(Effect::Server(ServerEffect::RemoveQueued { thread, run }));
             }
@@ -318,7 +314,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
         }
         ComposerMsg::ToggleCheckoutPicker { key, project } => {
             let blocked_draft = key == "draft-checkout"
-                && (model.selection.new_thread.is_none() || model.launch_sending());
+                && (model.selection.new_thread().is_none() || model.launch_sending());
             if model.composer.open_picker.as_deref() == Some(key.as_str()) || blocked_draft {
                 model.composer.open_picker = None;
             } else {

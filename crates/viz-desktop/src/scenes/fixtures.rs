@@ -59,16 +59,16 @@ pub(super) fn seed_workspace(m: &mut Model) {
 
 /// Switches selection in a preview model, mirroring `Desktop::show` semantics.
 pub(super) fn select_preview(m: &mut Model, thread: ThreadId) {
-    if m.selection.selected != Some(thread) || m.selection.new_thread.is_some() {
-        m.selection.switch = if m.selection.new_thread.is_some() {
+    if m.selection.selected() != Some(thread) || m.selection.new_thread().is_some() {
+        m.selection.switch = if m.selection.new_thread().is_some() {
             PaneSwitch::Fade
         } else {
             m.selection
-                .selected
+                .selected()
                 .map_or(PaneSwitch::Cut, |from| m.switch_direction(from, thread))
         };
-        m.selection.new_thread = None;
-        m.selection.selected = Some(thread);
+        m.selection.target = crate::model::state::ActiveTarget::Home;
+        m.selection.target = crate::model::state::ActiveTarget::Thread(thread);
         m.composer.draft_focused = false;
         m.clear_folds(Some(thread));
         m.composer.completion.reset();
@@ -81,7 +81,7 @@ pub(super) fn select_preview(m: &mut Model, thread: ThreadId) {
 }
 
 pub(super) fn open_fold(m: &mut Model, key: &str) {
-    let selected = m.selection.selected;
+    let selected = m.selection.selected();
     m.set_fold(selected, key.to_owned(), true);
 }
 

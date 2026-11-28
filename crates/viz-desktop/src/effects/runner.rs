@@ -125,7 +125,7 @@ impl Desktop {
                 }
                 Effect::RevealMessage { thread, item } => {
                     if let Some(tx) = tx.as_deref_mut()
-                        && self.model.selection.selected == Some(thread)
+                        && self.model.selection.selected() == Some(thread)
                     {
                         tx.scroll_center_in_instant(self.model.timeline_page_key(), item);
                     }
@@ -161,8 +161,7 @@ impl Desktop {
         }
         if draft_changed {
             let msg = crate::update::Msg::Composer(crate::update::ComposerMsg::DraftChanged);
-            let follow_up = self.reduce(msg);
-            self.apply_effects(follow_up, tx);
+            self.dispatch_inner(msg, tx);
         }
     }
 
@@ -171,8 +170,7 @@ impl Desktop {
             let env = self.model.active_env_key().to_owned();
             match super::offline::derive(failed, &env) {
                 super::offline::Offline::Dispatch(msg) => {
-                    let follow_up = self.reduce(msg);
-                    self.apply_effects(follow_up, tx);
+                    self.dispatch_inner(msg, tx);
                 }
                 super::offline::Offline::Toast => {
                     if let Some(tx) = tx {
@@ -282,7 +280,6 @@ impl Desktop {
             EditTarget::Draft => &mut self.widgets.draft,
             EditTarget::ProjectFilter => &mut self.widgets.project_filter_query,
             EditTarget::InlineRename => &mut self.widgets.inline_rename,
-            EditTarget::SidebarDialog => &mut self.widgets.sidebar_dialog,
             EditTarget::PaletteQuery => &mut self.widgets.palette_query,
             EditTarget::ModelQuery => &mut self.widgets.model_query,
             EditTarget::HomeProjectQuery => &mut self.widgets.home_project_query,

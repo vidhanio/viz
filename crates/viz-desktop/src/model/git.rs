@@ -47,9 +47,9 @@ pub struct GitState {
     pub branch_choices_rev: u64,
     pub remote_base: bool,
     pub error: Option<String>,
-    pub busy: bool,
-    pub branch_request: super::Ticket,
-    pub mutation_request: super::Ticket,
+    pub generation: Option<super::Ticket>,
+    pub branch_request: Option<super::Ticket>,
+    pub mutation_request: Option<super::Ticket>,
 }
 
 impl GitState {

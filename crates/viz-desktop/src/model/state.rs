@@ -58,9 +58,9 @@ pub struct LiveSession {
     /// Whether the local desktop shares the active server's machine.
     pub local_host: bool,
     /// In-flight content-plane entry hydrations keyed by `(thread, entry)`.
-    pub pending_entries: HashMap<(ThreadId, EntryId), String>,
+    pub pending_entries: HashMap<(ThreadId, EntryId), super::Ticket>,
     /// Queued entry hydrations waiting for a concurrency slot.
-    pub queued_entries: VecDeque<(ThreadId, String, EntryId)>,
+    pub queued_entries: VecDeque<(ThreadId, String, EntryId, super::Ticket)>,
     /// In-flight inline attachment preview fetches `(thread, attachment_id)`.
     pub pending_media: HashSet<(ThreadId, String)>,
     /// Queued inline attachment preview fetches waiting for a concurrency slot.
@@ -87,21 +87,27 @@ impl LiveSession {
             || self
                 .queued_entries
                 .iter()
-                .any(|(t, _, e)| *t == thread && *e == entry)
+                .any(|(t, _, e, _)| *t == thread && *e == entry)
     }
 
     /// Enqueues or starts an entry hydration up to
     /// [`MAX_CONCURRENT_ENTRY_FETCHES`], returning `true` if it should dispatch
     /// immediately.
-    pub fn request_entry(&mut self, thread: ThreadId, key: String, entry: EntryId) -> bool {
+    pub fn request_entry(
+        &mut self,
+        thread: ThreadId,
+        key: String,
+        entry: EntryId,
+        ticket: super::Ticket,
+    ) -> bool {
         if self.has_entry_fetch(thread, entry) {
             return false;
         }
         if self.pending_entries.len() < MAX_CONCURRENT_ENTRY_FETCHES {
-            self.pending_entries.insert((thread, entry), key);
+            self.pending_entries.insert((thread, entry), ticket);
             true
         } else {
-            self.queued_entries.push_back((thread, key, entry));
+            self.queued_entries.push_back((thread, key, entry, ticket));
             false
         }
     }
@@ -113,18 +119,20 @@ impl LiveSession {
         thread: ThreadId,
         entry: EntryId,
         active_thread: Option<ThreadId>,
-    ) -> Option<(ThreadId, String, EntryId)> {
+    ) -> Option<(ThreadId, String, EntryId, super::Ticket)> {
         self.pending_entries.remove(&(thread, entry));
         if self.pending_entries.len() >= MAX_CONCURRENT_ENTRY_FETCHES {
             return None;
         }
-        while let Some((next_thread, next_key, next_entry)) = self.queued_entries.pop_front() {
+        while let Some((next_thread, next_key, next_entry, next_ticket)) =
+            self.queued_entries.pop_front()
+        {
             if active_thread != Some(next_thread) {
                 continue;
             }
             self.pending_entries
-                .insert((next_thread, next_entry), next_key.clone());
-            return Some((next_thread, next_key, next_entry));
+                .insert((next_thread, next_entry), next_ticket);
+            return Some((next_thread, next_key, next_entry, next_ticket));
         }
         None
     }
@@ -226,10 +234,6 @@ pub struct NewThread {
     pub options: BTreeMap<String, OptionValue>,
     /// Access mode chosen before launch; `None` is the harness default.
     pub access: Option<AccessMode>,
-    /// View projection of the pending launch, refreshed by the reducer.
-    pub sending: bool,
-    /// True while refreshing harness choices for this draft.
-    pub loading_choices: bool,
 }
 
 impl NewThread {
@@ -244,8 +248,6 @@ impl NewThread {
             harness: None,
             options: BTreeMap::new(),
             access: None,
-            sending: false,
-            loading_choices: false,
         }
     }
 
@@ -267,20 +269,51 @@ impl NewThread {
     }
 }
 
-/// Active thread, draft, switch direction, and back/forward navigation stacks.
+/// Destination currently presented in the main pane.
+#[derive(Debug, Clone, Default)]
+pub enum ActiveTarget {
+    #[default]
+    Home,
+    Draft(Box<NewThread>),
+    Thread(ThreadId),
+}
+
+/// Active destination, pending watch, and navigation history.
 #[derive(Debug, Clone, Default)]
 pub struct SelectionState {
-    /// Currently open thread in the main pane.
-    pub selected: Option<ThreadId>,
+    pub target: ActiveTarget,
     pub watch: WatchPhase,
-    /// Active unsent new-thread draft, mutually exclusive with `selected`.
-    pub new_thread: Option<NewThread>,
+    pub fork_request: Option<super::Ticket>,
+    pub fork_prompt: Option<(ThreadId, viz_client::protocol::Prompt)>,
     /// How the most recent thread change moves the main pane and title.
     pub switch: PaneSwitch,
     /// Threads left by navigating, newest last, for back navigation.
     pub back: Vec<ThreadId>,
     /// Threads popped by going back, newest last, for forward navigation.
     pub forward: Vec<ThreadId>,
+}
+
+impl SelectionState {
+    pub const fn selected(&self) -> Option<ThreadId> {
+        match self.target {
+            ActiveTarget::Thread(thread) => Some(thread),
+            _ => None,
+        }
+    }
+
+    pub fn new_thread(&self) -> Option<&NewThread> {
+        match &self.target {
+            ActiveTarget::Draft(draft) => Some(draft),
+            _ => None,
+        }
+    }
+
+    pub fn new_thread_mut(&mut self) -> Option<&mut NewThread> {
+        match &mut self.target {
+            ActiveTarget::Draft(draft) => Some(draft),
+            _ => None,
+        }
+    }
 }
 
 /// Geometry and open state of a resizable split pane.
@@ -411,10 +444,8 @@ pub struct SidebarState {
     pub info_menu: bool,
     /// Open row context menu, if any.
     pub menu: Option<ContextMenu>,
-    /// Active confirmation or rename dialog, if any.
+    /// Active delete confirmation dialog, if any.
     pub edit: Option<SidebarEdit>,
-    /// Current text inside the active rename dialog input.
-    pub edit_value: String,
 }
 
 impl Default for SidebarState {
@@ -434,7 +465,6 @@ impl Default for SidebarState {
             info_menu: false,
             menu: None,
             edit: None,
-            edit_value: String::new(),
         }
     }
 }

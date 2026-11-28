@@ -12,14 +12,14 @@ use super::{Model, ToolRow, state::SessionId};
 #[derive(Debug, Clone, Copy)]
 pub enum AttachmentRead {
     Inline(super::Ticket),
-    Preview(u64),
+    Preview(crate::model::Ticket),
 }
 
 /// Active file or attachment preview overlay state.
 #[derive(Debug, Clone)]
 pub struct FilePreview {
     /// Monotonic request serial used to ignore stale responses.
-    pub request: u64,
+    pub request: crate::model::Ticket,
     /// Display path or attachment filename.
     pub path: String,
     /// Optional 1-based inclusive line range (`start..=end`) highlighted and
@@ -158,7 +158,7 @@ impl FilePreviewBody {
 pub enum EntryAction {
     CopyPrompt,
     EditPrompt,
-    Preview(u64),
+    Preview(crate::model::Ticket),
 }
 
 /// Client-side timeline UI state persisted in session memory across thread

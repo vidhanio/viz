@@ -34,10 +34,10 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
     if crate::home::is_active(m) {
         return toolbar;
     }
-    let page = match (m.selection.selected, &m.selection.new_thread) {
-        (Some(id), _) => format!("title-{id}"),
-        (None, Some(draft)) => format!("title-draft-{}", draft.id),
-        (None, None) => "title-none".to_owned(),
+    let page = match &m.selection.target {
+        crate::model::state::ActiveTarget::Thread(id) => format!("title-{id}"),
+        crate::model::state::ActiveTarget::Draft(draft) => format!("title-draft-{}", draft.id),
+        crate::model::state::ActiveTarget::Home => "title-none".to_owned(),
     };
     let mut entering = title(s, t)
         .key(page)
@@ -61,7 +61,7 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
         title
     };
     let mut toolbar = toolbar.leading(title);
-    if m.selection.selected.is_none() && m.project_path().is_none() {
+    if m.selection.selected().is_none() && m.project_path().is_none() {
         return toolbar;
     }
     if let Some(checkout) = git::toolbar::thread(s, t, overlays) {
@@ -72,7 +72,7 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
     {
         toolbar = toolbar.trailing(git::stat(status.changes.stats, t));
     }
-    if m.selection.selected.is_some() {
+    if m.selection.selected().is_some() {
         toolbar = toolbar.trailing(
             header_button(
                 &ui::SQUARE_MENU,
@@ -138,8 +138,8 @@ fn title(s: &Desktop, t: &Theme) -> El {
         .shrink()
         .gap(S8)
         .center_y();
-    let Some(id) = m.selection.selected else {
-        return m.selection.new_thread.as_ref().map_or_else(
+    let Some(id) = m.selection.selected() else {
+        return m.selection.new_thread().map_or_else(
             || title_text("viz", t),
             |draft| {
                 let harness = draft

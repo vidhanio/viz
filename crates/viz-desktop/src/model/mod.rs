@@ -45,9 +45,9 @@ pub use self::{
     cache::{Checkouts, EnvState, HistoryWindow, OpenThread},
     completion::{
         BuiltinCommand, CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
-        ThreadMentionKind, available_commands, completion_choice_at, completion_count,
-        completion_model_choice, completion_token_at, matching_commands, matching_files,
-        matching_models, matching_models_counted, matching_skills, matching_threads_and_tasks,
+        ThreadMentionKind, completion_choice_at, completion_count, completion_model_choice,
+        completion_token_at, matching_commands, matching_files, matching_models,
+        matching_models_counted, matching_skills, matching_threads_and_tasks,
     },
     composer_state::{
         AttachmentTarget, CompletionKind, CompletionToken, ComposerState, DraftAttachment,
@@ -203,7 +203,7 @@ impl Model {
     pub fn is_fold_open(&self, key: &str, default_open: bool) -> bool {
         let folds = self
             .selection
-            .selected
+            .selected()
             .map_or(Some(&self.timeline.draft_folds), |id| {
                 self.cache().folds.get(&id)
             });
@@ -288,7 +288,7 @@ impl Model {
     /// Cached open-thread record for the currently selected thread.
     #[must_use]
     pub fn open_thread(&self) -> Option<&OpenThread> {
-        let id = self.selection.selected?;
+        let id = self.selection.selected()?;
         self.cache().open_thread(id)
     }
 
@@ -336,11 +336,11 @@ impl Model {
     /// Stable element key of the active timeline scroll viewport.
     #[must_use]
     pub fn timeline_page_key(&self) -> String {
-        match (self.selection.selected, &self.selection.new_thread) {
-            (Some(id), _) if self.detached() => format!("history-{id}"),
-            (Some(id), _) => format!("page-{id}"),
-            (None, Some(draft)) => format!("page-draft-{}", draft.id),
-            (None, None) => "page-none".to_owned(),
+        match &self.selection.target {
+            state::ActiveTarget::Thread(id) if self.detached() => format!("history-{id}"),
+            state::ActiveTarget::Thread(id) => format!("page-{id}"),
+            state::ActiveTarget::Draft(draft) => format!("page-draft-{}", draft.id),
+            state::ActiveTarget::Home => "page-none".to_owned(),
         }
     }
 
@@ -359,10 +359,10 @@ impl Model {
     /// Project path of the active draft or selected thread.
     #[must_use]
     pub fn project_path(&self) -> Option<&str> {
-        if let Some(thread) = &self.selection.new_thread {
+        if let Some(thread) = self.selection.new_thread() {
             return thread.project.as_deref();
         }
-        let id = self.selection.selected?;
+        let id = self.selection.selected()?;
         self.summary(id).map_or_else(
             || self.thread_state().and_then(|s| s.project.as_deref()),
             |summary| summary.project.as_deref(),
@@ -387,8 +387,7 @@ impl Model {
 
     pub fn launch_sending(&self) -> bool {
         self.selection
-            .new_thread
-            .as_ref()
+            .new_thread()
             .is_some_and(|draft| self.submission_pending(AttachmentTarget::Draft(draft.id)))
     }
 
@@ -402,7 +401,7 @@ impl Model {
         if self.launch_sending() {
             return None;
         }
-        self.selection.new_thread.as_mut()
+        self.selection.new_thread_mut()
     }
 
     /// Current composer target accepting attachments, if ready.
@@ -411,11 +410,11 @@ impl Model {
         if !self.connected() {
             return None;
         }
-        if let Some(thread) = &self.selection.new_thread {
+        if let Some(thread) = self.selection.new_thread() {
             return (!self.launch_sending()).then_some(AttachmentTarget::Draft(thread.id));
         }
         self.thread_state()?;
-        let thread = self.selection.selected?;
+        let thread = self.selection.selected()?;
         Some(self.composer.editing_queued.as_ref().map_or(
             AttachmentTarget::Thread(thread),
             |edit| AttachmentTarget::Queued {
@@ -442,21 +441,23 @@ impl Model {
             return false;
         }
         if self.composer.editing_queued.is_some() {
-            return self.connected() && self.selection.selected.is_some();
+            return self.connected() && self.selection.selected().is_some();
         }
         if self.submissions.keys().any(|key| {
             key.environment == self.active_env_key() && self.attachment_target() == Some(key.target)
         }) {
             return false;
         }
-        let ready = if self.selection.new_thread.is_some() || self.selection.selected.is_some() {
+        let ready = if self.selection.new_thread().is_some() || self.selection.selected().is_some()
+        {
             self.can_attach()
         } else {
             self.connected() && self.cache().has_projects()
         };
         ready
-            && self.selection.new_thread.as_ref().is_none_or(|thread| {
-                !thread.loading_choices && thread.active_harness(self.harnesses()).is_some()
+            && self.selection.new_thread().is_none_or(|thread| {
+                self.connection.live.harness_request.is_none()
+                    && thread.active_harness(self.harnesses()).is_some()
             })
     }
 

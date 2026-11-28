@@ -289,8 +289,7 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
             .any(|option| option.id == id && option.value != chosen);
         if changed {
             let ticket = model.ticket();
-            model.composer.model_menu.levels_ticket = Some(ticket);
-            model.composer.model_menu.loading_levels = Some(row.value.clone());
+            model.composer.model_menu.loading_levels = Some((ticket, row.value.clone()));
             fx.push(Effect::Server(ServerEffect::Configure {
                 ticket,
                 thread,
@@ -301,7 +300,7 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
         return true;
     }
     let harnesses = model.harnesses().to_vec();
-    let Some(draft) = model.selection.new_thread.as_mut() else {
+    let Some(draft) = model.selection.new_thread_mut() else {
         return false;
     };
     if draft
@@ -335,8 +334,7 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
     }
     if fetch {
         let ticket = model.ticket();
-        model.composer.model_menu.levels_ticket = Some(ticket);
-        model.composer.model_menu.loading_levels = Some(row.value.clone());
+        model.composer.model_menu.loading_levels = Some((ticket, row.value.clone()));
         fx.push(Effect::Server(ServerEffect::HarnessOptions {
             ticket,
             harness: row.harness.clone(),
@@ -344,7 +342,6 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
         }));
     } else {
         model.composer.model_menu.loading_levels = None;
-        model.composer.model_menu.levels_ticket = None;
     }
     true
 }
@@ -372,9 +369,9 @@ pub(super) fn apply_option(
     value: OptionValue,
     fx: &mut Vec<Effect>,
 ) {
-    if let Some(draft) = model.selection.new_thread.as_mut() {
+    if let Some(draft) = model.selection.new_thread_mut() {
         draft.options.insert(option, value);
-    } else if let Some(thread) = model.selection.selected {
+    } else if let Some(thread) = model.selection.selected() {
         let ticket = model.ticket();
         fx.push(Effect::Server(ServerEffect::Configure {
             ticket,
@@ -401,7 +398,7 @@ fn choose_access(model: &mut Model, index: usize, fx: &mut Vec<Effect>) {
         }
         return;
     }
-    if let Some(draft) = model.selection.new_thread.as_mut() {
+    if let Some(draft) = model.selection.new_thread_mut() {
         draft.access = Some(mode);
     }
 }

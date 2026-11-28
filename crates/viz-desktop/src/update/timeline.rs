@@ -93,12 +93,12 @@ pub enum TimelineMsg {
     /// in-app; web URLs open externally).
     OpenUrl(String),
     /// Open the active workspace file in the OS handler.
-    OpenLocalFile(u64),
+    OpenLocalFile(crate::model::Ticket),
     /// Save the active workspace file from the remote server.
-    DownloadFile(u64),
+    DownloadFile(crate::model::Ticket),
     /// Visible document rows in the active file preview.
     FilePreviewVisible {
-        request: u64,
+        request: crate::model::Ticket,
         rows: std::ops::Range<usize>,
     },
     /// Open a workspace or absolute file in the in-app file/image preview
@@ -145,7 +145,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             anchor,
         } => {
             let opening = !model.is_fold_open(&key, default_open);
-            model.set_fold(model.selection.selected, key.clone(), opening);
+            model.set_fold(model.selection.selected(), key.clone(), opening);
             if opening {
                 let target = key.strip_suffix("-full").unwrap_or(&key);
                 if let Some((entry, full)) = model
@@ -164,7 +164,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             }
         }
         TimelineMsg::ToggleChangedFolders { keys, expand } => {
-            let thread = model.selection.selected;
+            let thread = model.selection.selected();
             for key in keys {
                 model.set_fold(thread, key, expand);
             }
@@ -191,7 +191,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             }
         }
         TimelineMsg::ScrollToEnd => {
-            if let Some(thread) = model.selection.selected
+            if let Some(thread) = model.selection.selected()
                 && model.detached()
             {
                 let open = model.cache_mut().open_thread_mut(thread);
@@ -206,7 +206,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
         TimelineMsg::LoadEarlier | TimelineMsg::LoadLater => {
             if model.history_request().is_none()
                 && model.connected()
-                && let Some(thread) = model.selection.selected
+                && let Some(thread) = model.selection.selected()
             {
                 let anchor = if matches!(msg, TimelineMsg::LoadEarlier) {
                     model
@@ -231,7 +231,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
             }
         }
         TimelineMsg::CopyPrompt { key, entry } => {
-            if let Some(thread) = model.selection.selected.filter(|_| model.connected()) {
+            if let Some(thread) = model.selection.selected().filter(|_| model.connected()) {
                 model
                     .timeline
                     .entry_actions
@@ -244,7 +244,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
         }
         TimelineMsg::ForkBefore { entry, load_prompt } => {
             if model.connected()
-                && let Some(thread) = model.selection.selected
+                && let Some(thread) = model.selection.selected()
             {
                 let trimmed_key = load_prompt
                     .then(|| {
@@ -265,16 +265,17 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                         .insert((thread, entry), EntryAction::EditPrompt);
                     request_entry(model, key, entry, &mut effects);
                 } else {
-                    fork_before(thread, entry, load_prompt, &mut effects);
+                    fork_before(model, thread, entry, load_prompt, &mut effects);
                 }
             }
         }
         TimelineMsg::ForkThrough(entry) => {
             if model.connected()
-                && let Some(thread) = model.selection.selected
+                && let Some(thread) = model.selection.selected()
             {
-                effects.push(Effect::Server(ServerEffect::Fork {
-                    params: ForkThread {
+                fork(
+                    model,
+                    ForkThread {
                         thread,
                         point: ForkPoint::Through { entry },
                         worktree: None,
@@ -282,13 +283,15 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                         title: None,
                         request_id: None,
                     },
-                    load_prompt: false,
-                }));
+                    false,
+                    &mut effects,
+                );
             }
         }
         TimelineMsg::ReplyTo(source) => {
             let quoted = quote_excerpt(&source);
             if !quoted.is_empty() {
+                model.composer.draft_dirty = model.composer.editing_queued.is_none();
                 let draft = &mut model.composer.draft;
                 let prefix = format!("{quoted}\n\n");
                 if draft.text.trim().is_empty() {
@@ -380,7 +383,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
         TimelineMsg::Resume => {
             if model.connected()
                 && !model.busy()
-                && let Some(thread) = model.selection.selected
+                && let Some(thread) = model.selection.selected()
             {
                 effects.push(Effect::Server(ServerEffect::Resume(thread)));
             }
@@ -410,7 +413,7 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
             entry: Some(entry),
         } => {
             model.git.popup = None;
-            if model.selection.selected != Some(thread) {
+            if model.selection.selected() != Some(thread) {
                 select_thread(model, thread, effects);
             }
             model.palette.message_jump = Some((thread, entry));
@@ -446,7 +449,7 @@ fn open_viz_uri(model: &mut Model, uri: VizUri, effects: &mut Vec<Effect>) {
             }
         }
         VizUri::Entry { entry } => {
-            if let Some(thread) = model.selection.selected {
+            if let Some(thread) = model.selection.selected() {
                 model.palette.message_jump = Some((thread, entry));
                 super::palette::continue_message_jump(model, effects);
             } else {
@@ -542,9 +545,7 @@ pub(super) fn apply_thread_forked(
     let Forked { thread, prompt } = forked;
     open_thread(model, thread, effects);
     if load_prompt && let Some(prompt) = prompt {
-        super::selection::show_thread(model, thread, effects);
-        super::composer_actions::load_prompt(model, &prompt, effects);
-        effects.push(focus_draft());
+        model.selection.fork_prompt = Some((thread, prompt));
     }
 }
 
@@ -559,9 +560,9 @@ pub(super) fn apply_entry_loaded(
     let next = model
         .connection
         .live
-        .finish_entry(thread, entry, model.selection.selected);
+        .finish_entry(thread, entry, model.selection.selected());
     let action = model.timeline.entry_actions.remove(&(thread, entry));
-    let oversized = model.selection.selected == Some(thread)
+    let oversized = model.selection.selected() == Some(thread)
         && model.transcript().items.iter().any(|item| {
             item.partial_entry().is_some_and(|(id, size)| {
                 id == entry && size > viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES
@@ -590,7 +591,9 @@ pub(super) fn apply_entry_loaded(
                             prompt.display_text(),
                             effects,
                         ),
-                        Some(EntryAction::EditPrompt) => fork_before(thread, entry, true, effects),
+                        Some(EntryAction::EditPrompt) => {
+                            fork_before(model, thread, entry, true, effects);
+                        }
                         _ => {}
                     }
                 }
@@ -622,10 +625,11 @@ pub(super) fn apply_entry_loaded(
             }
         }
     }
-    if let Some((next_thread, next_key, next_entry)) = next
+    if let Some((next_thread, next_key, next_entry, ticket)) = next
         && model.connected()
     {
         effects.push(Effect::Server(ServerEffect::ReadEntry {
+            ticket,
             thread: next_thread,
             key: next_key,
             entry: next_entry,
@@ -639,14 +643,17 @@ fn copy_feedback(model: &mut Model, key: String, text: String, effects: &mut Vec
 }
 
 fn request_entry(model: &mut Model, key: String, entry: EntryId, effects: &mut Vec<Effect>) {
-    if model.connected()
-        && let Some(thread) = model.selection.selected
-        && model
-            .connection
-            .live
-            .request_entry(thread, key.clone(), entry)
+    let Some(thread) = model.selection.selected().filter(|_| model.connected()) else {
+        return;
+    };
+    let ticket = model.ticket();
+    if model
+        .connection
+        .live
+        .request_entry(thread, key.clone(), entry, ticket)
     {
         effects.push(Effect::Server(ServerEffect::ReadEntry {
+            ticket,
             thread,
             key,
             entry,
@@ -654,9 +661,16 @@ fn request_entry(model: &mut Model, key: String, entry: EntryId, effects: &mut V
     }
 }
 
-fn fork_before(thread: ThreadId, entry: EntryId, load_prompt: bool, effects: &mut Vec<Effect>) {
-    effects.push(Effect::Server(ServerEffect::Fork {
-        params: ForkThread {
+fn fork_before(
+    model: &mut Model,
+    thread: ThreadId,
+    entry: EntryId,
+    load_prompt: bool,
+    effects: &mut Vec<Effect>,
+) {
+    fork(
+        model,
+        ForkThread {
             thread,
             point: ForkPoint::Before { entry },
             worktree: None,
@@ -664,6 +678,22 @@ fn fork_before(thread: ThreadId, entry: EntryId, load_prompt: bool, effects: &mu
             title: None,
             request_id: None,
         },
+        load_prompt,
+        effects,
+    );
+}
+
+pub(super) fn fork(
+    model: &mut Model,
+    params: ForkThread,
+    load_prompt: bool,
+    effects: &mut Vec<Effect>,
+) {
+    let ticket = model.ticket();
+    model.selection.fork_request = Some(ticket);
+    effects.push(Effect::Server(ServerEffect::Fork {
+        ticket,
+        params,
         load_prompt,
     }));
 }
@@ -675,10 +705,10 @@ fn open_entry_preview(
     title: String,
     effects: &mut Vec<Effect>,
 ) {
-    let Some(thread) = model.selection.selected.filter(|_| model.connected()) else {
+    let Some(thread) = model.selection.selected().filter(|_| model.connected()) else {
         return;
     };
-    let request = model.ticket().number();
+    let request = model.ticket();
     model.timeline.file_preview = Some(FilePreview {
         request,
         path: title,
@@ -741,7 +771,7 @@ fn open_file_preview(
     lines: Option<(usize, usize)>,
     effects: &mut Vec<Effect>,
 ) {
-    let request = model.ticket().number();
+    let request = model.ticket();
     effects.push(Effect::ClearPreviewImage);
     let mut preview = FilePreview {
         request,
@@ -766,7 +796,7 @@ fn resolve_preview_file(model: &Model, path: &str) -> Result<(String, PreviewFil
     if !model.connected() {
         return Err("Server is offline.");
     }
-    let (root, base) = if let Some(thread) = model.selection.selected {
+    let (root, base) = if let Some(thread) = model.selection.selected() {
         (
             FileRoot::Thread { thread },
             model.thread_state().map(|state| state.cwd.as_str()),
@@ -798,7 +828,7 @@ fn resolve_preview_file(model: &Model, path: &str) -> Result<(String, PreviewFil
     ))
 }
 
-fn active_preview_file(model: &Model, request: u64) -> Option<&FilePreview> {
+fn active_preview_file(model: &Model, request: crate::model::Ticket) -> Option<&FilePreview> {
     model.timeline.file_preview.as_ref().filter(|preview| {
         model.connected()
             && preview.request == request
@@ -825,7 +855,7 @@ pub(super) fn read_preview_window(preview: &FilePreview, start: usize, effects: 
 
 pub(super) fn file_preview_visible(
     model: &mut Model,
-    request: u64,
+    request: crate::model::Ticket,
     rows: std::ops::Range<usize>,
     effects: &mut Vec<Effect>,
 ) {
@@ -870,7 +900,7 @@ fn open_attachment_preview(
     mime: &str,
     effects: &mut Vec<Effect>,
 ) {
-    let request = model.ticket().number();
+    let request = model.ticket();
     effects.push(Effect::ClearPreviewImage);
     model.timeline.file_preview = Some(crate::model::FilePreview {
         request,
@@ -898,7 +928,7 @@ fn open_attachment_preview(
 
 pub(super) fn apply_loaded_attachment_to_preview(
     model: &mut Model,
-    request: u64,
+    request: crate::model::Ticket,
     mime: String,
     bytes: Vec<u8>,
     effects: &mut Vec<Effect>,

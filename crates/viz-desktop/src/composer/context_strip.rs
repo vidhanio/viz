@@ -34,7 +34,7 @@ pub fn home_strip(s: &Desktop, compact_width: f32, t: &Theme, layer: &mut Vec<El
     }
 
     if let Some(project) = m.project().filter(|project| project.git) {
-        let draft = m.selection.new_thread.as_ref();
+        let draft = m.selection.new_thread();
         left = left
             .child(worktree_mode_selector(s, draft, project, compact, t, layer))
             .child(branch_picker::selector(
@@ -222,7 +222,7 @@ fn worktree_mode_selector(
 ) -> El {
     const TRIGGER: &str = "draft-checkout-trigger";
     let m = &s.model;
-    let sending = draft.is_some_and(|d| d.sending);
+    let sending = m.launch_sending();
     let open = m.composer.open_picker.as_deref() == Some(DRAFT_CHECKOUT) && !sending;
     let checkouts = m.checkouts(&project.path);
     let current = draft.and_then(|d| d.worktree.as_ref());

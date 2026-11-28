@@ -91,7 +91,7 @@ pub fn empty_state(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         Status::Connecting => return ui::empty(None, "Connecting…", "", None, t),
         Status::Connected { .. } => {}
     }
-    if m.selection.selected.is_none() && m.selection.new_thread.is_none() {
+    if m.selection.selected().is_none() && m.selection.new_thread().is_none() {
         let new_thread = rune_kit::Button::new("New thread")
             .variant(ButtonVariant::Submit)
             .control_size(Size::Large.kit())
@@ -123,14 +123,14 @@ pub fn empty_state(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
 
 fn thread_hint(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
-    let Some(thread) = &m.selection.new_thread else {
+    let Some(thread) = m.selection.new_thread() else {
         let title = m
             .project()
             .map_or("New thread", |project| project.name.as_str());
         return ui::empty(None, title, "", None, t);
     };
     let harnesses = m.harnesses();
-    let choose_harness = !thread.sending
+    let choose_harness = !m.launch_sending()
         && thread.harness.is_none()
         && harnesses.len() > 1
         && harnesses.iter().all(|harness| !harness.default);
@@ -152,16 +152,22 @@ fn thread_hint(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
 
 fn draft_project(s: &Desktop, thread: &NewThread, t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
-    let open = m.composer.open_picker.as_deref() == Some(DRAFT_PROJECT) && !thread.sending;
+    let open = m.composer.open_picker.as_deref() == Some(DRAFT_PROJECT) && !m.launch_sending();
     let current = m
         .project()
         .map_or("No project", |project| project.name.as_str());
-    let trigger = draft_project_trigger(current, thread.project.is_some(), open, thread.sending, t)
-        .on_press(|s: &mut Desktop| {
-            s.dispatch_local(Msg::Composer(ComposerMsg::TogglePicker(
-                DRAFT_PROJECT.to_owned(),
-            )));
-        });
+    let trigger = draft_project_trigger(
+        current,
+        thread.project.is_some(),
+        open,
+        m.launch_sending(),
+        t,
+    )
+    .on_press(|s: &mut Desktop| {
+        s.dispatch_local(Msg::Composer(ComposerMsg::TogglePicker(
+            DRAFT_PROJECT.to_owned(),
+        )));
+    });
     let mut menu = Menu::new(format!("{DRAFT_PROJECT}-picker"))
         .placement(Placement::Bottom)
         .min_width(ui::MENU_WIDTH)
@@ -196,7 +202,7 @@ fn draft_project(s: &Desktop, thread: &NewThread, t: &Theme, layer: &mut Vec<El>
         .help("Add project")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Default.kit())
-        .disabled(thread.sending)
+        .disabled(m.launch_sending())
         .on_press_tx(|s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(SidebarMsg::OpenAddProject), tx))
         .build(&t.k)
         .key("draft-add-project");

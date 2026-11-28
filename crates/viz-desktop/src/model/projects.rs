@@ -116,30 +116,49 @@ pub enum ProjectReply {
     Imported(ThreadId),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub enum PagePhase {
+    #[default]
+    Idle,
+    Debouncing(f64),
+    Polling(f64),
+    Request {
+        ticket: super::Ticket,
+        write: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectPage {
     pub view: ProjectView,
     pub query: String,
     pub data: Option<ProjectReply>,
     pub error: Option<String>,
-    pub pending: bool,
-    pub write_pending: bool,
+    pub phase: PagePhase,
     pub show_hidden: bool,
-    pub request: Option<super::Ticket>,
     pub active: Option<usize>,
 }
 
 impl ProjectPage {
+    pub const fn pending(&self) -> bool {
+        matches!(
+            self.phase,
+            PagePhase::Debouncing(_) | PagePhase::Request { .. }
+        )
+    }
+
+    pub const fn write_pending(&self) -> bool {
+        matches!(self.phase, PagePhase::Request { write: true, .. })
+    }
+
     pub const fn new(view: ProjectView, query: String) -> Self {
         Self {
             view,
             query,
             data: None,
             error: None,
-            pending: false,
-            write_pending: false,
+            phase: PagePhase::Idle,
             show_hidden: false,
-            request: None,
             active: None,
         }
     }
@@ -151,7 +170,6 @@ pub struct ProjectPages {
     pub revision: u64,
     pub request: Option<super::Ticket>,
     pub backwards: bool,
-    pub due: Option<f64>,
     pub clock: f64,
 }
 

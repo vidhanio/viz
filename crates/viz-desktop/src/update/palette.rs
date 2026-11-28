@@ -150,7 +150,6 @@ fn dismiss(model: &mut Model, effects: &mut Vec<Effect>) {
 pub(super) fn close(model: &mut Model, effects: &mut Vec<Effect>) {
     model.palette.open = false;
     model.palette.pages.stack.clear();
-    model.palette.pages.due = None;
     model.palette.pages.request = None;
     model.palette.query.clear();
     model.palette.filter.clear();
@@ -182,8 +181,7 @@ fn poll(model: &mut Model, clock: f64, effects: &mut Vec<Effect>) {
         PaletteSearch::Debouncing(due) if clock >= due => {
             let request = model.ticket();
             let query = model.palette.query.trim().to_owned();
-            model.palette.search_ticket = Some(request);
-            model.palette.search = PaletteSearch::Pending;
+            model.palette.search = PaletteSearch::Pending(request);
             effects.push(Effect::Server(ServerEffect::SearchThreads {
                 request,
                 query,
@@ -260,7 +258,7 @@ fn choose(model: &mut Model, choice: PaletteChoice, effects: &mut Vec<Effect>) {
         }
         PaletteChoice::Message { thread, entry } => {
             close(model, effects);
-            if model.selection.selected != Some(thread) {
+            if model.selection.selected() != Some(thread) {
                 select_thread(model, thread, effects);
             }
             model.palette.message_jump = Some((thread, entry));
@@ -282,7 +280,7 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
     close(model, effects);
     let thread = model
         .selection
-        .selected
+        .selected()
         .and_then(|id| model.summary(id))
         .map(|thread| (thread.id, thread.lifecycle.archived));
     match command {
@@ -325,13 +323,13 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
         }
         PaletteCommand::Delete => {
             if let Some((id, _)) = thread {
-                open_edit(model, SidebarEdit::DeleteThread(id), String::new(), effects);
+                open_edit(model, SidebarEdit::DeleteThread(id));
             }
         }
         PaletteCommand::Stop => {
             if model.connected()
                 && model.busy()
-                && let Some(id) = model.selection.selected
+                && let Some(id) = model.selection.selected()
             {
                 effects.push(Effect::Server(ServerEffect::Abort(id)));
             }
@@ -357,7 +355,7 @@ pub(super) fn continue_message_jump(model: &mut Model, effects: &mut Vec<Effect>
     let Some((thread, entry)) = model.palette.message_jump else {
         return;
     };
-    if model.selection.selected != Some(thread) {
+    if model.selection.selected() != Some(thread) {
         if model
             .selection
             .watch

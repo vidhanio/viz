@@ -70,8 +70,6 @@ pub fn new_thread_from(id: DraftId, launch: DraftLaunch) -> NewThread {
         harness: launch.placement.harness,
         options: launch.options,
         access: launch.access,
-        sending: false,
-        loading_choices: false,
     }
 }
 
@@ -89,18 +87,18 @@ impl Model {
     /// Where the editor content is persisted.
     #[must_use]
     pub fn open_draft_target(&self) -> Option<(DraftId, DraftTarget)> {
-        if let Some(thread) = &self.selection.new_thread {
+        if let Some(thread) = self.selection.new_thread() {
             return Some((thread.id, DraftTarget::Launch(Box::new(launch_of(thread)))));
         }
-        let thread = self.selection.selected?;
+        let thread = self.selection.selected()?;
         Some((thread_draft(thread), DraftTarget::Thread { thread }))
     }
 
     /// Whether `id` is the draft open in the composer.
     #[must_use]
     pub fn is_open_draft(&self, id: DraftId) -> bool {
-        self.selection.new_thread.as_ref().map_or_else(
-            || self.selection.selected.map(thread_draft),
+        self.selection.new_thread().map_or_else(
+            || self.selection.selected().map(thread_draft),
             |thread| Some(thread.id),
         ) == Some(id)
     }
@@ -178,7 +176,9 @@ impl Model {
                 {
                     self.composer.draft = codec::decode(&draft.prompt);
                     if let DraftTarget::Launch(launch) = draft.target {
-                        self.selection.new_thread = Some(new_thread_from(draft.id, *launch));
+                        self.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(
+                            new_thread_from(draft.id, *launch),
+                        ));
                     }
                     restored = true;
                 }

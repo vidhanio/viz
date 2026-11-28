@@ -23,8 +23,7 @@ use crate::{
 pub(super) fn new_agent(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     let draft = NewThread::new(s.model.project());
-    s.model.selection.selected = None;
-    s.model.selection.new_thread = Some(draft);
+    s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
     s.model.cache_mut().harnesses = vec![
         Harness {
             icon: "omp".into(),
@@ -182,7 +181,7 @@ pub(super) fn onboarding(s: &mut Desktop) {
     cache.clear_projects();
     cache.clear_threads();
     cache.clear_open_thread();
-    s.model.selection.selected = None;
+    s.model.selection.target = crate::model::state::ActiveTarget::Home;
     s.sync_widgets_from_model();
 }
 
@@ -210,7 +209,7 @@ pub(super) fn draft_project(s: &mut Desktop) {
 pub(super) fn draft_worktree(s: &mut Desktop) {
     new_agent(s);
     seed_checkouts(&mut s.model);
-    if let Some(draft) = &mut s.model.selection.new_thread {
+    if let Some(draft) = s.model.selection.new_thread_mut() {
         draft.worktree = Some(WorktreeTarget::New {
             base: None,
             branch: None,

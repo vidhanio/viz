@@ -36,7 +36,7 @@ pub(super) fn triage(s: &mut Desktop) {
         base: Some("main".into()),
         branch: Some("viz/sidebar-polish".into()),
     });
-    s.model.selection.new_thread = Some(draft);
+    s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
     s.model.composer.draft.text = "Polish sidebar triage hover transitions".into();
     s.model.sidebar.collapsed_shelves.remove(SHELF_SNOOZED);
     s.model.sidebar.collapsed_shelves.remove(SHELF_SETTLED);

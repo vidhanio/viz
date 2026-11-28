@@ -153,8 +153,14 @@ pub enum ServerMsg {
         /// Fresh config options or error string.
         result: Result<Vec<ConfigOption>, String>,
     },
-    DraftsWritten {
-        written: Vec<(viz_client::protocol::DraftId, crate::model::Ticket)>,
+    DraftWriteFailed {
+        id: viz_client::protocol::DraftId,
+        ticket: crate::model::Ticket,
+        detail: String,
+    },
+    DraftWritten {
+        id: viz_client::protocol::DraftId,
+        ticket: crate::model::Ticket,
         rev: u64,
     },
     SubmissionFinished {
@@ -207,6 +213,7 @@ pub enum ServerMsg {
     },
     /// Optimistic mutation succeeded on the server.
     MutationOk {
+        rev: u64,
         /// Optimistic mutation id.
         op_id: crate::model::Ticket,
     },
@@ -228,13 +235,14 @@ pub enum ServerMsg {
     },
     /// `thread.fork` created a branched thread.
     ThreadForked {
-        /// Newly forked thread and optional excluded prompt.
-        forked: Box<Forked>,
+        ticket: crate::model::Ticket,
+        result: Result<Box<Forked>, String>,
         /// Load the excluded prompt into the composer for editing.
         load_prompt: bool,
     },
     /// Content-plane full entry download finished for a trimmed item.
     EntryLoaded {
+        ticket: crate::model::Ticket,
         /// Thread id.
         thread: ThreadId,
         /// Stable item key.
@@ -248,7 +256,7 @@ pub enum ServerMsg {
     /// file preview modal.
     FilePreviewLoaded {
         /// Monotonic preview request serial.
-        request: u64,
+        request: crate::model::Ticket,
         /// Loaded file metadata/body plus optional preview image bytes, or an
         /// error string.
         result: Result<(FileContent, Option<Vec<u8>>), String>,

@@ -30,7 +30,7 @@ pub(super) fn selector(
 ) -> El {
     const TRIGGER: &str = "draft-branch-trigger";
     let m = &s.model;
-    let sending = draft.is_some_and(|d| d.sending);
+    let sending = m.launch_sending();
     let open = m.composer.open_picker.as_deref() == Some(DRAFT_BRANCH_PICKER) && !sending;
     let checkouts = m.checkouts(&project.path);
     let is_new_worktree =

@@ -14,27 +14,43 @@ use super::server::Session;
 use crate::update::ServerMsg;
 
 impl Session<'_> {
-    pub(super) fn fork_thread(&mut self, params: ForkThread, load_prompt: bool) {
+    pub(super) fn fork_thread(
+        &mut self,
+        ticket: crate::model::Ticket,
+        params: ForkThread,
+        load_prompt: bool,
+    ) {
         let client = self.client.clone();
         self.spawn_outcome(async move {
-            match client.request(&params).await {
-                Ok(forked) => (
-                    Some(ServerMsg::ThreadForked {
-                        forked: Box::new(forked),
-                        load_prompt,
-                    }),
-                    Ok(()),
-                ),
-                Err(error) => (None, Err(error)),
-            }
+            let result = client.request(&params).await;
+            let closed = matches!(result, Err(viz_client::Error::Closed));
+            (
+                Some(ServerMsg::ThreadForked {
+                    ticket,
+                    result: result.map(Box::new).map_err(|error| error.to_string()),
+                    load_prompt,
+                }),
+                if closed {
+                    Err(viz_client::Error::Closed)
+                } else {
+                    Ok(())
+                },
+            )
         });
     }
 
-    pub(super) fn read_entry(&mut self, thread: ThreadId, key: String, entry: EntryId) {
+    pub(super) fn read_entry(
+        &mut self,
+        ticket: crate::model::Ticket,
+        thread: ThreadId,
+        key: String,
+        entry: EntryId,
+    ) {
         let content: ContentClient = self.content.clone();
         self.spawn_msg(async move {
             let result = fetch_entry(&content, thread, entry).await;
             ServerMsg::EntryLoaded {
+                ticket,
                 thread,
                 key,
                 entry,
@@ -45,7 +61,7 @@ impl Session<'_> {
 
     pub(super) fn read_file_preview(
         &mut self,
-        request: u64,
+        request: crate::model::Ticket,
         root: FileRoot,
         path: String,
         window: LineWindow,

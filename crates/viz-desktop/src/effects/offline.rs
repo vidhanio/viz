@@ -110,14 +110,18 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
             anchor,
             page: None,
         })),
-        ServerEffect::ReadEntry { thread, key, entry } => {
-            Offline::Dispatch(Msg::Server(ServerMsg::EntryLoaded {
-                thread,
-                key,
-                entry,
-                result: Err("Server disconnected".into()),
-            }))
-        }
+        ServerEffect::ReadEntry {
+            ticket,
+            thread,
+            key,
+            entry,
+        } => Offline::Dispatch(Msg::Server(ServerMsg::EntryLoaded {
+            ticket,
+            thread,
+            key,
+            entry,
+            result: Err("Server disconnected".into()),
+        })),
         ServerEffect::ReadFile { request, .. } => {
             Offline::Dispatch(Msg::Server(ServerMsg::FilePreviewLoaded {
                 request,
@@ -174,10 +178,32 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
         ServerEffect::SearchFiles { .. }
         | ServerEffect::LoadCheckouts { .. }
         | ServerEffect::HarnessOptions { .. }
-        | ServerEffect::Git { .. }
         | ServerEffect::WriteDraft { .. } => Offline::Ignore,
-        ServerEffect::SendInput(_)
-        | ServerEffect::CancelTask(_)
+        ServerEffect::Git {
+            thread,
+            serial,
+            request,
+        } => {
+            if matches!(request, super::git::Request::Watch(_)) {
+                Offline::Ignore
+            } else {
+                Offline::Dispatch(Msg::Server(ServerMsg::Git(crate::update::GitMsg::Reply {
+                    thread,
+                    serial,
+                    result: Err("Server disconnected".into()),
+                })))
+            }
+        }
+        ServerEffect::Fork {
+            ticket,
+            load_prompt,
+            ..
+        } => Offline::Dispatch(Msg::Server(ServerMsg::ThreadForked {
+            ticket,
+            load_prompt,
+            result: Err("Server disconnected".into()),
+        })),
+        ServerEffect::CancelTask(_)
         | ServerEffect::Access { .. }
         | ServerEffect::Retitle(_)
         | ServerEffect::Delete { .. }
@@ -188,7 +214,6 @@ pub(super) fn derive(command: ServerEffect, active_env: &str) -> Offline {
         | ServerEffect::Project { op_id: None, .. }
         | ServerEffect::SteerQueued { .. }
         | ServerEffect::RemoveQueued { .. }
-        | ServerEffect::Fork { .. }
         | ServerEffect::OpenLocalFile { .. }
         | ServerEffect::DownloadFile { .. } => Offline::Toast,
     }

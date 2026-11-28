@@ -228,7 +228,7 @@ async fn watch_workspace(
     server: &Server,
     stream: StreamId,
 ) -> Result<Snapshot<WorkspaceSnapshot>, Error> {
-    loop {
+    for _ in 0..16 {
         let seq = server.workspace.revision();
         let (projects, drafts, threads, tasks) = tokio::try_join!(
             server.workspace.list_projects(),
@@ -248,7 +248,11 @@ async fn watch_workspace(
                 },
             });
         }
+        tokio::task::yield_now().await;
     }
+    Err(Error::unavailable(
+        "workspace changed while taking a snapshot",
+    ))
 }
 
 async fn send_note(outgoing: &mpsc::Sender<Message>, value: Notification) -> Result<()> {
@@ -836,7 +840,18 @@ async fn client_call(
     raw: &str,
     outgoing: &mpsc::Sender<Message>,
 ) -> Result<()> {
-    let result = server.call(ctx, method, raw).await;
+    let call = server.call(ctx, method, raw);
+    let result = if viz_protocol::publishes_revision(method) {
+        let (result, rev) = crate::workspace::capture_revision(call).await;
+        result.and_then(|value| {
+            let rev = rev.ok_or_else(|| {
+                Error::corrupt("mutation completed without publishing a revision")
+            })?;
+            crate::wire::encode(viz_protocol::Revisioned { rev, value })
+        })
+    } else {
+        call.await
+    };
     outgoing
         .send(json_message(&Response::new(id, result))?)
         .await?;

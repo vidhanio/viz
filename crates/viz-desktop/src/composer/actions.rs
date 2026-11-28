@@ -27,7 +27,7 @@ pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
         .center_y()
         .instant_changes();
 
-    let sending_draft = m.selection.new_thread.as_ref().is_some_and(|d| d.sending);
+    let sending_draft = m.launch_sending();
     let reading_attachments = m
         .attachment_target()
         .is_some_and(|target| m.connection.live.attachment_reads.contains(&target));

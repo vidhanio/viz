@@ -17,7 +17,7 @@ mod ticket;
 pub use async_slot::AsyncSlot;
 pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
 pub use draft::{DraftWrite, thread_draft};
-pub use overlay::Overlay;
+pub use overlay::{Overlay, PendingEdit};
 pub use query::{Queries, Query, QueryResult};
 pub use scope::{SessionId, ThreadWatch, WatchPhase};
 pub use submission::{AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint};
@@ -224,7 +224,9 @@ impl Core {
             }
             Event::WatchThread(thread) => {
                 let cursor = self.cursor();
-                self.previous_thread = self.thread.filter(|(previous, _)| *previous != thread);
+                if let Some(active) = self.thread.filter(|(_, cursor)| cursor.seq.is_some()) {
+                    self.previous_thread = Some(active);
+                }
                 self.thread = Some((thread, cursor));
                 return Command::WatchThread(Watch {
                     thread,

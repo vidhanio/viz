@@ -252,7 +252,6 @@ pub struct ComposerState {
     /// Whether queued messages past the first 3 are expanded.
     pub queued_expanded: bool,
     /// Optional compact-before-send toggle when context usage is high.
-    pub compact_before_send: bool,
     /// Clock deadline (`s`) until which Stop click guard suppresses accidental
     /// double-presses.
     pub stop_guard_until: Option<f64>,
@@ -321,7 +320,7 @@ pub enum PaletteSearch {
     /// Waiting for debounce deadline before querying the server.
     Debouncing(f64),
     /// Request in flight.
-    Pending,
+    Pending(super::Ticket),
     /// Completed with hits or an error message.
     Complete(Result<Vec<SearchHit>, String>),
 }
@@ -341,14 +340,12 @@ pub struct PaletteState {
     pub active: Option<PaletteChoice>,
     /// Server transcript search phase.
     pub search: PaletteSearch,
-    pub search_ticket: Option<super::Ticket>,
 }
 
 impl PaletteState {
     /// Invalidates any pending transcript search.
     pub fn invalidate(&mut self) {
         self.search = PaletteSearch::Idle;
-        self.search_ticket = None;
     }
 
     /// Completed transcript search hits, or empty while pending/errored.

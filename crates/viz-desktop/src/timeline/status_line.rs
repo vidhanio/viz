@@ -19,7 +19,7 @@ use crate::{
 /// Fast pure check matching [`timeline_status`] without building any elements.
 #[must_use]
 pub fn has_timeline_status(m: &crate::model::Model) -> bool {
-    let Some(selected) = m.selection.selected else {
+    let Some(selected) = m.selection.selected() else {
         return false;
     };
     if !matches!(m.connection.status, Status::Connected { .. }) {
@@ -52,7 +52,7 @@ pub fn has_timeline_status(m: &crate::model::Model) -> bool {
 /// selected thread, or `None` when nothing needs attention or lifecycle chrome.
 pub fn timeline_status(s: &Desktop, t: &Theme) -> Option<El> {
     let m = &s.model;
-    let selected = m.selection.selected?;
+    let selected = m.selection.selected()?;
     let mut lines = Vec::new();
 
     if let Some(line) = attention_line(s, selected, t) {

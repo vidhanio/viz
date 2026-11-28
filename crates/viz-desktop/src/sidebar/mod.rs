@@ -83,7 +83,7 @@ pub fn new_thread_button(s: &Desktop, size: Size, t: &Theme) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(size.kit())
         .shortcut(Chord::NewThread.label())
-        .disabled(!m.connected() || m.selection.new_thread.is_some())
+        .disabled(!m.connected() || m.selection.new_thread().is_some())
         .on_press_tx(|s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(SidebarMsg::NewThread), tx))
         .build(&t.k)
         .key("new-thread")

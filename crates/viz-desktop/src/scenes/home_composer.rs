@@ -95,8 +95,8 @@ fn seed_home_harnesses(s: &mut Desktop) {
 pub(super) fn home_no_project(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     seed_home_harnesses(s);
-    s.model.selection.selected = None;
-    s.model.selection.new_thread = Some(NewThread::new(None));
+    s.model.selection.target =
+        crate::model::state::ActiveTarget::Draft(Box::new(NewThread::new(None)));
     s.model.composer.draft_focused = false;
     s.sync_widgets_from_model();
 }
@@ -145,8 +145,7 @@ pub(super) fn home_project(s: &mut Desktop) {
         base: Some("main".into()),
         branch: None,
     });
-    s.model.selection.selected = None;
-    s.model.selection.new_thread = Some(draft);
+    s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
     s.model.composer.draft_focused = true;
     s.sync_widgets_from_model();
 }
@@ -159,8 +158,7 @@ pub(super) fn home_empty(s: &mut Desktop) {
     cache.clear_projects();
     cache.clear_threads();
     cache.clear_open_thread();
-    s.model.selection.selected = None;
-    s.model.selection.new_thread = None;
+    s.model.selection.target = crate::model::state::ActiveTarget::Home;
     s.sync_widgets_from_model();
 }
 

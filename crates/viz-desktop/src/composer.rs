@@ -27,7 +27,7 @@ use crate::{
 /// when an active thread is selected.
 pub fn composer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
-    m.selection.selected?;
+    m.selection.selected()?;
     let mut column = col().w_full();
     if let Some(queued) = queued::stack(s, t) {
         column = column.child(queued);

@@ -28,11 +28,19 @@ const BASES: usize = 12;
 pub fn draft(s: &Desktop, thread: &NewThread, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
     let project = m.project().filter(|project| project.git)?;
-    let open = m.composer.open_picker.as_deref() == Some(DRAFT_CHECKOUT) && !thread.sending;
+    let open = m.composer.open_picker.as_deref() == Some(DRAFT_CHECKOUT) && !m.launch_sending();
     let checkouts = m.checkouts(&project.path);
     let (label, glyph) = draft_label(thread, checkouts);
-    let trigger = trigger(DRAFT_CHECKOUT, &label, glyph, open, thread.sending, true, t)
-        .on_press_tx(toggle(DRAFT_CHECKOUT, &project.path));
+    let trigger = trigger(
+        DRAFT_CHECKOUT,
+        &label,
+        glyph,
+        open,
+        m.launch_sending(),
+        true,
+        t,
+    )
+    .on_press_tx(toggle(DRAFT_CHECKOUT, &project.path));
     let mut menu = Menu::new(format!("{DRAFT_CHECKOUT}-picker"))
         .placement(Placement::Bottom)
         .min_width(ui::MENU_WIDTH)
@@ -138,7 +146,7 @@ fn draft_label(thread: &NewThread, checkouts: Option<&Checkouts>) -> (String, &'
 /// moves the thread between the project checkout and worktrees.
 pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
-    let id = m.selection.selected?;
+    let id = m.selection.selected()?;
     let thread = m.summary(id)?;
     let project = thread
         .project

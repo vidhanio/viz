@@ -404,7 +404,7 @@ pub fn matching_threads_and_tasks(model: &Model, query: &str) -> Vec<ThreadMenti
         if thread.lifecycle.archived {
             continue;
         }
-        if ranker.is_empty() && Some(thread.id) == model.selection.selected {
+        if ranker.is_empty() && Some(thread.id) == model.selection.selected() {
             continue;
         }
         let title = thread_title(thread);

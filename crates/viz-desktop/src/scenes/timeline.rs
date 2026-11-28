@@ -69,7 +69,7 @@ pub(super) fn entry_output(s: &mut Desktop) {
         );
     }
     s.model.timeline.file_preview = Some(crate::model::FilePreview {
-        request: 1,
+        request: crate::model::Ticket::default(),
         path: "Command output".into(),
         lines: None,
         source: None,
@@ -96,7 +96,7 @@ pub fn build_prompt(prompt: &Prompt) -> Vec<ContentBlock> {
 ";
     let window = sample.repeat(10);
     s.model.timeline.file_preview = Some(crate::model::FilePreview {
-        request: 1,
+        request: crate::model::Ticket::default(),
         path: "/work/workbench/crates/viz-acp/src/prompt.rs".into(),
         lines: Some((6, 13)),
         source: Some(crate::model::PreviewFile {

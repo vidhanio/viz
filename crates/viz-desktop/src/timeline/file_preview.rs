@@ -146,7 +146,7 @@ pub fn modal(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
         .overlay
         .elevate(
             col()
-                .key(format!("file-preview-sheet-{}", preview.request))
+                .key(format!("file-preview-sheet-{}", preview.request.number()))
                 .role("dialog")
                 .label(format!("Preview {}", preview.path))
                 .w(card_w)
@@ -172,7 +172,7 @@ pub fn modal(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
     layer.push(centered);
 }
 
-fn entry_body(request: u64, count: usize, max_h: f32, t: &'static Theme) -> El {
+fn entry_body(request: crate::model::Ticket, count: usize, max_h: f32, t: &'static Theme) -> El {
     let body = motion::fold_container(col().key("entry-output-rows").w_full().padding(S12))
         .virtual_rows(
             count,
@@ -204,7 +204,7 @@ fn entry_body(request: u64, count: usize, max_h: f32, t: &'static Theme) -> El {
         )
         .virtual_rows_version(request);
     col()
-        .key(format!("entry-output-{request}"))
+        .key(format!("entry-output-{}", request.number()))
         .w_full()
         .max_h(max_h)
         .min_h(0.0)
@@ -248,7 +248,7 @@ fn mount_image_lightbox(
                     .map_or([320.0, 240.0], |[w, h]| [w as f32, h as f32]);
                 (
                     dims,
-                    el().key(format!("file-preview-img-{}", preview.request))
+                    el().key(format!("file-preview-img-{}", preview.request.number()))
                         .pixels(image.pixels()),
                 )
             },
@@ -287,7 +287,7 @@ fn mount_image_lightbox(
 fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
     let rel = relative_path(&s.model, &preview.path);
     let (dir, name) = split_path(rel);
-    let copy_key = format!("preview-copy-{}", preview.request);
+    let copy_key = format!("preview-copy-{}", preview.request.number());
     let copied = s.model.timeline.copied_key.as_deref() == Some(copy_key.as_str());
     let copy_path = preview.path.clone();
     let request = preview.request;
@@ -498,7 +498,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
 
 fn code_line(
     s: &Desktop,
-    request: u64,
+    request: crate::model::Ticket,
     index: usize,
     range: Option<(usize, usize)>,
     gutter: f32,

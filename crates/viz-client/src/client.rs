@@ -130,6 +130,22 @@ impl Client {
     ///
     /// Returns a transport, encoding, decoding, or server error.
     pub async fn request<M: Method>(&self, params: &M) -> Result<M::Response> {
+        self.request_wire(params).await.map(M::response_value)
+    }
+
+    /// Calls a workspace mutation and returns its value and revision.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::request`].
+    pub async fn request_revisioned<M, T>(&self, params: &M) -> Result<viz_protocol::Revisioned<T>>
+    where
+        M: Method<WireResponse = viz_protocol::Revisioned<T>>,
+    {
+        self.request_wire(params).await
+    }
+
+    async fn request_wire<M: Method>(&self, params: &M) -> Result<M::WireResponse> {
         let method = M::NAME;
         let id = self.transport.next_id();
         let reply = self

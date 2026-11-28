@@ -1,7 +1,7 @@
 //! Imperative shell wrapper around [`Model`]: owns Rune widget state, exposes
 //! effect sinks, and funnels every UI event through [`Desktop::dispatch`].
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use rune::{ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
@@ -56,8 +56,6 @@ pub struct ShellWidgets {
     pub project_filter_query: TextEdit,
     /// Sidebar inline thread title rename input.
     pub inline_rename: TextEdit,
-    /// Sidebar rename dialog input.
-    pub sidebar_dialog: TextEdit,
     /// Command palette query input.
     pub palette_query: TextEdit,
     /// Model picker search input.
@@ -113,7 +111,6 @@ impl Default for ShellWidgets {
             draft,
             project_filter_query: TextEdit::new(""),
             inline_rename: TextEdit::new(""),
-            sidebar_dialog: TextEdit::new(""),
             palette_query: TextEdit::new(""),
             model_query: TextEdit::new(""),
             home_project_query: TextEdit::new(""),
@@ -190,11 +187,11 @@ impl Desktop {
         self.dispatch_inner(msg, None);
     }
 
-    fn dispatch_inner(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
-        let before_selected = self.model.selection.selected;
+    pub(crate) fn dispatch_inner(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
+        let before_selected = self.model.selection.selected();
         let effects = self.reduce(msg);
-        if self.model.selection.selected != before_selected
-            && let Some(id) = self.model.selection.selected
+        if self.model.selection.selected() != before_selected
+            && let Some(id) = self.model.selection.selected()
         {
             effects::platform::clear_thread_notification(id);
         }
@@ -214,7 +211,7 @@ impl Desktop {
 
     /// Window focus hook called by Rune's window lifecycle.
     pub fn set_focus(&mut self, focused: bool, tx: &mut Tx) {
-        if focused && let Some(id) = self.model.selection.selected {
+        if focused && let Some(id) = self.model.selection.selected() {
             effects::platform::clear_thread_notification(id);
         }
         self.dispatch(Msg::Shell(ShellMsg::WindowFocus(focused)), tx);
@@ -262,7 +259,6 @@ impl Desktop {
         } else {
             self.widgets.inline_rename = TextEdit::new("");
         }
-        self.widgets.sidebar_dialog = TextEdit::new(&self.model.sidebar.edit_value);
 
         let query = self
             .model
@@ -297,10 +293,9 @@ impl Desktop {
     /// overlay.
     pub(crate) fn decode_preview_image(&mut self, media_type: &str, bytes: Vec<u8>) {
         self.widgets.image_zoom.reset();
-        let cache = self
-            .widgets
-            .images
-            .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
+        let Some(cache) = &mut self.widgets.images else {
+            return;
+        };
         let image = cache.load_mime(bytes, media_type, 2048.0, 2.0);
         self.widgets.preview_image = Some(image);
     }
@@ -311,7 +306,7 @@ impl Desktop {
         let env = self.model.active_env_key().to_owned();
         self.widgets
             .open_thread_media
-            .sync(&env, self.model.selection.selected);
+            .sync(&env, self.model.selection.selected());
     }
 
     /// Returns the decoded image for a stored thread attachment in the active
@@ -339,17 +334,16 @@ impl Desktop {
         bytes: Vec<u8>,
     ) {
         if self.model.active_env_key() != environment
-            || self.model.selection.selected != Some(thread)
+            || self.model.selection.selected() != Some(thread)
         {
             return;
         }
         self.widgets
             .open_thread_media
             .sync(environment, Some(thread));
-        let cache = self
-            .widgets
-            .images
-            .get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
+        let Some(cache) = &mut self.widgets.images else {
+            return;
+        };
         let image = cache.load_mime(bytes, media_type, 1024.0, 2.0);
         self.widgets.open_thread_media.images.insert(id, image);
     }

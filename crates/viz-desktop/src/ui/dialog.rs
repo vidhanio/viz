@@ -1,7 +1,7 @@
 //! Dialog body layout on top of `rune_kit::Dialog`, confirmation forms, and
 //! the frameless command-palette sheet (the kit dialog always draws a header).
 
-use rune::{El, TextEdit, Tx, col, el, row, text};
+use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::{
@@ -118,13 +118,12 @@ pub fn dialog_cancel<S: 'static>(close: impl Fn(&mut S) + 'static, t: &Theme) ->
         .build(&t.k)
 }
 
-/// A one-field (or no-field) confirmation dialog.
+/// A confirmation dialog for a sidebar action.
 pub struct DialogForm<'a> {
     pub title: &'a str,
     /// What the action is about, as [`dialog_subject`].
     pub subject: Option<&'a str>,
     pub detail: Option<&'a str>,
-    pub field: Option<(&'a TextEdit, &'a str)>,
     pub action: &'a str,
     pub variant: ButtonVariant,
 }
@@ -133,31 +132,16 @@ impl DialogForm<'_> {
     /// Builds and mounts the confirmation form into `layer`.
     pub fn build<S: 'static>(
         self,
-        edit: impl Fn(&mut S) -> &mut TextEdit + 'static,
         close: impl Fn(&mut S) + Clone + 'static,
         submit: impl Fn(&mut S, &mut Tx) + Clone + 'static,
         t: &Theme,
         layer: &mut Vec<El>,
     ) {
-        let input = self.field.map(|(value, placeholder)| {
-            rune_kit::TextInput::new(value)
-                .label(placeholder)
-                .placeholder(placeholder)
-                .width(None)
-                .on_edit(edit)
-                .on_submit(submit.clone())
-                .build(&t.k)
-                .key("edit-value")
-        });
-        let disabled = self
-            .field
-            .is_some_and(|(value, _)| value.text.trim().is_empty());
         let actions = dialog_actions([
             dialog_cancel(close.clone(), t),
             Button::new(self.action)
                 .variant(self.variant)
                 .control_size(Size::Default.kit())
-                .disabled(disabled)
                 .on_press_tx(submit)
                 .build(&t.k),
         ]);
@@ -172,7 +156,7 @@ impl DialogForm<'_> {
             dialog = dialog.child(dialog_subject(subject, t));
         }
         dialog
-            .child(dialog_body(input, actions))
+            .child(dialog_body(None, actions))
             .build(&t.overlay, layer);
     }
 }

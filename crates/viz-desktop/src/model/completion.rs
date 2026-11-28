@@ -282,8 +282,7 @@ pub fn available_commands(model: &Model) -> &[SlashCommand] {
     }
     model
         .selection
-        .new_thread
-        .as_ref()
+        .new_thread()
         .and_then(|draft| draft.active_harness(model.harnesses()))
         .or_else(|| model.harnesses().iter().find(|h| h.default))
         .or_else(|| model.harnesses().first())

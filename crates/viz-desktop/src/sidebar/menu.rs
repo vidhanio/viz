@@ -130,7 +130,7 @@ pub(super) fn thread_context_menu(
                 branch: new_branch.clone(),
             })
             .icon(&ui::COMPOSE)
-            .disabled(m.selection.new_thread.is_some()),
+            .disabled(m.selection.new_thread().is_some()),
         ),
         MenuEntry::item(if settled {
             triage("Reopen thread", id, TriageAction::Reopen, None, now).icon(&ui::ROTATE_CCW)
@@ -247,9 +247,8 @@ pub(super) fn thread_context_menu(
     ]);
     if thread.worktree.is_some() {
         entries.push(MenuEntry::item(
-            action("Delete with worktree", move || SidebarMsg::OpenEdit {
-                edit: SidebarEdit::DeleteWithWorktree(id),
-                initial_value: String::new(),
+            action("Delete with worktree", move || {
+                SidebarMsg::OpenEdit(SidebarEdit::DeleteWithWorktree(id))
             })
             .icon(&ui::TRASH)
             .danger(true),

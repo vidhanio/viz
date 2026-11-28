@@ -108,8 +108,7 @@ pub struct ModelMenuState {
     /// Folded groups the user expanded, keyed `harness/group`.
     pub expanded: BTreeSet<String>,
     /// Model value whose thinking levels are being fetched.
-    pub loading_levels: Option<String>,
-    pub levels_ticket: Option<super::Ticket>,
+    pub loading_levels: Option<(super::Ticket, String)>,
     /// Whether the footer's access-mode popover is open.
     pub access_open: bool,
     /// Access mode hovered or focused in the access popover.
@@ -160,7 +159,7 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
     if !model.connected() {
         return None;
     }
-    if let Some(draft) = &model.selection.new_thread {
+    if let Some(draft) = model.selection.new_thread() {
         let entry = draft
             .active_harness(model.harnesses())
             .filter(|_| !model.launch_sending())?;
@@ -172,7 +171,7 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
             locked: false,
         });
     }
-    let thread = model.selection.selected?;
+    let thread = model.selection.selected()?;
     let state = model.thread_state()?;
     Some(PickerScope {
         target: OptionTarget::Thread(thread),

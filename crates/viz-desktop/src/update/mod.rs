@@ -159,10 +159,6 @@ pub fn update(
         Msg::Palette(msg) => palette::update(model, msg),
         Msg::Shell(msg) => shell::update(model, msg),
     };
-    let sending = model.launch_sending();
-    if let Some(draft) = model.selection.new_thread.as_mut() {
-        draft.sending = sending;
-    }
     composer_actions::reconcile_completion_scope(model);
     git::reconcile(model, &mut effects);
     requests::reconcile(model);

@@ -145,15 +145,8 @@ pub enum SidebarMsg {
     CommitInlineRename,
     /// Cancel the active inline title edit.
     CancelInlineRename,
-    /// Open a modal rename or delete confirmation dialog.
-    OpenEdit {
-        /// Dialog variant.
-        edit: SidebarEdit,
-        /// Initial field text (empty for confirmations).
-        initial_value: String,
-    },
-    /// Modal dialog field text edited.
-    EditValueChanged(String),
+    /// Open a delete confirmation dialog.
+    OpenEdit(SidebarEdit),
     /// Dismiss the active sidebar modal dialog.
     CloseEdit,
     /// Submit the active sidebar modal dialog.
@@ -329,7 +322,19 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
         SidebarMsg::ForkThread(thread) => {
             model.sidebar.menu = None;
             if model.connected() {
-                effects.push(Effect::Server(ServerEffect::fork_head(thread)));
+                super::timeline::fork(
+                    model,
+                    viz_client::protocol::ForkThread {
+                        thread,
+                        point: viz_client::protocol::ForkPoint::Head,
+                        worktree: None,
+                        harness: None,
+                        title: None,
+                        request_id: None,
+                    },
+                    false,
+                    &mut effects,
+                );
             }
         }
         SidebarMsg::CopyText { label, value } => {
@@ -358,11 +363,7 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
         }
         SidebarMsg::CommitInlineRename => commit_inline_rename(model, &mut effects),
         SidebarMsg::CancelInlineRename => model.sidebar.inline_rename = None,
-        SidebarMsg::OpenEdit {
-            edit,
-            initial_value,
-        } => open_edit(model, edit, initial_value, &mut effects),
-        SidebarMsg::EditValueChanged(value) => model.sidebar.edit_value = value,
+        SidebarMsg::OpenEdit(edit) => open_edit(model, edit),
         SidebarMsg::CloseEdit => model.sidebar.edit = None,
         SidebarMsg::SubmitEdit => submit_edit(model, &mut effects),
         SidebarMsg::OpenAddProject => effects.extend(super::palette::update(
@@ -371,12 +372,7 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
         )),
         SidebarMsg::OpenDeleteThread(id) => {
             if model.summary(id).is_some() {
-                open_edit(
-                    model,
-                    SidebarEdit::DeleteThread(id),
-                    String::new(),
-                    &mut effects,
-                );
+                open_edit(model, SidebarEdit::DeleteThread(id));
             }
         }
         SidebarMsg::TogglePane => {

@@ -42,14 +42,14 @@ const NARROW_WIDTH: f32 = 640.0;
 /// Whether the main pane should render the centered Home / Draft Hero screen.
 #[must_use]
 pub const fn is_active(m: &Model) -> bool {
-    m.connected() && m.selection.selected.is_none()
+    m.connected() && m.selection.selected().is_none()
 }
 
 /// Renders the centered Home / Draft Hero surface and mounts its project
 /// picker / context strip overlays into `layer`.
 pub fn view(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
-    if m.selection.new_thread.is_none() && !m.cache().has_projects() {
+    if m.selection.new_thread().is_none() && !m.cache().has_projects() {
         return zero_projects_hero(t);
     }
 
@@ -418,11 +418,6 @@ fn hover_underline(always_visible: bool, open_color: Color, hover_color: Color) 
 }
 
 fn is_project_picker_open(s: &Desktop) -> bool {
-    let sending = s
-        .model
-        .selection
-        .new_thread
-        .as_ref()
-        .is_some_and(|draft| draft.sending);
+    let sending = s.model.launch_sending();
     s.model.composer.open_picker.as_deref() == Some(HOME_PROJECT_PICKER) && !sending
 }

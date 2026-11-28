@@ -48,7 +48,7 @@ use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
 
 pub(crate) use self::{
     blobs::StagedUpload,
-    notifications::{Change, EntityChange, LiveUpdate, WatchLease},
+    notifications::{Change, EntityChange, LiveUpdate, WatchLease, capture_revision},
     rpc::ROUTES,
     runs::{active_run_from, run_from},
 };

@@ -29,7 +29,7 @@ impl PaletteCommand {
     /// Contextual display label for this command.
     #[must_use]
     pub fn label(self, model: &Model) -> &'static str {
-        let thread = model.selection.selected.and_then(|id| model.summary(id));
+        let thread = model.selection.selected().and_then(|id| model.summary(id));
         match self {
             Self::NewThread => "New thread",
             Self::AddProject => "Add project",
@@ -71,9 +71,9 @@ impl PaletteCommand {
         if !model.connected() {
             return false;
         }
-        let thread = model.selection.selected.and_then(|id| model.summary(id));
+        let thread = model.selection.selected().and_then(|id| model.summary(id));
         match self {
-            Self::NewThread => model.selection.new_thread.is_none(),
+            Self::NewThread => model.selection.new_thread().is_none(),
             Self::AddProject | Self::Sidebar | Self::Scratch => true,
             Self::Settings => model.project().is_some(),
             Self::Projects => model.cache().has_projects(),
@@ -81,9 +81,9 @@ impl PaletteCommand {
             Self::Promote => thread.is_some_and(|thread| thread.project.is_none()),
             Self::Environments => model.connection.environments.len() > 1,
             Self::Archive | Self::Delete => {
-                model.selection.new_thread.is_none() && thread.is_some()
+                model.selection.new_thread().is_none() && thread.is_some()
             }
-            Self::Stop => model.selection.selected.is_some() && model.busy(),
+            Self::Stop => model.selection.selected().is_some() && model.busy(),
         }
     }
 }

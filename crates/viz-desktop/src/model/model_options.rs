@@ -167,8 +167,13 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
         model: preview.map(|row| row.model.clone()),
         option_id,
         levels,
-        loading: preview
-            .is_some_and(|row| state.loading_levels.as_deref() == Some(row.model.value.as_str())),
+        loading: preview.is_some_and(|row| {
+            state
+                .loading_levels
+                .as_ref()
+                .map(|(_, value)| value.as_str())
+                == Some(row.model.value.as_str())
+        }),
         extras,
         editable: preview.is_none_or(|row| !row.disabled),
     }
@@ -256,7 +261,7 @@ impl AccessView<'_> {
 /// Access modes for the current draft or thread, when its harness offers any.
 #[must_use]
 pub fn access_view(model: &Model) -> Option<AccessView<'_>> {
-    if let Some(draft) = &model.selection.new_thread {
+    if let Some(draft) = model.selection.new_thread() {
         let harness = draft.active_harness(model.harnesses())?;
         let offered = harness.access.as_slice();
         let current = draft
@@ -271,7 +276,7 @@ pub fn access_view(model: &Model) -> Option<AccessView<'_>> {
             thread: None,
         });
     }
-    let thread = model.selection.selected?;
+    let thread = model.selection.selected()?;
     let access = &model.thread_state()?.access;
     (!access.modes.is_empty()).then_some(AccessView {
         current: &access.current,

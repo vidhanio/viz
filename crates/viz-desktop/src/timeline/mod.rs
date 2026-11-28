@@ -421,7 +421,7 @@ pub fn sync_rows(s: &mut Desktop) {
         .is_none()
         .then(|| {
             m.selection
-                .selected
+                .selected()
                 .and_then(|id| m.summary(id))
                 .and_then(|sum| sum.forked_from)
         })
@@ -503,7 +503,7 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
                 return None;
             };
             let (item, _) = turn_items(s.model.transcript(), item_index, item_index + 1).next()?;
-            let thread = s.model.selection.selected?;
+            let thread = s.model.selection.selected()?;
             let (entry, full) = item.partial_entry()?;
             let open = match item {
                 TimelineItem::Plan(_)
@@ -616,7 +616,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
 }
 
 fn detached_bottom(s: &mut Desktop, at_bottom: bool) -> bool {
-    let Some(thread) = s.model.selection.selected else {
+    let Some(thread) = s.model.selection.selected() else {
         return false;
     };
     let Some(window) = s.model.cache_mut().open_thread_mut(thread).history.as_mut() else {

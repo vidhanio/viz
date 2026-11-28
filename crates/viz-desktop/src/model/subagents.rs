@@ -163,7 +163,7 @@ pub fn delegated_task<'a>(model: &'a Model, tool: &ToolRow) -> Option<&'a Task> 
         return model
             .tasks()
             .iter()
-            .find(|task| task.id == *id && Some(task.parent) == model.selection.selected);
+            .find(|task| task.id == *id && Some(task.parent) == model.selection.selected());
     }
     let child = tool.record.viz.as_ref().and_then(|viz| viz.child)?;
     let environment = tool
@@ -173,7 +173,7 @@ pub fn delegated_task<'a>(model: &'a Model, tool: &ToolRow) -> Option<&'a Task> 
         .and_then(|viz| viz.environment.as_deref())
         .or(model.connection.environment.as_deref());
     model.tasks().iter().find(|task| {
-        Some(task.parent) == model.selection.selected
+        Some(task.parent) == model.selection.selected()
             && task.thread == Some(child)
             && Some(task.environment.as_str()) == environment
     })

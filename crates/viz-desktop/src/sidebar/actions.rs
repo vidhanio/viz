@@ -1,4 +1,4 @@
-//! Sidebar modal rename/delete dialogs and hover quick-action snooze popover.
+//! Sidebar delete confirmation dialogs and hover quick-action snooze popover.
 
 use rune::El;
 use rune_kit::{ButtonVariant, Menu, MenuItem, Placement};
@@ -12,7 +12,7 @@ use crate::{
     update::{Msg, SidebarMsg},
 };
 
-/// Mounts the active rename or delete confirmation dialog independently of
+/// Mounts the active delete confirmation dialog independently of
 /// whether the sidebar is open.
 pub(super) fn dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     let m = &s.model;
@@ -32,7 +32,6 @@ pub(super) fn dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                     "This can’t be undone."
                 },
             ),
-            field: None,
             action: "Delete",
             variant: ButtonVariant::Danger,
         },
@@ -45,19 +44,13 @@ pub(super) fn dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             detail: Some(
                 "The worktree must have no uncommitted changes. Its branch is kept. This can’t be undone.",
             ),
-            field: None,
             action: "Delete",
             variant: ButtonVariant::Danger,
         },
     };
     form.build(
-        |s: &mut Desktop| &mut s.widgets.sidebar_dialog,
-        |s| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseEdit)),
-        |s, tx| {
-            let value = s.widgets.sidebar_dialog.text.clone();
-            s.dispatch(Msg::Sidebar(SidebarMsg::EditValueChanged(value)), tx);
-            s.dispatch(Msg::Sidebar(SidebarMsg::SubmitEdit), tx);
-        },
+        |s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseEdit)),
+        |s, tx| s.dispatch(Msg::Sidebar(SidebarMsg::SubmitEdit), tx),
         t,
         layer,
     );

@@ -1,7 +1,7 @@
 //! Attachment trigger button, paste/drop input adapters, byte formatting, and
 //! image thumbnail / draft pill helpers for [`Desktop`].
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use rune::{ClipboardContent, El, ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::IconButtonVariant;
@@ -39,7 +39,7 @@ pub fn drop_files(s: &mut Desktop, paths: &[PathBuf], tx: &mut Tx) {
 /// attachment messages.
 pub fn paste(s: &mut Desktop, clip: &ClipboardContent, tx: &mut Tx) -> bool {
     let can_attach =
-        s.model.can_attach() || (s.model.connected() && s.model.selection.selected.is_none());
+        s.model.can_attach() || (s.model.connected() && s.model.selection.selected().is_none());
     if !clip.files().is_empty() {
         if !can_attach {
             return false;
@@ -79,7 +79,7 @@ pub fn button(s: &Desktop, t: &Theme) -> El {
         "Attach files"
     };
     let can_attach =
-        s.model.can_attach() || (s.model.connected() && s.model.selection.selected.is_none());
+        s.model.can_attach() || (s.model.connected() && s.model.selection.selected().is_none());
     rune_kit::IconButton::new(&ui::PAPERCLIP)
         .help(title)
         .variant(IconButtonVariant::GhostMuted)
@@ -115,6 +115,9 @@ pub struct DraftImages {
 
 impl DraftImages {
     pub fn sync(&mut self, attachments: &[DraftAttachment], decoder: &mut Option<ImageCache>) {
+        if decoder.is_none() {
+            return;
+        }
         if self.ids.len() == attachments.len()
             && self
                 .ids
@@ -141,7 +144,7 @@ fn decode(attachment: &DraftAttachment, decoder: &mut Option<ImageCache>) -> Opt
     if !attachment.mime.starts_with("image/") || attachment.bytes.is_empty() {
         return None;
     }
-    let decoder = decoder.get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
+    let decoder = decoder.as_mut()?;
     Some(decoder.load_mime(attachment.bytes.to_vec(), &attachment.mime, 256.0, 2.0))
 }
 

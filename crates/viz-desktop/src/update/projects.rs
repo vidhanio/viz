@@ -17,7 +17,7 @@ use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, projects::ProjectRequest},
     model::{
         Model, NewThread,
-        projects::{Destination, ProjectAction, ProjectPage, ProjectReply, ProjectView},
+        projects::{Destination, PagePhase, ProjectAction, ProjectPage, ProjectReply, ProjectView},
     },
 };
 
@@ -36,7 +36,10 @@ pub(super) fn push(model: &mut Model, view: ProjectView, query: String, effects:
 
 pub(super) fn back(model: &mut Model, effects: &mut Vec<Effect>) {
     if page(model).is_some_and(|page| {
-        page.pending || matches!(page.view, ProjectView::Cloning) && clone_running(page)
+        page.pending()
+            || matches!(page.view, ProjectView::Cloning)
+                && page.error.is_none()
+                && clone_running(page)
     }) {
         return;
     }
@@ -52,7 +55,6 @@ fn sync(model: &mut Model, backwards: bool, effects: &mut Vec<Effect>) {
     let pages = &mut model.palette.pages;
     pages.revision = pages.revision.wrapping_add(1);
     pages.backwards = backwards;
-    pages.due = None;
     effects.extend([
         Effect::SyncEdit(EditSync::Replace {
             target: EditTarget::PaletteQuery,
@@ -78,17 +80,17 @@ fn page_mut(model: &mut Model) -> Option<&mut ProjectPage> {
 fn send(model: &mut Model, command: ProjectRequest, effects: &mut Vec<Effect>) {
     let ticket = model.ticket();
     let pages = &mut model.palette.pages;
-    pages.request = Some(ticket);
     if let Some(page) = pages.stack.last_mut() {
-        page.request = pages.request;
-        page.pending = true;
-        page.write_pending = !matches!(
+        let write = !matches!(
             command,
             ProjectRequest::Browse(_)
                 | ProjectRequest::Sessions(_)
                 | ProjectRequest::CloneStatus(_)
         );
+        page.phase = PagePhase::Request { ticket, write };
         page.error = None;
+    } else {
+        pages.request = Some(ticket);
     }
     effects.push(Effect::Server(ServerEffect::ProjectPalette(
         ticket, command,
@@ -102,27 +104,25 @@ pub(super) fn query(model: &mut Model, text: String, clock: f64, effects: &mut V
     current.query = text;
     current.active = None;
     if matches!(current.view, ProjectView::Folders(_)) {
-        current.request = None;
         current.data = None;
         current.error = None;
-        current.pending = true;
-        model.palette.pages.due = Some(clock + LOOKUP_DELAY.as_secs_f64());
+        current.phase = PagePhase::Debouncing(clock + LOOKUP_DELAY.as_secs_f64());
         effects.push(Effect::WakeAfter(LOOKUP_DELAY));
     }
 }
 
 pub(super) fn poll(model: &mut Model, clock: f64, effects: &mut Vec<Effect>) {
     model.palette.pages.clock = clock;
-    if model.palette.pages.due.is_some_and(|due| clock >= due) {
-        model.palette.pages.due = None;
-        if !page(model).is_some_and(|page| page.view == ProjectView::Cloning) {
-            refresh(model, effects);
-        }
+    if let Some(current) = page_mut(model)
+        && matches!(current.phase, PagePhase::Debouncing(due) if clock >= due)
+    {
+        current.phase = PagePhase::Idle;
+        refresh(model, effects);
     }
     if let Some(current) = page(model)
         && matches!(current.view, ProjectView::Cloning)
         && clone_running(current)
-        && !current.pending
+        && matches!(current.phase, PagePhase::Polling(due) if clock >= due)
         && current.error.is_none()
     {
         let Some(ProjectReply::Clone(status)) = &current.data else {
@@ -162,7 +162,9 @@ fn refresh(model: &mut Model, effects: &mut Vec<Effect>) {
 
 pub(super) fn clone_active(model: &Model) -> bool {
     page(model).is_some_and(|page| {
-        page.view == ProjectView::Cloning && (page.pending || clone_running(page))
+        page.view == ProjectView::Cloning
+            && page.error.is_none()
+            && (page.pending() || clone_running(page))
     })
 }
 
@@ -172,7 +174,9 @@ pub(super) const fn clone_running(page: &ProjectPage) -> bool {
 
 pub(super) fn action(model: &mut Model, action: ProjectAction, effects: &mut Vec<Effect>) {
     let Some(current) = page(model) else { return };
-    if current.pending && (current.write_pending || !matches!(action, ProjectAction::CancelClone)) {
+    if current.pending()
+        && (current.write_pending() || !matches!(action, ProjectAction::CancelClone))
+    {
         return;
     }
     match action {
@@ -182,7 +186,6 @@ pub(super) fn action(model: &mut Model, action: ProjectAction, effects: &mut Vec
             if let Some(page) = page_mut(model) {
                 page.show_hidden = !page.show_hidden;
             }
-            model.palette.pages.due = None;
             refresh(model, effects);
         }
         ProjectAction::Init => {
@@ -266,7 +269,7 @@ fn submit_folder(model: &mut Model, effects: &mut Vec<Effect>) {
     else {
         return;
     };
-    if current.pending || folders.issue.is_some() {
+    if current.pending() || folders.issue.is_some() {
         return;
     }
     let path = folders.path.clone();
@@ -414,7 +417,7 @@ fn open_project(model: &mut Model, project: &Project, effects: &mut Vec<Effect>)
 }
 
 pub(super) fn promote(model: &mut Model, effects: &mut Vec<Effect>) {
-    if let Some(thread) = model.selection.selected {
+    if let Some(thread) = model.selection.selected() {
         send(
             model,
             ProjectRequest::Promote(viz_client::protocol::PromoteThread { thread, name: None }),

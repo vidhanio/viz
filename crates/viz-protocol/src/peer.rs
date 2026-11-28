@@ -123,6 +123,10 @@ macro_rules! peer_methods {
                 const NAME: &'static str = $name;
                 const SCOPE: MethodScope = MethodScope::PEER_DELEGATION;
                 type Response = $response;
+                type WireResponse = $response;
+                fn response_value(response: Self::WireResponse) -> Self::Response {
+                    response
+                }
             }
         )*
     };

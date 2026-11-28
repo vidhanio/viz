@@ -118,10 +118,10 @@ fn choose_draft_project(model: &mut Model, path: Option<&str>, effects: &mut Vec
     let project = path.and_then(|p| model.cache().project(p)).cloned();
     if let Some(thread) = model.editable_launch() {
         thread.set_project(project.as_ref());
-    } else if model.selection.selected.is_none() && model.connected() {
-        let mut draft = NewThread::new(project.as_ref());
-        draft.loading_choices = false;
-        model.selection.new_thread = Some(draft);
+    } else if model.selection.selected().is_none() && model.connected() {
+        cancel_watch(model, effects);
+        let draft = NewThread::new(project.as_ref());
+        model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
     }
     if let Some(project) = project.filter(|project| project.git) {
         super::load_checkouts(model, project.path, effects);
@@ -181,7 +181,7 @@ fn choose_draft_branch(
 pub(super) fn select_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec<Effect>) {
     if let Some(current) = model
         .selection
-        .selected
+        .selected()
         .filter(|current| *current != thread)
     {
         model.selection.back.push(current);
@@ -209,7 +209,7 @@ fn travel(model: &mut Model, back: bool, effects: &mut Vec<Effect>) {
     let Some(next) = next else {
         return;
     };
-    if let Some(current) = model.selection.selected {
+    if let Some(current) = model.selection.selected() {
         if back {
             model.selection.forward.push(current);
         } else {
@@ -251,6 +251,8 @@ pub(super) fn request_watch(model: &mut Model, thread: ThreadId, effects: &mut V
     ) {
         return;
     }
+    model.selection.fork_request = None;
+    model.selection.fork_prompt = None;
     let generation = model.ticket();
     if model.connected() {
         model
@@ -266,15 +268,15 @@ pub(super) fn request_watch(model: &mut Model, thread: ThreadId, effects: &mut V
 /// Switches visible selection to `thread`, swapping saved drafts and setting
 /// loading state until its transcript view arrives.
 pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec<Effect>) {
-    if model.selection.selected == Some(thread) && model.selection.new_thread.is_none() {
+    if model.selection.selected() == Some(thread) {
         return;
     }
-    model.selection.switch = if model.selection.new_thread.is_some() {
+    model.selection.switch = if model.selection.new_thread().is_some() {
         PaneSwitch::Fade
     } else {
         model
             .selection
-            .selected
+            .selected()
             .map_or(PaneSwitch::Cut, |from| model.switch_direction(from, thread))
     };
     super::drafts::leave(model, effects);
@@ -285,7 +287,7 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
     {
         model.palette.message_jump = None;
     }
-    model.selection.selected = Some(thread);
+    model.selection.target = crate::model::state::ActiveTarget::Thread(thread);
     let restored = model.cache_mut().drafts.remove(&thread).unwrap_or_default();
     let text = restored.text.clone();
     let pills = restored.pills.clone();
@@ -303,7 +305,16 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
     }));
 }
 
+pub(super) fn cancel_watch(model: &mut Model, effects: &mut Vec<Effect>) {
+    model.selection.fork_request = None;
+    model.selection.fork_prompt = None;
+    model.selection.watch = crate::model::state::WatchPhase::Closed;
+    effects.push(Effect::Server(ServerEffect::ClearSelection));
+}
+
 pub(super) fn clear_selection(model: &mut Model, effects: &mut Vec<Effect>) {
+    model.selection.fork_request = None;
+    model.selection.fork_prompt = None;
     model.selection.watch = crate::model::state::WatchPhase::Closed;
     let had_text = !model.composer.draft.text.is_empty() || model.composer.editing_queued.is_some();
     super::drafts::leave(model, effects);
@@ -323,19 +334,17 @@ pub(super) fn reset_active_view(model: &mut Model) {
     model.composer.history_stash = None;
     model.composer.editing_queued = None;
     model.composer.queued_expanded = false;
-    model.composer.compact_before_send = false;
 }
 
-pub(super) fn prepare_draft(model: &mut Model, mut thread: NewThread, effects: &mut Vec<Effect>) {
+pub(super) fn prepare_draft(model: &mut Model, thread: NewThread, effects: &mut Vec<Effect>) {
     if !model.connected() {
         return;
     }
-    thread.loading_choices = true;
     super::load_harnesses(model, effects);
     model.selection.switch = PaneSwitch::Fade;
     clear_selection(model, effects);
     effects.push(Effect::Server(ServerEffect::ClearSelection));
-    model.selection.new_thread = Some(thread);
+    model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(thread));
     effects.push(focus_draft());
 }
 
@@ -398,7 +407,7 @@ pub(super) fn apply_thread_change(
             .cache_mut()
             .edits
             .threads
-            .insert(thread, (ticket, summary));
+            .insert(thread, viz_client::core::PendingEdit::new(ticket, summary));
         ticket
     });
     effects.push(Effect::Server(ServerEffect::Update {

@@ -27,8 +27,12 @@ pub enum Reply {
 }
 
 impl Session<'_> {
-    pub(super) async fn watch_git(&mut self, next: Option<ThreadId>) -> viz_client::Result<()> {
-        if let Some(previous) = self.git_watched.take() {
+    pub(super) async fn watch_git(
+        &mut self,
+        next: Option<ThreadId>,
+        generation: crate::model::Ticket,
+    ) -> viz_client::Result<()> {
+        if let Some((previous, _)) = self.git_watched.take() {
             self.core.apply(Event::UnwatchGit);
             self.client
                 .request(&UnwatchGit { thread: previous })
@@ -37,7 +41,7 @@ impl Session<'_> {
         if let Some(thread) = next.filter(|id| self.watched == Some(*id)) {
             let change =
                 Self::execute(&self.client, &mut self.core, Event::WatchGit(thread)).await?;
-            self.git_watched = Some(thread);
+            self.git_watched = Some((thread, generation));
             if let Some(change) = change {
                 self.on_change(change);
             }

@@ -75,8 +75,7 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
         .collect();
     let has_project = model
         .selection
-        .new_thread
-        .as_ref()
+        .new_thread()
         .is_some_and(|draft| draft.project.is_some());
     if (has_project && ranker.is_empty())
         || (!ranker.is_empty() && ranker.score("No project").is_some())
@@ -95,13 +94,11 @@ pub fn draft_branch_options<'a>(model: &'a Model, project: &'a Project) -> Vec<&
     };
     let is_new_worktree = model
         .selection
-        .new_thread
-        .as_ref()
+        .new_thread()
         .is_some_and(|draft| matches!(draft.worktree, Some(WorktreeTarget::New { .. })));
     let remote_base = model
         .selection
-        .new_thread
-        .as_ref()
+        .new_thread()
         .is_some_and(|draft| draft.remote_base);
     let mut branches: Vec<(u32, &GitBranch)> = checkouts
         .branches

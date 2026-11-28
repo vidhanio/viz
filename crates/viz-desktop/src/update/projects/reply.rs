@@ -7,7 +7,7 @@ use crate::{
     effects::Effect,
     model::{
         Model,
-        projects::{Destination, ProjectReply, ProjectView},
+        projects::{Destination, PagePhase, ProjectReply, ProjectView},
     },
     update::{palette, selection::select_thread},
 };
@@ -18,15 +18,16 @@ pub(in crate::update) fn reply(
     result: Result<ProjectReply, String>,
     effects: &mut Vec<Effect>,
 ) {
-    let valid = if let Some(current) = page_mut(model).filter(|page| page.request == Some(request))
+    let valid = if let Some(current) = page_mut(model)
+        .filter(|page| matches!(page.phase, PagePhase::Request { ticket, .. } if ticket == request))
     {
-        current.pending = false;
-        current.write_pending = false;
+        current.phase = PagePhase::Idle;
         true
     } else {
         model.palette.open
             && model.palette.pages.stack.is_empty()
             && Some(request) == model.palette.pages.request
+            && model.palette.pages.request.take().is_some()
     };
     if !valid {
         return;
@@ -70,12 +71,12 @@ pub(in crate::update) fn reply(
             browse(model, path, effects);
         }
         ProjectReply::Clone(status) => {
-            if let CloneState::Running { .. } = status.state {
-                model.palette.pages.due =
-                    Some(model.palette.pages.clock + CLONE_INTERVAL.as_secs_f64());
-                effects.push(Effect::WakeAfter(CLONE_INTERVAL));
-            }
+            let due = model.palette.pages.clock + CLONE_INTERVAL.as_secs_f64();
             if let Some(page) = page_mut(model) {
+                if matches!(status.state, CloneState::Running { .. }) {
+                    page.phase = PagePhase::Polling(due);
+                    effects.push(Effect::WakeAfter(CLONE_INTERVAL));
+                }
                 page.data = Some(ProjectReply::Clone(status));
             }
         }

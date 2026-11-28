@@ -12,8 +12,8 @@ use viz_client::{
     driver,
     protocol::{
         CancelTask, ClientInfo, ClientKind, ConfigureThread, DeleteDraft, DeleteThread, Draft,
-        DraftId, ListDrafts, ListEnvironments, ListHarnesses, ListTasks, MoveThread, Notification,
-        SaveDraft, StopThread, ThreadChange, ThreadId, Unwatch,
+        DraftId, ListEnvironments, ListHarnesses, ListTasks, MoveThread, Notification, SaveDraft,
+        StopThread, ThreadChange, ThreadId, Unwatch,
     },
 };
 
@@ -121,8 +121,8 @@ async fn run(
         };
         let lost = match Client::connect(&endpoint, info.clone(), environment.clone()).await {
             Ok(connection) => {
-                let target_env = Some(connection.hello.environment.clone());
-                match ContentClient::connect(&endpoint, info, target_env).await {
+                environment = Some(connection.hello.environment.clone());
+                match ContentClient::connect(&endpoint, info, environment.clone()).await {
                     Ok(content) => {
                         next_session = next_session.wrapping_add(1).max(1);
                         let session_id = SessionId(next_session);
@@ -275,36 +275,35 @@ impl DraftOutbox {
 
     async fn flush(&mut self, session: &Session<'_>) -> viz_client::Result<()> {
         self.due = None;
-        let mut written = Vec::new();
-        for (&id, (ticket, draft)) in &self.pending {
+        while let Some(id) = self.pending.keys().next().copied() {
+            let (ticket, draft) = &self.pending[&id];
             let result = if let Some(draft) = draft {
                 session
                     .client
-                    .request(&SaveDraft {
+                    .request_revisioned(&SaveDraft {
                         draft: draft.clone(),
                     })
                     .await
             } else {
-                session.client.request(&DeleteDraft { draft: id }).await
+                session
+                    .client
+                    .request_revisioned(&DeleteDraft { draft: id })
+                    .await
             };
             match result {
-                Ok(_) => written.push((id, *ticket)),
+                Ok(reply) => session.dispatch(ServerMsg::DraftWritten {
+                    id,
+                    ticket: *ticket,
+                    rev: reply.rev,
+                }),
                 Err(Error::Closed) => return Err(Error::Closed),
-                Err(error) => tracing::warn!(%id, %error, "draft write failed"),
+                Err(error) => session.dispatch(ServerMsg::DraftWriteFailed {
+                    id,
+                    ticket: *ticket,
+                    detail: error.to_string(),
+                }),
             }
-        }
-        if !self.pending.is_empty() {
-            self.due = Some(tokio::time::Instant::now() + Self::INTERVAL);
-        }
-        if !written.is_empty() {
-            let rev = session.client.request(&ListDrafts {}).await?.rev;
-            for &(id, _) in &written {
-                self.pending.remove(&id);
-            }
-            session.dispatch(ServerMsg::DraftsWritten { written, rev });
-        }
-        if self.pending.is_empty() {
-            self.due = None;
+            self.pending.remove(&id);
         }
         Ok(())
     }
@@ -319,7 +318,7 @@ pub(super) struct Session<'a> {
     pub(super) core: Core,
     pub(super) watched: Option<ThreadId>,
     pub(super) watch_generation: Ticket,
-    pub(super) git_watched: Option<ThreadId>,
+    pub(super) git_watched: Option<(ThreadId, Ticket)>,
     pub(super) jobs: JoinSet<BackgroundReply>,
 }
 
@@ -406,7 +405,7 @@ impl Session<'_> {
                         }
                         Ok(())
                     }
-                    Some(ServerEffect::Git { request: git::Request::Watch(next), .. }) => self.watch_git(next).await,
+                    Some(ServerEffect::Git { serial, request: git::Request::Watch(next), .. }) => self.watch_git(next, serial).await,
                     Some(ServerEffect::Git { thread, serial, request }) => {
                         if self.watched == Some(thread) {
                             let client = self.client.clone();
@@ -415,6 +414,12 @@ impl Session<'_> {
                                 let reply = git::execute(client, thread, serial, request).await;
                                 BackgroundReply::Git { reply, refresh }
                             });
+                        } else {
+                            self.dispatch(ServerMsg::Git(crate::update::GitMsg::Reply {
+                                thread,
+                                serial,
+                                result: Err("Thread is no longer watched".into()),
+                            }));
                         }
                         Ok(())
                     }
@@ -736,20 +741,21 @@ impl Session<'_> {
                 platform::spawn_attach(self.ui, scope, target, source);
                 Ok(())
             }
-            ServerEffect::SendInput(input) => {
-                let client = self.client.clone();
-                self.spawn_done(async move { client.request(&input).await.map(drop) });
-                Ok(())
-            }
             ServerEffect::Fork {
+                ticket,
                 params,
                 load_prompt,
             } => {
-                self.fork_thread(params, load_prompt);
+                self.fork_thread(ticket, params, load_prompt);
                 Ok(())
             }
-            ServerEffect::ReadEntry { thread, key, entry } => {
-                self.read_entry(thread, key, entry);
+            ServerEffect::ReadEntry {
+                ticket,
+                thread,
+                key,
+                entry,
+            } => {
+                self.read_entry(ticket, thread, key, entry);
                 Ok(())
             }
             ServerEffect::ReadFile {
@@ -894,9 +900,15 @@ impl Session<'_> {
                     before: None,
                 }),
             },
-            Change::Git { thread, status } => self.dispatch(ServerMsg::Git(
-                crate::update::GitMsg::Status(thread, status),
-            )),
+            Change::Git { thread, status } => {
+                if let Some((watched, generation)) = self.git_watched
+                    && watched == thread
+                {
+                    self.dispatch(ServerMsg::Git(crate::update::GitMsg::Status(
+                        generation, thread, status,
+                    )));
+                }
+            }
             Change::Query { .. } => {}
         }
     }

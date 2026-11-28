@@ -158,15 +158,14 @@ pub fn clear_thread_notification(thread: ThreadId) {
     rune_notify::remove(&[id.as_str()]);
 }
 
-/// Shows a desktop notification when viz is in the background.
+/// Posts a desktop notification after the reducer checks the focused thread.
 pub fn spawn_notify(thread: ThreadId, title: &str, body: &'static str) {
-    if rune_notify::app_focused() {
-        return;
-    }
     let note = rune_notify::Notification::new(thread_notification_id(thread), title)
         .body(body)
         .info("thread", thread.to_string());
-    _ = rune_notify::post(&note);
+    tokio::task::spawn_blocking(move || {
+        _ = rune_notify::post(&note);
+    });
 }
 
 /// Checks that a preview path still points to a regular file in the workspace

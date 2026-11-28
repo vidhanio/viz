@@ -38,15 +38,16 @@ pub(super) fn send_input(
         submit_queued_edit(model, effects);
         return;
     }
-    if model.selection.selected.is_none() && model.selection.new_thread.is_none() {
+    if model.selection.selected().is_none() && model.selection.new_thread().is_none() {
+        super::selection::cancel_watch(model, effects);
         let draft = NewThread::new(None);
-        model.selection.new_thread = Some(draft);
+        model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
     }
     model.composer.draft_dirty = true;
     let mut submitted = mem::take(&mut model.composer.draft);
     let prompt = viz_client::core::codec::encode(&submitted);
     let environment = model.active_env_key().to_owned();
-    let (target, request, fingerprint) = if let Some(thread) = &model.selection.new_thread {
+    let (target, request, fingerprint) = if let Some(thread) = model.selection.new_thread() {
         let params = LaunchThread {
             placement: viz_client::protocol::Placement {
                 project: thread.project.clone(),
@@ -62,7 +63,7 @@ pub(super) fn send_input(
         let identity = submission::fingerprint(&environment, &params);
         let target = SubmissionTarget::Launch(Box::new(thread.clone()));
         (target, Submission::Launch(Box::new(params)), identity)
-    } else if let Some(thread) = model.selection.selected {
+    } else if let Some(thread) = model.selection.selected() {
         if submitted.attachments.is_empty() {
             record_prompt_history(model, thread, &prompt);
         }
@@ -115,16 +116,14 @@ pub(super) fn send_input(
     model.composer.open_picker = None;
     model.composer.history_cursor = None;
     model.composer.history_stash = None;
-    model.composer.compact_before_send = false;
     effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::Draft)));
     effects.push(Effect::ScrollToBottom(model.timeline_page_key()));
     effects.push(Effect::Server(command));
-    effects.push(Effect::SavePrefs(model.to_prefs()));
 }
 
 fn submit_queued_edit(model: &mut Model, effects: &mut Vec<Effect>) {
     let (Some(thread), Some(edit)) = (
-        model.selection.selected,
+        model.selection.selected(),
         model.composer.editing_queued.take(),
     ) else {
         return;
@@ -194,7 +193,7 @@ pub(super) fn poll_completion(
         model.composer.completion.advance(token);
         match kind {
             CompletionKind::File
-                if model.selection.selected.is_some() || model.project_path().is_some() =>
+                if model.selection.selected().is_some() || model.project_path().is_some() =>
             {
                 let immediate = query.is_empty() || model.composer.completion.files.is_none();
                 if immediate {
@@ -226,7 +225,7 @@ pub(super) fn poll_completion(
 }
 
 pub(super) fn reconcile_completion_scope(model: &mut Model) {
-    let root = model.selection.selected.map_or_else(
+    let root = model.selection.selected().map_or_else(
         || {
             model.project_path().map(|project| FileRoot::Project {
                 project: project.to_owned(),
@@ -380,15 +379,13 @@ fn apply_completion_choice(
             prepare_draft(model, draft, effects);
         }
         CompletionChoice::Builtin(BuiltinCommand::Compact) => {
-            if let Some(thread) = model.selection.selected.filter(|_| !model.busy()) {
-                clear_token_range(start, end, effects);
-                effects.push(Effect::Server(ServerEffect::SendInput(SendInput {
-                    thread,
-                    prompt: viz_client::protocol::Prompt::new("/compact"),
-                    request_id: None,
-                    mode: None,
-                })));
-                effects.push(focus_draft());
+            if start == 0
+                && end == model.composer.draft.text.len()
+                && model.selection.selected().is_some()
+                && !model.busy()
+            {
+                model.composer.draft.text = "/compact".into();
+                send_input(model, None, effects);
             } else {
                 replace_plain(start, end, "/compact", needs_space, effects);
             }
@@ -437,7 +434,7 @@ fn replace_plain(
 }
 
 pub(super) fn step_history(model: &mut Model, up: bool, effects: &mut Vec<Effect>) {
-    let Some(thread) = model.selection.selected else {
+    let Some(thread) = model.selection.selected() else {
         return;
     };
     let entries = thread_prompt_history(model, thread);
