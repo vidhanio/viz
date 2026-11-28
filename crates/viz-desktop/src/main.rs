@@ -343,7 +343,10 @@ fn main() {
     let scene_theme = preview
         .then(|| std::env::var("VIZ_SCENE_THEME").ok())
         .flatten();
-    let (theme_error, endpoint) =
+    let (theme_error, endpoint) = if preview {
+        let _ = theme::install(&DesktopConfig::default().theme, scene_theme.as_deref());
+        (None, Err(String::new()))
+    } else {
         match Component::Desktop.load_client::<DesktopConfig>(file.as_deref()) {
             Ok((client, config)) => {
                 let endpoint = Endpoint::from_connection(&client.server).map_err(|e| e.to_string());
@@ -357,7 +360,8 @@ fn main() {
                 let detail = error.to_string();
                 (Some(detail.clone()), Err(detail))
             }
-        };
+        }
+    };
     rune::text::set_icon_swap(Some(ui::swap_kit_icon));
     let (commands, receiver) = mpsc::unbounded_channel();
     let app = App::new(AppSpec {
@@ -369,7 +373,7 @@ fn main() {
             s.widgets.images = Some(ImageCache::new(waker));
         }),
         on_key: Some(on_key),
-        poll: Some(poll),
+        poll: (!preview).then_some(poll),
         ..AppSpec::new("viz", WINDOW_SIZE, Desktop::detached, view)
     })
     .args(rune_args)
