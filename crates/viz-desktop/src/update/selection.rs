@@ -254,18 +254,26 @@ pub(super) fn request_watch(model: &mut Model, thread: ThreadId, effects: &mut V
             .watch
             .begin(crate::model::state::ThreadWatch { thread, generation });
     } else {
-        show_thread(model, thread, effects);
+        show_thread(model, thread, false, effects);
     }
     effects.push(Effect::Server(ServerEffect::Select(thread, generation)));
 }
 
 /// Switches visible selection to `thread`, swapping saved drafts and setting
-/// loading state until its transcript view arrives.
-pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec<Effect>) {
+/// loading state until its transcript view arrives. Pass `cut = true` for
+/// initial connection restore so startup lands without a switch transition.
+pub(super) fn show_thread(
+    model: &mut Model,
+    thread: ThreadId,
+    cut: bool,
+    effects: &mut Vec<Effect>,
+) {
     if model.selection.selected() == Some(thread) {
         return;
     }
-    model.selection.switch = if model.selection.new_thread().is_some() {
+    model.selection.switch = if cut {
+        PaneSwitch::Cut
+    } else if model.selection.new_thread().is_some() || crate::home::is_active(model) {
         PaneSwitch::Fade
     } else {
         model
@@ -273,6 +281,9 @@ pub(super) fn show_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
             .selected()
             .map_or(PaneSwitch::Cut, |from| model.switch_direction(from, thread))
     };
+    if model.selection.switch != PaneSwitch::Cut {
+        effects.push(Effect::Animate);
+    }
     super::drafts::leave(model, effects);
     if model
         .palette

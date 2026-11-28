@@ -138,6 +138,11 @@ pub enum Effect {
     KeepOnScreen(String),
     /// Schedule a poll wakeup after `duration`.
     WakeAfter(Duration),
+    /// Opt this commit into Rune motion when it completes an asynchronous
+    /// user-initiated transition (such as a `thread.watch` baseline arriving
+    /// over `AppHandle::update`, which Rune otherwise commits as unprompted and
+    /// snaps every transition, exit, and shared-element flight).
+    Animate,
     /// Synchronize a shell-owned Rune [`rune::TextEdit`] widget after a pure
     /// state update changed or replaced its contents.
     SyncEdit(EditSync),

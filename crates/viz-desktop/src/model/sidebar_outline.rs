@@ -349,7 +349,7 @@ pub fn sidebar_positions(
 ) -> (Option<usize>, Option<usize>) {
     let from_top = top_level(model.cache(), from, model.connection.environment.as_deref());
     let to_top = top_level(model.cache(), to, model.connection.environment.as_deref());
-    let outline = SidebarOutline::derive(model, 0);
+    let outline = SidebarOutline::derive(model, model.disclosure.tool_clock);
     let mut from_pos = None;
     let mut to_pos = None;
     for (index, &id) in outline

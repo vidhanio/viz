@@ -144,6 +144,11 @@ impl Desktop {
                         tx.wake_after(duration);
                     }
                 }
+                Effect::Animate => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.animated();
+                    }
+                }
                 Effect::SyncEdit(sync) => {
                     draft_changed |= matches!(
                         sync,

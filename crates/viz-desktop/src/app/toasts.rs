@@ -118,7 +118,10 @@ impl Desktop {
             .next_due()
             .is_some_and(|due| clock + 1e-3 >= due)
         {
-            return self.step_toasts(ToastEvent::Tick { now: clock }, tx) || closed;
+            closed |= self.step_toasts(ToastEvent::Tick { now: clock }, tx);
+        }
+        if closed {
+            tx.animated();
         }
         closed
     }
@@ -160,6 +163,7 @@ impl Desktop {
     }
 
     fn push_toast(&mut self, tx: &mut Tx, key: String, options: ToastContent, secs: f64) {
+        tx.animated();
         let event = ToastEvent::Shown {
             key,
             options,

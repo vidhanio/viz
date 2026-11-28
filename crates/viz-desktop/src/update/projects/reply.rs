@@ -48,25 +48,37 @@ pub(in crate::update) fn reply(
         }
     };
     match result {
-        ProjectReply::Added(project) => open_project(model, &project, effects),
+        ProjectReply::Added(project) => {
+            effects.push(Effect::Animate);
+            open_project(model, &project, effects);
+        }
         ProjectReply::Updated(project) => match page(model).map(|page| &page.view) {
             Some(ProjectView::Folders(Destination::Add)) => {
+                effects.push(Effect::Animate);
                 open_project(model, &project, effects);
             }
             Some(
                 ProjectView::Edit { .. }
                 | ProjectView::Folders(Destination::Additional(_))
                 | ProjectView::Color { .. },
-            ) => back(model, effects),
+            ) => {
+                effects.push(Effect::Animate);
+                back(model, effects);
+            }
             _ => {}
         },
-        ProjectReply::Removed | ProjectReply::Promoted => palette::close(model, effects),
+        ProjectReply::Removed | ProjectReply::Promoted => {
+            effects.push(Effect::Animate);
+            palette::close(model, effects);
+        }
         ProjectReply::Imported(thread) => {
+            effects.push(Effect::Animate);
             palette::close(model, effects);
             select_thread(model, thread, effects);
         }
         ProjectReply::Directory(path) => {
             if page(model).is_some_and(|page| page.view == ProjectView::NewFolder) {
+                effects.push(Effect::Animate);
                 back(model, effects);
             }
             browse(model, path, effects);

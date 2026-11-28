@@ -139,7 +139,9 @@ pub(super) fn apply_workspace_delta(
         if let Some(id) = fallback.filter(|id| model.summary(*id).is_some()) {
             select_thread(model, id, effects);
         } else {
+            model.selection.switch = PaneSwitch::Fade;
             clear_selection(model, effects);
+            effects.push(Effect::Animate);
             effects.push(Effect::Server(ServerEffect::ClearSelection));
         }
     }
@@ -187,15 +189,24 @@ pub(super) fn apply_thread_state(
     model: &mut Model,
     thread: ThreadId,
     mut state: ThreadState,
-    _effects: &mut Vec<Effect>,
+    effects: &mut Vec<Effect>,
 ) {
     let live = state.live.take();
-    if model.selection.selected() == Some(thread) {
+    let active = model.selection.selected() == Some(thread);
+    if active {
         model.requests.prune_to_active(&state.requests);
     }
     let open = model.cache_mut().open_thread_mut(thread);
+    let deck_changed = active
+        && open
+            .state
+            .as_ref()
+            .is_some_and(|prior| prior.requests != state.requests || prior.queue != state.queue);
     open.transcript.sync_acp(live.as_ref());
     open.state = Some(state);
+    if deck_changed {
+        effects.push(Effect::Animate);
+    }
 }
 
 pub(super) fn apply_thread_view(
@@ -327,7 +338,7 @@ pub(super) fn apply_select_failed(
                 .live()
                 .is_some_and(|watch| watch.thread == thread) =>
         {
-            show_thread(model, thread, effects);
+            show_thread(model, thread, false, effects);
         }
         Some(thread) if thread != request.thread => {
             model.selection.watch = crate::model::state::WatchPhase::Closed;
@@ -367,6 +378,7 @@ pub(super) fn apply_thread_created(
     model.composer.draft_dirty = true;
     super::drafts::sync(model, effects);
     model.selection.switch = PaneSwitch::Cut;
+    effects.push(Effect::Animate);
     let open = model.cache_mut().open_thread_mut(thread);
     open.transcript = Transcript::default();
     open.state = None;
@@ -553,6 +565,7 @@ pub(super) fn apply_attachments_loaded(
                 .map(crate::model::DraftAttachment::pill)
                 .collect::<Vec<_>>();
             if is_active {
+                effects.push(Effect::Animate);
                 effects.push(Effect::SyncEdit(EditSync::InsertDraftRefs(refs)));
             } else {
                 viz_client::core::codec::append(draft, refs);

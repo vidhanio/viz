@@ -30,7 +30,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
     if let Some((watch, baseline)) = watch_scope(&msg) {
         if baseline && model.selection.watch.requested() == Some(watch) {
             model.selection.watch = WatchPhase::Live(watch);
-            show_thread(model, watch.thread, &mut effects);
+            show_thread(model, watch.thread, false, &mut effects);
             if let Some((target, prompt)) = model.selection.fork_prompt.take()
                 && target == watch.thread
             {
@@ -116,7 +116,7 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             refresh_harnesses(model, harnesses);
             if model.selection.new_thread().is_none() {
                 if let Some(thread) = watched {
-                    show_thread(model, thread, &mut effects);
+                    show_thread(model, thread, true, &mut effects);
                     model.selection.watch.begin(ThreadWatch {
                         thread,
                         generation: crate::model::Ticket::default(),
