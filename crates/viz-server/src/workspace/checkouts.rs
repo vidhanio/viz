@@ -11,8 +11,7 @@ use viz_protocol::{MoveThread, Moved, ThreadId, Worktree, WorktreeList, Worktree
 
 use super::{
     Workspace, runs,
-    sql::{exec, row, rows},
-    store::{self, Handoff},
+    store::{self, Handoff, StoredThread},
     worktree::{self, Placement},
 };
 use crate::{
@@ -109,14 +108,26 @@ impl Workspace {
         let project_for_query = project.clone();
         let filed: Vec<(ThreadId, String)> = self
             .db
-            .read(move |conn| {
-                rows(
-                    conn,
-                    "SELECT id, cwd FROM threads WHERE project = ?1 OR worktree IS NOT NULL ORDER BY id",
-                    [project_for_query.as_str().into()],
-                )?
-                .map(|mut row| Ok((row.id(0)?, row.str(1)?)))
-                .collect()
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    let fields = StoredThread::fields();
+                    StoredThread::filter(
+                        fields
+                            .project()
+                            .eq(project_for_query)
+                            .or(fields.worktree().is_some()),
+                    )
+                    .order_by(fields.id().asc())
+                    .select((fields.id(), fields.cwd()))
+                    .exec(db)
+                    .await?
+                    .into_iter()
+                    .map(|(id, cwd)| {
+                        let id = uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?;
+                        Ok((ThreadId::from_uuid(id), cwd))
+                    })
+                    .collect()
+                })
             })
             .await?;
         let mut by_checkout = std::collections::HashMap::<String, Vec<ThreadId>>::new();
@@ -226,11 +237,13 @@ impl Workspace {
         let thread = args.thread;
         let (binding, title) = self
             .db
-            .read_snapshot(move |tx| {
-                let binding = store::binding(tx, thread)?;
-                runs::idle(tx, thread)?;
-                let title = store::thread_title(tx, thread)?;
-                Ok((binding, title))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    let record = StoredThread::require(tx, thread).await?;
+                    runs::require_idle(tx, thread).await?;
+                    let title = record.title.clone();
+                    Ok((record.into_binding()?, title))
+                })
             })
             .await?;
         let project = binding
@@ -274,8 +287,8 @@ impl Workspace {
         let ws = Arc::clone(self);
         let driver = self
             .db
-            .write(move |conn| {
-                store::require(conn, thread)?;
+            .orm_write(async move |mut db| {
+                store::StoredThread::require(&mut db, thread).await?;
                 ws.driver(thread)
             })
             .await?;
@@ -301,39 +314,34 @@ impl Workspace {
         let next_checkout = placement.checkout.clone();
         let reservations = Arc::clone(&self.reservations);
         self.db
-            .write_tx(move |tx| {
-                let current = store::binding(tx, thread)?;
-                if current.checkout != expected_checkout {
-                    return Err(threads::Rejection::Moved.into());
-                }
-                runs::idle(tx, thread)?;
-                if reservations.removing(&canonical) {
-                    return Err(viz_git::Error::Busy.into());
-                }
-                reservations.admit_checkout(&next_checkout)?;
-                let prompted = row(
-                    tx,
-                    "SELECT 1 FROM runs WHERE thread = ?1 LIMIT 1",
-                    [thread.into()],
-                )?
-                .is_some();
-                let handoff =
-                    threads::handoff(prompted, current.session.handoff, || Handoff::Moved {
-                        from: current.checkout.cwd,
-                    });
-                exec(
-                    tx,
-                    "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failed = 0,
-                        session = json_set(session, '$.session_id', NULL, '$.handoff', json(?4))
-                     WHERE id = ?1",
-                    [
-                        thread.into(),
-                        next_checkout.cwd.as_str().into(),
-                        next_checkout.worktree.as_deref().into(),
-                        store::json(&handoff)?.into(),
-                    ],
-                )?;
-                Ok(())
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let current = StoredThread::require(tx, thread).await?.into_binding()?;
+                    if current.checkout != expected_checkout {
+                        return Err(threads::Rejection::Moved.into());
+                    }
+                    runs::require_idle(tx, thread).await?;
+                    if reservations.removing(&canonical) {
+                        return Err(viz_git::Error::Busy.into());
+                    }
+                    reservations.admit_checkout(&next_checkout)?;
+                    let prompted = runs::has_history(tx, thread).await?;
+                    let mut session = current.session;
+                    session.handoff =
+                        threads::handoff(prompted, session.handoff, || Handoff::Moved {
+                            from: current.checkout.cwd,
+                        });
+                    session.session_id = None;
+                    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+                        .update()
+                        .cwd(next_checkout.cwd)
+                        .worktree(next_checkout.worktree)
+                        .setup_failed(false)
+                        .session(store::json(&session)?)
+                        .exec(tx)
+                        .await?;
+                    Ok(())
+                })
             })
             .await
     }

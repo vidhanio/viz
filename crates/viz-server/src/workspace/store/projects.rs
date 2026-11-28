@@ -10,7 +10,6 @@ use viz_protocol::{ProjectId, ProjectSettings};
 
 use super::super::{
     sql::{Conn, row},
-    store::from_json,
     worktree,
 };
 use crate::{
@@ -68,6 +67,10 @@ impl StoredProject {
             .ok_or_else(|| Error::NoProject(path.to_owned()))
     }
 
+    pub(in crate::workspace) async fn paths(db: &mut dyn Executor) -> Result<Vec<String>, Error> {
+        Ok(Self::all().select(Self::fields().path()).exec(db).await?)
+    }
+
     pub(in crate::workspace) fn into_project_row(self) -> Result<ProjectRow, Error> {
         Ok(ProjectRow {
             id: ProjectId::from_uuid(uuid::Uuid::from_slice(&self.id).map_err(Error::corrupt)?),
@@ -100,23 +103,6 @@ pub(in crate::workspace) fn require_project(db: &Conn, path: &str) -> Result<Str
         return Err(Error::NoProject(path.to_owned()));
     };
     found.str(0)
-}
-
-pub(in crate::workspace) fn project_row(db: &Conn, path: &str) -> Result<ProjectRow, Error> {
-    let mut row = row(
-        db,
-        "SELECT id, name, created_at, settings FROM projects WHERE path = ?1",
-        [path.into()],
-    )?
-    .ok_or_else(|| Error::NoProject(path.to_owned()))?;
-    let settings: ProjectSettings = from_json(&row.str(3)?)?;
-    Ok(ProjectRow {
-        id: row.id(0)?,
-        path: path.to_owned(),
-        name: row.str(1)?,
-        created_at: row.i64(2)?,
-        settings,
-    })
 }
 
 /// A project with its checkout's Git state (runs outside any SQLite closure).

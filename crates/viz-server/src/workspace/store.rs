@@ -16,19 +16,19 @@ use serde::{Serialize, de::DeserializeOwned};
 pub(super) use self::{
     entry_wire::{live_preview, read_entry_chunk},
     fork::{copy_history, fork_prompt, has_entry, turns},
-    lifecycle::{lifecycle, save_lifecycle, standings, touch},
+    lifecycle::{lifecycle, save_lifecycle, standings},
     projects::{
-        StoredProject, directory, path_text, project_at, project_row, project_rows,
-        require_project, thread_worktree,
+        StoredProject, directory, path_text, project_at, project_rows, require_project,
+        thread_worktree,
     },
     requests::{
-        StoredProjectAccess, StoredRequest, access, chosen_access, insert_request,
-        read_chosen_access, save_project_access, save_thread_access, withdraw_pending,
+        StoredProjectAccess, StoredRequest, insert_request, read_chosen_access,
+        save_project_access, save_thread_access, withdraw_pending,
     },
     threads::{
         Binding, Handoff, NewThread, SavedSession, StoredThread, binding, create_thread,
-        create_thread_record, metadata, require, save_metadata, state_row, thread_cwd, thread_row,
-        thread_rows, thread_title, updated,
+        create_thread_record, metadata, save_metadata, state_row, thread_cwd, thread_row,
+        thread_rows, updated,
     },
     transcript::{
         PreparedEntry, SearchEntry, StoredEntry, append, append_entry, entries, entries_after,

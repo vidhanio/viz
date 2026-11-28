@@ -2,12 +2,9 @@
 
 use viz_protocol::{AutoSettle, Lifecycle, RunStatus, SettledBy, Standing, ThreadId, ThreadStatus};
 
-use super::{
-    super::{
-        runs,
-        sql::{Conn, Row, exec, row, rows},
-    },
-    now,
+use super::super::{
+    runs,
+    sql::{Conn, Row, exec, row, rows},
 };
 use crate::{
     error::Error,
@@ -149,26 +146,6 @@ pub(in crate::workspace) fn save_lifecycle(
             lifecycle.archived.into(),
             lifecycle.unread.into(),
         ],
-    )?;
-    Ok(())
-}
-
-/// Record what an input, a run's end or the agent did to a thread's lifecycle,
-/// and when.
-pub(in crate::workspace) fn touch(
-    db: &Conn,
-    thread: ThreadId,
-    change: impl FnOnce(&Lifecycle) -> Lifecycle,
-) -> Result<(), Error> {
-    let (current, _) = lifecycle(db, thread)?;
-    let next = change(&current);
-    if next != current {
-        save_lifecycle(db, thread, &next)?;
-    }
-    exec(
-        db,
-        "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
-        [thread.into(), now().into()],
     )?;
     Ok(())
 }

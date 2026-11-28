@@ -14,7 +14,10 @@ use std::{
 use tokio::sync::broadcast;
 use viz_protocol::{LiveDelta, TaskId};
 
-use super::{Workspace, sql::exec, store};
+use super::{
+    Workspace,
+    store::{self, StoredThread},
+};
 use crate::{
     error::Error,
     wire::{LiveTurn, ThreadId},
@@ -290,15 +293,14 @@ impl Workspace {
     ) -> Result<WatchLease, Error> {
         let workspace = Arc::clone(self);
         self.db
-            .write(move |conn| {
-                store::require(conn, thread)?;
-                let cleared = exec(
-                    conn,
-                    "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
-                    [thread.into()],
-                )?;
+            .orm_write(async move |mut db| {
+                let mut record = StoredThread::require(&mut db, thread).await?;
+                let cleared = record.unread;
+                if cleared {
+                    record.update().unread(false).exec(&mut db).await?;
+                }
                 let lease = Arc::clone(&workspace.updates).open_watch(thread);
-                if cleared != 0 {
+                if cleared {
                     workspace.relist(thread);
                 }
                 Ok(lease)

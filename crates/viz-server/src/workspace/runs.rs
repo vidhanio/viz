@@ -7,7 +7,7 @@ use viz_protocol::{Patch, Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage
 
 use super::{
     blobs::BlobStore,
-    sql::{self, Conn, row},
+    sql,
     store::{self, PreparedEntry, StoredThread},
 };
 use crate::{
@@ -349,16 +349,6 @@ pub(crate) async fn active_run_from(
             .map(RunId::from_uuid)
             .map_err(Error::corrupt)
     })
-    .transpose()
-}
-
-pub(super) fn active(db: &Conn, thread: ThreadId) -> Result<Option<RunId>, Error> {
-    row(
-        db,
-        "SELECT id FROM runs WHERE thread = ?1 AND status = 'running'",
-        [thread.into()],
-    )?
-    .map(|row| row.id(0))
     .transpose()
 }
 
@@ -759,14 +749,16 @@ pub(super) async fn require_idle(db: &mut dyn Executor, thread: ThreadId) -> Res
     Ok(())
 }
 
-pub(super) fn idle(db: &Conn, thread: ThreadId) -> Result<(), Error> {
-    let queued = row(
-        db,
-        "SELECT 1 FROM runs WHERE thread = ?1 AND status = 'queued' LIMIT 1",
-        [thread.into()],
-    )?
-    .is_some();
-    Ok(decisions::idle(queued, active(db, thread)?)?)
+pub(super) async fn has_history(db: &mut dyn Executor, thread: ThreadId) -> Result<bool, Error> {
+    let fields = StoredRun::fields();
+    Ok(
+        StoredRun::filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()))
+            .select(fields.id())
+            .first()
+            .exec(db)
+            .await?
+            .is_some(),
+    )
 }
 
 pub(super) async fn update_queue(

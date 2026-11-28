@@ -176,7 +176,7 @@ pub(in crate::workspace) struct StoredThread {
     parent: Option<Vec<u8>>,
     parent_environment: Option<String>,
     archived: bool,
-    unread: bool,
+    pub(in crate::workspace) unread: bool,
     pub(in crate::workspace) updated_at: i64,
     session: String,
     model: Option<String>,
@@ -290,12 +290,6 @@ impl StoredThread {
     }
 }
 
-pub(in crate::workspace) fn require(db: &Conn, thread: ThreadId) -> Result<(), Error> {
-    row(db, "SELECT id FROM threads WHERE id = ?1", [thread.into()])?
-        .map(|_| ())
-        .ok_or_else(|| Error::NoThread(thread))
-}
-
 pub(in crate::workspace) async fn thread_cwd(
     db: &mut dyn toasty::Executor,
     thread: ThreadId,
@@ -306,16 +300,6 @@ pub(in crate::workspace) async fn thread_cwd(
         .exec(db)
         .await?
         .ok_or(Error::NoThread(thread))
-}
-
-pub(in crate::workspace) fn thread_title(db: &Conn, thread: ThreadId) -> Result<String, Error> {
-    row(
-        db,
-        "SELECT title FROM threads WHERE id = ?1",
-        [thread.into()],
-    )?
-    .ok_or(Error::NoThread(thread))?
-    .str(0)
 }
 
 pub(in crate::workspace) struct NewThread<'a> {

@@ -181,19 +181,6 @@ pub(crate) fn remove(queue: &[RunId], run: RunId) -> Result<RunId, QueueRejectio
     }
 }
 
-/// Whether the thread has no queued or running input, so its session can be
-/// replaced.
-///
-/// # Errors
-/// A busy thread must be stopped first.
-pub(crate) const fn idle(queued: bool, active: Option<RunId>) -> Result<(), Busy> {
-    if queued || active.is_some() {
-        Err(Busy)
-    } else {
-        Ok(())
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("stop the thread's runs before moving it")]
 pub(crate) struct Busy;

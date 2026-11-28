@@ -147,19 +147,26 @@ impl Workspace {
         let requests = Arc::clone(&self.requests);
         let admitted = self
             .db
-            .write(move |conn| {
-                let options = store::binding(conn, thread)?.session.options;
-                let access = store::access(conn, thread, &options)?;
+            .orm_write(async move |mut db| {
+                let binding = StoredThread::require(&mut db, thread)
+                    .await?
+                    .into_binding()?;
+                let (chosen, project) = store::read_chosen_access(&mut db, thread).await?;
+                let access =
+                    requests::access(&binding.session.options, chosen.as_ref(), project.as_ref());
                 if let Admission::Answer(answer) = requests::admit(access.current.kind, &body) {
                     return Ok(Admitted::Answer(answer));
                 }
                 let watched = updates.is_watched(thread);
-                let tx = sql::immediate(conn)?;
-                let request = store::insert_request(&tx, thread, run, &body)?;
-                store::touch(&tx, thread, |current| {
-                    lifecycle::on_request(current, watched)
-                })?;
-                tx.commit()?;
+                let request = sql::orm_immediate_tx(&mut db, async |tx| {
+                    let request = store::insert_request(tx, thread, run, body).await?;
+                    StoredThread::require(tx, thread)
+                        .await?
+                        .touch(tx, |current| lifecycle::on_request(current, watched))
+                        .await?;
+                    Ok(request)
+                })
+                .await?;
                 let (sender, receiver) = oneshot::channel();
                 requests.waiters().insert(
                     request.id,
@@ -301,14 +308,20 @@ impl Workspace {
     ) -> Result<(), Error> {
         let (mode, target) = self
             .db
-            .read_snapshot(move |tx| {
-                let options = store::binding(tx, thread)?.session.options;
-                let mode = mode
-                    .map(|mode| requests::choose(&options, &mode))
-                    .transpose()?;
-                let (_, project) = store::chosen_access(tx, thread)?;
-                let target = mode.clone().or(project);
-                Ok((mode, target))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    let options = StoredThread::require(tx, thread)
+                        .await?
+                        .into_binding()?
+                        .session
+                        .options;
+                    let mode = mode
+                        .map(|mode| requests::choose(&options, &mode))
+                        .transpose()?;
+                    let (_, project) = store::read_chosen_access(tx, thread).await?;
+                    let target = mode.clone().or(project);
+                    Ok((mode, target))
+                })
             })
             .await?;
         if let Some(native) = target.and_then(|target| target.native) {

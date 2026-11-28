@@ -2,15 +2,11 @@
 
 use toasty::{Executor, Json, Model};
 use viz_protocol::{
-    Access, AccessMode, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId,
+    AccessMode, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId,
     Withdrawal,
 };
 
-use super::{
-    super::sql::{Conn, row},
-    from_json, json, now,
-    threads::StoredThread,
-};
+use super::{now, threads::StoredThread};
 use crate::{
     error::Error,
     workspace::decisions::requests::{self, Command},
@@ -142,35 +138,35 @@ pub(super) async fn project_access(
     })
 }
 
-/// Records a request that waits for an answer.
-pub(in crate::workspace) fn insert_request(
-    db: &Conn,
+/// SQLite generates `pending` from the inserted request state.
+pub(in crate::workspace) async fn insert_request(
+    db: &mut dyn Executor,
     thread: ThreadId,
     run: RunId,
-    body: &RequestBody,
+    body: RequestBody,
 ) -> Result<RunRequest, Error> {
+    let id = HarnessRequestId::new();
     let created_at = now();
-    let row = row(
-        db,
-        "INSERT INTO run_requests (id, thread, run, created_at, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        RETURNING id",
-        [
-            HarnessRequestId::new().into(),
-            thread.into(),
-            run.into(),
-            created_at.into(),
-            json(body)?.into(),
-            json(&RequestState::Pending)?.into(),
-        ],
-    )?
-    .expect("request INSERT RETURNING yielded one row");
+    let state = RequestState::Pending;
+    toasty::sql::statement(
+        "INSERT INTO run_requests (id, thread, run, created_at, body, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(id.as_uuid().as_bytes().to_vec())
+    .bind(thread.as_uuid().as_bytes().to_vec())
+    .bind(run.as_uuid().as_bytes().to_vec())
+    .bind(created_at)
+    .bind(super::json(&body)?)
+    .bind(super::json(&state)?)
+    .exec(db)
+    .await?;
     Ok(RunRequest {
-        id: row.id(0)?,
+        id,
         thread,
         run,
         created_at,
-        body: body.clone(),
-        state: RequestState::Pending,
+        body,
+        state,
     })
 }
 
@@ -203,37 +199,6 @@ pub(in crate::workspace) async fn withdraw_pending(
         }
     }
     Ok(threads)
-}
-
-/// The thread's chosen access mode and its project's default for the
-/// thread's harness.
-pub(in crate::workspace) fn chosen_access(
-    db: &Conn,
-    thread: ThreadId,
-) -> Result<(Option<AccessMode>, Option<AccessMode>), Error> {
-    let Some(mut row) = row(
-        db,
-        "SELECT t.access, p.access FROM threads AS t
-        LEFT JOIN project_access AS p ON p.project = t.project AND p.harness = t.harness
-        WHERE t.id = ?1",
-        [thread.into()],
-    )?
-    else {
-        return Err(Error::NoThread(thread));
-    };
-    let thread = row.opt_str(0)?.map(|text| from_json(&text)).transpose()?;
-    let project = row.opt_str(1)?.map(|text| from_json(&text)).transpose()?;
-    Ok((thread, project))
-}
-
-/// The thread's access, from the options its harness last reported.
-pub(in crate::workspace) fn access(
-    db: &Conn,
-    thread: ThreadId,
-    options: &[viz_protocol::ConfigOption],
-) -> Result<Access, Error> {
-    let (chosen, project) = chosen_access(db, thread)?;
-    Ok(requests::access(options, chosen.as_ref(), project.as_ref()))
 }
 
 pub(in crate::workspace) async fn save_thread_access(
