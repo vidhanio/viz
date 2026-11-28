@@ -22,10 +22,10 @@ mod task_result;
 mod user_row;
 mod work_log;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
-use rune_kit::{ScrollBar, ScrollBarStyle};
+use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
 use viz_client::protocol::{ForkSource, RequestBody, ThreadId};
 
 use self::{user_row::StackPos, work_log::EntryDetail};
@@ -92,6 +92,27 @@ pub struct TimelineRows {
     rev: Option<RowRevision>,
     version: u64,
     index: RowIndex,
+    /// Precomputed [`FileDiff`]s for tool rows in the active transcript, keyed
+    /// by tool row key and paired with a lightweight content signature so
+    /// unchanged tool diffs are never recomputed across frames or streaming
+    /// tokens.
+    tool_diffs: HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ToolDiffKey {
+    status: ToolBadge,
+    count: usize,
+    bytes: usize,
+}
+
+impl TimelineRows {
+    /// Returns the precomputed [`FileDiff`]s for `tool_key`, if present.
+    pub(super) fn tool_diffs(&self, tool_key: &str) -> Option<&[FileDiff]> {
+        self.tool_diffs
+            .get(tool_key)
+            .map(|(_, diffs)| diffs.as_slice())
+    }
 }
 
 #[derive(Default)]
@@ -441,6 +462,36 @@ pub fn sync_rows(s: &mut Desktop) {
         return;
     }
     let index = RowIndex::new(s, forked_from, has_pending_requests, has_status);
+    let thread = s.model.transcript();
+    let mut next_diffs = HashMap::new();
+    for item in thread.items.iter().chain(&thread.acp_partial) {
+        if let TimelineItem::Tool(tool) = item
+            && tool.record.diffs().next().is_some()
+        {
+            let sig = ToolDiffKey {
+                status: tool.status,
+                count: tool.record.diffs().count(),
+                bytes: tool
+                    .record
+                    .diffs()
+                    .map(|d| {
+                        d.new_text.len()
+                            + d.old_text.as_ref().map_or(0, String::len)
+                            + d.skip as usize
+                    })
+                    .sum(),
+            };
+            let entry = match s.widgets.timeline_rows.tool_diffs.remove(&tool.key) {
+                Some((prev_sig, files)) if prev_sig == sig => (prev_sig, files),
+                _ => (
+                    sig,
+                    tool.record.diffs().map(diff_card::projected_diff).collect(),
+                ),
+            };
+            next_diffs.insert(tool.key.clone(), entry);
+        }
+    }
+    s.widgets.timeline_rows.tool_diffs = next_diffs;
     s.widgets.timeline_rows.rev = Some(rev);
     s.widgets.timeline_rows.version = s.widgets.timeline_rows.version.wrapping_add(1);
     s.widgets.timeline_rows.index = index;

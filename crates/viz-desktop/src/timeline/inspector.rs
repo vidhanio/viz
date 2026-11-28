@@ -123,7 +123,7 @@ fn activity_markdown(
     t: &Theme,
 ) -> El {
     let prepared = super::markdown::prepare_entity_markdown(body, &s.model);
-    let mut markdown = Markdown::new(prepared.as_ref().to_owned())
+    let mut markdown = Markdown::new(prepared.text.into_owned())
         .style(t.markdown().body_font(font).text(color))
         .streaming(streaming)
         .selectable(interactive)
@@ -131,7 +131,7 @@ fn activity_markdown(
         .copy_source(interactive);
     if interactive {
         let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
-        markdown = super::markdown::with_entity_pills(markdown, &prepared, &s.model, cwd, t);
+        markdown = super::markdown::with_entity_pills(markdown, prepared.tooltips, cwd, t);
     }
     markdown.build(&t.k).w_full()
 }
@@ -268,7 +268,7 @@ fn dynamic_tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
             .child(ui::rule(t))
             .child(output_scroll(
                 "mcp-out",
-                tool_output(s, trimmed, false, streaming, t),
+                tool_output(s, trimmed, tool.output_is_json, streaming, t),
                 240.0,
                 streaming,
                 t,
@@ -327,7 +327,13 @@ fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) ->
         .child(ui::rule(t))
         .child(output_scroll(
             "plain-scroll",
-            tool_output(s, tool.output.trim_end(), mono, streaming, t),
+            tool_output(
+                s,
+                tool.output.trim_end(),
+                mono || tool.output_is_json,
+                streaming,
+                t,
+            ),
             CMD_OUTPUT_MAX_H,
             streaming,
             t,
@@ -346,10 +352,7 @@ fn section_head(label: &str, t: &Theme) -> El {
 /// Keep source reads and structured JSON literal. Text results from other
 /// tools use the same Markdown renderer as reasoning.
 fn tool_output(s: &Desktop, body: &str, literal: bool, streaming: bool, t: &Theme) -> El {
-    if literal
-        || (body.trim_start().starts_with(['{', '['])
-            && serde_json::from_str::<serde_json::Value>(body).is_ok())
-    {
+    if literal {
         literal_output(body, t)
     } else {
         activity_markdown(s, body, t.ui, t.text, streaming, true, t)

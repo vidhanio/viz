@@ -176,7 +176,7 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
         _ => Vec::new(),
     };
     if !matches!(page.view, View::Folders(_)) {
-        let mut ranker = FuzzyRanker::new(&page.query, false);
+        let ranker = FuzzyRanker::new(&page.query, false);
         let mut scored: Vec<_> = options
             .into_iter()
             .filter_map(|item| {

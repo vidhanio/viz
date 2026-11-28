@@ -20,19 +20,21 @@ pub struct DraftOutline {
     pub pills: Vec<viz_client::core::DraftPill>,
     pub char_count: usize,
     marks: Vec<(Range<usize>, String)>,
-    decorations: [Decorations; 2],
+    dark: bool,
+    decorations: Decorations,
     fences: Vec<Fence>,
     continuations: std::collections::BTreeMap<usize, LineContinuation>,
 }
 
 impl DraftOutline {
-    pub fn parse(edit: &mut TextEdit) -> Self {
+    pub fn parse(edit: &mut TextEdit, dark: bool) -> Self {
         let mut out = Self {
             char_count: edit.text.chars().count(),
             marks: edit
                 .pills()
                 .map(|(range, mark)| (range, mark.to_owned()))
                 .collect(),
+            dark,
             ..Self::default()
         };
         out.pills = out
@@ -55,24 +57,22 @@ impl DraftOutline {
             text,
             Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
         );
-        let themes = [Theme::get(false), Theme::get(true)];
+        let theme = Theme::get(dark);
         for (_, def) in parser.reference_definitions().iter() {
             if let Some(slice) = text.get(def.span.clone())
                 && let Some(close) = slice.find("]:")
             {
                 let start = def.span.start;
                 let end = start + close + 2;
-                for (style, theme) in out.decorations.iter_mut().zip(themes) {
-                    style.spans.push(
-                        Span::new(start, end)
-                            .mono()
-                            .color(theme.accent_text.alpha(0.75)),
-                    );
-                    if end < def.span.end {
-                        style
-                            .spans
-                            .push(Span::new(end, def.span.end).mono().color(theme.faint));
-                    }
+                out.decorations.spans.push(
+                    Span::new(start, end)
+                        .mono()
+                        .color(theme.accent_text.alpha(0.75)),
+                );
+                if end < def.span.end {
+                    out.decorations
+                        .spans
+                        .push(Span::new(end, def.span.end).mono().color(theme.faint));
                 }
             }
         }
@@ -93,7 +93,7 @@ impl DraftOutline {
                 Event::End(TagEnd::CodeBlock) => {
                     if let Some((start, info)) = fence.take() {
                         let parsed = Fence::new(text, start..range.end, body_end);
-                        parsed.decorate(text, &info, &mut out.decorations, themes);
+                        parsed.decorate(text, &info, &mut out.decorations, theme);
                         out.fences.push(parsed);
                         body_end = 0;
                     }
@@ -118,9 +118,7 @@ impl DraftOutline {
             if overlaps_pill(range.start, range.end, &masks) && is_inline_event(&event) {
                 continue;
             }
-            for (style, theme) in out.decorations.iter_mut().zip(themes) {
-                decorate_event(text, &event, range.clone(), theme, style);
-            }
+            decorate_event(text, &event, range.clone(), theme, &mut out.decorations);
         }
         out
     }
@@ -132,8 +130,14 @@ impl DraftOutline {
             .map(|(range, mark)| (range.clone(), mark.as_str())))
     }
 
-    pub fn decorations(&self, theme: &Theme) -> &Decorations {
-        &self.decorations[usize::from(theme.k.dark)]
+    /// Whether [`Self::decorations`] was built for the given `dark` mode.
+    #[must_use]
+    pub const fn matches_theme(&self, dark: bool) -> bool {
+        self.dark == dark
+    }
+
+    pub const fn decorations(&self) -> &Decorations {
+        &self.decorations
     }
 
     pub fn in_fence(&self, caret: usize) -> bool {
@@ -562,7 +566,7 @@ impl Fence {
         }
     }
 
-    fn decorate(&self, text: &str, info: &str, styles: &mut [Decorations; 2], themes: [&Theme; 2]) {
+    fn decorate(&self, text: &str, info: &str, style: &mut Decorations, theme: &Theme) {
         let opening = text.get(self.opening.clone()).unwrap_or("");
         let first = opening.as_bytes().first().copied().unwrap_or(b'`');
         let ticks = opening.bytes().take_while(|&byte| byte == first).count();
@@ -571,37 +575,35 @@ impl Fence {
         let label_end = label_start + label.split_whitespace().next().map_or(0, str::len);
         let body_slice = text.get(self.body.clone()).unwrap_or("");
         let syntax = highlight(info.split_whitespace().next(), body_slice);
-        for (style, theme) in styles.iter_mut().zip(themes) {
-            for range in [
-                self.opening.start..label_start,
-                label_end..self.opening.end,
-                self.closing.clone(),
-            ] {
-                if !range.is_empty() {
-                    style
-                        .spans
-                        .push(Span::new(range.start, range.end).mono().color(theme.faint));
-                }
-            }
-            if label_start < label_end {
-                style.spans.push(
-                    Span::new(label_start, label_end)
-                        .mono()
-                        .color(theme.accent_text.alpha(0.85)),
-                );
-            }
-            if !self.body.is_empty() {
+        for range in [
+            self.opening.start..label_start,
+            label_end..self.opening.end,
+            self.closing.clone(),
+        ] {
+            if !range.is_empty() {
                 style
                     .spans
-                    .push(Span::new(self.body.start, self.body.end).mono());
-                style.spans.extend(
-                    theme
-                        .syntax
-                        .spans(&syntax, self.body.start)
-                        .into_iter()
-                        .map(Span::mono),
-                );
+                    .push(Span::new(range.start, range.end).mono().color(theme.faint));
             }
+        }
+        if label_start < label_end {
+            style.spans.push(
+                Span::new(label_start, label_end)
+                    .mono()
+                    .color(theme.accent_text.alpha(0.85)),
+            );
+        }
+        if !self.body.is_empty() {
+            style
+                .spans
+                .push(Span::new(self.body.start, self.body.end).mono());
+            style.spans.extend(
+                theme
+                    .syntax
+                    .spans(&syntax, self.body.start)
+                    .into_iter()
+                    .map(Span::mono),
+            );
         }
     }
 }

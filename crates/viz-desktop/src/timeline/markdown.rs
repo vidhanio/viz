@@ -24,21 +24,50 @@ const MAX_PILL_LABEL_CHARS: usize = 42;
 /// Exact byte length of a prefixed `UUIDv7` entity identifier (`4 + 36`).
 const ENTITY_ID_LEN: usize = 40;
 
+/// Result of a single-pass entity rewrite over Markdown prose, pairing the
+/// rewritten Markdown with resolved `viz://` hover tooltips so callers never
+/// parse the document twice.
+pub struct PreparedMarkdown<'a> {
+    /// Markdown with bare `viz://` URIs and entity IDs rewritten into links.
+    pub text: Cow<'a, str>,
+    /// Pre-resolved hover tooltips keyed by canonical `viz://` URI string.
+    pub tooltips: HashMap<String, String>,
+}
+
+/// Escapes `\` and square brackets inside a Markdown link label.
+#[must_use]
+pub fn escape_link_label(label: &str) -> Cow<'_, str> {
+    if !label.contains(['\\', '[', ']']) {
+        return Cow::Borrowed(label);
+    }
+    Cow::Owned(
+        label
+            .replace('\\', "\\\\")
+            .replace('[', "\\[")
+            .replace(']', "\\]"),
+    )
+}
+
 /// Rewrites bare `viz://` URIs and bare prefixed entity IDs (`thr_…`, `tsk_…`,
 /// `ent_…`, `prj_…`) in Markdown prose and exact single-ID inline code spans
-/// into canonical Markdown links with live titles resolved from `model`.
+/// into canonical Markdown links with live titles and tooltips resolved from
+/// `model` in a single `pulldown_cmark` pass.
 ///
 /// Fenced/indented code blocks, multi-token inline code spans, and existing
 /// Markdown links are preserved verbatim.
 #[must_use]
-pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> Cow<'a, str> {
+pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> PreparedMarkdown<'a> {
     if !might_contain_viz_entity(source) {
-        return Cow::Borrowed(source);
+        return PreparedMarkdown {
+            text: Cow::Borrowed(source),
+            tooltips: HashMap::new(),
+        };
     }
 
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
+    let mut tooltips: HashMap<String, String> = HashMap::new();
     let mut in_code_block = 0usize;
     let mut in_link = 0usize;
 
@@ -46,17 +75,35 @@ pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> Cow<'a, st
         match event {
             Event::Start(Tag::CodeBlock(_)) => in_code_block += 1,
             Event::End(TagEnd::CodeBlock) => in_code_block = in_code_block.saturating_sub(1),
-            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => in_link += 1,
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                in_link += 1;
+                if dest_url.starts_with("viz://")
+                    && !tooltips.contains_key(dest_url.as_ref())
+                    && let Some(uri) = VizUri::parse(&dest_url)
+                {
+                    tooltips.insert(
+                        dest_url.as_ref().to_owned(),
+                        resolve_viz_tooltip(&uri, model),
+                    );
+                }
+            }
+            Event::Start(Tag::Image { .. }) => in_link += 1,
             Event::End(TagEnd::Link | TagEnd::Image) => in_link = in_link.saturating_sub(1),
             Event::Code(code) if in_code_block == 0 && in_link == 0 => {
                 let trimmed = code.trim();
                 if let Some(uri) = parse_exact_entity(trimmed) {
-                    replacements.push((range, format_entity_link(&uri, model)));
+                    replacements.push((range, format_entity_link(&uri, model, &mut tooltips)));
                 }
             }
             Event::Text(_) if in_code_block == 0 && in_link == 0 => {
                 if let Some(slice) = source.get(range.clone()) {
-                    scan_prose_entities(slice, range.start, model, &mut replacements);
+                    scan_prose_entities(
+                        slice,
+                        range.start,
+                        model,
+                        &mut replacements,
+                        &mut tooltips,
+                    );
                 }
             }
             _ => {}
@@ -64,7 +111,10 @@ pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> Cow<'a, st
     }
 
     if replacements.is_empty() {
-        return Cow::Borrowed(source);
+        return PreparedMarkdown {
+            text: Cow::Borrowed(source),
+            tooltips,
+        };
     }
 
     replacements.sort_by_key(|(range, _)| range.start);
@@ -79,7 +129,10 @@ pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> Cow<'a, st
         cursor = range.end;
     }
     out.push_str(&source[cursor..]);
-    Cow::Owned(out)
+    PreparedMarkdown {
+        text: Cow::Owned(out),
+        tooltips,
+    }
 }
 
 /// Applies the shared flat horizontal-rule table styling onto a
@@ -116,14 +169,12 @@ pub fn with_table_style(
 /// pills, routing every link click to [`TimelineMsg::OpenUrl`].
 pub fn with_entity_pills(
     md: Markdown,
-    prepared: &str,
-    model: &Model,
+    tooltips: HashMap<String, String>,
     cwd: Option<&str>,
     t: &Theme,
 ) -> Markdown {
     let palette = crate::ui::EntityPalette::from_theme(t);
     let cwd_owned = cwd.map(|p| p.trim_end_matches('/').to_owned());
-    let tooltips = collect_viz_tooltips(prepared, model);
 
     md.on_link_tx(|s: &mut Desktop, url: &str, tx: &mut Tx| {
         s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(url.to_owned())), tx);
@@ -206,6 +257,7 @@ fn scan_prose_entities(
     base: usize,
     model: &Model,
     out: &mut Vec<(Range<usize>, String)>,
+    tooltips: &mut HashMap<String, String>,
 ) {
     let bytes = slice.as_bytes();
     let mut i = 0usize;
@@ -227,7 +279,7 @@ fn scan_prose_entities(
             if let Some(uri) = VizUri::parse(&slice[i..trimmed_end]) {
                 out.push((
                     (base + i)..(base + trimmed_end),
-                    format_entity_link(&uri, model),
+                    format_entity_link(&uri, model, tooltips),
                 ));
                 i = trimmed_end;
                 continue;
@@ -241,7 +293,7 @@ fn scan_prose_entities(
             let uri = entity.to_uri();
             out.push((
                 (base + i)..(base + i + ENTITY_ID_LEN),
-                format_entity_link(&uri, model),
+                format_entity_link(&uri, model, tooltips),
             ));
             i += ENTITY_ID_LEN;
             continue;
@@ -284,14 +336,19 @@ const fn is_uri_char(byte: u8) -> bool {
     byte.is_ascii_graphic() && !matches!(byte, b'<' | b'>' | b'"' | b'\'' | b'`')
 }
 
-fn format_entity_link(uri: &VizUri, model: &Model) -> String {
+fn format_entity_link(
+    uri: &VizUri,
+    model: &Model,
+    tooltips: &mut HashMap<String, String>,
+) -> String {
     let label = resolve_entity_label(uri, model);
-    let escaped = label
-        .replace('\\', "\\\\")
-        .replace('[', "\\[")
-        .replace(']', "\\]");
-    let mut link = String::with_capacity(escaped.len() + 64);
-    let _ = write!(link, "[{escaped}]({uri})");
+    let escaped = escape_link_label(&label);
+    let uri_str = uri.to_string();
+    tooltips
+        .entry(uri_str.clone())
+        .or_insert_with(|| resolve_viz_tooltip(uri, model));
+    let mut link = String::with_capacity(escaped.len() + uri_str.len() + 4);
+    let _ = write!(link, "[{escaped}]({uri_str})");
     link
 }
 
@@ -373,31 +430,6 @@ fn resolve_model_display<'a>(model: &'a Model, harness: Option<&str>, value: &'a
         }
     }
     value
-}
-
-fn collect_viz_tooltips(prepared: &str, model: &Model) -> HashMap<String, String> {
-    let mut tips = HashMap::new();
-    if !prepared.contains("viz://") {
-        return tips;
-    }
-    for (event, _) in Parser::new_ext(
-        prepared,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    )
-    .into_offset_iter()
-    {
-        if let Event::Start(Tag::Link { dest_url, .. }) = event
-            && dest_url.starts_with("viz://")
-            && !tips.contains_key(dest_url.as_ref())
-            && let Some(uri) = VizUri::parse(&dest_url)
-        {
-            tips.insert(
-                dest_url.as_ref().to_owned(),
-                resolve_viz_tooltip(&uri, model),
-            );
-        }
-    }
-    tips
 }
 
 fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {

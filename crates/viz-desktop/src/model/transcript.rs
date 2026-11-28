@@ -388,6 +388,9 @@ pub struct ToolRow {
     pub exit_signal: Option<String>,
     /// Display-ready result text or running output.
     pub output: String,
+    /// True when [`Self::output`] parses as a JSON object or array, computed
+    /// once during tool projection rather than reparsed each frame.
+    pub output_is_json: bool,
     /// True when the beginning of terminal output was dropped.
     pub terminal_truncated: bool,
     /// Stored byte size when the wire tool entry was trimmed; cleared once

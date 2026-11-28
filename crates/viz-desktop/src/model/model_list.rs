@@ -252,7 +252,7 @@ fn searched<'a>(
     row: &impl Fn(&Catalog<'a>, &'a OptionChoice) -> ModelRow<'a>,
     items: &mut Vec<ListItem<'a>>,
 ) {
-    let mut ranker = FuzzyRanker::new(query, false);
+    let ranker = FuzzyRanker::new(query, false);
     for catalog in catalogs {
         if locked && !catalog.own {
             continue;

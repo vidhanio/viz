@@ -225,12 +225,11 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
     let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
     let prepared = super::markdown::prepare_entity_markdown(source, &s.model);
     let md = super::markdown::with_entity_pills(
-        Markdown::new(prepared.as_ref().to_owned())
+        Markdown::new(prepared.text.into_owned())
             .style(t.markdown().body_font(t.ui))
             .selectable(true)
             .copy_source(true),
-        &prepared,
-        &s.model,
+        prepared.tooltips,
         cwd,
         t,
     )

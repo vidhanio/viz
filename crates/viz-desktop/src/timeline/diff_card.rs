@@ -21,21 +21,28 @@ const MAX_DIFF_LINES: usize = 300;
 /// Maximum scroll height for an inline diff preview card (`260pt`).
 const DIFF_SCROLL_MAX_H: f32 = 260.0;
 
-/// Renders the file changes reported by a mounted tool inspector.
+/// Renders the file changes reported by a mounted tool inspector using the
+/// [`FileDiff`]s precomputed when the tool row was built or updated.
 pub fn file_diffs_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
+    let precomputed = s.widgets.timeline_rows.tool_diffs(&tool.key);
     col()
         .role("group")
         .label("File changes")
         .w_full()
         .gap(S8)
         .children(tool.record.diffs().enumerate().map(|(index, diff)| {
-            let file = projected_diff(diff);
             let header = diff_header(s, diff, &tool.key, index, t);
-            diff_card(&file, header, diff.skip != 0, t).key(format!("diff-{index}"))
+            if let Some(file) = precomputed.and_then(|files| files.get(index)) {
+                diff_card(file, header, diff.skip != 0, t).key(format!("diff-{index}"))
+            } else {
+                let file = projected_diff(diff);
+                diff_card(&file, header, diff.skip != 0, t).key(format!("diff-{index}"))
+            }
         }))
 }
 
-fn projected_diff(diff: &ToolDiff) -> FileDiff {
+/// Computes the line- and word-level [`FileDiff`] for one wire [`ToolDiff`].
+pub(super) fn projected_diff(diff: &ToolDiff) -> FileDiff {
     let mut file = FileDiff::between(
         diff.old_text.as_ref().map(|_| diff.path.clone()),
         Some(diff.path.clone()),
@@ -172,6 +179,16 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
+                    if let Some(file) = s
+                        .widgets
+                        .timeline_rows
+                        .tool_diffs(&tool_key)
+                        .and_then(|files| files.get(index))
+                        .filter(|file| file.new_path.as_deref() == Some(diff_path.as_str()))
+                    {
+                        s.dispatch(Msg::Timeline(TimelineMsg::CopyText(file.patch())), tx);
+                        return;
+                    }
                     let transcript = s.model.transcript();
                     let diff = transcript
                         .acp_partial

@@ -167,6 +167,8 @@ pub enum EditTarget {
     HomeProjectQuery,
     /// Home context strip branch picker search input.
     DraftBranchQuery,
+    /// Git branch picker search input.
+    GitQuery,
 }
 
 /// Mutation applied to a shell-owned [`rune::TextEdit`] widget.

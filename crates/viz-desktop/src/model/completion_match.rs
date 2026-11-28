@@ -25,7 +25,7 @@ const MAX_MODEL_RESULTS: usize = 40;
 /// commands + skills exposed as `/skill:<name>`).
 #[must_use]
 pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<SlashEntry> {
-    let mut ranker = FuzzyRanker::new(query, false);
+    let ranker = FuzzyRanker::new(query, false);
     let mut out = Vec::new();
     let harness_commands = available_commands(model);
     if at_start {
@@ -47,7 +47,7 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
             ),
         ];
         for (name, description, builtin) in builtins {
-            if let Some(score) = score_named_item(&mut ranker, name, description) {
+            if let Some(score) = score_named_item(&ranker, name, description) {
                 let is_harness_compact = builtin == BuiltinCommand::Compact
                     && harness_commands
                         .iter()
@@ -79,7 +79,7 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
         {
             continue;
         }
-        if let Some(score) = score_named_item(&mut ranker, &display_name, desc) {
+        if let Some(score) = score_named_item(&ranker, &display_name, desc) {
             out.push(SlashEntry {
                 name: display_name,
                 description: command.description.clone(),
@@ -96,13 +96,13 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
 /// Ranked `$` skills advertised by the active thread or harness.
 #[must_use]
 pub fn matching_skills(model: &Model, query: &str) -> Vec<SkillEntry> {
-    let mut ranker = FuzzyRanker::new(query, false);
+    let ranker = FuzzyRanker::new(query, false);
     let mut out = Vec::new();
     for command in available_commands(model) {
         if command.source != CommandSource::Skill {
             continue;
         }
-        if let Some(score) = score_named_item(&mut ranker, &command.name, &command.description) {
+        if let Some(score) = score_named_item(&ranker, &command.name, &command.description) {
             out.push(SkillEntry {
                 name: command.name.clone(),
                 description: command.description.clone(),
@@ -126,7 +126,7 @@ pub fn matching_files(model: &Model, query: &str) -> Vec<FileSearchMatch> {
     if trimmed.is_empty() || completion.files_query.as_deref() == Some(query) {
         return files.clone();
     }
-    let mut ranker = FuzzyRanker::new(trimmed, true);
+    let ranker = FuzzyRanker::new(trimmed, true);
     let mut scored: Vec<(u32, &FileSearchMatch)> = files
         .iter()
         .filter_map(|matched| {
@@ -164,8 +164,8 @@ pub fn matching_models(model: &Model, query: &str) -> Vec<ModelEntry> {
 pub fn matching_models_counted(model: &Model, query: &str) -> (Vec<ModelEntry>, usize) {
     let trimmed = query.trim();
     let (model_query, thinking_query) = split_model_query(trimmed);
-    let mut model_ranker = FuzzyRanker::new(model_query, false);
-    let mut thinking_ranker = thinking_query
+    let model_ranker = FuzzyRanker::new(model_query, false);
+    let thinking_ranker = thinking_query
         .filter(|q| !q.is_empty())
         .map(|q| FuzzyRanker::new(q, false));
 
@@ -187,9 +187,9 @@ pub fn matching_models_counted(model: &Model, query: &str) -> (Vec<ModelEntry>, 
             options,
             own,
             active_model.as_ref(),
-            &mut model_ranker,
+            &model_ranker,
             thinking_query,
-            thinking_ranker.as_mut(),
+            thinking_ranker.as_ref(),
             &mut out,
         );
     }
@@ -206,9 +206,9 @@ pub fn matching_models_counted(model: &Model, query: &str) -> (Vec<ModelEntry>, 
             scope.options,
             true,
             active_model.as_ref(),
-            &mut model_ranker,
+            &model_ranker,
             thinking_query,
-            thinking_ranker.as_mut(),
+            thinking_ranker.as_ref(),
             &mut out,
         );
     }
@@ -243,9 +243,9 @@ fn collect_harness_models(
     options: &[ConfigOption],
     own_harness: bool,
     active_model: Option<&super::ModelRef>,
-    model_ranker: &mut FuzzyRanker,
+    model_ranker: &FuzzyRanker,
     thinking_query: Option<&str>,
-    mut thinking_ranker: Option<&mut FuzzyRanker>,
+    thinking_ranker: Option<&FuzzyRanker>,
     out: &mut Vec<ModelEntry>,
 ) {
     let Some(model_opt) = options
@@ -311,7 +311,7 @@ fn collect_harness_models(
             any_per_model_thinking,
         );
 
-        let matched_thinking = if let Some(ranker) = thinking_ranker.as_deref_mut() {
+        let matched_thinking = if let Some(ranker) = thinking_ranker {
             let best = thinking_levels
                 .iter()
                 .enumerate()
@@ -397,7 +397,7 @@ fn split_model_query(query: &str) -> (&str, Option<&str>) {
 )]
 #[must_use]
 pub fn matching_threads_and_tasks(model: &Model, query: &str) -> Vec<ThreadMentionEntry> {
-    let mut ranker = FuzzyRanker::new(query, false);
+    let ranker = FuzzyRanker::new(query, false);
     let mut out = Vec::new();
 
     for thread in model.cache().threads() {
@@ -546,7 +546,7 @@ fn infer_skill_origin(name: &str, description: &str) -> SkillOrigin {
     }
 }
 
-fn score_named_item(ranker: &mut FuzzyRanker, name: &str, description: &str) -> Option<u32> {
+fn score_named_item(ranker: &FuzzyRanker, name: &str, description: &str) -> Option<u32> {
     if ranker.is_empty() {
         return Some(0);
     }

@@ -258,6 +258,7 @@ impl Desktop {
             EditTarget::ModelQuery => &mut self.widgets.model_query,
             EditTarget::HomeProjectQuery => &mut self.widgets.home_project_query,
             EditTarget::DraftBranchQuery => &mut self.widgets.draft_branch_query,
+            EditTarget::GitQuery => &mut self.widgets.git_query,
         }
     }
 }

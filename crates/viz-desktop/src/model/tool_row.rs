@@ -51,6 +51,9 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
         record.output_text()
     }
     .unwrap_or_default();
+    let trimmed_output = output.trim();
+    let output_is_json = trimmed_output.starts_with(['{', '['])
+        && serde_json::from_str::<serde_json::Value>(trimmed_output).is_ok();
     let exit = record.exit.as_ref().or_else(|| {
         record
             .terminals
@@ -90,6 +93,7 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
         exit_code,
         exit_signal,
         output,
+        output_is_json,
         terminal_truncated,
         full: None,
         record: record.clone(),

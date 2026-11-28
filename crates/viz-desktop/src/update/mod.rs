@@ -7,7 +7,7 @@ mod composer;
 mod composer_actions;
 mod drafts;
 mod git;
-pub use git::GitMsg;
+pub use git::{GIT_BRANCH_SEARCH, GitMsg};
 mod home;
 pub mod model_picker;
 mod model_picker_keys;
@@ -93,13 +93,52 @@ pub enum Msg {
 }
 
 impl Msg {
-    pub(crate) fn uses_draft(&self) -> bool {
+    pub(crate) const fn uses_draft(&self) -> bool {
         match self {
-            Self::Composer(_)
-            | Self::Selection(_)
-            | Self::Sidebar(_)
-            | Self::Palette(_)
-            | Self::ModelPicker(_) => true,
+            Self::Composer(msg) => matches!(
+                msg,
+                ComposerMsg::DraftChanged
+                    | ComposerMsg::SendInput
+                    | ComposerMsg::QueueInput
+                    | ComposerMsg::StartAttachments(_)
+                    | ComposerMsg::RemoveAttachment(_)
+                    | ComposerMsg::InsertAttachmentRef(_)
+                    | ComposerMsg::HistoryStep { .. }
+                    | ComposerMsg::EditQueued(_)
+                    | ComposerMsg::CancelEditQueued
+                    | ComposerMsg::RemoveQueued(_)
+                    | ComposerMsg::PollCompletion { .. }
+                    | ComposerMsg::CompletionKey { .. }
+                    | ComposerMsg::ChooseCompletion { .. }
+                    | ComposerMsg::ChooseCompletionThinking { .. }
+                    | ComposerMsg::HomeProjectKey(_)
+                    | ComposerMsg::DraftBranchKey(_)
+            ),
+            Self::Selection(msg) => !matches!(
+                msg,
+                SelectionMsg::MoveThread { .. } | SelectionMsg::Reconnect
+            ),
+            Self::Sidebar(msg) => matches!(
+                msg,
+                SidebarMsg::NewThread
+                    | SidebarMsg::NewThreadIn { .. }
+                    | SidebarMsg::OpenDraft(_)
+                    | SidebarMsg::DiscardDraft(_)
+                    | SidebarMsg::JumpToIndex { .. }
+            ),
+            Self::Palette(msg) => matches!(
+                msg,
+                PaletteMsg::Key { .. } | PaletteMsg::Choose(_) | PaletteMsg::Project(_)
+            ),
+            Self::ModelPicker(msg) => matches!(
+                msg,
+                ModelPickerMsg::Choose(_)
+                    | ModelPickerMsg::ChooseLevel { .. }
+                    | ModelPickerMsg::SetOption { .. }
+                    | ModelPickerMsg::SetFast(_)
+                    | ModelPickerMsg::Key(_)
+                    | ModelPickerMsg::ChooseAccess(_)
+            ),
             Self::Timeline(msg) => matches!(
                 msg,
                 TimelineMsg::OpenThreadLink { .. }

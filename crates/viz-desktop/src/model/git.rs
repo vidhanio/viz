@@ -43,8 +43,9 @@ pub struct GitState {
     pub query: String,
     pub branch_highlight: Option<String>,
     pub branches: Option<BranchList>,
-    pub branch_choices: Vec<BranchChoice>,
-    pub branch_choices_rev: u64,
+    /// Bumped whenever the branch list, query, or current branch changes so
+    /// virtualized rows re-measure.
+    pub branches_rev: u64,
     pub remote_base: bool,
     pub error: Option<String>,
     pub generation: Option<super::Ticket>,
@@ -53,39 +54,85 @@ pub struct GitState {
 }
 
 impl GitState {
-    /// Rebuilds [`Self::branch_choices`] from the current branch page, active
-    /// checkout branch, search query, and worktree creation toggle.
-    pub fn sync_branch_choices(&mut self) {
-        let current = self.status.as_ref().and_then(|s| s.branch.as_deref());
-        let mut rows = Vec::new();
-        if let Some(page) = &self.branches {
-            rows.extend(page.branches.iter().map(|branch| {
-                let tag = if current == Some(&branch.name) {
-                    "current"
-                } else if branch.checked_out_elsewhere {
-                    "worktree"
-                } else if branch.remote {
-                    "remote"
-                } else if page.default.as_deref() == Some(&branch.name) {
-                    "default"
-                } else {
-                    ""
-                };
-                BranchChoice {
-                    key: format!("branch-{}", branch.name),
-                    title: branch.name.clone(),
-                    tag,
-                    disabled: false,
-                    action: BranchChoiceAction::Choose {
-                        name: branch.name.clone(),
-                        upstream: branch.upstream.clone(),
-                        create: false,
-                    },
-                }
-            }));
-            let name = self.query.split_whitespace().collect::<Vec<_>>().join("-");
-            if !name.is_empty() && !page.branches.iter().any(|branch| branch.name == name) {
-                rows.push(BranchChoice {
+    /// Marks the branch picker rows dirty for virtual list invalidation.
+    pub const fn bump_branches_rev(&mut self) {
+        self.branches_rev = self.branches_rev.wrapping_add(1);
+    }
+
+    /// Normalized candidate branch name when [`Self::query`] does not match an
+    /// existing ref on the current page.
+    fn create_branch_name(&self, page: &BranchList) -> Option<String> {
+        let name = self.query.split_whitespace().collect::<Vec<_>>().join("-");
+        (!name.is_empty() && !page.branches.iter().any(|branch| branch.name == name))
+            .then_some(name)
+    }
+
+    /// Number of derived rows in the branch picker (refs + optional create +
+    /// optional load-more).
+    #[must_use]
+    pub fn branch_choice_count(&self) -> usize {
+        let Some(page) = &self.branches else {
+            return 0;
+        };
+        page.branches.len()
+            + usize::from(self.create_branch_name(page).is_some())
+            + usize::from(page.next.is_some())
+    }
+
+    /// Stable element key of derived branch choice `index`.
+    #[must_use]
+    pub fn branch_choice_key(&self, index: usize) -> Option<String> {
+        let page = self.branches.as_ref()?;
+        if let Some(branch) = page.branches.get(index) {
+            return Some(format!("branch-{}", branch.name));
+        }
+        let mut cursor = page.branches.len();
+        if self.create_branch_name(page).is_some() {
+            if index == cursor {
+                return Some("create-git-branch".to_owned());
+            }
+            cursor += 1;
+        }
+        if page.next.is_some() && index == cursor {
+            return Some("git-branch-next".to_owned());
+        }
+        None
+    }
+
+    /// Derives branch choice `index` directly from the paged ref list, current
+    /// checkout branch, and search query without caching a duplicate vector.
+    #[must_use]
+    pub fn branch_choice(&self, index: usize) -> Option<BranchChoice> {
+        let page = self.branches.as_ref()?;
+        if let Some(branch) = page.branches.get(index) {
+            let current = self.status.as_ref().and_then(|s| s.branch.as_deref());
+            let tag = if current == Some(&branch.name) {
+                "current"
+            } else if branch.checked_out_elsewhere {
+                "worktree"
+            } else if branch.remote {
+                "remote"
+            } else if page.default.as_deref() == Some(&branch.name) {
+                "default"
+            } else {
+                ""
+            };
+            return Some(BranchChoice {
+                key: format!("branch-{}", branch.name),
+                title: branch.name.clone(),
+                tag,
+                disabled: false,
+                action: BranchChoiceAction::Choose {
+                    name: branch.name.clone(),
+                    upstream: branch.upstream.clone(),
+                    create: false,
+                },
+            });
+        }
+        let mut cursor = page.branches.len();
+        if let Some(name) = self.create_branch_name(page) {
+            if index == cursor {
+                return Some(BranchChoice {
                     key: "create-git-branch".into(),
                     title: format!("Create branch {name}"),
                     tag: "",
@@ -97,20 +144,25 @@ impl GitState {
                     },
                 });
             }
-            if page.next.is_some() {
-                rows.push(BranchChoice {
-                    key: "git-branch-next".into(),
-                    title: "Load more branches".into(),
-                    tag: "",
-                    disabled: false,
-                    action: BranchChoiceAction::MoreBranches,
-                });
-            }
+            cursor += 1;
         }
-        if rows != self.branch_choices {
-            self.branch_choices = rows;
-            self.branch_choices_rev = self.branch_choices_rev.wrapping_add(1);
+        if page.next.is_some() && index == cursor {
+            return Some(BranchChoice {
+                key: "git-branch-next".into(),
+                title: "Load more branches".into(),
+                tag: "",
+                disabled: false,
+                action: BranchChoiceAction::MoreBranches,
+            });
         }
+        None
+    }
+
+    /// Returns whether any derived branch choice currently has `key`.
+    #[must_use]
+    pub fn has_branch_choice_key(&self, key: &str) -> bool {
+        (0..self.branch_choice_count())
+            .any(|idx| self.branch_choice_key(idx).as_deref() == Some(key))
     }
 }
 

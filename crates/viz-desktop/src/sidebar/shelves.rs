@@ -22,7 +22,8 @@ const SETTLED_MAX_HEIGHT: f32 = 120.0;
 /// threads sit on top, set off from the rest by a divider rather than a header.
 pub(super) fn primary_shelves(
     s: &Desktop,
-    outline: &SidebarOutline<'_>,
+    outline: &SidebarOutline,
+    now: i64,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
@@ -41,16 +42,19 @@ pub(super) fn primary_shelves(
         outline
             .drafts
             .iter()
-            .map(|preview| motion::fold_row(draft::draft_card(preview, t))),
+            .map(|preview| motion::fold_row(draft::draft_card(s, preview, t))),
     );
 
-    let mut card =
-        |thread, shelf| motion::fold_row(card::thread_card(s, outline, thread, shelf, t, layer));
+    let mut card = |id, shelf| {
+        m.summary(id).map(|thread| {
+            motion::fold_row(card::thread_card(s, outline, thread, shelf, now, t, layer))
+        })
+    };
     stack = stack.children(
         outline
             .working
             .iter()
-            .map(|thread| card(thread, Shelf::Working)),
+            .filter_map(|&id| card(id, Shelf::Working)),
     );
     if !outline.working.is_empty() && !outline.active.is_empty() {
         stack = stack.child(shelf_divider("working-divider", t));
@@ -59,7 +63,7 @@ pub(super) fn primary_shelves(
         outline
             .active
             .iter()
-            .map(|thread| card(thread, Shelf::Active)),
+            .filter_map(|&id| card(id, Shelf::Active)),
     );
     if outline.primary_empty() {
         stack = stack.child(draft::empty_primary_state(s, t));
@@ -85,7 +89,7 @@ pub(super) fn primary_shelves(
                 outline
                     .snoozed
                     .iter()
-                    .map(|thread| card(thread, Shelf::Snoozed)),
+                    .filter_map(|&id| card(id, Shelf::Snoozed)),
             );
         }
     }
@@ -96,7 +100,8 @@ pub(super) fn primary_shelves(
 /// Bottom-anchored Settled drawer always visible above the sidebar footer.
 pub(super) fn settled_drawer(
     s: &Desktop,
-    outline: &SidebarOutline<'_>,
+    outline: &SidebarOutline,
+    now: i64,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
@@ -131,11 +136,11 @@ pub(super) fn settled_drawer(
                     .py(S8),
             );
         } else {
-            inner = inner.children(
-                outline.settled[..visible]
-                    .iter()
-                    .map(|thread| card::thread_card(s, outline, thread, Shelf::Settled, t, layer)),
-            );
+            inner = inner.children(outline.settled[..visible].iter().filter_map(|&id| {
+                m.summary(id).map(|thread| {
+                    card::thread_card(s, outline, thread, Shelf::Settled, now, t, layer)
+                })
+            }));
             if remaining > 0 {
                 inner = inner.child(
                     row()

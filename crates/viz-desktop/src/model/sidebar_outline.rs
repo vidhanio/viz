@@ -13,28 +13,28 @@ use viz_client::protocol::{
 use super::{
     Model, NewThread,
     cache::EnvState,
-    filter::FuzzyRanker,
+    filter::{FuzzyRanker, cmp_ignore_case},
     sidebar::{ProjectFilter, effective_shelf},
     timeline::first_non_empty_line,
 };
 
-/// Preview card metadata for the active unsent draft thread at top of sidebar.
+/// Preview card metadata for an unsent draft thread at top of sidebar.
 #[derive(Debug, Clone)]
-pub struct DraftPreview<'a> {
+pub struct DraftPreview {
     /// The draft's id.
     pub id: DraftId,
     /// Whether it is open in the composer.
     pub open: bool,
-    /// Assigned project, if any.
-    pub project: Option<&'a Project>,
+    /// Assigned project path, if any.
+    pub project_path: Option<String>,
     /// First non-empty line of the unsent prompt, or `"New thread"`.
     pub title: String,
     /// Selected worktree branch hint, if configured.
     pub branch: Option<String>,
     /// Selected harness id, if resolved.
-    pub harness_id: Option<&'a str>,
+    pub harness_id: Option<String>,
     /// Selected harness display name, if resolved.
-    pub harness_name: Option<&'a str>,
+    pub harness_name: Option<String>,
 }
 
 /// One selectable option in the Project Filter Combobox.
@@ -81,49 +81,48 @@ impl ProjectFilterOption<'_> {
     }
 }
 
-/// Unified triage shelves derived once per frame from pure [`Model`] state.
-#[derive(Debug)]
-pub struct SidebarOutline<'a> {
+/// Owned unified triage shelves synced on sidebar-affecting state transitions
+/// rather than rebuilt and re-sorted on every render frame.
+#[derive(Debug, Default)]
+pub struct SidebarOutline {
     /// Currently selected thread id (parent or delegated child).
     pub open: Option<ThreadId>,
     /// Unlaunched threads' drafts at the top of the list, newest first.
-    pub drafts: Vec<DraftPreview<'a>>,
+    pub drafts: Vec<DraftPreview>,
     /// Running, waiting-on-children, or attention-awaiting top-level threads.
-    pub working: Vec<&'a ThreadSummary>,
+    pub working: Vec<ThreadId>,
     /// Main unsettled triage queue, most recently used first.
-    pub active: Vec<&'a ThreadSummary>,
+    pub active: Vec<ThreadId>,
     /// Snoozed threads ordered soonest wake time first.
-    pub snoozed: Vec<&'a ThreadSummary>,
+    pub snoozed: Vec<ThreadId>,
     /// Settled threads ordered most recently settled/updated first.
-    pub settled: Vec<&'a ThreadSummary>,
-    /// Wall-clock timestamp in Unix ms for relative ages and wake labels.
-    pub now: i64,
+    pub settled: Vec<ThreadId>,
+    /// Earliest Unix ms timestamp at which a snoozed thread wakes up and shifts
+    /// shelves, used to skip clock-tick rebuilds when nothing can wake yet.
+    pub next_snooze_wake: Option<i64>,
 }
 
-impl<'a> SidebarOutline<'a> {
+impl SidebarOutline {
     /// Derives the filtered triage shelves from `model` at timestamp `now`.
     #[must_use]
-    pub fn derive(model: &'a Model, now: i64) -> Self {
+    pub fn derive(model: &Model, now: i64) -> Self {
         Self::with_draft(model, now, &model.composer.draft.text)
     }
 
-    pub fn with_draft(model: &'a Model, now: i64, text: &str) -> Self {
+    pub fn with_draft(model: &Model, now: i64, text: &str) -> Self {
         let cache = model.cache();
         let known_projects: HashSet<_> = cache.projects().map(|p| p.path.as_str()).collect();
         let filter = &model.sidebar.project_filter;
+        let open = model.selection.selected();
 
-        let mut outline = Self {
-            open: model.selection.selected(),
-            drafts: derive_drafts(model, text, filter, &known_projects),
-            working: Vec::new(),
-            active: Vec::new(),
-            snoozed: Vec::new(),
-            settled: Vec::new(),
-            now,
-        };
+        let mut working: Vec<&ThreadSummary> = Vec::new();
+        let mut active: Vec<&ThreadSummary> = Vec::new();
+        let mut snoozed: Vec<&ThreadSummary> = Vec::new();
+        let mut settled: Vec<&ThreadSummary> = Vec::new();
+        let mut next_snooze_wake: Option<i64> = None;
 
         for thread in cache.threads() {
-            if outline.open != Some(thread.id)
+            if open != Some(thread.id)
                 && let Some(parent) = thread.parent.and_then(|id| cache.summary(id))
                 && !parent.lifecycle.archived
                 && thread
@@ -139,15 +138,43 @@ impl<'a> SidebarOutline<'a> {
             }
             match effective_shelf(thread, now) {
                 Shelf::Archived => {}
-                Shelf::Working => outline.working.push(thread),
-                Shelf::Active => outline.active.push(thread),
-                Shelf::Snoozed => outline.snoozed.push(thread),
-                Shelf::Settled => outline.settled.push(thread),
+                Shelf::Working => working.push(thread),
+                Shelf::Active => active.push(thread),
+                Shelf::Snoozed => {
+                    if let Some(until) = thread.lifecycle.snoozed_until {
+                        next_snooze_wake =
+                            Some(next_snooze_wake.map_or(until, |cur| cur.min(until)));
+                    }
+                    snoozed.push(thread);
+                }
+                Shelf::Settled => settled.push(thread),
             }
         }
 
-        sort_shelves(&mut outline);
-        outline
+        working.sort_by_key(|t| {
+            let needs_user =
+                !matches!(t.attention, Some(Attention::Approval | Attention::Question));
+            (needs_user, Reverse(t.updated_at), Reverse(t.id))
+        });
+        active.sort_by_key(|t| (Reverse(t.updated_at), Reverse(t.id)));
+        snoozed.sort_by_key(|t| (t.lifecycle.snoozed_until.unwrap_or(i64::MAX), Reverse(t.id)));
+        settled.sort_by_key(|t| {
+            let at = match t.lifecycle.standing {
+                Standing::Settled { at, .. } => at,
+                Standing::Open | Standing::Kept => t.updated_at,
+            };
+            (Reverse(at), Reverse(t.id))
+        });
+
+        Self {
+            open,
+            drafts: derive_drafts(model, text, filter, &known_projects),
+            working: working.into_iter().map(|t| t.id).collect(),
+            active: active.into_iter().map(|t| t.id).collect(),
+            snoozed: snoozed.into_iter().map(|t| t.id).collect(),
+            settled: settled.into_iter().map(|t| t.id).collect(),
+            next_snooze_wake,
+        }
     }
 
     /// Whether all primary shelves above Settled are empty.
@@ -160,12 +187,12 @@ impl<'a> SidebarOutline<'a> {
     }
 }
 
-fn derive_drafts<'a>(
-    model: &'a Model,
+fn derive_drafts(
+    model: &Model,
     text: &str,
     filter: &ProjectFilter,
     known_projects: &HashSet<&str>,
-) -> Vec<DraftPreview<'a>> {
+) -> Vec<DraftPreview> {
     let open = model
         .selection
         .new_thread()
@@ -190,13 +217,13 @@ fn derive_drafts<'a>(
     drafts
 }
 
-fn draft_preview<'a>(
-    model: &'a Model,
+fn draft_preview(
+    model: &Model,
     new_thread: &NewThread,
     text: &str,
     attachments: usize,
     open: bool,
-) -> DraftPreview<'a> {
+) -> DraftPreview {
     let cache = model.cache();
     let project = new_thread
         .project
@@ -228,32 +255,12 @@ fn draft_preview<'a>(
     DraftPreview {
         id: new_thread.id,
         open,
-        project,
+        project_path: project.map(|p| p.path.clone()),
         title,
         branch,
-        harness_id: harness.map(|h| h.id.as_str()),
-        harness_name: harness.map(|h| h.name.as_str()),
+        harness_id: harness.map(|h| h.id.clone()),
+        harness_name: harness.map(|h| h.name.clone()),
     }
-}
-
-fn sort_shelves(outline: &mut SidebarOutline<'_>) {
-    outline.working.sort_by_key(|t| {
-        let needs_user = !matches!(t.attention, Some(Attention::Approval | Attention::Question));
-        (needs_user, Reverse(t.updated_at), Reverse(t.id))
-    });
-    outline
-        .active
-        .sort_by_key(|t| (Reverse(t.updated_at), Reverse(t.id)));
-    outline
-        .snoozed
-        .sort_by_key(|t| (t.lifecycle.snoozed_until.unwrap_or(i64::MAX), Reverse(t.id)));
-    outline.settled.sort_by_key(|t| {
-        let at = match t.lifecycle.standing {
-            Standing::Settled { at, .. } => at,
-            Standing::Open | Standing::Kept => t.updated_at,
-        };
-        (Reverse(at), Reverse(t.id))
-    });
 }
 
 /// Derives searchable options for the Project Filter Combobox: `"All
@@ -285,7 +292,7 @@ pub fn project_filter_options(model: &Model, now: i64) -> Vec<ProjectFilterOptio
     }
 
     let mut options = Vec::new();
-    let mut ranker = FuzzyRanker::new(&model.sidebar.filter_query, true);
+    let ranker = FuzzyRanker::new(&model.sidebar.filter_query, true);
     if ranker.score("All projects").is_some() {
         options.push(ProjectFilterOption::All { count: total });
     }
@@ -298,7 +305,7 @@ pub fn project_filter_options(model: &Model, now: i64) -> Vec<ProjectFilterOptio
         b_score
             .cmp(a_score)
             .then_with(|| b.settings.pinned.cmp(&a.settings.pinned))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| cmp_ignore_case(&a.name, &b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
     for (_, project) in projects {
@@ -345,7 +352,7 @@ pub fn sidebar_positions(
     let outline = SidebarOutline::derive(model, 0);
     let mut from_pos = None;
     let mut to_pos = None;
-    for (index, thread) in outline
+    for (index, &id) in outline
         .working
         .iter()
         .chain(&outline.active)
@@ -353,10 +360,10 @@ pub fn sidebar_positions(
         .chain(&outline.settled)
         .enumerate()
     {
-        if from_pos.is_none() && thread.id == from_top {
+        if from_pos.is_none() && id == from_top {
             from_pos = Some(index);
         }
-        if to_pos.is_none() && thread.id == to_top {
+        if to_pos.is_none() && id == to_top {
             to_pos = Some(index);
         }
         if from_pos.is_some() && to_pos.is_some() {
@@ -376,5 +383,5 @@ pub fn nth_visible_thread(model: &Model, index: usize, now: i64) -> Option<Threa
         .iter()
         .chain(&outline.active)
         .nth(index)
-        .map(|thread| thread.id)
+        .copied()
 }

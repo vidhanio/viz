@@ -133,7 +133,7 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
     let raw = model.palette.filter.as_str();
     let actions_only = raw.starts_with('>');
     let filter = raw.strip_prefix('>').unwrap_or(raw).trim_start();
-    let mut ranker = FuzzyRanker::new(filter, false);
+    let ranker = FuzzyRanker::new(filter, false);
     let mut commands: Vec<_> = PALETTE_COMMANDS
         .into_iter()
         .filter(|command| command.available(model))

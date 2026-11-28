@@ -4,7 +4,7 @@ use viz_client::protocol::{GitStatus, ThreadId, WorktreeTarget};
 
 use crate::{
     effects::{
-        Effect, ServerEffect,
+        EditSync, EditTarget, Effect, ServerEffect,
         git::{Reply, Request},
     },
     model::{
@@ -12,6 +12,9 @@ use crate::{
         git::{GitState, Popup},
     },
 };
+
+/// Element key of the Git branch picker search input.
+pub const GIT_BRANCH_SEARCH: &str = "git-branch-search";
 
 #[derive(Debug, Clone)]
 pub enum GitMsg {
@@ -64,11 +67,11 @@ pub(super) fn reconcile(model: &mut Model, effects: &mut Vec<Effect>) {
         .or(model.git.watch.as_ref())
         .map(|(id, _)| *id);
     let serial = model.ticket();
-    let branch_choices_rev = model.git.branch_choices_rev.wrapping_add(1);
+    let branches_rev = model.git.branches_rev.wrapping_add(1);
     model.git = GitState {
         generation: next.as_ref().map(|_| serial),
         watch: next,
-        branch_choices_rev,
+        branches_rev,
         ..GitState::default()
     };
     if let Some(thread) = thread.filter(|_| model.connected()) {
@@ -133,6 +136,10 @@ fn choose_branch(
     };
     let remote_base = model.git.remote_base;
     model.git.popup = None;
+    model.git.query.clear();
+    model.git.branch_highlight = None;
+    effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::GitQuery)));
+    effects.push(super::selection::focus_draft());
     let base = if create {
         model
             .git
@@ -188,7 +195,7 @@ fn accept_reply(
                 page.branches = all;
             }
             model.git.branches = Some(page);
-            model.git.sync_branch_choices();
+            model.git.bump_branches_rev();
         }
         Ok(Reply::Done) => {
             model.git.error = None;
@@ -220,13 +227,12 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             model.git.popup = popup;
             model.git.error = None;
             if popup == Some(Popup::Branch) {
+                open_branch_picker(model, &mut effects);
+            } else {
                 model.git.query.clear();
                 model.git.branch_highlight = None;
-                model.git.branches = None;
-                model.git.sync_branch_choices();
-                branches(model, None, &mut effects);
-            } else {
-                model.git.sync_branch_choices();
+                model.git.bump_branches_rev();
+                effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::GitQuery)));
             }
         }
         GitMsg::HighlightBranch(key) => model.git.branch_highlight = Some(key),
@@ -234,7 +240,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             model.git.branch_highlight = None;
             model.git.query = query;
             model.git.branches = None;
-            model.git.sync_branch_choices();
+            model.git.bump_branches_rev();
             branches(model, None, &mut effects);
         }
         GitMsg::MoreBranches => {
@@ -244,17 +250,13 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 .as_mut()
                 .and_then(|page| page.next.take())
             {
-                model.git.sync_branch_choices();
+                model.git.bump_branches_rev();
                 branches(model, Some(offset), &mut effects);
             }
         }
         GitMsg::NewWorktree => {
             model.git.popup = Some(Popup::Branch);
-            model.git.query.clear();
-            model.git.branch_highlight = None;
-            model.git.branches = None;
-            model.git.sync_branch_choices();
-            branches(model, None, &mut effects);
+            open_branch_picker(model, &mut effects);
         }
         GitMsg::RemoteBase => model.git.remote_base = !model.git.remote_base,
         GitMsg::ChooseBranch {
@@ -272,8 +274,12 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                     .is_some_and(|(id, _)| *id == thread) =>
         {
             let initial = model.git.status.is_none() && status.is_some();
+            let branch_changed = model.git.status.as_ref().and_then(|s| s.branch.as_deref())
+                != status.as_ref().and_then(|s| s.branch.as_deref());
             model.git.status = status;
-            model.git.sync_branch_choices();
+            if branch_changed {
+                model.git.bump_branches_rev();
+            }
             if initial {
                 branches(model, None, &mut effects);
                 if let Some(project) = model.project() {
@@ -291,4 +297,18 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
         GitMsg::Reply { .. } | GitMsg::Status(..) => {}
     }
     effects
+}
+
+fn open_branch_picker(model: &mut Model, effects: &mut Vec<Effect>) {
+    model.git.query.clear();
+    model.git.branch_highlight = None;
+    model.git.branches = None;
+    model.git.bump_branches_rev();
+    effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::GitQuery)));
+    effects.push(Effect::Focus {
+        key: GIT_BRANCH_SEARCH,
+        select_all: false,
+        when_shown: true,
+    });
+    branches(model, None, effects);
 }

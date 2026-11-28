@@ -36,14 +36,13 @@ pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &Theme) -
     let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
     let prepared = super::markdown::prepare_entity_markdown(source, &s.model);
     let mut md = super::markdown::with_entity_pills(
-        Markdown::new(prepared.as_ref().to_owned())
+        Markdown::new(prepared.text.into_owned())
             .style(style)
             .streaming(streaming)
             .selectable(true)
             .copy_source(true)
             .scroll_wide(true),
-        &prepared,
-        &s.model,
+        prepared.tooltips,
         cwd,
         t,
     )

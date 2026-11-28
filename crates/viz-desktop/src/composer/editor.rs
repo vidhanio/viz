@@ -141,16 +141,21 @@ fn draft_changed(s: &mut Desktop, tx: &mut Tx) {
 
 fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
     let pill_theme = PillPalette::from_theme(t);
-    let md = s.widgets.draft_outline.decorations(t);
-    text_input(&s.widgets.draft, t.body)
+    let md = s.widgets.draft_outline.decorations();
+    let mut input = text_input(&s.widgets.draft, t.body)
         .key("draft")
         .label("Message")
         .w_full()
         .color(t.text)
         .caret(t.accent, t.k.selection())
-        .placeholder(placeholder, t.faint)
-        .decorations(md.spans.clone())
-        .strikes(md.strikes.iter().copied())
+        .placeholder(placeholder, t.faint);
+    if !md.spans.is_empty() {
+        input = input.decorations(md.spans.as_slice());
+    }
+    if !md.strikes.is_empty() {
+        input = input.strikes(md.strikes.iter().copied());
+    }
+    input
         .pill_style(move |id| pill_theme.style(id))
         .spellcheck(true)
         .on_edit(|s: &mut Desktop| &mut s.widgets.draft)

@@ -37,11 +37,10 @@ pub fn task_result(s: &Desktop, result: &TaskResultRow, t: &Theme) -> El {
             col().key("detail").w_full().child(ui::rule(t)).child(
                 col().w_full().padding(S12).child(
                     super::markdown::with_entity_pills(
-                        Markdown::new(prepared.as_ref().to_owned())
+                        Markdown::new(prepared.text.into_owned())
                             .style(t.markdown().body_font(t.ui).text(t.muted).link(t.text))
                             .selectable(true),
-                        &prepared,
-                        &s.model,
+                        prepared.tooltips,
                         cwd,
                         t,
                     )

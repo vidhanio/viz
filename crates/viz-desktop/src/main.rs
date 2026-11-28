@@ -64,6 +64,7 @@ const HEADLESS_CONNECT_WAIT: Duration = Duration::from_secs(5);
 fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     let reduced = cx.is_reduced_motion();
     let t = Theme::get(cx.system_dark());
+    s.widgets.last_dark.set(t.k.dark);
     cx.help_look(t.help_look());
     let mut overlays = Vec::new();
     let main = if home::is_active(&s.model) {
@@ -184,7 +185,15 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     let pane_changed = sync_sidebar_pane(s, tx);
     let zoom = s.widgets.image_zoom.poll(clock, tx);
-    let draft_marks_changed = s.refresh_draft_marks();
+    let draft_marks_changed = s.refresh_draft_marks()
+        || (!s
+            .widgets
+            .draft_outline
+            .matches_theme(s.widgets.last_dark.get())
+            && {
+                s.update_draft_outline();
+                true
+            });
     let completion = poll_completion(s, clock, tx);
     let palette = poll_palette(s, clock, tx);
     let has_tool_timeout = s.model.transcript().acp_partial.iter().any(|item| {

@@ -27,9 +27,10 @@ const HOVER_CARD_DELAY: Duration = Duration::from_millis(450);
 )]
 pub(super) fn thread_card(
     s: &Desktop,
-    outline: &SidebarOutline<'_>,
+    outline: &SidebarOutline,
     thread: &ThreadSummary,
     shelf: Shelf,
+    now: i64,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
@@ -53,10 +54,10 @@ pub(super) fn thread_card(
             || m.sidebar.hover_card == Some(id));
 
     let menu_target = crate::model::ContextMenuTarget::SidebarThread(id);
-    menu::thread_context_menu(s, thread, menu_target, shelf, outline.now, t, layer);
+    menu::thread_context_menu(s, thread, menu_target, shelf, now, t, layer);
 
     let title = title_row(s, thread, shelf, selected, renaming, t);
-    let status = row_status(s, outline, thread, shelf, show_actions, t, layer);
+    let status = row_status(s, thread, shelf, now, show_actions, t, layer);
     let identity = row()
         .w_full()
         .gap(S6)
@@ -139,7 +140,7 @@ pub(super) fn thread_card(
             trigger,
             Placement::Right,
             hovered_preview,
-            || hover_card::thread_preview(s, thread, outline.now, t),
+            || hover_card::thread_preview(s, thread, now, t),
             t,
             layer,
         )
@@ -150,9 +151,9 @@ pub(super) fn thread_card(
 
 fn row_status(
     s: &Desktop,
-    outline: &SidebarOutline<'_>,
     thread: &ThreadSummary,
     shelf: Shelf,
+    now: i64,
     show_actions: bool,
     t: &Theme,
     layer: &mut Vec<El>,
@@ -163,19 +164,14 @@ fn row_status(
                 .key("row1-actions")
                 .h(18.0)
                 .center_y()
-                .child(hover_actions(s, thread, shelf, outline.now, t, layer)),
+                .child(hover_actions(s, thread, shelf, now, t, layer)),
         );
     }
-    resting_status(outline, thread, shelf, t)
+    resting_status(thread, shelf, now, t)
         .map(|rest| row().key("row1-rest").h(18.0).center_y().child(rest))
 }
 
-fn resting_status(
-    outline: &SidebarOutline<'_>,
-    thread: &ThreadSummary,
-    shelf: Shelf,
-    t: &Theme,
-) -> Option<El> {
+fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, t: &Theme) -> Option<El> {
     if shelf == Shelf::Working {
         let (mark, label, color) = match thread.attention {
             Some(Attention::Approval) => (ui::dot(t.warning), "Approval".to_owned(), t.warning),
@@ -210,13 +206,13 @@ fn resting_status(
                 .a11y_hidden()
                 .child(icon(&ui::CLOCK, 11.0).color(t.faint))
                 .child(
-                    text(format_wake_label(until, outline.now))
+                    text(format_wake_label(until, now))
                         .font(t.mono_micro)
                         .color(t.faint),
                 ),
         );
     }
-    crate::model::time::relative_age(thread.updated_at, outline.now)
+    crate::model::time::relative_age(thread.updated_at, now)
         .map(|age| text(age).font(t.mono_micro).color(t.faint).a11y_hidden())
 }
 

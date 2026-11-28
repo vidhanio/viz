@@ -18,7 +18,7 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
-    model::{ProjectFilter, SidebarOutline, chord::Chord},
+    model::{ProjectFilter, chord::Chord},
     motion,
     theme::{
         HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT,
@@ -32,7 +32,7 @@ use crate::{
 /// `layer`.
 pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>) -> El {
     let now = s.model.clock_ms();
-    let outline = SidebarOutline::with_draft(&s.model, now, &s.widgets.draft.text);
+    let outline = &s.widgets.sidebar_outline;
 
     let titlebar = titlebar_wordmark(titlebar_inset, t);
     let action_bar = utility_bar(s, now, t, layer);
@@ -40,10 +40,10 @@ pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>)
     let body = ui::scroll_viewport(
         "sidebar-scroll",
         ScrollMode::Top,
-        shelves::primary_shelves(s, &outline, t, layer).pb(crate::theme::S12),
+        shelves::primary_shelves(s, outline, now, t, layer).pb(crate::theme::S12),
         t,
     );
-    let settled = shelves::settled_drawer(s, &outline, t, layer);
+    let settled = shelves::settled_drawer(s, outline, now, t, layer);
     let bottom = footer::footer(s, t, layer);
 
     let mut root = col()

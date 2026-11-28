@@ -5,7 +5,10 @@ use std::cmp::Reverse;
 
 use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
-use super::{Model, filter::FuzzyRanker};
+use super::{
+    Model,
+    filter::{FuzzyRanker, cmp_ignore_case},
+};
 
 /// One selectable option inside the Home hero Project Picker combobox.
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +45,7 @@ impl HomeProjectOption<'_> {
 /// or matching the query.
 #[must_use]
 pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
-    let mut ranker = FuzzyRanker::new(&model.composer.home_project.query, true);
+    let ranker = FuzzyRanker::new(&model.composer.home_project.query, true);
     let cache = model.cache();
     let mut recent_by_project = std::collections::HashMap::<&str, i64>::new();
     for thread in cache.threads() {
@@ -66,7 +69,7 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
             .cmp(a_score)
             .then_with(|| b.settings.pinned.cmp(&a.settings.pinned))
             .then_with(|| Reverse(a_recent).cmp(&Reverse(b_recent)))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| cmp_ignore_case(&a.name, &b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
     let mut out: Vec<HomeProjectOption<'_>> = projects
@@ -88,7 +91,7 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
 /// Filtered branches for the Home Context Strip branch/base-ref picker.
 #[must_use]
 pub fn draft_branch_options<'a>(model: &'a Model, project: &'a Project) -> Vec<&'a GitBranch> {
-    let mut ranker = FuzzyRanker::new(&model.composer.draft_branch.query, true);
+    let ranker = FuzzyRanker::new(&model.composer.draft_branch.query, true);
     let Some(checkouts) = model.checkouts(&project.path) else {
         return Vec::new();
     };

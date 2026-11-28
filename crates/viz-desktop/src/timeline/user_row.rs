@@ -247,13 +247,12 @@ fn user_markdown_body(
     let border = t.hairline;
     let prepared = timeline_md::prepare_entity_markdown(source, &s.model);
     let mut md = timeline_md::with_entity_pills(
-        Markdown::new(prepared.as_ref().to_owned())
+        Markdown::new(prepared.text.into_owned())
             .style(user_markdown_style(t))
             .selectable(true)
             .copy_source(true)
             .scroll_wide(true),
-        &prepared,
-        &s.model,
+        prepared.tooltips,
         cwd,
         t,
     );
@@ -361,11 +360,7 @@ fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option
         };
         if let Some(url) = target {
             let prefix = if image { "!" } else { "" };
-            let label = anchor
-                .label
-                .replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]");
+            let label = timeline_md::escape_link_label(&anchor.label);
             let _ = write!(md, "{prefix}[{label}](<{url}>)");
         } else {
             md.push_str(&anchor.label);
