@@ -29,14 +29,13 @@ use crate::{
     rpc::handlers,
     wire::{RunId, Task, ThreadId},
     workspace::{
-        Workspace, active_run_from,
+        LocalDelegation, Workspace, active_run_from,
         decisions::tasks::{self as decisions, Command, Delegator, Rejection, is_settled},
         sql,
     },
 };
 
 const POLL: Duration = Duration::from_secs(1);
-const LOCAL_POLL: Duration = Duration::from_millis(250);
 const ADMISSION_GRACE: Duration = Duration::from_millis(500);
 const DEFAULT_WAIT: u64 = 30_000;
 const MAX_WAIT: u64 = 120_000;
@@ -68,6 +67,7 @@ impl Drop for Awaited {
             .lock()
             .expect("workspace lock poisoned")
             .remove(&self.id);
+        let _ = self.tasks.changed.send(());
     }
 }
 
@@ -179,9 +179,38 @@ impl Tasks {
         }
         let attachments = self
             .workspace
-            .prepare_delegated_attachments(principal_key, parent, input.attachments)
+            .prepare_delegated_attachments(principal_key, parent, input.attachments.clone())
             .await?;
+        if environment == self.peers.local {
+            let (stored, created) = self
+                .workspace
+                .admit_local(LocalDelegation {
+                    parent,
+                    turn,
+                    title,
+                    input,
+                    attachments,
+                })
+                .await?;
+            if created {
+                self.signal_upsert(&stored.id, Some(parent));
+                self.scan.notify_one();
+            }
+            return Ok(self.task(stored));
+        }
+        self.delegate_remote(parent, turn, environment, title, input, attachments)
+            .await
+    }
 
+    async fn delegate_remote(
+        self: &Arc<Self>,
+        parent: ThreadId,
+        turn: Option<RunId>,
+        environment: String,
+        title: String,
+        input: DelegateInput,
+        attachments: Vec<viz_protocol::peer::PeerAttachment>,
+    ) -> Result<Task, Error> {
         let local_env = self.peers.local.clone();
         let tasks = Arc::clone(self);
         let (id, awaited, created) = self
@@ -353,6 +382,12 @@ impl Tasks {
             return Ok(self.task(current));
         }
         self.apply(task, Command::Cancel).await?;
+        if current.environment == self.peers.local
+            && let Some(receipt) = current.state.phase.receipt()
+        {
+            self.record_and_stop_local(receipt.thread, receipt.run)
+                .await?;
+        }
         self.scan.notify_one();
         Ok(self
             .wait_for(task, parent, ADMISSION_GRACE, |record| {

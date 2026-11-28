@@ -5,8 +5,8 @@ use std::{path::Path, sync::Arc};
 
 use toasty::{Executor, Model};
 use viz_protocol::{
-    RunId, TaskId, ThreadId,
-    peer::{ReceiveTask, Received, RetractTask},
+    DelegateInput, Placement as TargetPlacement, RunId, TaskId, ThreadId,
+    peer::{PeerAttachment, ReceiveTask, Received, RetractTask},
 };
 
 use super::{
@@ -19,12 +19,30 @@ use super::{
 use crate::{
     acp::Selection,
     error::Error,
+    tasks::store::{self as task_store, LocalNew, Stored as StoredTaskRecord},
     workspace::decisions::{
         placement::{self, Place, Placed},
-        tasks::{self, Admission, Rejection, Reuse},
+        tasks::{self, Admission, Delegator, Rejection, Reuse},
         titles,
     },
 };
+
+/// Input to admit a local delegated task in one SQLite write transaction.
+pub(crate) struct LocalDelegation {
+    pub(crate) parent: ThreadId,
+    pub(crate) turn: Option<RunId>,
+    pub(crate) title: String,
+    pub(crate) input: DelegateInput,
+    pub(crate) attachments: Vec<PeerAttachment>,
+}
+
+struct ChildThreadRequest<'a> {
+    parent: ThreadId,
+    origin_environment: &'a str,
+    thread: Option<ThreadId>,
+    target: &'a TargetPlacement,
+    title: Option<&'a str>,
+}
 
 #[derive(Debug, Model)]
 #[table = "task_receipts"]
@@ -69,6 +87,210 @@ impl StoredTaskReceipt {
 }
 
 impl Workspace {
+    /// Admits a local delegated task directly in one SQLite write transaction,
+    /// creating the child thread, enqueuing its run, and inserting the task in
+    /// `Accepted` phase without writing `payload`, `task_receipts`, or
+    /// `task_retractions`.
+    pub(crate) async fn admit_local(
+        self: &Arc<Self>,
+        args: LocalDelegation,
+    ) -> Result<(StoredTaskRecord, bool), Error> {
+        if args.input.thread.is_some() && args.input.placement.worktree.is_some() {
+            return Err(Rejection::MovedThread.into());
+        }
+        let parent_id = args.parent;
+        let turn = args.turn;
+        let request_id = args.input.request_id.clone();
+        let needs_parent_binding =
+            args.input.thread.is_none() || args.input.placement.worktree.is_some();
+        let precheck = self
+            .db
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    if let Some(request_id) = request_id
+                        .as_ref()
+                        .map(viz_protocol::IdempotencyKey::as_str)
+                        && let Some(id) =
+                            task_store::find_request(tx, parent_id, request_id).await?
+                    {
+                        return Ok(Err(task_store::read_task(tx, id, Some(parent_id)).await?));
+                    }
+                    let active = runs::active_run_from(tx, parent_id).await?;
+                    let stopping = match active {
+                        Some(run) => task_store::is_stopping(tx, parent_id, run).await?,
+                        None => false,
+                    };
+                    tasks::open(Delegator { active, stopping }, turn)?;
+                    let binding = if needs_parent_binding {
+                        Some(StoredThread::require(tx, parent_id).await?.into_binding()?)
+                    } else {
+                        None
+                    };
+                    Ok(Ok(binding))
+                })
+            })
+            .await?;
+        let parent_binding = match precheck {
+            Ok(binding) => binding,
+            Err(existing) => return Ok((existing, false)),
+        };
+        let parent = self.resolve_parent(parent_binding).await;
+        let Some(target) = args.input.placement.worktree.clone() else {
+            return self.admit_local_in(args, None, parent).await;
+        };
+        let (project, source) = placement::child_worktree(
+            args.input.placement.project.as_deref(),
+            parent.as_ref().map(Parent::placed),
+        )?;
+        let project_for_read = project.to_owned();
+        self.db
+            .orm_read(move |db| {
+                Box::pin(async move { store::StoredProject::require(db, &project_for_read).await })
+            })
+            .await?;
+        let (project, source) = (project.to_owned(), source.to_owned());
+        let workspace = Arc::clone(self);
+        self.jobs
+            .spawn(async move {
+                let placement = workspace
+                    .place(
+                        &project,
+                        Path::new(&source),
+                        &target,
+                        &titles::from_prompt(&args.input.text),
+                    )
+                    .await?;
+                let result = workspace
+                    .admit_local_in(args, Some(&placement), parent)
+                    .await;
+                if !matches!(result, Ok((_, true))) {
+                    worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
+                }
+                result
+            })
+            .await
+            .map_err(viz_git::Error::from)?
+    }
+
+    async fn admit_local_in(
+        self: &Arc<Self>,
+        args: LocalDelegation,
+        placement: Option<&Placement>,
+        parent: Option<Parent>,
+    ) -> Result<(StoredTaskRecord, bool), Error> {
+        let needs_scratch = args.input.thread.is_none()
+            && placement.is_none()
+            && placement::child_project(
+                args.input.placement.project.as_deref(),
+                parent.as_ref().map(Parent::placed),
+            )
+            .is_none();
+        let scratch = if needs_scratch {
+            let title = args
+                .input
+                .title
+                .as_deref()
+                .map_or_else(|| titles::from_prompt(&args.input.text), str::to_owned);
+            Some(self.prepare_scratch(&title).await?)
+        } else {
+            None
+        };
+        let result = self
+            .admit_local_tx(args, placement, parent, scratch.as_ref())
+            .await;
+        if !matches!(result, Ok((_, true)))
+            && let Some(scratch) = scratch
+        {
+            scratch.discard().await;
+        }
+        result
+    }
+
+    async fn admit_local_tx(
+        self: &Arc<Self>,
+        args: LocalDelegation,
+        placement: Option<&Placement>,
+        parent: Option<Parent>,
+        scratch: Option<&super::scratch::PreparedScratch>,
+    ) -> Result<(StoredTaskRecord, bool), Error> {
+        let placement_checkout = placement.map(|p| p.checkout.clone());
+        let scratch_cwd = scratch.map(|s| s.cwd.clone());
+        let ws = Arc::clone(self);
+        let (stored, child_thread, created) = self
+            .db
+            .orm_write(async move |mut db| {
+                let (stored, child_thread, created) = sql::orm_transaction(&mut db, async |tx| {
+                    if let Some(request_id) = args
+                        .input
+                        .request_id
+                        .as_ref()
+                        .map(viz_protocol::IdempotencyKey::as_str)
+                        && let Some(id) =
+                            task_store::find_request(tx, args.parent, request_id).await?
+                    {
+                        let existing = task_store::read_task(tx, id, Some(args.parent)).await?;
+                        return Ok((existing, None, false));
+                    }
+                    let active = runs::active_run_from(tx, args.parent).await?;
+                    let stopping = match active {
+                        Some(run) => task_store::is_stopping(tx, args.parent, run).await?,
+                        None => false,
+                    };
+                    let parent_run = tasks::open(Delegator { active, stopping }, args.turn)?;
+                    let thread = ws
+                        .task_thread_for(
+                            tx,
+                            ChildThreadRequest {
+                                parent: args.parent,
+                                origin_environment: &ws.environment,
+                                thread: args.input.thread,
+                                target: &args.input.placement,
+                                title: args.input.title.as_deref(),
+                            },
+                            placement_checkout.as_ref(),
+                            parent.as_ref(),
+                            scratch_cwd.as_deref(),
+                        )
+                        .await?;
+                    let mut prompt = viz_protocol::Prompt::new(&args.input.text);
+                    for attachment in attachments::link_peer(tx, thread, &args.attachments).await? {
+                        prompt.append_attachment(attachment);
+                    }
+                    let run = runs::enqueue(tx, thread, NewRun::new(&prompt)).await?;
+                    let id = TaskId::new();
+                    let stored = task_store::insert_accepted(
+                        tx,
+                        LocalNew {
+                            id: &id,
+                            parent: args.parent,
+                            parent_run,
+                            environment: &ws.environment,
+                            thread,
+                            run,
+                            title: &args.title,
+                            request_id: args
+                                .input
+                                .request_id
+                                .as_ref()
+                                .map(viz_protocol::IdempotencyKey::as_str),
+                        },
+                    )
+                    .await?;
+                    Ok((stored, Some(thread), true))
+                })
+                .await?;
+                if let Some(thread) = child_thread {
+                    ws.kick(thread, false);
+                }
+                Ok((stored, child_thread, created))
+            })
+            .await?;
+        if let Some(thread) = child_thread {
+            self.relist(thread);
+        }
+        Ok((stored, created))
+    }
+
     /// Resolve a worktree target before taking the write transaction, in a
     /// tracked job so a new worktree is either recorded or discarded.
     pub(crate) async fn receive(self: &Arc<Self>, args: ReceiveTask) -> Result<Received, Error> {
@@ -241,9 +463,15 @@ impl Workspace {
                         return Err(Rejection::EmptyText.into());
                     }
                     let thread = ws
-                        .task_thread(
+                        .task_thread_for(
                             tx,
-                            &args,
+                            ChildThreadRequest {
+                                parent: args.parent,
+                                origin_environment: &args.origin_environment,
+                                thread: args.thread,
+                                target: &args.target,
+                                title: args.title.as_deref(),
+                            },
                             placement_checkout.as_ref(),
                             parent.as_ref(),
                             scratch_cwd.as_deref(),
@@ -286,18 +514,20 @@ impl Workspace {
 
     /// The thread a task runs in: the child it names, or a new one in its
     /// resolved worktree or wherever [`placement::child`] places it.
-    async fn task_thread(
+    async fn task_thread_for(
         &self,
         db: &mut dyn Executor,
-        args: &ReceiveTask,
+        request: ChildThreadRequest<'_>,
         resolved: Option<&placement::Checkout>,
         parent: Option<&Parent>,
         scratch_cwd: Option<&str>,
     ) -> Result<ThreadId, Error> {
-        if let Some(thread) = args.thread {
+        if let Some(thread) = request.thread {
             let binding = StoredThread::require(db, thread).await?.into_binding()?;
             tasks::reuse(Reuse {
-                offer: args,
+                requested_parent: request.parent,
+                origin_environment: request.origin_environment,
+                target: request.target,
                 parent: binding.parent,
                 parent_environment: binding.parent_environment.as_deref(),
                 harness: &binding.harness,
@@ -306,12 +536,12 @@ impl Workspace {
             return Ok(thread);
         }
         let placed = parent.map(Parent::placed);
-        let target = args.target.project.as_deref();
+        let target = request.target.project.as_deref();
         let project = placement::child_project(target, placed);
-        if resolved.is_none() && args.target.worktree.is_some() {
+        if resolved.is_none() && request.target.worktree.is_some() {
             return Err(Error::invalid("unresolved worktree target"));
         }
-        let selected = args
+        let selected = request
             .target
             .harness
             .as_deref()
@@ -342,7 +572,10 @@ impl Workspace {
             },
         };
         let session = SavedSession {
-            selection: selection(args.target.model.clone(), args.target.thinking.clone()),
+            selection: selection(
+                request.target.model.clone(),
+                request.target.thinking.clone(),
+            ),
             ..SavedSession::default()
         };
         store::create_thread_record(
@@ -352,9 +585,9 @@ impl Workspace {
                 harness,
                 checkout: &checkout,
                 project,
-                parent: Some(args.parent),
-                parent_environment: Some(&args.origin_environment),
-                title: args.title.as_deref(),
+                parent: Some(request.parent),
+                parent_environment: Some(request.origin_environment),
+                title: request.title,
                 session,
             },
         )

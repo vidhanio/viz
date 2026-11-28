@@ -474,6 +474,7 @@ impl Workspace {
         let driver_for_write = Arc::clone(driver);
         let reservations = Arc::clone(&self.reservations);
         let blobs = self.blobs.clone();
+        let environment = self.environment.clone();
         let (claim, recovered) = self
             .db
             .orm_write(async move |mut db| {
@@ -482,7 +483,7 @@ impl Workspace {
                 }
                 let occupancy = reservations.occupy(root.as_deref());
                 let found = match &occupancy {
-                    Some(_) => runs::claim(&mut db, &blobs, thread).await?,
+                    Some(_) => runs::claim(&mut db, &blobs, &environment, thread).await?,
                     None => runs::Found::default(),
                 };
                 let claim = found.claimed.zip(occupancy).map(|(claim, occupancy)| {

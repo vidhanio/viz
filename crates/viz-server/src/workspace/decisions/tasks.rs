@@ -27,8 +27,8 @@
 use std::collections::{HashMap, HashSet};
 
 use viz_protocol::{
-    Run, RunId, RunKind, RunState, RunStatus, TaskId, TaskStatus, ThreadId,
-    peer::{ReceiveTask, Received},
+    Placement, Run, RunId, RunKind, RunState, RunStatus, TaskId, TaskStatus, ThreadId,
+    peer::Received,
 };
 
 use super::{runs::is_open, titles};
@@ -622,10 +622,12 @@ pub(crate) const fn admit(
     }
 }
 
-/// The thread an offer names, and the offer's demands on it.
+/// The thread a delegation names, and the delegation's demands on it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reuse<'a> {
-    pub(crate) offer: &'a ReceiveTask,
+    pub(crate) requested_parent: ThreadId,
+    pub(crate) origin_environment: &'a str,
+    pub(crate) target: &'a Placement,
     pub(crate) parent: Option<ThreadId>,
     pub(crate) parent_environment: Option<&'a str>,
     pub(crate) harness: &'a str,
@@ -637,16 +639,13 @@ pub(crate) struct Reuse<'a> {
 /// # Errors
 /// Only the parent that created the thread may reuse it, unchanged.
 pub(crate) fn reuse(reuse: Reuse<'_>) -> Result<(), Rejection> {
-    let ReceiveTask {
-        parent,
-        origin_environment,
-        target,
-        ..
-    } = reuse.offer;
+    let target = reuse.target;
     if target.worktree.is_some() {
         return Err(Rejection::MovedThread);
     }
-    if reuse.parent != Some(*parent) || reuse.parent_environment != Some(origin_environment) {
+    if reuse.parent != Some(reuse.requested_parent)
+        || reuse.parent_environment != Some(reuse.origin_environment)
+    {
         return Err(Rejection::ForeignThread);
     }
     let differs = |wanted: &Option<String>, current: Option<&str>| {

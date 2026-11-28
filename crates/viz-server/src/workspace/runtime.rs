@@ -213,6 +213,7 @@ impl Workspace {
         let requests = Arc::clone(&self.requests);
         let updates = Arc::clone(&self.updates);
         let blobs = self.blobs.clone();
+        let environment = self.environment.clone();
         self.db
             .orm_write(async move |mut db| {
                 if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
@@ -237,6 +238,7 @@ impl Workspace {
                 sql::orm_transaction(&mut db, async |tx| {
                     runs::settle(
                         tx,
+                        &environment,
                         thread,
                         run,
                         settlement,
@@ -264,6 +266,7 @@ impl Workspace {
         self.requests.release_run(run);
         let message = format!("settling the run failed: {error}");
         let updates = Arc::clone(&self.updates);
+        let environment = self.environment.clone();
         let failed = self
             .db
             .orm_write(async move |mut db| {
@@ -277,6 +280,7 @@ impl Workspace {
                     sql::orm_transaction(&mut db, async |tx| {
                         runs::settle(
                             tx,
+                            &environment,
                             thread,
                             run,
                             settlement,

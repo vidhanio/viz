@@ -9,11 +9,11 @@ use tokio::{
     time,
 };
 use viz_protocol::{
-    TaskId, ThreadId,
+    RunStatus, TaskId, ThreadId,
     peer::{ProgressRequest, ReceiveTask, Received, RetractTask},
 };
 
-use super::{Job, LOCAL_POLL, POLL, Tasks, store};
+use super::{Job, POLL, Tasks, store};
 use crate::{
     error::Error,
     workspace::{
@@ -97,20 +97,24 @@ impl Tasks {
                 tokio::spawn(async move {
                     tokio::select! {
                         () = tasks.shutdown.cancelled() => {},
-                        result = async {
-                            let _slot = slots.acquire().await.expect("task slots stay open");
-                            tasks.send_follow_up(&environment, &task, run).await
-                        } => {
-                            if let Err(ref error) = result {
-                                tracing::debug!(%task, %run, %error, "delivering task follow-up");
-                            }
-                            if !matches!(result, Ok(true)) {
-                                tokio::select! {
-                                    () = tasks.shutdown.cancelled() => {},
-                                    () = time::sleep(POLL) => {},
+                        () = async {
+                            let mut task_changes = tasks.changed.subscribe();
+                            let result = {
+                                let _slot = slots.acquire().await.expect("task slots stay open");
+                                tasks.send_follow_up(&environment, &task, run).await
+                            };
+                            match result {
+                                Ok(true) => {}
+                                Ok(false) if tasks.is_local(&environment) => {
+                                    wait_task_change(&mut task_changes).await;
+                                }
+                                Ok(false) => time::sleep(POLL).await,
+                                Err(error) => {
+                                    tracing::debug!(%task, %run, %error, "delivering task follow-up");
+                                    time::sleep(POLL).await;
                                 }
                             }
-                        }
+                        } => {}
                     }
                     tasks.scan.notify_one();
                 })
@@ -137,7 +141,7 @@ impl Tasks {
             match next {
                 Ok(Advance::Done) => return,
                 Ok(Advance::Immediate) => {}
-                Ok(Advance::LocalPoll) => time::sleep(LOCAL_POLL).await,
+                Ok(Advance::WaitTaskChange(mut changed)) => wait_task_change(&mut changed).await,
                 Ok(Advance::Settling(settling)) => settling.wait().await,
                 Ok(Advance::PeerPoll) => time::sleep(POLL).await,
                 Err(error) => {
@@ -150,6 +154,7 @@ impl Tasks {
 
     /// Take the persisted task's next step, and record what came of it.
     async fn advance(&self, id: &TaskId) -> Result<Advance, Error> {
+        let task_changes = self.changed.subscribe();
         let id_owned = *id;
         let task = match self
             .workspace
@@ -171,7 +176,7 @@ impl Tasks {
             Step::Send => self.offer(id, target).await,
             Step::Retract => self.retract(id, target).await,
             Step::Poll { receipt, cancel } => self.poll(id, target, receipt, cancel).await,
-            Step::Deliver(_) if self.held(id) => Ok(Advance::LocalPoll),
+            Step::Deliver(_) if self.held(id) => Ok(Advance::WaitTaskChange(task_changes)),
             Step::Deliver(_) => {
                 self.deliver(id).await?;
                 Ok(Advance::Done)
@@ -269,39 +274,52 @@ impl Tasks {
         receipt: Received,
         cancel: bool,
     ) -> Result<Advance, Error> {
+        if self.is_local(target) {
+            let runs = self.workspace.subscribe();
+            let tasks = self.changed.subscribe();
+            let run = self
+                .local_progress(receipt.thread, receipt.run, cancel)
+                .await?;
+            match run {
+                None => self.apply(id, Command::Vanished).await?,
+                Some(run) => {
+                    let status = run.state.status();
+                    self.apply(id, Command::Progressed(&run)).await?;
+                    if is_open(status) {
+                        return Ok(Advance::Settling(Settling {
+                            thread: receipt.thread,
+                            queued: status == RunStatus::Queued,
+                            runs,
+                            tasks,
+                        }));
+                    }
+                }
+            }
+            return Ok(Advance::Immediate);
+        }
         let request = ProgressRequest {
             thread: receipt.thread,
             run: receipt.run,
             cancel,
         };
-        let settling = self.is_local(target).then(|| Settling {
-            thread: receipt.thread,
-            runs: self.workspace.subscribe(),
-            tasks: self.changed.subscribe(),
-        });
-        let reply = if self.is_local(target) {
-            self.progress(request).await?
-        } else {
-            match self
-                .peers
-                .call::<ProgressRequest>(target, &request, Duration::ZERO)
-                .await
-            {
-                Ok(reply) => reply,
-                Err(_) => return Ok(self.pause(target)),
-            }
+        let Ok(reply) = self
+            .peers
+            .call::<ProgressRequest>(target, &request, Duration::ZERO)
+            .await
+        else {
+            return Ok(Advance::PeerPoll);
         };
         match reply.run {
             None => self.apply(id, Command::Vanished).await?,
             Some(run) if (run.thread, run.id) == (receipt.thread, receipt.run) => {
                 self.apply(id, Command::Progressed(&run)).await?;
                 if is_open(run.state.status()) {
-                    return Ok(settling.map_or_else(|| self.pause(target), Advance::Settling));
+                    return Ok(Advance::PeerPoll);
                 }
             }
             Some(_) => {
                 self.peers.mark(target, false);
-                return Ok(self.pause(target));
+                return Ok(Advance::PeerPoll);
             }
         }
         Ok(Advance::Immediate)
@@ -313,7 +331,7 @@ impl Tasks {
 
     fn pause(&self, target: &str) -> Advance {
         if self.is_local(target) {
-            Advance::LocalPoll
+            Advance::WaitTaskChange(self.changed.subscribe())
         } else {
             Advance::PeerPoll
         }
@@ -395,18 +413,20 @@ impl OwnedCommand {
 enum Advance {
     Done,
     Immediate,
-    LocalPoll,
+    WaitTaskChange(broadcast::Receiver<()>),
     PeerPoll,
-    /// A local run is still open: look again once it settles.
+    /// A local run is still open: wait event-driven until it advances or
+    /// settles, or until a task change occurs.
     Settling(Settling),
 }
 
-/// Waits for a local delegated run to settle, for any task to change (such
-/// as a cancellation), or for [`POLL`] to pass, whichever comes first. The
-/// receivers are subscribed before the run's progress is read, so a settlement
-/// in between is not missed.
+/// Waits event-driven for a local delegated run to advance or settle, or for
+/// any task change (such as cancellation or a descendant task settling). The
+/// receivers are subscribed before progress is read, so transitions in between
+/// are not missed.
 struct Settling {
     thread: ThreadId,
+    queued: bool,
     runs: broadcast::Receiver<Change>,
     tasks: broadcast::Receiver<()>,
 }
@@ -414,29 +434,44 @@ struct Settling {
 impl Settling {
     async fn wait(mut self) {
         let thread = self.thread;
+        let queued = self.queued;
         let settled = async {
             loop {
                 match self.runs.recv().await {
-                    Ok(Change::Settled(settled)) if settled == thread => return,
+                    Ok(
+                        Change::Settled(settled)
+                        | Change::Entity {
+                            change: EntityChange::ThreadRemoved(settled),
+                            ..
+                        },
+                    ) if settled == thread => return,
+                    Ok(Change::Thread(changed)) if queued && changed == thread => return,
+                    Ok(Change::Entity {
+                        change:
+                            EntityChange::TaskUpsert(_)
+                            | EntityChange::TaskRemoved(_)
+                            | EntityChange::Resync,
+                        ..
+                    })
+                    | Err(broadcast::error::RecvError::Lagged(_)) => return,
                     Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => return,
                     Err(broadcast::error::RecvError::Closed) => {
                         std::future::pending::<()>().await;
                     }
                 }
             }
         };
-        let changed = async {
-            match self.tasks.recv().await {
-                Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
-            }
-        };
         tokio::select! {
             () = settled => {},
-            () = changed => {},
-            () = time::sleep(POLL) => {},
+            () = wait_task_change(&mut self.tasks) => {},
         }
+    }
+}
+
+async fn wait_task_change(tasks: &mut broadcast::Receiver<()>) {
+    match tasks.recv().await {
+        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+        Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
     }
 }
 

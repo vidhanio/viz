@@ -18,6 +18,7 @@ use crate::{
 
 pub(super) async fn record(
     db: &mut dyn Executor,
+    local_env: &str,
     thread: ThreadId,
     run: RunId,
 ) -> Result<(), Error> {
@@ -85,21 +86,7 @@ pub(super) async fn record(
         .await?
         .into_iter()
         .collect();
-    let fields = StoredTaskReceipt::fields();
-    let receipts = StoredTaskReceipt::filter(fields.thread().eq(key.clone()))
-        .select((fields.environment(), fields.task(), fields.run()))
-        .exec(db)
-        .await?
-        .into_iter()
-        .map(|(environment, task, run)| {
-            Ok(Receipt {
-                environment,
-                task: TaskId::from_uuid(uuid::Uuid::from_slice(&task).map_err(Error::corrupt)?),
-                run: run_id(&run)?,
-                stopped: stopped.contains(&run),
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let receipts = load_receipts(db, local_env, thread, &key, &stopped).await?;
     let Some((text, owed)) = tasks::continued(&continuation, preceding, edges, receipts) else {
         return Ok(());
     };
@@ -114,6 +101,44 @@ pub(super) async fn record(
             .await?;
     }
     Ok(())
+}
+
+async fn load_receipts(
+    db: &mut dyn Executor,
+    local_env: &str,
+    thread: ThreadId,
+    key: &[u8],
+    stopped: &HashSet<Vec<u8>>,
+) -> Result<Vec<Receipt>, Error> {
+    let fields = StoredTaskReceipt::fields();
+    let mut receipts = StoredTaskReceipt::filter(
+        fields
+            .thread()
+            .eq(key.to_vec())
+            .and(fields.environment().ne(local_env)),
+    )
+    .select((fields.environment(), fields.task(), fields.run()))
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|(environment, task, run)| {
+        Ok(Receipt {
+            environment,
+            task: TaskId::from_uuid(uuid::Uuid::from_slice(&task).map_err(Error::corrupt)?),
+            run: run_id(&run)?,
+            stopped: stopped.contains(&run),
+        })
+    })
+    .collect::<Result<Vec<_>, Error>>()?;
+    for (task, child_run) in crate::tasks::store::local_receipts(db, local_env, thread).await? {
+        receipts.push(Receipt {
+            environment: local_env.to_owned(),
+            task,
+            run: child_run,
+            stopped: stopped.contains(child_run.as_uuid().as_bytes().as_slice()),
+        });
+    }
+    Ok(receipts)
 }
 
 fn run_id(id: &[u8]) -> Result<RunId, Error> {

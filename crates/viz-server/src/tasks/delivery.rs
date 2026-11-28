@@ -97,7 +97,8 @@ impl Tasks {
     }
 
     /// The child retains the outbox row until the parent acknowledges its
-    /// durable wake. Retrying uses the same (task, continuation run) key.
+    /// durable wake. Local continuations deliver directly to the parent thread
+    /// in one transaction without constructing a peer [`FollowUp`] RPC.
     pub(super) async fn send_follow_up(
         &self,
         environment: &str,
@@ -118,6 +119,11 @@ impl Tasks {
         else {
             return Ok(true);
         };
+        if environment == self.peers.local {
+            return self
+                .deliver_follow_up(environment, *task, thread, run, text, true)
+                .await;
+        }
         let request = FollowUp {
             source: self.peers.local.clone(),
             task: *task,
@@ -125,13 +131,10 @@ impl Tasks {
             run,
             text,
         };
-        let acknowledged = if environment == self.peers.local {
-            self.follow_up(request).await?
-        } else {
-            self.peers
-                .call::<FollowUp>(environment, &request, Duration::ZERO)
-                .await?
-        };
+        let acknowledged = self
+            .peers
+            .call::<FollowUp>(environment, &request, Duration::ZERO)
+            .await?;
         if acknowledged {
             let env_owned = environment.to_owned();
             let task_owned = *task;
@@ -148,32 +151,65 @@ impl Tasks {
     /// Deliver the original result first. A stopped parent run can receive
     /// transcript entries, but cannot be woken by a follow-up.
     pub(crate) async fn follow_up(&self, request: FollowUp) -> Result<bool, Error> {
+        self.deliver_follow_up(
+            &request.source,
+            request.task,
+            request.thread,
+            request.run,
+            request.text,
+            false,
+        )
+        .await
+    }
+
+    async fn deliver_follow_up(
+        &self,
+        source: &str,
+        task_id: TaskId,
+        child: ThreadId,
+        run: RunId,
+        text: String,
+        ack_local: bool,
+    ) -> Result<bool, Error> {
         let _delivery = self.delivery.lock().await;
-        let task_id = request.task;
-        let source = request.source.clone();
-        let child = request.thread;
+        let source_for_read = source.to_owned();
         let (task, decision) = self
             .workspace
             .db
             .orm_snapshot(move |tx| {
-                Box::pin(async move { decide_follow_up(tx, task_id, &source, child).await })
+                Box::pin(
+                    async move { decide_follow_up(tx, task_id, &source_for_read, child).await },
+                )
             })
             .await?;
         let (task, mode) = match (decision, task) {
             (decisions::FollowUp::Later, _) => return Ok(false),
-            (decisions::FollowUp::Discard, _) | (_, None) => return Ok(true),
+            (decisions::FollowUp::Discard, _) | (_, None) => {
+                if ack_local {
+                    let env_owned = source.to_owned();
+                    self.workspace
+                        .db
+                        .orm_write(async move |mut db| {
+                            store::StoredFollowUp::acknowledge(&mut db, &env_owned, task_id, run)
+                                .await
+                        })
+                        .await?;
+                }
+                return Ok(true);
+            }
             (decisions::FollowUp::Wake(mode), Some(task)) => (task, mode),
         };
         let text = format!(
-            "Task {} ({}) on {} thread {} continued.\n\n{}",
-            request.task, task.title, request.source, request.thread, request.text,
+            "Task {task_id} ({}) on {source} thread {child} continued.\n\n{text}",
+            task.title,
         );
         let parent = task.parent;
-        let source_for_tx = request.source;
+        let source_for_resolve = source.to_owned();
+        let source_for_ack = source.to_owned();
         let wake = NewWake {
             thread: parent,
             task: task_id,
-            source: WakeSource::Continuation(request.run),
+            source: WakeSource::Continuation(run),
             text,
             mode,
         };
@@ -184,7 +220,7 @@ impl Tasks {
                 move |tx| {
                     Box::pin(async move {
                         let (_, decision) =
-                            decide_follow_up(tx, task_id, &source_for_tx, child).await?;
+                            decide_follow_up(tx, task_id, &source_for_resolve, child).await?;
                         Ok(match decision {
                             decisions::FollowUp::Wake(mode) => Some(mode),
                             decisions::FollowUp::Later | decisions::FollowUp::Discard => None,
@@ -194,6 +230,15 @@ impl Tasks {
                 move |tx, woken| {
                     Box::pin(async move {
                         if woken.is_some() {
+                            if ack_local {
+                                store::StoredFollowUp::acknowledge(
+                                    tx,
+                                    &source_for_ack,
+                                    task_id,
+                                    run,
+                                )
+                                .await?;
+                            }
                             return Ok((true, true));
                         }
                         let still_pending = match store::read_task(tx, task_id, None).await {
@@ -204,7 +249,12 @@ impl Tasks {
                             Err(Error::NoTask(_)) => false,
                             Err(error) => return Err(error),
                         };
-                        Ok((!still_pending, false))
+                        let acknowledged = !still_pending;
+                        if acknowledged && ack_local {
+                            store::StoredFollowUp::acknowledge(tx, &source_for_ack, task_id, run)
+                                .await?;
+                        }
+                        Ok((acknowledged, false))
                     })
                 },
             )
@@ -215,31 +265,68 @@ impl Tasks {
         Ok(acknowledged)
     }
 
+    /// Reads local run family progress directly without the peer RPC layer,
+    /// recording and applying family cancellation when `cancel` is true.
+    pub(super) async fn local_progress(
+        &self,
+        thread: ThreadId,
+        run: RunId,
+        cancel: bool,
+    ) -> Result<Option<viz_protocol::Run>, Error> {
+        let (run_progress, active_to_stop) = self.progress_once(thread, run, cancel).await?;
+        if let Some(active) = active_to_stop {
+            self.workspace.stop_family_runs(thread, &active).await?;
+        }
+        Ok(run_progress)
+    }
+
+    /// Immediately records a stop for a locally delegated child family and
+    /// stops its queued/active runs.
+    pub(super) async fn record_and_stop_local(
+        &self,
+        thread: ThreadId,
+        run: RunId,
+    ) -> Result<(), Error> {
+        let (_, active_to_stop) = self.progress_once(thread, run, true).await?;
+        if let Some(active) = active_to_stop {
+            self.workspace.stop_family_runs(thread, &active).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn progress(&self, request: ProgressRequest) -> Result<ProgressResult, Error> {
         let ProgressRequest {
             thread,
             run,
             cancel,
         } = request;
+        let (run_progress, _) = self.progress_once(thread, run, cancel).await?;
+        Ok(ProgressResult { run: run_progress })
+    }
+
+    async fn progress_once(
+        &self,
+        thread: ThreadId,
+        run: RunId,
+        cancel: bool,
+    ) -> Result<(Option<viz_protocol::Run>, Option<Vec<RunId>>), Error> {
         let _delivery = self.delivery.lock().await;
         let current = self
             .workspace
             .db
             .orm_snapshot(move |tx| {
                 Box::pin(async move {
-                    {
-                        let (family, _) = snapshot(tx, thread, run).await?;
-                        let stopped = is_stopping(tx, thread, run).await?;
-                        let needs_stop = family.should_record_stop(cancel, stopped);
-                        Ok((family.progress(thread, run, stopped), needs_stop))
-                    }
+                    let (family, _) = snapshot(tx, thread, run).await?;
+                    let stopped = is_stopping(tx, thread, run).await?;
+                    let needs_stop = family.should_record_stop(cancel, stopped);
+                    Ok((family.progress(thread, run, stopped), needs_stop))
                 })
             })
             .await?;
         if !current.1 {
-            return Ok(ProgressResult { run: current.0 });
+            return Ok((current.0, None));
         }
-        let (run_progress, recorded_stop, suppressed) = self
+        let (run_progress, recorded_stop, suppressed, active) = self
             .workspace
             .db
             .orm_write_tx(move |tx| {
@@ -247,6 +334,11 @@ impl Tasks {
                     let (family, tasks) = snapshot(tx, thread, run).await?;
                     let stopped = is_stopping(tx, thread, run).await?;
                     let recorded_stop = family.should_record_stop(cancel, stopped);
+                    let active = if recorded_stop {
+                        family.active.clone()
+                    } else {
+                        Vec::new()
+                    };
                     let suppressed = if recorded_stop {
                         StoppedTaskRun::record(tx, thread, run).await?;
                         suppress(tx, tasks).await?
@@ -257,6 +349,7 @@ impl Tasks {
                         family.progress(thread, run, stopped || recorded_stop),
                         recorded_stop,
                         suppressed,
+                        active,
                     ))
                 })
             })
@@ -268,7 +361,7 @@ impl Tasks {
             self.scan.notify_one();
             self.signal_resync();
         }
-        Ok(ProgressResult { run: run_progress })
+        Ok((run_progress, recorded_stop.then_some(active)))
     }
 
     pub(super) async fn drive_stop(

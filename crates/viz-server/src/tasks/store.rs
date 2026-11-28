@@ -140,7 +140,7 @@ fn run_id(bytes: &[u8]) -> Result<RunId, Error> {
         .map_err(Error::corrupt)
 }
 
-pub(super) async fn read_task(
+pub(crate) async fn read_task(
     db: &mut dyn Executor,
     id: TaskId,
     parent: Option<ThreadId>,
@@ -306,7 +306,7 @@ fn task_id(bytes: &[u8]) -> Result<TaskId, Error> {
         .map_err(Error::corrupt)
 }
 
-pub(super) async fn is_stopping(
+pub(crate) async fn is_stopping(
     db: &mut dyn Executor,
     thread: ThreadId,
     run: RunId,
@@ -321,7 +321,7 @@ pub(super) async fn is_stopping(
     Ok(query.count().exec(db).await? != 0)
 }
 
-pub(super) async fn find_request(
+pub(crate) async fn find_request(
     db: &mut dyn Executor,
     parent: ThreadId,
     request: &str,
@@ -388,16 +388,16 @@ pub(super) async fn save_task(
 }
 
 /// A task as stored: its identity, and the state decisions are made on.
-pub(super) struct Stored {
-    pub(super) id: TaskId,
-    pub(super) parent: ThreadId,
-    pub(super) parent_run: Option<RunId>,
-    pub(super) environment: String,
-    pub(super) title: String,
-    pub(super) state: decisions::Task,
+pub(crate) struct Stored {
+    pub(crate) id: TaskId,
+    pub(crate) parent: ThreadId,
+    pub(crate) parent_run: Option<RunId>,
+    pub(crate) environment: String,
+    pub(crate) title: String,
+    pub(crate) state: decisions::Task,
 }
 
-/// A task to record.
+/// A remote task to record before its offer leaves.
 #[derive(Clone, Copy)]
 pub(super) struct New<'a> {
     pub(super) id: &'a TaskId,
@@ -407,6 +407,20 @@ pub(super) struct New<'a> {
     pub(super) title: &'a str,
     pub(super) payload: &'a str,
     pub(super) request_id: Option<&'a str>,
+}
+
+/// A local task admitted directly into [`StoredPhase::Accepted`], skipping
+/// `payload`, `task_receipts`, and `task_retractions`.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalNew<'a> {
+    pub(crate) id: &'a TaskId,
+    pub(crate) parent: ThreadId,
+    pub(crate) parent_run: Option<RunId>,
+    pub(crate) environment: &'a str,
+    pub(crate) thread: ThreadId,
+    pub(crate) run: RunId,
+    pub(crate) title: &'a str,
+    pub(crate) request_id: Option<&'a str>,
 }
 
 /// Release what a deleted thread delegated, and its stop requests. Tasks still
@@ -448,6 +462,78 @@ pub(super) async fn insert(db: &mut dyn Executor, new: New<'_>) -> Result<(), Er
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// Inserts a locally admitted task directly in [`StoredPhase::Accepted`].
+pub(crate) async fn insert_accepted(
+    db: &mut dyn Executor,
+    new: LocalNew<'_>,
+) -> Result<Stored, Error> {
+    StoredTask::create()
+        .id(new.id.as_uuid().as_bytes().to_vec())
+        .parent(new.parent.as_uuid().as_bytes().to_vec())
+        .parent_run(new.parent_run.map(|run| run.as_uuid().as_bytes().to_vec()))
+        .environment(new.environment)
+        .thread(Some(new.thread.as_uuid().as_bytes().to_vec()))
+        .run(Some(new.run.as_uuid().as_bytes().to_vec()))
+        .title(new.title)
+        .request_id(new.request_id.map(str::to_owned))
+        .phase(StoredPhase::Accepted)
+        .status(StoredTaskStatus::Queued)
+        .delivery(StoredDelivery::Prompt)
+        .dismissed(false)
+        .exec(db)
+        .await?;
+    Ok(Stored {
+        id: *new.id,
+        parent: new.parent,
+        parent_run: new.parent_run,
+        environment: new.environment.to_owned(),
+        title: new.title.to_owned(),
+        state: decisions::Task {
+            phase: Phase::Accepted(Received {
+                thread: new.thread,
+                run: new.run,
+            }),
+            status: TaskStatus::Queued,
+            delivery: Delivery::Owed(WakeMode::Prompt),
+            result: None,
+            error: None,
+            dismissed: false,
+        },
+    })
+}
+
+/// Local tasks whose child thread is `thread`, used to match autonomous
+/// continuations without writing local rows to `task_receipts`.
+pub(crate) async fn local_receipts(
+    db: &mut dyn Executor,
+    environment: &str,
+    thread: ThreadId,
+) -> Result<Vec<(TaskId, RunId)>, Error> {
+    let fields = StoredTask::fields();
+    StoredTask::filter(
+        fields
+            .environment()
+            .eq(environment)
+            .and(
+                fields
+                    .thread()
+                    .eq(Some(thread.as_uuid().as_bytes().to_vec())),
+            )
+            .and(fields.run().is_some()),
+    )
+    .select((fields.id(), fields.run()))
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|(id, run)| {
+        let run = run
+            .as_deref()
+            .ok_or_else(|| Error::corrupt("local task with thread missing run"))?;
+        Ok((task_id(&id)?, run_id(run)?))
+    })
+    .collect()
 }
 
 /// The offer to send for a task, while it may still be sent.

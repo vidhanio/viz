@@ -478,6 +478,7 @@ pub(super) struct Found {
 pub(super) async fn claim(
     db: &mut toasty::Db,
     blobs: &BlobStore,
+    environment: &str,
     thread: ThreadId,
 ) -> Result<Found, Error> {
     let active = active_run_from(db, thread).await?;
@@ -522,7 +523,7 @@ pub(super) async fn claim(
         if let Some(run) = orphan {
             let settlement = Settlement::orphaned();
             let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-            settle(tx, thread, run, settlement, &prepared, false).await?;
+            settle(tx, environment, thread, run, settlement, &prepared, false).await?;
         }
         let claimed = if let Some((id, record, prepared)) = queued.as_mut() {
             Some(start(tx, thread, *id, record, prepared.as_ref()).await?)
@@ -620,6 +621,7 @@ pub(super) async fn has_queue(db: &mut dyn Executor, thread: ThreadId) -> Result
 
 pub(super) async fn settle(
     db: &mut dyn Executor,
+    environment: &str,
     thread: ThreadId,
     run: RunId,
     settlement: Settlement,
@@ -652,7 +654,7 @@ pub(super) async fn settle(
         .touch(db, |current| lifecycle::on_run_end(current, ended, watched))
         .await?;
     record.update().setup_failed(false).exec(db).await?;
-    super::follow_ups::record(db, thread, run).await
+    super::follow_ups::record(db, environment, thread, run).await
 }
 
 pub(super) async fn mark_failed(
@@ -672,7 +674,7 @@ pub(super) async fn mark_failed(
     Ok(())
 }
 
-pub(super) async fn recover(db: &mut dyn Executor) -> Result<(), Error> {
+pub(super) async fn recover(db: &mut dyn Executor, environment: &str) -> Result<(), Error> {
     store::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
     let fields = StoredRun::fields();
     let running = StoredRun::filter(fields.status().eq(StoredRunStatus::Running))
@@ -683,7 +685,16 @@ pub(super) async fn recover(db: &mut dyn Executor) -> Result<(), Error> {
         let thread = ThreadId::from_uuid(uuid::Uuid::from_slice(&thread).map_err(Error::corrupt)?);
         let settlement = Settlement::interrupted();
         let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-        settle(db, thread, run_id(&id)?, settlement, &prepared, false).await?;
+        settle(
+            db,
+            environment,
+            thread,
+            run_id(&id)?,
+            settlement,
+            &prepared,
+            false,
+        )
+        .await?;
     }
     Ok(())
 }

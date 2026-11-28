@@ -44,6 +44,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
 
 pub(crate) use self::{
+    admission::LocalDelegation,
     blobs::StagedUpload,
     notifications::{Change, EntityChange, LiveUpdate, WatchLease, capture_revision},
     rpc::ROUTES,
@@ -144,8 +145,11 @@ impl Workspace {
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
         let db = Database::open(dir.join("workspace.sqlite3")).await?;
         reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
-        db.orm_write_tx(move |tx| Box::pin(async move { runs::recover(tx).await }))
-            .await?;
+        let env_for_recover = config.environment.clone();
+        db.orm_write_tx(move |tx| {
+            Box::pin(async move { runs::recover(tx, &env_for_recover).await })
+        })
+        .await?;
         Ok(Arc::new(Self {
             db,
             environment: config.environment.clone(),
