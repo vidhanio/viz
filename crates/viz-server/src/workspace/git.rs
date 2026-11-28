@@ -35,9 +35,8 @@ impl Workspace {
         })
     }
 
-    /// Claims `root` for `action`, failing with [`viz_git::Error::Busy`] while
-    /// another action holds it or, for an exclusive action, while a turn runs
-    /// in it. The claim lasts until the returned guard drops.
+    /// Reserves the checkout for a Git operation until the guard drops.
+    /// Returns [`viz_git::Error::Busy`] if a reservation or turn occupies it.
     pub(super) fn reserve(&self, root: &Path) -> Result<Reservation, Error> {
         self.reservations.reserve(&self.workers, root)
     }

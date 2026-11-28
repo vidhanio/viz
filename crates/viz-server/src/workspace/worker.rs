@@ -457,11 +457,12 @@ impl Workspace {
         slot: &mut SessionSlot,
         prepare: bool,
     ) -> Result<bool, Error> {
-        if let Some(session) = slot.current.as_mut() {
-            self.continue_idle(thread, driver, session).await?;
+        if let Some(session) = slot.current.as_ref() {
+            let result = self.continue_idle(thread, driver, session).await;
             if !session.is_alive() {
                 slot.close().await;
             }
+            result?;
         }
         let root = self.turn_root(thread).await?;
         let driver_for_write = Arc::clone(driver);

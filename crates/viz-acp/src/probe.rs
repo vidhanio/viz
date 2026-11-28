@@ -1,15 +1,14 @@
 //! Disposable harness processes for learning a harness's options for new
 //! threads.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 
-use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
 use viz_protocol::{ConfigOption, OptionValue};
 
 use super::options::{Catalog, Desired, model_option, normalize, valid_value, with_legacy_modes};
 use crate::{
-    Client, Error, HarnessConfig, Harnesses, SessionSetup, client::with_agent, error::Result,
-    lifecycle::method_missing,
+    Client, Error, HarnessConfig, Harnesses, SessionSetup, UpdateSink, client::with_agent,
+    error::Result, lifecycle::method_missing,
 };
 
 /// Bounds each disposable process.
@@ -88,12 +87,7 @@ async fn probe(
     catalog: &mut Option<Catalog>,
 ) -> Result<bool> {
     let (send, reported) = tokio::sync::watch::channel(None);
-    let sink = Arc::new(move |notification: SessionNotification, _, _| {
-        if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
-            send.send_replace(Some(update.config_options));
-        }
-        true
-    });
+    let sink = UpdateSink::Options(send);
     with_agent(harnesses, config, cwd, PROBE_TIMEOUT, sink, async |agent| {
         if model.is_none()
             && let Some(options) = agent.session_options(cwd).await?

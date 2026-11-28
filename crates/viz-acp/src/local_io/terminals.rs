@@ -108,12 +108,29 @@ pub(super) async fn run_terminal(
     };
     tokio::pin!(streams);
     let stop = async {
-        tokio::select! {
-            _ = group.wait_for_exit() => {},
-            () = cancel.cancelled() => {},
+        let exited = tokio::select! {
+            result = group.wait_for_exit() => Some(result),
+            () = cancel.cancelled() => None,
+        };
+        match exited {
+            Some(Ok(())) | None => {
+                group.kill();
+                child.wait().await
+            }
+            Some(Err(error)) => {
+                tracing::debug!(%error, "falling back to direct terminal wait");
+                tokio::select! {
+                    status = child.wait() => {
+                        group.disarm();
+                        status
+                    }
+                    () = cancel.cancelled() => {
+                        group.kill();
+                        child.wait().await
+                    }
+                }
+            }
         }
-        group.kill();
-        child.wait().await
     };
     tokio::pin!(stop);
     let exited = tokio::select! {

@@ -2,13 +2,13 @@
 //! fold.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     mem,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use agent_client_protocol::schema::MaybeUndefined;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, watch};
 use viz_protocol::ConfigOption;
 
 use super::Session;
@@ -16,8 +16,9 @@ use crate::{
     ObservedUpdate, UpdateSink,
     options::{Desired, normalize, with_legacy_modes},
     schema::{
-        AvailableCommand, AvailableCommandInput, PlanId, PlanUpdateContent, SessionConfigOption,
-        SessionModeState, SessionNotification, SessionUpdate, SubagentUpdate, UsageUpdate,
+        AvailableCommand, AvailableCommandInput, ContentBlock, PlanId, PlanUpdateContent,
+        SessionConfigOption, SessionModeState, SessionNotification, SessionUpdate, SubagentUpdate,
+        UsageUpdate,
     },
     settings::Command,
 };
@@ -48,9 +49,207 @@ pub struct SessionSnapshot {
     pub opened: Desired,
 }
 
-/// Queues stay bounded while the reader continues routing replies.
+/// Maximum number of updates queued for a turn or idle session.
 pub(super) const UPDATE_CAPACITY: usize = 256;
+/// Adjacent text chunks coalesce up to one transcript segment before taking a
+/// second queue slot.
+const COALESCE_TEXT_BYTES: usize = 4096;
 const OPENING_BYTES: usize = 32 * 1024 * 1024;
+
+struct QueueState {
+    items: VecDeque<ObservedUpdate>,
+    senders: usize,
+    receiver_closed: bool,
+}
+
+struct QueueInner {
+    state: Mutex<QueueState>,
+    not_empty: Notify,
+    not_full: Notify,
+}
+
+impl QueueInner {
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().expect("ACP update queue lock poisoned")
+    }
+}
+
+pub(super) struct UpdateSender {
+    inner: Arc<QueueInner>,
+}
+
+impl Clone for UpdateSender {
+    fn clone(&self) -> Self {
+        self.inner.lock().senders += 1;
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for UpdateSender {
+    fn drop(&mut self) {
+        let notify = {
+            let mut state = self.inner.lock();
+            state.senders -= 1;
+            state.senders == 0
+        };
+        if notify {
+            self.inner.not_empty.notify_waiters();
+        }
+    }
+}
+
+impl UpdateSender {
+    async fn send(&self, mut update: ObservedUpdate) {
+        loop {
+            let notified = self.inner.not_full.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.enqueue(update, false) {
+                None => return,
+                Some(pending) => update = pending,
+            }
+            notified.await;
+        }
+    }
+
+    /// Idle updates share stdout with control replies. The worker awaiting a
+    /// reply cannot drain this queue, so a full idle queue replaces its oldest
+    /// update after attempting to coalesce the new update into its tail.
+    fn send_idle(&self, update: ObservedUpdate) {
+        let _ = self.enqueue(update, true);
+    }
+
+    fn enqueue(&self, mut update: ObservedUpdate, replace_oldest: bool) -> Option<ObservedUpdate> {
+        let mut state = self.inner.lock();
+        if state.receiver_closed {
+            return None;
+        }
+        if let Some(last) = state.items.back_mut()
+            && try_coalesce(last, &mut update)
+        {
+            return None;
+        }
+        if state.items.len() == UPDATE_CAPACITY {
+            if !replace_oldest {
+                return Some(update);
+            }
+            state.items.pop_front();
+        }
+        state.items.push_back(update);
+        drop(state);
+        self.inner.not_empty.notify_one();
+        None
+    }
+}
+
+pub(super) struct UpdateReceiver {
+    inner: Arc<QueueInner>,
+}
+
+impl Drop for UpdateReceiver {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.lock();
+            state.receiver_closed = true;
+            state.items.clear();
+        }
+        self.inner.not_full.notify_waiters();
+    }
+}
+
+impl UpdateReceiver {
+    pub(super) fn is_empty(&self) -> bool {
+        self.inner.lock().items.is_empty()
+    }
+
+    pub(super) fn drain(&self, into: &mut Vec<ObservedUpdate>) {
+        let drained = {
+            let mut state = self.inner.lock();
+            if state.items.is_empty() {
+                false
+            } else {
+                into.extend(state.items.drain(..));
+                true
+            }
+        };
+        if drained {
+            self.inner.not_full.notify_waiters();
+        }
+    }
+
+    pub(super) async fn recv(&self) -> Option<ObservedUpdate> {
+        loop {
+            let notified = self.inner.not_empty.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.inner.lock();
+                if let Some(item) = state.items.pop_front() {
+                    drop(state);
+                    self.inner.not_full.notify_one();
+                    return Some(item);
+                }
+                if state.senders == 0 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) fn update_channel() -> (UpdateSender, UpdateReceiver) {
+    let inner = Arc::new(QueueInner {
+        state: Mutex::new(QueueState {
+            items: VecDeque::new(),
+            senders: 1,
+            receiver_closed: false,
+        }),
+        not_empty: Notify::new(),
+        not_full: Notify::new(),
+    });
+    (
+        UpdateSender {
+            inner: Arc::clone(&inner),
+        },
+        UpdateReceiver { inner },
+    )
+}
+
+fn try_coalesce(last: &mut ObservedUpdate, next: &mut ObservedUpdate) -> bool {
+    let (previous, incoming) = match (&mut last.update, &mut next.update) {
+        (
+            SessionUpdate::AgentMessageChunk(previous),
+            SessionUpdate::AgentMessageChunk(incoming),
+        )
+        | (
+            SessionUpdate::AgentThoughtChunk(previous),
+            SessionUpdate::AgentThoughtChunk(incoming),
+        ) => (&mut previous.content, &incoming.content),
+        (
+            SessionUpdate::CompactionSummaryChunk(previous),
+            SessionUpdate::CompactionSummaryChunk(incoming),
+        ) if previous.compaction_id == incoming.compaction_id => {
+            (&mut previous.content, &incoming.content)
+        }
+        (SessionUpdate::UsageUpdate(previous), SessionUpdate::UsageUpdate(incoming)) => {
+            mem::swap(previous, incoming);
+            last.observed_at = next.observed_at;
+            return true;
+        }
+        _ => return false,
+    };
+    if let (ContentBlock::Text(previous), ContentBlock::Text(incoming)) = (previous, incoming)
+        && previous.text.len().saturating_add(incoming.text.len()) <= COALESCE_TEXT_BYTES
+    {
+        previous.text.push_str(&incoming.text);
+        last.observed_at = next.observed_at;
+        return true;
+    }
+    false
+}
 
 /// Session state the reader task updates as notifications arrive.
 #[derive(Default)]
@@ -74,9 +273,9 @@ pub(super) struct State {
     pub(super) title: Option<String>,
     /// Session-level state changed since the running turn last published.
     pub(super) dirty: bool,
-    pub(super) turn: Option<mpsc::Sender<ObservedUpdate>>,
+    pub(super) turn: Option<UpdateSender>,
     /// Installed after opening so session/load replay is discarded.
-    idle: Option<mpsc::Sender<ObservedUpdate>>,
+    idle: Option<UpdateSender>,
 }
 
 impl State {
@@ -85,7 +284,7 @@ impl State {
         session_id: &str,
         modes: Option<SessionModeState>,
         options: Option<Vec<SessionConfigOption>>,
-    ) -> mpsc::Receiver<ObservedUpdate> {
+    ) -> UpdateReceiver {
         self.session_id = Some(session_id.to_owned());
         self.opening_bytes = 0;
         let mut opening = mem::take(&mut self.opening);
@@ -94,7 +293,7 @@ impl State {
                 let _ = self.apply_report(update);
             }
         }
-        let (sender, idle) = mpsc::channel(UPDATE_CAPACITY);
+        let (sender, idle) = update_channel();
         self.idle = Some(sender);
         if let Some(mut modes) = modes {
             if let Some(current_id) = self.mode_update.take() {
@@ -141,15 +340,16 @@ impl Session {
         !self.idle.is_empty()
     }
 
-    pub fn idle_updates(&mut self) -> Vec<ObservedUpdate> {
-        let queued = self.idle.len();
-        std::iter::from_fn(|| self.idle.try_recv().ok())
-            .take(queued)
-            .collect()
+    #[must_use]
+    pub fn idle_updates(&self) -> Vec<ObservedUpdate> {
+        let mut updates = Vec::new();
+        self.idle.drain(&mut updates);
+        updates
     }
 
-    pub async fn next_idle_update(&mut self) -> Option<ObservedUpdate> {
+    pub async fn next_idle_update(&self) -> Option<ObservedUpdate> {
         tokio::select! {
+            biased;
             update = self.idle.recv() => update,
             _ = self.agent.closed() => None,
         }
@@ -164,15 +364,20 @@ impl Session {
     }
 }
 
-pub(super) fn update_sink(
-    state: &Arc<Mutex<State>>,
-    changes: &Arc<watch::Sender<()>>,
-) -> UpdateSink {
-    let state = Arc::clone(state);
-    let changes = Arc::clone(changes);
-    Arc::new(
-        move |notification: SessionNotification, observed_at: i64, frame_bytes| {
-            let mut state = lock(&state);
+pub struct SessionSink {
+    state: Arc<Mutex<State>>,
+    changes: Arc<watch::Sender<()>>,
+}
+
+impl SessionSink {
+    pub(crate) async fn deliver(
+        &self,
+        notification: SessionNotification,
+        observed_at: i64,
+        frame_bytes: usize,
+    ) -> bool {
+        let (target, signal) = {
+            let mut state = lock(&self.state);
             match &state.session_id {
                 Some(id) if id.as_str() != notification.session_id.0.as_ref() => return true,
                 None => {
@@ -192,44 +397,59 @@ pub(super) fn update_sink(
                 Some(_) => {}
             }
             let report = is_report(&notification.update);
-            let content = matches!(
-                notification.update,
-                SessionUpdate::AgentMessageChunk(_)
-                    | SessionUpdate::AgentThoughtChunk(_)
-                    | SessionUpdate::ToolCall(_)
-                    | SessionUpdate::ToolCallUpdate(_)
-                    | SessionUpdate::Plan(_)
-                    | SessionUpdate::PlanUpdate(_)
-                    | SessionUpdate::CompactionUpdate(_)
-                    | SessionUpdate::CompactionSummaryChunk(_)
-                    | SessionUpdate::UsageUpdate(_)
-            );
+            let content = is_content(&notification.update);
             if report {
                 state.dirty |= state.apply_report(notification.update.clone());
             }
             let mut signal = state.dirty && report;
+            let mut target = None;
             if content {
                 let update = ObservedUpdate {
                     update: notification.update,
                     observed_at,
                 };
                 if let Some(turn) = &state.turn {
-                    if turn.try_send(update).is_err() {
-                        return false;
-                    }
+                    target = Some((turn.clone(), update));
                 } else if let Some(idle) = &state.idle {
-                    if idle.try_send(update).is_err() {
-                        return false;
-                    }
+                    idle.send_idle(update);
                     signal = true;
                 }
             }
             drop(state);
-            if signal {
-                changes.send_replace(());
-            }
-            true
-        },
+            (target, signal)
+        };
+        if signal {
+            self.changes.send_replace(());
+        }
+        if let Some((sender, update)) = target {
+            sender.send(update).await;
+        }
+        true
+    }
+}
+
+pub(super) fn update_sink(
+    state: &Arc<Mutex<State>>,
+    changes: &Arc<watch::Sender<()>>,
+) -> UpdateSink {
+    UpdateSink::Session(SessionSink {
+        state: Arc::clone(state),
+        changes: Arc::clone(changes),
+    })
+}
+
+const fn is_content(update: &SessionUpdate) -> bool {
+    matches!(
+        update,
+        SessionUpdate::AgentMessageChunk(_)
+            | SessionUpdate::AgentThoughtChunk(_)
+            | SessionUpdate::ToolCall(_)
+            | SessionUpdate::ToolCallUpdate(_)
+            | SessionUpdate::Plan(_)
+            | SessionUpdate::PlanUpdate(_)
+            | SessionUpdate::CompactionUpdate(_)
+            | SessionUpdate::CompactionSummaryChunk(_)
+            | SessionUpdate::UsageUpdate(_)
     )
 }
 

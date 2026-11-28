@@ -1,4 +1,4 @@
-//! Shared protocol v2 types for viz servers and clients.
+//! Shared protocol types for viz servers and clients.
 //!
 //! Each request's params type implements [`Method`], which names the method on
 //! the wire and its result type.

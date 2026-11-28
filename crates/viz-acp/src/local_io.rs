@@ -19,7 +19,7 @@ use self::terminals::{
     Completion, Output, Terminal, TerminalHistory, run_terminal, terminal_snapshot,
 };
 use crate::{
-    process::{ProcessGroup, runtime_env},
+    process::{ExitWatcher, ProcessGroup, runtime_env},
     schema::{
         AgentRequest, CreateTerminalRequest, CreateTerminalResponse, KillTerminalResponse,
         ReleaseTerminalResponse, SessionId, TerminalId, TerminalOutputResponse,
@@ -44,6 +44,7 @@ pub struct Host {
     access: TerminalAccess,
     cwd: PathBuf,
     root: Option<PathBuf>,
+    exits: ExitWatcher,
     terminals: Mutex<HashMap<TerminalId, Terminal>>,
     history: Arc<TerminalHistory>,
     shutdown: CancellationToken,
@@ -51,7 +52,11 @@ pub struct Host {
 }
 
 impl Host {
-    pub async fn new(access: TerminalAccess, cwd: &Path) -> crate::error::Result<Self> {
+    pub(crate) async fn new(
+        access: TerminalAccess,
+        cwd: &Path,
+        exits: ExitWatcher,
+    ) -> crate::error::Result<Self> {
         let root = if access == TerminalAccess::Local {
             if !cwd.is_absolute() {
                 return Err(crate::Error::Path(cwd.to_owned()));
@@ -73,6 +78,7 @@ impl Host {
             access,
             cwd: cwd.to_owned(),
             root,
+            exits,
             terminals: Mutex::default(),
             shutdown: CancellationToken::new(),
             processes: TaskTracker::new(),
@@ -156,7 +162,7 @@ impl Host {
             .kill_on_drop(true)
             .spawn()
             .map_err(Error::into_internal_error)?;
-        let group = ProcessGroup::new(&child);
+        let group = ProcessGroup::new(&child, self.exits.clone());
         let limit = request.output_byte_limit.unwrap_or(OUTPUT_DEFAULT);
         let limit = usize::try_from(limit)
             .unwrap_or(OUTPUT_LIMIT)

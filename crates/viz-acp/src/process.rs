@@ -1,7 +1,8 @@
 //! Spawns, scrubs, and supervises harness processes.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    fmt,
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
@@ -11,8 +12,8 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::{Child, Command},
-    sync::mpsc,
-    task::JoinSet,
+    sync::{mpsc, oneshot},
+    task::{AbortHandle, JoinSet},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -30,9 +31,14 @@ pub const REAP_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct Harnesses {
     closing: CancellationToken,
     actors: Mutex<TaskTracker>,
+    exits: ExitWatcher,
 }
 
 impl Harnesses {
+    pub(crate) fn exits(&self) -> ExitWatcher {
+        self.exits.clone()
+    }
+
     pub(crate) fn launch(
         &self,
         config: &HarnessConfig,
@@ -46,7 +52,7 @@ impl Harnesses {
         if actors.is_closed() {
             return Err(Error::Closed("the workspace is shutting down".to_owned()));
         }
-        let harness = spawn(config, cwd)?;
+        let harness = spawn(config, cwd, self.exits.clone())?;
         let dead = CancellationToken::new();
         actors.spawn(supervise(
             harness,
@@ -79,6 +85,7 @@ impl Harnesses {
         {
             tracing::warn!("ACP actors did not all exit during shutdown");
         }
+        self.exits.shutdown();
     }
 }
 
@@ -122,7 +129,7 @@ struct Harness {
     pub stderr: tokio::process::ChildStderr,
 }
 
-fn spawn(config: &HarnessConfig, cwd: &Path) -> Result<Harness> {
+fn spawn(config: &HarnessConfig, cwd: &Path, exits: ExitWatcher) -> Result<Harness> {
     let label = &config.command;
     let mut child = Command::new(&config.command)
         .args(&config.args)
@@ -139,7 +146,7 @@ fn spawn(config: &HarnessConfig, cwd: &Path) -> Result<Harness> {
             command: label.clone(),
             source,
         })?;
-    let group = ProcessGroup::new(&child);
+    let group = ProcessGroup::new(&child, exits);
     let stdin = child
         .stdin
         .take()
@@ -185,14 +192,9 @@ pub fn runtime_env() -> impl Iterator<Item = (String, String)> {
     })
 }
 
-enum State {
-    Running,
-    Closing(String),
-    Dead,
-}
-
 enum TaskExit {
     Pipe(String),
+    Stderr,
     Request,
 }
 
@@ -227,99 +229,269 @@ async fn supervise(
     tasks.spawn(async move { TaskExit::Pipe(connection::write(stdin, lines).await) });
     tasks.spawn(async move {
         log(stderr, &label).await;
-        TaskExit::Pipe("the harness closed stderr".to_owned())
+        TaskExit::Stderr
     });
-    let exited = group.wait_for_exit();
-    tokio::pin!(exited);
-    let mut state = State::Running;
-    loop {
-        state = match state {
-            State::Running => tokio::select! {
-                () = stop.cancelled() => State::Closing("the client closed the harness".to_owned()),
-                () = workspace.cancelled() => State::Closing("the workspace is shutting down".to_owned()),
-                () = connection.failed.cancelled() => State::Closing(connection.reason()),
-                result = &mut exited => State::Closing(match result {
-                    Ok(()) => "the harness process exited".to_owned(),
-                    Err(error) => format!("observing harness exit: {error}"),
-                }),
+    let mut reaped = None;
+    let reason = {
+        let exited = group.wait_for_exit();
+        tokio::pin!(exited);
+        let mut fallback_wait = false;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => break "the client closed the harness".to_owned(),
+                () = workspace.cancelled() => break "the workspace is shutting down".to_owned(),
+                () = connection.failed.cancelled() => break connection.reason(),
+                result = &mut exited, if !fallback_wait => match result {
+                    Ok(()) => break "the harness process exited".to_owned(),
+                    Err(error) => {
+                        tracing::debug!(%error, "falling back to direct harness wait");
+                        fallback_wait = true;
+                    }
+                },
+                status = child.wait(), if fallback_wait => {
+                    group.disarm();
+                    reaped = Some(status);
+                    break "the harness process exited".to_owned();
+                }
                 Some(job) = incoming.recv() => {
                     let connection = Arc::clone(&connection);
                     tasks.spawn(async move {
                         connection.answer(job).await;
                         TaskExit::Request
                     });
-                    State::Running
                 }
                 Some(task) = tasks.join_next() => match task {
-                    Ok(TaskExit::Request) => State::Running,
-                    Ok(TaskExit::Pipe(reason)) => State::Closing(reason),
-                    Err(error) => State::Closing(format!("ACP task failed: {error}")),
+                    Ok(TaskExit::Request | TaskExit::Stderr) => {}
+                    Ok(TaskExit::Pipe(reason)) => break reason,
+                    Err(error) => break format!("ACP task failed: {error}"),
                 },
-            },
-            State::Closing(reason) => {
-                connection.close(reason);
-                connection.incoming.host.shutdown();
-                group.kill();
-                incoming.close();
-                tasks.abort_all();
-                let cleanup = async {
-                    let status = child.wait().await;
-                    while tasks.join_next().await.is_some() {}
-                    connection.incoming.host.wait().await;
-                    tracing::debug!(?status, "ACP process exited");
-                };
-                if tokio::time::timeout(REAP_TIMEOUT, cleanup).await.is_err() {
-                    tracing::warn!("ACP process cleanup timed out");
-                }
-                State::Dead
             }
-            State::Dead => break,
+        }
+    };
+    connection.close(reason);
+    connection.incoming.host.shutdown();
+    if reaped.is_none() {
+        group.kill();
+    }
+    incoming.close();
+    tasks.abort_all();
+    let cleanup = async {
+        let status = match reaped {
+            Some(status) => status,
+            None => child.wait().await,
         };
+        while tasks.join_next().await.is_some() {}
+        connection.incoming.host.wait().await;
+        tracing::debug!(?status, "ACP process exited");
+    };
+    if tokio::time::timeout(REAP_TIMEOUT, cleanup).await.is_err() {
+        tracing::warn!("ACP process cleanup timed out");
+    }
+}
+
+/// Shared `SIGCHLD` dispatcher for one workspace so child exits wake only the
+/// matching waiter instead of one signal stream per process.
+#[derive(Default, Clone)]
+pub struct ExitWatcher {
+    inner: Arc<ExitWatcherInner>,
+}
+
+impl fmt::Debug for ExitWatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExitWatcher").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct ExitWatcherInner {
+    waiters: Mutex<HashMap<rustix::process::Pid, oneshot::Sender<std::io::Result<()>>>>,
+    driver: Mutex<Option<AbortHandle>>,
+}
+
+impl Drop for ExitWatcherInner {
+    fn drop(&mut self) {
+        if let Some(driver) = self
+            .driver
+            .get_mut()
+            .expect("SIGCHLD driver lock poisoned")
+            .take()
+        {
+            driver.abort();
+        }
+    }
+}
+
+impl ExitWatcherInner {
+    fn poll_waiters(&self) {
+        let mut waiters = self.waiters.lock().expect("SIGCHLD waiters lock poisoned");
+        let mut done = Vec::new();
+        for (&pid, sender) in &*waiters {
+            if sender.is_closed() {
+                done.push((pid, None));
+                continue;
+            }
+            match waitid_exited(pid) {
+                Ok(true) => done.push((pid, Some(Ok(())))),
+                Ok(false) => {}
+                Err(error) => done.push((pid, Some(Err(error)))),
+            }
+        }
+        for (pid, outcome) in done {
+            if let Some(sender) = waiters.remove(&pid)
+                && let Some(outcome) = outcome
+            {
+                let _ = sender.send(outcome);
+            }
+        }
+    }
+}
+
+impl ExitWatcher {
+    fn ensure_started(&self) -> std::io::Result<()> {
+        let mut driver = self
+            .inner
+            .driver
+            .lock()
+            .expect("SIGCHLD driver lock poisoned");
+        if driver.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return Ok(());
+        }
+        let mut signals = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+        let weak = Arc::downgrade(&self.inner);
+        let task = tokio::spawn(async move {
+            while signals.recv().await.is_some() {
+                let Some(inner) = weak.upgrade() else { break };
+                inner.poll_waiters();
+            }
+        });
+        *driver = Some(task.abort_handle());
+        drop(driver);
+        Ok(())
+    }
+
+    fn remove(&self, pid: rustix::process::Pid) {
+        self.inner
+            .waiters
+            .lock()
+            .expect("SIGCHLD waiters lock poisoned")
+            .remove(&pid);
+    }
+
+    fn shutdown(&self) {
+        let driver = self
+            .inner
+            .driver
+            .lock()
+            .expect("SIGCHLD driver lock poisoned")
+            .take();
+        if let Some(driver) = driver {
+            driver.abort();
+        }
+        self.inner
+            .waiters
+            .lock()
+            .expect("SIGCHLD waiters lock poisoned")
+            .clear();
+    }
+
+    /// Registers `SIGCHLD` before checking for an exited leader to cover exits
+    /// racing registration.
+    fn wait(&self, pid: rustix::process::Pid) -> impl Future<Output = std::io::Result<()>> + use<> {
+        let watcher = self.clone();
+        async move {
+            watcher.ensure_started()?;
+            let rx = {
+                let mut waiters = watcher
+                    .inner
+                    .waiters
+                    .lock()
+                    .expect("SIGCHLD waiters lock poisoned");
+                let (tx, rx) = oneshot::channel();
+                waiters.insert(pid, tx);
+                let exited = waitid_exited(pid);
+                if !matches!(exited, Ok(false)) {
+                    waiters.remove(&pid);
+                    drop(waiters);
+                    return exited.map(|_| ());
+                }
+                drop(waiters);
+                rx
+            };
+            let _guard = WaitGuard { watcher, pid };
+            rx.await
+                .unwrap_or_else(|_| Err(std::io::Error::other("SIGCHLD watcher stopped")))
+        }
+    }
+}
+
+struct WaitGuard {
+    watcher: ExitWatcher,
+    pid: rustix::process::Pid,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        self.watcher.remove(self.pid);
+    }
+}
+
+/// Peeks at exit status without reaping the leader, so group cleanup can
+/// still signal its original PID. ECHILD takes the direct child-wait path
+/// because the leader is no longer available to peek at.
+fn waitid_exited(pid: rustix::process::Pid) -> std::io::Result<bool> {
+    use rustix::process::{WaitId, WaitIdOptions as Options, waitid};
+
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            Options::EXITED | Options::NOHANG | Options::NOWAIT,
+        ) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => return Ok(false),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
 /// Retains the group identity until its leader can safely be reaped.
-pub struct ProcessGroup(Option<rustix::process::Pid>);
+pub struct ProcessGroup {
+    pid: Option<rustix::process::Pid>,
+    exits: ExitWatcher,
+}
 
 impl ProcessGroup {
-    pub(crate) fn new(child: &Child) -> Self {
-        Self(
-            child
+    pub(crate) fn new(child: &Child, exits: ExitWatcher) -> Self {
+        Self {
+            pid: child
                 .id()
                 .and_then(|id| i32::try_from(id).ok())
                 .and_then(rustix::process::Pid::from_raw),
-        )
+            exits,
+        }
     }
 
     pub(crate) fn wait_for_exit(&self) -> impl Future<Output = std::io::Result<()>> + use<> {
-        Self::exited(self.0)
+        let pid = self.pid;
+        let exits = self.exits.clone();
+        async move {
+            let Some(pid) = pid else { return Ok(()) };
+            exits.wait(pid).await
+        }
     }
 
     pub(crate) fn kill(&mut self) {
-        if let Some(pid) = self.0.take() {
+        if let Some(pid) = self.pid.take() {
+            self.exits.remove(pid);
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
     }
 
-    /// Subscribes before checking for an exited leader to cover exits racing
-    /// registration.
-    async fn exited(pid: Option<rustix::process::Pid>) -> std::io::Result<()> {
-        use rustix::process::{WaitId, WaitIdOptions as Options, waitid};
-
-        let Some(pid) = pid else { return Ok(()) };
-        let mut exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-        loop {
-            match waitid(
-                WaitId::Pid(pid),
-                Options::EXITED | Options::NOHANG | Options::NOWAIT,
-            ) {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) => {
-                    exits.recv().await;
-                }
-                Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
+    /// Releases the group identity after the leader was already reaped so
+    /// dropping the handle cannot signal a recycled PID.
+    pub(crate) fn disarm(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            self.exits.remove(pid);
         }
     }
 }

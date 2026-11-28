@@ -316,7 +316,7 @@ async fn ask(
 ) -> Option<RequestAnswer> {
     let sender = events.requests.as_ref()?;
     let (reply, answer) = oneshot::channel();
-    sender.try_send(request(reply)).ok()?;
+    sender.send(request(reply)).await.ok()?;
     answer.await.ok()
 }
 

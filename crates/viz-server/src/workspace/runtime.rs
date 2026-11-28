@@ -68,7 +68,7 @@ impl Workspace {
         &self,
         thread: ThreadId,
         driver: &Arc<Driver>,
-        session: &mut Session,
+        session: &Session,
     ) -> Result<(), Error> {
         if !session.has_idle_updates() || driver.lifetime.is_cancelled() {
             return Ok(());
@@ -76,13 +76,12 @@ impl Workspace {
         let Some((turn, entry, _occupancy)) = self.begin_continuation(thread, driver).await? else {
             return Ok(());
         };
-        let pending = session.idle_updates();
         let run = turn.run;
         let cancel = &turn.cancel;
         let mut transcript = Transcript::new(entry.to_string(), Arc::default());
         let result = driver
             .interpret(&turn, async {
-                let mut pending = pending;
+                let mut pending = session.idle_updates();
                 let mut open_patches = HashSet::new();
                 let mut tool_deadline = None;
                 let end = 'continuation: loop {
@@ -116,7 +115,11 @@ impl Workspace {
                             break 'continuation ContinuationEnd::Cancelled;
                         }
                         if !session.is_alive() {
-                            break 'continuation ContinuationEnd::TransportLost;
+                            pending = session.idle_updates();
+                            if pending.is_empty() {
+                                break 'continuation ContinuationEnd::TransportLost;
+                            }
+                            break;
                         }
                         if idle && self.db.read(move |conn| runs::queued(conn, thread)).await? {
                             break 'continuation ContinuationEnd::Quiet;

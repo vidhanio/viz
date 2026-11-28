@@ -10,13 +10,12 @@ use std::{
 };
 
 pub use drive::{Outcome, Prompt, stop_reason_name};
-pub use state::SessionSnapshot;
-use state::{State, lock, update_sink};
-use tokio::sync::{mpsc, watch};
+pub use state::{SessionSink, SessionSnapshot};
+use state::{State, UpdateReceiver, lock, update_sink};
+use tokio::sync::watch;
 
 use crate::{
-    Client, ClientEvents, Error, HarnessConfig, Harnesses, ObservedUpdate, OpenSession,
-    SessionSetup, bridge,
+    Client, ClientEvents, Error, HarnessConfig, Harnesses, OpenSession, SessionSetup, bridge,
     error::Result,
     mcp::McpEndpoint,
     schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio},
@@ -27,7 +26,7 @@ pub struct Session {
     agent: Client,
     state: Arc<Mutex<State>>,
     changes: Arc<watch::Sender<()>>,
-    idle: mpsc::Receiver<ObservedUpdate>,
+    idle: UpdateReceiver,
     id: String,
     config: HarnessConfig,
     restored: bool,

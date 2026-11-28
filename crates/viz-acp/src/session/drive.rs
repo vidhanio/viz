@@ -2,13 +2,13 @@
 
 use std::{future::Future, mem, sync::Arc, time::Instant};
 
-use tokio::{sync::mpsc, time::sleep_until};
+use tokio::time::sleep_until;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{ContextUsage, RunId, TurnTokens, TurnUsage, UsageCost};
 
 use super::{
     Session, SessionSnapshot,
-    state::{UPDATE_CAPACITY, lock},
+    state::{UPDATE_CAPACITY, UpdateSender, lock, update_channel},
 };
 use crate::{
     Body, Client, Error, LiveTurn, ObservedUpdate, Output, Receipts, StoredAttachment, ToolCall,
@@ -128,7 +128,7 @@ impl Session {
         self.prompted = true;
         let receipts = Arc::new(Receipts::default());
         let mut transcript = Transcript::new(input.turn, Arc::clone(&receipts));
-        let (sender, mut receiver) = mpsc::channel(UPDATE_CAPACITY);
+        let (sender, receiver) = update_channel();
         let mut pending = self.begin_prompt(sender);
         let tools = self
             .mcp
@@ -172,11 +172,11 @@ impl Session {
             match turn.advance(signal, Instant::now()) {
                 Action::Wait => {}
                 Action::Cancel => {
-                    let _ = self.agent.cancel(&self.id);
+                    let _ = self.agent.cancel(&self.id).await;
                 }
                 Action::Timeout => break Err(Error::CancelTimeout),
                 Action::Publish => {
-                    drain_updates(&mut receiver, &mut pending);
+                    receiver.drain(&mut pending);
                     if !pending.is_empty() {
                         let entries = transcript.apply(mem::take(&mut pending));
                         let publishing = self.publish_batch(entries, transcript.live(), updates);
@@ -191,7 +191,7 @@ impl Session {
                         turn.after_publish(transcript.has_open_tools(), Instant::now()),
                         Action::Cancel
                     ) {
-                        let _ = self.agent.cancel(&self.id);
+                        let _ = self.agent.cancel(&self.id).await;
                     }
                 }
             }
@@ -204,7 +204,7 @@ impl Session {
             state.turn = None;
             state.turn_usage.take()
         };
-        drain_updates(&mut receiver, &mut pending);
+        receiver.drain(&mut pending);
         let mut entries = transcript.apply(pending);
         entries.extend(transcript.finish());
         self.fill_terminals(&mut entries);
@@ -259,7 +259,7 @@ impl Session {
             biased;
             () = cancel.cancelled(), if !turn.cancelling() => {
                 let _ = turn.advance(Signal::Cancel, Instant::now());
-                let _ = self.agent.cancel(&self.id);
+                let _ = self.agent.cancel(&self.id).await;
                 publishing.await
             }
             result = &mut publishing => result,
@@ -308,7 +308,7 @@ impl Session {
         }
     }
 
-    fn begin_prompt(&mut self, sender: mpsc::Sender<ObservedUpdate>) -> Vec<ObservedUpdate> {
+    fn begin_prompt(&self, sender: UpdateSender) -> Vec<ObservedUpdate> {
         let mut state = lock(&self.state);
         state.turn = Some(sender);
         state.turn_usage = None;
@@ -326,14 +326,9 @@ struct ActivePrompt<'a> {
 impl Drop for ActivePrompt<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            let _ = self.agent.cancel(self.id);
+            self.agent.try_cancel(self.id);
         }
     }
-}
-
-fn drain_updates(receiver: &mut mpsc::Receiver<ObservedUpdate>, pending: &mut Vec<ObservedUpdate>) {
-    let queued = receiver.len();
-    pending.extend(std::iter::from_fn(|| receiver.try_recv().ok()).take(queued));
 }
 
 async fn wait_until(deadline: Option<Instant>) {

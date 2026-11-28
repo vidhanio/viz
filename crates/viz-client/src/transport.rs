@@ -25,6 +25,7 @@ use tokio_tungstenite::{
         Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
     },
 };
+use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     Hello, HelloParams, Method, PROTOCOL_VERSION, RPC_PATH,
     rpc::{Id, Request, Response, RpcError},
@@ -193,6 +194,7 @@ pub struct Transport<V> {
     outgoing: mpsc::Sender<Message>,
     pending: Arc<Pending<u64, V>>,
     next: Arc<AtomicU64>,
+    cancel: CancellationToken,
 }
 
 impl<V> Clone for Transport<V> {
@@ -201,6 +203,7 @@ impl<V> Clone for Transport<V> {
             outgoing: self.outgoing.clone(),
             pending: Arc::clone(&self.pending),
             next: Arc::clone(&self.next),
+            cancel: self.cancel.clone(),
         }
     }
 }
@@ -233,6 +236,8 @@ impl<V: Send + 'static> Transport<V> {
         let calls = Arc::clone(&pending);
         let (outgoing, mut rx) = mpsc::channel::<Message>(capacity);
         let (mut sink, mut stream) = ws.split();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
         tokio::spawn(async move {
             let flush = Notify::new();
             let reader = async {
@@ -277,24 +282,28 @@ impl<V: Send + 'static> Transport<V> {
                 }
             };
             tokio::select! {
+                biased;
+                () = stop.cancelled() => {},
                 () = reader => {},
                 () = writer => {},
             }
             drop(rx);
-            calls.0.lock().expect("pending calls lock poisoned").take();
+            calls.clear();
+            stop.cancel();
         });
         Ok((
             Self {
                 outgoing,
                 pending,
                 next: Arc::new(AtomicU64::new(1)),
+                cancel,
             },
             hello,
         ))
     }
 
     pub fn is_closed(&self) -> bool {
-        self.outgoing.is_closed()
+        self.cancel.is_cancelled() || self.outgoing.is_closed()
     }
 
     pub fn next_id(&self) -> u64 {
@@ -322,12 +331,11 @@ impl<V: Send + 'static> Transport<V> {
     }
 
     pub fn close(&self) {
-        if self.outgoing.try_send(Message::Close(None)).is_err() {
-            let outgoing = self.outgoing.clone();
-            tokio::spawn(async move {
-                let _ = outgoing.send(Message::Close(None)).await;
-            });
+        if !self.is_closed() {
+            let _ = self.outgoing.try_send(Message::Close(None));
         }
+        self.cancel.cancel();
+        self.pending.clear();
     }
 }
 
@@ -339,6 +347,12 @@ pub struct Pending<K, V>(Mutex<Option<HashMap<K, oneshot::Sender<V>>>>);
 impl<K, V> fmt::Debug for Pending<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pending").finish_non_exhaustive()
+    }
+}
+
+impl<K, V> Pending<K, V> {
+    fn clear(&self) {
+        self.0.lock().expect("pending calls lock poisoned").take();
     }
 }
 

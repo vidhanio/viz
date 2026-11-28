@@ -9,7 +9,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::{
     Error, HarnessConfig,
     capabilities::Capabilities,
-    connection::{Connection, UpdateSink},
+    connection::{Connection, OUTGOING_CAPACITY, UpdateSink},
     error::Result,
     interaction::{self, ClientEvents},
     local_io::Host,
@@ -20,6 +20,7 @@ use crate::{
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A running, initialized ACP harness. Dropping it shuts the process down.
 pub struct Client {
@@ -64,8 +65,8 @@ impl Client {
         endpoint: Option<McpEndpoint>,
     ) -> Result<Self> {
         let label = config.command.clone();
-        let host = Host::new(events.terminals, cwd).await?;
-        let (outgoing, lines) = mpsc::channel(16);
+        let host = Host::new(events.terminals, cwd, harnesses.exits()).await?;
+        let (outgoing, lines) = mpsc::channel(OUTGOING_CAPACITY);
         let capabilities = events.capabilities();
         let has_mcp_endpoint = endpoint.is_some();
         let connection = Arc::new(Connection::new(
@@ -200,10 +201,21 @@ impl Client {
     ///
     /// # Errors
     /// Returns an error when the notification cannot be sent.
-    pub fn cancel(&self, session: &str) -> Result<()> {
+    pub async fn cancel(&self, session: &str) -> Result<()> {
         self.connection.incoming.cancel_session(session);
         self.connection
-            .notify(&CancelNotification::new(session.to_owned()))
+            .notify(
+                &CancelNotification::new(session.to_owned()),
+                CANCEL_WRITE_TIMEOUT,
+            )
+            .await
+    }
+
+    /// Best-effort synchronous cancellation for `Drop` guards.
+    pub fn try_cancel(&self, session: &str) {
+        self.connection.incoming.cancel_session(session);
+        self.connection
+            .try_notify(&CancelNotification::new(session.to_owned()));
     }
 }
 

@@ -9,10 +9,10 @@ use std::{
 };
 
 use crate::{
-    Error, HarnessConfig, Harnesses, ObservedUpdate, Output, SessionSetup, Transcript,
+    Error, HarnessConfig, Harnesses, ObservedUpdate, Output, SessionSetup, Transcript, UpdateSink,
     client::with_agent,
     error::Result,
-    schema::{ContentBlock, ListSessionsRequest, SessionNotification, SessionUpdate},
+    schema::{ContentBlock, ListSessionsRequest, SessionUpdate},
 };
 
 /// Bounds the disposable process.
@@ -44,7 +44,7 @@ pub async fn housekeep(
         config,
         cwd,
         TIMEOUT,
-        Arc::new(|_, _, _| true),
+        UpdateSink::Ignore,
         async |agent| {
             let capabilities = agent.capabilities();
             match command {
@@ -93,7 +93,7 @@ pub async fn saved_sessions(
         config,
         cwd,
         TIMEOUT,
-        Arc::new(|_, _, _| true),
+        UpdateSink::Ignore,
         async |agent| {
             if !agent.capabilities().list {
                 return Ok(None);
@@ -157,24 +157,10 @@ pub async fn load_history(
     turn_key: &str,
 ) -> Result<Option<Vec<LoadedTurn>>> {
     let replay = Arc::new(Mutex::new((0usize, Vec::new())));
-    let buffer = Arc::clone(&replay);
-    let session = id.to_owned();
-    let sink = Arc::new(
-        move |notification: SessionNotification, observed_at, bytes| {
-            if notification.session_id.0.as_ref() == session {
-                let mut replay = buffer.lock().expect("ACP replay buffer poisoned");
-                replay.0 += bytes;
-                if replay.0 > 32 * 1024 * 1024 {
-                    return false;
-                }
-                replay.1.push(ObservedUpdate {
-                    update: notification.update,
-                    observed_at,
-                });
-            }
-            true
-        },
-    );
+    let sink = UpdateSink::Replay {
+        session: id.to_owned(),
+        buffer: Arc::clone(&replay),
+    };
     let loaded = with_agent(harnesses, config, cwd, TIMEOUT, sink, async |agent| {
         if !agent.capabilities().load {
             return Ok(false);

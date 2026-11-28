@@ -17,9 +17,7 @@ pub enum Rejection {
     BranchPrefix,
 }
 
-/// Persisted project preferences. Uploaded icons are stored as
-/// content-addressed blobs in the workspace blob store and referenced by
-/// SHA-256 hex digest.
+/// Persisted project preferences.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {

@@ -96,51 +96,54 @@ impl Workspace {
             () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
             result = Session::open(&self.harness_processes, config, setup, operation, Some(&endpoint), self.client_events(thread)) => result?,
         };
-        let fell_back = running.take_handoff().is_some();
-        tracing::info!(%thread, session = running.id(), ?operation, fell_back, "opened ACP session");
-        let handoff = match operation {
-            OpenSession::Restore { .. } if fell_back => Some(Some(Handoff::Reopened)),
-            OpenSession::Fork { .. } if fell_back => Some(Some(Handoff::Forked { session: None })),
-            OpenSession::Fork { .. } => Some(None),
-            OpenSession::Restore { .. } | OpenSession::New => None,
-        };
-        if session.session_id.as_deref() != Some(running.id()) || handoff.is_some() {
-            let handoff = handoff.unwrap_or(session.handoff);
-            let running_id = running.id().to_owned();
-            let handoff_json = store::json(&handoff)?;
-            self.db
-                .write(move |conn| {
-                    exec(
-                        conn,
-                        "UPDATE threads SET session = json_set(session, '$.session_id', ?2, '$.handoff', json(?3)) WHERE id = ?1",
-                        [thread.into(), running_id.into(), handoff_json.into()],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-        }
-        let desired = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                running.disconnect().await;
-                return Err(Error::from(viz_acp::Error::Cancelled));
+        let setup = async {
+            let fell_back = running.take_handoff().is_some();
+            tracing::info!(%thread, session = running.id(), ?operation, fell_back, "opened ACP session");
+            let handoff = match operation {
+                OpenSession::Restore { .. } if fell_back => Some(Some(Handoff::Reopened)),
+                OpenSession::Fork { .. } if fell_back => {
+                    Some(Some(Handoff::Forked { session: None }))
+                }
+                OpenSession::Fork { .. } => Some(None),
+                OpenSession::Restore { .. } | OpenSession::New => None,
+            };
+            if session.session_id.as_deref() != Some(running.id()) || handoff.is_some() {
+                let handoff = handoff.as_ref().unwrap_or(&session.handoff);
+                let running_id = running.id().to_owned();
+                let handoff_json = store::json(handoff)?;
+                self.db
+                    .write(move |conn| {
+                        exec(
+                            conn,
+                            "UPDATE threads SET session = json_set(session, '$.session_id', ?2, '$.handoff', json(?3)) WHERE id = ?1",
+                            [thread.into(), running_id.into(), handoff_json.into()],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
             }
-            result = async {
-                let desired = running.restore(&session.desired, session.selection.as_ref()).await?;
-                self.apply_access(thread, &running, desired).await
-            } => result?,
+            let desired = running
+                .restore(&session.desired, session.selection.as_ref())
+                .await?;
+            let desired = self.apply_access(thread, &running, desired).await?;
+            let updates = running.watch();
+            let relist = self
+                .persist_configured_session(thread, &harness, &running, &desired)
+                .await?;
+            Ok((desired, relist, updates))
         };
-        let updates = running.watch();
-        let snapshot = running.snapshot();
-        let harness_for_tx = harness.clone();
-        let desired_for_tx = desired.clone();
-        let relist = self
-            .db
-            .write_tx(move |tx| {
-                update_catalog(tx, &harness_for_tx, &snapshot)?;
-                persist_snapshot(tx, thread, snapshot, Some(&desired_for_tx))
-            })
-            .await?;
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::from(viz_acp::Error::Cancelled)),
+            result = setup => result,
+        };
+        let (desired, relist, updates) = match result {
+            Ok(setup) => setup,
+            Err(error) => {
+                running.disconnect().await;
+                return Err(error);
+            }
+        };
         slot.updates = Some(updates);
         let session_ref = slot.current.insert(running);
         if relist {
@@ -231,13 +234,8 @@ impl Workspace {
                 other => other.into(),
             })?,
         };
-        let snapshot = session.snapshot();
         let relist = self
-            .db
-            .write_tx(move |tx| {
-                update_catalog(tx, &harness, &snapshot)?;
-                persist_snapshot(tx, thread, snapshot, Some(&desired))
-            })
+            .persist_configured_session(thread, &harness, session, &desired)
             .await?;
         if relist {
             self.relist(thread);
@@ -245,6 +243,24 @@ impl Workspace {
             self.changed(Some(thread));
         }
         Ok(())
+    }
+
+    async fn persist_configured_session(
+        &self,
+        thread: ThreadId,
+        harness: &str,
+        session: &Session,
+        desired: &Desired,
+    ) -> Result<bool, Error> {
+        let snapshot = session.snapshot();
+        let harness = harness.to_owned();
+        let desired = desired.clone();
+        self.db
+            .write_tx(move |tx| {
+                update_catalog(tx, &harness, &snapshot)?;
+                persist_snapshot(tx, thread, snapshot, Some(&desired))
+            })
+            .await
     }
 
     pub(super) async fn refresh_session(

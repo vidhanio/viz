@@ -25,6 +25,7 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tokio-tungstenite.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 viz-config.workspace = true
 viz-protocol.workspace = true

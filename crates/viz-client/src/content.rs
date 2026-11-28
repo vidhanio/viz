@@ -314,7 +314,7 @@ impl ContentClient {
 
     /// Streams raw bytes in 256 KiB binary chunks and commits them into the
     /// blob store under a principal-scoped staging lease so a subsequent
-    /// `thread.launch`, `thread.send`, `task.delegate`, or `project.update`
+    /// `thread.launch`, `thread.send`, or `task.delegate` request
     /// can claim them without base64 on the control plane.
     ///
     /// # Errors

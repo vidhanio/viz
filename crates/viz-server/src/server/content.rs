@@ -1,8 +1,8 @@
 //! Dedicated binary content-plane WebSocket session
 //! (`ConnectionChannel::Content`).
 //!
-//! Handles pull-based 256 KiB chunk reads for attachments, workspace files,
-//! and project icons plus disk-streamed binary uploads without contending with
+//! Handles pull-based 256 KiB chunk reads for attachments and workspace
+//! files, plus disk-streamed binary uploads without contending with
 //! the JSON-RPC control socket or buffering 20 MiB uploads in RAM.
 
 use std::{collections::HashMap, sync::Arc};

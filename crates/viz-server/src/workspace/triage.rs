@@ -72,7 +72,7 @@ impl Workspace {
     }
 
     /// Wake and settle threads as their time comes, running convergent
-    /// reconciliation for blobs, and orphaned directories each
+    /// reconciliation for blobs and orphaned directories each
     /// cycle.
     pub(super) async fn keep_time(self: Arc<Self>) {
         loop {

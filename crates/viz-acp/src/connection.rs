@@ -15,7 +15,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicI64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use agent_client_protocol::{
@@ -26,15 +26,19 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Error,
+    Error, ObservedUpdate,
     error::Result,
     interaction::{Incoming, Job},
-    schema::{AgentNotification, CancelRequestNotification, RequestId, SessionNotification},
+    schema::{
+        AgentNotification, CancelRequestNotification, RequestId, SessionConfigOption,
+        SessionNotification, SessionUpdate,
+    },
+    session::SessionSink,
 };
 
 /// Maximum single newline-delimited JSON-RPC frame accepted from an ACP
@@ -42,9 +46,58 @@ use crate::{
 const MAX_ACP_LINE_BYTES: usize = viz_protocol::limits::MAX_WS_FRAME;
 /// Maximum concurrent harness-initiated requests served per ACP connection.
 pub const MAX_INCOMING_REQUESTS: usize = 32;
+/// Bounded outgoing queue capacity for requests, replies, and busy rejections.
+pub const OUTGOING_CAPACITY: usize = 128;
+/// Maximum time an async caller waits for capacity on the outgoing stdin queue.
+const OUTGOING_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard byte cap for disposable `session/load` history replays (`32 MiB`).
+const MAX_REPLAY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Receives each session update on the reader before the following frame.
-pub type UpdateSink = Arc<dyn Fn(SessionNotification, i64, usize) -> bool + Send + Sync>;
+pub enum UpdateSink {
+    Ignore,
+    Options(watch::Sender<Option<Vec<SessionConfigOption>>>),
+    Replay {
+        session: String,
+        buffer: Arc<Mutex<(usize, Vec<ObservedUpdate>)>>,
+    },
+    Session(SessionSink),
+}
+
+impl UpdateSink {
+    async fn deliver(
+        &self,
+        notification: SessionNotification,
+        observed_at: i64,
+        frame_bytes: usize,
+    ) -> bool {
+        match self {
+            Self::Ignore => true,
+            Self::Options(send) => {
+                if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
+                    send.send_replace(Some(update.config_options));
+                }
+                true
+            }
+            Self::Replay { session, buffer } => {
+                if notification.session_id.0.as_ref() == session.as_str() {
+                    let mut replay = buffer.lock().expect("ACP replay buffer poisoned");
+                    replay.0 += frame_bytes;
+                    if replay.0 > MAX_REPLAY_BYTES {
+                        return false;
+                    }
+                    replay.1.push(ObservedUpdate {
+                        update: notification.update,
+                        observed_at,
+                    });
+                }
+                true
+            }
+            Self::Session(sink) => sink.deliver(notification, observed_at, frame_bytes).await,
+        }
+    }
+}
+
 pub type ResponseHook = Box<dyn FnOnce() + Send>;
 
 struct Waiter {
@@ -78,7 +131,7 @@ impl Connection {
         }
     }
 
-    fn send(&self, message: &RawJsonRpcMessage) -> Result<()> {
+    fn encode(&self, message: &RawJsonRpcMessage) -> Result<String> {
         if self.closed.is_cancelled() || self.failed.is_cancelled() {
             return Err(self.closed_error());
         }
@@ -87,12 +140,29 @@ impl Connection {
             self.fail("outgoing ACP frame exceeded maximum line length");
             return Err(self.closed_error());
         }
-        self.outgoing.try_send(line).map_err(|error| {
-            if matches!(error, mpsc::error::TrySendError::Full(_)) {
-                self.fail("outgoing ACP queue overflow");
-            }
-            self.closed_error()
-        })
+        Ok(line)
+    }
+
+    async fn send_with_timeout(&self, message: &RawJsonRpcMessage, limit: Duration) -> Result<()> {
+        let line = self.encode(message)?;
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => Err(self.closed_error()),
+            () = self.failed.cancelled() => Err(self.closed_error()),
+            result = tokio::time::timeout(limit, self.outgoing.send(line)) => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(self.closed_error()),
+                Err(_) => {
+                    self.fail("writing to the harness timed out");
+                    Err(self.closed_error())
+                }
+            },
+        }
+    }
+
+    async fn send(&self, message: &RawJsonRpcMessage) -> Result<()> {
+        self.send_with_timeout(message, OUTGOING_WRITE_TIMEOUT)
+            .await
     }
 
     fn fail(&self, reason: &str) {
@@ -120,14 +190,40 @@ impl Connection {
         Error::Closed(self.reason())
     }
 
-    pub fn notify(&self, notification: &impl JsonRpcNotification) -> Result<()> {
+    pub async fn notify(
+        &self,
+        notification: &(impl JsonRpcNotification + Sync),
+        limit: Duration,
+    ) -> Result<()> {
         let message = notification
             .to_untyped_message()
             .map_err(|error| Error::protocol(notification.method(), error))?;
-        self.send(
+        self.send_with_timeout(
             &RawJsonRpcMessage::notification(message.method, message.params)
                 .map_err(|error| Error::protocol(notification.method(), error))?,
+            limit,
         )
+        .await
+    }
+
+    /// Best-effort synchronous notification used from `Drop` guards without
+    /// killing the connection on transient backpressure.
+    pub fn try_notify(&self, notification: &impl JsonRpcNotification) {
+        let Ok(message) = notification.to_untyped_message() else {
+            return;
+        };
+        let Ok(message) = RawJsonRpcMessage::notification(message.method, message.params) else {
+            return;
+        };
+        let Ok(line) = self.encode(&message) else {
+            return;
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.outgoing.try_send(line) {
+            tracing::debug!(
+                method = notification.method(),
+                "skipped best-effort ACP notification while outgoing queue was full"
+            );
+        }
     }
 
     pub async fn request<R: JsonRpcRequest>(
@@ -161,7 +257,7 @@ impl Connection {
         if self.closed.is_cancelled() {
             return Err(self.closed_error());
         }
-        self.send(&message)?;
+        self.send(&message).await?;
         guard.sent = true;
         let result = response.await.map_err(|_| self.closed_error())??;
         R::Response::from_json(request.method(), result)
@@ -188,9 +284,8 @@ impl Drop for Pending<'_> {
                 hook();
             }
             if self.sent {
-                let _ = self
-                    .connection
-                    .notify(&CancelRequestNotification::new(RequestId::Number(self.id)));
+                self.connection
+                    .try_notify(&CancelRequestNotification::new(RequestId::Number(self.id)));
             }
         }
     }
@@ -208,7 +303,7 @@ pub async fn read(
         match read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES).await {
             Ok(Some(line)) => {
                 if !line.trim().is_empty() {
-                    dispatch(&connection, &updates, &jobs, &line);
+                    dispatch(&connection, &updates, &jobs, &line).await;
                     if connection.failed.is_cancelled() {
                         return connection.reason();
                     }
@@ -220,7 +315,7 @@ pub async fn read(
     }
 }
 
-fn dispatch(
+async fn dispatch(
     connection: &Connection,
     updates: &UpdateSink,
     jobs: &mpsc::Sender<(Job, tokio::sync::OwnedSemaphorePermit)>,
@@ -247,7 +342,7 @@ fn dispatch(
                                 .unwrap_or_default();
                             let observed_at =
                                 i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
-                            if !updates(update, observed_at, line.len()) {
+                            if !updates.deliver(update, observed_at, line.len()).await {
                                 connection.fail("ACP session update buffer overflow");
                             }
                         }
@@ -256,7 +351,9 @@ fn dispatch(
                 }
             }
         }
-        Ok(RawJsonRpcMessage::Request(request)) => dispatch_request(connection, jobs, request),
+        Ok(RawJsonRpcMessage::Request(request)) => {
+            dispatch_request(connection, jobs, request).await;
+        }
         Ok(RawJsonRpcMessage::Response(response)) => {
             let (id, result) = match response {
                 RawJsonRpcResponse::Result { id, result } => (id, Ok(result)),
@@ -281,7 +378,7 @@ fn dispatch(
     }
 }
 
-fn dispatch_request(
+async fn dispatch_request(
     connection: &Connection,
     jobs: &mpsc::Sender<(Job, tokio::sync::OwnedSemaphorePermit)>,
     request: RawJsonRpcRequest,
@@ -296,11 +393,11 @@ fn dispatch_request(
             Err(agent_client_protocol::Error::internal_error()
                 .data("too many concurrent ACP requests")),
         );
-        let _ = connection.send(&reply);
+        let _ = connection.send(&reply).await;
         return;
     };
     let job = connection.incoming.prepare(request);
-    if jobs.try_send((job, permit)).is_err() {
+    if jobs.send((job, permit)).await.is_err() {
         connection.fail("ACP incoming job queue unavailable");
     }
 }
@@ -308,7 +405,7 @@ fn dispatch_request(
 impl Connection {
     pub async fn answer(&self, (job, _permit): (Job, tokio::sync::OwnedSemaphorePermit)) {
         let reply = job.answer(&self.closed).await;
-        let _ = self.send(&reply);
+        let _ = self.send(&reply).await;
     }
 }
 
@@ -357,8 +454,10 @@ async fn read_bounded_line(
 
 pub async fn write(mut stdin: ChildStdin, mut lines: mpsc::Receiver<String>) -> String {
     while let Some(line) = lines.recv().await {
-        if let Err(error) = write_line(&mut stdin, &line).await {
-            return format!("writing to the harness: {error}");
+        match tokio::time::timeout(OUTGOING_WRITE_TIMEOUT, write_line(&mut stdin, &line)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return format!("writing to the harness: {error}"),
+            Err(_) => return "writing to the harness timed out".to_owned(),
         }
     }
     "the harness input queue closed".to_owned()

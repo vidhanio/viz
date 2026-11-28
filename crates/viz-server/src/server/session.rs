@@ -114,9 +114,11 @@ where
             Message::Close(_) => break,
             Message::Ping(_) => flush.notify_one(),
             Message::Pong(_) => {}
-            frame => incoming
-                .try_send(frame)
-                .context("WebSocket input queue unavailable")?,
+            frame => {
+                if incoming.send(frame).await.is_err() {
+                    break;
+                }
+            }
         }
     }
     Ok(())

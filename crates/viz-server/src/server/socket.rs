@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 use tokio::{
@@ -43,12 +43,10 @@ pub(super) async fn connect(
     principal: Principal,
     delegation: bool,
 ) -> Result<()> {
-    let message = tokio::select! {
-        () = server.stop.cancelled() => return Ok(()),
-        message = timeout(session::HELLO_TIMEOUT, socket.next()) => message?,
-    }
-    .context("closed before hello")??
-    .into_data();
+    let Some(message) = read_hello(&mut socket, &server).await? else {
+        return Ok(());
+    };
+    let message = message.into_data();
     let request = match parse_request(&message) {
         Ok(request) if request.method == HelloParams::NAME => request,
         Ok(request) => {
@@ -123,6 +121,25 @@ pub(super) async fn connect(
     match params.channel {
         ConnectionChannel::Control => local_session(socket, server, ctx).await,
         ConnectionChannel::Content => super::content::session(socket, server, ctx).await,
+    }
+}
+
+async fn read_hello(socket: &mut WebSocket, server: &Server) -> Result<Option<Message>> {
+    let read = async {
+        loop {
+            match socket.next().await.transpose()? {
+                Some(Message::Ping(_)) => socket.flush().await?,
+                Some(Message::Pong(_)) => {}
+                Some(Message::Close(_)) | None => return Ok(None),
+                message => return Ok(message),
+            }
+        }
+    };
+    tokio::select! {
+        () = server.stop.cancelled() => Ok(None),
+        message = timeout(session::HELLO_TIMEOUT, read) => {
+            message.context("WebSocket hello deadline elapsed")?
+        }
     }
 }
 

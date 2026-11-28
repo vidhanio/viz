@@ -24,37 +24,6 @@
 //! budget. A handoff is included as historical context alongside the first new
 //! user prompt. Interrupted prompts have no idempotency key and aren't retried.
 //!
-//! # Installed harnesses
-//!
-//! Probed with local harness credentials in isolated working directories. All
-//! initialized, opened a new session, reported config options, completed a
-//! read-and-shell turn, and returned `cancelled` on request. A dash means a
-//! capability was absent or the interaction was not observed in these prompts.
-//!
-//! | Harness | Options RPC | Reopen after restart | Native fork | Native steer advertised | MCP advertised | Permission seen | Form seen | Host I/O seen |
-//! | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-//! | claude-agent-acp 0.108.0 | yes | resume | yes | yes | HTTP, SSE, ACP | — | yes | — |
-//! | codex-acp 2.7.0 | — | resume | yes | yes | HTTP | — | yes | — |
-//! | agy 1.5.13 | — | resume | — | — | stdio | yes | yes | — |
-//! | omp 19.0.1 | — | resume | yes | yes | HTTP, SSE | yes | yes | read, terminal |
-//! | pi-acp 0.0.34 | — | load | — | — | stdio schema only | — | — | — |
-//!
-//! All five advertised images; all except pi advertised embedded resources.
-//! None advertised audio or archive in the probe. Claude advertised title,
-//! status, providers, auth status/logout, and system prompt override. Codex
-//! advertised title, providers, logout, and system prompt append. agy sent
-//! duplicate camel/snake capability fields, advertised logout and additional
-//! directories, and described system prompt append in vendor metadata.
-//! agy, Claude, and Codex advertised additional directories. The standard
-//! `auth/status` succeeded on Claude. Codex returned method-not-found despite
-//! its legacy `_meta.authStatus` marker. omp returned an internal error from
-//! the unadvertised options RPC. Pi replays user, agent, and tool updates
-//! during load, reports effort as both config options and legacy modes, and
-//! accepts MCP declarations without connecting them. Claude's MCP-over-ACP
-//! bridge asks for stateless MCP discovery before listing tools. A real tool
-//! call succeeded with Claude over ACP and HTTP and with agy over stdio.
-//! Claude also accepted a native steer during a running turn.
-//!
 //! Standard skill blocks and skill command metadata belong to the
 //! [ACP v2 draft](https://github.com/agentclientprotocol/agent-client-protocol/commit/281608f).
 //! This v1 client accepts skills presented as slash commands.
