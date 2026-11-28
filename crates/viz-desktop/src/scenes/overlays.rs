@@ -2,8 +2,7 @@
 //! environments, and empty/offline states.
 
 use viz_client::protocol::{
-    EntryId, Environment, EnvironmentStatus, FileSearchKind, FileSearchMatch, Harness, Project,
-    SearchHit, SlashCommand, ThreadId, WorktreeTarget,
+    EntryId, Environment, EnvironmentStatus, Harness, Project, SearchHit, ThreadId, WorktreeTarget,
 };
 
 use super::{
@@ -17,7 +16,6 @@ use crate::{
         ContextMenu, ContextSubmenu, DraftAttachment, NewThread, PaletteSearch, ProjectFilter,
         SidebarEdit, Status, Transcript,
     },
-    timeline,
 };
 
 pub(super) fn new_agent(s: &mut Desktop) {
@@ -183,16 +181,6 @@ pub(super) fn loading(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
-pub(super) fn onboarding(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    let cache = s.model.cache_mut();
-    cache.clear_projects();
-    cache.clear_threads();
-    cache.clear_open_thread();
-    s.model.selection.target = crate::model::state::ActiveTarget::Home;
-    s.sync_widgets_from_model();
-}
-
 pub(super) fn projects(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.cache_mut().push_project(Project {
@@ -205,12 +193,6 @@ pub(super) fn projects(s: &mut Desktop) {
         branch: None,
     });
     s.model.sidebar.project_filter = ProjectFilter::Project("/work/workbench".into());
-    s.sync_widgets_from_model();
-}
-
-pub(super) fn draft_project(s: &mut Desktop) {
-    new_agent(s);
-    s.model.composer.open_picker = Some(timeline::DRAFT_PROJECT.into());
     s.sync_widgets_from_model();
 }
 
@@ -295,57 +277,4 @@ pub(super) fn overflow(s: &mut Desktop) {
          kept the previous version on disk",
     );
     s.preview_toast("Offline", "The server disconnected.");
-}
-
-pub(super) fn slash(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
-        state.commands = vec![
-            SlashCommand {
-                name: "compact".into(),
-                description: "Summarize the conversation to free context window".into(),
-                hint: Some("[focus]".into()),
-                source: viz_client::protocol::CommandSource::Command,
-            },
-            SlashCommand {
-                name: "review".into(),
-                description: "Review unstaged changes in the working tree".into(),
-                hint: Some("[path]".into()),
-                source: viz_client::protocol::CommandSource::Command,
-            },
-            SlashCommand {
-                name: "plan".into(),
-                description: "Draft a step-by-step plan before making edits".into(),
-                hint: None,
-                source: viz_client::protocol::CommandSource::Command,
-            },
-        ];
-    }
-    s.model.composer.draft.text = "/".into();
-    s.model.composer.draft_focused = true;
-    s.model.composer.completion.preview_slash("", 0);
-    s.sync_widgets_from_model();
-}
-
-pub(super) fn mentions(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    s.model.composer.draft.text = "@export".into();
-    s.model.composer.draft_focused = true;
-    s.model.composer.completion.preview_files(
-        "export",
-        [
-            "src/export/markdown.rs",
-            "src/export/line_ending.rs",
-            "crates/workbench/src/export/mod.rs",
-        ]
-        .map(|path| FileSearchMatch {
-            path: path.into(),
-            kind: FileSearchKind::File,
-            score: 100,
-            positions: Vec::new(),
-        })
-        .into(),
-        1,
-    );
-    s.sync_widgets_from_model();
 }

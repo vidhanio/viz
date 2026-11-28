@@ -93,33 +93,27 @@ pub fn trigger_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El>
     let label = picker
         .as_ref()
         .map_or_else(|| name.to_owned(), |picker| picker.label().into_owned());
-    let mut trigger = ui::picker_trigger(
-        TRIGGER,
-        open,
-        crate::theme::Size::Compact,
-        ui::TriggerStyle::Ghost,
-        t,
-    )
-    .label("Model")
-    .a11y_value(label)
-    .shrink()
-    .on_press_tx(send(ModelPickerMsg::Toggle))
-    .child(
-        icon(ui::harness_icon(scope.harness), ICON_SMALL + S4)
-            .color(t.text)
-            .a11y_hidden(),
-    )
-    .child(
-        text(name)
-            .font(t.ui_medium)
-            .color(t.text_strong)
-            .max_w(TRIGGER_NAME_MAX)
-            .min_w(0.0)
-            .shrink()
-            .truncate()
-            .help_when_truncated(name)
-            .a11y_hidden(),
-    );
+    let mut trigger = ui::picker_trigger(TRIGGER, open, crate::theme::Size::Compact, t)
+        .label("Model")
+        .a11y_value(label)
+        .shrink()
+        .on_press_tx(send(ModelPickerMsg::Toggle))
+        .child(
+            icon(ui::harness_icon(scope.harness), ICON_SMALL + S4)
+                .color(t.text)
+                .a11y_hidden(),
+        )
+        .child(
+            text(name)
+                .font(t.ui_medium)
+                .color(t.text_strong)
+                .max_w(TRIGGER_NAME_MAX)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .help_when_truncated(name)
+                .a11y_hidden(),
+        );
     if let Some((_, level)) = picker
         .as_ref()
         .and_then(crate::model::ModelPicker::level_selection)

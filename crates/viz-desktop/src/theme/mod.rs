@@ -18,18 +18,13 @@ use rune_kit::{Kit, MarkdownStyle, syntax::SyntaxTheme};
 use serde::Deserialize;
 
 use self::scheme::{DEFAULT_DARK, DEFAULT_LIGHT, Scheme};
-#[expect(
-    unused_imports,
-    reason = "complete geometry and radius token set exported for feature views"
-)]
 pub use self::tokens::{
     CARD_INSET, CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, COMPOSER_DRAWER_INSET,
     COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, DOT, EMPTY_TOP, EMPTY_WIDTH, HAIRLINE, ICON, ICON_MD,
     ICON_SMALL, MODEL_PICKER_BODY_HEIGHT, MODEL_PICKER_OPTIONS_WIDTH, MODEL_PICKER_RAIL_WIDTH,
-    PALETTE_MAX_WIDTH, PALETTE_WIDTH, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, RADIUS_SM,
-    RADIUS_SURFACE, RADIUS_XS, READING_INSET, READING_WIDTH, S2, S4, S6, S8, S10, S12, S14, S16,
-    S20, S24, S28, S32, S40, S44, SIDEBAR_INSET, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, TOOLBAR_PAD,
-    squircle_radius,
+    PALETTE_WIDTH, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, RADIUS_SM, RADIUS_SURFACE, RADIUS_XS,
+    READING_INSET, READING_WIDTH, S2, S4, S6, S8, S10, S12, S14, S16, S20, S24, S28, S32, S40, S44,
+    SIDEBAR_INSET, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, TOOLBAR_PAD, squircle_radius,
 };
 
 /// `AppSpec::families`: platform UI sans plus `"ui-monospace"`, nothing
@@ -177,8 +172,8 @@ pub struct Theme {
     pub mono_micro: TextStyle,
 }
 
-/// `[theme]` in `desktop.toml`: a base16 scheme per appearance, by built-in
-/// name, inline `colors`, or a scheme `file`.
+/// `[desktop.theme]` in `config.toml`: a base16 scheme per appearance, by
+/// built-in name, inline `colors`, or a scheme `file`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(transparent)]
 pub struct ThemeConfig(toml::Table);

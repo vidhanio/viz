@@ -31,7 +31,6 @@ lucide! {
     ARROW_LEFT = ArrowLeft;
     /// Right arrow (token delta / forward flow).
     ARROW_RIGHT = ArrowRight;
-    /// Navigate forward.
     /// Steer or send immediately into an active turn.
     CORNER_UP_RIGHT = CornerUpRight;
     /// Fast mode.
@@ -44,7 +43,6 @@ lucide! {
     BRAIN = Brain;
     /// Collapsed disclosure chevron.
     CHEVRON = ChevronRight;
-    /// Back disclosure chevron.
     /// Open / dropdown chevron.
     CHEVRON_OPEN = ChevronDown;
     /// Upward disclosure chevron.
@@ -77,7 +75,6 @@ lucide! {
     SERVER = Server;
     /// Selector / switcher double chevron.
     CHEVRONS_UP_DOWN = ChevronsUpDown;
-    /// Collapse all disclosure chevron pair.
     /// Thread / conversation icon.
     THREAD = MessageSquare;
     /// No-project / unassigned conversation icon.
@@ -90,7 +87,6 @@ lucide! {
     SQUARE_MENU = SquareMenu;
     /// Pin thread.
     PIN = Pin;
-    /// Unpin thread.
     /// Archive / settle thread.
     ARCHIVE = Archive;
     /// Delete item.
@@ -133,10 +129,6 @@ lucide! {
     FILE = File;
     /// File read operation.
     FILE_READ = FileText;
-    /// File creation operation.
-    /// File edit operation.
-    /// File search operation.
-    /// Content grep search operation.
     /// Generic tool call.
     WRENCH = Wrench;
     /// Elapsed timer.
@@ -153,12 +145,8 @@ lucide! {
     MAIL_OPEN = MailOpen;
     /// Settings dialog.
     SETTINGS = Settings;
-    /// Options / harness sliders.
-    /// Unified diff view.
-    /// Split diff view.
     /// Queue follow-up message.
     LIST_PLUS = ListPlus;
-    /// Run / execute.
     /// Retry / rerun clockwise.
     ROTATE_CW = RotateCw;
     /// Undo / revert counter-clockwise.
@@ -169,14 +157,12 @@ lucide! {
     SHIELD = Shield;
     /// Supervised / verified shield.
     SHIELD_CHECK = ShieldCheck;
-    /// Full access / elevated shield.
     /// Skill / model highlight sparkles.
     SPARKLES = Sparkles;
     /// Favourite model star.
     STAR = Star;
     /// Subagent / assistant bot.
     BOT = Bot;
-    /// Task list / checklist.
     /// Redo / retry step.
     REDO2 = Redo2;
     /// Reply / quote.
@@ -187,25 +173,14 @@ lucide! {
     EXTERNAL_LINK = ExternalLink;
     /// Soft wrap toggle.
     TEXT_WRAP = TextWrap;
-    /// Whitespace / formatting markers.
-    /// Empty / no tests mark.
-    /// Plan step not started yet.
-    /// Skipped / cancelled step.
     /// Pending / draft circle.
     CIRCLE_DASHED = CircleDashed;
-    /// Hard failure octagon.
-    /// Approved by user.
-    /// User avatar / author.
-    /// Rejected by user.
     /// Link / reference.
     LINK = Link;
-    /// Linked worktree / issue.
-    /// Unlinked / detached.
     /// Stacked layers / worktrees.
     LAYERS = Layers;
     /// Appearance / display monitor.
     MONITOR = Monitor;
-    /// Theme palette.
     /// Model / compute processor.
     CPU = Cpu;
     /// Run that ended early.

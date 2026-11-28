@@ -21,26 +21,11 @@ pub const MENU_INSET: f32 = RADIUS_CONTROL - RADIUS_XS;
 /// A menu's narrowest width.
 pub const MENU_WIDTH: f32 = 196.0;
 
-/// How a [`picker_trigger`] sits against its surroundings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TriggerStyle {
-    /// Raised surface with a hairline, beside other bordered controls.
-    Bordered,
-    /// No chrome until hovered or open, in toolbars and composer footers.
-    Ghost,
-}
-
-/// The shell every picker trigger shares: a combobox row of `size` height
+/// The shell every picker trigger shares: a ghost combobox row of `size` height
 /// that washes while hovered or open. Callers add the glyph, label, and
 /// [`picker_chevron`].
-pub fn picker_trigger(
-    key: impl Into<String>,
-    open: bool,
-    size: Size,
-    style: TriggerStyle,
-    t: &Theme,
-) -> El {
-    let trigger = row()
+pub fn picker_trigger(key: impl Into<String>, open: bool, size: Size, t: &Theme) -> El {
+    row()
         .key(key)
         .role("combobox")
         .expanded(open)
@@ -53,15 +38,12 @@ pub fn picker_trigger(
         .center_y()
         .min_w(0.0)
         .radius(RADIUS_CONTROL)
-        .hover(t.hover_wash);
-    match style {
-        TriggerStyle::Bordered => trigger.fill(t.surface).border(HAIRLINE, t.hairline),
-        TriggerStyle::Ghost => trigger.fill(if open {
+        .hover(t.hover_wash)
+        .fill(if open {
             t.hover_wash
         } else {
             rune::Color::TRANSPARENT
-        }),
-    }
+        })
 }
 
 /// A [`picker_trigger`]'s trailing chevron, turned while its popover is open.

@@ -301,7 +301,7 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         );
     }
     body = body.child(ui::rule(t)).child(
-        text("Process settings live in desktop.toml")
+        text("Process settings live in config.toml")
             .font(t.micro)
             .color(t.faint),
     );

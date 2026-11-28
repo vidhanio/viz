@@ -75,9 +75,6 @@ pub struct ShellWidgets {
     pub closed_toasts: Vec<u64>,
     /// Off-thread image decoder cache initialized in `AppSpec::setup`.
     pub images: Option<ImageCache>,
-    /// Background LaTeX math render client wired in `AppSpec::setup` and
-    /// polled for completed renders.
-    pub math: rune_kit::math::Client,
     /// Decoded image currently shown in the file/attachment preview lightbox.
     pub preview_image: Option<Image>,
     /// Decoded inline attachment images scoped strictly to the active open
@@ -121,7 +118,6 @@ impl Default for ShellWidgets {
             toasts: ToastStack::default(),
             closed_toasts: Vec::new(),
             images: None,
-            math: rune_kit::math::Client::default(),
             preview_image: None,
             open_thread_media: OpenThreadMedia::default(),
             attachment_images: crate::attachments::DraftImages::default(),

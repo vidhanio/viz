@@ -39,7 +39,7 @@ pub use self::{
     project_icon::{project_icon, project_mark, project_monogram},
     row::{RowDensity, list_header, list_row},
     surface::{
-        Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode, TriggerStyle,
+        Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode,
         anchored_popover, combobox_shell, hint_bar, menu_items, picker_chevron, picker_trigger,
         popover_frame, scroll_viewport, tucked_drawer,
     },

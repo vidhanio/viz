@@ -182,7 +182,11 @@ fn resting_status(
             Some(Attention::Question) => (ui::dot(t.info), "Question".to_owned(), t.info),
             _ if thread.waiting_on > 0 && thread.status != ThreadStatus::Working => (
                 icon(&ui::AGENT, 11.0).color(t.delegated).a11y_hidden(),
-                format!("{} tasks", thread.waiting_on),
+                if thread.waiting_on == 1 {
+                    "1 task".to_owned()
+                } else {
+                    format!("{} tasks", thread.waiting_on)
+                },
                 t.delegated,
             ),
             _ => return Some(ui::radar(12.0, t.accent, t).a11y_hidden()),

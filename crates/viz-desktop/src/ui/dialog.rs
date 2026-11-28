@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant};
 
 use crate::{
     motion,
-    theme::{DIALOG_INSET, RADIUS_SURFACE, S8, Size, Theme},
+    theme::{DIALOG_INSET, HAIRLINE, RADIUS_SURFACE, S8, Size, Theme},
 };
 
 /// A frameless modal sheet without a header row (for the command palette or
@@ -30,8 +30,9 @@ pub fn sheet<S: 'static>(
     );
 }
 
-/// Mounts a borderless shadowed modal panel (`t.surface_raised`) and scrim
-/// (`t.scrim`) with Escape and outside-click dismissal.
+/// Mounts a flat opaque modal panel (`t.surface_raised`) framed by a `1px`
+/// `t.border_overlay` hairline and scrim (`t.scrim`) with Escape and
+/// outside-click dismissal.
 fn modal<S: 'static>(
     key: &str,
     panel: El,
@@ -40,7 +41,6 @@ fn modal<S: 'static>(
     t: &Theme,
     layer: &mut Vec<El>,
 ) {
-    let dark = t.k.dark;
     let panel = panel
         .key(format!("{key}-dialog"))
         .role("dialog")
@@ -48,16 +48,7 @@ fn modal<S: 'static>(
         .max_w(width)
         .radius(RADIUS_SURFACE)
         .fill(t.surface_raised)
-        .shadow(
-            2.0,
-            6.0,
-            rune::Color::BLACK.alpha(if dark { 0.24 } else { 0.08 }),
-        )
-        .shadow(
-            12.0,
-            32.0,
-            rune::Color::BLACK.alpha(if dark { 0.48 } else { 0.16 }),
-        )
+        .border(HAIRLINE, t.border_overlay)
         .clip_rounded(RADIUS_SURFACE)
         .transition(motion::dialog())
         .modal(true, close);

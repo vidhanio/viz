@@ -4,7 +4,7 @@
 //! inspectors, `ChangedFilesTree`, subagent cards, `ProposedPlanCard`, system
 //! dividers, and a floating jump-to-latest button.
 
-mod ansi;
+pub mod ansi;
 mod assistant_row;
 mod changed_files;
 mod diff_card;
@@ -28,7 +28,6 @@ use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle};
 use viz_client::protocol::{ForkSource, RequestBody, ThreadId};
 
-pub use self::empty::DRAFT_PROJECT;
 use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
     app::{Desktop, motion_switch},
@@ -555,7 +554,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
             .pt(S24)
             .pb(S32)
     } else if is_empty {
-        ui::reading(empty::empty_state(s, t, layer).pt(EMPTY_TOP))
+        ui::reading(empty::empty_state(s, t).pt(EMPTY_TOP))
             .key("timeline-body")
             .min_h(0.0)
             .pt(S24)
@@ -744,10 +743,9 @@ fn bare_working(t: &Theme) -> El {
         .child(lead)
 }
 
-/// Frosted floating jump-to-latest pill displayed when scrolled > `120pt` above
-/// the bottom.
+/// Flat opaque floating jump-to-latest pill displayed when scrolled > `120pt`
+/// above the bottom.
 fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
-    let frost = t.surface_raised.alpha(if t.k.dark { 0.82 } else { 0.88 });
     let mut pill = row()
         .key("scroll-to-end")
         .role("button")
@@ -757,14 +755,9 @@ fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
         .gap(S6)
         .center_y()
         .radius(RADIUS_PILL)
-        .backdrop_blur(10.0)
-        .fill(frost)
+        .fill(t.surface_raised)
+        .border(HAIRLINE, t.border_overlay)
         .hover(t.hover_wash)
-        .shadow(
-            4.0,
-            16.0,
-            rune::Color::BLACK.alpha(if t.k.dark { 0.36 } else { 0.14 }),
-        )
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {

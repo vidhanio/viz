@@ -34,11 +34,10 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
     if crate::home::is_active(m) {
         return toolbar;
     }
-    let page = match &m.selection.target {
-        crate::model::state::ActiveTarget::Thread(id) => format!("title-{id}"),
-        crate::model::state::ActiveTarget::Draft(draft) => format!("title-draft-{}", draft.id),
-        crate::model::state::ActiveTarget::Home => "title-none".to_owned(),
-    };
+    let page = m
+        .selection
+        .selected()
+        .map_or_else(|| "title-none".to_owned(), |id| format!("title-{id}"));
     let mut entering = title(s, t)
         .key(page)
         .transition(switch.title_enter(TRAVEL_TITLE));
@@ -139,17 +138,7 @@ fn title(s: &Desktop, t: &Theme) -> El {
         .gap(S8)
         .center_y();
     let Some(id) = m.selection.selected() else {
-        return m.selection.new_thread().map_or_else(
-            || title_text("viz", t),
-            |draft| {
-                let harness = draft
-                    .active_harness(m.harnesses())
-                    .map(|runner| (runner.id.as_str(), runner.name.as_str()));
-                group
-                    .child(ui::harness_mark(harness, false, t))
-                    .child(title_text("New thread", t))
-            },
-        );
+        return title_text("viz", t);
     };
     let thread = m.summary(id);
     let mark = m.project().map(|project| project_mark(project, t));

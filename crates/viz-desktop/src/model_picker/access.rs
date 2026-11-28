@@ -54,7 +54,7 @@ const fn kind_name(kind: AccessKind) -> &'static str {
 
 fn trigger(key: &str, mode: &AccessMode, open: bool, size: crate::theme::Size, t: &Theme) -> El {
     let ink = if open { t.text } else { t.muted };
-    ui::picker_trigger(key, open, size, ui::TriggerStyle::Ghost, t)
+    ui::picker_trigger(key, open, size, t)
         .role("button")
         .label("Access mode")
         .a11y_value(&mode.label)

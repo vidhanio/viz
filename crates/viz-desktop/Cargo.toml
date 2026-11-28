@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+anstyle-parse.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
@@ -19,7 +20,7 @@ nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune = { workspace = true, features = ["native-file-dialog"] }
-rune-kit = { workspace = true, features = ["markdown", "mermaid", "math"] }
+rune-kit = { workspace = true, features = ["markdown", "mermaid"] }
 rune-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde-saphyr.workspace = true

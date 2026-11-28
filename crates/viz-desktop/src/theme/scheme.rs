@@ -1,4 +1,4 @@
-//! Base16 schemes: the built-in set, inline colors from `desktop.toml`, and
+//! Base16 schemes: the built-in set, inline colors from `config.toml`, and
 //! scheme files in tinted-theming's YAML format.
 //!
 //! The built-ins are vendored, unmodified, from

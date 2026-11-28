@@ -81,10 +81,8 @@ pub const READING_WIDTH: f32 = CHAT_CONTENT_MAX_WIDTH;
 /// Side inset around the reading column.
 pub const READING_INSET: f32 = CHAT_LANE_PADDING_X;
 
-/// Command palette maximum width (576pt).
-pub const PALETTE_MAX_WIDTH: f32 = 576.0;
-/// Existing palette sheet width alias.
-pub const PALETTE_WIDTH: f32 = PALETTE_MAX_WIDTH;
+/// Command palette sheet width (576pt).
+pub const PALETTE_WIDTH: f32 = 576.0;
 
 /// Padding inside dialogs.
 pub const DIALOG_INSET: f32 = S16;

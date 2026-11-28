@@ -131,9 +131,9 @@ pub fn modal(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
         FilePreviewBody::Text { lines, .. } => {
             code_body(preview, lines, body_max_h, Theme::get(t.k.dark))
         }
-        FilePreviewBody::EntryText { rows, .. } => entry_body(
+        FilePreviewBody::EntryText { chunks, .. } => entry_body(
             preview.request,
-            rows.len(),
+            chunks.len(),
             body_max_h,
             Theme::get(t.k.dark),
         ),
@@ -142,23 +142,19 @@ pub fn modal(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
         FilePreviewBody::Image { .. } => unreachable!(),
     };
 
-    let sheet = t
-        .overlay
-        .elevate(
-            col()
-                .key(format!("file-preview-sheet-{}", preview.request.number()))
-                .role("dialog")
-                .label(format!("Preview {}", preview.path))
-                .w(card_w)
-                .max_h(card_h)
-                .radius(RADIUS_CARD)
-                .clip_rounded(RADIUS_CARD)
-                .fill(t.surface_raised)
-                .child(header(s, preview, t))
-                .child(ui::rule(t))
-                .child(body),
-            &t.overlay.elevation.overlay,
-        )
+    let sheet = col()
+        .key(format!("file-preview-sheet-{}", preview.request.number()))
+        .role("dialog")
+        .label(format!("Preview {}", preview.path))
+        .w(card_w)
+        .max_h(card_h)
+        .radius(RADIUS_CARD)
+        .clip_rounded(RADIUS_CARD)
+        .fill(t.surface_raised)
+        .border(HAIRLINE, t.border_overlay)
+        .child(header(s, preview, t))
+        .child(ui::rule(t))
+        .child(body)
         .modal(true, |s: &mut Desktop| {
             s.dispatch_local(Msg::Timeline(TimelineMsg::CloseFilePreview));
         });
@@ -179,18 +175,17 @@ fn entry_body(request: crate::model::Ticket, count: usize, max_h: f32, t: &'stat
             220.0,
             |_: &Desktop, index| format!("output-{index}").into(),
             move |s: &Desktop, index| {
-                if let Some(FilePreviewBody::EntryText { text: source, rows }) = s
+                if let Some(FilePreviewBody::EntryText { chunks, .. }) = s
                     .model
                     .timeline
                     .file_preview
                     .as_ref()
                     .filter(|preview| preview.request == request)
                     .map(|preview| &preview.body)
-                    && let Some(bytes) = rows.get(index)
+                    && let Some(chunk) = chunks.get(index)
                 {
-                    let source = &source[bytes.clone()];
-                    let source = source.strip_suffix('\n').unwrap_or(source);
-                    let (plain, spans) = super::ansi::parse_ansi(source, t);
+                    let plain = chunk.text.strip_suffix('\n').unwrap_or(&chunk.text);
+                    let spans = chunk.resolve_spans(plain.len(), t);
                     return rich(plain, spans)
                         .font(t.mono_small)
                         .color(t.text)
@@ -276,6 +271,7 @@ fn mount_image_lightbox(
             .padding(S4)
             .radius(RADIUS_SM)
             .fill(t.surface_raised)
+            .border(HAIRLINE, t.border_overlay)
             .child(button)
     })));
 }

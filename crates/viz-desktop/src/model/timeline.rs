@@ -123,10 +123,10 @@ pub enum FilePreviewBody {
     Text { lines: PreviewLines, size: u64 },
     /// Raster or vector image decoded into `ShellWidgets::preview_image`.
     Image { size: u64 },
-    /// Full tool output or prompt with byte ranges for the virtual viewport.
+    /// Full tool output or prompt parsed into ANSI-stripped display chunks.
     EntryText {
         text: String,
-        rows: Vec<std::ops::Range<usize>>,
+        chunks: Vec<crate::timeline::ansi::AnsiChunk>,
     },
     /// Non-text binary file preview summary.
     Binary { mime: String, size: u64 },
@@ -135,21 +135,11 @@ pub enum FilePreviewBody {
 }
 
 impl FilePreviewBody {
-    /// Splits text into UTF-8-safe display chunks, preferring line boundaries.
+    /// Parses ANSI escapes continuously and splits into UTF-8-safe display
+    /// chunks so escape sequences are never cut across virtual row boundaries.
     pub fn entry_text(text: String) -> Self {
-        let mut rows = Vec::new();
-        let mut start = 0;
-        while start < text.len() {
-            let mut end = text.floor_char_boundary((start + 2_048).min(text.len()));
-            if end < text.len()
-                && let Some(line) = text[start..end].rfind('\n')
-            {
-                end = start + line + 1;
-            }
-            rows.push(start..end);
-            start = end;
-        }
-        Self::EntryText { text, rows }
+        let chunks = crate::timeline::ansi::parse_ansi_chunks(&text, 2_048);
+        Self::EntryText { text, chunks }
     }
 }
 

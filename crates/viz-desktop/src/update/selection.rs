@@ -18,8 +18,6 @@ pub enum SelectionMsg {
     GoBack,
     /// Navigate forward in history.
     GoForward,
-    /// Start a fresh draft in the active thread's project, if any.
-    CreateHere,
     /// Set or clear the active draft's project path.
     ChooseDraftProject(Option<String>),
     /// Switch cleanly to a projectless draft while preserving typed composer
@@ -61,10 +59,6 @@ pub(super) fn update(model: &mut Model, msg: SelectionMsg) -> Vec<Effect> {
         SelectionMsg::Select(thread) => select_thread(model, thread, &mut effects),
         SelectionMsg::GoBack => travel(model, true, &mut effects),
         SelectionMsg::GoForward => travel(model, false, &mut effects),
-        SelectionMsg::CreateHere => {
-            let draft = NewThread::new(model.project());
-            prepare_draft(model, draft, &mut effects);
-        }
         SelectionMsg::ChooseDraftProject(path) => {
             choose_draft_project(model, path.as_deref(), &mut effects);
         }
