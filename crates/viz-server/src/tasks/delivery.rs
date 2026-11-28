@@ -3,20 +3,20 @@
 
 use std::time::Duration;
 
-use tokio::time;
+use tokio::{sync::broadcast, time};
 use viz_protocol::{
     RunId, TaskId, ThreadId,
     peer::{FollowUp, ProgressRequest, ProgressResult},
 };
 
 use super::{
-    LOCAL_POLL, POLL, Tasks,
+    POLL, Tasks,
     store::{self, StoppedTaskRun, is_stopping, snapshot, suppress},
 };
 use crate::{
     error::Error,
     workspace::{
-        NewWake, Woken,
+        Change, EntityChange, NewWake, Woken,
         decisions::tasks::{self as decisions, Command, Step, WakeSource},
     },
 };
@@ -42,33 +42,56 @@ impl Tasks {
             text,
             mode,
         };
-        let state = task.state;
         let id = task.id;
         let parent = task.parent;
-        let deleted = self
+        let outcome = self
             .workspace
-            .wake(wake, move |tx, woken| {
-                Box::pin(async move {
-                    let run = match woken {
-                        Woken::Run(run) => Some(run),
-                        Woken::Entry => None,
-                        Woken::Deleted => {
-                            store::StoredTask::delete_by_id(tx, id.as_uuid().as_bytes().to_vec())
+            .wake(
+                wake,
+                move |tx| {
+                    Box::pin(async move {
+                        let fresh = match store::read_task(tx, id, None).await {
+                            Ok(fresh) => fresh,
+                            Err(Error::NoTask(_)) => return Ok(None),
+                            Err(error) => return Err(error),
+                        };
+                        Ok(match decisions::next(&fresh.state) {
+                            Step::Deliver(mode) => Some(mode),
+                            _ => None,
+                        })
+                    })
+                },
+                move |tx, woken| {
+                    Box::pin(async move {
+                        let Some(woken) = woken else {
+                            return Ok(None);
+                        };
+                        let run = match woken {
+                            Woken::Run(run) => Some(run),
+                            Woken::Entry => None,
+                            Woken::Deleted => {
+                                store::StoredTask::delete_by_id(
+                                    tx,
+                                    id.as_uuid().as_bytes().to_vec(),
+                                )
                                 .await?;
-                            return Ok(true);
+                                return Ok(Some(true));
+                            }
+                        };
+                        let fresh = store::read_task(tx, id, None).await?;
+                        if let Some(next) = decisions::decide(&fresh.state, Command::Delivered(run))
+                        {
+                            store::save_task(tx, id, next).await?;
                         }
-                    };
-                    if let Some(next) = decisions::decide(&state, Command::Delivered(run)) {
-                        store::save_task(tx, id, next).await?;
-                    }
-                    Ok(false)
-                })
-            })
+                        Ok(Some(false))
+                    })
+                },
+            )
             .await?;
-        if deleted {
-            self.signal_removed(&task.id, None);
-        } else {
-            self.signal_upsert(&task.id, Some(parent));
+        match outcome {
+            Some(true) => self.signal_removed(&task.id, None),
+            Some(false) => self.signal_upsert(&task.id, Some(parent)),
+            None => {}
         }
         Ok(())
     }
@@ -128,34 +151,14 @@ impl Tasks {
         let _delivery = self.delivery.lock().await;
         let task_id = request.task;
         let source = request.source.clone();
-        let (task, stopped) = self
+        let child = request.thread;
+        let (task, decision) = self
             .workspace
             .db
             .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    {
-                        let task = match store::read_task(tx, task_id, None).await {
-                            Ok(task) if task.environment == source => Some(task),
-                            Ok(_) | Err(Error::NoTask(_)) => None,
-                            Err(error) => return Err(error),
-                        };
-                        let stopped = match &task {
-                            Some(task) => match task.parent_run {
-                                Some(run) => is_stopping(tx, task.parent, run).await?,
-                                None => false,
-                            },
-                            None => false,
-                        };
-                        Ok((task, stopped))
-                    }
-                })
+                Box::pin(async move { decide_follow_up(tx, task_id, &source, child).await })
             })
             .await?;
-        let decision = decisions::follow_up(
-            task.as_ref().map(|task| &task.state),
-            request.thread,
-            stopped,
-        )?;
         let (task, mode) = match (decision, task) {
             (decisions::FollowUp::Later, _) => return Ok(false),
             (decisions::FollowUp::Discard, _) | (_, None) => return Ok(true),
@@ -165,20 +168,51 @@ impl Tasks {
             "Task {} ({}) on {} thread {} continued.\n\n{}",
             request.task, task.title, request.source, request.thread, request.text,
         );
-        let task_id = request.task;
         let parent = task.parent;
+        let source_for_tx = request.source;
         let wake = NewWake {
             thread: parent,
-            task: request.task,
+            task: task_id,
             source: WakeSource::Continuation(request.run),
             text,
             mode,
         };
-        self.workspace
-            .wake(wake, |_, _| Box::pin(async { Ok(()) }))
+        let (acknowledged, notified) = self
+            .workspace
+            .wake(
+                wake,
+                move |tx| {
+                    Box::pin(async move {
+                        let (_, decision) =
+                            decide_follow_up(tx, task_id, &source_for_tx, child).await?;
+                        Ok(match decision {
+                            decisions::FollowUp::Wake(mode) => Some(mode),
+                            decisions::FollowUp::Later | decisions::FollowUp::Discard => None,
+                        })
+                    })
+                },
+                move |tx, woken| {
+                    Box::pin(async move {
+                        if woken.is_some() {
+                            return Ok((true, true));
+                        }
+                        let still_pending = match store::read_task(tx, task_id, None).await {
+                            Ok(task) => matches!(
+                                task.state.delivery,
+                                crate::workspace::decisions::tasks::Delivery::Owed(_)
+                            ),
+                            Err(Error::NoTask(_)) => false,
+                            Err(error) => return Err(error),
+                        };
+                        Ok((!still_pending, false))
+                    })
+                },
+            )
             .await?;
-        self.signal_upsert(&task_id, Some(parent));
-        Ok(true)
+        if notified {
+            self.signal_upsert(&task_id, Some(parent));
+        }
+        Ok(acknowledged)
     }
 
     pub(crate) async fn progress(&self, request: ProgressRequest) -> Result<ProgressResult, Error> {
@@ -205,7 +239,7 @@ impl Tasks {
         if !current.1 {
             return Ok(ProgressResult { run: current.0 });
         }
-        let (run_progress, recorded_stop) = self
+        let (run_progress, recorded_stop, suppressed) = self
             .workspace
             .db
             .orm_write_tx(move |tx| {
@@ -213,17 +247,23 @@ impl Tasks {
                     let (family, tasks) = snapshot(tx, thread, run).await?;
                     let stopped = is_stopping(tx, thread, run).await?;
                     let recorded_stop = family.should_record_stop(cancel, stopped);
-                    if recorded_stop {
+                    let suppressed = if recorded_stop {
                         StoppedTaskRun::record(tx, thread, run).await?;
-                        suppress(tx, tasks).await?;
-                    }
+                        suppress(tx, tasks).await?
+                    } else {
+                        Vec::new()
+                    };
                     Ok((
                         family.progress(thread, run, stopped || recorded_stop),
                         recorded_stop,
+                        suppressed,
                     ))
                 })
             })
             .await?;
+        for (task, parent) in suppressed {
+            self.signal_upsert(&task, Some(parent));
+        }
         if recorded_stop {
             self.scan.notify_one();
             self.signal_resync();
@@ -238,13 +278,17 @@ impl Tasks {
         slots: &tokio::sync::Semaphore,
     ) {
         loop {
+            let mut runs = self.workspace.subscribe();
+            let mut tasks = self.changed.subscribe();
             let next = {
                 let _slot = slots.acquire().await.expect("task slots stay open");
                 self.stop_family(thread, run).await
             };
             match next {
                 Ok(true) => return,
-                Ok(false) => time::sleep(LOCAL_POLL).await,
+                Ok(false) => {
+                    wait_stop_change(thread, &mut runs, &mut tasks).await;
+                }
                 Err(error) => {
                     tracing::error!(%thread, %run, %error, "cancelling delegated run tree");
                     time::sleep(POLL).await;
@@ -254,7 +298,7 @@ impl Tasks {
     }
 
     async fn stop_family(&self, thread: ThreadId, run: RunId) -> Result<bool, Error> {
-        let active = {
+        let (active, suppressed) = {
             let _delivery = self.delivery.lock().await;
             let outcome = self
                 .workspace
@@ -266,23 +310,87 @@ impl Tasks {
                             StoppedTaskRun::finish(tx, thread, run).await?;
                             return Ok(None);
                         }
-                        suppress(tx, tasks).await?;
-                        Ok(Some(family.active))
+                        let suppressed = suppress(tx, tasks).await?;
+                        Ok(Some((family.active, suppressed)))
                     })
                 })
                 .await?;
             match outcome {
-                Some(active) => active,
+                Some(pair) => pair,
                 None => return Ok(true),
             }
         };
-        for active_run in active {
-            if let Err(error) = self.workspace.stop(thread, Some(active_run)).await
-                && !error.rejected()
-            {
-                return Err(error);
+        if !suppressed.is_empty() {
+            for (task, parent) in suppressed {
+                self.signal_upsert(&task, Some(parent));
+            }
+            self.scan.notify_one();
+        }
+        self.workspace.stop_family_runs(thread, &active).await?;
+        Ok(false)
+    }
+}
+
+async fn decide_follow_up(
+    db: &mut dyn toasty::Executor,
+    task_id: TaskId,
+    source: &str,
+    child: ThreadId,
+) -> Result<(Option<store::Stored>, decisions::FollowUp), Error> {
+    let task = match store::read_task(db, task_id, None).await {
+        Ok(task) if task.environment == source => Some(task),
+        Ok(_) | Err(Error::NoTask(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let stopped = match &task {
+        Some(task) => match task.parent_run {
+            Some(run) => is_stopping(db, task.parent, run).await?,
+            None => false,
+        },
+        None => false,
+    };
+    let decision = decisions::follow_up(task.as_ref().map(|task| &task.state), child, stopped)?;
+    Ok((task, decision))
+}
+
+async fn wait_stop_change(
+    thread: ThreadId,
+    runs: &mut broadcast::Receiver<Change>,
+    tasks: &mut broadcast::Receiver<()>,
+) {
+    let workspace_event = async {
+        loop {
+            match runs.recv().await {
+                Ok(
+                    Change::Settled(settled)
+                    | Change::Entity {
+                        change: EntityChange::ThreadRemoved(settled),
+                        ..
+                    },
+                ) if settled == thread => return,
+                Ok(Change::Entity {
+                    change:
+                        EntityChange::TaskUpsert(_)
+                        | EntityChange::TaskRemoved(_)
+                        | EntityChange::Resync,
+                    ..
+                })
+                | Err(broadcast::error::RecvError::Lagged(_)) => return,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    std::future::pending::<()>().await;
+                }
             }
         }
-        Ok(false)
+    };
+    let task_event = async {
+        match tasks.recv().await {
+            Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = workspace_event => {},
+        () = task_event => {},
     }
 }

@@ -184,11 +184,11 @@ pub(crate) fn decide(task: &Task, command: Command<'_>) -> Option<Task> {
         },
         Command::Cancel => cancel(task),
         Command::Suppress => match task.delivery {
-            Delivery::Owed(WakeMode::Prompt) => Task {
+            Delivery::Owed(_) => Task {
                 delivery: Delivery::Owed(WakeMode::EntryOnly),
                 ..cancel(task)
             },
-            Delivery::Owed(WakeMode::EntryOnly) | Delivery::Delivered(_) => return None,
+            Delivery::Delivered(_) => return None,
         },
         Command::Admitted(receipt) => match task.phase {
             Phase::Offered => task.moved(Phase::Accepted(receipt)),

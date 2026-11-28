@@ -733,13 +733,22 @@ impl Workspace {
     }
 
     /// Records a task wake and the caller's resulting state transition in a
-    /// single transaction. Replays return the recorded wake.
+    /// single transaction. `resolve` re-checks the durable wake mode under the
+    /// write transaction so a concurrent thread stop cannot race a stale prompt
+    /// wake; returning `Ok(None)` skips appending the wake altogether.
     pub(crate) async fn wake<T: Send + 'static>(
         self: &Arc<Self>,
         wake: NewWake,
+        resolve: impl for<'a> FnOnce(
+            &'a mut dyn toasty::Executor,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<Option<WakeMode>, Error>,
+        > + Send
+        + 'static,
         then: impl for<'a> FnOnce(
             &'a mut dyn toasty::Executor,
-            Woken,
+            Option<Woken>,
         ) -> futures_util::future::BoxFuture<'a, Result<T, Error>>
         + Send
         + 'static,
@@ -755,18 +764,26 @@ impl Workspace {
                 };
                 let prepared = store::PreparedEntry::stage(&ws.blobs, &entry).await?;
                 let (result, woken) = sql::orm_transaction(&mut db, async |tx| {
-                    let woken = ws.append_wake(tx, &wake, &entry, &prepared).await?;
+                    let woken = if let Some(mode) = resolve(tx).await? {
+                        let resolved = NewWake {
+                            mode,
+                            ..wake.clone()
+                        };
+                        Some(ws.append_wake(tx, &resolved, &entry, &prepared).await?)
+                    } else {
+                        None
+                    };
                     let result = then(tx, woken).await?;
                     Ok((result, woken))
                 })
                 .await?;
-                if matches!(woken, Woken::Run(_)) {
+                if matches!(woken, Some(Woken::Run(_))) {
                     ws.kick(wake.thread, false);
                 }
                 Ok((result, woken))
             })
             .await?;
-        if !matches!(woken, Woken::Deleted) {
+        if matches!(woken, Some(Woken::Run(_) | Woken::Entry)) {
             self.relist(thread);
         }
         Ok(result)

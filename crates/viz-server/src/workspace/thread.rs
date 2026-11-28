@@ -409,21 +409,32 @@ impl Workspace {
     ) -> Result<(), Error> {
         let requests = Arc::clone(&self.requests);
         let workers = Arc::clone(&self.workers);
-        let active = self
+        let (active, suppressed) = self
             .db
             .orm_write(async move |mut db| {
-                let active = sql::orm_transaction(&mut db, async |tx| {
+                let (active, suppressed) = sql::orm_transaction(&mut db, async |tx| {
                     StoredThread::require(tx, thread).await?;
                     if let Some(run) = requested
                         && runs::read_run(tx, thread, Some(run)).await?.is_none()
                     {
                         return Err(Error::NoRun { thread, run });
                     }
-                    let active = runs::cancel(tx, thread, requested).await?;
+                    let cancellation = runs::cancel(tx, thread, requested).await?;
+                    let families = tasks::store::stop_thread_families(
+                        tx,
+                        thread,
+                        requested,
+                        cancellation.active,
+                        &cancellation.queued,
+                    )
+                    .await?;
+                    let family_active =
+                        runs::cancel_subset(tx, thread, &families.family_runs).await?;
+                    let active = cancellation.active.or(family_active);
                     if let Some(active) = active {
                         store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
                     }
-                    Ok(active)
+                    Ok((active, families.suppressed))
                 })
                 .await?;
                 if let Some(active) = active {
@@ -432,9 +443,12 @@ impl Workspace {
                         driver.signal(active, Intent::Stop);
                     }
                 }
-                Ok(active)
+                Ok((active, suppressed))
             })
             .await?;
+        for (task, parent) in suppressed {
+            self.task_upserted(task, Some(parent));
+        }
         self.settled(thread);
         if let Some(active) = active {
             let result = self
@@ -443,6 +457,54 @@ impl Workspace {
             if result.timed_out {
                 return Err(Error::unavailable("ACP cancellation is still in progress"));
             }
+        }
+        Ok(())
+    }
+
+    /// Cancels all queued runs in `runs` in one transaction before signalling
+    /// `Intent::Stop` on any running member so the worker cannot claim a queued
+    /// steer or wake run as the active run settles.
+    pub(crate) async fn stop_family_runs(
+        &self,
+        thread: ThreadId,
+        runs: &[RunId],
+    ) -> Result<(), Error> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let targets = runs.to_vec();
+        let requests = Arc::clone(&self.requests);
+        let workers = Arc::clone(&self.workers);
+        let existed = self
+            .db
+            .orm_write(async move |mut db| {
+                let outcome = sql::orm_transaction(&mut db, async |tx| {
+                    if StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+                        .count()
+                        .exec(tx)
+                        .await?
+                        == 0
+                    {
+                        return Ok(None);
+                    }
+                    let active = runs::cancel_subset(tx, thread, &targets).await?;
+                    if let Some(active) = active {
+                        store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
+                    }
+                    Ok(Some(active))
+                })
+                .await?;
+                if let Some(Some(active)) = outcome {
+                    requests.release_run(active);
+                    if let Some(driver) = workers.get(thread) {
+                        driver.signal(active, Intent::Stop);
+                    }
+                }
+                Ok(outcome.is_some())
+            })
+            .await?;
+        if existed {
+            self.settled(thread);
         }
         Ok(())
     }

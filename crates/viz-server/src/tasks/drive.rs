@@ -17,7 +17,7 @@ use super::{Job, LOCAL_POLL, POLL, Tasks, store};
 use crate::{
     error::Error,
     workspace::{
-        Change,
+        Change, EntityChange,
         decisions::{
             runs::is_open,
             tasks::{self as decisions, Command, Step},
@@ -38,12 +38,13 @@ impl Tasks {
         let stop_slots = Arc::new(Semaphore::new(CONTROL_SLOTS));
         let follow_up_slots = Arc::new(Semaphore::new(CONTROL_SLOTS));
         let mut jobs: HashMap<Job, JoinHandle<()>> = HashMap::new();
-        let mut poll = time::interval(POLL);
+        let mut events = self.workspace.subscribe();
+        self.scan.notify_one();
         loop {
             tokio::select! {
                 () = self.shutdown.cancelled() => break,
-                _ = poll.tick() => {},
                 () = self.scan.notified() => {},
+                () = wait_supervise_event(&mut events) => {},
             }
             jobs.retain(|_, worker| !worker.is_finished());
             match self.pending_jobs().await {
@@ -435,6 +436,26 @@ impl Settling {
             () = settled => {},
             () = changed => {},
             () = time::sleep(POLL) => {},
+        }
+    }
+}
+
+async fn wait_supervise_event(events: &mut broadcast::Receiver<Change>) {
+    loop {
+        match events.recv().await {
+            Ok(
+                Change::Settled(_)
+                | Change::Entity {
+                    change:
+                        EntityChange::TaskUpsert(_)
+                        | EntityChange::ThreadRemoved(_)
+                        | EntityChange::Resync,
+                    ..
+                },
+            )
+            | Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
         }
     }
 }

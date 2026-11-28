@@ -812,19 +812,43 @@ pub(super) async fn remove(
     cancel_queued(db, &[run], "removed from queue").await
 }
 
-/// Cancels the queued runs the stop covers and returns the active run.
+/// Cancels the queued runs the stop covers and returns the cancellation
+/// summary.
 pub(super) async fn cancel(
     db: &mut dyn Executor,
     thread: ThreadId,
     wanted: Option<RunId>,
-) -> Result<Option<RunId>, Error> {
+) -> Result<decisions::Cancellation, Error> {
     let cancellation = decisions::cancel(
         queue(db, thread).await?,
         active_run_from(db, thread).await?,
         wanted,
     );
     cancel_queued(db, &cancellation.queued, "cancelled before dispatch").await?;
-    Ok(cancellation.active)
+    Ok(cancellation)
+}
+
+/// Cancels every queued run in `targets` atomically and returns the thread's
+/// active run if it is in `targets`.
+pub(super) async fn cancel_subset(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    targets: &[RunId],
+) -> Result<Option<RunId>, Error> {
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let wanted: HashSet<RunId> = targets.iter().copied().collect();
+    let queued: Vec<RunId> = queue(db, thread)
+        .await?
+        .into_iter()
+        .filter(|run| wanted.contains(run))
+        .collect();
+    cancel_queued(db, &queued, "cancelled before dispatch").await?;
+    let active = active_run_from(db, thread)
+        .await?
+        .filter(|run| wanted.contains(run));
+    Ok(active)
 }
 
 pub(super) async fn require_idle(db: &mut dyn Executor, thread: ThreadId) -> Result<(), Error> {

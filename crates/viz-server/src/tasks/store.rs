@@ -461,17 +461,19 @@ pub(super) async fn payload(db: &mut dyn Executor, id: TaskId) -> Result<Option<
 }
 
 impl StoppedTaskRun {
-    pub(super) async fn record(
+    pub(crate) async fn record(
         db: &mut dyn Executor,
         thread: ThreadId,
         run: RunId,
     ) -> Result<(), Error> {
-        Self::create()
-            .thread(thread.as_uuid().as_bytes().to_vec())
-            .run(run.as_uuid().as_bytes().to_vec())
-            .handled(false)
-            .exec(db)
-            .await?;
+        Self::upsert_by_thread_and_run(
+            thread.as_uuid().as_bytes().to_vec(),
+            run.as_uuid().as_bytes().to_vec(),
+        )
+        .on_create(|create| create.handled(false))
+        .on_update(|update| update.handled(false))
+        .exec(db)
+        .await?;
         Ok(())
     }
 
@@ -503,18 +505,103 @@ pub(crate) struct StoredWake {
 }
 
 /// Keep a stopped family's undelivered results from waking anyone, and cancel
-/// what is still running.
-pub(super) async fn suppress(db: &mut dyn Executor, members: Vec<Member>) -> Result<(), Error> {
+/// what is still running. Returns every `(task, parent)` whose row changed.
+pub(super) async fn suppress(
+    db: &mut dyn Executor,
+    members: Vec<Member>,
+) -> Result<Vec<(TaskId, ThreadId)>, Error> {
+    let mut changed = Vec::new();
     for member in members {
-        if matches!(member.delivery, Delivery::Delivered(_)) {
+        if matches!(member.delivery, Delivery::Delivered(_)) && member.settled {
             continue;
         }
         let task = read_task(db, member.id, None).await?;
         if let Some(next) = decisions::decide(&task.state, decisions::Command::Suppress) {
             save_task(db, task.id, next).await?;
+            changed.push((task.id, task.parent));
         }
     }
-    Ok(())
+    Ok(changed)
+}
+
+/// Effects of stopping a thread's run families inside `Workspace::stop`.
+pub(crate) struct StoppedFamilies {
+    /// Tasks transitioned by suppression and needing change notifications.
+    pub(crate) suppressed: Vec<(TaskId, ThreadId)>,
+    /// Open descendant runs (queued wakes or steers, or an active descendant)
+    /// belonging to the stopped families.
+    pub(crate) family_runs: Vec<RunId>,
+}
+
+/// Records `StoppedTaskRun` and suppresses descendant tasks for every family
+/// touched by stopping `thread` (either the specific `requested` run, or the
+/// thread's active/queued runs and any open delegated tasks when `requested` is
+/// `None`).
+pub(crate) async fn stop_thread_families(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    requested: Option<RunId>,
+    active: Option<RunId>,
+    queued: &[RunId],
+) -> Result<StoppedFamilies, Error> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    let mut suppressed = Vec::new();
+    let mut family_runs = Vec::new();
+
+    if let Some(run) = requested {
+        if seen.insert(run) {
+            roots.push(run);
+        }
+    } else {
+        for run in active.into_iter().chain(queued.iter().copied()) {
+            if seen.insert(run) {
+                roots.push(run);
+            }
+        }
+        let key = thread.as_uuid().as_bytes().to_vec();
+        let fields = StoredTask::fields();
+        let open_tasks = StoredTask::filter(
+            fields.parent().eq(key).and(
+                fields
+                    .delivery()
+                    .ne(StoredDelivery::Delivered)
+                    .or(fields.phase().ne(StoredPhase::Settled)),
+            ),
+        )
+        .select((fields.id(), fields.parent_run()))
+        .exec(db)
+        .await?;
+        for (id, parent_run) in open_tasks {
+            if let Some(parent_run) = parent_run {
+                let run = run_id(&parent_run)?;
+                if seen.insert(run) {
+                    roots.push(run);
+                }
+            } else {
+                let id = task_id(&id)?;
+                let task = read_task(db, id, None).await?;
+                if let Some(next) = decisions::decide(&task.state, decisions::Command::Suppress) {
+                    save_task(db, task.id, next).await?;
+                    suppressed.push((task.id, task.parent));
+                }
+            }
+        }
+    }
+
+    for root in roots {
+        let (family, members) = snapshot(db, thread, root).await?;
+        if family.pending() {
+            StoppedTaskRun::record(db, thread, root).await?;
+            suppressed.extend(suppress(db, members).await?);
+            family_runs.extend(family.active);
+        }
+    }
+
+    Ok(StoppedFamilies {
+        suppressed,
+        family_runs,
+    })
 }
 
 pub(super) async fn snapshot(
@@ -527,7 +614,7 @@ pub(super) async fn snapshot(
     let pending_delivery = family
         .tasks
         .iter()
-        .any(|task| matches!(task.delivery, Delivery::Owed(_)));
+        .any(|task| matches!(task.delivery, Delivery::Owed(_)) || !task.settled);
     let wakes = by_ids(db, thread, &family.wakes).await?;
     Ok((
         Family::from_runs(root, wakes, &family.steered, pending_delivery),
@@ -545,6 +632,7 @@ struct FamilyRows {
 pub(super) struct Member {
     id: TaskId,
     parent: RunId,
+    settled: bool,
     delivery: Delivery,
 }
 
@@ -562,6 +650,7 @@ async fn family(db: &mut dyn Executor, thread: ThreadId, run: RunId) -> Result<F
     .select((
         tasks.id(),
         tasks.parent_run(),
+        tasks.phase(),
         tasks.delivery(),
         tasks.wake_run(),
     ))
@@ -569,13 +658,14 @@ async fn family(db: &mut dyn Executor, thread: ThreadId, run: RunId) -> Result<F
     .await?;
     let tasks = members
         .into_iter()
-        .map(|(id, parent, delivery, wake)| {
+        .map(|(id, parent, phase, delivery, wake)| {
             let parent = parent
                 .as_deref()
                 .ok_or_else(|| Error::corrupt("task has no family root"))?;
             Ok(Member {
                 id: task_id(&id)?,
                 parent: run_id(parent)?,
+                settled: matches!(phase, StoredPhase::Settled),
                 delivery: delivery.into_delivery(wake.as_deref())?,
             })
         })
