@@ -1,0 +1,36 @@
+version = 1
+
+[[migrations]]
+id = 19
+name = "0019_baseline.sql"
+snapshot_name = ""
+
+[[migrations]]
+id = 20
+name = "0020_entry_metadata.sql"
+snapshot_name = ""
+
+[[migrations]]
+id = 21
+name = "0021_entry_payloads.sql"
+snapshot_name = ""
+
+[[migrations]]
+id = 22
+name = "0022_drop_entries_inline_large.sql"
+snapshot_name = ""
+
+[[migrations]]
+id = 23
+name = "0023_drop_run_origin.sql"
+snapshot_name = ""
+
+[[migrations]]
+id = 24
+name = "0024_remove_integrations.sql"
+snapshot_name = ""
+
+[[migrations]]
+id = 25
+name = "0025_task_sequence.sql"
+snapshot_name = ""

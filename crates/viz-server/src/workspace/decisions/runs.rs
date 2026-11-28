@@ -14,7 +14,7 @@ use viz_protocol::{RunEnd, RunId, RunStatus, SendMode};
 
 /// Prompt dispatch placement within the queued runs.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum Place {
+pub(crate) enum Place {
     #[default]
     End,
     Front,
@@ -23,7 +23,7 @@ pub enum Place {
 impl Place {
     /// Compute a position relative to the remaining queue, if any.
     #[must_use]
-    pub const fn position(self, bounds: Option<(i64, i64)>) -> Option<i64> {
+    pub(crate) const fn position(self, bounds: Option<(i64, i64)>) -> Option<i64> {
         match (self, bounds) {
             (_, None) => Some(0),
             (Self::Front, Some((first, _))) => first.checked_sub(1),
@@ -34,22 +34,22 @@ impl Place {
 
 /// The dispatch information needed to accept a new input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubmissionState {
-    pub previous: Option<RunId>,
-    pub active: Option<RunId>,
+pub(crate) struct SubmissionState {
+    pub(crate) previous: Option<RunId>,
+    pub(crate) active: Option<RunId>,
 }
 
 /// A retry returns the recorded ID. A new input may steer the active run after
 /// commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Submission {
+pub(crate) enum Submission {
     Replay(RunId),
     Enqueue { place: Place, steer: Option<RunId> },
 }
 
 /// Decide placement and the worker effect for a send.
 #[must_use]
-pub fn submit(state: SubmissionState, mode: Option<SendMode>) -> Submission {
+pub(crate) fn submit(state: SubmissionState, mode: Option<SendMode>) -> Submission {
     if let Some(run) = state.previous {
         return Submission::Replay(run);
     }
@@ -64,7 +64,7 @@ pub fn submit(state: SubmissionState, mode: Option<SendMode>) -> Submission {
 
 /// A queue move independent of the edit to the prompt text.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum Move {
+pub(crate) enum Move {
     #[default]
     Keep,
     End,
@@ -73,7 +73,7 @@ pub enum Move {
 
 /// Rejected queue commands carry the reason the caller can act on.
 #[derive(Debug, thiserror::Error)]
-pub enum QueueRejection {
+pub(crate) enum QueueRejection {
     #[error("run is not queued")]
     NotQueued,
     #[error("target run is not queued")]
@@ -85,7 +85,7 @@ pub enum QueueRejection {
 /// # Errors
 /// Returns an error when the input or its requested predecessor is outside the
 /// queue.
-pub fn reorder(
+pub(crate) fn reorder(
     mut queue: Vec<RunId>,
     run: RunId,
     placement: Move,
@@ -116,7 +116,7 @@ pub fn reorder(
 ///
 /// # Errors
 /// The input must be queued.
-pub fn promote(queue: &[RunId], run: RunId) -> Result<Vec<RunId>, QueueRejection> {
+pub(crate) fn promote(queue: &[RunId], run: RunId) -> Result<Vec<RunId>, QueueRejection> {
     if !queue.contains(&run) {
         return Err(QueueRejection::NotQueued);
     }
@@ -126,7 +126,7 @@ pub fn promote(queue: &[RunId], run: RunId) -> Result<Vec<RunId>, QueueRejection
 
 /// What an idle worker does with its thread's runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Claim {
+pub(crate) enum Claim {
     Nothing,
     /// Take the queue's head.
     Start(RunId),
@@ -137,7 +137,7 @@ pub enum Claim {
 
 /// Decide for a worker that is on no run itself.
 #[must_use]
-pub const fn claim(active: Option<RunId>, next: Option<RunId>) -> Claim {
+pub(crate) const fn claim(active: Option<RunId>, next: Option<RunId>) -> Claim {
     match (active, next) {
         (Some(run), _) => Claim::Orphan(run),
         (None, Some(run)) => Claim::Start(run),
@@ -147,16 +147,16 @@ pub const fn claim(active: Option<RunId>, next: Option<RunId>) -> Claim {
 
 /// What stopping a thread, or one of its runs, does.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Cancellation {
+pub(crate) struct Cancellation {
     /// Queued inputs to cancel where they are.
-    pub queued: Vec<RunId>,
+    pub(crate) queued: Vec<RunId>,
     /// The running run, for its worker to stop.
-    pub active: Option<RunId>,
+    pub(crate) active: Option<RunId>,
 }
 
 /// Stop `wanted`, or everything.
 #[must_use]
-pub fn cancel(
+pub(crate) fn cancel(
     mut queued: Vec<RunId>,
     active: Option<RunId>,
     wanted: Option<RunId>,
@@ -173,7 +173,7 @@ pub fn cancel(
 ///
 /// # Errors
 /// The input must be queued.
-pub fn remove(queue: &[RunId], run: RunId) -> Result<RunId, QueueRejection> {
+pub(crate) fn remove(queue: &[RunId], run: RunId) -> Result<RunId, QueueRejection> {
     if queue.contains(&run) {
         Ok(run)
     } else {
@@ -186,7 +186,7 @@ pub fn remove(queue: &[RunId], run: RunId) -> Result<RunId, QueueRejection> {
 ///
 /// # Errors
 /// A busy thread must be stopped first.
-pub const fn idle(queued: bool, active: Option<RunId>) -> Result<(), Busy> {
+pub(crate) const fn idle(queued: bool, active: Option<RunId>) -> Result<(), Busy> {
     if queued || active.is_some() {
         Err(Busy)
     } else {
@@ -196,11 +196,11 @@ pub const fn idle(queued: bool, active: Option<RunId>) -> Result<(), Busy> {
 
 #[derive(Debug, thiserror::Error)]
 #[error("stop the thread's runs before moving it")]
-pub struct Busy;
+pub(crate) struct Busy;
 
 /// A terminal status is required wherever the shell persists a run end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndStatus {
+pub(crate) enum EndStatus {
     Completed,
     Failed,
     Cancelled,
@@ -220,17 +220,17 @@ impl From<EndStatus> for RunStatus {
 
 /// How the harness ended a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnEnd {
-    pub answer: String,
-    pub stop: Stop,
+pub(crate) struct TurnEnd {
+    pub(crate) answer: String,
+    pub(crate) stop: Stop,
     /// The harness's name for the reason; a continuation has none.
-    pub reason: Option<String>,
-    pub usage: Option<viz_protocol::TurnUsage>,
+    pub(crate) reason: Option<String>,
+    pub(crate) usage: Option<viz_protocol::TurnUsage>,
 }
 
 /// What the harness's stop reason means for the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stop {
+pub(crate) enum Stop {
     Finished,
     Cancelled,
     Refused,
@@ -238,20 +238,20 @@ pub enum Stop {
 
 /// Why the shell may have ended the turn itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Signals {
+pub(crate) struct Signals {
     /// The server is shutting down.
-    pub closing: bool,
+    pub(crate) closing: bool,
     /// The run was stopped, or its thread deleted.
-    pub stopped: bool,
+    pub(crate) stopped: bool,
     /// A steering input was waiting.
-    pub steered: bool,
+    pub(crate) steered: bool,
 }
 
 /// Settle a run at the end of its turn. The shell's own reasons win over
 /// whatever the harness made of them, except that a turn which finished before
 /// steering reached it counts as finished.
 #[must_use]
-pub fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlement {
+pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlement {
     if signals.closing {
         return Settlement::interrupted();
     }
@@ -294,15 +294,15 @@ pub fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlement {
 
 /// A terminal state and the corresponding transcript entry.
 #[derive(Debug)]
-pub struct Settlement {
-    pub status: EndStatus,
-    pub end: RunEnd,
+pub(crate) struct Settlement {
+    pub(crate) status: EndStatus,
+    pub(crate) end: RunEnd,
 }
 
 impl Settlement {
     /// Recover an in-flight run without resending the prompt.
     #[must_use]
-    pub fn interrupted() -> Self {
+    pub(crate) fn interrupted() -> Self {
         Self::stopped(
             EndStatus::Interrupted,
             "interrupted",
@@ -312,7 +312,7 @@ impl Settlement {
 
     /// End a run whose settlement could not be stored in time.
     #[must_use]
-    pub fn orphaned() -> Self {
+    pub(crate) fn orphaned() -> Self {
         Self::failed("the run's outcome could not be stored".into())
     }
 
@@ -343,7 +343,7 @@ impl Settlement {
 
 /// Queued and running runs are the two unsettled states.
 #[must_use]
-pub const fn is_open(status: RunStatus) -> bool {
+pub(crate) const fn is_open(status: RunStatus) -> bool {
     match status {
         RunStatus::Queued | RunStatus::Running => true,
         RunStatus::Completed

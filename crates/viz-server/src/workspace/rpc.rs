@@ -40,17 +40,17 @@ handlers! {
             let limit = page_limit(limit, 50)?;
             let hits = workspace
                 .db
-                .orm_read(async move |db| store::search(db, &query, limit).await)
+                .orm_read(move |db| Box::pin(async move { store::search(db, &query, limit).await }))
                 .await?;
             Ok(SearchHits { hits })
         }
         SearchFiles, |workspace, SearchFiles { root, query, limit }| {
             let cwd = match root {
                 FileRoot::Thread { thread } => {
-                    workspace.db.orm_read(async move |db| store::thread_cwd(db, thread).await).await?
+                    workspace.db.orm_read(move |db| Box::pin(async move { store::thread_cwd(db, thread).await })).await?
                 }
                 FileRoot::Project { project } => {
-                    workspace.db.read(move |conn| store::require_project(conn, &project)).await?
+                    workspace.db.orm_read(move |db| Box::pin(async move { Ok(store::StoredProject::require(db, &project).await?.path) })).await?
                 }
             };
             let files = viz_git::find_files(
@@ -124,7 +124,7 @@ handlers! {
         ListBranches, |workspace, ListBranches { project, query, offset, limit }| {
             let project = workspace
                 .db
-                .read(move |conn| store::require_project(conn, &project))
+                .orm_read(move |db| Box::pin(async move { Ok(store::StoredProject::require(db, &project).await?.path) }))
                 .await?;
             let query = query.unwrap_or_default().to_lowercase();
             let offset = offset.unwrap_or_default();
@@ -278,18 +278,20 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .orm_write(async move |mut db| {
-                let mut tx = super::sql::orm_immediate(&mut db).await?;
-                let active = runs::active_run_from(&mut tx, thread).await?;
-                runs::promote(&mut tx, thread, run).await?;
-                if let Some(active) = active {
-                    store::withdraw_pending(
-                        &mut tx,
-                        Some(active),
-                        viz_protocol::Withdrawal::Steered,
-                    )
-                    .await?;
-                }
-                tx.commit().await?;
+                let active = super::sql::orm_immediate_tx(&mut db, async |tx| {
+                    let active = runs::active_run_from(tx, thread).await?;
+                    runs::promote(tx, thread, run).await?;
+                    if let Some(active) = active {
+                        store::withdraw_pending(
+                            tx,
+                            Some(active),
+                            viz_protocol::Withdrawal::Steered,
+                        )
+                        .await?;
+                    }
+                    Ok(active)
+                })
+                .await?;
                 if let Some(active) = active {
                     ws.steer_active(thread, active);
                 }
@@ -311,12 +313,18 @@ impl Workspace {
         let root_dir = match args.root {
             FileRoot::Thread { thread } => {
                 self.db
-                    .orm_read(async move |db| store::thread_cwd(db, thread).await)
+                    .orm_read(move |db| {
+                        Box::pin(async move { store::thread_cwd(db, thread).await })
+                    })
                     .await?
             }
             FileRoot::Project { project } => {
                 self.db
-                    .read(move |conn| store::require_project(conn, &project))
+                    .orm_read(move |db| {
+                        Box::pin(async move {
+                            Ok(store::StoredProject::require(db, &project).await?.path)
+                        })
+                    })
                     .await?
             }
         };

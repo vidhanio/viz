@@ -1,7 +1,6 @@
 //! Typed storage for unsent thread and launch drafts.
 
 use toasty::Model;
-use toasty_core::driver::operation::TransactionMode;
 use uuid::Uuid;
 use viz_protocol::{Draft, DraftId, DraftTarget, ThreadId};
 
@@ -27,27 +26,35 @@ pub(super) struct StoredDraft {
 impl Workspace {
     pub(crate) async fn list_drafts(&self) -> Result<Vec<Draft>, Error> {
         self.db
-            .orm_read(async |db| {
-                StoredDraft::all()
-                    .order_by(StoredDraft::fields().updated_at().desc())
-                    .exec(db)
-                    .await?
-                    .into_iter()
-                    .map(decode)
-                    .collect()
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    {
+                        StoredDraft::all()
+                            .order_by(StoredDraft::fields().updated_at().desc())
+                            .exec(db)
+                            .await?
+                            .into_iter()
+                            .map(decode)
+                            .collect()
+                    }
+                })
             })
             .await
     }
 
     pub(crate) async fn read_draft(&self, draft: DraftId) -> Result<Option<Draft>, Error> {
         self.db
-            .orm_read(async move |db| {
-                StoredDraft::filter_by_id(draft.as_uuid().as_bytes().to_vec())
-                    .first()
-                    .exec(db)
-                    .await?
-                    .map(decode)
-                    .transpose()
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    {
+                        StoredDraft::filter_by_id(draft.as_uuid().as_bytes().to_vec())
+                            .first()
+                            .exec(db)
+                            .await?
+                            .map(decode)
+                            .transpose()
+                    }
+                })
             })
             .await
     }
@@ -56,52 +63,48 @@ impl Workspace {
         let id = draft.id;
         let replaced = self
             .db
-            .orm_write(async move |mut db| {
-                let mut tx = db
-                    .transaction_builder()
-                    .mode(TransactionMode::Immediate)
-                    .begin()
-                    .await?;
-                let (thread, launch, replaced) = match &draft.target {
-                    DraftTarget::Thread { thread } => {
-                        let key = thread.as_uuid().as_bytes().to_vec();
-                        let exists = StoredThread::filter_by_id(key.clone())
-                            .count()
-                            .exec(&mut tx)
-                            .await?;
-                        if exists == 0 {
-                            return Err(Error::NoThread(*thread));
-                        }
-                        let previous = StoredDraft::filter(
-                            StoredDraft::fields().thread().eq(Some(key.clone())),
-                        )
-                        .first()
-                        .exec(&mut tx)
-                        .await?;
-                        let replaced = previous
-                            .map(|row| uuid(&row.id).map(DraftId::from_uuid))
-                            .transpose()?
-                            .filter(|previous| *previous != id);
-                        if let Some(previous) = replaced {
-                            StoredDraft::delete_by_id(
-                                &mut tx,
-                                previous.as_uuid().as_bytes().to_vec(),
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    let (thread, launch, replaced) = match &draft.target {
+                        DraftTarget::Thread { thread } => {
+                            let key = thread.as_uuid().as_bytes().to_vec();
+                            let exists = StoredThread::filter_by_id(key.clone())
+                                .count()
+                                .exec(tx)
+                                .await?;
+                            if exists == 0 {
+                                return Err(Error::NoThread(*thread));
+                            }
+                            let previous = StoredDraft::filter(
+                                StoredDraft::fields().thread().eq(Some(key.clone())),
                             )
+                            .first()
+                            .exec(tx)
                             .await?;
+                            let replaced = previous
+                                .map(|row| uuid(&row.id).map(DraftId::from_uuid))
+                                .transpose()?
+                                .filter(|previous| *previous != id);
+                            if let Some(previous) = replaced {
+                                StoredDraft::delete_by_id(
+                                    tx,
+                                    previous.as_uuid().as_bytes().to_vec(),
+                                )
+                                .await?;
+                            }
+                            (Some(key), None, replaced)
                         }
-                        (Some(key), None, replaced)
-                    }
-                    DraftTarget::Launch(launch) => (None, Some(json(launch)?), None),
-                };
-                StoredDraft::upsert_by_id(id.as_uuid().as_bytes().to_vec())
-                    .thread(thread)
-                    .launch(launch)
-                    .prompt(json(&draft.prompt)?)
-                    .updated_at(draft.updated_at)
-                    .exec(&mut tx)
-                    .await?;
-                tx.commit().await?;
-                Ok(replaced)
+                        DraftTarget::Launch(launch) => (None, Some(json(launch)?), None),
+                    };
+                    StoredDraft::upsert_by_id(id.as_uuid().as_bytes().to_vec())
+                        .thread(thread)
+                        .launch(launch)
+                        .prompt(json(&draft.prompt)?)
+                        .updated_at(draft.updated_at)
+                        .exec(tx)
+                        .await?;
+                    Ok(replaced)
+                })
             })
             .await?;
         if let Some(draft) = replaced {

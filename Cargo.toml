@@ -44,6 +44,7 @@ lucide-static-svg = "1.77"
 mime_guess = "2"
 notify = "8"
 nucleo-matcher = "0.3"
+parking_lot = "0.12"
 percent-encoding = "2"
 process-wrap = { version = "11", default-features = false, features = [
   "tokio1",

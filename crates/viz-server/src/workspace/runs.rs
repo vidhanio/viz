@@ -3,12 +3,12 @@
 use std::collections::HashSet;
 
 use toasty::{Embed, Executor, Json, Model};
-use viz_protocol::{Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
+use viz_protocol::{Patch, Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
 
 use super::{
     blobs::BlobStore,
-    sql::{Conn, row},
-    store::{self, StoredThread},
+    sql::{self, Conn, row},
+    store::{self, PreparedEntry, StoredThread},
 };
 use crate::{
     error::Error,
@@ -16,7 +16,6 @@ use crate::{
     workspace::decisions::{
         lifecycle,
         runs::{self as decisions, Claim, Move, Place, Settlement},
-        threads::Patch,
         titles,
     },
 };
@@ -422,7 +421,7 @@ pub(super) struct Found {
 /// Commit the claim and corresponding prompt together before starting any
 /// external operation.
 pub(super) async fn claim(
-    db: &mut dyn Executor,
+    db: &mut toasty::Db,
     blobs: &BlobStore,
     thread: ThreadId,
 ) -> Result<Found, Error> {
@@ -441,20 +440,46 @@ pub(super) async fn claim(
     .await?
     .map(|id| run_id(&id))
     .transpose()?;
-    let (id, recovered) = match decisions::claim(active, next) {
-        Claim::Nothing => (None, false),
-        Claim::Start(id) => (Some(id), false),
-        Claim::Orphan(run) => {
-            settle(db, blobs, thread, run, Settlement::orphaned(), false).await?;
-            (next, true)
-        }
+    let orphan = match decisions::claim(active, next) {
+        Claim::Nothing => return Ok(Found::default()),
+        Claim::Start(_) => None,
+        Claim::Orphan(run) => Some(run),
     };
-    let claimed = if let Some(id) = id {
-        Some(start(db, blobs, thread, id).await?)
+    let mut queued = if let Some(id) = next {
+        let record = StoredRun::filter_by_id(id.as_uuid().as_bytes().to_vec())
+            .first()
+            .exec(db)
+            .await?
+            .ok_or(Error::NoRun { thread, run: id })?;
+        let prepared = if record.prompt_entry.is_none() {
+            let data = NewEntry::Prompt {
+                prompt: record.prompt.0.clone(),
+            };
+            Some(PreparedEntry::stage(blobs, &data).await?)
+        } else {
+            None
+        };
+        Some((id, record, prepared))
     } else {
         None
     };
-    Ok(Found { claimed, recovered })
+    sql::orm_immediate_tx(db, async |tx| {
+        if let Some(run) = orphan {
+            let settlement = Settlement::orphaned();
+            let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
+            settle(tx, thread, run, settlement, &prepared, false).await?;
+        }
+        let claimed = if let Some((id, record, prepared)) = queued.as_mut() {
+            Some(start(tx, thread, *id, record, prepared.as_ref()).await?)
+        } else {
+            None
+        };
+        Ok(Found {
+            claimed,
+            recovered: orphan.is_some(),
+        })
+    })
+    .await
 }
 
 fn run_id(id: &[u8]) -> Result<RunId, Error> {
@@ -471,26 +496,22 @@ fn entry_id(id: &[u8]) -> Result<EntryId, Error> {
 
 async fn start(
     db: &mut dyn Executor,
-    blobs: &BlobStore,
     thread: ThreadId,
     id: RunId,
+    run: &mut StoredRun,
+    prepared: Option<&PreparedEntry>,
 ) -> Result<Claimed, Error> {
-    let mut run = StoredRun::filter_by_id(id.as_uuid().as_bytes().to_vec())
-        .first()
-        .exec(db)
-        .await?
-        .ok_or(Error::NoRun { thread, run: id })?;
     let prompt = run.prompt.0.clone();
     let entry = if let Some(entry) = run.prompt_entry.as_deref() {
         entry_id(entry)?
     } else {
         store::append_entry(
             db,
-            blobs,
             thread,
             &NewEntry::Prompt {
                 prompt: prompt.clone(),
             },
+            prepared.expect("queued prompt without an entry was staged"),
         )
         .await?
     };
@@ -505,10 +526,10 @@ async fn start(
 /// Opens a continuation run and its synthetic entry atomically.
 pub(super) async fn begin_unprompted(
     db: &mut dyn Executor,
-    blobs: &BlobStore,
     thread: ThreadId,
 ) -> Result<(RunId, EntryId), Error> {
-    let entry = store::append_entry(db, blobs, thread, &NewEntry::Continued).await?;
+    let data = NewEntry::Continued;
+    let entry = store::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?).await?;
     let run = RunId::new();
     StoredRun::create()
         .id(run.as_uuid().as_bytes().to_vec())
@@ -544,15 +565,15 @@ pub(super) async fn has_queue(db: &mut dyn Executor, thread: ThreadId) -> Result
 
 pub(super) async fn settle(
     db: &mut dyn Executor,
-    blobs: &BlobStore,
     thread: ThreadId,
     run: RunId,
     settlement: Settlement,
+    prepared: &PreparedEntry,
     watched: bool,
 ) -> Result<(), Error> {
     let ended: RunStatus = settlement.status.into();
     let data = NewEntry::Run(settlement.end);
-    let entry = store::append_entry(db, blobs, thread, &data).await?;
+    let entry = store::append_entry(db, thread, &data, prepared).await?;
     let NewEntry::Run(end) = data else {
         unreachable!()
     };
@@ -596,7 +617,7 @@ pub(super) async fn mark_failed(
     Ok(())
 }
 
-pub(super) async fn recover(db: &mut dyn Executor, blobs: &BlobStore) -> Result<(), Error> {
+pub(super) async fn recover(db: &mut dyn Executor) -> Result<(), Error> {
     store::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
     let fields = StoredRun::fields();
     let running = StoredRun::filter(fields.status().eq(StoredRunStatus::Running))
@@ -605,15 +626,9 @@ pub(super) async fn recover(db: &mut dyn Executor, blobs: &BlobStore) -> Result<
         .await?;
     for (id, thread) in running {
         let thread = ThreadId::from_uuid(uuid::Uuid::from_slice(&thread).map_err(Error::corrupt)?);
-        settle(
-            db,
-            blobs,
-            thread,
-            run_id(&id)?,
-            Settlement::interrupted(),
-            false,
-        )
-        .await?;
+        let settlement = Settlement::interrupted();
+        let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
+        settle(db, thread, run_id(&id)?, settlement, &prepared, false).await?;
     }
     Ok(())
 }

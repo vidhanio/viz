@@ -47,7 +47,7 @@ pub(in crate::workspace) fn path_text(path: &Path) -> Result<&str, Error> {
 #[table = "projects"]
 pub(in crate::workspace) struct StoredProject {
     #[key]
-    path: String,
+    pub(in crate::workspace) path: String,
     #[unique]
     id: Vec<u8>,
     pub(in crate::workspace) name: String,

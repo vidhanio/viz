@@ -38,11 +38,11 @@ impl Workspace {
         placement::within(
             Site {
                 path: cwd,
-                repository: here.as_ref(),
+                repository: here.as_deref(),
             },
             Site {
                 path: project,
-                repository: there.as_ref(),
+                repository: there.as_deref(),
             },
         )
     }
@@ -69,11 +69,15 @@ impl Workspace {
                 let project_owned = project.to_owned();
                 let preferences = self
                     .db
-                    .orm_read(async move |db| {
-                        Ok(store::StoredProject::require(db, &project_owned)
-                            .await?
-                            .settings
-                            .0)
+                    .orm_read(move |db| {
+                        Box::pin(async move {
+                            {
+                                Ok(store::StoredProject::require(db, &project_owned)
+                                    .await?
+                                    .settings
+                                    .0)
+                            }
+                        })
                     })
                     .await?;
                 worktree::create(
@@ -93,7 +97,13 @@ impl Workspace {
         let project_owned = project.to_owned();
         let project = self
             .db
-            .read(move |conn| store::require_project(conn, &project_owned))
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    Ok(store::StoredProject::require(db, &project_owned)
+                        .await?
+                        .path)
+                })
+            })
             .await?;
         let listed = worktree::list(Path::new(&project)).await?;
         let project_for_query = project.clone();

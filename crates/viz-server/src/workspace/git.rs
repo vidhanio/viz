@@ -19,7 +19,7 @@ impl Workspace {
     pub(crate) async fn git_repository(&self, thread: ThreadId) -> Result<Repository, Error> {
         let cwd = self
             .db
-            .orm_read(async move |db| store::thread_cwd(db, thread).await)
+            .orm_read(move |db| Box::pin(async move { store::thread_cwd(db, thread).await }))
             .await?;
         Ok(Repository::discover(Path::new(&cwd), &self.closing).await?)
     }
@@ -74,9 +74,7 @@ pub(super) struct Held {
 
 impl Reservations {
     fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.lock().expect("workspace lock poisoned")
     }
 
     /// Validates a thread's destination synchronously without filesystem I/O.

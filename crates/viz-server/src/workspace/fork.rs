@@ -67,20 +67,24 @@ impl Workspace {
         let request_id = args.request_id.clone();
         let precheck = self
             .db
-            .orm_snapshot(async move |tx| {
-                if let Some(found) = StoredFork::read(
-                    tx,
-                    request_id
-                        .as_ref()
-                        .map(viz_protocol::IdempotencyKey::as_str),
-                )
-                .await?
-                {
-                    return Ok(Err(found));
-                }
-                let record = StoredThread::require(tx, source_thread).await?;
-                let title = record.title.clone();
-                Ok(Ok((record.into_binding()?, title)))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    {
+                        if let Some(found) = StoredFork::read(
+                            tx,
+                            request_id
+                                .as_ref()
+                                .map(viz_protocol::IdempotencyKey::as_str),
+                        )
+                        .await?
+                        {
+                            return Ok(Err(found));
+                        }
+                        let record = StoredThread::require(tx, source_thread).await?;
+                        let title = record.title.clone();
+                        Ok(Ok((record.into_binding()?, title)))
+                    }
+                })
             })
             .await?;
         let (binding, title) = match precheck {
@@ -128,23 +132,27 @@ impl Workspace {
             let custom_title = args.title.clone();
             let precheck = self
                 .db
-                .orm_snapshot(async move |tx| {
-                    if let Some(found) = StoredFork::read(
-                        tx,
-                        request_id
-                            .as_ref()
-                            .map(viz_protocol::IdempotencyKey::as_str),
-                    )
-                    .await?
-                    {
-                        return Ok(Err(found));
-                    }
-                    let record = StoredThread::require(tx, source_thread).await?;
-                    let title = record
-                        .project
-                        .is_none()
-                        .then(|| custom_title.unwrap_or(record.title));
-                    Ok(Ok(title))
+                .orm_snapshot(move |tx| {
+                    Box::pin(async move {
+                        {
+                            if let Some(found) = StoredFork::read(
+                                tx,
+                                request_id
+                                    .as_ref()
+                                    .map(viz_protocol::IdempotencyKey::as_str),
+                            )
+                            .await?
+                            {
+                                return Ok(Err(found));
+                            }
+                            let record = StoredThread::require(tx, source_thread).await?;
+                            let title = record
+                                .project
+                                .is_none()
+                                .then(|| custom_title.unwrap_or(record.title));
+                            Ok(Ok(title))
+                        }
+                    })
                 })
                 .await?;
             match precheck {

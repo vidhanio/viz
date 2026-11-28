@@ -94,6 +94,7 @@ pub(crate) struct Workspace {
     checks: harnesses::Checks,
     mcp: Mcp,
     closing: CancellationToken,
+    runtime: tokio::runtime::Handle,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
 }
@@ -147,11 +148,8 @@ impl Workspace {
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
         let db = Database::open(dir.join("workspace.sqlite3")).await?;
         reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
-        let recovery_blobs = blobs.clone();
-        db.orm_write_tx(move |tx| {
-            Box::pin(async move { runs::recover(tx, &recovery_blobs).await })
-        })
-        .await?;
+        db.orm_write_tx(move |tx| Box::pin(async move { runs::recover(tx).await }))
+            .await?;
         Ok(Arc::new(Self {
             db,
             environment: config.environment.clone(),
@@ -171,6 +169,7 @@ impl Workspace {
             checks: harnesses::Checks::default(),
             mcp,
             closing: CancellationToken::new(),
+            runtime: tokio::runtime::Handle::current(),
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         }))
@@ -180,7 +179,7 @@ impl Workspace {
         self.release_worktrees().await?;
         let queued = self
             .db
-            .orm_read(async |db| runs::queued_threads(db).await)
+            .orm_read(move |db| Box::pin(async move { runs::queued_threads(db).await }))
             .await?;
         for thread in queued {
             self.kick(thread, false);
@@ -192,7 +191,7 @@ impl Workspace {
     pub(crate) async fn list_projects(&self) -> Result<Vec<crate::wire::Project>, Error> {
         let rows = self
             .db
-            .orm_read(async |db| store::project_rows(db).await)
+            .orm_read(move |db| Box::pin(async move { store::project_rows(db).await }))
             .await?;
         let mut projects: Vec<_> =
             futures_util::future::join_all(rows.into_iter().map(store::project_at)).await;
@@ -209,10 +208,14 @@ impl Workspace {
         let path = path.to_owned();
         let row = self
             .db
-            .orm_read(async move |db| {
-                store::StoredProject::require(db, &path)
-                    .await?
-                    .into_project_row()
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    {
+                        store::StoredProject::require(db, &path)
+                            .await?
+                            .into_project_row()
+                    }
+                })
             })
             .await?;
         Ok(store::project_at(row).await)
@@ -300,10 +303,14 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (mut state, worktree_path) = self
             .db
-            .orm_snapshot(async move |tx| {
-                let (mut state, worktree_path) = store::state_row(tx, thread).await?;
-                state.live = updates.latest(thread);
-                Ok((state, worktree_path))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    {
+                        let (mut state, worktree_path) = store::state_row(tx, thread).await?;
+                        state.live = updates.latest(thread);
+                        Ok((state, worktree_path))
+                    }
+                })
             })
             .await?;
         state.worktree = store::thread_worktree(worktree_path).await;
@@ -322,7 +329,9 @@ impl Workspace {
             _ => viz_protocol::limits::PAGE_WIRE_BYTES,
         };
         self.db
-            .orm_snapshot(async move |tx| store::entries(tx, thread, anchor, limit, budget).await)
+            .orm_snapshot(move |tx| {
+                Box::pin(async move { store::entries(tx, thread, anchor, limit, budget).await })
+            })
             .await
     }
 
@@ -359,19 +368,21 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (page, last, mut state, worktree_path, live_cursor) = self
             .db
-            .orm_snapshot(async move |tx| {
-                let page = store::entries(
-                    tx,
-                    thread,
-                    viz_protocol::EntryAnchor::Latest,
-                    limit,
-                    viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
-                ).await?;
-                let last = store::latest_entry_id(tx, thread).await?;
-                let (mut state, worktree_path) = store::state_row(tx, thread).await?;
-                let (revision, version, live) = updates.live_snapshot(thread);
-                state.live = live;
-                Ok((page, last, state, worktree_path, (revision, version)))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    let page = store::entries(
+                        tx,
+                        thread,
+                        viz_protocol::EntryAnchor::Latest,
+                        limit,
+                        viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
+                    ).await?;
+                    let last = store::latest_entry_id(tx, thread).await?;
+                    let (mut state, worktree_path) = store::state_row(tx, thread).await?;
+                    let (revision, version, live) = updates.live_snapshot(thread);
+                    state.live = live;
+                    Ok((page, last, state, worktree_path, (revision, version)))
+                })
             })
             .await?;
         state.worktree = store::thread_worktree(worktree_path).await;
@@ -389,15 +400,17 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (entries, state) = self
             .db
-            .orm_snapshot(async move |tx| {
-                let (entries, has_more) = store::entries_after(tx, thread, after, limit).await?;
-                if has_more {
-                    return Ok((entries, None));
-                }
-                let (mut state, worktree_path) = store::state_row(tx, thread).await?;
-                let (revision, version, live) = updates.live_snapshot(thread);
-                state.live = live;
-                Ok((entries, Some((state, worktree_path, (revision, version)))))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    let (entries, has_more) = store::entries_after(tx, thread, after, limit).await?;
+                    if has_more {
+                        return Ok((entries, None));
+                    }
+                    let (mut state, worktree_path) = store::state_row(tx, thread).await?;
+                    let (revision, version, live) = updates.live_snapshot(thread);
+                    state.live = live;
+                    Ok((entries, Some((state, worktree_path, (revision, version)))))
+                })
             })
             .await?;
         let state = match state {
@@ -424,7 +437,7 @@ impl Workspace {
         loop {
             let run = self
                 .db
-                .orm_read(async move |db| runs::read_run(db, thread, id).await)
+                .orm_read(move |db| Box::pin(async move { runs::read_run(db, thread, id).await }))
                 .await?;
             let Some(run) = run else {
                 return Ok(WaitResult {
@@ -467,7 +480,9 @@ impl Workspace {
     ) -> Result<viz_protocol::BlobInfo, Error> {
         let id = id.to_owned();
         self.db
-            .orm_read(async move |db| attachments::stat(db, thread, &id).await)
+            .orm_snapshot(move |tx| {
+                Box::pin(async move { attachments::stat(tx, thread, &id).await })
+            })
             .await
     }
 
@@ -632,12 +647,18 @@ impl Workspace {
         let root_dir = match root {
             viz_protocol::FileRoot::Thread { thread } => {
                 self.db
-                    .orm_read(async move |db| store::thread_cwd(db, thread).await)
+                    .orm_read(move |db| {
+                        Box::pin(async move { store::thread_cwd(db, thread).await })
+                    })
                     .await?
             }
             viz_protocol::FileRoot::Project { project } => {
                 self.db
-                    .read(move |conn| store::require_project(conn, &project))
+                    .orm_read(move |db| {
+                        Box::pin(async move {
+                            Ok(store::StoredProject::require(db, &project).await?.path)
+                        })
+                    })
                     .await?
             }
         };
@@ -728,10 +749,17 @@ impl Workspace {
         let (result, woken) = self
             .db
             .orm_write(async move |mut db| {
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                let woken = ws.append_wake(&mut tx, &wake).await?;
-                let result = then(&mut tx, woken).await?;
-                tx.commit().await?;
+                let entry = NewEntry::TaskResult {
+                    task: wake.task,
+                    text: wake.text.clone(),
+                };
+                let prepared = store::PreparedEntry::stage(&ws.blobs, &entry).await?;
+                let (result, woken) = sql::orm_immediate_tx(&mut db, async |tx| {
+                    let woken = ws.append_wake(tx, &wake, &entry, &prepared).await?;
+                    let result = then(tx, woken).await?;
+                    Ok((result, woken))
+                })
+                .await?;
                 if matches!(woken, Woken::Run(_)) {
                     ws.kick(wake.thread, false);
                 }
@@ -748,6 +776,8 @@ impl Workspace {
         &self,
         db: &mut dyn toasty::Executor,
         wake: &NewWake,
+        entry: &NewEntry,
+        prepared: &store::PreparedEntry,
     ) -> Result<Woken, Error> {
         use crate::tasks::store::StoredWake;
 
@@ -788,11 +818,7 @@ impl Workspace {
             Wake::MissingThread => return Ok(Woken::Deleted),
             Wake::Append(mode) => mode,
         };
-        let result = NewEntry::TaskResult {
-            task: *task,
-            text: text.clone(),
-        };
-        let entry = store::append_entry(db, &self.blobs, *thread, &result).await?;
+        let entry = store::append_entry(db, *thread, entry, prepared).await?;
         let run = if mode == WakeMode::Prompt {
             let prompt = viz_protocol::Prompt::new(text);
             let run = NewRun {

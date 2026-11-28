@@ -71,39 +71,68 @@ impl From<&NewEntry> for StoredEntryKind {
     }
 }
 
-pub(in crate::workspace) async fn append_entry(
-    db: &mut dyn Executor,
-    blobs: &super::super::blobs::BlobStore,
-    thread: ThreadId,
-    data: &NewEntry,
-) -> Result<EntryId, Error> {
-    let full = serde_json::to_vec(data)?;
-    let (text, blob, size) = if full.len() <= limits::ENTRY_WIRE_BUDGET {
-        (String::from_utf8(full).map_err(Error::corrupt)?, None, None)
-    } else {
+/// Holds the blob lease until the transaction that publishes its reference
+/// returns.
+pub(in crate::workspace) struct PreparedEntry {
+    data: String,
+    blob: Option<(String, u64, super::super::reconcile::BlobPermit)>,
+}
+
+impl PreparedEntry {
+    pub(in crate::workspace) fn inline(data: &NewEntry) -> Result<Self, Error> {
+        Ok(Self {
+            data: serde_json::to_string(data)?,
+            blob: None,
+        })
+    }
+
+    pub(in crate::workspace) async fn stage(
+        blobs: &super::super::blobs::BlobStore,
+        data: &NewEntry,
+    ) -> Result<Self, Error> {
+        let full = serde_json::to_string(data)?;
+        if full.len() <= limits::ENTRY_WIRE_BUDGET {
+            return Ok(Self {
+                data: full,
+                blob: None,
+            });
+        }
         let mut projected = data.clone();
         entry_payload::project(&mut projected);
-        let (blob, size, permit) = blobs.put(full).await?;
+        Ok(Self {
+            data: serde_json::to_string(&projected)?,
+            blob: Some(blobs.put(full.into_bytes()).await?),
+        })
+    }
+}
+
+pub(in crate::workspace) async fn append_entry(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    data: &NewEntry,
+    prepared: &PreparedEntry,
+) -> Result<EntryId, Error> {
+    let (blob, size) = if let Some((blob, size, _lease)) = &prepared.blob {
         super::super::attachments::record_blob(
             db,
             blob.clone(),
-            size,
+            *size,
             "application/json".to_owned(),
             super::now(),
         )
         .await?;
-        drop(permit);
         (
-            serde_json::to_string(&projected)?,
-            Some(blob),
-            Some(i64::try_from(size).map_err(Error::corrupt)?),
+            Some(blob.clone()),
+            Some(i64::try_from(*size).map_err(Error::corrupt)?),
         )
+    } else {
+        (None, None)
     };
     let id = EntryId::new();
     let entry = StoredEntry::create()
         .id(id.as_uuid().as_bytes().to_vec())
         .thread(thread.as_uuid().as_bytes().to_vec())
-        .data(text)
+        .data(prepared.data.as_str())
         .rev(0)
         .kind(StoredEntryKind::from(data))
         .payload_blob(blob)
@@ -360,7 +389,7 @@ pub(in crate::workspace) async fn read_entry_raw(
     let _files = workspace.leases.read_blob_files().await;
     let stored = workspace
         .db
-        .orm_read(async move |db| entry_payload(db, thread, entry).await)
+        .orm_read(move |db| Box::pin(async move { entry_payload(db, thread, entry).await }))
         .await?;
     let data = match (stored.blob, stored.size) {
         (Some(blob), Some(size)) => {

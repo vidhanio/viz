@@ -5,16 +5,16 @@ use viz_protocol::{ConfigOption, OptionKind, OptionValue};
 /// The model and thinking labels come from the selected choices in the latest
 /// snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Labels<'a> {
-    pub model: Option<&'a str>,
-    pub thinking: Option<&'a str>,
+pub(crate) struct Labels<'a> {
+    pub(crate) model: Option<&'a str>,
+    pub(crate) thinking: Option<&'a str>,
 }
 
 impl<'a> Labels<'a> {
     /// A selected value without a known choice retains its identifier as the
     /// label.
     #[must_use]
-    pub fn from_options(options: &'a [ConfigOption]) -> Self {
+    pub(crate) fn from_options(options: &'a [ConfigOption]) -> Self {
         Self {
             model: option_label(options, "model"),
             thinking: option_label(options, "thought_level"),
@@ -25,7 +25,7 @@ impl<'a> Labels<'a> {
 /// Whether `options` has `id` and `value` suits it: one of its choices, or
 /// any boolean for a boolean option.
 #[must_use]
-pub fn offers(options: &[ConfigOption], id: &str, value: &OptionValue) -> bool {
+pub(crate) fn offers(options: &[ConfigOption], id: &str, value: &OptionValue) -> bool {
     options.iter().any(|option| {
         option.id == id
             && match (option.kind, value) {

@@ -11,7 +11,6 @@ mod transcript;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) use entry_payload::migrate_prompt_links;
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) use self::{
@@ -32,8 +31,8 @@ pub(super) use self::{
         thread_rows, thread_title, updated,
     },
     transcript::{
-        SearchEntry, StoredEntry, append, append_entry, entries, entries_after, latest_entry_id,
-        publish, read_entry_raw, search,
+        PreparedEntry, SearchEntry, StoredEntry, append, append_entry, entries, entries_after,
+        latest_entry_id, publish, read_entry_raw, search,
     },
 };
 use crate::error::Error;

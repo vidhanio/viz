@@ -68,7 +68,9 @@ impl Workspace {
             ..
         } = self
             .db
-            .orm_read(async move |db| StoredThread::require(db, thread).await?.into_binding())
+            .orm_read(move |db| {
+                Box::pin(async move { StoredThread::require(db, thread).await?.into_binding() })
+            })
             .await?;
         if slot.current.as_ref().is_some_and(Session::is_alive) {
             return Ok(Bound {
@@ -168,11 +170,15 @@ impl Workspace {
         if let Some(project) = project {
             let prefs = self
                 .db
-                .orm_read(async move |db| {
-                    Ok(store::StoredProject::require(db, &project)
-                        .await?
-                        .settings
-                        .0)
+                .orm_read(move |db| {
+                    Box::pin(async move {
+                        {
+                            Ok(store::StoredProject::require(db, &project)
+                                .await?
+                                .settings
+                                .0)
+                        }
+                    })
                 })
                 .await?;
             setup.additional_directories = prefs
@@ -194,11 +200,8 @@ impl Workspace {
     ) -> Result<Desired, Error> {
         let (chosen, project) = self
             .db
-            .orm_read(async move |db| {
-                let mut tx = db.transaction().await?;
-                let chosen = store::read_chosen_access(&mut tx, thread).await?;
-                tx.commit().await?;
-                Ok(chosen)
+            .orm_snapshot(move |tx| {
+                Box::pin(async move { store::read_chosen_access(tx, thread).await })
             })
             .await?;
         let required = chosen.is_some();

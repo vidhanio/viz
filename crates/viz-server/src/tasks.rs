@@ -66,7 +66,7 @@ impl Drop for Awaited {
         self.tasks
             .awaited
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .remove(&self.id);
     }
 }
@@ -145,7 +145,7 @@ impl Tasks {
         let stored = self
             .workspace
             .db
-            .orm_read(async move |db| store::list_tasks(db, parent).await)
+            .orm_read(move |db| Box::pin(async move { store::list_tasks(db, parent).await }))
             .await?;
         Ok(stored.into_iter().map(|task| self.task(task)).collect())
     }
@@ -170,7 +170,9 @@ impl Tasks {
             && let Some(id) = self
                 .workspace
                 .db
-                .orm_read(async move |db| find_request(db, parent, request_id.as_str()).await)
+                .orm_read(move |db| {
+                    Box::pin(async move { find_request(db, parent, request_id.as_str()).await })
+                })
                 .await?
         {
             return self.admitted(&id, parent).await;
@@ -186,55 +188,57 @@ impl Tasks {
             .workspace
             .db
             .orm_write(async move |mut db| {
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                let prior = if let Some(request_id) = input
-                    .request_id
-                    .as_ref()
-                    .map(viz_protocol::IdempotencyKey::as_str)
-                {
-                    find_request(&mut tx, parent, request_id).await?
-                } else {
-                    None
-                };
-                if let Some(id) = prior {
-                    return Ok((id, None, false));
-                }
-                let active = active_run_from(&mut tx, parent).await?;
-                let stopping = match active {
-                    Some(run) => is_stopping(&mut tx, parent, run).await?,
-                    None => false,
-                };
-                let parent_run = decisions::open(Delegator { active, stopping }, turn)?;
-                let id = TaskId::new();
-                let payload = serde_json::to_string(&ReceiveTask {
-                    task: id,
-                    origin_environment: local_env,
-                    parent,
-                    thread: input.thread,
-                    target: input.placement,
-                    title: input.title,
-                    text: input.text,
-                    attachments,
-                })?;
-                store::insert(
-                    &mut tx,
-                    New {
-                        id: &id,
+                let (id, created) = sql::orm_immediate_tx(&mut db, async |tx| {
+                    let prior = if let Some(request_id) = input
+                        .request_id
+                        .as_ref()
+                        .map(viz_protocol::IdempotencyKey::as_str)
+                    {
+                        find_request(tx, parent, request_id).await?
+                    } else {
+                        None
+                    };
+                    if let Some(id) = prior {
+                        return Ok((id, false));
+                    }
+                    let active = active_run_from(tx, parent).await?;
+                    let stopping = match active {
+                        Some(run) => is_stopping(tx, parent, run).await?,
+                        None => false,
+                    };
+                    let parent_run = decisions::open(Delegator { active, stopping }, turn)?;
+                    let id = TaskId::new();
+                    let payload = serde_json::to_string(&ReceiveTask {
+                        task: id,
+                        origin_environment: local_env,
                         parent,
-                        parent_run,
-                        environment: &environment,
-                        title: &title,
-                        payload: &payload,
-                        request_id: input
-                            .request_id
-                            .as_ref()
-                            .map(viz_protocol::IdempotencyKey::as_str),
-                    },
-                )
+                        thread: input.thread,
+                        target: input.placement,
+                        title: input.title,
+                        text: input.text,
+                        attachments,
+                    })?;
+                    store::insert(
+                        tx,
+                        New {
+                            id: &id,
+                            parent,
+                            parent_run,
+                            environment: &environment,
+                            title: &title,
+                            payload: &payload,
+                            request_id: input
+                                .request_id
+                                .as_ref()
+                                .map(viz_protocol::IdempotencyKey::as_str),
+                        },
+                    )
+                    .await?;
+                    Ok((id, true))
+                })
                 .await?;
-                tx.commit().await?;
-                let awaited = turn.map(|_| hold_admission(&tasks, &id));
-                Ok((id, awaited, true))
+                let awaited = (created && turn.is_some()).then(|| hold_admission(&tasks, &id));
+                Ok((id, awaited, created))
             })
             .await?;
         if created {
@@ -252,7 +256,7 @@ impl Tasks {
     fn held(&self, id: &TaskId) -> bool {
         self.awaited
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .contains(id)
     }
 
@@ -341,7 +345,9 @@ impl Tasks {
         let current = self
             .workspace
             .db
-            .orm_read(async move |db| store::read_task(db, task_owned, parent).await)
+            .orm_read(move |db| {
+                Box::pin(async move { store::read_task(db, task_owned, parent).await })
+            })
             .await?;
         if is_settled(current.state.status) {
             return Ok(self.task(current));
@@ -392,7 +398,7 @@ impl Tasks {
         let stored = self
             .workspace
             .db
-            .orm_read(async move |db| store::read_task(db, id, parent).await)
+            .orm_read(move |db| Box::pin(async move { store::read_task(db, id, parent).await }))
             .await?;
         Ok(self.task(stored))
     }
@@ -402,10 +408,14 @@ impl Tasks {
         let stored = self
             .workspace
             .db
-            .orm_read(async move |db| match store::read_task(db, id, None).await {
-                Ok(task) => Ok(Some(task)),
-                Err(Error::NoTask(_)) => Ok(None),
-                Err(error) => Err(error),
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    match store::read_task(db, id, None).await {
+                        Ok(task) => Ok(Some(task)),
+                        Err(Error::NoTask(_)) => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                })
             })
             .await?;
         Ok(stored
@@ -450,7 +460,7 @@ fn hold_admission(tasks: &Arc<Tasks>, id: &TaskId) -> Awaited {
     tasks
         .awaited
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .expect("workspace lock poisoned")
         .insert(*id);
     Awaited {
         tasks: Arc::clone(tasks),

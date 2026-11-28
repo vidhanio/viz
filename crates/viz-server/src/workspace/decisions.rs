@@ -1,14 +1,14 @@
 //! Pure decisions for the viz workspace. The shell supplies persisted state and
 //! interprets the returned changes and effects, with no I/O in these modules.
 
-pub mod fork;
-pub mod handoff;
-pub mod lifecycle;
-pub mod options;
-pub mod placement;
-pub mod projects;
-pub mod requests;
-pub mod runs;
-pub mod tasks;
-pub mod threads;
-pub mod titles;
+pub(crate) mod fork;
+pub(crate) mod handoff;
+pub(crate) mod lifecycle;
+pub(crate) mod options;
+pub(crate) mod placement;
+pub(crate) mod projects;
+pub(crate) mod requests;
+pub(crate) mod runs;
+pub(crate) mod tasks;
+pub(crate) mod threads;
+pub(crate) mod titles;

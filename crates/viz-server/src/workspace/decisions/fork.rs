@@ -5,28 +5,28 @@ use viz_protocol::{EntryId, ForkPoint, RunId};
 
 /// A run's place in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Turn {
-    pub run: RunId,
+pub(crate) struct Turn {
+    pub(crate) run: RunId,
     /// Its prompt, or what stands in for one.
-    pub start: EntryId,
+    pub(crate) start: EntryId,
     /// The thread's entry just before `start`, if any.
-    pub previous: Option<EntryId>,
+    pub(crate) previous: Option<EntryId>,
     /// `None` while it runs.
-    pub end: Option<EntryId>,
+    pub(crate) end: Option<EntryId>,
 }
 
 /// The history a fork shares with its source.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cut {
+pub(crate) struct Cut {
     /// The last shared entry; `None` shares nothing.
-    pub through: Option<EntryId>,
-    pub runs: Vec<RunId>,
+    pub(crate) through: Option<EntryId>,
+    pub(crate) runs: Vec<RunId>,
     /// Everything there is.
-    pub head: bool,
+    pub(crate) head: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Rejection {
+pub(crate) enum Rejection {
     #[error("wait for the run to end before forking from it")]
     Unfinished,
     #[error("entry {0} is not a prompt of the thread")]
@@ -44,7 +44,7 @@ pub enum Rejection {
 ///
 /// # Errors
 /// The point must be in the thread, and not in a run still under way.
-pub fn cut(
+pub(crate) fn cut(
     turns: &[Turn],
     last: Option<EntryId>,
     point: ForkPoint,
@@ -87,7 +87,7 @@ pub fn cut(
 
 /// How the fork's first prompt gets its context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transfer {
+pub(crate) enum Transfer {
     /// The harness forks its own session.
     Native,
     /// The prompt carries the shared turns.
@@ -99,7 +99,7 @@ pub enum Transfer {
 /// Choose the transfer. A harness forks a session as it is now, so only the
 /// head of a saved session in the same directory can be forked natively.
 #[must_use]
-pub const fn transfer(cut: &Cut, native: bool) -> Transfer {
+pub(crate) const fn transfer(cut: &Cut, native: bool) -> Transfer {
     if cut.runs.is_empty() {
         Transfer::Nothing
     } else if native && cut.head {

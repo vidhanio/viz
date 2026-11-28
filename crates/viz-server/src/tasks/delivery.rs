@@ -29,7 +29,7 @@ impl Tasks {
         let task = self
             .workspace
             .db
-            .orm_read(async move |db| store::read_task(db, task_id, None).await)
+            .orm_read(move |db| Box::pin(async move { store::read_task(db, task_id, None).await }))
             .await?;
         let Step::Deliver(mode) = decisions::next(&task.state) else {
             return Ok(());
@@ -86,8 +86,10 @@ impl Tasks {
         let Some((thread, text)) = self
             .workspace
             .db
-            .orm_read(async move |db| {
-                store::StoredFollowUp::message(db, &env_owned, task_owned, run).await
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    store::StoredFollowUp::message(db, &env_owned, task_owned, run).await
+                })
             })
             .await?
         else {
@@ -129,20 +131,24 @@ impl Tasks {
         let (task, stopped) = self
             .workspace
             .db
-            .orm_snapshot(async move |tx| {
-                let task = match store::read_task(tx, task_id, None).await {
-                    Ok(task) if task.environment == source => Some(task),
-                    Ok(_) | Err(Error::NoTask(_)) => None,
-                    Err(error) => return Err(error),
-                };
-                let stopped = match &task {
-                    Some(task) => match task.parent_run {
-                        Some(run) => is_stopping(tx, task.parent, run).await?,
-                        None => false,
-                    },
-                    None => false,
-                };
-                Ok((task, stopped))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    {
+                        let task = match store::read_task(tx, task_id, None).await {
+                            Ok(task) if task.environment == source => Some(task),
+                            Ok(_) | Err(Error::NoTask(_)) => None,
+                            Err(error) => return Err(error),
+                        };
+                        let stopped = match &task {
+                            Some(task) => match task.parent_run {
+                                Some(run) => is_stopping(tx, task.parent, run).await?,
+                                None => false,
+                            },
+                            None => false,
+                        };
+                        Ok((task, stopped))
+                    }
+                })
             })
             .await?;
         let decision = decisions::follow_up(
@@ -182,6 +188,23 @@ impl Tasks {
             cancel,
         } = request;
         let _delivery = self.delivery.lock().await;
+        let current = self
+            .workspace
+            .db
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    {
+                        let (family, _) = snapshot(tx, thread, run).await?;
+                        let stopped = is_stopping(tx, thread, run).await?;
+                        let needs_stop = family.should_record_stop(cancel, stopped);
+                        Ok((family.progress(thread, run, stopped), needs_stop))
+                    }
+                })
+            })
+            .await?;
+        if !current.1 {
+            return Ok(ProgressResult { run: current.0 });
+        }
         let (run_progress, recorded_stop) = self
             .workspace
             .db

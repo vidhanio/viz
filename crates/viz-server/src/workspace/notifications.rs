@@ -72,11 +72,7 @@ pub(crate) struct WatchLease {
 
 impl Drop for WatchLease {
     fn drop(&mut self) {
-        let mut views = self
-            .updates
-            .views
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut views = self.updates.views.lock().expect("workspace lock poisoned");
         if let std::collections::hash_map::Entry::Occupied(mut entry) =
             views.watches.entry(self.thread)
         {
@@ -119,10 +115,7 @@ impl Updates {
     /// trimmed [`LiveDelta`] once for all watchers without cloning raw turns.
     pub(super) fn live(&self, thread: ThreadId, live: Option<LiveTurn>) -> Option<Arc<LiveUpdate>> {
         let preview = live.map(store::live_preview);
-        let mut views = self
-            .views
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut views = self.views.lock().expect("workspace lock poisoned");
         let prior = views.preview_live.get(&thread);
         let base = prior.map_or(0, |(version, _)| *version);
         let prior = prior.map(|(_, live)| live);
@@ -164,10 +157,7 @@ impl Updates {
     }
 
     pub(super) fn remove(&self, thread: ThreadId) {
-        let mut views = self
-            .views
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut views = self.views.lock().expect("workspace lock poisoned");
         views.preview_live.remove(&thread);
         views.watches.remove(&thread);
     }
@@ -176,7 +166,7 @@ impl Updates {
         *self
             .views
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .watches
             .entry(thread)
             .or_default() += 1;
@@ -189,7 +179,7 @@ impl Updates {
     pub(super) fn is_watched(&self, thread: ThreadId) -> bool {
         self.views
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .watches
             .contains_key(&thread)
     }
@@ -218,11 +208,7 @@ impl Workspace {
     /// mutation was published in between. A commit whose notification is
     /// still pending arrives as a subsequent idempotent entity delta.
     pub(crate) fn revision(&self) -> u64 {
-        *self
-            .updates
-            .rev
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.updates.rev.lock().expect("workspace lock poisoned")
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Change> {
@@ -230,11 +216,7 @@ impl Workspace {
     }
 
     pub(crate) fn emit_entity(&self, change: EntityChange) {
-        let mut rev = self
-            .updates
-            .rev
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rev = self.updates.rev.lock().expect("workspace lock poisoned");
         let base_rev = *rev;
         *rev += 1;
         let _ = MUTATION_REVISION.try_with(|revision| revision.set(Some(*rev)));

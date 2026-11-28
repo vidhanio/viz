@@ -6,7 +6,7 @@ use viz_protocol::{
 };
 
 #[derive(Debug, thiserror::Error)]
-pub enum Rejection {
+pub(crate) enum Rejection {
     #[error("project name must not be empty")]
     EmptyName,
     #[error("invalid project icon")]
@@ -22,7 +22,7 @@ pub enum Rejection {
 ///
 /// # Errors
 /// Returns the invalid setting.
-pub fn edit(
+pub(crate) fn edit(
     mut settings: ProjectSettings,
     patch: ProjectSettingsPatch,
 ) -> Result<ProjectSettings, Rejection> {
@@ -75,7 +75,7 @@ pub fn edit(
 }
 
 /// Apply project defaults to fields the caller omitted.
-pub fn launch_defaults(args: &mut LaunchThread, settings: ProjectSettings) {
+pub(crate) fn launch_defaults(args: &mut LaunchThread, settings: ProjectSettings) {
     if args.placement.harness.is_none() {
         args.placement.harness = settings.default_harness;
     }

@@ -18,7 +18,7 @@ use viz_protocol::{
 const MODE: &str = "mode";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum Rejection {
+pub(crate) enum Rejection {
     #[error("the request was already answered or withdrawn")]
     Settled,
     #[error("the answer does not fit the request: {0}")]
@@ -31,7 +31,7 @@ pub enum Rejection {
 
 /// What happens to a request when it arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Admission {
+pub(crate) enum Admission {
     /// Answer at once without recording anything.
     Answer(RequestAnswer),
     /// Record the request and wait for an answer.
@@ -41,7 +41,7 @@ pub enum Admission {
 /// The modes a thread can choose from: the harness's own, then viz's full
 /// access unless the harness has a full-access mode of its own.
 #[must_use]
-pub fn access_modes(options: &[ConfigOption]) -> Vec<AccessMode> {
+pub(crate) fn access_modes(options: &[ConfigOption]) -> Vec<AccessMode> {
     let mut modes: Vec<AccessMode> = options
         .iter()
         .filter(|option| {
@@ -95,7 +95,7 @@ fn kind_of(value: &str) -> AccessKind {
 /// access. A chosen harness mode follows the harness when the harness changes
 /// mode itself, as when it leaves plan mode.
 #[must_use]
-pub fn access(
+pub(crate) fn access(
     options: &[ConfigOption],
     thread: Option<&AccessMode>,
     project: Option<&AccessMode>,
@@ -137,7 +137,7 @@ pub fn access(
 ///
 /// # Errors
 /// [`Rejection::UnknownAccess`] when the thread's harness does not offer it.
-pub fn choose(options: &[ConfigOption], mode: &AccessMode) -> Result<AccessMode, Rejection> {
+pub(crate) fn choose(options: &[ConfigOption], mode: &AccessMode) -> Result<AccessMode, Rejection> {
     access_modes(options)
         .into_iter()
         .find(|offered| offered.kind == mode.kind && offered.native == mode.native)
@@ -147,7 +147,7 @@ pub fn choose(options: &[ConfigOption], mode: &AccessMode) -> Result<AccessMode,
 /// Full access answers permission requests at once, preferring to allow once.
 /// Everything else waits for an answer.
 #[must_use]
-pub fn admit(access: AccessKind, body: &RequestBody) -> Admission {
+pub(crate) fn admit(access: AccessKind, body: &RequestBody) -> Admission {
     match (access, body) {
         (AccessKind::Full, RequestBody::Permission { options, .. }) => [
             PermissionKind::AllowOnce,
@@ -168,7 +168,7 @@ pub fn admit(access: AccessKind, body: &RequestBody) -> Admission {
 
 /// How a pending request stops waiting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
+pub(crate) enum Command {
     Answer {
         by: AnsweredBy,
         answer: RequestAnswer,
@@ -178,8 +178,8 @@ pub enum Command {
 
 /// Who asked: the request's thread and the thread that delegated it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Asker {
-    pub parent: Option<ThreadId>,
+pub(crate) struct Asker {
+    pub(crate) parent: Option<ThreadId>,
 }
 
 /// The request's next state.
@@ -187,7 +187,7 @@ pub struct Asker {
 /// # Errors
 /// When the request no longer waits, the answerer may not answer it, or the
 /// answer does not fit the request.
-pub fn decide(
+pub(crate) fn decide(
     state: &RequestState,
     body: &RequestBody,
     asker: Asker,
@@ -254,7 +254,7 @@ pub fn decide(
 /// Why a run's remaining requests stop waiting when it settles. A run is
 /// interrupted only when the server stops.
 #[must_use]
-pub const fn on_settle(status: RunStatus) -> Withdrawal {
+pub(crate) const fn on_settle(status: RunStatus) -> Withdrawal {
     match status {
         RunStatus::Cancelled => Withdrawal::Cancelled,
         RunStatus::Interrupted => Withdrawal::Restarted,

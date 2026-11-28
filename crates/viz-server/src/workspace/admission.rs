@@ -87,16 +87,22 @@ impl Workspace {
         let local_env = self.environment.clone();
         let precheck = self
             .db
-            .orm_snapshot(async move |tx| {
-                if let Some(found) = StoredTaskReceipt::read(tx, &origin_env, task_id).await? {
-                    return Ok(Err(found));
-                }
-                let binding = if origin_env == local_env {
-                    Some(StoredThread::require(tx, parent_id).await?.into_binding()?)
-                } else {
-                    None
-                };
-                Ok(Ok(binding))
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    {
+                        if let Some(found) =
+                            StoredTaskReceipt::read(tx, &origin_env, task_id).await?
+                        {
+                            return Ok(Err(found));
+                        }
+                        let binding = if origin_env == local_env {
+                            Some(StoredThread::require(tx, parent_id).await?.into_binding()?)
+                        } else {
+                            None
+                        };
+                        Ok(Ok(binding))
+                    }
+                })
             })
             .await?;
         let parent_binding = match precheck {
@@ -110,7 +116,9 @@ impl Workspace {
         )?;
         let project_for_read = project.to_owned();
         self.db
-            .orm_read(async move |db| store::StoredProject::require(db, &project_for_read).await)
+            .orm_read(move |db| {
+                Box::pin(async move { store::StoredProject::require(db, &project_for_read).await })
+            })
             .await?;
         let (project, source) = (project.to_owned(), source.to_owned());
         let workspace = Arc::clone(self);
@@ -146,16 +154,22 @@ impl Workspace {
             let local_env = self.environment.clone();
             let precheck = self
                 .db
-                .orm_snapshot(async move |tx| {
-                    if let Some(found) = StoredTaskReceipt::read(tx, &origin_env, task_id).await? {
-                        return Ok(Err(found));
-                    }
-                    let binding = if origin_env == local_env {
-                        Some(StoredThread::require(tx, parent_id).await?.into_binding()?)
-                    } else {
-                        None
-                    };
-                    Ok(Ok(binding))
+                .orm_snapshot(move |tx| {
+                    Box::pin(async move {
+                        {
+                            if let Some(found) =
+                                StoredTaskReceipt::read(tx, &origin_env, task_id).await?
+                            {
+                                return Ok(Err(found));
+                            }
+                            let binding = if origin_env == local_env {
+                                Some(StoredThread::require(tx, parent_id).await?.into_binding()?)
+                            } else {
+                                None
+                            };
+                            Ok(Ok(binding))
+                        }
+                    })
                 })
                 .await?;
             match precheck {
@@ -206,51 +220,54 @@ impl Workspace {
         let (received, created) = self
             .db
             .orm_write(async move |mut db| {
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                let key = args.task.as_uuid().as_bytes().to_vec();
-                let found =
-                    StoredTaskReceipt::read(&mut tx, &args.origin_environment, args.task).await?;
-                let retracted = found.is_none()
-                    && StoredTaskRetraction::filter_by_environment_and_task(
-                        &args.origin_environment,
-                        &key,
-                    )
-                    .count()
-                    .exec(&mut tx)
-                    .await?
-                        != 0;
-                match tasks::admit(found, retracted)? {
-                    Admission::Replay(found) => return Ok((found, false)),
-                    Admission::Create => {}
+                let (received, created) = sql::orm_immediate_tx(&mut db, async |tx| {
+                    let key = args.task.as_uuid().as_bytes().to_vec();
+                    let found =
+                        StoredTaskReceipt::read(tx, &args.origin_environment, args.task).await?;
+                    let retracted = found.is_none()
+                        && StoredTaskRetraction::filter_by_environment_and_task(
+                            &args.origin_environment,
+                            &key,
+                        )
+                        .count()
+                        .exec(tx)
+                        .await?
+                            != 0;
+                    match tasks::admit(found, retracted)? {
+                        Admission::Replay(found) => return Ok((found, false)),
+                        Admission::Create => {}
+                    }
+                    if args.text.is_empty() {
+                        return Err(Rejection::EmptyText.into());
+                    }
+                    let thread = ws
+                        .task_thread(
+                            tx,
+                            &args,
+                            placement_checkout.as_ref(),
+                            parent.as_ref(),
+                            scratch_cwd.as_deref(),
+                        )
+                        .await?;
+                    let mut prompt = viz_protocol::Prompt::new(&args.text);
+                    for attachment in attachments::link_peer(tx, thread, &args.attachments).await? {
+                        prompt.append_attachment(attachment);
+                    }
+                    let run = runs::enqueue(tx, thread, NewRun::new(&prompt)).await?;
+                    StoredTaskReceipt::create()
+                        .environment(args.origin_environment)
+                        .task(key)
+                        .thread(thread.as_uuid().as_bytes().to_vec())
+                        .run(run.as_uuid().as_bytes().to_vec())
+                        .exec(tx)
+                        .await?;
+                    Ok((Received { thread, run }, true))
+                })
+                .await?;
+                if created {
+                    ws.kick(received.thread, false);
                 }
-                if args.text.is_empty() {
-                    return Err(Rejection::EmptyText.into());
-                }
-                let thread = ws
-                    .task_thread(
-                        &mut tx,
-                        &args,
-                        placement_checkout.as_ref(),
-                        parent.as_ref(),
-                        scratch_cwd.as_deref(),
-                    )
-                    .await?;
-                let mut prompt = viz_protocol::Prompt::new(&args.text);
-                for attachment in attachments::link_peer(&mut tx, thread, &args.attachments).await?
-                {
-                    prompt.append_attachment(attachment);
-                }
-                let run = runs::enqueue(&mut tx, thread, NewRun::new(&prompt)).await?;
-                StoredTaskReceipt::create()
-                    .environment(args.origin_environment)
-                    .task(key)
-                    .thread(thread.as_uuid().as_bytes().to_vec())
-                    .run(run.as_uuid().as_bytes().to_vec())
-                    .exec(&mut tx)
-                    .await?;
-                tx.commit().await?;
-                ws.kick(thread, false);
-                Ok((Received { thread, run }, true))
+                Ok((received, created))
             })
             .await?;
         if created {
@@ -354,21 +371,13 @@ impl Workspace {
                         return Ok(Some(found));
                     }
                     let key = args.task.as_uuid().as_bytes().to_vec();
-                    if StoredTaskRetraction::filter_by_environment_and_task(
-                        &args.origin_environment,
-                        &key,
+                    StoredTaskRetraction::upsert_by_environment_and_task(
+                        args.origin_environment,
+                        key,
                     )
-                    .count()
+                    .or_ignore()
                     .exec(tx)
-                    .await?
-                        == 0
-                    {
-                        StoredTaskRetraction::create()
-                            .environment(args.origin_environment)
-                            .task(key)
-                            .exec(tx)
-                            .await?;
-                    }
+                    .await?;
                     Ok(None)
                 })
             })

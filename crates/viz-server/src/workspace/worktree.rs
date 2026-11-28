@@ -21,15 +21,11 @@ pub(super) async fn head(path: &Path) -> Option<Option<String>> {
         .ok()?
 }
 
-pub(super) async fn repository(path: &str) -> Option<placement::Repository> {
+pub(super) async fn repository(path: &str) -> Option<PathBuf> {
     let repo = Repository::discover(Path::new(path), &CancellationToken::new())
         .await
         .ok()?;
-    Some(placement::Repository(
-        store::path_text(&repo.identity().common_dir)
-            .ok()?
-            .to_owned(),
-    ))
+    Some(repo.identity().common_dir.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -23,7 +23,7 @@ use super::{
     Workspace, runs,
     runtime::turn_end,
     sessions::{self, SessionSlot},
-    sql::{self, exec},
+    sql::exec,
     store,
     worktree::Placement,
 };
@@ -40,19 +40,14 @@ impl Workers {
     pub(super) fn get(&self, thread: ThreadId) -> Option<Arc<Driver>> {
         self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .get(&thread)
             .cloned()
     }
 
     /// Asks every worker to look at its queue again.
     pub(super) fn wake_all(&self) {
-        for driver in self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-        {
+        for driver in self.0.lock().expect("workspace lock poisoned").values() {
             driver.wake(false);
         }
     }
@@ -60,7 +55,7 @@ impl Workers {
     pub(super) fn remove(&self, thread: ThreadId) -> Option<Arc<Driver>> {
         self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .remove(&thread)
     }
 }
@@ -274,11 +269,7 @@ impl Workspace {
     /// The caller holds the workspace write lease while resolving a thread so
     /// deletion cannot race insertion of its driver.
     pub(super) fn driver(self: &Arc<Self>, thread: ThreadId) -> Result<Arc<Driver>, Error> {
-        let mut workers = self
-            .workers
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut workers = self.workers.0.lock().expect("workspace lock poisoned");
         if self.closing.is_cancelled() {
             return Err(worker_closed());
         }
@@ -287,8 +278,10 @@ impl Workspace {
             let driver = Arc::new(driver);
             let workspace = Arc::clone(self);
             let handle = Arc::clone(&driver);
-            self.jobs
-                .spawn(async move { workspace.worker(thread, &handle, worker).await });
+            self.jobs.spawn_on(
+                async move { workspace.worker(thread, &handle, worker).await },
+                &self.runtime,
+            );
             driver
         })))
     }
@@ -301,11 +294,7 @@ impl Workspace {
 
     pub(crate) async fn shutdown(&self) {
         {
-            let _workers = self
-                .workers
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _workers = self.workers.0.lock().expect("workspace lock poisoned");
             self.closing.cancel();
             self.jobs.close();
         }
@@ -314,8 +303,9 @@ impl Workspace {
         self.workers
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .clear();
+        self.db.shutdown().await;
     }
 
     /// Applies an option at once when the worker is free. A turn under way
@@ -489,12 +479,10 @@ impl Workspace {
                     return Ok((None, false));
                 }
                 let occupancy = reservations.occupy(root.as_deref());
-                let mut tx = sql::orm_immediate(&mut db).await?;
                 let found = match &occupancy {
-                    Some(_) => runs::claim(&mut tx, &blobs, thread).await?,
+                    Some(_) => runs::claim(&mut db, &blobs, thread).await?,
                     None => runs::Found::default(),
                 };
-                tx.commit().await?;
                 let claim = found.claimed.zip(occupancy).map(|(claim, occupancy)| {
                     let turn = driver_for_write.begin(claim.id);
                     (claim, turn, occupancy)

@@ -47,9 +47,7 @@ struct Waiter {
 
 impl Requests {
     fn waiters(&self) -> std::sync::MutexGuard<'_, HashMap<HarnessRequestId, Waiter>> {
-        self.waiters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.waiters.lock().expect("workspace lock poisoned")
     }
 
     /// Lets go of a run's waiters: the harness sees each request cancelled.

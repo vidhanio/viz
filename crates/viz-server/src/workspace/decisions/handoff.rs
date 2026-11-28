@@ -6,7 +6,7 @@ const HANDOFF_BYTES: usize = 24 * 1024;
 
 /// Why a conversation continues in a new session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reason<'a> {
+pub(crate) enum Reason<'a> {
     /// Its thread moved to another directory.
     Moved { from: &'a str, to: &'a str },
     /// It was forked from another thread.
@@ -17,7 +17,7 @@ pub enum Reason<'a> {
 
 /// Build the handoff using transcript turns supplied newest first.
 #[must_use]
-pub fn note<'a>(
+pub(crate) fn note<'a>(
     reason: Reason<'_>,
     newest_first: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> String {

@@ -12,7 +12,7 @@ use super::{
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
     sql::{self, Conn, exec, rows},
-    store::{self, Handoff},
+    store::{self, Handoff, PreparedEntry},
     worker::{Driver, Turn},
 };
 use crate::{
@@ -121,7 +121,7 @@ impl Workspace {
                             }
                             break;
                         }
-                        if idle && self.db.orm_read(async move |db| runs::has_queue(db, thread).await).await? {
+                        if idle && self.db.orm_read(move |db| Box::pin(async move { runs::has_queue(db, thread).await })).await? {
                             break 'continuation ContinuationEnd::Quiet;
                         }
                         tokio::select! {
@@ -179,7 +179,6 @@ impl Workspace {
         let root = self.turn_root(thread).await?;
         let driver_for_write = Arc::clone(driver);
         let reservations = Arc::clone(&self.reservations);
-        let blobs = self.blobs.clone();
         self.db
             .orm_write(async move |mut db| {
                 if driver_for_write.lifetime.is_cancelled() {
@@ -188,9 +187,10 @@ impl Workspace {
                 let Some(occupancy) = reservations.occupy(root.as_deref()) else {
                     return Ok(None);
                 };
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                let (run, entry) = runs::begin_unprompted(&mut tx, &blobs, thread).await?;
-                tx.commit().await?;
+                let (run, entry) = sql::orm_immediate_tx(&mut db, async |tx| {
+                    runs::begin_unprompted(tx, thread).await
+                })
+                .await?;
                 let turn = driver_for_write.begin(run);
                 Ok(Some((turn, entry, occupancy)))
             })
@@ -229,17 +229,23 @@ impl Workspace {
                     signals,
                     end.map_err(|error| format!("{:#}", anyhow::Error::new(error))),
                 );
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                runs::settle(
-                    &mut tx,
+                let prepared = PreparedEntry::stage(
                     &blobs,
-                    thread,
-                    run,
-                    settlement,
-                    updates.is_watched(thread),
+                    &crate::wire::NewEntry::Run(settlement.end.clone()),
                 )
                 .await?;
-                tx.commit().await?;
+                sql::orm_immediate_tx(&mut db, async |tx| {
+                    runs::settle(
+                        tx,
+                        thread,
+                        run,
+                        settlement,
+                        &prepared,
+                        updates.is_watched(thread),
+                    )
+                    .await
+                })
+                .await?;
                 requests.release_run(run);
                 let _ = updates.live(thread, None);
                 Ok(())
@@ -258,7 +264,6 @@ impl Workspace {
         self.requests.release_run(run);
         let message = format!("settling the run failed: {error}");
         let updates = Arc::clone(&self.updates);
-        let blobs = self.blobs.clone();
         let failed = self
             .db
             .orm_write(async move |mut db| {
@@ -266,18 +271,21 @@ impl Workspace {
                     if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
                         return Ok::<_, Error>(());
                     }
-                    let mut tx = sql::orm_immediate(&mut db).await?;
-                    runs::settle(
-                        &mut tx,
-                        &blobs,
-                        thread,
-                        run,
-                        Settlement::orphaned(),
-                        updates.is_watched(thread),
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    Ok(())
+                    let settlement = Settlement::orphaned();
+                    let prepared =
+                        PreparedEntry::inline(&crate::wire::NewEntry::Run(settlement.end.clone()))?;
+                    sql::orm_immediate_tx(&mut db, async |tx| {
+                        runs::settle(
+                            tx,
+                            thread,
+                            run,
+                            settlement,
+                            &prepared,
+                            updates.is_watched(thread),
+                        )
+                        .await
+                    })
+                    .await
                 }
                 .await;
                 let outcome = match settled {

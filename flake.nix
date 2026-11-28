@@ -86,7 +86,7 @@
               (craneLib.fileset.commonCargoSources ./.)
               ./crates/viz-desktop/themes
               ./crates/viz-desktop/icons
-              ./crates/viz-server/migrations
+              ./crates/viz-server/toasty
             ];
           };
           commonArgs = {

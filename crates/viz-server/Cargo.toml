@@ -22,6 +22,7 @@ futures-util = { workspace = true, features = ["sink"] }
 image.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
+parking_lot.workspace = true
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 schemars.workspace = true
 sd-notify.workspace = true

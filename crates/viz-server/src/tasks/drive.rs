@@ -70,7 +70,7 @@ impl Tasks {
     async fn pending_jobs(&self) -> Result<Vec<Job>, Error> {
         self.workspace
             .db
-            .orm_read(async |db| store::pending_jobs(db).await)
+            .orm_snapshot(move |tx| Box::pin(async move { store::pending_jobs(tx).await }))
             .await
     }
 
@@ -153,7 +153,7 @@ impl Tasks {
         let task = match self
             .workspace
             .db
-            .orm_read(async move |db| store::read_task(db, id_owned, None).await)
+            .orm_read(move |db| Box::pin(async move { store::read_task(db, id_owned, None).await }))
             .await
         {
             Ok(task) => task,
@@ -190,7 +190,7 @@ impl Tasks {
         let payload = self
             .workspace
             .db
-            .read(move |conn| store::payload(conn, &id_owned))
+            .orm_read(move |db| Box::pin(async move { store::payload(db, id_owned).await }))
             .await?;
         let Some(payload) = payload else {
             return Ok(Advance::Immediate);

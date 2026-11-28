@@ -55,15 +55,12 @@ pub(super) async fn record_blob(
     mime: String,
     created_at: i64,
 ) -> Result<(), Error> {
-    if StoredBlob::filter_by_id(&id).count().exec(db).await? == 0 {
-        StoredBlob::create()
-            .id(id)
-            .size(i64::try_from(size).map_err(|_| too_large())?)
-            .mime(mime)
-            .created_at(created_at)
-            .exec(db)
-            .await?;
-    }
+    let size = i64::try_from(size).map_err(|_| too_large())?;
+    StoredBlob::upsert_by_id(id)
+        .on_create(|create| create.size(size).mime(mime).created_at(created_at))
+        .or_ignore()
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -142,13 +139,17 @@ pub(super) async fn ensure_preview(
     let id_for_read = blob_id.to_owned();
     let stored = workspace
         .db
-        .orm_read(async move |db| {
-            let fields = StoredBlob::fields();
-            Ok(StoredBlob::filter_by_id(id_for_read)
-                .select((fields.preview(), fields.preview_mime()))
-                .first()
-                .exec(db)
-                .await?)
+        .orm_read(move |db| {
+            Box::pin(async move {
+                {
+                    let fields = StoredBlob::fields();
+                    Ok(StoredBlob::filter_by_id(id_for_read)
+                        .select((fields.preview(), fields.preview_mime()))
+                        .first()
+                        .exec(db)
+                        .await?)
+                }
+            })
         })
         .await?;
     if let Some((preview, preview_mime)) = stored {
@@ -549,19 +550,11 @@ async fn link_attachment(
     mime: String,
 ) -> Result<(), Error> {
     let key = thread.as_uuid().as_bytes().to_vec();
-    let query = StoredThreadAttachment::filter_by_thread_and_id(&key, &blob);
-    if let Some(mut existing) = query.first().exec(db).await? {
-        existing.update().name(name).mime(mime).exec(db).await?;
-    } else {
-        StoredThreadAttachment::create()
-            .thread(key)
-            .id(blob.clone())
-            .blob(blob)
-            .name(name)
-            .mime(mime)
-            .exec(db)
-            .await?;
-    }
+    StoredThreadAttachment::upsert_by_thread_and_id(key, &blob)
+        .on_create(|create| create.blob(&blob).name(&name).mime(&mime))
+        .on_update(|update| update.name(&name).mime(&mime))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -664,27 +657,19 @@ pub(super) async fn prepare_delegated(
 /// Returns thread-scoped attachment metadata without leaking whether a blob
 /// exists on any other thread.
 pub(super) async fn stat(
-    db: &mut toasty::Db,
+    db: &mut dyn Executor,
     thread: ThreadId,
     id: &str,
 ) -> Result<BlobInfo, Error> {
-    let mut tx = db.transaction().await?;
     let key = thread.as_uuid().as_bytes().to_vec();
-    if StoredThread::filter_by_id(&key)
-        .count()
-        .exec(&mut tx)
-        .await?
-        == 0
-    {
+    if StoredThread::filter_by_id(&key).count().exec(db).await? == 0 {
         return Err(Error::NoThread(thread));
     }
-    let attachment = lookup(&mut tx, thread, id).await?.ok_or_else(|| {
+    lookup(db, thread, id).await?.ok_or_else(|| {
         Error::not_found(format!(
             "attachment {id} does not belong to thread {thread}"
         ))
-    })?;
-    tx.commit().await?;
-    Ok(attachment)
+    })
 }
 
 /// Materializes isolated read-only copies of a run's attachments on disk for
@@ -700,13 +685,17 @@ pub(super) async fn materialize(
     }
     let resolved = workspace
         .db
-        .orm_snapshot(async move |tx| {
-            let mut resolved = Vec::with_capacity(refs.len());
-            for item in refs {
-                let info = owned(tx, thread, &item.id).await?;
-                resolved.push((item, info.reference.blob, info.size));
-            }
-            Ok(resolved)
+        .orm_snapshot(move |tx| {
+            Box::pin(async move {
+                {
+                    let mut resolved = Vec::with_capacity(refs.len());
+                    for item in refs {
+                        let info = owned(tx, thread, &item.id).await?;
+                        resolved.push((item, info.reference.blob, info.size));
+                    }
+                    Ok(resolved)
+                }
+            })
         })
         .await?;
     let parent = workspace.attachment_dir(thread).join(run.to_string());

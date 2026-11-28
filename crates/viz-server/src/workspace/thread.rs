@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use toasty::{Executor, Model};
 use viz_protocol::{
-    LaunchThread, Launched, RunId, SendInput, SendMode, Sent, ThreadId, ThreadUpdated,
+    LaunchThread, Launched, Patch, RunId, SendInput, SendMode, Sent, ThreadId, ThreadUpdated,
     UpdateThread, Withdrawal,
 };
 
@@ -25,11 +25,7 @@ use crate::{
     error::Error,
     tasks,
     wire::NewEntry,
-    workspace::decisions::{
-        placement, requests, runs as decisions,
-        threads::{self, Patch},
-        titles,
-    },
+    workspace::decisions::{placement, requests, runs as decisions, threads, titles},
 };
 
 #[derive(Debug, Model)]
@@ -87,11 +83,15 @@ impl Workspace {
         if let Some(project) = args.placement.project.clone() {
             let preferences = self
                 .db
-                .orm_read(async move |db| {
-                    Ok(store::StoredProject::require(db, &project)
-                        .await?
-                        .settings
-                        .0)
+                .orm_read(move |db| {
+                    Box::pin(async move {
+                        {
+                            Ok(store::StoredProject::require(db, &project)
+                                .await?
+                                .settings
+                                .0)
+                        }
+                    })
                 })
                 .await?;
             crate::workspace::decisions::projects::launch_defaults(&mut args, preferences);
@@ -111,19 +111,23 @@ impl Workspace {
         let project_for_read = project.clone();
         if let Some(found) = self
             .db
-            .orm_snapshot(async move |tx| {
-                if let Some(found) = StoredLaunch::read(
-                    tx,
-                    request_id
-                        .as_ref()
-                        .map(viz_protocol::IdempotencyKey::as_str),
-                )
-                .await?
-                {
-                    return Ok(Some(found));
-                }
-                store::StoredProject::require(tx, &project_for_read).await?;
-                Ok(None)
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    {
+                        if let Some(found) = StoredLaunch::read(
+                            tx,
+                            request_id
+                                .as_ref()
+                                .map(viz_protocol::IdempotencyKey::as_str),
+                        )
+                        .await?
+                        {
+                            return Ok(Some(found));
+                        }
+                        store::StoredProject::require(tx, &project_for_read).await?;
+                        Ok(None)
+                    }
+                })
             })
             .await?
         {
@@ -191,88 +195,92 @@ impl Workspace {
         let (launched, created) = self
             .db
             .orm_write(async move |mut db| {
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                if let Some(found) = StoredLaunch::read(
-                    &mut tx,
-                    args.request_id
-                        .as_ref()
-                        .map(viz_protocol::IdempotencyKey::as_str),
-                )
-                .await?
-                {
-                    return Ok((found, false));
-                }
-                threads::validate_title(args.title.as_deref())?;
-                let (harness, config) = ws.harness(args.placement.harness.as_deref())?;
-                let access = if let Some(mode) = args.access {
-                    let options = super::sessions::StoredCatalog::load(&mut tx, harness)
-                        .await?
-                        .map_or_else(Vec::new, |catalog| {
-                            catalog.options(config, args.placement.model.as_deref())
-                        });
-                    Some(requests::choose(&options, &mode)?)
-                } else {
-                    None
-                };
-                let checkout = match (placement_checkout, scratch_cwd) {
-                    (Some(checkout), _) => checkout,
-                    (None, Some(cwd)) => placement::Checkout {
-                        cwd,
-                        worktree: None,
-                    },
-                    (None, None) => {
-                        let cwd = if let Some(project) = args.placement.project.as_deref() {
-                            store::StoredProject::require(&mut tx, project).await?;
-                            project.to_owned()
-                        } else {
-                            store::path_text(ws.default_cwd())?.to_owned()
-                        };
-                        placement::Checkout {
+                let (launched, created) = sql::orm_immediate_tx(&mut db, async |tx| {
+                    if let Some(found) = StoredLaunch::read(
+                        tx,
+                        args.request_id
+                            .as_ref()
+                            .map(viz_protocol::IdempotencyKey::as_str),
+                    )
+                    .await?
+                    {
+                        return Ok((found, false));
+                    }
+                    threads::validate_title(args.title.as_deref())?;
+                    let (harness, config) = ws.harness(args.placement.harness.as_deref())?;
+                    let access = if let Some(mode) = args.access {
+                        let options = super::sessions::StoredCatalog::load(tx, harness)
+                            .await?
+                            .map_or_else(Vec::new, |catalog| {
+                                catalog.options(config, args.placement.model.as_deref())
+                            });
+                        Some(requests::choose(&options, &mode)?)
+                    } else {
+                        None
+                    };
+                    let checkout = match (placement_checkout, scratch_cwd) {
+                        (Some(checkout), _) => checkout,
+                        (None, Some(cwd)) => placement::Checkout {
                             cwd,
                             worktree: None,
+                        },
+                        (None, None) => {
+                            let cwd = if let Some(project) = args.placement.project.as_deref() {
+                                store::StoredProject::require(tx, project).await?;
+                                project.to_owned()
+                            } else {
+                                store::path_text(ws.default_cwd())?.to_owned()
+                            };
+                            placement::Checkout {
+                                cwd,
+                                worktree: None,
+                            }
                         }
+                    };
+                    let session = SavedSession {
+                        desired: args.options,
+                        selection: selection(args.placement.model, args.placement.thinking),
+                        ..SavedSession::default()
+                    };
+                    let thread = store::create_thread_record(
+                        &ws.reservations,
+                        tx,
+                        &NewThread {
+                            harness,
+                            checkout: &checkout,
+                            project: args.placement.project.as_deref(),
+                            parent: None,
+                            parent_environment: None,
+                            title: args.title.as_deref(),
+                            session,
+                        },
+                    )
+                    .await?;
+                    if access.is_some() {
+                        store::save_thread_access(tx, thread, access).await?;
                     }
-                };
-                let session = SavedSession {
-                    desired: args.options,
-                    selection: selection(args.placement.model, args.placement.thinking),
-                    ..SavedSession::default()
-                };
-                let thread = store::create_thread_record(
-                    &ws.reservations,
-                    &mut tx,
-                    &NewThread {
-                        harness,
-                        checkout: &checkout,
-                        project: args.placement.project.as_deref(),
-                        parent: None,
-                        parent_environment: None,
-                        title: args.title.as_deref(),
-                        session,
-                    },
-                )
+                    let run = if let Some(prompt) = &args.prompt {
+                        attachments::claim_prompt(tx, &ws.leases, &principal_key, thread, prompt)
+                            .await?;
+                        Some(runs::enqueue(tx, thread, NewRun::new(prompt)).await?)
+                    } else {
+                        None
+                    };
+                    if let Some(request_id) = args.request_id {
+                        StoredLaunch::create()
+                            .request_id(request_id.as_str())
+                            .thread(thread.as_uuid().as_bytes().to_vec())
+                            .run(run.map(|id| id.as_uuid().as_bytes().to_vec()))
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok((Launched { thread, run }, true))
+                })
                 .await?;
-                if access.is_some() {
-                    store::save_thread_access(&mut tx, thread, access).await?;
+                if created {
+                    ws.kick(launched.thread, launched.run.is_none());
                 }
-                let run = if let Some(prompt) = &args.prompt {
-                    attachments::claim_prompt(&mut tx, &ws.leases, &principal_key, thread, prompt)
-                        .await?;
-                    Some(runs::enqueue(&mut tx, thread, NewRun::new(prompt)).await?)
-                } else {
-                    None
-                };
-                if let Some(request_id) = args.request_id {
-                    StoredLaunch::create()
-                        .request_id(request_id.as_str())
-                        .thread(thread.as_uuid().as_bytes().to_vec())
-                        .run(run.map(|id| id.as_uuid().as_bytes().to_vec()))
-                        .exec(&mut tx)
-                        .await?;
-                }
-                tx.commit().await?;
-                ws.kick(thread, run.is_none());
-                Ok((Launched { thread, run }, true))
+                Ok((launched, created))
             })
             .await?;
         if created {
@@ -291,56 +299,56 @@ impl Workspace {
         let (sent, created) = self
             .db
             .orm_write(async move |mut db| {
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                StoredThread::require(&mut tx, thread).await?;
-                let previous = match &args.request_id {
-                    Some(request_id) => {
-                        runs::by_request(&mut tx, thread, request_id.as_str()).await?
+                let (sent, created, steer) = sql::orm_immediate_tx(&mut db, async |tx| {
+                    StoredThread::require(tx, thread).await?;
+                    let previous = match &args.request_id {
+                        Some(request_id) => {
+                            runs::by_request(tx, thread, request_id.as_str()).await?
+                        }
+                        None => None,
+                    };
+                    let state = decisions::SubmissionState {
+                        previous,
+                        active: if args.mode == Some(SendMode::Steer) && previous.is_none() {
+                            runs::active_run_from(tx, thread).await?
+                        } else {
+                            None
+                        },
+                    };
+                    let (place, steer) = match decisions::submit(state, args.mode) {
+                        decisions::Submission::Replay(run) => {
+                            return Ok((Sent { run }, false, None));
+                        }
+                        decisions::Submission::Enqueue { place, steer } => (place, steer),
+                    };
+                    attachments::claim_prompt(tx, &ws.leases, &principal_key, thread, &args.prompt)
+                        .await?;
+                    let run = runs::enqueue(
+                        tx,
+                        thread,
+                        NewRun {
+                            request_id: args
+                                .request_id
+                                .as_ref()
+                                .map(viz_protocol::IdempotencyKey::as_str),
+                            place,
+                            ..NewRun::new(&args.prompt)
+                        },
+                    )
+                    .await?;
+                    if let Some(active) = steer {
+                        store::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
                     }
-                    None => None,
-                };
-                let state = decisions::SubmissionState {
-                    previous,
-                    active: if args.mode == Some(SendMode::Steer) && previous.is_none() {
-                        runs::active_run_from(&mut tx, thread).await?
-                    } else {
-                        None
-                    },
-                };
-                let (place, steer) = match decisions::submit(state, args.mode) {
-                    decisions::Submission::Replay(run) => return Ok((Sent { run }, false)),
-                    decisions::Submission::Enqueue { place, steer } => (place, steer),
-                };
-                attachments::claim_prompt(
-                    &mut tx,
-                    &ws.leases,
-                    &principal_key,
-                    thread,
-                    &args.prompt,
-                )
+                    Ok((Sent { run }, true, steer))
+                })
                 .await?;
-                let run = runs::enqueue(
-                    &mut tx,
-                    thread,
-                    NewRun {
-                        request_id: args
-                            .request_id
-                            .as_ref()
-                            .map(viz_protocol::IdempotencyKey::as_str),
-                        place,
-                        ..NewRun::new(&args.prompt)
-                    },
-                )
-                .await?;
-                if let Some(active) = steer {
-                    store::withdraw_pending(&mut tx, Some(active), Withdrawal::Steered).await?;
+                if created {
+                    if let Some(active) = steer {
+                        ws.steer_active(thread, active);
+                    }
+                    ws.kick(thread, false);
                 }
-                tx.commit().await?;
-                if let Some(active) = steer {
-                    ws.steer_active(thread, active);
-                }
-                ws.kick(thread, false);
-                Ok((Sent { run }, true))
+                Ok((sent, created))
             })
             .await?;
         if created {
@@ -353,14 +361,19 @@ impl Workspace {
     /// entry in place of a prompt.
     pub(crate) async fn resume_thread(self: &Arc<Self>, thread: ThreadId) -> Result<Sent, Error> {
         let ws = Arc::clone(self);
-        let blobs = Arc::clone(self);
         let sent = self
             .db
             .orm_write_tx(move |tx| {
                 Box::pin(async move {
                     StoredThread::require(tx, thread).await?;
-                    let entry =
-                        store::append_entry(tx, &blobs.blobs, thread, &NewEntry::Resumed).await?;
+                    let data = NewEntry::Resumed;
+                    let entry = store::append_entry(
+                        tx,
+                        thread,
+                        &data,
+                        &store::PreparedEntry::inline(&data)?,
+                    )
+                    .await?;
                     let prompt = viz_protocol::Prompt::new(RESUME_PROMPT);
                     let run = runs::enqueue(
                         tx,
@@ -398,18 +411,20 @@ impl Workspace {
         let active = self
             .db
             .orm_write(async move |mut db| {
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                StoredThread::require(&mut tx, thread).await?;
-                if let Some(run) = requested
-                    && runs::read_run(&mut tx, thread, Some(run)).await?.is_none()
-                {
-                    return Err(Error::NoRun { thread, run });
-                }
-                let active = runs::cancel(&mut tx, thread, requested).await?;
-                if let Some(active) = active {
-                    store::withdraw_pending(&mut tx, Some(active), Withdrawal::Cancelled).await?;
-                }
-                tx.commit().await?;
+                let active = sql::orm_immediate_tx(&mut db, async |tx| {
+                    StoredThread::require(tx, thread).await?;
+                    if let Some(run) = requested
+                        && runs::read_run(tx, thread, Some(run)).await?.is_none()
+                    {
+                        return Err(Error::NoRun { thread, run });
+                    }
+                    let active = runs::cancel(tx, thread, requested).await?;
+                    if let Some(active) = active {
+                        store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
+                    }
+                    Ok(active)
+                })
+                .await?;
                 if let Some(active) = active {
                     requests.release_run(active);
                     if let Some(driver) = workers.get(thread) {
@@ -483,12 +498,17 @@ impl Workspace {
         let reserved = if remove_worktree {
             let path = self
                 .db
-                .orm_read(async move |db| {
-                    let binding = StoredThread::require(db, thread).await?.into_binding()?;
-                    binding
-                        .checkout
-                        .worktree
-                        .ok_or_else(|| Error::invalid("the thread runs in no worktree"))
+                .orm_read(move |db| {
+                    Box::pin(async move {
+                        {
+                            let binding =
+                                StoredThread::require(db, thread).await?.into_binding()?;
+                            binding
+                                .checkout
+                                .worktree
+                                .ok_or_else(|| Error::invalid("the thread runs in no worktree"))
+                        }
+                    })
                 })
                 .await?;
             if !worktree::managed(&self.worktrees, &path).await {
@@ -528,23 +548,25 @@ impl Workspace {
         let (driver, binding) = self
             .db
             .orm_write(async move |mut db| {
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                let record = StoredThread::require(&mut tx, thread).await?;
-                let binding = record.into_binding()?;
-                if let Some((path, token)) = release {
-                    if binding.checkout.worktree.as_deref() != Some(path.as_str()) {
-                        return Err(threads::Rejection::Moved.into());
+                let binding = sql::orm_immediate_tx(&mut db, async |tx| {
+                    let record = StoredThread::require(tx, thread).await?;
+                    let binding = record.into_binding()?;
+                    if let Some((path, token)) = release {
+                        if binding.checkout.worktree.as_deref() != Some(path.as_str()) {
+                            return Err(threads::Rejection::Moved.into());
+                        }
+                        runs::require_idle(tx, thread).await?;
+                        Self::require_unused(tx, &path, Some(thread)).await?;
+                        StoredWorktreeRelease::upsert_by_path(path)
+                            .token(token)
+                            .exec(tx)
+                            .await?;
                     }
-                    runs::require_idle(&mut tx, thread).await?;
-                    Self::require_unused(&mut tx, &path, Some(thread)).await?;
-                    StoredWorktreeRelease::upsert_by_path(path)
-                        .token(token)
-                        .exec(&mut tx)
-                        .await?;
-                }
-                tasks::store::release(&mut tx, thread).await?;
-                StoredThread::delete_by_id(&mut tx, thread.as_uuid().as_bytes().to_vec()).await?;
-                tx.commit().await?;
+                    tasks::store::release(tx, thread).await?;
+                    StoredThread::delete_by_id(tx, thread.as_uuid().as_bytes().to_vec()).await?;
+                    Ok(binding)
+                })
+                .await?;
                 updates.remove(thread);
                 let driver = workers.remove(thread);
                 Ok((driver, binding))

@@ -1,14 +1,13 @@
 //! Thread state derived from committed runs, user metadata, and harness setup.
 
-pub use viz_protocol::Patch;
-use viz_protocol::{RunStatus, ThreadStatus};
+use viz_protocol::{Patch, RunStatus, ThreadStatus};
 
 use super::titles;
 
 /// A queued or running input takes precedence over setup and prior run
 /// failures.
 #[must_use]
-pub const fn status(
+pub(crate) const fn status(
     open_run: bool,
     setup_failed: bool,
     last_end: Option<RunStatus>,
@@ -24,7 +23,7 @@ pub const fn status(
 
 /// Why a thread's metadata cannot change.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Rejection {
+pub(crate) enum Rejection {
     #[error("thread title must not be empty")]
     EmptyTitle,
     #[error("move the thread out of its worktree before changing its project")]
@@ -39,7 +38,7 @@ pub enum Rejection {
 ///
 /// # Errors
 /// An explicitly supplied empty title is rejected.
-pub fn validate_title(title: Option<&str>) -> Result<(), Rejection> {
+pub(crate) fn validate_title(title: Option<&str>) -> Result<(), Rejection> {
     if title == Some("") {
         Err(Rejection::EmptyTitle)
     } else {
@@ -49,7 +48,7 @@ pub fn validate_title(title: Option<&str>) -> Result<(), Rejection> {
 
 /// A thread's title, and whose it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Title {
+pub(crate) enum Title {
     /// From the first prompt or the harness, which may replace it.
     Derived(String),
     User(String),
@@ -57,17 +56,17 @@ pub enum Title {
 
 /// What the user can say about a thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Metadata {
-    pub title: Title,
+pub(crate) struct Metadata {
+    pub(crate) title: Title,
     /// Where the thread is filed. Filing a thread does not move it: its
     /// directory changes only through a move (see [`super::placement`]).
-    pub project: Option<String>,
+    pub(crate) project: Option<String>,
 }
 
 impl Metadata {
     /// The title as shown.
     #[must_use]
-    pub fn title(&self) -> &str {
+    pub(crate) fn title(&self) -> &str {
         match &self.title {
             Title::Derived(title) | Title::User(title) => title,
         }
@@ -76,9 +75,9 @@ impl Metadata {
 
 /// Changes to [`Metadata`].
 #[derive(Debug, Default)]
-pub struct Changes {
-    pub title: Option<String>,
-    pub project: Patch<String>,
+pub(crate) struct Changes {
+    pub(crate) title: Option<String>,
+    pub(crate) project: Patch<String>,
 }
 
 /// Apply `changes` to a thread that may run in a linked worktree.
@@ -86,7 +85,7 @@ pub struct Changes {
 /// # Errors
 /// Rejects an empty title, and filing a thread elsewhere than the project
 /// whose worktree it runs in.
-pub fn update(
+pub(crate) fn update(
     current: Metadata,
     in_worktree: bool,
     changes: Changes,
@@ -104,7 +103,7 @@ pub fn update(
 /// Replace a title by the harness's latest, or else one from the latest
 /// prompt.
 #[must_use]
-pub fn retitle(current: Metadata, harness: Option<&str>, prompt: Option<&str>) -> Metadata {
+pub(crate) fn retitle(current: Metadata, harness: Option<&str>, prompt: Option<&str>) -> Metadata {
     let title = [harness, prompt]
         .into_iter()
         .flatten()
@@ -120,6 +119,10 @@ pub fn retitle(current: Metadata, harness: Option<&str>, prompt: Option<&str>) -
 /// The handoff a move leaves for the next prompt. One still waiting for its
 /// prompt stays as it is.
 #[must_use]
-pub fn handoff<T>(has_history: bool, prior: Option<T>, moved: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn handoff<T>(
+    has_history: bool,
+    prior: Option<T>,
+    moved: impl FnOnce() -> T,
+) -> Option<T> {
     prior.or_else(|| has_history.then(moved))
 }

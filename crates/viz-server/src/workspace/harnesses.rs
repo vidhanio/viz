@@ -40,30 +40,34 @@ impl Workspace {
         let names: Vec<String> = self.harnesses.keys().cloned().collect();
         let stored = self
             .db
-            .orm_snapshot(async move |tx| {
-                let mut rows = Vec::with_capacity(names.len());
-                for name in names {
-                    let catalog = StoredCatalog::filter_by_name(&name)
-                        .first()
-                        .exec(tx)
-                        .await?;
-                    let (catalog, commands) = catalog.map_or_else(
-                        || (None, Vec::new()),
-                        |row| {
-                            (
-                                Some(row.data.0),
-                                row.commands.map_or_else(Vec::new, |commands| commands.0),
-                            )
-                        },
-                    );
-                    let status = StoredHarnessStatus::filter_by_name(&name)
-                        .first()
-                        .exec(tx)
-                        .await?
-                        .map(|row| (row.status.0, row.checked_at));
-                    rows.push((name, catalog, status, commands));
-                }
-                Ok(rows)
+            .orm_snapshot(move |tx| {
+                Box::pin(async move {
+                    {
+                        let mut rows = Vec::with_capacity(names.len());
+                        for name in names {
+                            let catalog = StoredCatalog::filter_by_name(&name)
+                                .first()
+                                .exec(tx)
+                                .await?;
+                            let (catalog, commands) = catalog.map_or_else(
+                                || (None, Vec::new()),
+                                |row| {
+                                    (
+                                        Some(row.data.0),
+                                        row.commands.map_or_else(Vec::new, |commands| commands.0),
+                                    )
+                                },
+                            );
+                            let status = StoredHarnessStatus::filter_by_name(&name)
+                                .first()
+                                .exec(tx)
+                                .await?
+                                .map(|row| (row.status.0, row.checked_at));
+                            rows.push((name, catalog, status, commands));
+                        }
+                        Ok(rows)
+                    }
+                })
             })
             .await?;
         let mut harnesses = Vec::with_capacity(stored.len());
@@ -106,7 +110,7 @@ impl Workspace {
             .checks
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("workspace lock poisoned")
             .insert(name.to_owned())
         {
             return;
@@ -121,7 +125,7 @@ impl Workspace {
                 .checks
                 .0
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect("workspace lock poisoned")
                 .remove(&name);
         });
     }
@@ -131,7 +135,7 @@ impl Workspace {
         let name_owned = name.to_owned();
         let stored = self
             .db
-            .orm_read(async move |db| StoredCatalog::load(db, &name_owned).await)
+            .orm_read(move |db| Box::pin(async move { StoredCatalog::load(db, &name_owned).await }))
             .await?;
         let checked = acp::refresh(
             &self.harness_processes,
@@ -168,7 +172,17 @@ impl Workspace {
         let Error::Harness(error) = error else {
             return;
         };
-        let name = match self.db.read(move |conn| store::binding(conn, thread)).await {
+        let name = match self
+            .db
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    store::StoredThread::require(db, thread)
+                        .await?
+                        .into_binding()
+                })
+            })
+            .await
+        {
             Ok(binding) => binding.harness,
             Err(_) => return,
         };
@@ -202,7 +216,7 @@ impl Workspace {
         let name_owned = name.to_owned();
         let stored = self
             .db
-            .orm_read(async move |db| StoredCatalog::load(db, &name_owned).await)
+            .orm_read(move |db| Box::pin(async move { StoredCatalog::load(db, &name_owned).await }))
             .await?;
         let (options, updated) = acp::catalog(
             &self.harness_processes,

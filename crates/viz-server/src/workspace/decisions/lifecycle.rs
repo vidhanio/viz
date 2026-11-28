@@ -15,33 +15,33 @@ const DAY: i64 = 24 * 60 * 60 * 1000;
 
 /// What a thread is doing, as far as triage cares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Activity {
+pub(crate) struct Activity {
     /// A run is queued or running.
-    pub working: bool,
+    pub(crate) working: bool,
     /// The latest run, or preparing the harness, failed.
-    pub failed: bool,
+    pub(crate) failed: bool,
     /// The agent awaits the user.
-    pub awaiting: Option<Awaiting>,
+    pub(crate) awaiting: Option<Awaiting>,
     /// Delegated tasks still under way.
-    pub waiting_on: u32,
+    pub(crate) waiting_on: u32,
     /// The latest input or turn end, in Unix milliseconds.
-    pub updated_at: i64,
+    pub(crate) updated_at: i64,
     /// The user's latest input.
-    pub last_input_at: Option<i64>,
+    pub(crate) last_input_at: Option<i64>,
 }
 
 /// What the agent awaits from the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Awaiting {
+pub(crate) enum Awaiting {
     Approval,
     Question,
 }
 
 /// The rules that settle threads by themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Policy {
+pub(crate) struct Policy {
     /// After this many milliseconds without activity.
-    pub idle: Option<i64>,
+    pub(crate) idle: Option<i64>,
 }
 
 impl Default for Policy {
@@ -54,7 +54,7 @@ impl Default for Policy {
 
 /// Apply the project's automatic-settlement override to the environment policy.
 #[must_use]
-pub fn project_policy(override_: Option<viz_protocol::ProjectAutoSettle>) -> Policy {
+pub(crate) fn project_policy(override_: Option<viz_protocol::ProjectAutoSettle>) -> Policy {
     match override_ {
         None => Policy::default(),
         Some(viz_protocol::ProjectAutoSettle::Never) => Policy { idle: None },
@@ -66,7 +66,7 @@ pub fn project_policy(override_: Option<viz_protocol::ProjectAutoSettle>) -> Pol
 
 /// Why a thread cannot be triaged as asked.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Rejection {
+pub(crate) enum Rejection {
     #[error("the thread is working; stop it or snooze it instead")]
     Working,
     #[error("a snooze must end in the future")]
@@ -79,7 +79,7 @@ pub enum Rejection {
 ///
 /// # Errors
 /// See [`Rejection`].
-pub fn triage(
+pub(crate) fn triage(
     current: &Lifecycle,
     action: TriageAction,
     working: bool,
@@ -147,7 +147,7 @@ const fn wake(lifecycle: &mut Lifecycle) {
 
 /// The user sent input.
 #[must_use]
-pub fn on_input(current: &Lifecycle) -> Lifecycle {
+pub(crate) fn on_input(current: &Lifecycle) -> Lifecycle {
     Lifecycle {
         standing: Standing::Open,
         snoozed_until: None,
@@ -158,7 +158,7 @@ pub fn on_input(current: &Lifecycle) -> Lifecycle {
 
 /// The agent started on something without the user.
 #[must_use]
-pub fn on_agent_activity(current: &Lifecycle) -> Lifecycle {
+pub(crate) fn on_agent_activity(current: &Lifecycle) -> Lifecycle {
     Lifecycle {
         standing: match current.standing {
             Standing::Settled { .. } => Standing::Open,
@@ -171,7 +171,7 @@ pub fn on_agent_activity(current: &Lifecycle) -> Lifecycle {
 /// The agent asked for an approval or an answer: that ends a snooze, and the
 /// thread is unread until someone looks.
 #[must_use]
-pub fn on_request(current: &Lifecycle, watched: bool) -> Lifecycle {
+pub(crate) fn on_request(current: &Lifecycle, watched: bool) -> Lifecycle {
     let mut next = on_agent_activity(current);
     next.unread |= !watched;
     wake(&mut next);
@@ -181,7 +181,7 @@ pub fn on_request(current: &Lifecycle, watched: bool) -> Lifecycle {
 /// A run ended. Only a failure ends a snooze: a snoozed thread may well be one
 /// left to finish.
 #[must_use]
-pub fn on_run_end(current: &Lifecycle, status: RunStatus, watched: bool) -> Lifecycle {
+pub(crate) fn on_run_end(current: &Lifecycle, status: RunStatus, watched: bool) -> Lifecycle {
     let mut next = current.clone();
     next.unread |= !watched;
     if matches!(status, RunStatus::Failed | RunStatus::Interrupted) {
@@ -193,7 +193,7 @@ pub fn on_run_end(current: &Lifecycle, status: RunStatus, watched: bool) -> Life
 /// The thread as time alone changes it, if it does: a due snooze ends, and an
 /// idle or finished thread settles.
 #[must_use]
-pub fn on_time(
+pub(crate) fn on_time(
     current: &Lifecycle,
     activity: &Activity,
     policy: Policy,
@@ -239,7 +239,7 @@ fn settle_due(
 
 /// The shelf a thread is on.
 #[must_use]
-pub const fn shelf(lifecycle: &Lifecycle, activity: &Activity, now: i64) -> Shelf {
+pub(crate) const fn shelf(lifecycle: &Lifecycle, activity: &Activity, now: i64) -> Shelf {
     if lifecycle.archived {
         return Shelf::Archived;
     }
@@ -259,7 +259,7 @@ pub const fn shelf(lifecycle: &Lifecycle, activity: &Activity, now: i64) -> Shel
 
 /// What a thread wants from the user, most pressing first.
 #[must_use]
-pub const fn attention(lifecycle: &Lifecycle, activity: &Activity) -> Option<Attention> {
+pub(crate) const fn attention(lifecycle: &Lifecycle, activity: &Activity) -> Option<Attention> {
     match activity.awaiting {
         Some(Awaiting::Approval) => Some(Attention::Approval),
         Some(Awaiting::Question) => Some(Attention::Question),
@@ -272,7 +272,7 @@ pub const fn attention(lifecycle: &Lifecycle, activity: &Activity) -> Option<Att
 /// Sorts a thread list from top to bottom: by shelf, and within each by the
 /// next to wake, when it settled, or the most recent use.
 #[must_use]
-pub fn sort_key(
+pub(crate) fn sort_key(
     shelf: Shelf,
     lifecycle: &Lifecycle,
     activity: &Activity,

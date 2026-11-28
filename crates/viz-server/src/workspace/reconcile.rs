@@ -69,14 +69,10 @@ async fn collect_blob_metadata(
             .filter(|row| !active.contains(&row.id))
         {
             StoredBlob::delete_by_id(tx, &id).await?;
-            if StoredBlobRelease::filter_by_id(&id)
-                .count()
+            StoredBlobRelease::upsert_by_id(id)
+                .or_ignore()
                 .exec(tx)
-                .await?
-                == 0
-            {
-                StoredBlobRelease::create().id(id).exec(tx).await?;
-            }
+                .await?;
             deleted += 1;
         }
         if deleted == 0 {
@@ -142,7 +138,7 @@ fn unlink_blobs(root: &Path, candidates: Vec<String>) -> Result<Vec<String>, Err
 #[derive(Debug, Default)]
 pub(crate) struct ResourceLeases {
     state: Mutex<LeaseState>,
-    blob_files: RwLock<()>,
+    blob_files: Arc<RwLock<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -215,9 +211,7 @@ impl Drop for ScratchPermit {
 
 impl ResourceLeases {
     fn lock(&self) -> MutexGuard<'_, LeaseState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state.lock().expect("workspace lock poisoned")
     }
 
     /// Keeps files reachable from a transcript snapshot openable until the
@@ -301,15 +295,19 @@ pub(super) async fn reconcile_startup(
     db: &Database,
 ) -> anyhow::Result<()> {
     let (known_blobs, live_threads, live_paths) = db
-        .orm_snapshot(async |tx| {
-            let known_blobs = StoredBlob::all()
-                .select(StoredBlob::fields().id())
-                .exec(tx)
-                .await?
-                .into_iter()
-                .collect();
-            let (live_threads, live_paths) = live_workspace_paths(tx).await?;
-            Ok((known_blobs, live_threads, live_paths))
+        .orm_snapshot(move |tx| {
+            Box::pin(async move {
+                {
+                    let known_blobs = StoredBlob::all()
+                        .select(StoredBlob::fields().id())
+                        .exec(tx)
+                        .await?
+                        .into_iter()
+                        .collect();
+                    let (live_threads, live_paths) = live_workspace_paths(tx).await?;
+                    Ok((known_blobs, live_threads, live_paths))
+                }
+            })
         })
         .await?;
     let dir = dir.to_owned();
@@ -341,14 +339,12 @@ impl Workspace {
         }
     }
 
-    /// Holds the file gate across metadata commit and unlink. Publishers
-    /// acquire their leases through that gate before adopting a file.
+    /// Rechecks active leases under the file gate before unlinking candidates.
     async fn gc_blobs(&self) -> Result<(), Error> {
         let leases = Arc::clone(&self.leases);
         let root = self.blobs.root().to_owned();
         self.db
             .orm_write(async move |mut db| {
-                let _files = leases.blob_files.write().await;
                 let active = {
                     let mut state = leases.lock();
                     state.expire_stages();
@@ -358,26 +354,40 @@ impl Workspace {
                         .map(str::to_owned)
                         .collect()
                 };
-                let mut tx = sql::orm_immediate(&mut db).await?;
-                collect_blob_metadata(&mut tx, &active).await?;
-                tx.commit().await?;
+                sql::orm_immediate_tx(&mut db, async |tx| collect_blob_metadata(tx, &active).await)
+                    .await?;
 
                 let ids = StoredBlobRelease::all()
                     .select(StoredBlobRelease::fields().id())
                     .exec(&mut db)
                     .await?;
-                let candidates = ids.into_iter().filter(|id| !active.contains(id)).collect();
-                let removed = tokio::task::spawn_blocking(move || unlink_blobs(&root, candidates))
-                    .await
-                    .map_err(|error| {
-                        Error::unavailable(format!("blob unlink worker failed: {error}"))
-                    })??;
+                let files = leases.blob_files.clone().write_owned().await;
+                let candidates = {
+                    let state = leases.lock();
+                    let active = state.active_blobs();
+                    let candidates = ids
+                        .into_iter()
+                        .filter(|id| !active.contains(id.as_str()))
+                        .collect();
+                    drop(state);
+                    candidates
+                };
+                let removed = tokio::task::spawn_blocking(move || {
+                    let _files = files;
+                    unlink_blobs(&root, candidates)
+                })
+                .await
+                .map_err(|error| {
+                    Error::unavailable(format!("blob unlink worker failed: {error}"))
+                })??;
                 if !removed.is_empty() {
-                    let mut tx = sql::orm_immediate(&mut db).await?;
-                    for id in removed {
-                        StoredBlobRelease::delete_by_id(&mut tx, id).await?;
-                    }
-                    tx.commit().await?;
+                    sql::orm_immediate_tx(&mut db, async |tx| {
+                        for id in removed {
+                            StoredBlobRelease::delete_by_id(tx, id).await?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 }
                 Ok(())
             })
@@ -388,11 +398,15 @@ impl Workspace {
     pub(super) async fn release_worktrees(&self) -> Result<(), Error> {
         let paths = self
             .db
-            .orm_read(async |db| {
-                Ok(StoredWorktreeRelease::all()
-                    .select(StoredWorktreeRelease::fields().path())
-                    .exec(db)
-                    .await?)
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    {
+                        Ok(StoredWorktreeRelease::all()
+                            .select(StoredWorktreeRelease::fields().path())
+                            .exec(db)
+                            .await?)
+                    }
+                })
             })
             .await?;
         for path in paths {
@@ -436,12 +450,16 @@ impl Workspace {
         let path_for_read = path.to_owned();
         let token = self
             .db
-            .orm_read(async move |db| {
-                Ok(StoredWorktreeRelease::filter_by_path(path_for_read)
-                    .select(StoredWorktreeRelease::fields().token())
-                    .first()
-                    .exec(db)
-                    .await?)
+            .orm_read(move |db| {
+                Box::pin(async move {
+                    {
+                        Ok(StoredWorktreeRelease::filter_by_path(path_for_read)
+                            .select(StoredWorktreeRelease::fields().token())
+                            .first()
+                            .exec(db)
+                            .await?)
+                    }
+                })
             })
             .await?;
         let Some(token) = token else {
@@ -487,7 +505,7 @@ impl Workspace {
         }
         let (live_threads, live_paths) = self
             .db
-            .orm_snapshot(async |tx| live_workspace_paths(tx).await)
+            .orm_snapshot(move |tx| Box::pin(async move { live_workspace_paths(tx).await }))
             .await?;
         let leases = Arc::clone(&self.leases);
         tokio::task::spawn_blocking(move || {

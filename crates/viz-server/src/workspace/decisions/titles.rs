@@ -4,7 +4,7 @@ const MAX: usize = 60;
 
 /// Choose a readable title from the first usable line of a markdown prompt.
 #[must_use]
-pub fn from_prompt(text: &str) -> String {
+pub(crate) fn from_prompt(text: &str) -> String {
     let mut fenced = false;
     let mut fallback = None;
     for raw in text.lines() {
@@ -91,7 +91,7 @@ fn shorten(line: String) -> String {
 
 /// Keep explicit titles and discard blank titles reported by a harness.
 #[must_use]
-pub fn observed(current: String, user_title: bool, reported: Option<&str>) -> String {
+pub(crate) fn observed(current: String, user_title: bool, reported: Option<&str>) -> String {
     if user_title {
         return current;
     }
@@ -103,7 +103,7 @@ pub fn observed(current: String, user_title: bool, reported: Option<&str>) -> St
 
 /// After a launch without a title, use the first usable queued input.
 #[must_use]
-pub fn enqueue(current: String, prompt: &str) -> String {
+pub(crate) fn enqueue(current: String, prompt: &str) -> String {
     if current.is_empty() {
         from_prompt(prompt)
     } else {

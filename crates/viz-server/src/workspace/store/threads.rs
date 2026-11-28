@@ -483,7 +483,9 @@ pub(in crate::workspace) async fn state_row(
     let record = StoredThread::require(db, thread).await?;
     let session: SavedSession = from_json(&record.session)?;
     let (queue, status) = super::super::runs::read_queue(db, thread, record.setup_failed).await?;
-    let (chosen, project) = super::requests::read_chosen_access(db, thread).await?;
+    let chosen = record.access.map(|mode| mode.0);
+    let project =
+        super::requests::project_access(db, record.project.clone(), record.harness.clone()).await?;
     let access = crate::workspace::decisions::requests::access(
         &session.options,
         chosen.as_ref(),

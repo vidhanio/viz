@@ -119,7 +119,18 @@ pub(in crate::workspace) async fn read_chosen_access(
             .exec(db)
             .await?
             .ok_or(Error::NoThread(thread))?;
-    let project = if let Some(project) = project {
+    Ok((
+        chosen.map(|mode| mode.0),
+        project_access(db, project, harness).await?,
+    ))
+}
+
+pub(super) async fn project_access(
+    db: &mut dyn Executor,
+    project: Option<String>,
+    harness: String,
+) -> Result<Option<AccessMode>, Error> {
+    Ok(if let Some(project) = project {
         StoredProjectAccess::filter_by_project_and_harness(project, harness)
             .select(StoredProjectAccess::fields().access())
             .first()
@@ -128,8 +139,7 @@ pub(in crate::workspace) async fn read_chosen_access(
             .map(|mode| mode.0)
     } else {
         None
-    };
-    Ok((chosen.map(|mode| mode.0), project))
+    })
 }
 
 /// Records a request that waits for an answer.

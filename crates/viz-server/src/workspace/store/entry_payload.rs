@@ -9,7 +9,7 @@ use viz_protocol::{EntryData, limits};
 use super::{
     super::{
         blobs::{blob_rel_path, sha256_hex},
-        sql::{Conn, exec, rows},
+        sql::{Conn, exec},
     },
     entry_wire::{bound_tool_content, shorten},
     from_json, now,
@@ -70,18 +70,6 @@ fn root(db: &Conn) -> Result<Root, Error> {
         .map_err(|error| Error::unavailable(format!("opening entry blob store: {error}")))
 }
 
-pub(super) fn read_range(
-    db: &Conn,
-    blob: &str,
-    offset: u64,
-    len: usize,
-) -> Result<(Vec<u8>, u64), Error> {
-    root(db)?
-        .open_regular_nofollow(&blob_rel_path(blob)?)
-        .and_then(|file| file.read_range(offset, len))
-        .map_err(|error| Error::unavailable(format!("reading entry payload: {error}")))
-}
-
 pub(super) fn decode(
     db: &Conn,
     inline: &str,
@@ -99,84 +87,4 @@ pub(super) fn decode(
         (None, None) => from_json(inline),
         _ => Err(Error::corrupt("incomplete transcript payload reference")),
     }
-}
-
-/// Converts saved GitHub references to ordinary links once, before migration 24
-/// is recorded. Keeping reference indices preserves the original Markdown.
-pub(in crate::workspace) fn migrate_prompt_links(conn: &mut Conn) -> Result<(), Error> {
-    use super::super::sql::immediate;
-
-    let tx = immediate(conn)?;
-    for table in ["drafts", "runs", "fork_requests"] {
-        let query = format!(
-            "SELECT rowid, prompt FROM {table} WHERE EXISTS (
-                 SELECT 1 FROM json_each(prompt, '$.refs') WHERE value ->> 'type' = 'github'
-             )"
-        );
-        for mut row in rows(&tx, &query, [])? {
-            let id = row.i64(0)?;
-            let mut prompt = serde_json::from_str(&row.str(1)?)?;
-            migrate_refs(&mut prompt);
-            exec(
-                &tx,
-                &format!("UPDATE {table} SET prompt = ?2 WHERE rowid = ?1"),
-                [id.into(), serde_json::to_string(&prompt)?.into()],
-            )?;
-        }
-    }
-    let query = "SELECT seq, data, payload_blob, payload_bytes FROM entries
-                 WHERE kind = 'prompt' AND (payload_blob IS NOT NULL OR EXISTS (
-                     SELECT 1 FROM json_each(data, '$.data.prompt.refs')
-                     WHERE value ->> 'type' = 'github'
-                 ))";
-    for mut row in rows(&tx, query, [])? {
-        let id = row.i64(0)?;
-        let mut entry: serde_json::Value = match (row.opt_str(2)?, row.opt_u64(3)?) {
-            (Some(blob), Some(bytes)) => {
-                let (body, _) = read_range(
-                    &tx,
-                    &blob,
-                    0,
-                    usize::try_from(bytes).map_err(Error::corrupt)?,
-                )?;
-                serde_json::from_slice(&body)?
-            }
-            _ => serde_json::from_str(&row.str(1)?)?,
-        };
-        if migrate_refs(&mut entry["data"]["prompt"]) {
-            let payload = Payload::store(&tx, &serde_json::from_value(entry)?)?;
-            exec(
-                &tx,
-                "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4, rev = rev + 1 WHERE seq = ?1",
-                [
-                    id.into(),
-                    payload.data.into(),
-                    payload.blob.into(),
-                    payload.bytes.into(),
-                ],
-            )?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_refs(prompt: &mut serde_json::Value) -> bool {
-    let Some(refs) = prompt["refs"].as_array_mut() else {
-        return false;
-    };
-    let mut changed = false;
-    for reference in refs {
-        if reference["type"] == "github" {
-            let item = &reference["item"];
-            *reference = serde_json::json!({
-                "type": "link",
-                "uri": item["url"],
-                "name": item["title"],
-                "title": item["title"],
-            });
-            changed = true;
-        }
-    }
-    changed
 }

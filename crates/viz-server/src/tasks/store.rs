@@ -14,7 +14,6 @@ use crate::{
             self as decisions, Delivery, Family, Orphan, Phase, WakeEdge, WakeMode,
         },
         runs::{by_ids, read_run},
-        sql::{self, Conn},
     },
 };
 
@@ -236,20 +235,18 @@ impl StoredFollowUp {
     }
 }
 
-pub(super) async fn pending_jobs(db: &mut toasty::Db) -> Result<Vec<Job>, Error> {
-    let mut tx = db.transaction().await?;
+pub(super) async fn pending_jobs(db: &mut dyn Executor) -> Result<Vec<Job>, Error> {
     let tasks = StoredTask::fields();
     let stopped = StoppedTaskRun::fields();
     let pending_tasks = StoredTask::filter(tasks.delivery().ne(StoredDelivery::Delivered))
         .select(tasks.id())
-        .exec(&mut tx)
+        .exec(db)
         .await?;
     let pending_stops = StoppedTaskRun::filter(stopped.handled().eq(false))
         .select((stopped.thread(), stopped.run()))
-        .exec(&mut tx)
+        .exec(db)
         .await?;
-    let follow_ups = first_follow_ups(&mut tx).await?;
-    tx.commit().await?;
+    let follow_ups = first_follow_ups(db).await?;
     let mut jobs = Vec::with_capacity(pending_tasks.len() + pending_stops.len() + follow_ups.len());
     for id in pending_tasks {
         jobs.push(Job::Task(task_id(&id)?));
@@ -454,13 +451,13 @@ pub(super) async fn insert(db: &mut dyn Executor, new: New<'_>) -> Result<(), Er
 }
 
 /// The offer to send for a task, while it may still be sent.
-pub(super) fn payload(db: &Conn, id: &TaskId) -> Result<Option<String>, Error> {
-    sql::row(
-        db,
-        "SELECT payload FROM agent_tasks WHERE id = ?1",
-        [id.into()],
-    )?
-    .map_or(Ok(None), |mut row| row.opt_str(0))
+pub(super) async fn payload(db: &mut dyn Executor, id: TaskId) -> Result<Option<String>, Error> {
+    Ok(StoredTask::filter_by_id(id.as_uuid().as_bytes().to_vec())
+        .select(StoredTask::fields().payload())
+        .first()
+        .exec(db)
+        .await?
+        .flatten())
 }
 
 impl StoppedTaskRun {

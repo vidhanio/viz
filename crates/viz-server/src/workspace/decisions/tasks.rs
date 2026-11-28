@@ -35,7 +35,7 @@ use super::{runs::is_open, titles};
 
 /// Where a task's admission and execution stand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
+pub(crate) enum Phase {
     /// Recorded, never offered.
     Pending,
     /// The offer may have reached the receiver.
@@ -54,7 +54,7 @@ pub enum Phase {
 impl Phase {
     /// The receiver's durable thread and run, once known.
     #[must_use]
-    pub const fn receipt(self) -> Option<Received> {
+    pub(crate) const fn receipt(self) -> Option<Received> {
         match self {
             Self::Pending | Self::Offered | Self::Retracting => None,
             Self::Accepted(receipt) | Self::Cancelling(receipt) => Some(receipt),
@@ -64,7 +64,7 @@ impl Phase {
 
     /// Whether the offer may still be sent, so its payload must be kept.
     #[must_use]
-    pub const fn offerable(self) -> bool {
+    pub(crate) const fn offerable(self) -> bool {
         match self {
             Self::Pending | Self::Offered => true,
             Self::Retracting | Self::Accepted(_) | Self::Cancelling(_) | Self::Settled(_) => false,
@@ -74,7 +74,7 @@ impl Phase {
 
 /// How a result appears in the parent thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WakeMode {
+pub(crate) enum WakeMode {
     /// As an input that starts a run.
     Prompt,
     /// As a transcript entry only.
@@ -83,7 +83,7 @@ pub enum WakeMode {
 
 /// Whether the parent has the result yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivery {
+pub(crate) enum Delivery {
     Owed(WakeMode),
     /// Delivered, waking the run if it prompted one.
     Delivered(Option<RunId>),
@@ -91,20 +91,20 @@ pub enum Delivery {
 
 /// The persisted state decisions are made on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Task {
-    pub phase: Phase,
-    pub status: TaskStatus,
-    pub delivery: Delivery,
-    pub result: Option<String>,
-    pub error: Option<String>,
+pub(crate) struct Task {
+    pub(crate) phase: Phase,
+    pub(crate) status: TaskStatus,
+    pub(crate) delivery: Delivery,
+    pub(crate) result: Option<String>,
+    pub(crate) error: Option<String>,
     /// Not listed any more. The task stays, without its result, because the
     /// runs it woke belong to its family through it.
-    pub dismissed: bool,
+    pub(crate) dismissed: bool,
 }
 
 /// The step a persisted task needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
+pub(crate) enum Step {
     /// Record that the offer is about to leave.
     Offer,
     /// Send the offer, which may be a repetition.
@@ -123,7 +123,7 @@ pub enum Step {
 
 /// Derive the next step.
 #[must_use]
-pub const fn next(task: &Task) -> Step {
+pub(crate) const fn next(task: &Task) -> Step {
     let mode = match task.delivery {
         Delivery::Owed(mode) => mode,
         Delivery::Delivered(_) => return Step::Done,
@@ -146,7 +146,7 @@ pub const fn next(task: &Task) -> Step {
 
 /// What happened to a task.
 #[derive(Debug, Clone, Copy)]
-pub enum Command<'a> {
+pub(crate) enum Command<'a> {
     /// Its offer is about to be sent.
     Offer,
     /// The user or its parent cancelled it.
@@ -172,7 +172,7 @@ pub enum Command<'a> {
 
 /// The task after a command, or `None` when the command changes nothing.
 #[must_use]
-pub fn decide(task: &Task, command: Command<'_>) -> Option<Task> {
+pub(crate) fn decide(task: &Task, command: Command<'_>) -> Option<Task> {
     let next = match command {
         Command::Offer => match task.phase {
             Phase::Pending => task.moved(Phase::Offered),
@@ -245,7 +245,7 @@ pub fn decide(task: &Task, command: Command<'_>) -> Option<Task> {
 
 /// Whether the task failed before it got a thread.
 #[must_use]
-pub const fn refused(task: &Task) -> bool {
+pub(crate) const fn refused(task: &Task) -> bool {
     matches!(
         (task.phase, task.status),
         (Phase::Settled(None), TaskStatus::Failed)
@@ -256,7 +256,7 @@ pub const fn refused(task: &Task) -> bool {
 ///
 /// # Errors
 /// The task must be over, and its parent must know how it ended.
-pub fn dismiss(task: &Task) -> Result<Task, Rejection> {
+pub(crate) fn dismiss(task: &Task) -> Result<Task, Rejection> {
     if !is_settled(task.status) {
         return Err(Rejection::Unsettled);
     }
@@ -273,7 +273,7 @@ pub fn dismiss(task: &Task) -> Result<Task, Rejection> {
 
 /// What to do with a task whose parent thread is deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Orphan {
+pub(crate) enum Orphan {
     /// Nothing is left to stop.
     Remove,
     /// Stop it; its delivery, to no one, removes it.
@@ -282,7 +282,7 @@ pub enum Orphan {
 
 /// Release a deleted thread's task.
 #[must_use]
-pub fn orphan(task: &Task) -> Orphan {
+pub(crate) fn orphan(task: &Task) -> Orphan {
     if matches!(task.phase, Phase::Settled(_)) {
         return Orphan::Remove;
     }
@@ -354,7 +354,7 @@ impl Task {
 
     /// What the parent thread is told once the task settles.
     #[must_use]
-    pub fn report(&self, id: &TaskId, title: &str, environment: &str) -> String {
+    pub(crate) fn report(&self, id: &TaskId, title: &str, environment: &str) -> String {
         let location = self.phase.receipt().map_or_else(
             || environment.to_owned(),
             |receipt| format!("{environment} thread {}", receipt.thread),
@@ -377,7 +377,7 @@ impl Task {
 
 /// Whether a task has an outcome.
 #[must_use]
-pub const fn is_settled(status: TaskStatus) -> bool {
+pub(crate) const fn is_settled(status: TaskStatus) -> bool {
     match status {
         TaskStatus::Queued | TaskStatus::Running => false,
         TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => true,
@@ -388,7 +388,7 @@ pub const fn is_settled(status: TaskStatus) -> bool {
 ///
 /// # Errors
 /// Rejects an empty or oversized title.
-pub fn title(given: Option<&str>, text: &str) -> Result<String, Rejection> {
+pub(crate) fn title(given: Option<&str>, text: &str) -> Result<String, Rejection> {
     let Some(given) = given else {
         return Ok(titles::from_prompt(text));
     };
@@ -401,7 +401,7 @@ pub fn title(given: Option<&str>, text: &str) -> Result<String, Rejection> {
 
 /// Why a task cannot be delegated or admitted.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Rejection {
+pub(crate) enum Rejection {
     #[error("unknown environment {0}")]
     UnknownEnvironment(String),
     #[error("task requires nonempty text")]
@@ -430,11 +430,11 @@ pub enum Rejection {
 
 /// The parent thread as a delegation finds it.
 #[derive(Debug, Clone, Copy)]
-pub struct Delegator {
+pub(crate) struct Delegator {
     /// Its running run.
-    pub active: Option<RunId>,
+    pub(crate) active: Option<RunId>,
     /// That run's family is being stopped.
-    pub stopping: bool,
+    pub(crate) stopping: bool,
 }
 
 /// Choose the run a new task belongs to. `turn` is the run an agent delegates
@@ -443,7 +443,7 @@ pub struct Delegator {
 /// # Errors
 /// An agent cannot delegate from a run that ended, and no one can add to a
 /// family that is being stopped.
-pub fn open(parent: Delegator, turn: Option<RunId>) -> Result<Option<RunId>, Rejection> {
+pub(crate) fn open(parent: Delegator, turn: Option<RunId>) -> Result<Option<RunId>, Rejection> {
     if turn.is_some() && turn != parent.active {
         return Err(Rejection::StaleRun);
     }
@@ -457,7 +457,7 @@ pub fn open(parent: Delegator, turn: Option<RunId>) -> Result<Option<RunId>, Rej
 ///
 /// # Errors
 /// Rejects empty or whitespace-only text.
-pub fn validate_request(text: &str) -> Result<(), Rejection> {
+pub(crate) fn validate_request(text: &str) -> Result<(), Rejection> {
     if text.trim().is_empty() {
         return Err(Rejection::EmptyText);
     }
@@ -466,9 +466,9 @@ pub fn validate_request(text: &str) -> Result<(), Rejection> {
 
 /// A root run and the delivery obligations for its descendants.
 #[derive(Debug)]
-pub struct Family {
+pub(crate) struct Family {
     outcome: Option<Run>,
-    pub active: Vec<RunId>,
+    pub(crate) active: Vec<RunId>,
     pending_delivery: bool,
     cancelled_run: bool,
 }
@@ -478,7 +478,7 @@ impl Family {
     /// the most recent wake's outcome unless cancellation won anywhere in the
     /// family.
     #[must_use]
-    pub fn from_runs(
+    pub(crate) fn from_runs(
         mut outcome: Option<Run>,
         mut wakes: Vec<Run>,
         pending_delivery: bool,
@@ -517,21 +517,21 @@ impl Family {
     /// Persist the stop intent before requesting cancellation from any
     /// descendants.
     #[must_use]
-    pub const fn should_record_stop(&self, requested: bool, recorded: bool) -> bool {
+    pub(crate) const fn should_record_stop(&self, requested: bool, recorded: bool) -> bool {
         (requested || self.cancelled_run) && self.pending() && !recorded
     }
 
     /// Stop is complete only after the running family and outstanding
     /// deliveries drain.
     #[must_use]
-    pub const fn pending(&self) -> bool {
+    pub(crate) const fn pending(&self) -> bool {
         !self.active.is_empty() || self.pending_delivery
     }
 
     /// Report running until all replies are delivered; cancellation wins once
     /// drained.
     #[must_use]
-    pub fn progress(self, thread: ThreadId, run: RunId, stopped: bool) -> Option<Run> {
+    pub(crate) fn progress(self, thread: ThreadId, run: RunId, stopped: bool) -> Option<Run> {
         if self.pending() {
             Some(
                 self.outcome
@@ -558,7 +558,7 @@ impl Family {
 /// What a wake reports: the task's result, or a later continuation of the
 /// child, identified by its run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WakeSource {
+pub(crate) enum WakeSource {
     Result,
     Continuation(RunId),
 }
@@ -567,7 +567,7 @@ impl WakeSource {
     /// The durable key of the wake among its task's wakes: `None` for the
     /// result, otherwise the continuation's run.
     #[must_use]
-    pub const fn sequence(self) -> Option<RunId> {
+    pub(crate) const fn sequence(self) -> Option<RunId> {
         match self {
             Self::Result => None,
             Self::Continuation(run) => Some(run),
@@ -577,7 +577,7 @@ impl WakeSource {
 
 /// A wake is keyed by its task and source within the receiving thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wake {
+pub(crate) enum Wake {
     Replay(Option<RunId>),
     MissingThread,
     Append(WakeMode),
@@ -586,7 +586,7 @@ pub enum Wake {
 /// Decide whether a wake may create a transcript entry and optional run.
 #[must_use]
 #[expect(clippy::option_option, reason = "a recorded wake need not have a run")]
-pub const fn wake(previous: Option<Option<RunId>>, exists: bool, mode: WakeMode) -> Wake {
+pub(crate) const fn wake(previous: Option<Option<RunId>>, exists: bool, mode: WakeMode) -> Wake {
     match (previous, exists) {
         (Some(run), _) => Wake::Replay(run),
         (None, false) => Wake::MissingThread,
@@ -596,7 +596,7 @@ pub const fn wake(previous: Option<Option<RunId>>, exists: bool, mode: WakeMode)
 
 /// How the receiver answers an offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Admission {
+pub(crate) enum Admission {
     /// The offer was admitted before.
     Replay(Received),
     Create,
@@ -607,7 +607,10 @@ pub enum Admission {
 ///
 /// # Errors
 /// Refuses a retracted task.
-pub const fn admit(receipt: Option<Received>, retracted: bool) -> Result<Admission, Rejection> {
+pub(crate) const fn admit(
+    receipt: Option<Received>,
+    retracted: bool,
+) -> Result<Admission, Rejection> {
     match (receipt, retracted) {
         (Some(receipt), _) => Ok(Admission::Replay(receipt)),
         (None, true) => Err(Rejection::Retracted),
@@ -617,19 +620,19 @@ pub const fn admit(receipt: Option<Received>, retracted: bool) -> Result<Admissi
 
 /// The thread an offer names, and the offer's demands on it.
 #[derive(Debug, Clone, Copy)]
-pub struct Reuse<'a> {
-    pub offer: &'a ReceiveTask,
-    pub parent: Option<ThreadId>,
-    pub parent_environment: Option<&'a str>,
-    pub harness: &'a str,
-    pub project: Option<&'a str>,
+pub(crate) struct Reuse<'a> {
+    pub(crate) offer: &'a ReceiveTask,
+    pub(crate) parent: Option<ThreadId>,
+    pub(crate) parent_environment: Option<&'a str>,
+    pub(crate) harness: &'a str,
+    pub(crate) project: Option<&'a str>,
 }
 
 /// Admit another task into a child thread, which keeps its harness and place.
 ///
 /// # Errors
 /// Only the parent that created the thread may reuse it, unchanged.
-pub fn reuse(reuse: Reuse<'_>) -> Result<(), Rejection> {
+pub(crate) fn reuse(reuse: Reuse<'_>) -> Result<(), Rejection> {
     let ReceiveTask {
         parent,
         origin_environment,
@@ -658,22 +661,28 @@ pub fn reuse(reuse: Reuse<'_>) -> Result<(), Rejection> {
 /// A result delivered to a parent run can wake another local run in that
 /// family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WakeEdge {
-    pub parent: RunId,
-    pub wake: RunId,
+pub(crate) struct WakeEdge {
+    pub(crate) parent: RunId,
+    pub(crate) wake: RunId,
 }
 
 /// Compute all runs in the family, including the root and descendant
 /// follow-ups.
 #[must_use]
-pub fn descendants(root: RunId, edges: impl IntoIterator<Item = WakeEdge>) -> HashSet<RunId> {
+pub(crate) fn descendants(
+    root: RunId,
+    edges: impl IntoIterator<Item = WakeEdge>,
+) -> HashSet<RunId> {
     reachable(root, edges.into_iter().map(|edge| (edge.parent, edge.wake)))
 }
 
 /// Find receipt candidates by tracing the preceding prompt back through its
 /// wakes.
 #[must_use]
-pub fn ancestors(original: RunId, edges: impl IntoIterator<Item = WakeEdge>) -> HashSet<RunId> {
+pub(crate) fn ancestors(
+    original: RunId,
+    edges: impl IntoIterator<Item = WakeEdge>,
+) -> HashSet<RunId> {
     reachable(
         original,
         edges.into_iter().map(|edge| (edge.wake, edge.parent)),
@@ -700,12 +709,12 @@ fn reachable(origin: RunId, edges: impl IntoIterator<Item = (RunId, RunId)>) -> 
 /// A task this environment admitted, kept for as long as its thread may
 /// continue.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Receipt {
-    pub environment: String,
-    pub task: TaskId,
-    pub run: RunId,
+pub(crate) struct Receipt {
+    pub(crate) environment: String,
+    pub(crate) task: TaskId,
+    pub(crate) run: RunId,
     /// The parent stopped the task's family.
-    pub stopped: bool,
+    pub(crate) stopped: bool,
 }
 
 /// The tasks to report an agent's own continuation to, with the text to
@@ -716,7 +725,7 @@ pub struct Receipt {
 /// not, by a result delivered to it. A prompt from anyone else breaks the
 /// association.
 #[must_use]
-pub fn continued(
+pub(crate) fn continued(
     continuation: &Run,
     preceding: Option<(RunId, RunStatus)>,
     edges: impl IntoIterator<Item = WakeEdge>,
@@ -744,7 +753,7 @@ pub fn continued(
 
 /// How the parent's environment answers a reported continuation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FollowUp {
+pub(crate) enum FollowUp {
     /// The task's own result has yet to be delivered; ask again.
     Later,
     /// Nothing to tell the parent.
@@ -757,7 +766,7 @@ pub enum FollowUp {
 ///
 /// # Errors
 /// Refuses a report from a thread other than the task's.
-pub fn follow_up(
+pub(crate) fn follow_up(
     task: Option<&Task>,
     child: ThreadId,
     stopped: bool,
