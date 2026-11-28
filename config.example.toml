@@ -1,7 +1,8 @@
 # Copy to ~/.config/viz/config.toml ($XDG_CONFIG_HOME/viz/config.toml).
 # One file for every viz program; each reads only its own table (clients also read [client]) and ignores the rest.
 # Override the path with $VIZ_SERVER_CONFIG, $VIZ_DESKTOP_CONFIG or $VIZ_CLI_CONFIG
-# (or --config). A missing file or table uses defaults.
+# (or --config). A missing default file or missing table uses defaults; an explicit
+# --config or $VIZ_*_CONFIG path must exist.
 # With Home Manager, use programs.viz.settings instead.
 #
 # Secrets accept "inline", { file = "/run/secrets/x" } (one trailing line ending

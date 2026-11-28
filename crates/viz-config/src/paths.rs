@@ -49,11 +49,13 @@ impl Paths {
     }
 }
 
-/// Locates the per-user runtime directory, including Linux login sessions
-/// that do not export `XDG_RUNTIME_DIR`, with the state directory as fallback.
+/// Locates viz's per-user runtime directory (`$XDG_RUNTIME_DIR/viz`, or
+/// `/run/user/<uid>/viz` on Linux), falling back to the state directory.
 #[must_use]
 pub fn runtime_dir() -> Option<PathBuf> {
-    login_runtime_dir().or_else(|| state_dir().ok())
+    login_runtime_dir()
+        .map(|dir| dir.join("viz"))
+        .or_else(|| state_dir().ok())
 }
 
 fn login_runtime_dir() -> Option<PathBuf> {
@@ -141,6 +143,11 @@ pub fn var(key: &str) -> Option<PathBuf> {
 
 fn xdg(key: &'static str, fallback: &str) -> Result<PathBuf> {
     var(key)
-        .or_else(|| var("HOME").map(|home| home.join(fallback)))
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            var("HOME")
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(fallback))
+        })
         .ok_or(Error::NoHome { var: key })
 }

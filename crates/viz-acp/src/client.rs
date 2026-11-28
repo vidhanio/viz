@@ -75,14 +75,16 @@ impl Client {
         ));
         let stop = CancellationToken::new();
         let shutdown = stop.clone().drop_guard();
-        let dead = harnesses.launch(
-            config,
-            cwd,
-            Arc::clone(&connection),
-            lines,
-            updates,
-            stop.clone(),
-        )?;
+        let dead = harnesses
+            .launch(
+                config,
+                cwd,
+                Arc::clone(&connection),
+                lines,
+                updates,
+                stop.clone(),
+            )
+            .await?;
 
         let hello = connection.request(
             InitializeRequest::new(ProtocolVersion::V1)

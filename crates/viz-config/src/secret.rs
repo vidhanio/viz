@@ -1,22 +1,50 @@
 //! Secrets given inline, in a file, or in an environment variable.
 
-use std::{env, fmt, fs, io, path::PathBuf};
+use std::{
+    env, fmt,
+    fs::OpenOptions,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+};
 
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretBox, SecretString};
 use serde::Deserialize;
+
+/// Maximum byte size accepted when reading a secret from disk.
+pub const MAX_SECRET_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSecret {
+    file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvSecret {
+    env: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSecret {
+    Inline(SecretString),
+    File(FileSecret),
+    Env(EnvSecret),
+}
 
 /// A secret given inline, read from a file, or read from an environment
 /// variable.
 ///
 /// ```toml
-/// token = "inline"                         # discouraged outside throwaway setups
+/// token = "inline"                      # discouraged outside throwaway setups
 /// token = { file = "/run/secrets/viz" } # sops-nix, agenix, systemd credentials
 /// token = { env = "VIZ_TOKEN" }
 /// ```
 ///
 /// `Debug` never shows an inline value.
 #[derive(Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(from = "RawSecret")]
 pub enum Secret {
     /// The secret value itself.
     Inline(SecretString),
@@ -31,6 +59,16 @@ pub enum Secret {
         /// Name of the variable.
         env: String,
     },
+}
+
+impl From<RawSecret> for Secret {
+    fn from(raw: RawSecret) -> Self {
+        match raw {
+            RawSecret::Inline(value) => Self::Inline(value),
+            RawSecret::File(FileSecret { file }) => Self::File { file },
+            RawSecret::Env(EnvSecret { env }) => Self::Env { env },
+        }
+    }
 }
 
 impl fmt::Debug for Secret {
@@ -49,28 +87,19 @@ impl Secret {
     /// # Errors
     ///
     /// Returns a [`ResolveSecretError`] if the file or variable can't be read,
-    /// or the value is empty.
+    /// the file is not a regular file or exceeds [`MAX_SECRET_BYTES`], or the
+    /// value is empty.
     pub fn resolve(&self) -> Result<SecretString, ResolveSecretError> {
         let value = match self {
             Self::Inline(value) => value.clone(),
-            Self::File { file } => {
-                let mut value =
-                    fs::read_to_string(file).map_err(|source| ResolveSecretError::File {
-                        path: file.clone(),
-                        source,
-                    })?;
-                if value.ends_with('\n') {
-                    value.pop();
-                    if value.ends_with('\r') {
-                        value.pop();
-                    }
-                }
-                value.into()
-            }
+            Self::File { file } => read_secret_file(file)?,
             Self::Env { env } => env::var(env)
-                .map_err(|source| ResolveSecretError::Env {
+                .map_err(|error| ResolveSecretError::Env {
                     name: env.clone(),
-                    source,
+                    reason: match error {
+                        env::VarError::NotPresent => "variable is unset",
+                        env::VarError::NotUnicode(_) => "variable is not valid UTF-8",
+                    },
                 })?
                 .into(),
         };
@@ -83,6 +112,73 @@ impl Secret {
     }
 }
 
+fn read_secret_file(path: &Path) -> Result<SecretString, ResolveSecretError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_nonblock(&mut options);
+    let file = options
+        .open(path)
+        .map_err(|source| ResolveSecretError::File {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let meta = file.metadata().map_err(|source| ResolveSecretError::File {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(ResolveSecretError::File {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "secret path is not a regular file",
+            ),
+        });
+    }
+    if meta.len() > MAX_SECRET_BYTES as u64 {
+        return Err(ResolveSecretError::TooLarge {
+            path: path.to_path_buf(),
+            limit: MAX_SECRET_BYTES,
+        });
+    }
+    let mut bytes = SecretBox::new(Box::new(Vec::with_capacity(MAX_SECRET_BYTES + 2)));
+    file.take(MAX_SECRET_BYTES as u64 + 1)
+        .read_to_end(bytes.expose_secret_mut())
+        .map_err(|source| ResolveSecretError::File {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let raw = bytes.expose_secret();
+    if raw.len() > MAX_SECRET_BYTES {
+        return Err(ResolveSecretError::TooLarge {
+            path: path.to_path_buf(),
+            limit: MAX_SECRET_BYTES,
+        });
+    }
+    let raw = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(raw);
+    let text = std::str::from_utf8(raw).map_err(|_| ResolveSecretError::File {
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidData, "secret file is not valid UTF-8"),
+    })?;
+    Ok(SecretString::new(text.into()))
+}
+
+#[cfg(unix)]
+fn apply_nonblock(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let flags = (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY)
+        .bits()
+        .cast_signed();
+    options.custom_flags(flags);
+}
+
+#[cfg(not(unix))]
+fn apply_nonblock(_options: &mut OpenOptions) {}
+
 /// Why a [`Secret`] didn't resolve.
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveSecretError {
@@ -94,13 +190,21 @@ pub enum ResolveSecretError {
         /// The underlying I/O error.
         source: io::Error,
     },
+    /// The secret's file exceeded [`MAX_SECRET_BYTES`].
+    #[error("resolving secret: {path} exceeds {limit}-byte limit")]
+    TooLarge {
+        /// The file.
+        path: PathBuf,
+        /// Maximum permitted byte length.
+        limit: usize,
+    },
     /// The secret's environment variable is unset or not Unicode.
-    #[error("resolving secret: ${name}: {source}")]
+    #[error("resolving secret: ${name}: {reason}")]
     Env {
         /// The variable's name.
         name: String,
-        /// Why it couldn't be read.
-        source: env::VarError,
+        /// Why it couldn't be read, without including the value.
+        reason: &'static str,
     },
     /// The secret resolved to an empty value.
     #[error("resolving secret: {secret:?} is empty")]

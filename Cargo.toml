@@ -14,7 +14,6 @@ name = "viz"
 
 [workspace.dependencies]
 agent-client-protocol = "~5.5.0"
-async-trait = "0.1"
 anyhow = "1"
 axum = "0.8"
 base64 = "0.23"
@@ -27,7 +26,6 @@ fontique = { version = "0.12", default-features = false, features = [
   "fontconfig-dlopen",
 ] }
 futures-util = { version = "0.3", default-features = false }
-futures = "0.3"
 git2 = { version = "0.21", default-features = false }
 hex = "0.4"
 ignore = "0.4"
@@ -47,6 +45,12 @@ mime_guess = "2"
 notify = "8"
 nucleo-matcher = "0.3"
 percent-encoding = "2"
+process-wrap = { version = "11", default-features = false, features = [
+  "tokio1",
+  "kill-on-drop",
+  "process-group",
+  "job-object",
+] }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false }

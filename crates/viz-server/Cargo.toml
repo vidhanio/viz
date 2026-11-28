@@ -14,15 +14,12 @@ toasty-core.workspace = true
 toasty-driver-sqlite.workspace = true
 jiff.workspace = true
 anyhow.workspace = true
-async-trait.workspace = true
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
-futures.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 image.workspace = true
-pulldown-cmark.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }

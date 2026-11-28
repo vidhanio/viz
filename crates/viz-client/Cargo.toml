@@ -12,7 +12,6 @@ shlex.workspace = true
 rustix = { workspace = true, features = ["process"] }
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
-serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [

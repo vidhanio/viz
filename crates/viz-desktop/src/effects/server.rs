@@ -511,13 +511,17 @@ impl Session<'_> {
                 result => result?,
             }
         }
+        let host = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
+            .await
+            .ok()
+            .flatten();
         dispatch_global(
             self.ui,
             ServerMsg::Connected {
                 session: self.id,
                 version: hello.version,
                 environment: hello.environment,
-                local_host: viz_config::local_host_fingerprint().as_ref() == Some(&hello.host.0),
+                local_host: host.as_ref() == Some(&hello.host.0),
                 rev,
                 environments: environments.environments,
                 harnesses,

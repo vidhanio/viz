@@ -209,7 +209,7 @@ fn control_path() -> Option<String> {
         os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
     };
 
-    let directory = viz_config::runtime_dir()?.join("viz");
+    let directory = viz_config::runtime_dir()?;
     let prefix = directory.join("ssh-");
     let prefix = prefix.to_str().filter(|path| {
         !path

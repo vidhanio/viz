@@ -94,7 +94,8 @@ fn main() -> Result<()> {
                 .init();
             let config = Config::load(cli.config.as_deref())?;
             let activation = daemon::activated_listener()?;
-            runtime()?.block_on(run(config, activation))
+            let host = viz_config::local_host_fingerprint();
+            runtime()?.block_on(run(config, activation, host))
         }
     }
 }
@@ -114,7 +115,11 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("starting Tokio")
 }
 
-async fn run(config: Config, activation: Option<std::os::unix::net::UnixListener>) -> Result<()> {
+async fn run(
+    config: Config,
+    activation: Option<std::os::unix::net::UnixListener>,
+    host: Option<String>,
+) -> Result<()> {
     let (unix, _socket_guard) = daemon::unix_listener(&config.socket, activation)?;
     let stop = CancellationToken::new();
     let signals = daemon::shutdown_signals(stop.clone())?;
@@ -131,6 +136,7 @@ async fn run(config: Config, activation: Option<std::os::unix::net::UnixListener
     listener.serve(dispatch);
     let server = Arc::new(Server::new(
         &config,
+        host,
         Arc::clone(&workspace),
         peers,
         Arc::clone(&tasks),

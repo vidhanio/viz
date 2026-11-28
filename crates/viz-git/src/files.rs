@@ -4,9 +4,8 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet},
-    io::{BufRead as _, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use ignore::WalkBuilder;
@@ -14,9 +13,13 @@ use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, blocking, check};
+use crate::{
+    Error, blocking, check,
+    command::{COMMAND_TIMEOUT, git, kill_group, wrap},
+};
 
 const MAX_ENTRIES_PER_ROOT: usize = 200_000;
 
@@ -53,18 +56,43 @@ pub async fn find_files(
     limit: usize,
     cancel: &CancellationToken,
 ) -> Result<Vec<FileMatch>, Error> {
-    let (root, query) = (root.to_owned(), query.to_owned());
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    check(cancel)?;
+    let canonical = tokio::fs::canonicalize(root).await?;
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let mut utf32 = Vec::new();
+    let mut selected = BinaryHeap::new();
+
+    let handled = scan_git_files(
+        &canonical,
+        &pattern,
+        &mut matcher,
+        &mut utf32,
+        &mut selected,
+        limit,
+        cancel,
+    )
+    .await?;
+
+    if handled {
+        return Ok(finalize_matches(
+            selected,
+            &pattern,
+            &mut matcher,
+            &mut utf32,
+        ));
+    }
+
+    let query = query.to_owned();
     blocking(cancel, move |cancel| {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let canonical = root.canonicalize()?;
         let pattern = Pattern::parse(&query, CaseMatching::Smart, Normalization::Smart);
         let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
         let mut utf32 = Vec::new();
         let mut selected = BinaryHeap::new();
-
-        if !scan_git_files(
+        scan_walk(
             &canonical,
             &pattern,
             &mut matcher,
@@ -72,44 +100,43 @@ pub async fn find_files(
             &mut selected,
             limit,
             cancel,
-        )? {
-            scan_walk(
-                &canonical,
-                &pattern,
-                &mut matcher,
-                &mut utf32,
-                &mut selected,
-                limit,
-                cancel,
-            )?;
-        }
-
-        Ok(selected
-            .into_sorted_vec()
-            .into_iter()
-            .map(|(Reverse(score), path, directory, display)| {
-                let mut positions = Vec::new();
-                pattern.indices(
-                    Utf32Str::new(&display, &mut utf32),
-                    &mut matcher,
-                    &mut positions,
-                );
-                positions.sort_unstable();
-                positions.dedup();
-                FileMatch {
-                    path,
-                    kind: if directory {
-                        PathKind::Directory
-                    } else {
-                        PathKind::File
-                    },
-                    score,
-                    positions,
-                }
-            })
-            .collect())
+        )?;
+        Ok(finalize_matches(
+            selected,
+            &pattern,
+            &mut matcher,
+            &mut utf32,
+        ))
     })
     .await
+}
+
+fn finalize_matches(
+    selected: BinaryHeap<Ranked>,
+    pattern: &Pattern,
+    matcher: &mut Matcher,
+    utf32: &mut Vec<char>,
+) -> Vec<FileMatch> {
+    selected
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(Reverse(score), path, directory, display)| {
+            let mut positions = Vec::new();
+            pattern.indices(Utf32Str::new(&display, utf32), matcher, &mut positions);
+            positions.sort_unstable();
+            positions.dedup();
+            FileMatch {
+                path,
+                kind: if directory {
+                    PathKind::Directory
+                } else {
+                    PathKind::File
+                },
+                score,
+                positions,
+            }
+        })
+        .collect()
 }
 
 fn push_candidate(
@@ -134,10 +161,10 @@ fn push_candidate(
     }
 }
 
-/// Streams `git ls-files -z` when `root` sits inside a Git repository,
-/// returning `Ok(true)` if Git handled the scan or `Ok(false)` to fall back to
-/// `ignore::WalkBuilder`.
-fn scan_git_files(
+/// Streams `git ls-files -z` through the shared Git subprocess wrapper when
+/// `root` sits inside a Git repository, returning `Ok(true)` if Git handled the
+/// scan or `Ok(false)` to fall back to `ignore::WalkBuilder`.
+async fn scan_git_files(
     root: &Path,
     pattern: &Pattern,
     matcher: &mut Matcher,
@@ -146,12 +173,18 @@ fn scan_git_files(
     limit: usize,
     cancel: &CancellationToken,
 ) -> Result<bool, Error> {
-    if crate::fast_head_branch(root).is_none() {
+    let root_for_head = root.to_owned();
+    let in_git = blocking(cancel, move |_| {
+        Ok(crate::fast_head_branch(&root_for_head).is_some())
+    })
+    .await?;
+    if !in_git {
         return Ok(false);
     }
-    let Ok(mut child) = Command::new("git")
-        .arg("-C")
-        .arg(root)
+
+    let mut command = git(root);
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "ls-files",
             "-z",
@@ -159,59 +192,81 @@ fn scan_git_files(
             "--others",
             "--exclude-standard",
         ])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    let Ok(mut child) = wrap(command).spawn() else {
         return Ok(false);
     };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let Some(stdout) = child.stdout().take() else {
+        kill_group(&mut child).await;
         return Ok(false);
     };
+
+    let deadline = tokio::time::Instant::now() + COMMAND_TIMEOUT;
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::with_capacity(256);
-    let mut seen_dirs = HashSet::new();
+    let mut seen_dirs = HashSet::<String>::new();
     let mut count = 0usize;
+
     loop {
-        if count.is_multiple_of(512) && cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Cancelled);
-        }
         buf.clear();
-        let read = reader.read_until(0, &mut buf)?;
-        if read == 0 {
-            break;
-        }
-        if buf.last() == Some(&0) {
-            buf.pop();
-        }
-        if buf.is_empty() {
-            continue;
+        let read = tokio::select! {
+            () = cancel.cancelled() => {
+                kill_group(&mut child).await;
+                return Err(Error::Cancelled);
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                kill_group(&mut child).await;
+                return Err(Error::Invalid("git command timed out"));
+            }
+            read = reader.read_until(0, &mut buf) => read,
+        };
+        match read {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                kill_group(&mut child).await;
+                return Err(error.into());
+            }
         }
         count += 1;
         if count > MAX_ENTRIES_PER_ROOT {
-            let _ = child.kill();
-            break;
+            kill_group(&mut child).await;
+            return Ok(true);
         }
-        let Ok(display) = std::str::from_utf8(&buf) else {
+        if count.is_multiple_of(1024) {
+            tokio::task::yield_now().await;
+        }
+        let Ok(display) = std::str::from_utf8(buf.strip_suffix(&[0]).unwrap_or(&buf)) else {
             continue;
         };
         push_candidate(display, false, pattern, matcher, utf32, selected, limit);
         let mut cursor = display;
         while let Some((parent, _)) = cursor.rsplit_once('/') {
-            if !seen_dirs.insert(parent.to_owned()) {
+            if seen_dirs.contains(parent) {
                 break;
             }
+            seen_dirs.insert(parent.to_owned());
             push_candidate(parent, true, pattern, matcher, utf32, selected, limit);
             cursor = parent;
         }
     }
-    let status = child.wait()?;
-    if count <= MAX_ENTRIES_PER_ROOT && !status.success() {
+
+    let result = tokio::select! {
+        () = cancel.cancelled() => Err(Error::Cancelled),
+        status = tokio::time::timeout_at(deadline, child.wait()) => status.map_or_else(
+            |_| Err(Error::Invalid("git command timed out")),
+            |status| status.map_err(Error::from),
+        ),
+    };
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            kill_group(&mut child).await;
+            return Err(error);
+        }
+    };
+    if !status.success() {
         selected.clear();
         return Ok(false);
     }

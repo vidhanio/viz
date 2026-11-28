@@ -82,6 +82,7 @@ struct PeerRpc(bool);
 impl Server {
     pub(crate) fn new(
         config: &Config,
+        host: Option<String>,
         workspace: Arc<Workspace>,
         peers: Arc<Peers>,
         tasks: Arc<Tasks>,
@@ -92,10 +93,7 @@ impl Server {
             peers,
             tasks,
             environment: config.environment.clone(),
-            host: HostId(
-                viz_config::local_host_fingerprint()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            ),
+            host: HostId(host.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())),
             stop,
         }
     }

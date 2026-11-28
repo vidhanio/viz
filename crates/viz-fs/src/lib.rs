@@ -1,5 +1,5 @@
 //! Root-confined, nonblocking filesystem access shared by `viz-server` and
-//! `viz-git`.
+//! `viz-desktop`.
 //!
 //! Every operation resolves a validated [`RelPath`] inside a
 //! [`cap_std::fs::Dir`] capability root, opens files with `O_NONBLOCK |
@@ -12,7 +12,6 @@ use std::{
     fmt,
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use cap_std::{
@@ -20,9 +19,9 @@ use cap_std::{
     fs::{Dir, File, OpenOptions},
 };
 
-/// Monotonic counter for unique sibling temporary filenames during atomic
-/// writes.
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Maximum bytes scanned while skipping lines before or after a requested
+/// [`LineWindowSpec`].
+const MAX_LINE_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Errors returned by confined filesystem operations.
 #[derive(Debug, thiserror::Error)]
@@ -151,8 +150,9 @@ impl Root {
     ///
     /// Returns [`FsError::Io`] if `path` cannot be opened as a directory.
     pub fn open(path: &Path) -> Result<Self, FsError> {
-        let dir = Dir::open_ambient_dir(path, ambient_authority())?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir: Dir::open_ambient_dir(path, ambient_authority())?,
+        })
     }
 
     /// Opens an existing regular file confined within this root using
@@ -184,16 +184,10 @@ impl Root {
     pub fn open_regular_nofollow(&self, rel: &RelPath) -> Result<RegularFile, FsError> {
         let (parent, leaf) = rel.split_parent_leaf();
         let parent_dir = match parent {
-            Some(parent_rel) => self.open_dir_nofollow(parent_rel)?,
+            Some(parent_rel) => self.open_dir_nofollow(parent_rel, false)?,
             None => self.dir.try_clone()?,
         };
-        let mut options = OpenOptions::new();
-        options.read(true);
-        apply_nonblock(&mut options, true);
-        let file = parent_dir
-            .open_with(leaf, &options)
-            .map_err(map_nofollow_err)?;
-        RegularFile::from_opened(file)
+        RegularFile::from_opened(open_leaf_nofollow(&parent_dir, leaf)?)
     }
 
     /// Atomically writes `bytes` to `rel` inside this root with owner-only
@@ -201,39 +195,21 @@ impl Root {
     ///
     /// # Errors
     ///
-    /// Returns [`FsError::Io`] if creating parent directories, writing,
-    /// syncing, or renaming fails.
+    /// Returns [`FsError::Symlink`] if a parent component is a symlink, or
+    /// [`FsError::Io`] if creating parent directories, writing, syncing, or
+    /// renaming fails.
     pub fn write_atomic_private(&self, rel: &RelPath, bytes: &[u8]) -> Result<(), FsError> {
         let (parent, leaf) = rel.split_parent_leaf();
         let parent_dir = match parent {
-            Some(parent_rel) => {
-                self.dir.create_dir_all(parent_rel)?;
-                self.dir.open_dir(parent_rel)?
-            }
+            Some(parent_rel) => self.open_dir_nofollow(parent_rel, true)?,
             None => self.dir.try_clone()?,
         };
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_name = format!(".viz-tmp-{pid}-{seq}");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        apply_nonblock(&mut options, true);
-        apply_mode(&mut options, 0o600);
-        let mut file = parent_dir.open_with(&tmp_name, &options)?;
-        let write_result = (|| -> io::Result<()> {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            Ok(())
-        })();
+        let (mut file, temp) = PrivateTemp::create(&parent_dir)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
         drop(file);
-        if let Err(error) = write_result {
-            let _ = parent_dir.remove_file(&tmp_name);
-            return Err(error.into());
-        }
-        if let Err(error) = parent_dir.rename(&tmp_name, &parent_dir, leaf) {
-            let _ = parent_dir.remove_file(&tmp_name);
-            return Err(error.into());
-        }
+        parent_dir.rename(&temp.name, &parent_dir, leaf)?;
+        temp.disarm();
         Ok(())
     }
 
@@ -254,12 +230,53 @@ impl Root {
         Ok(())
     }
 
-    fn open_dir_nofollow(&self, rel: &Path) -> Result<Dir, FsError> {
+    #[cfg(unix)]
+    fn open_dir_nofollow(&self, rel: &Path, create: bool) -> Result<Dir, FsError> {
+        use std::os::fd::AsFd as _;
+
+        use rustix::fs::{Mode, OFlags, openat};
+
         let mut current = self.dir.try_clone()?;
         for component in rel.components() {
             let Component::Normal(part) = component else {
                 return Err(FsError::InvalidPath("expected normal directory component"));
             };
+            if create {
+                create_dir_if_missing(&current, part)?;
+            }
+            let fd = openat(
+                current.as_fd(),
+                part,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| {
+                if errno == rustix::io::Errno::LOOP
+                    || (errno == rustix::io::Errno::NOTDIR
+                        && current
+                            .symlink_metadata(part)
+                            .is_ok_and(|meta| meta.is_symlink()))
+                {
+                    FsError::Symlink
+                } else {
+                    FsError::Io(io::Error::from(errno))
+                }
+            })?;
+            current = Dir::from_std_file(std::fs::File::from(fd));
+        }
+        Ok(current)
+    }
+
+    #[cfg(not(unix))]
+    fn open_dir_nofollow(&self, rel: &Path, create: bool) -> Result<Dir, FsError> {
+        let mut current = self.dir.try_clone()?;
+        for component in rel.components() {
+            let Component::Normal(part) = component else {
+                return Err(FsError::InvalidPath("expected normal directory component"));
+            };
+            if create {
+                create_dir_if_missing(&current, part)?;
+            }
             let meta = current.symlink_metadata(part)?;
             if meta.file_type().is_symlink() {
                 return Err(FsError::Symlink);
@@ -377,13 +394,15 @@ impl RegularFile {
         Ok(bytes)
     }
 
-    /// Reads a 1-based line window, bounding the response bytes and stopping
-    /// the scan at the end of the requested window or at EOF.
+    /// Reads a 1-based line window, bounding both skipped and returned bytes
+    /// and stopping the scan at the end of the requested window or at EOF.
     ///
     /// # Errors
     ///
-    /// Returns [`FsError::InvalidUtf8`] if the file starts with binary data or
-    /// the returned text is invalid UTF-8, or [`FsError::Io`] on read failure.
+    /// Returns [`FsError::InvalidUtf8`] if the file contains binary data or
+    /// the returned text is invalid UTF-8, [`FsError::TooLarge`] if reaching
+    /// `window.start` exceeds the scan limit, or [`FsError::Io`] on read
+    /// failure.
     pub fn read_line_window(
         self,
         window: LineWindowSpec,
@@ -398,9 +417,27 @@ impl RegularFile {
             return Err(FsError::InvalidUtf8);
         }
 
-        let mut current_line = 0u32;
-        while current_line < start_line - 1 && reader.skip_until(b'\n')? != 0 {
-            current_line += 1;
+        let mut scan_budget = MAX_LINE_SCAN_BYTES;
+        let (current_line, reached_start) =
+            scan_lines(&mut reader, start_line - 1, &mut scan_budget, &[])?;
+        if !reached_start {
+            return Err(FsError::TooLarge {
+                limit: MAX_LINE_SCAN_BYTES,
+            });
+        }
+
+        if max_bytes == 0 {
+            let has_more = !reader.fill_buf()?.is_empty();
+            let total_lines = (!has_more).then_some(current_line);
+            return Ok(TextWindow {
+                text: String::new(),
+                start_line,
+                line_count: 0,
+                total_lines,
+                truncated: start_line > 1 || has_more,
+                has_more,
+                size,
+            });
         }
 
         let mut out = Vec::new();
@@ -409,25 +446,35 @@ impl RegularFile {
         let mut deferred_line = false;
         while line_count < window.count.max(1) {
             let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 {
+                deferred_line = !reader.fill_buf()?.is_empty();
+                break;
+            }
             let before = out.len();
             let read = read_line_bounded(&mut reader, &mut out, remaining.saturating_add(1))?;
             if read == 0 {
                 break;
             }
+            let utf8_tail = utf8_tail(&out[before..])?;
             if read > remaining {
                 byte_capped = true;
                 if line_count == 0 {
                     let complete = out.ends_with(b"\n");
+                    if !complete {
+                        let (_, complete) =
+                            scan_lines(&mut reader, 1, &mut scan_budget, utf8_tail)?;
+                        deferred_line = !complete;
+                    }
                     out.truncate(max_bytes);
                     line_count = 1;
-                    if !complete {
-                        reader.skip_until(b'\n')?;
-                    }
                 } else {
                     out.truncate(before);
                     deferred_line = true;
                 }
                 break;
+            }
+            if !utf8_tail.is_empty() {
+                return Err(FsError::InvalidUtf8);
             }
             line_count += 1;
         }
@@ -475,10 +522,7 @@ pub fn sniff_mime(path: &Path, prefix: &[u8]) -> &'static str {
 }
 
 fn looks_binary(prefix: &[u8], truncated: bool) -> bool {
-    if prefix.contains(&0) {
-        return true;
-    }
-    decode_utf8_prefix(prefix, truncated).is_none()
+    utf8_tail(prefix).map_or(true, |tail| !truncated && !tail.is_empty())
 }
 
 fn read_line_bounded(
@@ -509,40 +553,183 @@ fn read_line_bounded(
     Ok(total)
 }
 
+/// Checks a byte slice and returns its incomplete final UTF-8 character, if
+/// any.
+fn utf8_tail(bytes: &[u8]) -> Result<&[u8], FsError> {
+    if bytes.contains(&0) {
+        return Err(FsError::InvalidUtf8);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => Ok(&[]),
+        Err(error) if error.error_len().is_none() => Ok(&bytes[error.valid_up_to()..]),
+        Err(_) => Err(FsError::InvalidUtf8),
+    }
+}
+
+/// Validates skipped bytes without allocating a line buffer. A UTF-8 character
+/// can straddle two reader buffers or the cut between a preview and its tail.
+fn scan_lines(
+    reader: &mut BufReader<File>,
+    target: u32,
+    budget: &mut u64,
+    prefix: &[u8],
+) -> Result<(u32, bool), FsError> {
+    let mut lines = 0;
+    let mut partial = !prefix.is_empty();
+    let mut tail = [0; 4];
+    let mut tail_len = prefix.len();
+    tail[..tail_len].copy_from_slice(prefix);
+    while lines < target {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if tail_len == 0 {
+                Ok((lines + u32::from(partial), true))
+            } else {
+                Err(FsError::InvalidUtf8)
+            };
+        }
+        if *budget == 0 {
+            return Ok((lines, false));
+        }
+        let max_take = usize::try_from(*budget)
+            .unwrap_or(usize::MAX)
+            .min(available.len());
+        let mut bytes = &available[..max_take];
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == b'\n' {
+                lines += 1;
+                if lines == target {
+                    bytes = &bytes[..=index];
+                    break;
+                }
+            }
+        }
+        let consumed = bytes.len();
+        partial = !bytes.ends_with(b"\n");
+        while tail_len > 0
+            && let Some((&byte, rest)) = bytes.split_first()
+        {
+            tail[tail_len] = byte;
+            tail_len = utf8_tail(&tail[..=tail_len])?.len();
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            let remainder = utf8_tail(bytes)?;
+            tail_len = remainder.len();
+            tail[..tail_len].copy_from_slice(remainder);
+        }
+        reader.consume(consumed);
+        *budget -= consumed as u64;
+    }
+    Ok((lines, true))
+}
+
+#[cfg(unix)]
+fn open_leaf_nofollow(dir: &Dir, leaf: &OsStr) -> Result<File, FsError> {
+    use std::os::fd::AsFd as _;
+
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let fd = openat(
+        dir.as_fd(),
+        leaf,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| map_nofollow_err(io::Error::from(errno)))?;
+    Ok(File::from_std(std::fs::File::from(fd)))
+}
+
+#[cfg(not(unix))]
+fn open_leaf_nofollow(dir: &Dir, leaf: &OsStr) -> Result<File, FsError> {
+    if dir.symlink_metadata(leaf)?.is_symlink() {
+        return Err(FsError::Symlink);
+    }
+    Ok(dir.open(leaf)?)
+}
+
 #[cfg(unix)]
 fn apply_nonblock(options: &mut OpenOptions, nofollow: bool) {
     use cap_std::fs::OpenOptionsExt as _;
+    use rustix::fs::OFlags;
 
-    let mut flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+    let mut flags = OFlags::NONBLOCK | OFlags::NOCTTY;
     if nofollow {
-        flags |= libc::O_NOFOLLOW;
+        flags |= OFlags::NOFOLLOW;
     }
-    options.custom_flags(flags);
+    options.custom_flags(flags.bits().cast_signed());
 }
 
 #[cfg(not(unix))]
 fn apply_nonblock(_options: &mut OpenOptions, _nofollow: bool) {}
 
-#[cfg(unix)]
-fn apply_mode(options: &mut OpenOptions, mode: u32) {
-    use cap_std::fs::OpenOptionsExt as _;
-
-    options.mode(mode);
+fn create_dir_if_missing(dir: &Dir, name: &OsStr) -> io::Result<()> {
+    match dir.create_dir(name) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
 }
 
-#[cfg(not(unix))]
-fn apply_mode(_options: &mut OpenOptions, _mode: u32) {}
+/// Both cleanup and publication use the opened directory. Looking up an
+/// ambient path again would let a concurrent directory replacement redirect
+/// the write.
+struct PrivateTemp<'a> {
+    dir: &'a Dir,
+    name: String,
+    armed: bool,
+}
+
+impl<'a> PrivateTemp<'a> {
+    fn create(dir: &'a Dir) -> io::Result<(File, Self)> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        apply_nonblock(&mut options, true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        for _ in 0..16 {
+            let name = format!(".viz-tmp-{}", uuid::Uuid::new_v4());
+            match dir.open_with(&name, &options) {
+                Ok(file) => {
+                    return Ok((
+                        file,
+                        Self {
+                            dir,
+                            name,
+                            armed: true,
+                        },
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary file name collision",
+        ))
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PrivateTemp<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.dir.remove_file(&self.name);
+        }
+    }
+}
 
 #[cfg(unix)]
 fn map_nofollow_err(error: io::Error) -> FsError {
-    if error.raw_os_error() == Some(libc::ELOOP) {
+    if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
         FsError::Symlink
     } else {
         FsError::Io(error)
     }
-}
-
-#[cfg(not(unix))]
-fn map_nofollow_err(error: io::Error) -> FsError {
-    FsError::Io(error)
 }

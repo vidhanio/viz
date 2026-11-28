@@ -39,7 +39,7 @@ impl Harnesses {
         self.exits.clone()
     }
 
-    pub(crate) fn launch(
+    pub(crate) async fn launch(
         &self,
         config: &HarnessConfig,
         cwd: &Path,
@@ -48,11 +48,19 @@ impl Harnesses {
         updates: UpdateSink,
         stop: CancellationToken,
     ) -> Result<CancellationToken> {
+        let env_specs = config.env.clone();
+        let secrets = tokio::task::spawn_blocking(move || resolve_secrets(&env_specs))
+            .await
+            .map_err(|source| Error::Spawn {
+                command: config.command.clone(),
+                source: std::io::Error::other(source),
+            })??;
         let actors = self.actors.lock().expect("ACP actor registry poisoned");
         if actors.is_closed() {
             return Err(Error::Closed("the workspace is shutting down".to_owned()));
         }
-        let harness = spawn(config, cwd, self.exits.clone())?;
+        let harness = spawn(config, cwd, &secrets, self.exits.clone())?;
+        drop(secrets);
         let dead = CancellationToken::new();
         actors.spawn(supervise(
             harness,
@@ -129,13 +137,23 @@ struct Harness {
     pub stderr: tokio::process::ChildStderr,
 }
 
-fn spawn(config: &HarnessConfig, cwd: &Path, exits: ExitWatcher) -> Result<Harness> {
+fn spawn(
+    config: &HarnessConfig,
+    cwd: &Path,
+    secrets: &BTreeMap<String, viz_config::SecretString>,
+    exits: ExitWatcher,
+) -> Result<Harness> {
     let label = &config.command;
-    let mut child = Command::new(&config.command)
+    let mut command = Command::new(&config.command);
+    command
         .args(&config.args)
         .current_dir(cwd)
         .env_clear()
-        .envs(launch_env(config)?)
+        .envs(runtime_env());
+    for (name, value) in secrets {
+        command.env(name, viz_config::ExposeSecret::expose_secret(value));
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -168,20 +186,17 @@ fn spawn(config: &HarnessConfig, cwd: &Path, exits: ExitWatcher) -> Result<Harne
     })
 }
 
-fn launch_env(config: &HarnessConfig) -> Result<BTreeMap<String, String>> {
+fn resolve_secrets(
+    specs: &BTreeMap<String, viz_config::Secret>,
+) -> Result<BTreeMap<String, viz_config::SecretString>> {
     let mut env = BTreeMap::new();
-    for (name, secret) in &config.env {
+    for (name, secret) in specs {
         let value = secret
             .resolve()
             .map_err(|_| Error::Environment(name.clone()))?;
-        env.insert(
-            name.clone(),
-            viz_config::ExposeSecret::expose_secret(&value).to_owned(),
-        );
+        env.insert(name.clone(), value);
     }
-    let mut inherited: BTreeMap<_, _> = runtime_env().collect();
-    inherited.extend(env);
-    Ok(inherited)
+    Ok(env)
 }
 
 pub fn runtime_env() -> impl Iterator<Item = (String, String)> {

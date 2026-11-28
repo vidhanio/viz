@@ -1,9 +1,16 @@
 //! Host identity shared by the daemon and local desktop.
 
-/// Reads the platform machine identifier and hashes it for the wire.
-/// A missing identifier cannot establish that two processes share a host.
+use std::sync::OnceLock;
+
+/// Reads the platform machine identifier once per process and hashes it for the
+/// wire. A missing identifier cannot establish that two processes share a host.
 #[must_use]
 pub fn local_host_fingerprint() -> Option<String> {
+    static FINGERPRINT: OnceLock<Option<String>> = OnceLock::new();
+    FINGERPRINT.get_or_init(compute_host_fingerprint).clone()
+}
+
+fn compute_host_fingerprint() -> Option<String> {
     use sha2::{Digest as _, Sha256};
 
     let id = local_machine_id()?;

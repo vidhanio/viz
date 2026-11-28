@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Error, check,
-    command::{clone_failure, git},
+    command::{COMMAND_TIMEOUT, clone_failure, git, kill_group, wrap},
 };
 
 /// The Git transfer stage and reported percentage, when available.
@@ -26,8 +26,48 @@ pub enum ClonePhase {
     CheckingOut,
 }
 
-/// Clone into a fresh directory. Cancellation kills the Git child and drops its
-/// staging directory.
+/// Staging directory whose creation and recursive removal run on the blocking
+/// pool so large aborted clones never stall Tokio worker threads.
+struct AsyncTempDir(Option<tempfile::TempDir>);
+
+impl AsyncTempDir {
+    async fn create_in(parent: &Path) -> Result<Self, Error> {
+        let parent = parent.to_owned();
+        tokio::task::spawn_blocking(move || {
+            tempfile::tempdir_in(&parent).map(|dir| Self(Some(dir)))
+        })
+        .await?
+        .map_err(Error::from)
+    }
+
+    fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .expect("staging directory still present")
+            .path()
+    }
+
+    async fn close(mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+        }
+    }
+}
+
+impl Drop for AsyncTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || drop(dir));
+            } else {
+                drop(dir);
+            }
+        }
+    }
+}
+
+/// Clone into a fresh directory. Cancellation kills the Git process group and
+/// drops its staging directory off the async runtime.
 ///
 /// # Errors
 /// Returns an error if the destination already exists, cloning fails, or
@@ -43,10 +83,23 @@ pub async fn clone_repository(
         .filter(|_| destination.is_absolute())
         .ok_or(Error::Invalid("absolute clone destination"))?;
     check(cancel)?;
-    let temp = tempfile::tempdir_in(parent)?;
-    let checkout = temp.path().join("checkout");
-    let mut command = tokio::process::Command::from(git(parent));
-    let mut child = command
+    let temp = AsyncTempDir::create_in(parent).await?;
+    let result = clone_into(url, parent, temp.path(), destination, cancel, report).await;
+    temp.close().await;
+    result
+}
+
+async fn clone_into(
+    url: &str,
+    parent: &Path,
+    staging: &Path,
+    destination: &Path,
+    cancel: &CancellationToken,
+    report: impl Fn(CloneProgress) + Send + Sync,
+) -> Result<(), Error> {
+    let checkout = staging.join("checkout");
+    let mut command = git(parent);
+    command
         .arg("clone")
         .arg("--progress")
         .arg("--")
@@ -54,11 +107,10 @@ pub async fn clone_repository(
         .arg(&checkout)
         .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = wrap(command).spawn()?;
     let stderr = child
-        .stderr
+        .stderr()
         .take()
         .ok_or(Error::Invalid("clone stderr pipe"))?;
     let mut stderr = BufReader::new(stderr);
@@ -92,19 +144,22 @@ pub async fn clone_repository(
         }
         Ok::<_, io::Error>(())
     };
-    tokio::select! {
-        () = cancel.cancelled() => {
-            let _ = child.kill().await;
-            return Err(Error::Cancelled);
+    let result = tokio::select! {
+        () = cancel.cancelled() => Err(Error::Cancelled),
+        result = tokio::time::timeout(COMMAND_TIMEOUT, async {
+            read.await?;
+            child.wait().await
+        }) => result.map_or_else(
+            |_| Err(Error::Invalid("git clone timed out")),
+            |status| status.map_err(Error::from),
+        ),
+    };
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            kill_group(&mut child).await;
+            return Err(error);
         }
-        result = read => result?,
-    }
-    let status = tokio::select! {
-        () = cancel.cancelled() => {
-            let _ = child.kill().await;
-            return Err(Error::Cancelled);
-        }
-        status = child.wait() => status?,
     };
     if !status.success() {
         return Err(clone_failure(status, &diagnostic));

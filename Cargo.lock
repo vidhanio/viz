@@ -3012,6 +3012,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3897,6 +3909,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "process-wrap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
+dependencies = [
+ "futures",
+ "indexmap 2.14.2",
+ "nix",
+ "tokio",
+ "windows",
 ]
 
 [[package]]
@@ -6312,7 +6337,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "serde",
  "tokio",
  "tracing-subscriber",
  "viz-client",
@@ -6349,7 +6373,6 @@ dependencies = [
  "bytes",
  "futures-util",
  "rustix 1.1.6",
- "serde",
  "serde_json",
  "shlex",
  "thiserror 2.0.21",
@@ -6379,7 +6402,6 @@ name = "viz-core"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "viz-protocol",
 ]
@@ -6424,9 +6446,10 @@ version = "0.1.0"
 dependencies = [
  "cap-std",
  "infer",
- "libc",
  "mime_guess",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -6437,6 +6460,7 @@ dependencies = [
  "ignore",
  "notify",
  "nucleo-matcher",
+ "process-wrap",
  "regex",
  "tempfile",
  "thiserror 2.0.21",
@@ -6464,19 +6488,16 @@ name = "viz-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
  "base64 0.23.1",
  "bytes",
  "clap",
- "futures",
  "futures-util",
  "hex",
  "image",
  "jiff 1.0.2",
  "listenfd",
  "mime_guess",
- "pulldown-cmark",
  "rustls",
  "schemars 1.2.3",
  "sd-notify",

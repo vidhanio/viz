@@ -1,30 +1,136 @@
-//! Debounced invalidation for worktree and repository metadata.
+//! Debounced, ignore-aware invalidation for worktree and repository metadata.
+//!
+//! Uses a single [`RecommendedWatcher`] per checkout and registers
+//! non-recursive watches only on non-ignored directories discovered via
+//! [`ignore::WalkBuilder`] (plus `.git` metadata), avoiding inotify exhaustion
+//! and spurious refreshes from ignored build trees such as `target/` or
+//! `node_modules/`.
 
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use ignore::WalkBuilder;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::mpsc;
+use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Error, Repository, blocking};
 
-/// Receives coalesced status invalidations while the watcher is alive.
-pub struct StatusWatch {
-    _watcher: RecommendedWatcher,
-    events: mpsc::Receiver<Result<(), notify::Error>>,
-    debounce: Duration,
+/// Maximum distinct checkout paths buffered between wakeups before falling back
+/// to a directory rescan.
+const MAX_PENDING_PATHS: usize = 1024;
+
+#[derive(Default)]
+struct WatchState {
+    metadata_dirty: bool,
+    rescan_dirs: bool,
+    rescan_refs: bool,
+    error: Option<notify::Error>,
+    checkout_paths: HashSet<PathBuf>,
 }
+
+struct WatchInbox {
+    state: Mutex<WatchState>,
+    wake: Notify,
+}
+
+impl WatchInbox {
+    fn push(&self, event: Result<notify::Event, notify::Error>, metadata: &[PathBuf; 2]) {
+        let mut state = self.state.lock().expect("status watch state poisoned");
+        let mut notify_now = false;
+        match event {
+            Err(error) => {
+                state.error.get_or_insert(error);
+                notify_now = true;
+            }
+            Ok(event) => {
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+                if event.need_rescan() || event.paths.is_empty() {
+                    state.metadata_dirty = true;
+                    state.rescan_dirs = true;
+                    state.rescan_refs = true;
+                    notify_now = true;
+                } else {
+                    for path in event.paths {
+                        if let Some(rel) =
+                            metadata.iter().find_map(|dir| path.strip_prefix(dir).ok())
+                        {
+                            if affects_metadata(rel)
+                                && path.extension().is_none_or(|ext| ext != "lock")
+                            {
+                                state.metadata_dirty = true;
+                                state.rescan_dirs |= matches!(
+                                    rel.to_str(),
+                                    Some("info" | "info/exclude" | "config" | "config.worktree")
+                                );
+                                if rel
+                                    .components()
+                                    .next()
+                                    .is_some_and(|c| c.as_os_str() == "refs")
+                                {
+                                    state.rescan_refs = true;
+                                }
+                                notify_now = true;
+                            }
+                        } else {
+                            if state.checkout_paths.len() < MAX_PENDING_PATHS {
+                                state.checkout_paths.insert(path);
+                            } else {
+                                state.metadata_dirty = true;
+                                state.rescan_dirs = true;
+                            }
+                            notify_now = true;
+                        }
+                    }
+                }
+            }
+        }
+        drop(state);
+        if notify_now {
+            self.wake.notify_one();
+        }
+    }
+}
+
+/// Receives coalesced, ignore-filtered status invalidations while the watcher
+/// is alive.
+pub struct StatusWatch {
+    watcher: RecommendedWatcher,
+    repo: git2::Repository,
+    checkout: Option<PathBuf>,
+    refs_dir: PathBuf,
+    watched_dirs: HashSet<PathBuf>,
+    inbox: Arc<WatchInbox>,
+    debounce: Duration,
+    /// The first and last relevant events survive a cancelled wait when the
+    /// caller's select loop handles a workspace event during debounce.
+    burst: Option<(Instant, Instant)>,
+}
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<StatusWatch>();
+};
 
 impl std::fmt::Debug for StatusWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StatusWatch")
             .field("debounce", &self.debounce)
+            .field("watched_dirs", &self.watched_dirs.len())
             .finish_non_exhaustive()
     }
 }
 
 impl Repository {
-    /// Watch checkout files, the worktree index and shared refs.
+    /// Watch non-ignored checkout directories, the worktree index, and shared
+    /// refs using a single watcher per checkout.
     ///
     /// # Errors
     /// Returns an error if the filesystem watcher cannot be created or
@@ -36,100 +142,213 @@ impl Repository {
     ) -> Result<StatusWatch, Error> {
         let identity = self.identity().clone();
         blocking(cancel, move |_| {
-            let (sender, events) = mpsc::channel(1);
+            let repo = git2::Repository::open(&identity.git_dir)?;
+            let inbox = Arc::new(WatchInbox {
+                state: Mutex::new(WatchState::default()),
+                wake: Notify::new(),
+            });
+            let callback_inbox = Arc::clone(&inbox);
             let metadata = [identity.git_dir.clone(), identity.common_dir.clone()];
-            let mut watcher =
-                notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
-                    if let Ok(event) = &event
-                        && (matches!(event.kind, EventKind::Access(_))
-                            || (!event.paths.is_empty()
-                                && event
-                                    .paths
-                                    .iter()
-                                    .all(|path| !affects_status(path, &metadata))))
-                    {
-                        return;
-                    }
-                    let _ = sender.try_send(event.map(|_| ()));
-                })?;
+            let mut watcher = notify::recommended_watcher(move |event| {
+                callback_inbox.push(event, &metadata);
+            })?;
+
+            let mut watched_dirs = HashSet::new();
             if let Some(checkout) = &identity.checkout {
-                watcher.watch(checkout, RecursiveMode::Recursive)?;
+                for dir in non_ignored_dirs(checkout)? {
+                    watcher.watch(&dir, RecursiveMode::NonRecursive)?;
+                    watched_dirs.insert(dir);
+                }
             }
             watcher.watch(&identity.git_dir, RecursiveMode::NonRecursive)?;
             if identity.common_dir != identity.git_dir {
                 watcher.watch(&identity.common_dir, RecursiveMode::NonRecursive)?;
             }
-            let refs = identity.common_dir.join("refs");
-            if refs.is_dir() {
-                watcher.watch(&refs, RecursiveMode::Recursive)?;
+            let info_dir = identity.common_dir.join("info");
+            if info_dir.is_dir() {
+                watcher.watch(&info_dir, RecursiveMode::NonRecursive)?;
+            }
+            let refs_dir = identity.common_dir.join("refs");
+            if refs_dir.is_dir() {
+                watcher.watch(&refs_dir, RecursiveMode::Recursive)?;
             }
             Ok(StatusWatch {
-                _watcher: watcher,
-                events,
+                watcher,
+                repo,
+                checkout: identity.checkout,
+                refs_dir,
+                watched_dirs,
+                inbox,
                 debounce,
+                burst: None,
             })
         })
         .await
     }
 }
 
-fn affects_status(path: &Path, metadata: &[std::path::PathBuf]) -> bool {
-    if path
-        .extension()
-        .is_some_and(|extension| extension == "lock")
-    {
-        return false;
+fn non_ignored_dirs(root: &Path) -> Result<Vec<PathBuf>, Error> {
+    let mut dirs = Vec::new();
+    let mut walk = WalkBuilder::new(root);
+    walk.hidden(false)
+        .ignore(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || (entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && entry.file_name() != ".git")
+        });
+    for entry in walk.build() {
+        let entry = entry?;
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            dirs.push(entry.into_path());
+        }
     }
-    metadata
-        .iter()
-        .find_map(|dir| path.strip_prefix(dir).ok())
-        .is_none_or(|path| {
-            matches!(
-                path.components()
-                    .next()
-                    .and_then(|part| part.as_os_str().to_str()),
-                None | Some(
-                    "HEAD"
-                        | "index"
-                        | "refs"
-                        | "packed-refs"
-                        | "config"
-                        | "config.worktree"
-                        | "MERGE_HEAD"
-                        | "CHERRY_PICK_HEAD"
-                        | "REVERT_HEAD"
-                        | "rebase-merge"
-                        | "rebase-apply"
-                )
-            )
-        })
+    Ok(dirs)
 }
 
-/// Allows polling to stop immediately when checkout monitoring is no longer
-/// needed.
+fn affects_metadata(rel: &Path) -> bool {
+    matches!(
+        rel.components()
+            .next()
+            .and_then(|part| part.as_os_str().to_str()),
+        None | Some(
+            "HEAD"
+                | "index"
+                | "refs"
+                | "packed-refs"
+                | "config"
+                | "config.worktree"
+                | "MERGE_HEAD"
+                | "CHERRY_PICK_HEAD"
+                | "REVERT_HEAD"
+                | "rebase-merge"
+                | "rebase-apply"
+                | "info"
+        )
+    )
+}
+
 impl StatusWatch {
+    /// Waits for the next coalesced status-affecting change.
     ///
     /// # Errors
-    /// Returns an error if cancelled, if the watch closes, or if the watcher
-    /// reports a failure.
+    /// Returns an error if cancelled or if the underlying filesystem watcher
+    /// reports an error.
     pub async fn changed(&mut self, cancel: &CancellationToken) -> Result<(), Error> {
-        tokio::select! {
-            () = cancel.cancelled() => return Err(Error::Cancelled),
-            event = self.events.recv() => event.ok_or(Error::Invalid("closed status watch"))??,
-        }
-        let quiet = tokio::time::sleep(self.debounce);
-        let deadline = tokio::time::sleep(self.debounce.saturating_mul(4));
-        tokio::pin!(quiet, deadline);
+        let inbox = Arc::clone(&self.inbox);
         loop {
+            if self.process_pending()? {
+                let now = Instant::now();
+                self.burst.get_or_insert((now, now)).1 = now;
+            }
+            let flush = async {
+                if let Some((first, last)) = self.burst {
+                    let deadline =
+                        (first + self.debounce.saturating_mul(4)).min(last + self.debounce);
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
+                biased;
                 () = cancel.cancelled() => return Err(Error::Cancelled),
-                () = &mut deadline => return Ok(()),
-                () = &mut quiet => return Ok(()),
-                event = self.events.recv() => {
-                    event.ok_or(Error::Invalid("closed status watch"))??;
-                    quiet.as_mut().reset(tokio::time::Instant::now() + self.debounce);
-                },
+                () = flush => {
+                    self.burst = None;
+                    return Ok(());
+                }
+                () = inbox.wake.notified() => {}
             }
         }
+    }
+
+    fn process_pending(&mut self) -> Result<bool, Error> {
+        let pending = {
+            let mut state = self
+                .inbox
+                .state
+                .lock()
+                .expect("status watch state poisoned");
+            if let Some(error) = state.error.take() {
+                return Err(Error::Watch(error));
+            }
+            std::mem::take(&mut *state)
+        };
+        if pending.rescan_refs && self.refs_dir.is_dir() {
+            self.watcher
+                .watch(&self.refs_dir, RecursiveMode::Recursive)?;
+        }
+        let mut relevant = pending.metadata_dirty;
+        let mut rescan_dirs = pending.rescan_dirs;
+
+        if let Some(checkout) = self.checkout.clone() {
+            for path in pending.checkout_paths {
+                let Ok(rel) = path.strip_prefix(&checkout) else {
+                    continue;
+                };
+                if rel.as_os_str().is_empty() {
+                    continue;
+                }
+                if path.file_name() == Some(OsStr::new(".gitignore")) {
+                    rescan_dirs = true;
+                    relevant = true;
+                    continue;
+                }
+                if self.is_path_ignored(&path, rel)? {
+                    continue;
+                }
+                relevant = true;
+                if path.is_dir() || (!path.exists() && self.watched_dirs.contains(&path)) {
+                    rescan_dirs = true;
+                }
+            }
+            if rescan_dirs {
+                self.sync_watched_dirs(&checkout)?;
+            }
+        }
+
+        Ok(relevant)
+    }
+
+    fn is_path_ignored(&self, abs: &Path, rel: &Path) -> Result<bool, Error> {
+        if self.repo.is_path_ignored(rel)? {
+            return Ok(true);
+        }
+        if !abs.exists()
+            && !self.watched_dirs.contains(abs)
+            && let Some(rel_str) = rel.to_str()
+        {
+            let as_dir = format!("{rel_str}/");
+            if self.repo.is_path_ignored(Path::new(&as_dir))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn sync_watched_dirs(&mut self, checkout: &Path) -> Result<(), Error> {
+        let desired: HashSet<PathBuf> = non_ignored_dirs(checkout)?.into_iter().collect();
+        let stale: Vec<PathBuf> = self.watched_dirs.difference(&desired).cloned().collect();
+        for dir in stale {
+            if let Err(error) = self.watcher.unwatch(&dir)
+                && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+            {
+                return Err(error.into());
+            }
+            self.watched_dirs.remove(&dir);
+        }
+        for dir in desired {
+            if self.watched_dirs.insert(dir.clone())
+                && let Err(error) = self.watcher.watch(&dir, RecursiveMode::NonRecursive)
+            {
+                self.watched_dirs.remove(&dir);
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 }

@@ -17,6 +17,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::Message as PeerMessage;
+use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     ConnectionChannel, Empty, ListEnvironments, Method, TaskId, Unwatch, UnwatchGit, Watch,
     WatchGit, Watching, WorkspaceChange,
@@ -654,7 +655,7 @@ async fn watch_checkout(
 ) {
     let cancel = server.stop.child_token();
     let mut changes = server.workspace.subscribe();
-    let mut watch = repo.watch(Duration::from_millis(200), &cancel).await.ok();
+    let mut watch = open_checkout_watch(&repo, thread, &cancel).await;
     let mut timer = tokio::time::interval(Duration::from_secs(3));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous = Some(initial);
@@ -663,8 +664,13 @@ async fn watch_checkout(
             () = cancel.cancelled() => break,
             _ = timer.tick(), if watch.is_none() => {},
             result = async { watch.as_mut().expect("watch present").changed(&cancel).await }, if watch.is_some() => {
-                if result.is_err() {
-                    watch = None;
+                match result {
+                    Ok(()) => {}
+                    Err(viz_git::Error::Cancelled) => break,
+                    Err(error) => {
+                        tracing::warn!(%thread, %error, "checkout watcher failed, polling for Git changes");
+                        watch = None;
+                    }
                 }
             },
             event = changes.recv() => {
@@ -677,7 +683,7 @@ async fn watch_checkout(
                 match server.workspace.git_repository(thread).await {
                     Ok(next) if next.identity() != repo.identity() => {
                         repo = next;
-                        watch = repo.watch(Duration::from_millis(200), &cancel).await.ok();
+                        watch = open_checkout_watch(&repo, thread, &cancel).await;
                     }
                     Ok(_) => {}
                     Err(_) => {
@@ -689,6 +695,21 @@ async fn watch_checkout(
         }
         if !push_git_status(&server, &outgoing, thread, &repo, &mut previous).await {
             break;
+        }
+    }
+}
+
+async fn open_checkout_watch(
+    repo: &viz_git::Repository,
+    thread: ThreadId,
+    cancel: &CancellationToken,
+) -> Option<viz_git::StatusWatch> {
+    match repo.watch(Duration::from_millis(200), cancel).await {
+        Ok(watch) => Some(watch),
+        Err(viz_git::Error::Cancelled) => None,
+        Err(error) => {
+            tracing::warn!(%thread, %error, "checkout watcher unavailable, polling for Git changes");
+            None
         }
     }
 }

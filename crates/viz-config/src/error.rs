@@ -28,13 +28,25 @@ pub enum Error {
         source: io::Error,
     },
     /// A config file could not be deserialized.
-    #[error("parsing {path}: {source}")]
+    #[error("parsing {path}{location}: {message}", location = format_location(*line, *column))]
     Parse {
         /// The file being parsed.
         path: PathBuf,
-        /// The underlying TOML error.
-        source: Box<toml::de::Error>,
+        /// 1-based line number, when available.
+        line: Option<usize>,
+        /// 1-based column number, when available.
+        column: Option<usize>,
+        /// Diagnostic derived from the error category and settings table.
+        message: String,
     },
+}
+
+fn format_location(line: Option<usize>, column: Option<usize>) -> String {
+    match (line, column) {
+        (Some(line), Some(column)) => format!(" (line {line}, column {column})"),
+        (Some(line), None) => format!(" (line {line})"),
+        _ => String::new(),
+    }
 }
 
 /// A `Result` with this crate's [`Error`].

@@ -58,10 +58,20 @@ impl Repository {
     /// # Errors
     /// Returns an error if references or worktree metadata cannot be read.
     pub async fn branches(&self, cancel: &CancellationToken) -> Result<Branches, Error> {
-        self.read(cancel, |repo, cancel| {
-            let elsewhere: HashSet<_> = list_worktrees(repo)?
+        let worktrees = self.worktrees(cancel).await?;
+        let current_checkout = self.identity().checkout.clone();
+        self.read(cancel, move |repo, cancel| {
+            let elsewhere: HashSet<_> = worktrees
                 .into_iter()
-                .filter(|entry| repo.workdir().is_none_or(|cwd| cwd != entry.path))
+                .filter(|entry| {
+                    let entry_path = entry
+                        .path
+                        .canonicalize()
+                        .unwrap_or_else(|_| entry.path.clone());
+                    current_checkout
+                        .as_deref()
+                        .is_none_or(|cwd| cwd != entry_path)
+                })
                 .filter_map(|entry| entry.branch)
                 .collect();
             let mut entries = Vec::new();
@@ -128,40 +138,13 @@ impl Repository {
     /// # Errors
     /// Returns an error if Git cannot enumerate the registered worktrees.
     pub async fn worktrees(&self, cancel: &CancellationToken) -> Result<Vec<Worktree>, Error> {
-        self.read(cancel, |repo, _| list_worktrees(repo)).await
-    }
-
-    /// Check out an available local branch in a new linked worktree.
-    ///
-    /// # Errors
-    /// Returns an error if the branch is unavailable or Git cannot create the
-    /// worktree.
-    pub async fn add_worktree(
-        &self,
-        path: &Path,
-        branch: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        let (path, branch) = (path.to_owned(), branch.to_owned());
-        self.write(cancel, move |repo, cwd, _| {
-            validate_branch(&branch)?;
-            repo.find_branch(&branch, BranchType::Local)?;
-            if !path.is_absolute() {
-                return Err(Error::Invalid("absolute worktree path"));
-            }
-            run(
-                cwd,
-                "worktree",
-                [
-                    OsStr::new("add"),
-                    OsStr::new("--"),
-                    path.as_os_str(),
-                    OsStr::new(&branch),
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        let cwd = self
+            .identity()
+            .checkout
+            .as_deref()
+            .unwrap_or(&self.identity().git_dir);
+        let data = run_read(cwd, "worktree", ["list", "--porcelain", "-z"], cancel).await?;
+        parse_worktrees(&data)
     }
 
     /// Create a linked worktree and a new branch without setting an upstream.
@@ -175,33 +158,38 @@ impl Repository {
         base: &str,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        let (path, branch, base) = (path.to_owned(), branch.to_owned(), base.to_owned());
-        self.write(cancel, move |repo, cwd, _| {
-            validate_branch(&branch)?;
-            if !path.is_absolute() {
-                return Err(Error::Invalid("absolute worktree path"));
-            }
-            let oid = repo
-                .revparse_single(&base)?
-                .peel_to_commit()?
-                .id()
-                .to_string();
-            run(
-                cwd,
-                "worktree",
-                [
-                    OsStr::new("add"),
-                    OsStr::new("--no-track"),
-                    OsStr::new("-b"),
-                    OsStr::new(&branch),
-                    OsStr::new("--"),
-                    path.as_os_str(),
-                    OsStr::new(&oid),
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        validate_branch(branch)?;
+        if !path.is_absolute() {
+            return Err(Error::Invalid("absolute worktree path"));
+        }
+        let base = base.to_owned();
+        let (cwd, oid) = self
+            .read(cancel, move |repo, _| {
+                let cwd = repo.workdir().ok_or(Error::Bare)?.to_owned();
+                let oid = repo
+                    .revparse_single(&base)?
+                    .peel_to_commit()?
+                    .id()
+                    .to_string();
+                Ok((cwd, oid))
+            })
+            .await?;
+        run(
+            &cwd,
+            "worktree",
+            [
+                OsStr::new("add"),
+                OsStr::new("--no-track"),
+                OsStr::new("-b"),
+                OsStr::new(branch),
+                OsStr::new("--"),
+                path.as_os_str(),
+                OsStr::new(&oid),
+            ],
+            cancel,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Delete an unused branch, for rolling back an abandoned checkout
@@ -214,13 +202,10 @@ impl Repository {
         branch: &str,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        let branch = branch.to_owned();
-        self.write(cancel, move |_, cwd, _| {
-            validate_branch(&branch)?;
-            run(cwd, "branch", ["-D", "--", &branch])?;
-            Ok(())
-        })
-        .await
+        validate_branch(branch)?;
+        let cwd = self.identity().checkout.as_deref().ok_or(Error::Bare)?;
+        run(cwd, "branch", ["-D", "--", branch], cancel).await?;
+        Ok(())
     }
 
     /// Remove a clean linked checkout belonging to this repository.
@@ -249,43 +234,33 @@ impl Repository {
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
         let path = path.to_owned();
-        self.write(cancel, move |repo, _, cancel| {
-            let path = path.canonicalize()?;
-            let target = git2::Repository::open(&path)?;
-            if !target.is_worktree()
-                || target.commondir().canonicalize()? != repo.commondir().canonicalize()?
-                || target.workdir() != Some(path.as_path())
-            {
-                return Err(Error::Invalid("linked worktree"));
-            }
-            let mut args = vec![OsStr::new("remove")];
-            match mode {
-                WorktreeRemoval::Clean => require_clean(&target, cancel)?,
-                WorktreeRemoval::Discard => args.push(OsStr::new("--force")),
-            }
-            check(cancel)?;
-            let main = git2::Repository::open(repo.commondir())?;
-            args.extend([OsStr::new("--"), path.as_os_str()]);
-            run(
-                main.workdir().unwrap_or_else(|| main.path()),
-                "worktree",
-                args,
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// Prune stale worktree registrations using Git’s expiry policy.
-    ///
-    /// # Errors
-    /// Returns an error if Git cannot prune the worktree registry.
-    pub async fn prune_worktrees(&self, cancel: &CancellationToken) -> Result<(), Error> {
-        self.write(cancel, |_, cwd, _| {
-            run(cwd, "worktree", ["prune"])?;
-            Ok(())
-        })
-        .await
+        let (main_cwd, canonical_target) = self
+            .read(cancel, move |repo, cancel| {
+                let canonical = path.canonicalize()?;
+                let target = git2::Repository::open(&canonical)?;
+                let target_workdir = target.workdir().map(Path::canonicalize).transpose()?;
+                if !target.is_worktree()
+                    || target.commondir().canonicalize()? != repo.commondir().canonicalize()?
+                    || target_workdir.as_deref() != Some(canonical.as_path())
+                {
+                    return Err(Error::Invalid("linked worktree"));
+                }
+                if mode == WorktreeRemoval::Clean {
+                    require_clean(&target, cancel)?;
+                }
+                check(cancel)?;
+                let main = git2::Repository::open(repo.commondir())?;
+                let main_cwd = main.workdir().unwrap_or_else(|| main.path()).to_owned();
+                Ok((main_cwd, canonical))
+            })
+            .await?;
+        let mut args = vec![OsStr::new("remove")];
+        if mode == WorktreeRemoval::Discard {
+            args.push(OsStr::new("--force"));
+        }
+        args.extend([OsStr::new("--"), canonical_target.as_os_str()]);
+        run(&main_cwd, "worktree", args, cancel).await?;
+        Ok(())
     }
 }
 
@@ -307,12 +282,7 @@ fn validate_branch(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn list_worktrees(repo: &git2::Repository) -> Result<Vec<Worktree>, Error> {
-    let data = run_read(
-        repo.workdir().unwrap_or_else(|| repo.path()),
-        "worktree",
-        ["list", "--porcelain", "-z"],
-    )?;
+fn parse_worktrees(data: &[u8]) -> Result<Vec<Worktree>, Error> {
     let entries = data.split(|byte| *byte == 0).collect::<Vec<_>>();
     entries
         .split(|entry| entry.is_empty())

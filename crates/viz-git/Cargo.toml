@@ -14,6 +14,7 @@ git2.workspace = true
 ignore.workspace = true
 notify.workspace = true
 nucleo-matcher.workspace = true
+process-wrap.workspace = true
 regex.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

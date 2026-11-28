@@ -51,10 +51,11 @@ impl Repository {
     /// Returns an error if the directory cannot be created or Git
     /// initialization fails.
     pub async fn init(path: &Path, cancel: &CancellationToken) -> Result<Self, Error> {
+        check(cancel)?;
+        tokio::fs::create_dir_all(path).await?;
+        run(path, "init", std::iter::empty::<&str>(), cancel).await?;
         let path = path.to_owned();
         blocking(cancel, move |_| {
-            std::fs::create_dir_all(&path)?;
-            run(&path, "init", std::iter::empty::<&str>())?;
             Self::from_git(&git2::Repository::open(path)?)
         })
         .await
@@ -100,20 +101,6 @@ impl Repository {
         })
         .await
     }
-
-    pub(super) async fn write<T: Send + 'static>(
-        &self,
-        cancel: &CancellationToken,
-        job: impl FnOnce(&git2::Repository, &Path, &CancellationToken) -> Result<T, Error>
-        + Send
-        + 'static,
-    ) -> Result<T, Error> {
-        self.read(cancel, move |repo, cancel| {
-            check(cancel)?;
-            job(repo, repo.workdir().ok_or(Error::Bare)?, cancel)
-        })
-        .await
-    }
 }
 
 pub fn head_unborn(repo: &git2::Repository) -> Result<bool, Error> {
@@ -128,7 +115,8 @@ pub fn head_unborn(repo: &git2::Repository) -> Result<bool, Error> {
 /// canonicalizing paths.
 ///
 /// Walks upward from `path` to locate `.git` (directory or worktree pointer
-/// file) and reads `<git_dir>/HEAD` directly:
+/// file), stopping at filesystem boundaries, and reads `<git_dir>/HEAD`
+/// directly:
 /// - `None` — `path` is not inside a Git checkout.
 /// - `Some(Some(branch))` — `HEAD` points to `refs/heads/<branch>`.
 /// - `Some(None)` — `HEAD` is detached or points outside `refs/heads/`.
@@ -142,14 +130,18 @@ pub fn fast_head_branch(path: &Path) -> Option<Option<String>> {
 }
 
 fn locate_git_dir(start: &Path) -> Option<PathBuf> {
-    let mut current = if start.is_file() {
+    let mut current = if std::fs::metadata(start).ok()?.is_file() {
         start.parent()?
     } else {
         start
     };
+    let start_dev = device_id(current)?;
     loop {
         let dot_git = current.join(".git");
         if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
             if meta.is_dir() {
                 return Some(dot_git);
             }
@@ -165,6 +157,22 @@ fn locate_git_dir(start: &Path) -> Option<PathBuf> {
                 });
             }
         }
-        current = current.parent()?;
+        let parent = current.parent()?;
+        if device_id(parent)? != start_dev {
+            return None;
+        }
+        current = parent;
     }
+}
+
+#[cfg(unix)]
+fn device_id(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    Some(std::fs::metadata(path).ok()?.dev())
+}
+
+#[cfg(not(unix))]
+fn device_id(_path: &Path) -> Option<u64> {
+    Some(0)
 }

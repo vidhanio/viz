@@ -6,11 +6,12 @@
 //! explicit `--config` path, the component's environment variable
 //! (`$VIZ_SERVER_CONFIG`, `$VIZ_DESKTOP_CONFIG`, `$VIZ_CLI_CONFIG`), then
 //! `$XDG_CONFIG_HOME/viz/config.toml` (default `~/.config/viz/config.toml`).
-//! A missing file or table yields defaults; component-specific requirements
-//! still apply.
+//! A missing default file or missing table yields defaults; an explicit
+//! `--config` or `$VIZ_*_CONFIG` path that does not exist returns an error.
 
 use std::{
     fs, io,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -32,14 +33,34 @@ pub enum Component {
     Cli,
 }
 
-impl Component {
-    /// The top-level table this component reads.
-    #[must_use]
-    pub const fn table(self) -> &'static str {
+enum ConfigPath {
+    Explicit(PathBuf),
+    Default(PathBuf),
+}
+
+impl ConfigPath {
+    fn as_path(&self) -> &Path {
         match self {
-            Self::Server => "server",
-            Self::Desktop => "desktop",
-            Self::Cli => "cli",
+            Self::Explicit(path) | Self::Default(path) => path,
+        }
+    }
+
+    fn into_path(self) -> PathBuf {
+        match self {
+            Self::Explicit(path) | Self::Default(path) => path,
+        }
+    }
+}
+
+impl Component {
+    /// The top-level table this component reads, or `None` when it has none of
+    /// its own.
+    #[must_use]
+    pub const fn table(self) -> Option<&'static str> {
+        match self {
+            Self::Server => Some("server"),
+            Self::Desktop => Some("desktop"),
+            Self::Cli => None,
         }
     }
 
@@ -58,25 +79,23 @@ impl Component {
     /// # Errors
     /// Returns an error if the default config directory cannot be located.
     pub fn path(self, explicit: Option<&Path>) -> Result<PathBuf> {
-        if let Some(path) = explicit {
-            return Ok(path.to_path_buf());
-        }
-        match var(self.env_var()) {
-            Some(path) => Ok(path),
-            None => Ok(config_dir()?.join("config.toml")),
-        }
+        self.resolve_path(explicit).map(ConfigPath::into_path)
     }
 
-    /// Loads this component's table, returning defaults if the file or the
-    /// table does not exist.
+    /// Loads this component's table, returning defaults if the default file or
+    /// the table does not exist.
     ///
     /// # Errors
-    /// Returns an error if the location cannot be resolved or the file cannot
-    /// be read or deserialized.
+    /// Returns an error if the location cannot be resolved, if an explicit or
+    /// environment-configured file does not exist, or if the file cannot be
+    /// read or deserialized.
     pub fn load<T: DeserializeOwned + Default>(self, explicit: Option<&Path>) -> Result<T> {
-        let path = self.path(explicit)?;
-        let mut file = read(&path)?;
-        take(&mut file, self.table(), &path)
+        let config_path = self.resolve_path(explicit)?;
+        let mut file = read(&config_path)?;
+        self.table().map_or_else(
+            || Ok(T::default()),
+            |table| take(&mut file, table, config_path.as_path()),
+        )
     }
 
     /// Loads only the shared `[client]` table.
@@ -84,8 +103,8 @@ impl Component {
     /// # Errors
     /// As [`Component::load`].
     pub fn client(self, explicit: Option<&Path>) -> Result<Client> {
-        let path = self.path(explicit)?;
-        take(&mut read(&path)?, "client", &path)
+        let config_path = self.resolve_path(explicit)?;
+        take(&mut read(&config_path)?, "client", config_path.as_path())
     }
 
     /// Loads the shared `[client]` table together with this component's own
@@ -97,19 +116,37 @@ impl Component {
         self,
         explicit: Option<&Path>,
     ) -> Result<(Client, T)> {
-        let path = self.path(explicit)?;
-        let mut file = read(&path)?;
-        Ok((
-            take(&mut file, "client", &path)?,
-            take(&mut file, self.table(), &path)?,
-        ))
+        let config_path = self.resolve_path(explicit)?;
+        let mut file = read(&config_path)?;
+        let path = config_path.as_path();
+        let client = take(&mut file, "client", path)?;
+        let own = self
+            .table()
+            .map_or_else(|| Ok(T::default()), |table| take(&mut file, table, path))?;
+        Ok((client, own))
+    }
+
+    fn resolve_path(self, explicit: Option<&Path>) -> Result<ConfigPath> {
+        if let Some(path) = explicit {
+            return Ok(ConfigPath::Explicit(path.to_path_buf()));
+        }
+        match var(self.env_var()) {
+            Some(path) => Ok(ConfigPath::Explicit(path)),
+            None => Ok(ConfigPath::Default(config_dir()?.join("config.toml"))),
+        }
     }
 }
 
-fn read(path: &Path) -> Result<toml::Table> {
+fn read(config_path: &ConfigPath) -> Result<toml::Table> {
+    let path = config_path.as_path();
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
+        Err(source)
+            if source.kind() == io::ErrorKind::NotFound
+                && matches!(config_path, ConfigPath::Default(_)) =>
+        {
+            return Ok(toml::Table::new());
+        }
         Err(source) => {
             return Err(Error::Read {
                 path: path.to_path_buf(),
@@ -117,7 +154,7 @@ fn read(path: &Path) -> Result<toml::Table> {
             });
         }
     };
-    toml::from_str(&text).map_err(|source| parse_error(path, source))
+    toml::from_str(&text).map_err(|source| parse_error(path, &text, &source))
 }
 
 fn take<T: DeserializeOwned + Default>(
@@ -127,13 +164,38 @@ fn take<T: DeserializeOwned + Default>(
 ) -> Result<T> {
     file.remove(key).map_or_else(
         || Ok(T::default()),
-        |table| table.try_into().map_err(|source| parse_error(path, source)),
+        |table| {
+            table.try_into().map_err(|_| Error::Parse {
+                path: path.to_path_buf(),
+                line: None,
+                column: None,
+                message: format!("invalid [{key}] settings"),
+            })
+        },
     )
 }
 
-fn parse_error(path: &Path, source: toml::de::Error) -> Error {
+fn parse_error(path: &Path, text: &str, source: &toml::de::Error) -> Error {
+    let (line, column) = line_column(text, source.span());
     Error::Parse {
         path: path.to_path_buf(),
-        source: Box::new(source),
+        line,
+        column,
+        message: "invalid TOML".to_owned(),
     }
+}
+
+fn line_column(text: &str, span: Option<Range<usize>>) -> (Option<usize>, Option<usize>) {
+    let Some(span) = span else {
+        return (None, None);
+    };
+    let mut offset = span.start.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let column = prefix[col_start..].chars().count() + 1;
+    (Some(line), Some(column))
 }

@@ -18,5 +18,5 @@ pub use crate::{
     error::{Error, Result},
     file::Component,
     paths::{MAX_UNIX_SOCKET_PATH, Paths, default_socket, runtime_dir, validate_socket_path},
-    secret::{ResolveSecretError, Secret},
+    secret::{MAX_SECRET_BYTES, ResolveSecretError, Secret},
 };
