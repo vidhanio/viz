@@ -47,7 +47,6 @@ pub(crate) use self::{
     admission::LocalDelegation,
     blobs::StagedUpload,
     notifications::{Change, EntityChange, LiveUpdate, WatchLease, capture_revision},
-    rpc::ROUTES,
     runs::active_run_from,
 };
 use self::{

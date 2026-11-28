@@ -152,6 +152,8 @@ pub const RPC_PATH: &str = "/v2/rpc";
 pub struct MethodScope(u8);
 
 impl MethodScope {
+    /// Local MCP adapters that bind the request to the thread grant.
+    pub const AGENT: Self = Self(1 << 1);
     /// Initial connection handshake (`hello`).
     pub const HANDSHAKE: Self = Self(1 << 4);
     /// Full operator session (direct or peer-proxied desktop/CLI WebSocket).
@@ -159,8 +161,8 @@ impl MethodScope {
     /// Server-to-server durable delegation RPC over an authenticated peer
     /// WebSocket.
     pub const PEER_DELEGATION: Self = Self(1 << 2);
-    /// Cross-environment workspace RPC invoked by a peer's MCP tools over
-    /// an authenticated peer WebSocket.
+    /// Workspace RPC exposed to MCP tools locally and over peer WebSocket
+    /// connections.
     pub const PEER_TOOL: Self = Self(1 << 3);
 
     /// Combines two capability bitmasks.
@@ -184,6 +186,9 @@ impl MethodScope {
         }
         if self.intersects(Self::OPERATOR) {
             out.push("operator");
+        }
+        if self.intersects(Self::AGENT) {
+            out.push("agent");
         }
         if self.intersects(Self::PEER_TOOL) {
             out.push("peer_tool");
@@ -224,6 +229,7 @@ pub(crate) const fn is_false(value: &bool) -> bool {
 }
 
 const OP: MethodScope = MethodScope::OPERATOR;
+const OP_AGENT: MethodScope = OP.union(MethodScope::AGENT);
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER_TOOL);
 
 /// A successful workspace write and the sequence published by that write.
@@ -240,7 +246,15 @@ macro_rules! methods {
     (@value $response:ident) => { $response };
     (@revisioned revisioned) => { true };
     (@revisioned) => { false };
-    ($($params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
+    (@schema peer, $entries:ident, $name:literal, $params:ty) => {};
+    (@schema $lane:ident, $entries:ident, $name:literal, $params:ty) => {
+        $entries.insert($name.to_owned(), serde_json::json!({
+            "scopes": <$params as Method>::SCOPE.names(),
+            "params": schemars::schema_for!($params),
+            "result": schemars::schema_for!(<$params as Method>::WireResponse),
+        }));
+    };
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
         $(
         impl private::Sealed for $params {}
         impl Method for $params {
@@ -266,78 +280,86 @@ macro_rules! methods {
         /// Input and output schemas for every public wire method.
         #[must_use]
         pub fn method_schemas() -> serde_json::Value {
-            serde_json::Value::Object([
-                $(($name.to_owned(), serde_json::json!({
-                    "scopes": (<$params as Method>::SCOPE).names(),
-                    "params": schemars::schema_for!($params),
-                    "result": schemars::schema_for!(<$params as Method>::WireResponse),
-                })),)*
-            ].into_iter().collect())
+            let mut entries = serde_json::Map::new();
+            $(methods!(@schema $lane, entries, $name, $params);)*
+            serde_json::Value::Object(entries)
         }
     };
 }
 
-methods! {
-    HelloParams => "hello", Hello, MethodScope::HANDSHAKE;
-    ListEnvironments => "environments.list", EnvironmentList, OP;
-    ListTasks => "tasks.list", TaskList, OP;
-    TaskStatusRequest => "task.status", TaskStatusResult, OP;
-    CancelTask => "task.cancel", TaskResult, OP;
-    DelegateTask => "task.delegate", TaskResult, OP;
-    DeleteTask => "task.delete", Empty, OP;
-    ClearTasks => "tasks.clear", Cleared, OP;
-    WaitThread => "thread.wait", WaitResult, OP_PEER;
-    ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
-    ReadProject => "project.read", ProjectResult, OP;
-    SteerQueuedInput => "queue.steer", Empty, OP;
-    UpdateQueuedInput => "queue.update", Empty, OP;
-    ListThreads => "threads.list", ThreadList, OP_PEER;
-    UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
-    RetitleThread => "thread.retitle", ThreadUpdated, OP_PEER;
-    TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
-    ConfigureThread => "thread.configure", Empty, OP;
-    StopThread => "thread.stop", Empty, OP_PEER;
-    DeleteThread => "thread.delete", Empty, OP;
-    ListProjects => "projects.list", ProjectList, OP_PEER;
-    ListDrafts => "drafts.list", DraftList, OP;
-    SaveDraft => "draft.save", Empty, OP, revisioned;
-    DeleteDraft => "draft.delete", Empty, OP, revisioned;
-    CreateProject => "project.create", ProjectResult, OP_PEER;
-    UpdateProject => "project.update", Empty, OP_PEER, revisioned;
-    BrowseFolders => "folders.browse", FolderEntries, OP;
-    CreateFolder => "folder.create", FolderCreated, OP;
-    WatchGit => "git.watch", GitSnapshot, OP;
-    UnwatchGit => "git.unwatch", Empty, OP;
-    InitRepository => "git.init", FolderCreated, OP;
-    StartClone => "project.clone", CloneStatus, OP;
-    ReadClone => "project.cloneStatus", CloneStatus, OP;
-    CancelClone => "project.cancelClone", CloneStatus, OP;
-    RemoveProject => "project.remove", Empty, OP_PEER;
-    ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
-    HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;
-    ListHarnessSessions => "harness.sessions", HarnessSessions, OP;
-    ImportSession => "thread.import", Launched, OP;
-    SearchFiles => "files.search", FileList, OP;
-    ReadFile => "files.read", FileContent, OP;
-    LaunchThread => "thread.launch", Launched, OP_PEER;
-    ForkThread => "thread.fork", Forked, OP_PEER;
-    SendInput => "thread.send", Sent, OP_PEER;
-    ResumeThread => "thread.resume", Sent, OP_PEER;
-    Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
-    WatchWorkspace => "workspace.watch", Snapshot<WorkspaceSnapshot>, OP;
-    Unwatch => "thread.unwatch", Watching, OP;
-    SearchThreads => "threads.search", SearchHits, OP_PEER;
-    ListEntries => "thread.entries", EntryPage, OP_PEER;
-    AnswerRequest => "thread.answer", RunRequest, OP;
-    SetThreadAccess => "thread.access", Empty, OP;
-    SetProjectAccess => "project.access", Empty, OP;
-    RemoveQueuedInput => "queue.remove", Empty, OP;
-    ListBranches => "project.branches", BranchList, OP_PEER;
-    ListWorktrees => "worktrees.list", WorktreeList, OP_PEER;
-    RemoveWorktree => "worktree.remove", Empty, OP_PEER;
-    MoveThread => "thread.move", Moved, OP_PEER;
-    PromoteThread => "thread.promoteProject", PromotedThread, OP;
+/// Supplies the wire method declarations to a callback macro.
+#[macro_export]
+macro_rules! with_methods {
+    ($callback:ident) => {
+        $callback! {
+            handshake $crate::HelloParams => "hello", Hello, MethodScope::HANDSHAKE;
+            server $crate::ListEnvironments => "environments.list", EnvironmentList, OP_AGENT;
+            tasks $crate::ListTasks => "tasks.list", TaskList, OP_AGENT;
+            tasks $crate::TaskStatusRequest => "task.status", TaskStatusResult, OP_AGENT;
+            tasks $crate::CancelTask => "task.cancel", TaskResult, OP_AGENT;
+            tasks $crate::DelegateTask => "task.delegate", TaskResult, OP_AGENT;
+            tasks $crate::DeleteTask => "task.delete", Empty, OP_AGENT;
+            tasks $crate::ClearTasks => "tasks.clear", Cleared, OP_AGENT;
+            workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
+            workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
+            workspace $crate::ReadProject => "project.read", ProjectResult, OP;
+            workspace $crate::SteerQueuedInput => "queue.steer", Empty, OP;
+            workspace $crate::UpdateQueuedInput => "queue.update", Empty, OP;
+            workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;
+            workspace $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
+            workspace $crate::RetitleThread => "thread.retitle", ThreadUpdated, OP_PEER;
+            workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
+            workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
+            workspace $crate::StopThread => "thread.stop", Empty, OP_PEER;
+            workspace $crate::DeleteThread => "thread.delete", Empty, OP;
+            workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
+            workspace $crate::ListDrafts => "drafts.list", DraftList, OP;
+            workspace $crate::SaveDraft => "draft.save", Empty, OP, revisioned;
+            workspace $crate::DeleteDraft => "draft.delete", Empty, OP, revisioned;
+            workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
+            workspace $crate::UpdateProject => "project.update", Empty, OP_PEER, revisioned;
+            workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;
+            workspace $crate::CreateFolder => "folder.create", FolderCreated, OP;
+            checkout $crate::WatchGit => "git.watch", GitSnapshot, OP;
+            checkout $crate::UnwatchGit => "git.unwatch", Empty, OP;
+            workspace $crate::InitRepository => "git.init", FolderCreated, OP;
+            workspace $crate::StartClone => "project.clone", CloneStatus, OP;
+            workspace $crate::ReadClone => "project.cloneStatus", CloneStatus, OP;
+            workspace $crate::CancelClone => "project.cancelClone", CloneStatus, OP;
+            workspace $crate::RemoveProject => "project.remove", Empty, OP_PEER;
+            workspace $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
+            workspace $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;
+            workspace $crate::ListHarnessSessions => "harness.sessions", HarnessSessions, OP;
+            workspace $crate::ImportSession => "thread.import", Launched, OP;
+            workspace $crate::SearchFiles => "files.search", FileList, OP;
+            workspace $crate::ReadFile => "files.read", FileContent, OP;
+            workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
+            workspace $crate::ForkThread => "thread.fork", Forked, OP_PEER;
+            workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
+            workspace $crate::ResumeThread => "thread.resume", Sent, OP_PEER;
+            session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
+            session $crate::WatchWorkspace => "workspace.watch", Snapshot<WorkspaceSnapshot>, OP;
+            session $crate::Unwatch => "thread.unwatch", Watching, OP;
+            workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
+            workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;
+            workspace $crate::AnswerRequest => "thread.answer", RunRequest, OP_AGENT;
+            workspace $crate::SetThreadAccess => "thread.access", Empty, OP;
+            workspace $crate::SetProjectAccess => "project.access", Empty, OP;
+            workspace $crate::RemoveQueuedInput => "queue.remove", Empty, OP;
+            workspace $crate::ListBranches => "project.branches", BranchList, OP_PEER;
+            workspace $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER;
+            workspace $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER;
+            workspace $crate::MoveThread => "thread.move", Moved, OP_PEER;
+            workspace $crate::PromoteThread => "thread.promoteProject", PromotedThread, OP;
+            peer $crate::peer::ReceiveTask => "task.receive", peer::Received, MethodScope::PEER_DELEGATION;
+            peer $crate::peer::RetractTask => "task.retract", Option<peer::Received>, MethodScope::PEER_DELEGATION;
+            peer $crate::peer::ProgressRequest => "task.progress", peer::ProgressResult, MethodScope::PEER_DELEGATION;
+            peer $crate::peer::FollowUp => "task.follow_up", bool, MethodScope::PEER_DELEGATION;
+        }
+    };
 }
+
+with_methods!(methods);
 
 /// What kind of client is connecting; decides which notifications it receives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

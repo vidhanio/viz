@@ -78,7 +78,7 @@ impl std::fmt::Debug for Tasks {
 }
 
 handlers! {
-    ROUTES for Arc<Tasks> {
+    Arc<Tasks> {
         ListTasks, |tasks, ListTasks { parent }| {
             let rev = tasks.workspace.revision();
             Ok(TaskList { rev, tasks: tasks.list(parent).await? })

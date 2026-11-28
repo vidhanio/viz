@@ -6,15 +6,11 @@
 
 use std::{future::Future, sync::Arc};
 
-use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use viz_protocol::{ClientInfo, Method, MethodScope};
 
-use crate::{
-    error::{Error, RequestError},
-    wire::encode,
-};
+use crate::error::{Error, RequestError};
 
 /// Authenticated transport principal injected by the Unix socket upgrade guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,13 +59,31 @@ impl CallCtx {
         }
     }
 
-    /// Context for trusted in-process MCP tool dispatch.
-    pub(crate) const fn internal() -> Self {
+    /// Capability for an MCP call at its origin.
+    pub(crate) const fn tool(scope: MethodScope) -> Self {
         Self {
             principal: Principal::Local,
-            scope: MethodScope::OPERATOR,
+            scope,
             client: None,
         }
+    }
+
+    /// Initial hello has its own capability before a session exists.
+    pub(crate) const fn handshake(principal: Principal) -> Self {
+        Self {
+            principal,
+            scope: MethodScope::HANDSHAKE,
+            client: None,
+        }
+    }
+
+    pub(crate) fn authorize<M: Method>(&self) -> Result<(), Error> {
+        self.require(M::SCOPE, M::NAME)
+    }
+
+    pub(crate) fn params<M: Method>(&self, raw: &str) -> Result<M, Error> {
+        self.authorize::<M>()?;
+        parse(raw)
     }
 
     /// Peer environment ID asserted on the private Unix socket.
@@ -94,7 +108,7 @@ impl CallCtx {
     }
 }
 
-pub(crate) trait Handler<M: Method> {
+pub(crate) trait Handler<M: Method>: Sync {
     fn handle(
         &self,
         ctx: &CallCtx,
@@ -102,57 +116,30 @@ pub(crate) trait Handler<M: Method> {
     ) -> impl Future<Output = Result<M::Response, Error>> + Send;
 }
 
-type Dispatch<C> =
-    for<'a> fn(&'a C, &'a CallCtx, &'a str) -> BoxFuture<'a, Result<Box<RawValue>, Error>>;
-
-#[derive(Debug)]
-pub(crate) struct Route<C> {
-    name: &'static str,
-    scope: MethodScope,
-    dispatch: Dispatch<C>,
+pub(crate) async fn invoke<M: Method>(
+    service: &impl Handler<M>,
+    ctx: &CallCtx,
+    input: impl FnOnce() -> Result<M, Error> + Send,
+) -> Result<M::Response, Error> {
+    ctx.authorize::<M>()?;
+    service.handle(ctx, input()?).await
 }
 
-impl<C: 'static> Route<C> {
-    pub(crate) const fn new<M: Method>() -> Self
-    where
-        C: Handler<M> + Sync,
-    {
-        fn call<'a, C, M>(
-            context: &'a C,
-            ctx: &'a CallCtx,
-            raw: &'a str,
-        ) -> BoxFuture<'a, Result<Box<RawValue>, Error>>
-        where
-            C: Handler<M> + Sync,
-            M: Method,
-        {
-            Box::pin(async move { encode(context.handle(ctx, parse(raw)?).await?) })
-        }
+/// Session mutations run serially with their subscription state.
+pub(crate) trait SessionHandler<M: Method>: Send {
+    fn handle(
+        &mut self,
+        ctx: &CallCtx,
+        input: M,
+    ) -> impl Future<Output = Result<M::Response, Error>> + Send;
+}
 
-        Self {
-            name: M::NAME,
-            scope: M::SCOPE,
-            dispatch: call::<C, M>,
-        }
-    }
-
-    pub(crate) fn find<'a>(routes: &'a [Self], method: &str) -> Option<&'a Self> {
-        routes.iter().find(|route| route.name == method)
-    }
-
-    /// Checks `ctx.scope` against the method's declared [`MethodScope`] before
-    /// parsing params or invoking the handler.
-    pub(crate) fn call<'a>(
-        &self,
-        service: &'a C,
-        ctx: &'a CallCtx,
-        raw: &'a str,
-    ) -> BoxFuture<'a, Result<Box<RawValue>, Error>> {
-        if let Err(error) = ctx.require(self.scope, self.name) {
-            return Box::pin(async move { Err(error) });
-        }
-        (self.dispatch)(service, ctx, raw)
-    }
+pub(crate) async fn session_call<C: SessionHandler<M>, M: Method>(
+    session: &mut C,
+    ctx: &CallCtx,
+    raw: &str,
+) -> Result<Box<RawValue>, Error> {
+    crate::wire::encode(session.handle(ctx, ctx.params::<M>(raw)?).await?)
 }
 
 pub(crate) fn parse<T: DeserializeOwned>(raw: &str) -> Result<T, Error> {
@@ -166,10 +153,10 @@ pub(crate) fn unknown(method: &str) -> Error {
 /// Declare each procedure once, binding its canonical `viz_protocol::Method`
 /// (and its declared [`MethodScope`]) directly to its typed implementation.
 macro_rules! handlers {
-    ($routes:ident for $context:ty { $($body:tt)+ }) => {
-        crate::rpc::handlers!(@collect $routes, $context, [], $($body)+);
+    ($context:ty { $($body:tt)+ }) => {
+        crate::rpc::handlers!($context, $($body)+);
     };
-    (@collect $routes:ident, $context:ty, [$($acc:ty),*],
+    ($context:ty,
         $method:ty, sync |$receiver:ident, $pattern:pat_param| $body:block $($rest:tt)*
     ) => {
         impl crate::rpc::Handler<$method> for $context {
@@ -186,9 +173,9 @@ macro_rules! handlers {
                 std::future::ready($body)
             }
         }
-        crate::rpc::handlers!(@collect $routes, $context, [$($acc,)* $method], $($rest)*);
+        crate::rpc::handlers!($context, $($rest)*);
     };
-    (@collect $routes:ident, $context:ty, [$($acc:ty),*],
+    ($context:ty,
         $method:ty, |$receiver:ident, $ctx:ident, $pattern:pat_param| $body:block $($rest:tt)*
     ) => {
         impl crate::rpc::Handler<$method> for $context {
@@ -205,9 +192,9 @@ macro_rules! handlers {
                 $body
             }
         }
-        crate::rpc::handlers!(@collect $routes, $context, [$($acc,)* $method], $($rest)*);
+        crate::rpc::handlers!($context, $($rest)*);
     };
-    (@collect $routes:ident, $context:ty, [$($acc:ty),*],
+    ($context:ty,
         $method:ty, |$receiver:ident, $pattern:pat_param| $body:block $($rest:tt)*
     ) => {
         impl crate::rpc::Handler<$method> for $context {
@@ -224,11 +211,8 @@ macro_rules! handlers {
                 $body
             }
         }
-        crate::rpc::handlers!(@collect $routes, $context, [$($acc,)* $method], $($rest)*);
+        crate::rpc::handlers!($context, $($rest)*);
     };
-    (@collect $routes:ident, $context:ty, [$($acc:ty),*],) => {
-        pub(crate) const $routes: &[crate::rpc::Route<$context>] =
-            &[$(crate::rpc::Route::new::<$acc>()),*];
-    };
+    ($context:ty,) => {};
 }
 pub(crate) use handlers;

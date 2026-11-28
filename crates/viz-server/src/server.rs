@@ -16,19 +16,20 @@ use axum::{
     response::{IntoResponse, Response as HttpResponse},
     routing::get,
 };
+use futures_util::future::BoxFuture;
 use serde_json::value::RawValue;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{EnvironmentList, HostId, ListEnvironments, RPC_PATH};
+use viz_protocol::{EnvironmentList, HostId, ListEnvironments, Method, RPC_PATH, peer::PeerMethod};
 
 use crate::{
     config::Config,
     environments::Peers,
     error::{Error, RequestError},
-    rpc::{self, CallCtx, Principal, Route, handlers},
-    tasks::{self, Tasks},
-    wire::{Hello, HelloParams, Id, Request},
-    workspace::{self, Workspace},
+    rpc::{self, CallCtx, Handler, Principal, handlers},
+    tasks::Tasks,
+    wire::{Hello, HelloParams, Id, Request, encode},
+    workspace::Workspace,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -116,38 +117,122 @@ impl Server {
             .context("serving viz Unix RPC")
     }
 
-    async fn call(&self, ctx: &CallCtx, method: &str, raw: &str) -> Result<Box<RawValue>, Error> {
-        if let Some(route) = Route::find(ROUTES, method) {
-            route.call(self, ctx, raw).await
-        } else if let Some(route) = Route::find(tasks::ROUTES, method) {
-            route.call(&self.tasks, ctx, raw).await
-        } else if let Some(route) = Route::find(workspace::ROUTES, method) {
-            route.call(&self.workspace, ctx, raw).await
-        } else if let Some(route) = Route::find(peer_rpc::ROUTES, method) {
-            route.call(self, ctx, raw).await
-        } else {
-            Err(rpc::unknown(method))
-        }
-    }
-
-    fn hello(&self, params: &HelloParams) -> Hello {
-        Hello {
-            supported: viz_protocol::PROTOCOL_RANGE,
-            protocol: viz_protocol::PROTOCOL_RANGE.negotiate(params.supported),
-            version: VERSION.into(),
-            environment: self.environment.clone(),
-            host: self.host.clone(),
+    async fn call(
+        &self,
+        ctx: &CallCtx,
+        method: &str,
+        raw: &str,
+        selected: Option<Route>,
+    ) -> Result<Box<RawValue>, Error> {
+        match selected {
+            Some(Route::Service(call)) => call(self, ctx, raw).await,
+            _ => Err(rpc::unknown(method)),
         }
     }
 }
 
 handlers! {
-    ROUTES for Server {
+    Server {
+        HelloParams, sync |server, params| {
+            Ok(Hello {
+                supported: viz_protocol::PROTOCOL_RANGE,
+                protocol: viz_protocol::PROTOCOL_RANGE.negotiate(params.supported),
+                version: VERSION.into(),
+                environment: server.environment.clone(),
+                host: server.host.clone(),
+            })
+        }
         ListEnvironments, sync |server, _| {
             Ok(EnvironmentList { environments: server.peers.list() })
         }
     }
 }
+
+type RpcResult<'a> = BoxFuture<'a, Result<Box<RawValue>, Error>>;
+type ServiceCall<C> = for<'a> fn(&'a C, &'a CallCtx, &'a str) -> RpcResult<'a>;
+type SessionCall<C> = for<'a> fn(&'a mut C, &'a CallCtx, &'a str) -> RpcResult<'a>;
+
+type HandshakeCall =
+    for<'a> fn(&'a Server, &'a CallCtx, HelloParams) -> BoxFuture<'a, Result<Hello, Error>>;
+
+enum Route {
+    Service(ServiceCall<Server>),
+    Subscription(SessionCall<socket::Subscriptions>),
+    Checkout(SessionCall<socket::CheckoutWatches>),
+    Handshake(HandshakeCall),
+}
+
+async fn call_service<M: Method>(
+    service: &impl Handler<M>,
+    ctx: &CallCtx,
+    raw: &str,
+) -> Result<Box<RawValue>, Error> {
+    encode(rpc::invoke::<M>(service, ctx, || rpc::parse(raw)).await?)
+}
+
+macro_rules! route_entry {
+    (handshake, $method:ty) => {
+        Route::Handshake(|server, ctx, input| {
+            Box::pin(rpc::invoke::<$method>(server, ctx, || Ok(input)))
+        })
+    };
+    (server, $method:ty) => {
+        Route::Service(|server, ctx, raw| Box::pin(call_service::<$method>(server, ctx, raw)))
+    };
+    (workspace, $method:ty) => {
+        Route::Service(|server, ctx, raw| {
+            Box::pin(call_service::<$method>(&server.workspace, ctx, raw))
+        })
+    };
+    (tasks, $method:ty) => {
+        Route::Service(|server, ctx, raw| {
+            Box::pin(call_service::<$method>(&server.tasks, ctx, raw))
+        })
+    };
+    (peer, $method:ty) => {
+        Route::Service(|server, ctx, raw| Box::pin(call_peer::<$method>(server, ctx, raw)))
+    };
+    (session, $method:ty) => {
+        Route::Subscription(|state, ctx, raw| {
+            Box::pin(rpc::session_call::<_, $method>(state, ctx, raw))
+        })
+    };
+    (checkout, $method:ty) => {
+        Route::Checkout(|state, ctx, raw| {
+            Box::pin(rpc::session_call::<_, $method>(state, ctx, raw))
+        })
+    };
+}
+
+async fn call_peer<M: PeerMethod>(
+    server: &Server,
+    ctx: &CallCtx,
+    raw: &str,
+) -> Result<Box<RawValue>, Error>
+where
+    Server: Handler<M>,
+{
+    let result = rpc::invoke::<M>(server, ctx, || {
+        let input = rpc::parse(raw)?;
+        peer_rpc::verify_source(ctx, &input)?;
+        Ok(input)
+    })
+    .await?;
+    encode(result)
+}
+
+macro_rules! routes {
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
+        fn route(method: &str) -> Option<Route> {
+            match method {
+                $($name => Some(route_entry!($lane, $params)),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+viz_protocol::with_methods!(routes);
 
 async fn upgrade(
     State(server): State<Arc<Server>>,

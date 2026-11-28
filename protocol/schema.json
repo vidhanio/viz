@@ -175,7 +175,8 @@
     },
     "environments.list": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -232,7 +233,8 @@
     },
     "tasks.list": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -375,7 +377,8 @@
     },
     "task.status": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -520,7 +523,8 @@
     },
     "task.cancel": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -649,7 +653,8 @@
     },
     "task.delegate": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1006,7 +1011,8 @@
     },
     "task.delete": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1039,7 +1045,8 @@
     },
     "tasks.clear": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -16424,7 +16431,8 @@
     },
     "thread.answer": {
       "scopes": [
-        "operator"
+        "operator",
+        "agent"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

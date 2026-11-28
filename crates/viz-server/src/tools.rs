@@ -15,12 +15,14 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use viz_protocol::{
-    AnswerRequest, AnsweredBy, Cleared, CreateProject, DelegateInput, Empty, EntryAnchor, EntryId,
-    EnvironmentList, ForkThread, Forked, HarnessList, HarnessOptions, HarnessRequestId,
-    LaunchThread, Launched, ListBranches, ListEntries, ListHarnesses, ListProjects, ListThreads,
-    ListWorktrees, Method, MoveThread, ReadThreadState, RemoveProject, RemoveWorktree,
+    AnswerRequest, AnsweredBy, CancelTask, ClearTasks, Cleared, CreateProject, DelegateInput,
+    DelegateTask, DeleteTask, Empty, EntryAnchor, EntryId, EnvironmentList, ForkThread, Forked,
+    HarnessList, HarnessOptions, HarnessRequestId, LaunchThread, Launched, ListBranches,
+    ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListTasks, ListThreads,
+    ListWorktrees, Method, MethodScope, MoveThread, ReadThreadState, RemoveProject, RemoveWorktree,
     RequestAnswer, RetitleThread, SearchThreads, SendInput, Shelf, StopThread, TaskId, TaskResult,
-    ThreadId, ThreadStateResult, TriageThread, UpdateProject, UpdateThread, WaitThread,
+    TaskStatusRequest, ThreadId, ThreadStateResult, TriageThread, UpdateProject, UpdateThread,
+    WaitThread,
 };
 
 use self::inputs::{SendText, ThreadUpdate, ToolInput, WaitRun};
@@ -28,7 +30,7 @@ use crate::{
     acp::mcp::{Dispatch, ToolDefinition, ToolResult, ToolScope},
     environments::Peers,
     error::Error,
-    rpc::{CallCtx, Handler},
+    rpc::{self, CallCtx, Handler},
     tasks::Tasks,
     wire::decode,
     workspace::Workspace,
@@ -55,16 +57,38 @@ impl std::fmt::Debug for Tools {
     }
 }
 
-macro_rules! rpc_tools {
-    ($($name:literal, $method:ty, $input:ty, $link:expr, $view:expr, $description:literal;)+) => {
-        fn rpc_definitions() -> Vec<ToolDefinition> {
-            vec![$(definition::<Target<$input>>($name, $description)),+]
+macro_rules! tools {
+    (
+        $($name:literal, $method:ty, $input:ty, $link:expr, $view:expr, $description:literal;)*
+        adapters {
+            $($adapter:literal, $args_type:ty, $cap:ident [$($checked:ty),+], $help:literal,
+                |$tools:ident, $scope:pat_param, $args:ident| $body:block;)*
+        }
+    ) => {
+        const _: () = {
+            $(assert!(<$method as Method>::SCOPE.intersects(MethodScope::PEER_TOOL));)*
+            $($(assert!(<$checked as Method>::SCOPE.intersects(MethodScope::$cap));)+)*
+        };
+
+        pub(crate) fn definitions() -> Vec<ToolDefinition> {
+            vec![
+                $(definition::<Target<$input>>($name, $description),)*
+                $(definition::<$args_type>($adapter, $help),)*
+            ]
         }
 
         impl Tools {
-            async fn call_rpc(&self, name: &str, args: Value) -> Result<ToolResult, Error> {
+            async fn invoke(&self, scope: ToolScope, name: &str, args: Value) -> Result<ToolResult, Error> {
                 match name {
-                    $($name => self.rpc::<$method, $input, _>(args, $link, $view).await,)+
+                    $($name => self.rpc::<$method, $input, _>(args, $link, $view).await,)*
+                    $($adapter => {
+                        let ctx = CallCtx::tool(MethodScope::$cap);
+                        $(ctx.authorize::<$checked>()?;)+
+                        let $tools = self;
+                        let $scope = scope;
+                        let $args = args;
+                        $body
+                    },)*
                     _ => Err(Error::not_found(format!("unknown tool {name}"))),
                 }
             }
@@ -76,7 +100,7 @@ const fn no_link<T>(_: &T) -> Option<ThreadId> {
     None
 }
 
-rpc_tools! {
+tools! {
     "thread_state", ReadThreadState, ReadThreadState, no_link, |result: ThreadStateResult| views::state(result.state),
         "Read what a thread is doing now: status, directory, selected options, queued inputs, and the end of its live output.";
     "thread_search", SearchThreads, SearchThreads, no_link, identity,
@@ -113,24 +137,85 @@ rpc_tools! {
         "List the checkouts of a project's repository, with their branches and the threads running in each.";
     "worktree_remove", RemoveWorktree, RemoveWorktree, no_link, identity,
         "Remove a worktree viz created once no thread runs in it. Refuses uncommitted changes unless force is set; the branch is kept.";
-}
-
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
-    let mut definitions = rpc_definitions();
-    definitions.extend([
-        definition::<Empty>("environment_list", "List the local environment and the configured peers, with their reachability."),
-        definition::<Target<SpawnOptions>>("harness_list", "List the harnesses threads can run. Pass a harness and search to find its models, or a harness and model for its thinking levels."),
-        definition::<Target<FindThreads>>("thread_list", "List threads, the ones that matter most first. Filter by project or shelf."),
-        definition::<Target<ReadEntries>>("thread_read", "Read a thread's transcript, newest page first. Long texts and tool outputs are shortened; pass entry to read one whole, or before for earlier ones."),
-        definition::<DelegateInput>("delegate_task", "Delegate a self-contained task to a new child thread, which sees only what you write in text. Pass placement.worktree {\"mode\":\"new\"} to isolate its changes, thread to give a child of yours another task, or environment to run it elsewhere. The result arrives as a new input here, so end your turn instead of polling unless you must wait."),
-        definition::<Empty>("task_list", "List the tasks this thread delegated, without their results."),
-        definition::<TaskStatus>("task_status", "Read one of this thread's tasks with its result. Set wait to wait up to 45 seconds for it to end; when timedOut is set, call again."),
-        definition::<TaskKey>("task_cancel", "Cancel one of this thread's tasks and everything delegated from it. An unreachable task stays until it can be told."),
-        definition::<TaskKey>("task_delete", "Remove one of this thread's finished tasks from its list. The child thread stays."),
-        definition::<Empty>("task_clear", "Remove all of this thread's finished tasks from its list."),
-        definition::<ChildAnswer>("thread_answer", "Answer an approval or question a thread you delegated is waiting on, listed under requests in its thread_state. Give a permission one of its option ids, or a question its fields or a decline."),
-    ]);
-    definitions
+    adapters {
+        "environment_list", Empty, AGENT [ListEnvironments], "List the local environment and the configured peers, with their reachability.",
+            |tools, _, args| {
+                let _: Empty = decode(args)?;
+                output(
+                    &EnvironmentList {
+                        environments: tools.peers.list(),
+                    },
+                    None,
+                )
+            };
+        "harness_list", Target<SpawnOptions>, PEER_TOOL [ListHarnesses, HarnessOptions, ReadThreadState], "List the harnesses threads can run. Pass a harness and search to find its models, or a harness and model for its thinking levels.",
+            |tools, scope, args| {
+                let Target { environment, input } = decode(args)?;
+                tools.spawn_options(scope.thread, environment.as_deref(), input)
+                    .await
+            };
+        "thread_list", Target<FindThreads>, PEER_TOOL [ListThreads], "List threads, the ones that matter most first. Filter by project or shelf.",
+            |tools, _, args| {
+                let Target { environment, input } = decode(args)?;
+                tools.threads(environment.as_deref(), input).await
+            };
+        "thread_read", Target<ReadEntries>, PEER_TOOL [ListEntries], "Read a thread's transcript, newest page first. Long texts and tool outputs are shortened; pass entry to read one whole, or before for earlier ones.",
+            |tools, _, args| {
+                let Target { environment, input } = decode(args)?;
+                tools.read(environment.as_deref(), input).await
+            };
+        "delegate_task", DelegateInput, AGENT [DelegateTask], "Delegate a self-contained task to a new child thread, which sees only what you write in text. Pass placement.worktree {\"mode\":\"new\"} to isolate its changes, thread to give a child of yours another task, or environment to run it elsewhere. The result arrives as a new input here, so end your turn instead of polling unless you must wait.",
+            |tools, scope, args| { tools.delegate_task(scope, decode(args)?).await };
+        "task_list", Empty, AGENT [ListTasks], "List the tasks this thread delegated, without their results.",
+            |tools, scope, args| {
+                let _: Empty = decode(args)?;
+                let tasks = tools.tasks.list(Some(scope.thread)).await?;
+                output(&views::tasks(tasks), None)
+            };
+        "task_status", TaskStatus, AGENT [TaskStatusRequest], "Read one of this thread's tasks with its result. Set wait to wait up to 45 seconds for it to end; when timedOut is set, call again.",
+            |tools, scope, args| { tools.task_status(scope, decode(args)?).await };
+        "task_cancel", TaskKey, AGENT [CancelTask], "Cancel one of this thread's tasks and everything delegated from it. An unreachable task stays until it can be told.",
+            |tools, scope, args| {
+                let TaskKey { task } = decode(args)?;
+                let task = tools.tasks.cancel(&task, Some(scope.thread)).await?;
+                let result = TaskResult { task };
+                let link = result
+                    .task
+                    .thread
+                    .map(|thread| (thread, result.task.environment.as_str()));
+                output(&result, link)
+            };
+        "task_delete", TaskKey, AGENT [DeleteTask], "Remove one of this thread's finished tasks from its list. The child thread stays.",
+            |tools, scope, args| {
+                let TaskKey { task } = decode(args)?;
+                tools.tasks.delete(&task, Some(scope.thread)).await?;
+                output(&views::Deleted { deleted: task }, None)
+            };
+        "task_clear", Empty, AGENT [ClearTasks], "Remove all of this thread's finished tasks from its list.",
+            |tools, scope, args| {
+                let _: Empty = decode(args)?;
+                let count = tools.tasks.clear(scope.thread).await?;
+                output(&Cleared { count }, None)
+            };
+        "thread_answer", ChildAnswer, AGENT [AnswerRequest], "Answer an approval or question a thread you delegated is waiting on, listed under requests in its thread_state. Give a permission one of its option ids, or a question its fields or a decline.",
+            |tools, scope, args| {
+                let ChildAnswer {
+                    thread,
+                    request,
+                    answer,
+                } = decode(args)?;
+                let input = AnswerRequest {
+                    thread,
+                    request,
+                    answer,
+                };
+                let request = tools
+                    .workspace
+                    .answer(input, AnsweredBy::Agent(scope.thread))
+                    .await?;
+                output(&request, Some((thread, tools.peers.local.as_str())))
+            };
+    }
 }
 
 fn definition<T: JsonSchema>(name: &'static str, description: &'static str) -> ToolDefinition {
@@ -154,84 +239,12 @@ impl Tools {
         }
     }
 
-    async fn invoke(&self, scope: ToolScope, name: &str, args: Value) -> Result<ToolResult, Error> {
-        match name {
-            "environment_list" => {
-                let _: Empty = decode(args)?;
-                output(
-                    &EnvironmentList {
-                        environments: self.peers.list(),
-                    },
-                    None,
-                )
-            }
-            "harness_list" => {
-                let Target { environment, input } = decode(args)?;
-                self.spawn_options(scope.thread, environment.as_deref(), input)
-                    .await
-            }
-            "thread_list" => {
-                let Target { environment, input } = decode(args)?;
-                self.threads(environment.as_deref(), input).await
-            }
-            "thread_read" => {
-                let Target { environment, input } = decode(args)?;
-                self.read(environment.as_deref(), input).await
-            }
-            "task_list" => {
-                let _: Empty = decode(args)?;
-                let tasks = self.tasks.list(Some(scope.thread)).await?;
-                output(&views::tasks(tasks), None)
-            }
-            "task_delete" => {
-                let TaskKey { task } = decode(args)?;
-                self.tasks.delete(&task, Some(scope.thread)).await?;
-                output(&views::Deleted { deleted: task }, None)
-            }
-            "task_clear" => {
-                let _: Empty = decode(args)?;
-                let count = self.tasks.clear(scope.thread).await?;
-                output(&Cleared { count }, None)
-            }
-            "delegate_task" => self.delegate_task(scope, decode(args)?).await,
-            "task_status" => self.task_status(scope, decode(args)?).await,
-            "task_cancel" => {
-                let TaskKey { task } = decode(args)?;
-                let task = self.tasks.cancel(&task, Some(scope.thread)).await?;
-                let result = TaskResult { task };
-                let link = result
-                    .task
-                    .thread
-                    .map(|thread| (thread, result.task.environment.as_str()));
-                output(&result, link)
-            }
-            "thread_answer" => {
-                let ChildAnswer {
-                    thread,
-                    request,
-                    answer,
-                } = decode(args)?;
-                let input = AnswerRequest {
-                    thread,
-                    request,
-                    answer,
-                };
-                let request = self
-                    .workspace
-                    .answer(input, AnsweredBy::Agent(scope.thread))
-                    .await?;
-                output(&request, Some((thread, self.peers.local.as_str())))
-            }
-            _ => self.call_rpc(name, args).await,
-        }
-    }
-
     async fn delegate_task(
         &self,
         scope: ToolScope,
         input: DelegateInput,
     ) -> Result<ToolResult, Error> {
-        let key = CallCtx::internal().principal.key();
+        let key = CallCtx::tool(MethodScope::AGENT).principal.key();
         let task = self
             .tasks
             .delegate(&key, scope.thread, Some(scope.run), input)
@@ -270,9 +283,11 @@ impl Tools {
         Arc<Workspace>: Handler<M>,
     {
         Box::pin(async move {
+            let ctx = CallCtx::tool(MethodScope::PEER_TOOL);
             if environment == self.peers.local {
-                Handler::<M>::handle(&self.workspace, &CallCtx::internal(), input.into()).await
+                rpc::invoke::<M>(&self.workspace, &ctx, || Ok(input.into())).await
             } else {
+                ctx.authorize::<M>()?;
                 self.peers.call::<M>(environment, &input.into(), wait).await
             }
         })
@@ -379,12 +394,13 @@ impl Tools {
             .dispatch::<ListHarnesses, _>(environment, ListHarnesses {}, Duration::ZERO)
             .await?;
         let parent_harness = if input.harness.is_none() && environment == self.peers.local {
-            let ThreadStateResult { state } = Handler::<ReadThreadState>::handle(
-                &self.workspace,
-                &CallCtx::internal(),
-                ReadThreadState { thread },
-            )
-            .await?;
+            let ThreadStateResult { state } = self
+                .dispatch::<ReadThreadState, _>(
+                    environment,
+                    ReadThreadState { thread },
+                    Duration::ZERO,
+                )
+                .await?;
             Some(state.harness)
         } else {
             None

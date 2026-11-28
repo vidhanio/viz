@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Method, MethodScope, Placement, Run, RunId, TaskId, ThreadId, private};
+use super::{Method, Placement, Run, RunId, TaskId, ThreadId};
 
 /// A method restricted to configured peers.
 pub trait PeerMethod: Method + DeserializeOwned + Send {
@@ -118,28 +118,4 @@ impl PeerMethod for FollowUp {
     fn source(&self) -> Option<&str> {
         Some(&self.source)
     }
-}
-
-macro_rules! peer_methods {
-    ($($params:ty => $name:literal, $response:ty;)*) => {
-        $(
-            impl private::Sealed for $params {}
-            impl Method for $params {
-                const NAME: &'static str = $name;
-                const SCOPE: MethodScope = MethodScope::PEER_DELEGATION;
-                type Response = $response;
-                type WireResponse = $response;
-                fn response_value(response: Self::WireResponse) -> Self::Response {
-                    response
-                }
-            }
-        )*
-    };
-}
-
-peer_methods! {
-    ReceiveTask => "task.receive", Received;
-    RetractTask => "task.retract", Option<Received>;
-    ProgressRequest => "task.progress", ProgressResult;
-    FollowUp => "task.follow_up", bool;
 }

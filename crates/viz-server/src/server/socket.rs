@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::{Future, ready},
     sync::Arc,
     time::Duration,
 };
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
@@ -24,13 +25,13 @@ use viz_protocol::{
     WorkspaceChange, WorkspaceSnapshot,
 };
 
-use super::{Server, parse_request, session};
+use super::{Route, Server, parse_request, route, session};
 use crate::{
     error::{Error, RequestError},
-    rpc::{CallCtx, Principal},
+    rpc::{CallCtx, Principal, SessionHandler},
     wire::{
-        ClientKind, EntryId, Hello, HelloParams, Id, Notification, Request, Response, ThreadId,
-        ThreadState, params, raw_params,
+        ClientKind, EntryId, Hello, HelloParams, Id, Notification, Response, ThreadId, ThreadState,
+        raw_params,
     },
     workspace::{Change, EntityChange, LiveUpdate, WatchLease},
 };
@@ -49,19 +50,22 @@ pub(super) async fn connect(
         return Ok(());
     };
     let message = message.into_data();
-    let request = match parse_request(&message) {
-        Ok(request) if request.method == HelloParams::NAME => request,
+    let (request, hello) = match parse_request(&message) {
         Ok(request) => {
-            session::send_hello(
-                &mut socket,
-                json_message(&Response::<Value>::new(
-                    request.id,
-                    Err(RequestError::HelloRequired.into()),
-                ))?,
-                &server.stop,
-            )
-            .await?;
-            return Ok(());
+            if let Some(Route::Handshake(hello)) = route(request.method_name()) {
+                (request, hello)
+            } else {
+                session::send_hello(
+                    &mut socket,
+                    json_message(&Response::<Value>::new(
+                        request.id,
+                        Err(RequestError::HelloRequired.into()),
+                    ))?,
+                    &server.stop,
+                )
+                .await?;
+                return Ok(());
+            }
         }
         Err(error) => {
             session::send_hello(
@@ -73,7 +77,8 @@ pub(super) async fn connect(
             return Ok(());
         }
     };
-    let params = match params::<HelloParams>(&request) {
+    let handshake = CallCtx::handshake(principal.clone());
+    let mut params = match handshake.params::<HelloParams>(raw_params(&request)) {
         Ok(pair) => pair,
         Err(error) => {
             session::send_hello(
@@ -85,8 +90,7 @@ pub(super) async fn connect(
             return Ok(());
         }
     };
-    let mut params = params;
-    let hello = server.hello(&params);
+    let hello = hello(&server, &handshake, params.clone()).await?;
     if hello.protocol.is_none() {
         session::send_hello(
             &mut socket,
@@ -327,54 +331,78 @@ async fn local_session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx) -> 
 
 struct WatchCommand {
     id: Id<'static>,
-    request: Subscription,
+    call: super::SessionCall<Subscriptions>,
+    raw: String,
     done: oneshot::Sender<()>,
 }
 
-enum Subscription {
-    Thread(Watch),
-    Unwatch(Unwatch),
-    Workspace(WatchWorkspace),
+pub(super) struct Subscriptions {
+    server: Arc<Server>,
+    watches: HashMap<ThreadId, WatchCursor>,
+    workspace: Option<(StreamId, u64)>,
+}
+
+impl SessionHandler<Watch> for Subscriptions {
+    async fn handle(
+        &mut self,
+        ctx: &CallCtx,
+        request: Watch,
+    ) -> Result<Snapshot<ThreadSnapshot>, Error> {
+        let app = ctx
+            .client
+            .as_ref()
+            .is_some_and(|client| client.kind == ClientKind::App);
+        let (cursor, snapshot) = watch_thread(&self.server, request, app).await?;
+        self.watches.insert(request.thread, cursor);
+        Ok(snapshot)
+    }
+}
+
+impl SessionHandler<Unwatch> for Subscriptions {
+    fn handle(
+        &mut self,
+        _: &CallCtx,
+        Unwatch { thread }: Unwatch,
+    ) -> impl Future<Output = Result<Watching, Error>> {
+        self.watches.remove(&thread);
+        ready(Ok(Watching { watching: false }))
+    }
+}
+
+impl SessionHandler<WatchWorkspace> for Subscriptions {
+    async fn handle(
+        &mut self,
+        _: &CallCtx,
+        WatchWorkspace { stream }: WatchWorkspace,
+    ) -> Result<Snapshot<WorkspaceSnapshot>, Error> {
+        let snapshot = watch_workspace(&self.server, stream).await?;
+        self.workspace = Some((stream, snapshot.seq));
+        Ok(snapshot)
+    }
 }
 
 async fn notify_workspace(
-    server: &Server,
+    server: &Arc<Server>,
     ctx: &CallCtx,
     outgoing: &mpsc::Sender<Message>,
     mut commands: mpsc::Receiver<WatchCommand>,
 ) -> Result<()> {
     let mut workspace_events = server.workspace.subscribe();
-    let mut watches = HashMap::new();
-    let mut workspace_watch = None;
-    let app = ctx
-        .client
-        .as_ref()
-        .is_some_and(|client| client.kind == ClientKind::App);
+    let mut subscriptions = Subscriptions {
+        server: Arc::clone(server),
+        watches: HashMap::new(),
+        workspace: None,
+    };
     loop {
         tokio::select! {
             event = workspace_events.recv() => {
-                if !handle_workspace_event(event, &mut workspace_events, server, &mut watches, &mut workspace_watch, outgoing).await? {
+                if !handle_workspace_event(event, &mut workspace_events, server, &mut subscriptions.watches, &mut subscriptions.workspace, outgoing).await? {
                     return Ok(());
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
-                let result = match command.request {
-                    Subscription::Thread(request) => watch_thread(server, request, app).await
-                        .and_then(|(cursor, snapshot)| {
-                            watches.insert(request.thread, cursor);
-                            crate::wire::encode(snapshot)
-                        }),
-                    Subscription::Unwatch(Unwatch { thread }) => {
-                        watches.remove(&thread);
-                        crate::wire::encode(Watching { watching: false })
-                    }
-                    Subscription::Workspace(WatchWorkspace { stream }) => watch_workspace(server, stream).await
-                        .and_then(|snapshot| {
-                            workspace_watch = Some((stream, snapshot.seq));
-                            crate::wire::encode(snapshot)
-                        }),
-                };
+                let result = (command.call)(&mut subscriptions, ctx, &command.raw).await;
                 outgoing.send(json_message(&Response::new(command.id, result))?).await?;
                 let _ = command.done.send(());
             }
@@ -391,13 +419,17 @@ async fn control_requests(
     calls: &mut JoinSet<()>,
     git_jobs: &mut JoinSet<()>,
 ) -> Result<()> {
-    let mut git_watches: HashMap<ThreadId, AbortHandle> = HashMap::new();
+    let mut checkout = CheckoutWatches {
+        server: Arc::clone(server),
+        watches: HashMap::new(),
+        pending: None,
+    };
     loop {
         tokio::select! {
             result = git_jobs.join_next_with_id(), if !git_jobs.is_empty() => {
                 if let Some(result) = result {
                     let id = result.map_or_else(|error| error.id(), |(id, ())| id);
-                    git_watches.retain(|_, handle| handle.id() != id);
+                    checkout.watches.retain(|_, handle| handle.id() != id);
                 }
             },
             _ = calls.join_next(), if !calls.is_empty() => {},
@@ -411,50 +443,31 @@ async fn control_requests(
                         continue;
                     }
                 };
-                match request.method_name() {
-                    Watch::NAME | Unwatch::NAME | WatchWorkspace::NAME => {
-                        let command = match request.method_name() {
-                            Watch::NAME => ctx.require(Watch::SCOPE, Watch::NAME)
-                                .and_then(|()| params(&request).map(Subscription::Thread)),
-                            Unwatch::NAME => ctx.require(Unwatch::SCOPE, Unwatch::NAME)
-                                .and_then(|()| params(&request).map(Subscription::Unwatch)),
-                            _ => ctx.require(WatchWorkspace::SCOPE, WatchWorkspace::NAME)
-                                .and_then(|()| params(&request).map(Subscription::Workspace)),
-                        };
-                        match command {
-                            Ok(subscription) => {
-                                let (done, finished) = oneshot::channel();
-                                watch_commands.send(WatchCommand {
-                                    id: request.id.into_owned(), request: subscription, done,
-                                }).await.context("workspace notifier stopped")?;
-                                finished.await?;
-                            }
-                            Err(error) => outgoing.send(json_message(&Response::<Value>::new(request.id, Err(error)))?).await?,
-                        }
+                match route(request.method_name()) {
+                    Some(Route::Subscription(call)) => {
+                        let raw = raw_params(&request).to_owned();
+                        let (done, finished) = oneshot::channel();
+                        watch_commands.send(WatchCommand {
+                            id: request.id.into_owned(), call, raw, done,
+                        }).await.context("workspace notifier stopped")?;
+                        finished.await?;
                     }
-                    WatchGit::NAME | UnwatchGit::NAME => {
-                        let result = match ctx.require(if request.method == WatchGit::NAME { WatchGit::SCOPE } else { UnwatchGit::SCOPE }, request.method_name()) {
-                            Ok(()) => update_git_watch(server, &request, &mut git_watches).await,
-                            Err(error) => Err(error),
-                        };
-                        let (reply, job) = match result {
-                            Ok((reply, job)) => (Ok(reply), job),
-                            Err(error) => (Err(error), None),
-                        };
-                        outgoing.send(json_message(&Response::new(request.id, reply))?).await?;
-                        if let Some(job) = job {
+                    Some(Route::Checkout(call)) => {
+                        let result = call(&mut checkout, ctx, raw_params(&request)).await;
+                        outgoing.send(json_message(&Response::new(request.id, result))?).await?;
+                        if let Some(job) = checkout.pending.take() {
                             let thread = job.thread;
                             let handle = git_jobs.spawn(watch_checkout(Arc::clone(server), outgoing.clone(), job));
-                            git_watches.insert(thread, handle);
+                            checkout.watches.insert(thread, handle);
                         }
                     }
-                    HelloParams::NAME => {
+                    Some(Route::Handshake(_)) => {
                         outgoing.send(json_message(&Response::<Value>::new(request.id, Err(Error::invalid("hello already sent"))))?).await?;
                     }
                     _ if calls.len() >= MAX_CONTROL_REQUESTS => {
                         outgoing.send(json_message(&Response::<Value>::new(request.id, Err(Error::unavailable("too many requests in flight"))))?).await?;
                     }
-                    _ => {
+                    selected => {
                         let args = raw_params(&request).to_owned();
                         let server = Arc::clone(server);
                         let outgoing = outgoing.clone();
@@ -462,7 +475,7 @@ async fn control_requests(
                         let method = request.method.into_owned();
                         let id = request.id.into_owned();
                         calls.spawn(async move {
-                            if let Err(error) = client_call(&server, &ctx, id, &method, &args, &outgoing).await {
+                            if let Err(error) = client_call(&server, &ctx, id, &method, &args, &outgoing, selected).await {
                                 tracing::debug!(%error, %method, "client request ended");
                             }
                         });
@@ -691,43 +704,54 @@ struct CheckoutWatch {
 }
 
 /// The WebSocket owns the jobs, so closing it releases every checkout watch.
-async fn update_git_watch(
-    server: &Server,
-    request: &Request<'_>,
-    watches: &mut HashMap<ThreadId, AbortHandle>,
-) -> Result<(Box<RawValue>, Option<CheckoutWatch>), Error> {
-    if request.method_name() == UnwatchGit::NAME {
-        let UnwatchGit { thread } = params(request)?;
-        if let Some(handle) = watches.remove(&thread) {
-            handle.abort();
+pub(super) struct CheckoutWatches {
+    server: Arc<Server>,
+    watches: HashMap<ThreadId, AbortHandle>,
+    /// Start the job after sending its snapshot so deltas cannot overtake it.
+    pending: Option<CheckoutWatch>,
+}
+
+impl SessionHandler<WatchGit> for CheckoutWatches {
+    async fn handle(
+        &mut self,
+        _: &CallCtx,
+        WatchGit { thread, stream }: WatchGit,
+    ) -> Result<viz_protocol::GitSnapshot, Error> {
+        if self.watches.len() >= MAX_CHECKOUT_WATCHES && !self.watches.contains_key(&thread) {
+            return Err(Error::unavailable("too many checkout subscriptions"));
         }
-        return Ok((crate::wire::encode(Empty {})?, None));
-    }
-    let WatchGit { thread, stream } = params(request)?;
-    if watches.len() >= MAX_CHECKOUT_WATCHES && !watches.contains_key(&thread) {
-        return Err(Error::unavailable("too many checkout subscriptions"));
-    }
-    let changes = server.workspace.subscribe();
-    let repo = server.workspace.git_repository(thread).await?;
-    let status = server.workspace.git_status(&repo).await?;
-    let snapshot = Snapshot {
-        stream,
-        seq: 0,
-        state: Some(status),
-    };
-    let reply = crate::wire::encode(&snapshot)?;
-    if let Some(previous) = watches.remove(&thread) {
-        previous.abort();
-    }
-    Ok((
-        reply,
-        Some(CheckoutWatch {
+        let changes = self.server.workspace.subscribe();
+        let repo = self.server.workspace.git_repository(thread).await?;
+        let status = self.server.workspace.git_status(&repo).await?;
+        let snapshot = Snapshot {
+            stream,
+            seq: 0,
+            state: Some(status),
+        };
+        if let Some(previous) = self.watches.remove(&thread) {
+            previous.abort();
+        }
+        self.pending = Some(CheckoutWatch {
             thread,
             repo,
-            snapshot,
+            snapshot: snapshot.clone(),
             changes,
-        }),
-    ))
+        });
+        Ok(snapshot)
+    }
+}
+
+impl SessionHandler<UnwatchGit> for CheckoutWatches {
+    fn handle(
+        &mut self,
+        _: &CallCtx,
+        UnwatchGit { thread }: UnwatchGit,
+    ) -> impl Future<Output = Result<Empty, Error>> {
+        if let Some(handle) = self.watches.remove(&thread) {
+            handle.abort();
+        }
+        ready(Ok(Empty {}))
+    }
 }
 
 async fn watch_checkout(
@@ -839,8 +863,9 @@ async fn client_call(
     method: &str,
     raw: &str,
     outgoing: &mpsc::Sender<Message>,
+    selected: Option<Route>,
 ) -> Result<()> {
-    let call = server.call(ctx, method, raw);
+    let call = server.call(ctx, method, raw, selected);
     let result = if viz_protocol::publishes_revision(method) {
         let (result, rev) = crate::workspace::capture_revision(call).await;
         result.and_then(|value| {
@@ -981,7 +1006,12 @@ async fn proxy(
                             && request.method == ListEnvironments::NAME
                         {
                             let result = server
-                                .call(&ctx, request.method_name(), raw_params(&request))
+                                .call(
+                                    &ctx,
+                                    request.method_name(),
+                                    raw_params(&request),
+                                    route(request.method_name()),
+                                )
                                 .await;
                             to_client
                                 .send(json_message(&Response::new(request.id, result))?)

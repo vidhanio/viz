@@ -9,10 +9,10 @@ use viz_protocol::peer::{FollowUp, PeerMethod, ProgressRequest, ReceiveTask, Ret
 use super::Server;
 use crate::{
     error::{Error, RequestError},
-    rpc::{CallCtx, Handler, Route},
+    rpc::{CallCtx, Handler},
 };
 
-fn verify_source<M: PeerMethod>(ctx: &CallCtx, input: &M) -> Result<(), Error> {
+pub(super) fn verify_source<M: PeerMethod>(ctx: &CallCtx, input: &M) -> Result<(), Error> {
     let Some(source) = ctx.peer() else {
         return Err(RequestError::Forbidden("peer credential required".into()).into());
     };
@@ -24,18 +24,13 @@ fn verify_source<M: PeerMethod>(ctx: &CallCtx, input: &M) -> Result<(), Error> {
 
 macro_rules! peer_handlers {
     ($($method:ty => $service:ident.$operation:ident),+ $(,)?) => {
-        pub(super) const ROUTES: &[Route<Server>] = &[
-            $(Route::new::<$method>()),+
-        ];
-
         $(
             impl Handler<$method> for Server {
                 async fn handle(
                     &self,
-                    ctx: &CallCtx,
+                    _ctx: &CallCtx,
                     input: $method,
                 ) -> Result<<$method as viz_protocol::Method>::Response, Error> {
-                    verify_source(ctx, &input)?;
                     self.$service.$operation(input).await
                 }
             }

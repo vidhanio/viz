@@ -24,7 +24,7 @@ use super::{Workspace, runs, store};
 use crate::{error::Error, rpc::handlers};
 
 handlers! {
-    ROUTES for Arc<Workspace> {
+    Arc<Workspace> {
         ListThreads, |workspace, ListThreads { project, archived }| {
             let rev = workspace.revision();
             let threads = workspace.list_threads(archived, project.as_deref()).await?;

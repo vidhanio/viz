@@ -86,10 +86,6 @@ pub(crate) fn raw_params<'a>(request: &'a Request<'_>) -> &'a str {
         .map_or("{}", serde_json::value::RawValue::get)
 }
 
-pub(crate) fn params<T: DeserializeOwned>(request: &Request<'_>) -> Result<T, Error> {
-    crate::rpc::parse(raw_params(request))
-}
-
 #[derive(Serialize)]
 #[serde(transparent)]
 pub(crate) struct Response<'a, T>(JsonResponse<'a, T>);
