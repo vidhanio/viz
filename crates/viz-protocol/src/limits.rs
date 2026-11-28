@@ -59,3 +59,21 @@ pub const PREVIEW_TEXT_BYTES: usize = 512 * KIB;
 
 /// Maximum raw bytes returned inline for an image file preview (`10 MiB`).
 pub const PREVIEW_IMAGE_BYTES: usize = 10 * MIB;
+
+/// Minimum thumbnail dimension accepted by [`crate::ContentVariant::Preview`].
+pub const MIN_PREVIEW_PX: u32 = 64;
+
+/// Maximum thumbnail dimension accepted by [`crate::ContentVariant::Preview`].
+pub const MAX_PREVIEW_PX: u32 = 2048;
+
+/// Standard preview dimension persisted alongside oversized image attachments.
+pub const ATTACHMENT_PREVIEW_PX: u32 = 1024;
+
+/// Maximum `limit` accepted by paginated list and search RPCs.
+pub const MAX_PAGE_LIMIT: u16 = 200;
+
+/// Default line window size for `files.read` when the caller omits `window`.
+pub const DEFAULT_FILE_WINDOW_LINES: u32 = 600;
+
+/// Maximum line window size accepted by `files.read`.
+pub const MAX_FILE_WINDOW_LINES: u32 = 2_000;

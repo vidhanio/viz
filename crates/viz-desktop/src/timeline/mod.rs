@@ -200,13 +200,15 @@ impl RowIndex {
                         any_streaming_prose |= streaming;
                     }
                     TimelineItem::TurnStatus { stop_reason, .. } => {
-                        if stop_reason == "cancelled" {
+                        if *stop_reason == viz_client::protocol::StopReason::Cancelled {
                             interrupted = true;
                         }
                     }
                     TimelineItem::TurnEnd(end) => {
                         has_end = true;
-                        if end.end.stop_reason.as_deref() == Some("cancelled") {
+                        if end.end.stop_reason.as_ref()
+                            == Some(&viz_client::protocol::StopReason::Cancelled)
+                        {
                             interrupted = true;
                         }
                     }
@@ -706,8 +708,8 @@ fn render_answer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme) -
         answer = answer.child(files);
     }
     for (key, reason, words) in &turn.statuses {
-        let redundant_cancel =
-            *reason == "cancelled" && (!turn.work.is_empty() || turn.end.is_some());
+        let redundant_cancel = **reason == viz_client::protocol::StopReason::Cancelled
+            && (!turn.work.is_empty() || turn.end.is_some());
         if !redundant_cancel {
             answer = answer.child(dividers::status_divider(key, reason, words, t));
         }

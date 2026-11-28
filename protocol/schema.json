@@ -1,5 +1,5 @@
 {
-  "protocol": 8,
+  "protocol": 9,
   "contentProtocol": 1,
   "methods": {
     "hello": {
@@ -166,8 +166,9 @@
             ]
           },
           "HostId": {
-            "description": "An application-specific fingerprint of a machine.",
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
           }
         }
       }
@@ -1609,7 +1610,7 @@
             ]
           },
           "ConfigOption": {
-            "description": "A setting offered by the server or ACP session.",
+            "description": "A setting offered by the server or ACP session.\n\nRetains the flat `{ type, value, choices }` shape rather than a tagged enum\nbecause existing SQLite `harness_catalogs.data` JSON rows persist\n`Vec<ConfigOption>` directly.",
             "type": "object",
             "properties": {
               "id": {
@@ -7594,13 +7595,13 @@
           "GitChangesFile": {
             "type": "object",
             "properties": {
-              "old_path": {
+              "oldPath": {
                 "type": [
                   "string",
                   "null"
                 ]
               },
-              "new_path": {
+              "newPath": {
                 "type": [
                   "string",
                   "null"
@@ -7741,7 +7742,7 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "string"
+            "$ref": "#/$defs/CloneId"
           },
           "state": {
             "$ref": "#/$defs/CloneState"
@@ -7752,6 +7753,11 @@
           "state"
         ],
         "$defs": {
+          "CloneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
           "CloneState": {
             "oneOf": [
               {
@@ -7849,12 +7855,19 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "string"
+            "$ref": "#/$defs/CloneId"
           }
         },
         "required": [
           "id"
-        ]
+        ],
+        "$defs": {
+          "CloneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -7862,7 +7875,7 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "string"
+            "$ref": "#/$defs/CloneId"
           },
           "state": {
             "$ref": "#/$defs/CloneState"
@@ -7873,6 +7886,11 @@
           "state"
         ],
         "$defs": {
+          "CloneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
           "CloneState": {
             "oneOf": [
               {
@@ -7970,12 +7988,19 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "string"
+            "$ref": "#/$defs/CloneId"
           }
         },
         "required": [
           "id"
-        ]
+        ],
+        "$defs": {
+          "CloneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -7983,7 +8008,7 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "string"
+            "$ref": "#/$defs/CloneId"
           },
           "state": {
             "$ref": "#/$defs/CloneState"
@@ -7994,6 +8019,11 @@
           "state"
         ],
         "$defs": {
+          "CloneId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
           "CloneState": {
             "oneOf": [
               {
@@ -8154,14 +8184,14 @@
                 "type": "boolean"
               },
               "icon": {
-                "description": "Which mark to show: `claude`, `codex`, `gemini`, `omp`, `pi`, or `acp`\nfor any other harness.",
-                "type": "string"
+                "description": "Which mark to show for this harness.",
+                "$ref": "#/$defs/HarnessIcon"
               },
               "status": {
                 "description": "Whether it can run threads, as of `checked_at`.",
                 "$ref": "#/$defs/HarnessStatus"
               },
-              "checked_at": {
+              "checkedAt": {
                 "description": "Unix milliseconds of the last check; `None` before the first.",
                 "type": [
                   "integer",
@@ -8200,6 +8230,18 @@
               "options",
               "access",
               "commands"
+            ]
+          },
+          "HarnessIcon": {
+            "description": "Icon family representing a configured ACP runner.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "gemini",
+              "omp",
+              "pi",
+              "acp"
             ]
           },
           "HarnessStatus": {
@@ -8307,7 +8349,7 @@
             ]
           },
           "ConfigOption": {
-            "description": "A setting offered by the server or ACP session.",
+            "description": "A setting offered by the server or ACP session.\n\nRetains the flat `{ type, value, choices }` shape rather than a tagged enum\nbecause existing SQLite `harness_catalogs.data` JSON rows persist\n`Vec<ConfigOption>` directly.",
             "type": "object",
             "properties": {
               "id": {
@@ -8660,7 +8702,7 @@
         ],
         "$defs": {
           "ConfigOption": {
-            "description": "A setting offered by the server or ACP session.",
+            "description": "A setting offered by the server or ACP session.\n\nRetains the flat `{ type, value, choices }` shape rather than a tagged enum\nbecause existing SQLite `harness_catalogs.data` JSON rows persist\n`Vec<ConfigOption>` directly.",
             "type": "object",
             "properties": {
               "id": {
@@ -9317,19 +9359,19 @@
                     "description": "Returned UTF-8 text slice.",
                     "type": "string"
                   },
-                  "start_line": {
+                  "startLine": {
                     "description": "1-based line number of the first line in `text`.",
                     "type": "integer",
                     "format": "uint32",
                     "minimum": 0
                   },
-                  "line_count": {
+                  "lineCount": {
                     "description": "Number of lines in `text`.",
                     "type": "integer",
                     "format": "uint32",
                     "minimum": 0
                   },
-                  "total_lines": {
+                  "totalLines": {
                     "description": "Total line count when the window reaches EOF.",
                     "type": [
                       "integer",
@@ -9343,7 +9385,7 @@
                     "type": "boolean",
                     "default": false
                   },
-                  "has_more": {
+                  "hasMore": {
                     "description": "Whether additional lines follow this window.",
                     "type": "boolean",
                     "default": false
@@ -9352,8 +9394,8 @@
                 "required": [
                   "kind",
                   "text",
-                  "start_line",
-                  "line_count"
+                  "startLine",
+                  "lineCount"
                 ]
               },
               {
@@ -9377,7 +9419,7 @@
                     "type": "string",
                     "const": "binary"
                   },
-                  "too_large": {
+                  "tooLarge": {
                     "description": "Whether an image exceeded the inline preview size ceiling.",
                     "type": "boolean",
                     "default": false
@@ -12198,9 +12240,13 @@
             "type": "object",
             "properties": {
               "stopReason": {
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "error": {
@@ -12226,6 +12272,10 @@
                 ]
               }
             }
+          },
+          "StopReason": {
+            "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
+            "type": "string"
           },
           "TurnUsage": {
             "description": "The last usage update inside a turn and the tokens reported at its end.",
@@ -12497,7 +12547,7 @@
             ]
           },
           "ConfigOption": {
-            "description": "A setting offered by the server or ACP session.",
+            "description": "A setting offered by the server or ACP session.\n\nRetains the flat `{ type, value, choices }` shape rather than a tagged enum\nbecause existing SQLite `harness_catalogs.data` JSON rows persist\n`Vec<ConfigOption>` directly.",
             "type": "object",
             "properties": {
               "id": {
@@ -14558,8 +14608,15 @@
                 "$ref": "#/$defs/EntryId"
               },
               "snippet": {
-                "description": "Matching text, highlighted ranges delimited by U+0001 and U+0002.",
+                "description": "Matching text with control characters replaced by spaces.",
                 "type": "string"
+              },
+              "highlights": {
+                "description": "Highlighted UTF-8 byte spans within `snippet`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/HighlightSpan"
+                }
               }
             },
             "required": [
@@ -14577,6 +14634,26 @@
             "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "HighlightSpan": {
+            "description": "A half-open UTF-8 byte span within [`SearchHit::snippet`] that matched the\nsearch query.",
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "end": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ]
           }
         }
       }
@@ -16181,9 +16258,13 @@
             "type": "object",
             "properties": {
               "stopReason": {
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "error": {
@@ -16209,6 +16290,10 @@
                 ]
               }
             }
+          },
+          "StopReason": {
+            "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
+            "type": "string"
           },
           "TurnUsage": {
             "description": "The last usage update inside a turn and the tokens reported at its end.",
@@ -17158,7 +17243,7 @@
                   "null"
                 ]
               },
-              "checked_out_elsewhere": {
+              "checkedOutElsewhere": {
                 "description": "A local branch checked out in a different worktree.",
                 "type": "boolean"
               }
@@ -17166,7 +17251,7 @@
             "required": [
               "name",
               "remote",
-              "checked_out_elsewhere"
+              "checkedOutElsewhere"
             ]
           }
         }
@@ -19354,9 +19439,13 @@
         "type": "object",
         "properties": {
           "stopReason": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StopReason"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "error": {
@@ -19382,6 +19471,10 @@
             ]
           }
         }
+      },
+      "StopReason": {
+        "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
+        "type": "string"
       },
       "TurnUsage": {
         "description": "The last usage update inside a turn and the tokens reported at its end.",
@@ -19653,7 +19746,7 @@
         ]
       },
       "ConfigOption": {
-        "description": "A setting offered by the server or ACP session.",
+        "description": "A setting offered by the server or ACP session.\n\nRetains the flat `{ type, value, choices }` shape rather than a tagged enum\nbecause existing SQLite `harness_catalogs.data` JSON rows persist\n`Vec<ConfigOption>` directly.",
         "type": "object",
         "properties": {
           "id": {
@@ -20506,13 +20599,13 @@
       "GitChangesFile": {
         "type": "object",
         "properties": {
-          "old_path": {
+          "oldPath": {
             "type": [
               "string",
               "null"
             ]
           },
-          "new_path": {
+          "newPath": {
             "type": [
               "string",
               "null"
@@ -22114,10 +22207,6 @@
           "description": "Metadata for one content-addressed attachment visible to a thread.",
           "type": "object",
           "properties": {
-            "id": {
-              "description": "Attachment identifier within the thread.",
-              "type": "string"
-            },
             "blob": {
               "description": "Canonical lowercase SHA-256 hex digest returned by `UploadStage` or\n`UploadFinish`.",
               "$ref": "#/$defs/BlobDigest"
@@ -22138,7 +22227,6 @@
             }
           },
           "required": [
-            "id",
             "blob",
             "name",
             "mime",

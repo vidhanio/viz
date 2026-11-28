@@ -68,7 +68,7 @@ fn seed_home_harnesses(s: &mut Desktop) {
         id: "claude".into(),
         name: "Claude Code".into(),
         default: true,
-        icon: "claude".into(),
+        icon: viz_client::protocol::HarnessIcon::Claude,
         status: HarnessStatus::Ready,
         checked_at: None,
         options: options(),
@@ -418,7 +418,7 @@ pub(super) fn composer_caret(s: &mut Desktop) {
             id: "claude".into(),
             name: "Claude Code".into(),
             default: true,
-            icon: "claude".into(),
+            icon: viz_client::protocol::HarnessIcon::Claude,
             status: HarnessStatus::Ready,
             checked_at: None,
             options: vec![make_model_opt(
@@ -446,7 +446,7 @@ pub(super) fn composer_caret(s: &mut Desktop) {
             id: "codex".into(),
             name: "Codex".into(),
             default: false,
-            icon: "codex".into(),
+            icon: viz_client::protocol::HarnessIcon::Codex,
             status: HarnessStatus::Ready,
             checked_at: None,
             options: vec![make_model_opt(

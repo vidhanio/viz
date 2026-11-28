@@ -376,7 +376,7 @@ fn seed_triage_workspace(m: &mut Model) {
     cache.harnesses = vec![Harness {
         id: "claude".into(),
         name: "Claude Code".into(),
-        icon: "claude".into(),
+        icon: viz_client::protocol::HarnessIcon::Claude,
         status: HarnessStatus::Ready,
         checked_at: None,
         default: true,

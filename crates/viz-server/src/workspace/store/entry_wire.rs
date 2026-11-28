@@ -191,11 +191,7 @@ fn tool_preview(tool: &mut ToolCall) -> bool {
         .as_ref()
         .is_some_and(|raw| !fits(raw, TEXT_CAP))
     {
-        let mut preview = tool.input_text().unwrap_or_else(|| {
-            tool.raw_input
-                .as_ref()
-                .map_or_default(|raw| serde_json::to_string_pretty(raw).unwrap_or_default())
-        });
+        let mut preview = tool.input_text().unwrap_or_default();
         truncate_head(&mut preview, TEXT_CAP);
         tool.raw_input = Some(Value::String(preview));
         trimmed = true;

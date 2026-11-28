@@ -149,7 +149,7 @@ impl Peers {
         }
         .await;
         let uploaded = self.finish(id, reply)?;
-        if uploaded.id != sha {
+        if uploaded.reference.blob.as_str() != sha {
             return Err(Error::invalid(format!(
                 "environment {id} returned the wrong uploaded blob digest"
             )));

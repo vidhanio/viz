@@ -717,21 +717,27 @@ impl Transcript {
                 kind: ErrorKind::classify(text),
                 text: text.clone(),
             });
-        } else if let Some(reason) = end
-            .stop_reason
-            .as_deref()
-            .filter(|reason| !matches!(*reason, "end_turn" | "steered"))
-        {
+        } else if let Some(reason) = end.stop_reason.as_ref().filter(|reason| {
+            !matches!(
+                reason,
+                viz_client::protocol::StopReason::EndTurn
+                    | viz_client::protocol::StopReason::Steered
+            )
+        }) {
             let text = match reason {
-                "cancelled" => "Run interrupted".to_owned(),
-                "max_tokens" => "Reached the token limit".to_owned(),
-                "max_turn_requests" => "Reached the request limit for this run".to_owned(),
-                "refusal" => "The agent declined to continue".to_owned(),
-                _ => format!("Run ended: {}", reason.replace('_', " ")),
+                viz_client::protocol::StopReason::Cancelled => "Run interrupted".to_owned(),
+                viz_client::protocol::StopReason::MaxTokens => "Reached the token limit".to_owned(),
+                viz_client::protocol::StopReason::MaxTurnRequests => {
+                    "Reached the request limit for this run".to_owned()
+                }
+                viz_client::protocol::StopReason::Refusal => {
+                    "The agent declined to continue".to_owned()
+                }
+                other => format!("Run ended: {}", other.as_str().replace('_', " ")),
             };
             self.items.push(TimelineItem::TurnStatus {
                 key: format!("e{id}"),
-                stop_reason: reason.to_owned(),
+                stop_reason: reason.clone(),
                 text,
             });
         }

@@ -54,23 +54,24 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx, choices: &[PaletteChoice]
     true
 }
 
-fn snippet(marked: &str, t: &Theme) -> El {
-    let one_line = |ch: char| if ch.is_control() { ' ' } else { ch };
-    let mut body = String::with_capacity(marked.len());
-    let mut spans = Vec::new();
-    let mut previous = 0;
-    let mut start = None;
-    for (index, marker) in marked.match_indices(['\u{1}', '\u{2}']) {
-        body.extend(marked[previous..index].chars().map(one_line));
-        previous = index + 1;
-        if marker == "\u{1}" {
-            start = Some(body.len());
-        } else if let Some(start) = start.take().filter(|&start| start < body.len()) {
-            spans.push(Span::new(start, body.len()).bold().color(t.accent_text));
-        }
-    }
-    body.extend(marked[previous..].chars().map(one_line));
-    rich(body, spans).font(t.small).color(t.muted).truncate()
+fn snippet(hit: &viz_client::protocol::SearchHit, t: &Theme) -> El {
+    let spans = hit
+        .highlights
+        .iter()
+        .filter_map(|span| {
+            let start = usize::try_from(span.start).ok()?;
+            let end = usize::try_from(span.end).ok()?;
+            (start < end
+                && end <= hit.snippet.len()
+                && hit.snippet.is_char_boundary(start)
+                && hit.snippet.is_char_boundary(end))
+            .then(|| Span::new(start, end).bold().color(t.accent_text))
+        })
+        .collect();
+    rich(hit.snippet.clone(), spans)
+        .font(t.small)
+        .color(t.muted)
+        .truncate()
 }
 
 fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> El {
@@ -96,7 +97,7 @@ fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> E
             s.dispatch(Msg::Palette(PaletteMsg::Choose(choice)), tx);
         });
     if let PaletteRow::Message(hit) = result {
-        item = item.subtitle_el(snippet(&hit.snippet, t));
+        item = item.subtitle_el(snippet(hit, t));
     }
     if let PaletteRow::Thread(thread) = result
         && let Some(project) = thread

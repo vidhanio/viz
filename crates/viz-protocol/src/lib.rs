@@ -33,8 +33,8 @@ mod transcript;
 mod uri;
 
 pub use catalog::{
-    ContextUsage, Harness, HarnessSession, HarnessSessions, HarnessStatus, ImportSession,
-    ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
+    ContextUsage, Harness, HarnessIcon, HarnessSession, HarnessSessions, HarnessStatus,
+    ImportSession, ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
     CancelTask, ClearTasks, Cleared, DelegateAttachment, DelegateInput, DelegateTask, DeleteTask,
@@ -50,8 +50,8 @@ pub use content::{
 pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftList, DraftTarget, ListDrafts, SaveDraft};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{
-    BrowseFolders, CancelClone, CloneId, ClonePhase, CloneState, CloneStatus, CreateFolder,
-    FolderCreated, FolderEntries, FolderEntry, FolderIssue, InitRepository, ReadClone, StartClone,
+    BrowseFolders, CancelClone, ClonePhase, CloneState, CloneStatus, CreateFolder, FolderCreated,
+    FolderEntries, FolderEntry, FolderIssue, InitRepository, ReadClone, StartClone,
 };
 pub use fork::{ForkPoint, ForkSource, ForkThread, Forked};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField, question_fields};
@@ -60,13 +60,13 @@ pub use git::{
     WatchGit,
 };
 pub use history::{
-    AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, ListEntries,
-    PlanEntry, PlanPriority, PlanStatus, PromptAttachment, QueuedInput, RemoveQueuedInput, RunEnd,
-    SearchHit, SearchHits, SearchThreads, SteerQueuedInput, TurnTokens, TurnUsage,
-    UpdateQueuedInput, UsageCost,
+    AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
+    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, QueuedInput,
+    RemoveQueuedInput, RunEnd, SearchHit, SearchHits, SearchThreads, SteerQueuedInput, StopReason,
+    TurnTokens, TurnUsage, UpdateQueuedInput, UsageCost,
 };
 pub use ids::{
-    BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
+    BlobDigest, CloneId, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
     InvalidKey, ProjectId, RunId, TaskId, ThreadId,
 };
 pub use interactions::{
@@ -112,7 +112,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The range implemented by this build.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {

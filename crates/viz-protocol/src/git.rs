@@ -54,6 +54,7 @@ pub struct GitChanges {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct GitChangesFile {
     pub old_path: Option<String>,
     pub new_path: Option<String>,

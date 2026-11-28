@@ -310,7 +310,7 @@ impl ToolCall {
     pub fn input_text(&self) -> Option<String> {
         let text = match self.raw_input.as_ref()? {
             Value::String(text) => truncate(text, INPUT_LIMIT),
-            value => truncate(&pretty(value), INPUT_LIMIT),
+            value => pretty_truncated(value, INPUT_LIMIT),
         };
         (!text.is_empty()).then_some(text)
     }
@@ -390,8 +390,46 @@ fn join<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     parts.join("\n")
 }
 
-fn pretty(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_default()
+/// Bounded writer that halts JSON pretty-printing once `limit` Unicode scalar
+/// values have been written, preventing multi-megabyte `raw_input` values from
+/// being fully serialized before truncation.
+struct LimitedWriter {
+    bytes: Vec<u8>,
+    chars: usize,
+    limit: usize,
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for (index, &byte) in buf.iter().enumerate() {
+            if (byte & 0xC0) != 0x80 {
+                if self.chars == self.limit {
+                    self.bytes.extend_from_slice(&buf[..index]);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "character limit reached",
+                    ));
+                }
+                self.chars += 1;
+            }
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pretty_truncated(value: &Value, limit: usize) -> String {
+    let mut writer = LimitedWriter {
+        bytes: Vec::with_capacity(limit.min(4096)),
+        chars: 0,
+        limit,
+    };
+    let _ = serde_json::to_writer_pretty(&mut writer, value);
+    String::from_utf8(writer.bytes).unwrap_or_default()
 }
 
 /// The first `limit` characters of `text`.

@@ -211,7 +211,7 @@ pub(crate) struct TurnEnd {
     pub(crate) answer: String,
     pub(crate) stop: Stop,
     /// The harness's name for the reason; a continuation has none.
-    pub(crate) reason: Option<String>,
+    pub(crate) reason: Option<viz_protocol::StopReason>,
     pub(crate) usage: Option<viz_protocol::TurnUsage>,
 }
 
@@ -243,7 +243,11 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlem
         return Settlement::interrupted();
     }
     if signals.stopped {
-        return Settlement::stopped(EndStatus::Cancelled, "cancelled", None);
+        return Settlement::stopped(
+            EndStatus::Cancelled,
+            viz_protocol::StopReason::Cancelled,
+            None,
+        );
     }
     let TurnEnd {
         answer,
@@ -256,7 +260,11 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlem
     };
     let (status, error) = match stop {
         Stop::Cancelled if signals.steered => {
-            let mut settlement = Settlement::stopped(EndStatus::Cancelled, "steered", None);
+            let mut settlement = Settlement::stopped(
+                EndStatus::Cancelled,
+                viz_protocol::StopReason::Steered,
+                None,
+            );
             settlement.end.usage = usage;
             settlement.end.answer = Some(answer).filter(|answer| !answer.is_empty());
             return settlement;
@@ -292,7 +300,7 @@ impl Settlement {
     pub(crate) fn interrupted() -> Self {
         Self::stopped(
             EndStatus::Interrupted,
-            "interrupted",
+            viz_protocol::StopReason::Interrupted,
             Some("server was interrupted during the ACP turn; the prompt was not resent"),
         )
     }
@@ -303,11 +311,11 @@ impl Settlement {
         Self::failed("the run's outcome could not be stored".into())
     }
 
-    fn failed(error: String) -> Self {
+    const fn failed(error: String) -> Self {
         Self {
             status: EndStatus::Failed,
             end: RunEnd {
-                stop_reason: Some("error".into()),
+                stop_reason: Some(viz_protocol::StopReason::Error),
                 error: Some(error),
                 answer: None,
                 usage: None,
@@ -315,11 +323,11 @@ impl Settlement {
         }
     }
 
-    fn stopped(status: EndStatus, reason: &str, error: Option<&str>) -> Self {
+    fn stopped(status: EndStatus, reason: viz_protocol::StopReason, error: Option<&str>) -> Self {
         Self {
             status,
             end: RunEnd {
-                stop_reason: Some(reason.into()),
+                stop_reason: Some(reason),
                 error: error.map(str::to_owned),
                 answer: None,
                 usage: None,

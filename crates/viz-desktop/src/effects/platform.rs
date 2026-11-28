@@ -8,7 +8,7 @@ use std::{
 };
 
 use rune::AppHandle;
-use viz_client::protocol::ThreadId;
+use viz_client::protocol::{ThreadId, limits};
 
 use super::{AttachmentSource, LoadedAttachments};
 use crate::{
@@ -16,9 +16,6 @@ use crate::{
     model::{AttachmentTarget, DraftAttachment},
     update::{Msg, ServerMsg},
 };
-
-/// Maximum raw attachment size matching the server's prompt budget.
-const FILE_LIMIT: usize = viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES;
 
 /// Loads attachments synchronously from `source` (intended for the blocking
 /// thread pool).
@@ -31,7 +28,7 @@ pub fn load_attachments(source: AttachmentSource) -> LoadedAttachments {
             .unwrap_or_default(),
         AttachmentSource::Files(paths) => paths,
         AttachmentSource::ClipboardPng(png) => {
-            if png.len() > FILE_LIMIT {
+            if png.len() > limits::ATTACHMENT_TOTAL_BYTES {
                 return LoadedAttachments {
                     errors: vec!["Clipboard image exceeds 20 MiB".into()],
                     ..LoadedAttachments::default()
@@ -51,8 +48,8 @@ pub fn load_attachments(source: AttachmentSource) -> LoadedAttachments {
     let mut loaded = LoadedAttachments::default();
     let mut total_size = 0usize;
     for path in paths {
-        match read_file(&path, FILE_LIMIT, "exceeds 20 MiB") {
-            Ok(file) if file.bytes.len() + total_size <= FILE_LIMIT => {
+        match read_file(&path, limits::ATTACHMENT_TOTAL_BYTES, "exceeds 20 MiB") {
+            Ok(file) if file.bytes.len() + total_size <= limits::ATTACHMENT_TOTAL_BYTES => {
                 total_size += file.bytes.len();
                 loaded.attachments.push(file);
             }

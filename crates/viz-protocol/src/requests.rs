@@ -165,6 +165,7 @@ pub struct BranchList {
 
 /// A branch usable as a worktree base.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct GitBranch {
     /// Short name, such as `main` or `origin/main`.
     pub name: String,
@@ -379,7 +380,11 @@ pub struct FileContent {
 
 /// Typed content payload returned by `files.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum FileBody {
     /// UTF-8 text or source code (possibly windowed).
     Text {
@@ -413,8 +418,6 @@ pub enum FileBody {
 /// Metadata for one content-addressed attachment visible to a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BlobInfo {
-    /// Attachment identifier within the thread.
-    pub id: String,
     #[serde(flatten)]
     pub reference: crate::BlobRef,
     /// Decoded byte length on disk.

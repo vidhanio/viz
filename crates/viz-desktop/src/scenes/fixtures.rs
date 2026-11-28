@@ -193,7 +193,7 @@ pub(super) fn seed_worklog(m: &mut Model) {
             },
             EntryData::Run(RunEnd {
                 usage: None,
-                stop_reason: Some("cancelled".into()),
+                stop_reason: Some(viz_client::protocol::StopReason::Cancelled),
                 error: None,
                 answer: None,
             }),

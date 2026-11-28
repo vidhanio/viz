@@ -104,9 +104,13 @@ macro_rules! ids {
             /// display.
             #[must_use]
             pub fn short(self) -> String {
+                use std::fmt::Write as _;
+
+                let bytes = self.0.as_bytes();
+                let head = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                 let mut short = String::with_capacity($prefix.len() + 8);
                 short.push_str($prefix);
-                short.push_str(&self.0.simple().to_string()[..8]);
+                let _ = write!(short, "{head:08x}");
                 short
             }
         }
@@ -176,17 +180,25 @@ ids! {
     DraftId => "drf_", "draft";
 }
 
-/// An application-specific fingerprint of a machine.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct HostId(pub String);
+/// An application-specific fingerprint of a machine containing 1–256
+/// non-control Unicode characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct HostId(String);
+
+/// Server-assigned identifier for an asynchronous repository clone containing
+/// 1–256 non-control Unicode characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct CloneId(String);
 
 /// Canonical lowercase hexadecimal SHA-256 digest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct BlobDigest(String);
 
-/// Client-supplied idempotency key containing 1–256 Unicode characters.
+/// Client-supplied idempotency key containing 1–256 non-control Unicode
+/// characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct IdempotencyKey(String);
@@ -196,8 +208,16 @@ pub struct IdempotencyKey(String);
 pub enum InvalidKey {
     #[error("blob digest must contain 64 lowercase hexadecimal characters")]
     BlobDigest,
-    #[error("requestId must contain 1 to 256 characters")]
+    #[error("requestId must contain 1 to 256 non-control characters")]
     IdempotencyKey,
+    #[error("host id must contain 1 to 256 non-control characters")]
+    HostId,
+    #[error("clone id must contain 1 to 256 non-control characters")]
+    CloneId,
+}
+
+fn valid_bounded_key(value: &str) -> bool {
+    !value.is_empty() && value.chars().nth(256).is_none() && !value.chars().any(char::is_control)
 }
 
 impl BlobDigest {
@@ -213,11 +233,35 @@ impl BlobDigest {
 
 impl IdempotencyKey {
     fn is_valid(value: &str) -> bool {
-        !value.is_empty() && value.chars().nth(256).is_none()
+        valid_bounded_key(value)
+    }
+}
+
+impl HostId {
+    fn is_valid(value: &str) -> bool {
+        valid_bounded_key(value)
+    }
+}
+
+impl CloneId {
+    fn is_valid(value: &str) -> bool {
+        valid_bounded_key(value)
     }
 }
 
 impl From<Uuid> for IdempotencyKey {
+    fn from(value: Uuid) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<Uuid> for HostId {
+    fn from(value: Uuid) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<Uuid> for CloneId {
     fn from(value: Uuid) -> Self {
         Self(value.to_string())
     }
@@ -273,3 +317,5 @@ macro_rules! string_key {
 
 string_key!(BlobDigest, { "type": "string", "pattern": "^[0-9a-f]{64}$" });
 string_key!(IdempotencyKey, { "type": "string", "minLength": 1, "maxLength": 256 });
+string_key!(HostId, { "type": "string", "minLength": 1, "maxLength": 256 });
+string_key!(CloneId, { "type": "string", "minLength": 1, "maxLength": 256 });

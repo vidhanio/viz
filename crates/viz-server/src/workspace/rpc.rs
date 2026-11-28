@@ -294,11 +294,6 @@ impl Workspace {
     }
 
     async fn read_file_preview(&self, args: ReadFile) -> Result<FileContent, Error> {
-        const TEXT_LIMIT: usize = viz_protocol::limits::PREVIEW_TEXT_BYTES;
-        const IMAGE_LIMIT: usize = viz_protocol::limits::PREVIEW_IMAGE_BYTES;
-        const DEFAULT_WINDOW_LINES: u32 = 600;
-        const MAX_WINDOW_LINES: u32 = 2_000;
-
         let rel = RelPath::parse(&args.path).map_err(|error| Error::invalid(error.to_string()))?;
         let root_dir = match args.root {
             FileRoot::Thread { thread } => {
@@ -322,11 +317,13 @@ impl Workspace {
         let spec = args.window.map_or(
             LineWindowSpec {
                 start: 1,
-                count: DEFAULT_WINDOW_LINES,
+                count: viz_protocol::limits::DEFAULT_FILE_WINDOW_LINES,
             },
             |window| LineWindowSpec {
                 start: window.start.max(1),
-                count: window.count.clamp(1, MAX_WINDOW_LINES),
+                count: window
+                    .count
+                    .clamp(1, viz_protocol::limits::MAX_FILE_WINDOW_LINES),
             },
         );
         let root_path = PathBuf::from(root_dir);
@@ -347,7 +344,7 @@ impl Workspace {
                     .read_range(0, 4096)
                     .map_err(|error| Error::invalid(format!("couldn't inspect image: {error}")))?;
                 let mime = sniff_mime(rel.as_path(), &header);
-                let body = if total > IMAGE_LIMIT as u64 {
+                let body = if total > viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64 {
                     FileBody::Binary { too_large: true }
                 } else {
                     FileBody::Image {}
@@ -359,7 +356,7 @@ impl Workspace {
                     body,
                 });
             }
-            match file.read_line_window(spec, TEXT_LIMIT) {
+            match file.read_line_window(spec, viz_protocol::limits::PREVIEW_TEXT_BYTES) {
                 Ok(window) => {
                     let mime = if guessed == "application/octet-stream" {
                         "text/plain"
@@ -397,7 +394,10 @@ impl Workspace {
 fn page_limit(limit: Option<u16>, default: usize) -> Result<usize, Error> {
     match limit {
         None => Ok(default),
-        Some(limit @ 1..=200) => Ok(limit.into()),
-        Some(_) => Err(Error::invalid("limit must be between 1 and 200")),
+        Some(limit @ 1..=viz_protocol::limits::MAX_PAGE_LIMIT) => Ok(limit.into()),
+        Some(_) => Err(Error::invalid(format!(
+            "limit must be between 1 and {}",
+            viz_protocol::limits::MAX_PAGE_LIMIT
+        ))),
     }
 }

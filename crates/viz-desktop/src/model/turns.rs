@@ -21,7 +21,7 @@ pub struct TurnView<'a> {
     /// Assistant prose blocks (item, streaming flag).
     pub prose: Vec<(&'a TimelineItem, bool)>,
     /// Non-default stop-reason dividers inside this turn.
-    pub statuses: Vec<(&'a str, &'a str, &'a str)>,
+    pub statuses: Vec<(&'a str, &'a viz_client::protocol::StopReason, &'a str)>,
     /// Inline error banners produced by this turn.
     pub notices: Vec<(&'a str, ErrorKind, &'a str)>,
     /// Settled turn boundary carrying answer text, stop reason, and usage.
@@ -171,12 +171,12 @@ pub fn project_turn<'a>(
     }
     turn.interrupted = turn
         .end
-        .and_then(|end| end.end.stop_reason.as_deref())
-        .is_some_and(|r| r == "cancelled")
+        .and_then(|end| end.end.stop_reason.as_ref())
+        .is_some_and(|r| *r == viz_client::protocol::StopReason::Cancelled)
         || turn
             .statuses
             .iter()
-            .any(|(_, reason, _)| *reason == "cancelled");
+            .any(|(_, reason, _)| **reason == viz_client::protocol::StopReason::Cancelled);
     turn.live = last && !model.detached() && turn.end.is_none() && (model.busy()
         || turn.work.iter().any(|(item, streaming)| {
             *streaming
@@ -270,7 +270,7 @@ fn push_turn_item<'a>(turn: &mut TurnView<'a>, item: &'a TimelineItem, streaming
             text,
         } => turn
             .statuses
-            .push((key.as_str(), stop_reason.as_str(), text.as_str())),
+            .push((key.as_str(), stop_reason, text.as_str())),
         TimelineItem::Notice { key, kind, text } => {
             turn.notices.push((key.as_str(), *kind, text.as_str()));
         }

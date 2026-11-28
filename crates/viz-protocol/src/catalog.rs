@@ -68,8 +68,21 @@ pub enum WorktreeTarget {
     },
 }
 
+/// Icon family representing a configured ACP runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessIcon {
+    Claude,
+    Codex,
+    Gemini,
+    Omp,
+    Pi,
+    Acp,
+}
+
 /// A configured ACP runner.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Harness {
     /// Configuration key used to select this harness.
     pub id: String,
@@ -77,9 +90,8 @@ pub struct Harness {
     pub name: String,
     /// Whether this is the server default.
     pub default: bool,
-    /// Which mark to show: `claude`, `codex`, `gemini`, `omp`, `pi`, or `acp`
-    /// for any other harness.
-    pub icon: String,
+    /// Which mark to show for this harness.
+    pub icon: HarnessIcon,
     /// Whether it can run threads, as of `checked_at`.
     pub status: HarnessStatus,
     /// Unix milliseconds of the last check; `None` before the first.

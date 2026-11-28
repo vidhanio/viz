@@ -43,7 +43,7 @@ pub(super) fn long(s: &mut Desktop) {
                 BASE_TS,
                 BASE_TS + 1_000,
             ),
-            run_end(Some("end_turn"), None, None),
+            run_end(Some(viz_client::protocol::StopReason::EndTurn), None, None),
         ]
     });
     s.model.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
@@ -146,7 +146,7 @@ pub(super) fn user_markdown(s: &mut Desktop) {
             BASE_TS,
             BASE_TS + 1_200,
         ),
-        run_end(Some("end_turn"), Some(usage(1_800, 220, 0.02)), None),
+        run_end(Some(viz_client::protocol::StopReason::EndTurn), Some(usage(1_800, 220, 0.02)), None),
         EntryData::Prompt {
             prompt: Prompt {
                 text: "### Check this layout bug\n\nPlease compare [@markdown.rs](ref:0) against [export-spec.pdf](ref:1).\n\n- **Bold**, *italic*, ~~old width~~, and `inline_code`\n\n[Clipboard.png](ref:2)".into(),
@@ -164,7 +164,7 @@ pub(super) fn user_markdown(s: &mut Desktop) {
             BASE_TS + 2_000,
             BASE_TS + 3_500,
         ),
-        run_end(Some("end_turn"), Some(usage(2_400, 310, 0.03)), None),
+        run_end(Some(viz_client::protocol::StopReason::EndTurn), Some(usage(2_400, 310, 0.03)), None),
     ];
 
     s.model.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
@@ -272,7 +272,7 @@ pub(super) fn entities(s: &mut Desktop) {
             },
         },
         timed_text("1:1", &assistant_prose, false, BASE_TS, BASE_TS + 2_400),
-        run_end(Some("end_turn"), Some(usage(3_120, 480, 0.04)), None),
+        run_end(Some(viz_client::protocol::StopReason::EndTurn), Some(usage(3_120, 480, 0.04)), None),
     ];
 
     s.model.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
@@ -323,7 +323,11 @@ fn populated_turn_one() -> Vec<EntryData> {
             BASE_TS + 5_200,
             BASE_TS + 6_000,
         ),
-        run_end(Some("end_turn"), Some(usage(4_210, 620, 0.04)), None),
+        run_end(
+            Some(viz_client::protocol::StopReason::EndTurn),
+            Some(usage(4_210, 620, 0.04)),
+            None,
+        ),
     ]
 }
 
@@ -397,7 +401,7 @@ fn populated_turn_two() -> Vec<EntryData> {
             BASE_TS + 18_100,
             BASE_TS + 19_400,
         ),
-        run_end(Some("end_turn"), Some(usage(12_400, 1_850, 0.14)), None),
+        run_end(Some(viz_client::protocol::StopReason::EndTurn), Some(usage(12_400, 1_850, 0.14)), None),
     ]
 }
 
@@ -512,7 +516,11 @@ fn seed_expanded(m: &mut Model) {
             BASE_TS + 9_400,
             BASE_TS + 10_100,
         ),
-        run_end(Some("end_turn"), Some(usage(8_300, 1_120, 0.09)), None),
+        run_end(
+            Some(viz_client::protocol::StopReason::EndTurn),
+            Some(usage(8_300, 1_120, 0.09)),
+            None,
+        ),
     ];
 
     m.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
@@ -691,13 +699,13 @@ pub(super) fn usage(input_tokens: u64, output_tokens: u64, usd: f64) -> TurnUsag
 }
 
 pub(super) fn run_end(
-    stop_reason: Option<&str>,
+    stop_reason: Option<viz_client::protocol::StopReason>,
     usage: Option<TurnUsage>,
     error: Option<&str>,
 ) -> EntryData {
     EntryData::Run(RunEnd {
         usage,
-        stop_reason: stop_reason.map(str::to_owned),
+        stop_reason,
         error: error.map(str::to_owned),
         answer: None,
     })

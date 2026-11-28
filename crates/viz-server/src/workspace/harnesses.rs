@@ -14,7 +14,7 @@ use std::{
 };
 
 use toasty::{Executor, Json, Model};
-use viz_protocol::{HarnessStatus, ThreadId};
+use viz_protocol::{HarnessIcon, HarnessStatus, ThreadId};
 
 use super::{Workspace, sessions::StoredCatalog, store};
 use crate::{
@@ -91,7 +91,7 @@ impl Workspace {
             harnesses.push(Harness {
                 name: self.harness_name(&name).to_owned(),
                 default: self.default_harness.as_deref() == Some(name.as_str()),
-                icon: icon(&config.command).to_owned(),
+                icon: icon(&config.command),
                 id: name,
                 status,
                 checked_at,
@@ -239,18 +239,18 @@ impl Workspace {
 }
 
 /// The mark for a harness command, by its file name.
-fn icon(command: &str) -> &'static str {
+fn icon(command: &str) -> HarnessIcon {
     let name = Path::new(command)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(command);
     match name {
-        name if name.starts_with("claude") => "claude",
-        name if name.starts_with("codex") => "codex",
-        "agy" | "antigravity" | "gemini" | "gemini-cli" => "gemini",
-        "omp" => "omp",
-        name if name.starts_with("pi") => "pi",
-        _ => "acp",
+        name if name.starts_with("claude") => HarnessIcon::Claude,
+        name if name.starts_with("codex") => HarnessIcon::Codex,
+        "agy" | "antigravity" | "gemini" | "gemini-cli" => HarnessIcon::Gemini,
+        "omp" => HarnessIcon::Omp,
+        name if name.starts_with("pi") => HarnessIcon::Pi,
+        _ => HarnessIcon::Acp,
     }
 }
 

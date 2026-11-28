@@ -209,8 +209,13 @@ pub fn continued_divider(key: &str, resumed: bool, t: &Theme) -> El {
 
 /// Hairline-flanked divider for a non-default ACP stop reason (`max_tokens`,
 /// `refusal`, etc.).
-pub fn status_divider(key: &str, stop_reason: &str, words: &str, t: &Theme) -> El {
-    let glyph = if stop_reason == "cancelled" {
+pub fn status_divider(
+    key: &str,
+    stop_reason: &viz_client::protocol::StopReason,
+    words: &str,
+    t: &Theme,
+) -> El {
+    let glyph = if *stop_reason == viz_client::protocol::StopReason::Cancelled {
         &ui::CIRCLE_STOP
     } else {
         &ui::INFO

@@ -26,7 +26,7 @@ pub(super) fn new_agent(s: &mut Desktop) {
     s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
     s.model.cache_mut().harnesses = vec![
         Harness {
-            icon: "omp".into(),
+            icon: viz_client::protocol::HarnessIcon::Omp,
             status: viz_client::protocol::HarnessStatus::Ready,
             checked_at: None,
             access: Vec::new(),
@@ -37,7 +37,7 @@ pub(super) fn new_agent(s: &mut Desktop) {
             options: options(),
         },
         Harness {
-            icon: "codex".into(),
+            icon: viz_client::protocol::HarnessIcon::Codex,
             status: viz_client::protocol::HarnessStatus::Ready,
             checked_at: None,
             access: Vec::new(),
@@ -48,7 +48,7 @@ pub(super) fn new_agent(s: &mut Desktop) {
             options: Vec::new(),
         },
         Harness {
-            icon: "gemini".into(),
+            icon: viz_client::protocol::HarnessIcon::Gemini,
             status: viz_client::protocol::HarnessStatus::Ready,
             checked_at: None,
             access: Vec::new(),
@@ -98,23 +98,31 @@ pub(super) fn palette(s: &mut Desktop) {
         (
             11_u32,
             1_u32,
-            "Make the markdown export preserve a final \u{1}newline\u{2}.",
+            "Make the markdown export preserve a final newline.",
         ),
         (
             11,
             2,
-            "The export drops the final \u{1}newline\u{2} when it joins blocks.",
+            "The export drops the final newline when it joins blocks.",
         ),
         (
             9,
             14,
-            "Error messages end without a trailing \u{1}newline\u{2} on Windows",
+            "Error messages end without a trailing newline on Windows",
         ),
     ]
-    .map(|(thread, entry, snippet)| SearchHit {
-        thread: ThreadId::from_u128(u128::from(thread)),
-        entry: EntryId::from_u128(u128::from(entry)),
-        snippet: snippet.into(),
+    .map(|(thread, entry, snippet)| {
+        let start = snippet.find("newline").expect("preview highlight exists");
+        let end = start + "newline".len();
+        SearchHit {
+            thread: ThreadId::from_u128(u128::from(thread)),
+            entry: EntryId::from_u128(u128::from(entry)),
+            snippet: snippet.into(),
+            highlights: vec![viz_client::protocol::HighlightSpan {
+                start: u32::try_from(start).expect("preview offset fits u32"),
+                end: u32::try_from(end).expect("preview offset fits u32"),
+            }],
+        }
     })
     .into();
     preview_palette(s, "newline", hits);

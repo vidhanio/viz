@@ -31,7 +31,6 @@ use crate::{
     workspace::{self, Workspace},
 };
 
-const MAX_FRAME: usize = viz_protocol::limits::MAX_WS_FRAME;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) struct Server {
@@ -93,7 +92,9 @@ impl Server {
             peers,
             tasks,
             environment: config.environment.clone(),
-            host: HostId(host.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())),
+            host: host
+                .and_then(|value| HostId::try_from(value).ok())
+                .unwrap_or_else(|| HostId::from(uuid::Uuid::new_v4())),
             stop,
         }
     }
@@ -154,8 +155,8 @@ async fn upgrade(
     Extension(PeerRpc(delegation)): Extension<PeerRpc>,
     ws: WebSocketUpgrade,
 ) -> HttpResponse {
-    ws.max_message_size(MAX_FRAME)
-        .max_frame_size(MAX_FRAME)
+    ws.max_message_size(viz_protocol::limits::MAX_WS_FRAME)
+        .max_frame_size(viz_protocol::limits::MAX_WS_FRAME)
         .on_upgrade(move |socket| async move {
             if let Err(error) = socket::connect(socket, server, principal, delegation).await {
                 tracing::debug!(%error, "client disconnected");

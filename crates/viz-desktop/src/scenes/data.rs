@@ -180,7 +180,7 @@ pub(super) fn transcript(attachments: &[&str]) -> Transcript {
             }),
             EntryData::Run(RunEnd {
                 usage: None,
-                stop_reason: Some("end_turn".into()),
+                stop_reason: Some(viz_client::protocol::StopReason::EndTurn),
                 error: None,
                 answer: Some(
                     "The export drops the final newline when it joins blocks. I’ll fix that at the boundary."

@@ -149,8 +149,8 @@ pub enum TimelineItem {
     TurnStatus {
         /// Stable element key.
         key: String,
-        /// Raw wire stop reason identifier.
-        stop_reason: String,
+        /// Typed wire stop reason.
+        stop_reason: viz_client::protocol::StopReason,
         /// Human-readable stop reason.
         text: String,
     },

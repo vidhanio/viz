@@ -526,7 +526,7 @@ impl Session<'_> {
                 session: self.id,
                 version: hello.version,
                 environment: hello.environment,
-                local_host: host.as_ref() == Some(&hello.host.0),
+                local_host: host.as_deref() == Some(hello.host.as_str()),
                 rev: workspace.seq,
                 environments: environments.environments,
                 harnesses: harnesses.harnesses,

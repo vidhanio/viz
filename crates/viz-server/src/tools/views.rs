@@ -245,7 +245,7 @@ fn line(entry: Entry, text: usize, output: usize) -> Line {
         EntryData::Run(end) => (
             "run_end",
             end.error
-                .or(end.stop_reason)
+                .or_else(|| end.stop_reason.map(|reason| reason.to_string()))
                 .unwrap_or_else(|| "ended".into()),
         ),
         EntryData::Continued => ("continued", String::new()),

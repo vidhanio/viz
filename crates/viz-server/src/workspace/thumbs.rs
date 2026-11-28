@@ -14,7 +14,7 @@ use image::{
 use crate::error::Error;
 
 /// Standard preview dimension persisted alongside oversized image attachments.
-pub(crate) const ATTACHMENT_PREVIEW_PX: u32 = 1024;
+pub(crate) const ATTACHMENT_PREVIEW_PX: u32 = viz_protocol::limits::ATTACHMENT_PREVIEW_PX;
 /// Sentinel stored in `blobs.preview_mime` when the original blob already fits
 /// within [`ATTACHMENT_PREVIEW_PX`] and should be served directly via
 /// `read_range`.
@@ -25,8 +25,6 @@ pub(crate) const HEADER_PROBE_BYTES: usize = 64 * viz_protocol::limits::KIB;
 
 const MAX_DECODE_DIM: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
-const MIN_THUMB_PX: u32 = 64;
-const MAX_THUMB_PX: u32 = 2048;
 const JPEG_QUALITY: u8 = 85;
 
 /// Newly encoded downscaled raster thumbnail ready for persistence or slicing.
@@ -42,10 +40,10 @@ pub(crate) struct RenderedPreview {
 /// Clamps a requested thumbnail dimension to the server-supported range.
 #[must_use]
 pub(crate) const fn clamp_px(max_px: u32) -> u32 {
-    if max_px < MIN_THUMB_PX {
-        MIN_THUMB_PX
-    } else if max_px > MAX_THUMB_PX {
-        MAX_THUMB_PX
+    if max_px < viz_protocol::limits::MIN_PREVIEW_PX {
+        viz_protocol::limits::MIN_PREVIEW_PX
+    } else if max_px > viz_protocol::limits::MAX_PREVIEW_PX {
+        viz_protocol::limits::MAX_PREVIEW_PX
     } else {
         max_px
     }

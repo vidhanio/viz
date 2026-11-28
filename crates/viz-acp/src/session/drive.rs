@@ -338,13 +338,15 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-/// The wire name of a stop reason, such as `end_turn` or `cancelled`.
+/// Converts an ACP stop reason into the protocol's typed
+/// [`viz_protocol::StopReason`].
 #[must_use]
-pub fn stop_reason_name(reason: StopReason) -> String {
-    serde_json::to_value(reason)
+pub fn stop_reason_name(reason: StopReason) -> viz_protocol::StopReason {
+    let raw = serde_json::to_value(reason)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{reason:?}"))
+        .unwrap_or_else(|| format!("{reason:?}"));
+    viz_protocol::StopReason::from_wire(&raw)
 }
 
 fn turn_usage(

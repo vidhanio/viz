@@ -1,8 +1,8 @@
 //! Preview project palette routes with representative server results.
 
 use viz_client::protocol::{
-    CloneId, ClonePhase, CloneState, CloneStatus, FolderEntries, FolderEntry, FolderIssue,
-    HarnessSession, HarnessSessions, ThreadId,
+    ClonePhase, CloneState, CloneStatus, FolderEntries, FolderEntry, FolderIssue, HarnessSession,
+    HarnessSessions, ThreadId,
 };
 
 use crate::{
@@ -72,7 +72,7 @@ pub(super) fn cloning(s: &mut Desktop) {
         ProjectView::Cloning,
         "",
         Some(ProjectReply::Clone(CloneStatus {
-            id: CloneId("preview".into()),
+            id: "preview".parse().expect("valid preview clone id"),
             state: CloneState::Running {
                 phase: ClonePhase::Receiving,
                 percent: Some(64),

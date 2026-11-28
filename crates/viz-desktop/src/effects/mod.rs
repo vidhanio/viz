@@ -21,9 +21,6 @@ use viz_client::protocol::{
 
 use crate::model::{AttachmentTarget, DraftAttachment, DraftData, DraftPill, Prefs, UndoTriage};
 
-/// Maximum raw attachment bytes per message across all attachments.
-pub const ATTACHMENT_TOTAL_BYTES: usize = viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES;
-
 /// Pure description of an edge or shell side effect returned by
 /// [`crate::update::update`].
 #[derive(Debug)]

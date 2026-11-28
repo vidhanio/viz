@@ -203,11 +203,19 @@ fn omp_options() -> Vec<ConfigOption> {
 }
 
 fn harness(id: &str, name: &str, default: bool, options: Vec<ConfigOption>) -> Harness {
+    let icon = match id {
+        "claude" => viz_client::protocol::HarnessIcon::Claude,
+        "codex" => viz_client::protocol::HarnessIcon::Codex,
+        "gemini" | "agy" => viz_client::protocol::HarnessIcon::Gemini,
+        "omp" => viz_client::protocol::HarnessIcon::Omp,
+        "pi" => viz_client::protocol::HarnessIcon::Pi,
+        _ => viz_client::protocol::HarnessIcon::Acp,
+    };
     Harness {
         id: id.into(),
         name: name.into(),
         default,
-        icon: id.into(),
+        icon,
         status: HarnessStatus::Ready,
         checked_at: None,
         options,

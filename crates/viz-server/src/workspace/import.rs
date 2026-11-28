@@ -181,7 +181,7 @@ async fn prepare_turns(
             prompt: prompt.clone(),
         };
         let end = NewEntry::Run(RunEnd {
-            stop_reason: Some("end_turn".to_owned()),
+            stop_reason: Some(viz_protocol::StopReason::EndTurn),
             error: None,
             answer: Some(turn.answer.clone()),
             usage: None,

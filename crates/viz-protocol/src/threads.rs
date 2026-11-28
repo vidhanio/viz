@@ -189,6 +189,10 @@ pub struct DependentChoice {
 }
 
 /// A setting offered by the server or ACP session.
+///
+/// Retains the flat `{ type, value, choices }` shape rather than a tagged enum
+/// because existing SQLite `harness_catalogs.data` JSON rows persist
+/// `Vec<ConfigOption>` directly.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct ConfigOption {
     /// Identifier for `thread.configure`.

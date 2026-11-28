@@ -1,7 +1,9 @@
 //! Transcript history, search, queued inputs, and attachments.
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, fmt, str::FromStr};
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{EntryId, Patch, RunId, TaskId, ThreadId, ToolCall, TranscriptEntry};
 
@@ -54,13 +56,24 @@ pub struct SearchThreads {
     pub limit: Option<u16>,
 }
 
+/// A half-open UTF-8 byte span within [`SearchHit::snippet`] that matched the
+/// search query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct HighlightSpan {
+    pub start: u32,
+    pub end: u32,
+}
+
 /// An entry that matched a transcript search.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct SearchHit {
     pub thread: ThreadId,
     pub entry: EntryId,
-    /// Matching text, highlighted ranges delimited by U+0001 and U+0002.
+    /// Matching text with control characters replaced by spaces.
     pub snippet: String,
+    /// Highlighted UTF-8 byte spans within `snippet`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<HighlightSpan>,
 }
 
 /// Matches for a full-text transcript search.
@@ -183,10 +196,103 @@ pub enum PlanStatus {
     Completed,
 }
 
+/// Why a run's turn stopped.
+///
+/// Serializes as a lowercase `snake_case` string so existing SQLite
+/// `entries.data` JSON rows deserialize directly, while preserving any unknown
+/// harness value via [`Self::Other`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StopReason {
+    EndTurn,
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+    Cancelled,
+    Steered,
+    Error,
+    Interrupted,
+    Other(String),
+}
+
+impl StopReason {
+    /// Returns the canonical `snake_case` wire string for this stop reason.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::MaxTokens => "max_tokens",
+            Self::MaxTurnRequests => "max_turn_requests",
+            Self::Refusal => "refusal",
+            Self::Cancelled => "cancelled",
+            Self::Steered => "steered",
+            Self::Error => "error",
+            Self::Interrupted => "interrupted",
+            Self::Other(other) => other,
+        }
+    }
+
+    /// Parses a wire string into a typed stop reason, keeping unknown strings
+    /// in [`Self::Other`].
+    #[must_use]
+    pub fn from_wire(value: &str) -> Self {
+        match value {
+            "end_turn" => Self::EndTurn,
+            "max_tokens" => Self::MaxTokens,
+            "max_turn_requests" => Self::MaxTurnRequests,
+            "refusal" => Self::Refusal,
+            "cancelled" => Self::Cancelled,
+            "steered" => Self::Steered,
+            "error" => Self::Error,
+            "interrupted" => Self::Interrupted,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+impl fmt::Display for StopReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for StopReason {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from_wire(value))
+    }
+}
+
+impl Serialize for StopReason {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for StopReason {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = Cow::<'de, str>::deserialize(deserializer)?;
+        Ok(Self::from_wire(&text))
+    }
+}
+
+impl JsonSchema for StopReason {
+    fn schema_name() -> Cow<'static, str> {
+        "StopReason".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
+            "type": "string",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunEnd {
-    pub stop_reason: Option<String>,
+    pub stop_reason: Option<StopReason>,
     pub error: Option<String>,
     pub answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

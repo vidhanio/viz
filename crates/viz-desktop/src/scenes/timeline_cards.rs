@@ -188,7 +188,7 @@ fn cards_entries() -> Vec<EntryData> {
             BASE_TS + 9_000,
             BASE_TS + 12_000,
         ),
-        run_end(Some("cancelled"), None, None),
+        run_end(Some(viz_client::protocol::StopReason::Cancelled), None, None),
         prompt("Retry with the fallback model."),
         run_end(
             None,

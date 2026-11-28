@@ -111,7 +111,6 @@ pub(super) async fn stage_committed(
     }
     drop(permit);
     Ok(BlobInfo {
-        id: blob_id.clone(),
         reference: BlobRef {
             blob: digest(blob_id)?,
             name,
@@ -319,7 +318,7 @@ async fn claim_staged(
         let size = usize::try_from(info.size).map_err(|_| too_large())?;
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
         attachments.push(PromptAttachment {
-            id: info.id,
+            id: id.clone(),
             name: info.reference.name,
             mime: info.reference.mime,
         });
@@ -609,7 +608,6 @@ pub(super) async fn store_committed(
     }
     drop(permit);
     Ok(BlobInfo {
-        id: blob_id.clone(),
         reference: BlobRef {
             blob: digest(blob_id)?,
             name,
@@ -768,7 +766,6 @@ async fn lookup(
         .await?
         .ok_or_else(|| Error::corrupt("thread attachment has no blob"))?;
     Ok(Some(BlobInfo {
-        id: attachment.id,
         reference: BlobRef {
             blob: digest(attachment.blob)?,
             name: attachment.name,

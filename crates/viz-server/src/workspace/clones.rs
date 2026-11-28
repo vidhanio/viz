@@ -52,7 +52,7 @@ impl Workspace {
             return Err(Error::invalid("clone destination already exists"));
         }
         let project = store::path_text(&destination)?.to_owned();
-        let id = CloneId(uuid::Uuid::new_v4().to_string());
+        let id = CloneId::from(uuid::Uuid::new_v4());
         let initial = CloneState::Running {
             phase: ClonePhase::Preparing,
             percent: None,

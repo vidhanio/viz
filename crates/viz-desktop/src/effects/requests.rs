@@ -391,9 +391,10 @@ pub(super) async fn stage_into_prompt(
             let info = content
                 .stage_blob(&file.name, &file.mime, &file.bytes)
                 .await?;
-            first.clone_from(&info.id);
+            let blob = info.reference.blob.to_string();
+            first.clone_from(&blob);
             for id in matching {
-                id.clone_from(&info.id);
+                id.clone_from(&blob);
             }
         }
     }

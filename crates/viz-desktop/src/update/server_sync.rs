@@ -8,7 +8,7 @@ use viz_client::protocol::{
 
 use super::selection::{clear_selection, focus_draft, request_watch, select_thread, show_thread};
 use crate::{
-    effects::{ATTACHMENT_TOTAL_BYTES, EditSync, Effect, LoadedAttachments, ServerEffect},
+    effects::{EditSync, Effect, LoadedAttachments, ServerEffect},
     model::{
         AttachmentTarget, DraftData, Model, PaneSwitch, Transcript,
         submission::{PendingSubmission, SubmissionKey, SubmissionOutcome, SubmissionTarget},
@@ -529,7 +529,7 @@ pub(super) fn apply_attachments_loaded(
         let prior_len = existing.len();
         let mut size: usize = existing.iter().map(|file| file.bytes.len()).sum();
         for file in loaded.attachments {
-            if size + file.bytes.len() > ATTACHMENT_TOTAL_BYTES {
+            if size + file.bytes.len() > viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES {
                 errors.push(format!(
                     "{}: attachments exceed the message limit",
                     file.name

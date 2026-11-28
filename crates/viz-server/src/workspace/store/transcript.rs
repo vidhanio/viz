@@ -893,11 +893,36 @@ pub(in crate::workspace) async fn search(
         else {
             return Err(Error::corrupt("unexpected FTS search result types"));
         };
+        let (snippet, highlights) = extract_snippet_highlights(&snippet);
         Ok(SearchHit {
             thread: ThreadId::from_uuid(uuid::Uuid::from_slice(&thread).map_err(Error::corrupt)?),
             entry: EntryId::from_uuid(uuid::Uuid::from_slice(&entry).map_err(Error::corrupt)?),
             snippet,
+            highlights,
         })
     })
     .collect()
+}
+
+/// Strips SQLite FTS5 `char(1)`/`char(2)` highlight markers into structured
+/// UTF-8 byte spans and replaces remaining control characters with spaces.
+fn extract_snippet_highlights(marked: &str) -> (String, Vec<viz_protocol::HighlightSpan>) {
+    let one_line = |ch: char| if ch.is_control() { ' ' } else { ch };
+    let mut snippet = String::with_capacity(marked.len());
+    let mut highlights = Vec::new();
+    let mut previous = 0;
+    let mut start = None;
+    for (index, marker) in marked.match_indices(['\u{1}', '\u{2}']) {
+        snippet.extend(marked[previous..index].chars().map(one_line));
+        previous = index + 1;
+        if marker == "\u{1}" {
+            start = Some(snippet.len());
+        } else if let Some(begin) = start.take().filter(|&begin| begin < snippet.len())
+            && let (Ok(start), Ok(end)) = (u32::try_from(begin), u32::try_from(snippet.len()))
+        {
+            highlights.push(viz_protocol::HighlightSpan { start, end });
+        }
+    }
+    snippet.extend(marked[previous..].chars().map(one_line));
+    (snippet, highlights)
 }
