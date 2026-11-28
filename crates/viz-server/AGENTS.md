@@ -1,0 +1,18 @@
+# viz-server
+
+Follow the root `AGENTS.md` first.
+
+- **Migrations.** Every SQLite schema change is the next numbered file under `migrations/`, registered in `src/workspace/sql/migrations.rs`. Existing databases must upgrade cleanly. Check this against a copy of a real state database, never the original.
+- **Wire schema.** After any protocol change, regenerate the schema and commit it with the change:
+
+  ```sh
+  cargo run -p viz-server -- schema --output protocol/schema.json
+  ```
+- **Local runs.** `.envrc` exports `VIZ_*_CONFIG` and `STATE_DIRECTORY` for the gitignored `.viz.local/{config,state}`:
+
+  ```sh
+  cargo run -p viz-server
+  cargo run -p viz -- status
+  ```
+
+  To verify a change, give the run its own temporary state directory, config, and socket. Kill only processes you started.
