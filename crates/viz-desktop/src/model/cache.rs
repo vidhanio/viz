@@ -168,7 +168,7 @@ impl EnvState {
 
     /// Whether any projects are cached.
     #[must_use]
-    pub const fn has_projects(&self) -> bool {
+    pub fn has_projects(&self) -> bool {
         !self.projects.is_empty()
     }
 
@@ -279,7 +279,7 @@ impl EnvState {
 
     /// Number of cached threads.
     #[must_use]
-    pub const fn thread_count(&self) -> usize {
+    pub fn thread_count(&self) -> usize {
         self.threads.len()
     }
 

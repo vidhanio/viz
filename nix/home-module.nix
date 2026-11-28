@@ -175,7 +175,11 @@ in
     systemd.user.sockets.viz-server = mkIf cfg.server.enable {
       Unit.Description = "viz server local Unix socket";
       Socket = {
-        ListenStream = "%t/viz/rpc.sock";
+        ListenStream =
+          if settings ? server.socket then
+            lib.replaceStrings [ "%" ] [ "%%" ] settings.server.socket
+          else
+            "%t/viz/rpc.sock";
         SocketMode = "0600";
         DirectoryMode = "0700";
       };

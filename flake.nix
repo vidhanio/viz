@@ -50,7 +50,7 @@
         let
           craneLib = (inputs.crane.mkLib pkgs).overrideToolchain (
             p:
-            p.rust-bin.nightly.latest.default.override {
+            p.rust-bin.stable."1.99.1".default.override {
               extensions = [
                 "rust-src"
                 "rust-analyzer"
@@ -93,8 +93,6 @@
             inherit src;
             strictDeps = true;
             nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = linkedLibs ++ [ pkgs.dbus ];
-            cargoExtraArgs = "--locked --workspace";
             cargoVendorDir = craneLib.vendorCargoDeps {
               inherit src;
               overrideVendorGitCheckout =
@@ -118,19 +116,31 @@
                   drv;
             };
           };
-          cargoArtifacts = craneLib.buildDepsOnly (commonArgs // { doCheck = false; });
+          headlessArgs = commonArgs // {
+            cargoExtraArgs = "--locked --package viz-server --package viz";
+          };
+          desktopArgs = commonArgs // {
+            buildInputs = linkedLibs ++ [ pkgs.dbus ];
+            cargoExtraArgs = "--locked --package viz-desktop";
+          };
+          workspaceArgs = desktopArgs // {
+            cargoExtraArgs = "--locked --workspace";
+          };
+          headlessArtifacts = craneLib.buildDepsOnly (headlessArgs // { doCheck = false; });
+          desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });
+          workspaceArtifacts = craneLib.buildDepsOnly (workspaceArgs // { doCheck = false; });
 
-          sshWrapper = name: {
+          pathWrapper = name: bins: {
             nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
             postFixup = ''
-              wrapProgram $out/bin/${name} --suffix PATH : ${lib.makeBinPath [ pkgs.openssh ]}
+              wrapProgram $out/bin/${name} --prefix PATH : ${lib.makeBinPath bins}
             '';
           };
 
           crate =
-            name: extra:
+            args: cargoArtifacts: name: extra:
             craneLib.buildPackage (
-              commonArgs
+              args
               // {
                 inherit cargoArtifacts;
                 pname = name;
@@ -140,6 +150,8 @@
               }
               // extra
             );
+          headless = crate headlessArgs headlessArtifacts;
+
         in
         {
           _module.args.pkgs = import inputs.nixpkgs {
@@ -148,9 +160,14 @@
           };
 
           packages = {
-            server = crate "viz-server" (sshWrapper "viz-server");
-            viz = crate "viz" (sshWrapper "viz");
-            desktop = crate "viz-desktop" {
+            server = headless "viz-server" (
+              pathWrapper "viz-server" [
+                pkgs.openssh
+                pkgs.git
+              ]
+            );
+            viz = headless "viz" (pathWrapper "viz" [ pkgs.openssh ]);
+            desktop = crate desktopArgs desktopArtifacts "viz-desktop" {
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
               postFixup = ''
                 wrapProgram $out/bin/viz-desktop \
@@ -171,9 +188,9 @@
 
           checks = {
             clippy = craneLib.cargoClippy (
-              commonArgs
+              workspaceArgs
               // {
-                inherit cargoArtifacts;
+                cargoArtifacts = workspaceArtifacts;
                 cargoClippyExtraArgs = "--all-targets -- --deny warnings";
               }
             );
