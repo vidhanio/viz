@@ -172,7 +172,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         &steer_tip,
         &ui::CORNER_UP_RIGHT,
         t.steer,
-        t.on_accent,
+        t.on_steer,
         true,
         t,
     )

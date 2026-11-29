@@ -62,7 +62,6 @@ pub(super) fn snooze_popover(
     s: &Desktop,
     thread: &ThreadSummary,
     trigger: El,
-    now: i64,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
@@ -82,7 +81,7 @@ pub(super) fn snooze_popover(
                         Msg::Sidebar(SidebarMsg::SnoozePreset {
                             thread: id,
                             preset,
-                            now,
+                            now: crate::model::time::now_ms(),
                         }),
                         tx,
                     );

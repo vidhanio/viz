@@ -90,7 +90,19 @@ pub(super) fn apply_triage(
             },
         ))
     });
+    let settling_selected =
+        matches!(action, TriageAction::Settle) && model.selection.selected() == Some(thread);
+    let next_after_settle = settling_selected
+        .then(|| next_active_after_settle(model, thread, now))
+        .flatten();
     apply_thread_change(model, thread, ThreadChange::Triage(action), now, effects);
+    if settling_selected {
+        if let Some(next) = next_after_settle {
+            super::selection::select_thread(model, next, effects);
+        } else {
+            super::selection::clear_selection(model, effects);
+        }
+    }
     if let Some((title, detail, undo)) = undo_info {
         effects.push(Effect::UndoToast {
             title: title.to_owned(),
@@ -101,7 +113,28 @@ pub(super) fn apply_triage(
     }
 }
 
+/// Returns the next working/active thread in sidebar display order after
+/// `settling`, or the previous one if `settling` was last.
+fn next_active_after_settle(model: &Model, settling: ThreadId, now: i64) -> Option<ThreadId> {
+    let outline = crate::model::SidebarOutline::derive(model, now);
+    let visible: Vec<ThreadId> = outline.working.into_iter().chain(outline.active).collect();
+    let idx = visible.iter().position(|&id| id == settling)?;
+    visible.get(idx + 1).copied().or_else(|| {
+        idx.checked_sub(1)
+            .and_then(|prev| visible.get(prev).copied())
+    })
+}
+
+/// Opens the inline title editor on `thread`'s sidebar card.
+///
+/// The context menu closes first, even when renaming is refused (offline or
+/// archived): choosing Rename on such a thread otherwise left the menu
+/// stuck open over the card.
 pub(super) fn start_inline_rename(model: &mut Model, thread: ThreadId, effects: &mut Vec<Effect>) {
+    model.sidebar.menu = None;
+    model.sidebar.hovered_thread = None;
+    model.sidebar.hover_card = None;
+    model.sidebar.snooze_popover = None;
     if !model.connected() {
         return;
     }
@@ -146,10 +179,6 @@ pub(super) fn start_inline_rename(model: &mut Model, thread: ThreadId, effects: 
         viz_client::protocol::Shelf::Active | viz_client::protocol::Shelf::Archived => {}
     }
     let title = summary.title;
-    model.sidebar.menu = None;
-    model.sidebar.hovered_thread = None;
-    model.sidebar.hover_card = None;
-    model.sidebar.snooze_popover = None;
     model.sidebar.inline_rename = Some(InlineRename {
         thread,
         value: title.clone(),

@@ -93,6 +93,14 @@ pub struct Transcript {
     pub(super) leading_item_count: usize,
     /// Leading-turn state machine replacing separate boundary booleans.
     pub(super) leading_prefix: LeadingPrefix,
+    /// Latest `ToolUpdate` per target tool entry that is not loaded yet,
+    /// as `(update entry, record, full bytes)`.
+    ///
+    /// An update committed on a newer page than its tool was dropped, so
+    /// after scrolling up the tool loaded with its first (often running)
+    /// state and spun forever. [`Self::prepend`] replays these once the
+    /// target arrives. Bounded by the `ToolUpdate`s in loaded pages.
+    pub(super) orphan_updates: HashMap<EntryId, (EntryId, ToolCall, Option<u64>)>,
 }
 
 impl Default for Transcript {
@@ -119,6 +127,7 @@ impl Default for Transcript {
             leading_raw: Vec::new(),
             leading_item_count: 0,
             leading_prefix: LeadingPrefix::Empty,
+            orphan_updates: HashMap::new(),
         }
     }
 }

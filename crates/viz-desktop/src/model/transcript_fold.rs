@@ -1,7 +1,7 @@
 //! Pure folding of committed server entries, live ACP turn deltas, anchored
 //! pagination splices, and lazily hydrated entries into [`Transcript`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use viz_client::protocol::{
     Body, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, RunEnd, Segment, ToolCall,
@@ -15,6 +15,10 @@ use super::{
         TaskResultRow, TimelineItem, ToolBadge, Transcript, User,
     },
 };
+
+/// A `ToolUpdate` held for a tool entry outside the loaded window:
+/// `(update entry, record, full bytes)`.
+type OrphanUpdate = (EntryId, ToolCall, Option<u64>);
 
 impl Transcript {
     /// Increments [`Self::committed_full_rev`] after a reset, prepend, or
@@ -421,12 +425,19 @@ impl Transcript {
     /// When the existing window began mid-turn (only possible if a single turn
     /// exceeded page budget), only that leading incomplete turn's raw entries
     /// are re-folded together with `page`.
+    ///
+    /// `ToolUpdate`s this window holds for tools on the new page are replayed
+    /// onto them. When `page` ends inside a run that this window does not
+    /// continue (this window starts on a turn boundary), that run never
+    /// recorded its end, so its pending and running tools settle as
+    /// abandoned instead of spinning forever above the newer turns.
     pub fn prepend(&mut self, page: &EntryPage) {
         self.before = page.before;
         if page.entries.is_empty() {
             self.bump_committed_full_rev();
             return;
         }
+        let newer_orphans = std::mem::take(&mut self.orphan_updates);
 
         let mut prefix = if self.leading_raw.is_empty() {
             Self::from_entries(page.entries.iter(), page.before)
@@ -470,8 +481,11 @@ impl Transcript {
             prefix.reconcile_live_after_commit();
             prefix.bump_committed_full_rev();
             *self = prefix;
+            self.adopt_orphans(newer_orphans);
             return;
         }
+        let prefix_run = (prefix.acp_turn.is_some() && !prefix.ended_run)
+            .then(|| prefix.run_start.min(prefix.acp_start));
 
         let shift = prefix.items.len();
         self.run_start = self.run_start.saturating_add(shift);
@@ -497,82 +511,103 @@ impl Transcript {
         let mut combined = prefix.items;
         combined.append(&mut self.items);
         self.items = combined;
+        self.orphan_updates = prefix.orphan_updates;
+        self.adopt_orphans(newer_orphans);
+        if let Some(run_start) = prefix_run {
+            for item in &mut self.items[run_start.min(shift)..shift] {
+                if let TimelineItem::Tool(tool) = item
+                    && matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
+                {
+                    tool.status = ToolBadge::Abandoned;
+                }
+            }
+        }
         self.bump_committed_full_rev();
+    }
+
+    /// Applies `newer` orphaned `ToolUpdate`s whose targets are now loaded
+    /// and keeps the rest, letting `newer` win over older orphans.
+    fn adopt_orphans(&mut self, newer: HashMap<EntryId, OrphanUpdate>) {
+        for (target, (payload, record, full)) in newer {
+            if self.entry_indices.contains_key(&target) {
+                self.update_tool(target, payload, &record, full);
+            } else {
+                self.orphan_updates.insert(target, (payload, record, full));
+            }
+        }
     }
 
     /// Hydrates a trimmed stored entry in place after
     /// `ContentRequest::GetEntry` resolves its complete payload over the
     /// content plane.
+    ///
+    /// Only an item that still names `id` as its partial entry is replaced.
+    /// [`Self::entry_indices`] maps every entry merged into an item (each
+    /// plan revision, each `ToolUpdate`), so a slow reply for a superseded
+    /// revision otherwise overwrote the newer state with the older payload.
     pub fn apply_loaded_entry(&mut self, id: EntryId, data: EntryData) {
         if let Some(raw) = self.leading_raw.iter_mut().find(|raw| raw.id == id) {
             raw.data = data.clone();
             raw.full = None;
         }
-        let mut changed = false;
-        let indexed = self.entry_indices.get(&id).copied();
-        match data {
-            EntryData::Transcript(segment) => match segment.body {
-                Body::Tool(record) => {
-                    if let Some(TimelineItem::Tool(tool)) =
-                        indexed.and_then(|i| self.items.get_mut(i))
-                        && tool.entry == Some(id)
-                    {
-                        let mut parsed = project_tool(None, &record, true);
-                        parsed.key.clone_from(&tool.key);
-                        parsed.entry = Some(id);
-                        parsed.full = None;
-                        **tool = parsed;
-                        changed = true;
-                    }
-                }
-                Body::Plan(plan) => {
-                    if let Some(TimelineItem::Plan(existing)) =
-                        indexed.and_then(|i| self.items.get_mut(i))
-                    {
-                        let key = existing.key.clone();
-                        *existing = PlanRow::from_wire(key, Some(id), None, &plan);
-                        changed = true;
-                    }
-                }
-                Body::Compaction(c) => {
-                    if let Some(TimelineItem::Compaction(existing)) =
-                        indexed.and_then(|i| self.items.get_mut(i))
-                    {
-                        let key = existing.key.clone();
-                        *existing = CompactionRow::from_wire(key, Some(id), None, &c);
-                        changed = true;
-                    }
-                }
-                Body::Text(_) | Body::Thought(_) | Body::Media(_) => {}
-            },
-            EntryData::Prompt { prompt } => {
-                if let Some(TimelineItem::User(user)) = indexed.and_then(|i| self.items.get_mut(i))
-                {
-                    user.prompt = prompt;
-                    user.full = None;
-                    changed = true;
-                }
+        let Some(item) = self
+            .entry_indices
+            .get(&id)
+            .and_then(|&index| self.items.get_mut(index))
+            .filter(|item| item.partial_entry().is_some_and(|(entry, _)| entry == id))
+        else {
+            return;
+        };
+        let changed = match (item, data) {
+            (
+                TimelineItem::Tool(tool),
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Tool(record),
+                    ..
+                })
+                | EntryData::ToolUpdate { record, .. },
+            ) => {
+                let mut parsed = project_tool(None, &record, true);
+                parsed.key.clone_from(&tool.key);
+                parsed.entry = Some(id);
+                parsed.full = None;
+                **tool = parsed;
+                true
             }
-            EntryData::TaskResult { task, text } => {
-                if let Some(TimelineItem::TaskResult(existing)) =
-                    indexed.and_then(|i| self.items.get_mut(i))
-                {
-                    let key = existing.key.clone();
-                    *existing = TaskResultRow::parse(key, Some(id), None, task, &text);
-                    changed = true;
-                }
+            (
+                TimelineItem::Plan(existing),
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Plan(plan),
+                    ..
+                }),
+            ) => {
+                let key = existing.key.clone();
+                *existing = PlanRow::from_wire(key, Some(id), None, &plan);
+                true
             }
-            EntryData::ToolUpdate { entry, record } => {
-                if let Some(&index) = self.entry_indices.get(&entry)
-                    && let Some(TimelineItem::Tool(tool)) = self.items.get(index)
-                    && tool.entry == Some(id)
-                {
-                    self.update_tool(entry, id, &record, None);
-                    changed = true;
-                }
+            (
+                TimelineItem::Compaction(existing),
+                EntryData::Transcript(TranscriptEntry {
+                    body: Body::Compaction(c),
+                    ..
+                }),
+            ) => {
+                let key = existing.key.clone();
+                *existing = CompactionRow::from_wire(key, Some(id), None, &c);
+                true
             }
-            EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => {}
-        }
+            (TimelineItem::User(user), EntryData::Prompt { prompt }) => {
+                user.prompt = prompt;
+                user.full = None;
+                true
+            }
+            (TimelineItem::TaskResult(existing), EntryData::TaskResult { task, text }) => {
+                let key = existing.key.clone();
+                *existing = TaskResultRow::parse(key, Some(id), None, task, &text);
+                true
+            }
+            _ => false,
+        };
         if changed {
             self.bump_committed_full_rev();
         }
@@ -842,9 +877,12 @@ impl Transcript {
         record: &ToolCall,
         full: Option<u64>,
     ) {
-        if let Some(&index) = self.entry_indices.get(&target)
-            && let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index)
-        {
+        let Some(&index) = self.entry_indices.get(&target) else {
+            self.orphan_updates
+                .insert(target, (payload_id, record.clone(), full));
+            return;
+        };
+        if let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index) {
             let mut updated = project_tool(None, record, full.is_none());
             updated.key.clone_from(&tool.key);
             updated.entry = Some(payload_id);

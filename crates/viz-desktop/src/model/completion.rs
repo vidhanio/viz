@@ -221,21 +221,26 @@ pub enum CompletionChoice {
         /// Typed reference carried in the prompt wire format.
         target: PromptRef,
         /// Visible pill text (e.g., `@main.rs`, `^Opus · High`, `&Fix export`,
-        /// `$review`, `#42`).
+        /// or `$review`).
         label: String,
     },
 }
 
-/// Parses an active `@`, `^`, `&`, `/`, `$`, or `#` completion token at the
-/// composer caret, ignoring positions inside existing atomic pills and numeric
-/// currency values such as `$100`.
+/// Parses an active `@`, `^`, `&`, `/`, or `$` completion token at the
+/// composer caret.
+///
+/// No token is offered inside existing atomic pills, inside code
+/// ([`DraftCursor::in_code`]), for filesystem paths such as `/usr/local/bin`
+/// (a second `/` in the word), or for amounts such as `$100` and `$€`.
+/// Accepting completion in any of those turns literal text into a pill or a
+/// slash command the user did not mean to send.
 #[must_use]
 pub fn completion_token_at(
     text: &str,
     cursor: &DraftCursor,
     pills: &[DraftPill],
 ) -> Option<CompletionToken> {
-    if !cursor.focused || cursor.anchor != cursor.focus {
+    if !cursor.focused || cursor.anchor != cursor.focus || cursor.in_code {
         return None;
     }
     if pills
@@ -262,11 +267,13 @@ pub fn completion_token_at(
     let trigger = chars.next()?;
     let query = chars.as_str();
     let kind = match trigger {
-        '/' => CompletionKind::Slash,
+        '/' if !query.contains('/') => CompletionKind::Slash,
         '@' if !word.starts_with("@\"") => CompletionKind::File,
         '^' => CompletionKind::Model,
         '&' => CompletionKind::Thread,
-        '$' if !query.starts_with(|c: char| c.is_ascii_digit()) => CompletionKind::Skill,
+        '$' if !query.starts_with(|c: char| c.is_numeric() || is_currency_symbol(c)) => {
+            CompletionKind::Skill
+        }
         _ => return None,
     };
     Some(CompletionToken {
@@ -274,6 +281,36 @@ pub fn completion_token_at(
         range: start..end,
         query: query.to_owned(),
     })
+}
+
+/// Whether `c` is in Unicode general category `Sc` (currency symbol).
+///
+/// The desktop has no Unicode property tables in its dependency graph; this
+/// list is the complete `Sc` set as of Unicode 15.1.
+const fn is_currency_symbol(c: char) -> bool {
+    matches!(
+        c,
+        '$' | '\u{a2}'..='\u{a5}'
+            | '\u{58f}'
+            | '\u{60b}'
+            | '\u{7fe}'..='\u{7ff}'
+            | '\u{9f2}'..='\u{9f3}'
+            | '\u{9fb}'
+            | '\u{af1}'
+            | '\u{bf9}'
+            | '\u{e3f}'
+            | '\u{17db}'
+            | '\u{20a0}'..='\u{20c0}'
+            | '\u{a838}'
+            | '\u{fdfc}'
+            | '\u{fe69}'
+            | '\u{ff04}'
+            | '\u{ffe0}'..='\u{ffe1}'
+            | '\u{ffe5}'..='\u{ffe6}'
+            | '\u{11fdd}'..='\u{11fe0}'
+            | '\u{1e2ff}'
+            | '\u{1ecb0}'
+    )
 }
 
 const fn ranges_overlap(pill: &Range<usize>, token_start: usize) -> bool {

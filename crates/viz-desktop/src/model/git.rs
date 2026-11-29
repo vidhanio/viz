@@ -92,7 +92,6 @@ pub struct BranchChoice {
     pub key: String,
     pub title: String,
     pub tag: &'static str,
-    pub disabled: bool,
     pub action: BranchChoiceAction,
 }
 
@@ -182,7 +181,6 @@ impl GitState {
                 key: format!("branch-{}", branch.name),
                 title: branch.name.clone(),
                 tag,
-                disabled: false,
                 action: BranchChoiceAction::Choose {
                     name: branch.name.clone(),
                     upstream: branch.upstream.clone(),
@@ -197,7 +195,6 @@ impl GitState {
                     key: "create-git-branch".into(),
                     title: format!("Create branch {name}"),
                     tag: "",
-                    disabled: false,
                     action: BranchChoiceAction::Choose {
                         name,
                         upstream: None,
@@ -212,11 +209,22 @@ impl GitState {
                 key: "git-branch-next".into(),
                 title: "Load more branches".into(),
                 tag: "",
-                disabled: false,
                 action: BranchChoiceAction::MoreBranches,
             });
         }
         None
+    }
+
+    /// Key of the row Enter picks: the highlighted row, else the first.
+    ///
+    /// With no highlight the first Enter after opening the picker did
+    /// nothing, though the search field already narrowed to one ref.
+    #[must_use]
+    pub fn branch_target_key(&self) -> Option<String> {
+        self.branch_highlight
+            .clone()
+            .filter(|key| self.has_branch_choice_key(key))
+            .or_else(|| self.branch_choice_key(0))
     }
 
     /// Returns whether any derived branch choice currently has `key`.

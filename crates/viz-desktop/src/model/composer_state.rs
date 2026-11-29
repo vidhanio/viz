@@ -52,6 +52,9 @@ pub struct DraftCursor {
     pub anchor: usize,
     /// Caret focus byte offset.
     pub focus: usize,
+    /// Whether the caret sits inside a code fence or inline code, where
+    /// trigger characters are literal code rather than references.
+    pub in_code: bool,
 }
 
 /// Pure composer completion drawer state.
@@ -250,7 +253,7 @@ pub struct ComposerState {
     pub drag_over: bool,
     /// Index of the image attachment open in the full-size lightbox preview.
     pub lightbox: Option<usize>,
-    /// Slash, `@`, `$`, and `#` completion state.
+    /// `/`, `@`, `^`, `&`, and `$` completion state.
     pub completion: CompletionState,
     /// Home project picker combobox search and highlight state.
     pub home_project: HomeProjectPickerState,

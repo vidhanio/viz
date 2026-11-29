@@ -4,8 +4,9 @@ use rune::{El, SpringPair, Transition};
 use rune_kit::shell::PaneMotion;
 
 use super::tokens::{
-    GLIDE, OVERLAY_SCALE, PANE_FADE_TAIL, PANE_MAX_DURATION, PANE_MIN_DURATION, PANE_REDUCED_FADE,
-    PANE_REF_WIDTH, QUICK_PAIR, SETTLE_PAIR, SNAP_PAIR, TITLE_PAIR, TRAVEL_DRAWER, TRAVEL_SMALL,
+    OVERLAY_SCALE, PANE_FADE_TAIL, PANE_MAX_DURATION, PANE_MIN_DURATION, PANE_REDUCED_FADE,
+    PANE_REF_WIDTH, QUICK_PAIR, REFLOW, SETTLE_PAIR, SNAP_PAIR, TITLE_PAIR, TRAVEL_DRAWER,
+    TRAVEL_SMALL,
 };
 
 /// Which way a pane or view stack moves when selection changes.
@@ -146,7 +147,7 @@ pub fn chip_enter() -> Transition {
 /// Width-scaled `SplitView` motion for sidebars, diff panels, and inspectors.
 pub fn pane_motion() -> PaneMotion {
     PaneMotion::new()
-        .spring(GLIDE)
+        .spring(REFLOW)
         .scale_with_width(PANE_REF_WIDTH, PANE_MIN_DURATION, PANE_MAX_DURATION)
         .fade_tail(PANE_FADE_TAIL)
         .reduced_motion_fade(PANE_REDUCED_FADE)

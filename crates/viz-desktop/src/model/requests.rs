@@ -38,17 +38,46 @@ impl Requests {
         self.forms.entry(id).or_default()
     }
 
-    /// Drops resolved ids and form drafts that are no longer referenced by any
-    /// pending request on the open thread.
-    pub fn prune_to_active(&mut self, active: &[RunRequest]) {
-        self.resolved
-            .retain(|id| active.iter().any(|request| request.id == *id));
-        self.forms.retain(|id, _| {
-            active
-                .iter()
-                .any(|request| request.id == *id && request.state == RequestState::Pending)
-        });
+    /// Drops resolved ids and form drafts for `gone`, requests that left one
+    /// thread's pending list.
+    ///
+    /// Pruning used to keep only the requests of whichever thread's state
+    /// arrived last, so opening thread B discarded the half-filled question
+    /// form of thread A; returning to A showed it blank. Forms of other
+    /// threads now stay, bounded by [`MAX_REQUEST_ENTRIES`].
+    pub fn forget(&mut self, gone: &[HarnessRequestId]) {
+        for id in gone {
+            self.resolved.remove(id);
+            self.forms.remove(id);
+        }
     }
+
+    /// Text typed into `id`'s form that was neither submitted nor answered
+    /// locally, joined in field order.
+    #[must_use]
+    pub fn unsent_text(&self, id: HarnessRequestId) -> Option<String> {
+        if self.sending.contains(&id) || self.resolved.contains(&id) {
+            return None;
+        }
+        let text = self
+            .forms
+            .get(&id)?
+            .raw_inputs
+            .values()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// Ids of `requests` that are pending.
+pub fn pending_ids(requests: &[RunRequest]) -> impl Iterator<Item = HarnessRequestId> + '_ {
+    requests
+        .iter()
+        .filter(|request| request.state == RequestState::Pending)
+        .map(|request| request.id)
 }
 
 #[derive(Debug, Clone, Default)]

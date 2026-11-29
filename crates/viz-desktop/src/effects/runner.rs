@@ -8,10 +8,6 @@ use crate::app::Desktop;
 
 impl Desktop {
     /// Executes every effect returned by [`crate::update::update`].
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single exhaustive interpreter over every Effect variant"
-    )]
     pub(crate) fn apply_effects(&mut self, effects: Vec<Effect>, mut tx: Option<&mut Tx>) {
         let mut draft_changed = false;
         for effect in effects {
@@ -44,33 +40,23 @@ impl Desktop {
                     );
                 }
                 Effect::SavePrefs(data) => self.save_prefs(data),
-                Effect::CopyText(text) => {
+                effect @ (Effect::CopyText(_)
+                | Effect::OpenUrl(_)
+                | Effect::Toast { .. }
+                | Effect::UndoToast { .. }
+                | Effect::Focus { .. }
+                | Effect::ScrollToBottom(_)
+                | Effect::ScrollToInstant { .. }
+                | Effect::ScrollIntoView { .. }
+                | Effect::ScrollCenterInstant { .. }
+                | Effect::RevealMessage { .. }
+                | Effect::KeepOnScreen(_)
+                | Effect::WakeAfter(_)
+                | Effect::Animate) => {
                     if let Some(tx) = tx.as_deref_mut() {
-                        tx.copy(text);
-                    }
-                }
-                Effect::OpenUrl(url) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        _ = tx.open_url(&url);
-                    }
-                }
-                Effect::Toast {
-                    title,
-                    detail,
-                    tone,
-                } => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        self.show_toast(tx, title, detail, tone);
-                    }
-                }
-                Effect::UndoToast {
-                    title,
-                    detail,
-                    undo,
-                    secs,
-                } => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        self.show_undo_toast(tx, title, detail, undo, secs);
+                        self.apply_tx_effect(effect, tx);
+                    } else if self.widgets.pending_tx_effects.len() < 64 {
+                        self.widgets.pending_tx_effects.push(effect);
                     }
                 }
                 Effect::DecodePreviewImage { media_type, bytes } => {
@@ -94,64 +80,6 @@ impl Desktop {
                         bytes,
                     );
                 }
-                Effect::Focus {
-                    key,
-                    select_all,
-                    when_shown,
-                } => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        if when_shown {
-                            tx.focus_when_shown(key, select_all);
-                        } else {
-                            tx.focus(key, select_all);
-                        }
-                    }
-                }
-                Effect::ScrollToBottom(key) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        self.widgets.pending_scroll_bottom = None;
-                        tx.scroll_to_bottom(key);
-                    } else {
-                        self.widgets.pending_scroll_bottom = Some(key);
-                    }
-                }
-                Effect::ScrollToInstant { key, x, y } => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.scroll_to_instant(key, x, y);
-                    }
-                }
-                Effect::ScrollIntoView { list, item } => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.scroll_into_view_in(list, item);
-                    }
-                }
-                Effect::ScrollCenterInstant { list, item } => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.scroll_center_in_instant(list, item);
-                    }
-                }
-                Effect::RevealMessage { thread, item } => {
-                    if let Some(tx) = tx.as_deref_mut()
-                        && self.model.selection.selected() == Some(thread)
-                    {
-                        tx.scroll_center_in_instant(self.model.timeline_page_key(), item);
-                    }
-                }
-                Effect::KeepOnScreen(key) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.keep_on_screen(key);
-                    }
-                }
-                Effect::WakeAfter(duration) => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.wake_after(duration);
-                    }
-                }
-                Effect::Animate => {
-                    if let Some(tx) = tx.as_deref_mut() {
-                        tx.animated();
-                    }
-                }
                 Effect::SyncEdit(sync) => {
                     draft_changed |= matches!(
                         sync,
@@ -174,6 +102,65 @@ impl Desktop {
         if draft_changed {
             let msg = crate::update::Msg::Composer(crate::update::ComposerMsg::DraftChanged);
             self.dispatch_inner(msg, tx);
+        }
+    }
+
+    /// Executes any `Tx`-dependent effects queued by `Tx`-less callbacks,
+    /// returning `true` if any were flushed.
+    pub(crate) fn flush_pending_tx_effects(&mut self, tx: &mut Tx) -> bool {
+        if self.widgets.pending_tx_effects.is_empty() {
+            return false;
+        }
+        let queued = std::mem::take(&mut self.widgets.pending_tx_effects);
+        for effect in queued {
+            self.apply_tx_effect(effect, tx);
+        }
+        true
+    }
+
+    fn apply_tx_effect(&mut self, effect: Effect, tx: &mut Tx) {
+        match effect {
+            Effect::CopyText(text) => tx.copy(text),
+            Effect::OpenUrl(url) => {
+                let _ = tx.open_url(&url);
+            }
+            Effect::Toast {
+                title,
+                detail,
+                tone,
+            } => self.show_toast(tx, title, detail, tone),
+            Effect::UndoToast {
+                title,
+                detail,
+                undo,
+                secs,
+            } => self.show_undo_toast(tx, title, detail, undo, secs),
+            Effect::Focus {
+                key,
+                select_all,
+                when_shown,
+            } => {
+                if when_shown {
+                    tx.focus_when_shown(key, select_all);
+                } else {
+                    tx.focus(key, select_all);
+                }
+            }
+            Effect::ScrollToBottom(key) => tx.scroll_to_bottom(key),
+            Effect::ScrollToInstant { key, x, y } => tx.scroll_to_instant(key, x, y),
+            Effect::ScrollIntoView { list, item } => tx.scroll_into_view_in(list, item),
+            Effect::ScrollCenterInstant { list, item } => {
+                tx.scroll_center_in_instant(list, item);
+            }
+            Effect::RevealMessage { thread, item } => {
+                if self.model.selection.selected() == Some(thread) {
+                    tx.scroll_center_in_instant(self.model.timeline_page_key(), item);
+                }
+            }
+            Effect::KeepOnScreen(key) => tx.keep_on_screen(key),
+            Effect::WakeAfter(duration) => tx.wake_after(duration),
+            Effect::Animate => tx.animated(),
+            _ => {}
         }
     }
 

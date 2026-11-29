@@ -162,9 +162,26 @@ fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
         .on_input_change(draft_changed)
         .on_input_paste(attachment_io::paste)
         .on_input_key(on_draft_key)
+        .on_focus_change(draft_focus_changed)
         .on_submit(|s: &mut Desktop, tx| {
             s.dispatch(Msg::Composer(ComposerMsg::SendInput), tx);
         })
+}
+
+/// Reports a draft focus change to the reducer as it happens, so completion
+/// opens or closes with focus without the frame poll comparing focus state.
+fn draft_focus_changed(s: &mut Desktop, focused: bool, tx: &mut Tx) {
+    let cursor = crate::model::DraftCursor {
+        focused,
+        ..s.draft_cursor()
+    };
+    s.dispatch(
+        Msg::Composer(ComposerMsg::PollCompletion {
+            clock: tx.clock(),
+            cursor,
+        }),
+        tx,
+    );
 }
 
 fn length_warning(s: &Desktop, t: &Theme) -> Option<El> {
@@ -221,9 +238,7 @@ fn editing_queued_banner(s: &Desktop, t: &Theme) -> Option<El> {
 
 fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.refresh_draft_marks();
-    let fence_key = matches!(ev.key, Key::Enter | Key::Tab)
-        && s.widgets.draft_outline.in_fence(s.widgets.draft.focus);
-    if crate::requests::on_draft_key(s, ev, tx) || (!fence_key && completion::on_key(s, ev, tx)) {
+    if crate::requests::on_draft_key(s, ev, tx) || completion::on_key(s, ev, tx) {
         return true;
     }
     let edit = &mut s.widgets.draft;
@@ -251,7 +266,12 @@ fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.dispatch(Msg::Composer(ComposerMsg::QueueInput), tx);
         return true;
     }
-    if !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
+    if !ev.mods.ctrl
+        && !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && s.widgets.draft.preedit().is_none()
+    {
         let empty = s.widgets.draft.text.is_empty();
         let browsing_single_line = s.model.composer.history_cursor.is_some()
             && !s.widgets.draft.text.contains('\n')

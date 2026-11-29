@@ -14,10 +14,9 @@ pub const SNAP: Spring = Spring::new(0.20, 0.0);
 /// Calm structural settle spring (height disclosures, thread switches, docks,
 /// toasts).
 pub const SETTLE: Spring = Spring::new(0.24, 0.0);
-/// List reorder (FLIP), sibling step-aside, and drag-drop settle spring.
+/// List reorder (FLIP), sibling step-aside, drag-drop settle, large sliding
+/// panel, and hero-to-thread dock spring.
 pub const REFLOW: Spring = Spring::new(0.28, 0.0);
-/// Large sliding panel and hero-to-thread dock spring.
-pub const GLIDE: Spring = Spring::new(0.28, 0.0);
 
 /// Asymmetric enter/exit pair for compact menus, icon morphs, and tucked
 /// completion drawers.

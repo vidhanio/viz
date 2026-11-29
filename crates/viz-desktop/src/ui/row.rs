@@ -218,6 +218,9 @@ impl ListRow {
     }
 
     /// Builds the list row element against `t`.
+    ///
+    /// A row without a press handler gets no hover wash or focus stop: it
+    /// looked and tabbed like a control that then did nothing.
     pub fn build(mut self, t: &Theme) -> El {
         let active = self.selected || self.highlighted;
         let fill = if self.highlighted {
@@ -247,7 +250,7 @@ impl ListRow {
         if let Some(subtitle) = &self.subtitle {
             item = item.description(subtitle);
         }
-        if !self.disabled {
+        if !self.disabled && self.press.is_some() {
             item = item.hover_group();
             if !self.highlighted {
                 item = item.hover(t.hover_wash).press(t.pressed_wash);

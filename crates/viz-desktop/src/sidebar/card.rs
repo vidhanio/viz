@@ -225,17 +225,23 @@ fn hover_actions(
     layer: &mut Vec<El>,
 ) -> El {
     let id = thread.id;
+    let awaiting = crate::model::sidebar::awaits_answer(thread);
     let mut snooze_btn = || {
         let trigger = rune_kit::IconButton::new(&ui::CLOCK)
-            .help("Snooze")
+            .help(if awaiting {
+                "Answer the pending request before snoozing"
+            } else {
+                "Snooze"
+            })
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
+            .disabled(awaiting)
             .on_press_tx(move |s: &mut Desktop, tx| {
                 s.dispatch(Msg::Sidebar(SidebarMsg::ToggleSnoozePopover(id)), tx);
             })
             .build(&t.k)
             .key(format!("snooze-trigger-{id}"));
-        actions::snooze_popover(s, thread, trigger, now, t, layer)
+        actions::snooze_popover(s, thread, trigger, t, layer)
     };
     let action_btn =
         |glyph: &'static rune::Icon, label: &'static str, action: TriageAction, undo| {
@@ -307,6 +313,11 @@ fn title_row(
                     return true;
                 }
                 false
+            })
+            .on_focus_change(|s: &mut Desktop, focused, tx: &mut Tx| {
+                if !focused && s.model.sidebar.inline_rename.is_some() {
+                    s.dispatch(Msg::Sidebar(SidebarMsg::CommitInlineRename), tx);
+                }
             });
         return row()
             .key("row2-rename")

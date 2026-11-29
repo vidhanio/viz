@@ -230,12 +230,9 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     } else {
         false
     };
-    let scrolled = s.widgets.pending_scroll_bottom.take().is_some_and(|key| {
-        tx.scroll_to_bottom(key);
-        true
-    });
+    let flushed = s.flush_pending_tx_effects(tx);
     s.expire_toasts(clock, tx)
-        || scrolled
+        || flushed
         || pane_changed
         || zoom
         || draft_marks_changed
@@ -258,10 +255,12 @@ fn sync_sidebar_pane(s: &mut Desktop, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Re-derives the completion token after caret moves that change no text
+/// (arrow keys, clicks) and fires debounced file searches when due. Focus
+/// changes arrive through the draft field's `on_focus_change` instead.
 fn poll_completion(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     let before_token = s.model.composer.completion.token.clone();
     let before_due = s.model.composer.completion.due;
-    let before_focused = s.model.composer.draft_focused;
     let cursor = s.draft_cursor();
     let token = (s.model.connected() && s.model.composer.open_picker.is_none())
         .then(|| {
@@ -272,10 +271,7 @@ fn poll_completion(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
             )
         })
         .flatten();
-    if token == before_token
-        && cursor.focused == before_focused
-        && before_due.is_none_or(|due| clock < due)
-    {
+    if token == before_token && before_due.is_none_or(|due| clock < due) {
         return false;
     }
     s.dispatch(
@@ -284,7 +280,6 @@ fn poll_completion(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     );
     s.model.composer.completion.token != before_token
         || s.model.composer.completion.due != before_due
-        || s.model.composer.draft_focused != before_focused
 }
 
 fn poll_palette(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {

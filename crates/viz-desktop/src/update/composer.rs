@@ -78,7 +78,8 @@ pub enum ComposerMsg {
         /// Pure snapshot of the composer editor focus/caret.
         cursor: DraftCursor,
     },
-    /// Pointer hovered completion row `index`.
+    /// Highlight completion row `index` (pointer hover or a thinking badge
+    /// press on a non-highlighted model row).
     CompletionHover(usize),
     /// Navigation key pressed while completion drawer is active.
     CompletionKey {

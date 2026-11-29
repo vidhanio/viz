@@ -239,6 +239,11 @@ pub(super) fn select_thread(model: &mut Model, thread: ThreadId, effects: &mut V
     open_thread(model, thread, effects);
 }
 
+/// Opens the previous (`back`) or next live thread in navigation history.
+///
+/// The thread being left is the pending watch target while one loads, not
+/// the still-visible previous thread: pressing Back mid-load pushed the
+/// thread on screen onto the forward stack and lost the one being opened.
 fn travel(model: &mut Model, back: bool, effects: &mut Vec<Effect>) {
     let mut next = None;
     loop {
@@ -258,7 +263,14 @@ fn travel(model: &mut Model, back: bool, effects: &mut Vec<Effect>) {
     let Some(next) = next else {
         return;
     };
-    if let Some(current) = model.selection.selected() {
+    let current = model
+        .selection
+        .watch
+        .requested()
+        .map(|watch| watch.thread)
+        .or_else(|| model.selection.selected())
+        .filter(|current| *current != next);
+    if let Some(current) = current {
         if back {
             model.selection.forward.push(current);
         } else {

@@ -602,13 +602,16 @@ fn apply_thread_attachment_loaded(
         .finish_media(thread, &id, model.selection.selected());
     match result {
         Ok((mime, bytes)) => {
+            let decodable = mime.starts_with("image/") && !bytes.is_empty();
             if let Some(open) = model.cache_mut().open_thread_existing_mut(thread) {
-                open.media_slots
-                    .entry(id.clone())
-                    .or_default()
-                    .set_ready(());
+                let slot = open.media_slots.entry(id.clone()).or_default();
+                if decodable {
+                    slot.set_ready(());
+                } else {
+                    slot.set_error("Attachment has no image preview");
+                }
             }
-            if mime.starts_with("image/") && !bytes.is_empty() {
+            if decodable {
                 effects.push(Effect::DecodeThreadAttachmentImage {
                     environment: env,
                     thread,

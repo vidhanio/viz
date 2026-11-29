@@ -124,9 +124,7 @@ fn move_items(
                 .icon(&ui::GIT_BRANCH_PLUS)
                 .disabled(busy)
                 .on_select_tx(|s: &mut Desktop, tx| {
-                    s.widgets.git_query = rune::TextEdit::new("");
                     super::dispatch(s, crate::update::GitMsg::NewWorktree, tx);
-                    tx.focus_when_shown("git-branch-search", false);
                 }),
         );
     if let Some(checkouts) = s.model.checkouts(&project.path) {

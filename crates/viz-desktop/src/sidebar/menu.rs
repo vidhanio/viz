@@ -146,17 +146,21 @@ pub(super) fn thread_context_menu(
             .icon(&ui::CIRCLE_CHECK)
             .disabled(shelf == Shelf::Working)
         }),
-        MenuEntry::item(submenu(
-            "Snooze",
-            &ui::CLOCK,
-            ContextSubmenu::Snooze,
-            snooze_entries(id, shelf == Shelf::Snoozed, now),
-            open,
-        )),
+        MenuEntry::item(
+            submenu(
+                "Snooze",
+                &ui::CLOCK,
+                ContextSubmenu::Snooze,
+                snooze_entries(id, shelf == Shelf::Snoozed, now),
+                open,
+            )
+            .disabled(crate::model::sidebar::awaits_answer(thread)),
+        ),
         MenuEntry::Separator,
         MenuEntry::item(
             MenuItem::new("Rename thread")
                 .icon(&ui::PENCIL)
+                .disabled(shelf == Shelf::Archived)
                 .on_select_tx(move |s: &mut Desktop, tx| {
                     if !s.widgets.sidebar_pane.is_open() {
                         s.dispatch(Msg::Sidebar(SidebarMsg::TogglePane), tx);
@@ -246,14 +250,18 @@ pub(super) fn thread_context_menu(
                 .danger(true),
         ),
     ]);
-    if thread.worktree.is_some() {
-        entries.push(MenuEntry::item(
-            action("Delete with worktree", move || {
-                SidebarMsg::OpenEdit(SidebarEdit::DeleteWithWorktree(id))
-            })
-            .icon(&ui::TRASH)
-            .danger(true),
-        ));
+    if let Some(worktree) = &thread.worktree {
+        let shared = shares_worktree(m, id, &worktree.path);
+        let mut item = action("Delete with worktree", move || {
+            SidebarMsg::OpenEdit(SidebarEdit::DeleteWithWorktree(id))
+        })
+        .icon(&ui::TRASH)
+        .danger(true)
+        .disabled(shared);
+        if shared {
+            item = item.description("Another thread uses this worktree");
+        }
+        entries.push(MenuEntry::item(item));
     }
 
     let close = |s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseRowMenu));
@@ -275,6 +283,23 @@ pub(super) fn thread_context_menu(
     layer.push(anchor.absolute(x, y).size(0.0, 0.0));
 }
 
+/// Whether a thread other than `thread` runs in the worktree at `path`.
+///
+/// Paths compare as [`std::path::Path`]s, so `/w/a/` and `/w//a` match `/w/a`.
+/// Offering "Delete with worktree" there led through the confirmation dialog
+/// to a server rejection (the worktree is still in use) instead of saying so
+/// up front.
+fn shares_worktree(m: &crate::model::Model, thread: ThreadId, path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    m.cache().threads().any(|other| {
+        other.id != thread
+            && other
+                .worktree
+                .as_ref()
+                .is_some_and(|worktree| std::path::Path::new(&worktree.path) == path)
+    })
+}
+
 /// Leaves room for a submenu on narrow windows even when the root is centered.
 fn root_menu_width(viewport_width: f32) -> f32 {
     CONTEXT_MENU_WIDTH.min((viewport_width - S16).max(0.0) * 0.6)
@@ -287,7 +312,7 @@ fn snooze_entries(thread: ThreadId, snoozed: bool, now: i64) -> Vec<MenuEntry> {
             MenuEntry::item(action(preset.label(), move || SidebarMsg::SnoozePreset {
                 thread,
                 preset,
-                now,
+                now: crate::model::time::now_ms(),
             }))
         })
         .collect();

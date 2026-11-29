@@ -27,6 +27,13 @@ use crate::{
 /// Delay between reconnect attempts while disconnected.
 const RETRY: Duration = Duration::from_secs(3);
 const MAX_RETRY: Duration = Duration::from_secs(60);
+/// How often [`Session::drive`] checks the content WebSocket.
+///
+/// The content plane is a second socket: when it alone dropped, the control
+/// socket kept the session alive while every hydration, file, and attachment
+/// read failed against the dead handle until something else reconnected.
+/// [`ContentClient`] exposes only `is_closed`, so the loop samples it.
+const CONTENT_CHECK: Duration = Duration::from_secs(2);
 use viz_client::protocol::rpc::ErrorCode;
 
 /// Starts the background Tokio thread owning the server WebSocket session.
@@ -343,6 +350,8 @@ impl Session<'_> {
         )> = std::collections::VecDeque::new();
         let mut configuring = false;
         let mut drafts = DraftOutbox::default();
+        let mut content_check = tokio::time::interval(CONTENT_CHECK);
+        content_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if !configuring && let Some((ticket, thread, option, value)) = configs.pop_front() {
                 configuring = true;
@@ -365,6 +374,12 @@ impl Session<'_> {
                 notification = notifications.recv() => match notification {
                     Some(notification) => self.on_notification(notification).await,
                     None => Err(Error::Closed),
+                },
+                _ = content_check.tick() => if self.content.is_closed() {
+                    tracing::warn!("content connection closed; reconnecting session");
+                    Err(Error::Closed)
+                } else {
+                    Ok(())
                 },
                 done = self.jobs.join_next(), if !self.jobs.is_empty() => match done {
                     Some(Ok(

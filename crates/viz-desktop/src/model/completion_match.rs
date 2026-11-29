@@ -1,5 +1,5 @@
 //! Pure `nucleo-matcher` ranking and filtering for the composer's `/`, `@`,
-//! `^`, `&`, `$`, and `#` completion drawers.
+//! `^`, `&`, and `$` completion drawers.
 
 use viz_client::protocol::{
     CommandSource, ConfigOption, FileSearchMatch, OptionKind, OptionValue, TaskStatus, ThreadStatus,

@@ -23,6 +23,8 @@ pub struct DraftOutline {
     dark: bool,
     decorations: Decorations,
     fences: Vec<Fence>,
+    /// Inline code spans (backticks included) in source order.
+    code_spans: Vec<Range<usize>>,
     continuations: std::collections::BTreeMap<usize, LineContinuation>,
 }
 
@@ -107,6 +109,7 @@ impl DraftOutline {
                         offset += line.len() + 1;
                     }
                 }
+                Event::Code(_) => out.code_spans.push(range.clone()),
                 Event::Start(Tag::Item) => {
                     let (start, end) = line_bounds(text, range.start);
                     if let Some(cont) = continuation_for_line(&text[start..end]) {
@@ -142,6 +145,37 @@ impl DraftOutline {
 
     pub fn in_fence(&self, caret: usize) -> bool {
         self.fence_at(caret).is_some()
+    }
+
+    /// Whether `caret` sits inside code: a fenced block, a closed inline code
+    /// span, or after an unmatched backtick earlier on its line.
+    ///
+    /// `CommonMark` treats an unmatched backtick as literal text, but while the
+    /// closing backtick is still untyped the user is writing code; completion
+    /// there would turn `` `@types/node` `` or `` `$HOME` `` into a pill.
+    pub fn in_code(&self, text: &str, caret: usize) -> bool {
+        if self.in_fence(caret) {
+            return true;
+        }
+        let covering = self.code_spans.partition_point(|span| span.end <= caret);
+        if self
+            .code_spans
+            .get(covering)
+            .is_some_and(|span| span.start < caret)
+        {
+            return true;
+        }
+        let Some(before) = text.get(..caret) else {
+            return false;
+        };
+        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        before[line_start..]
+            .match_indices('`')
+            .map(|(offset, _)| line_start + offset)
+            .any(|tick| {
+                !before[..tick].ends_with('\\')
+                    && !self.code_spans.iter().any(|span| span.contains(&tick))
+            })
     }
 
     fn fence_at(&self, caret: usize) -> Option<&Fence> {

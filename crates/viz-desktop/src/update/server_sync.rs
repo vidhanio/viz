@@ -2,8 +2,8 @@
 //! send recovery, attachment ingestion, and optimistic rollback.
 
 use viz_client::protocol::{
-    Entry, EntryAnchor, EntryData, EntryId, EntryPage, Project, Task, ThreadId, ThreadState,
-    ThreadStatus, ThreadSummary, WorkspaceChange,
+    Entry, EntryAnchor, EntryId, EntryPage, Project, Task, ThreadId, ThreadState, ThreadStatus,
+    ThreadSummary, WorkspaceChange,
 };
 
 use super::selection::{clear_selection, focus_draft, request_watch, select_thread, show_thread};
@@ -11,6 +11,7 @@ use crate::{
     effects::{EditSync, Effect, LoadedAttachments, ServerEffect},
     model::{
         AttachmentTarget, DraftData, Model, PaneSwitch, Transcript,
+        requests::pending_ids,
         submission::{PendingSubmission, SubmissionKey, SubmissionOutcome, SubmissionTarget},
         thread_title,
     },
@@ -193,9 +194,20 @@ pub(super) fn apply_thread_state(
 ) {
     let live = state.live.take();
     let active = model.selection.selected() == Some(thread);
+    let gone: Vec<_> = model
+        .cache()
+        .open_thread(thread)
+        .and_then(|open| open.state.as_ref())
+        .map(|prior| {
+            pending_ids(&prior.requests)
+                .filter(|id| !pending_ids(&state.requests).any(|current| current == *id))
+                .collect()
+        })
+        .unwrap_or_default();
     if active {
-        model.requests.prune_to_active(&state.requests);
+        rescue_unsent_answers(model, &gone, effects);
     }
+    model.requests.forget(&gone);
     let open = model.cache_mut().open_thread_mut(thread);
     let deck_changed = active
         && open
@@ -207,6 +219,41 @@ pub(super) fn apply_thread_state(
     if deck_changed {
         effects.push(Effect::Animate);
     }
+}
+
+/// Moves text typed into question forms that closed without an answer
+/// (`gone`, cancelled by the harness or the run) into the empty composer.
+///
+/// The form and its text vanished with the request, losing a long answer
+/// the user had not sent yet. A composer that already holds a draft is left
+/// alone rather than overwritten.
+fn rescue_unsent_answers(
+    model: &mut Model,
+    gone: &[viz_client::protocol::HarnessRequestId],
+    effects: &mut Vec<Effect>,
+) {
+    if !model.composer.draft.is_empty() || model.composer.editing_queued.is_some() {
+        return;
+    }
+    let text = gone
+        .iter()
+        .filter_map(|id| model.requests.unsent_text(*id))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if text.is_empty() {
+        return;
+    }
+    model.composer.draft.text.clone_from(&text);
+    model.composer.draft_dirty = true;
+    effects.push(Effect::SyncEdit(EditSync::ReplaceDraftWithPills {
+        text,
+        pills: Vec::new(),
+    }));
+    effects.push(Effect::Toast {
+        title: "Question closed".into(),
+        detail: Some("Your unsent answer was moved to the composer.".into()),
+        tone: crate::ui::Tone::Neutral,
+    });
 }
 
 pub(super) fn apply_thread_view(
@@ -232,17 +279,23 @@ pub(super) fn apply_thread_view(
         open.media_slots.clear();
         model.connection.live.pending_media.clear();
         model.connection.live.queued_media.clear();
+        if model.selection.selected() == Some(thread) {
+            super::composer_actions::end_history_recall(model);
+        }
     } else {
         open.transcript.append(entries.iter());
-    }
-    if !entries.is_empty() {
-        queue_entry_image_attachments(model, thread, entries, effects);
     }
     if model.selection.selected() == Some(thread) {
         super::palette::continue_message_jump(model, effects);
     }
 }
 
+/// Splices a requested history page into the open thread.
+///
+/// An older page whose cursor equals the anchor it was requested for made no
+/// progress; keeping that cursor would leave the top rows visible and re-fire
+/// `LoadEarlier` for the same anchor on every scroll frame, so it is treated
+/// as the start of history instead.
 pub(super) fn apply_history_loaded(
     model: &mut Model,
     thread: ThreadId,
@@ -266,12 +319,15 @@ pub(super) fn apply_history_loaded(
         return;
     };
     match request.0 {
-        EntryAnchor::Before { .. } => {
+        EntryAnchor::Before { entry } => {
             let transcript = open
                 .history
                 .as_mut()
                 .map_or(&mut open.transcript, |window| &mut window.transcript);
             transcript.prepend(&page);
+            if page.before == Some(entry) {
+                transcript.before = None;
+            }
             if let Some(window) = &open.history
                 && window.at_bottom == Some(true)
                 && let Some(entry) = window.after
@@ -294,6 +350,7 @@ pub(super) fn apply_history_loaded(
                 });
                 model.timeline.far_from_bottom = false;
                 model.timeline.bump_fold_rev();
+                super::composer_actions::end_history_recall(model);
                 super::palette::reveal_message(model, thread, target, effects);
             } else {
                 effects.push(Effect::Toast {
@@ -310,13 +367,13 @@ pub(super) fn apply_history_loaded(
                 if window.after.is_none() {
                     open.history = None;
                     model.timeline.bump_fold_rev();
+                    super::composer_actions::end_history_recall(model);
                     effects.push(Effect::ScrollToBottom(model.timeline_page_key()));
                 }
             }
         }
-        EntryAnchor::Latest => return,
+        EntryAnchor::Latest => {}
     }
-    queue_entry_image_attachments(model, thread, &page.entries, effects);
 }
 
 pub(super) fn apply_select_failed(
@@ -625,42 +682,4 @@ fn prepend_draft(draft: &mut DraftData, mut recovery: DraftData) {
         recovery.attachments.append(&mut draft.attachments);
     }
     *draft = recovery;
-}
-
-pub(super) fn queue_entry_image_attachments(
-    model: &mut Model,
-    thread: ThreadId,
-    entries: &[Entry],
-    effects: &mut Vec<Effect>,
-) {
-    if !model.connected() || model.selection.selected() != Some(thread) {
-        return;
-    }
-    let mut ids = Vec::new();
-    for entry in entries {
-        if let EntryData::Prompt { prompt, .. } = &entry.data {
-            for att in prompt.attachments() {
-                if att.mime.starts_with("image/") {
-                    ids.push(att.id);
-                }
-            }
-        }
-    }
-    for id in ids {
-        let ticket = model.ticket();
-        let should_fetch = model
-            .cache_mut()
-            .open_thread_mut(thread)
-            .media_slots
-            .entry(id.clone())
-            .or_default()
-            .begin(ticket);
-        if should_fetch && model.connection.live.request_media(thread, id.clone()) {
-            effects.push(Effect::Server(ServerEffect::ReadAttachment {
-                thread,
-                id,
-                preview_request: crate::model::timeline::AttachmentRead::Inline(ticket),
-            }));
-        }
-    }
 }

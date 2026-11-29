@@ -109,6 +109,23 @@ pub fn disclosure(row: El, open: bool, t: &Theme) -> El {
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
 }
 
+/// Button state for a two-state toggle that opens nothing (a chosen answer,
+/// an active edit): the pressed fill while `on`, unless `disabled`.
+///
+/// Pair it with `.checked(on)` on the built element so assistive technology
+/// reads `aria-pressed`. `expanded` is for menu and popover triggers; on a
+/// toggle it announced a collapsed popup that does not exist.
+#[must_use]
+pub const fn toggle_state(on: bool, disabled: bool) -> rune_kit::State {
+    if disabled {
+        rune_kit::State::Disabled
+    } else if on {
+        rune_kit::State::Pressed
+    } else {
+        rune_kit::State::Rest
+    }
+}
+
 /// The right-pointing chevron of a [`disclosure`] that turns down when open.
 pub fn disclosure_chevron(open: bool, size: f32, t: &Theme) -> El {
     crate::motion::chevron(&CHEVRON, size, open, std::f32::consts::FRAC_PI_2)

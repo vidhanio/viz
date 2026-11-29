@@ -241,14 +241,16 @@ fn environment_items<'a>(s: &'a Desktop, t: &'a Theme) -> impl Iterator<Item = M
     m.connection.environments.iter().map(move |env| {
         let id = env.id.clone();
         let selected = m.connection.environment.as_deref() == Some(env.id.as_str());
+        let offline = env.status == EnvironmentStatus::Unreachable;
         let (status_label, dot_color) = match env.status {
             EnvironmentStatus::Local => ("Local", t.success),
             EnvironmentStatus::Reachable => ("Reachable", t.success),
-            EnvironmentStatus::Unreachable => ("Unreachable", t.faint),
+            EnvironmentStatus::Unreachable => ("Offline", t.faint),
         };
         let mut item = MenuItem::new(&env.id)
             .lead(ui::dot(dot_color))
             .checked(selected)
+            .disabled(offline)
             .on_select_tx(move |s: &mut Desktop, tx| {
                 s.dispatch(
                     Msg::Selection(SelectionMsg::OpenInEnvironment {
@@ -260,8 +262,11 @@ fn environment_items<'a>(s: &'a Desktop, t: &'a Theme) -> impl Iterator<Item = M
             });
         if let Some(url) = &env.url {
             item = item.description(url);
-        } else {
+        } else if !offline {
             item = item.description(status_label);
+        }
+        if offline {
+            item = item.badge(status_label);
         }
         item
     })

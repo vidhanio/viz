@@ -22,13 +22,27 @@ mod toasts;
 
 pub use toasts::ToastContent;
 
+/// Most decoded inline images [`OpenThreadMedia`] holds for the open thread.
+///
+/// Every image prompt in a long thread used to be fetched and decoded up
+/// front and kept until the thread closed; a screenshot-heavy thread held
+/// hundreds of textures. The timeline requests images for visible rows only,
+/// so this bounds the handles to what scrolling near the viewport needs.
+const MAX_DECODED_IMAGES: usize = 32;
+
 /// GPU-decoded inline image handles strictly scoped to the currently open
 /// `(environment, thread)` so switching threads immediately releases textures.
+///
+/// Holds at most [`MAX_DECODED_IMAGES`], evicting the image least recently
+/// seen in the viewport; an evicted image that scrolls back into view is
+/// fetched again.
 #[derive(Default)]
 pub struct OpenThreadMedia {
     env: String,
     thread: Option<viz_client::protocol::ThreadId>,
     images: HashMap<String, Image>,
+    /// Decoded attachment ids, least recently visible first.
+    recency: std::collections::VecDeque<String>,
 }
 
 impl OpenThreadMedia {
@@ -39,6 +53,32 @@ impl OpenThreadMedia {
             self.env.push_str(env);
             self.thread = thread;
             self.images.clear();
+            self.recency.clear();
+        }
+    }
+
+    /// Marks decoded image `id` as just seen in the viewport, returning
+    /// whether it is decoded.
+    pub fn touch(&mut self, id: &str) -> bool {
+        let Some(index) = self.recency.iter().position(|seen| seen == id) else {
+            return false;
+        };
+        if let Some(seen) = self.recency.remove(index) {
+            self.recency.push_back(seen);
+        }
+        true
+    }
+
+    fn insert(&mut self, id: String, image: Image) {
+        if self.images.insert(id.clone(), image).is_none() {
+            self.recency.push_back(id);
+        } else {
+            self.touch(&id);
+        }
+        while self.recency.len() > MAX_DECODED_IMAGES {
+            if let Some(evicted) = self.recency.pop_front() {
+                self.images.remove(&evicted);
+            }
         }
     }
 
@@ -96,9 +136,10 @@ pub struct ShellWidgets {
     /// decorations for the active theme only.
     pub last_dark: std::cell::Cell<bool>,
     pub draft_outline: DraftOutline,
-    /// Deferred `ScrollToBottom` target queued by a `Tx`-less callback (such as
-    /// `detached_bottom`), flushed on the next `Tx`-bearing dispatch or poll.
-    pub pending_scroll_bottom: Option<String>,
+    /// Effects requiring Rune [`Tx`] deferred when dispatched from a `Tx`-less
+    /// callback (such as `detached_bottom` or `visible_rows`), flushed on the
+    /// next `Tx`-bearing dispatch or poll.
+    pub pending_tx_effects: Vec<effects::Effect>,
 }
 
 impl std::fmt::Debug for ShellWidgets {
@@ -139,7 +180,7 @@ impl Default for ShellWidgets {
             sidebar_outline: crate::model::SidebarOutline::default(),
             last_dark: std::cell::Cell::new(false),
             draft_outline: DraftOutline::default(),
-            pending_scroll_bottom: None,
+            pending_tx_effects: Vec::new(),
         }
     }
 }
@@ -204,8 +245,11 @@ impl Desktop {
         let before_selected = self.model.selection.selected();
         let before_has_draft = self.model.selection.new_thread().is_some();
         let before_filter = self.model.sidebar.project_filter.clone();
-        let skip_sidebar =
-            is_hot_non_sidebar_msg(&msg, self.widgets.sidebar_outline.next_snooze_wake);
+        let skip_sidebar = is_hot_non_sidebar_msg(
+            &msg,
+            self.widgets.sidebar_outline.next_snooze_wake,
+            before_has_draft,
+        );
         let effects = self.reduce(msg);
         self.apply_effects(effects, tx.as_deref_mut());
         if !self.model.panels.details_open || self.model.selection.selected() != before_selected {
@@ -228,9 +272,7 @@ impl Desktop {
             self.sync_sidebar_outline();
         }
         if let Some(tx) = tx {
-            if let Some(key) = self.widgets.pending_scroll_bottom.take() {
-                tx.scroll_to_bottom(key);
-            }
+            self.flush_pending_tx_effects(tx);
             let title = self.model.window_title();
             if self.last_window_title != Some(title) {
                 self.last_window_title = Some(title);
@@ -249,11 +291,13 @@ impl Desktop {
 
     /// Pure cursor snapshot of the main composer [`TextEdit`].
     #[must_use]
-    pub const fn draft_cursor(&self) -> DraftCursor {
+    pub fn draft_cursor(&self) -> DraftCursor {
+        let draft = &self.widgets.draft;
         DraftCursor {
-            focused: self.widgets.draft.focused,
-            anchor: self.widgets.draft.anchor,
-            focus: self.widgets.draft.focus,
+            focused: draft.focused,
+            anchor: draft.anchor,
+            focus: draft.focus,
+            in_code: self.widgets.draft_outline.in_code(&draft.text, draft.focus),
         }
     }
 
@@ -375,7 +419,7 @@ impl Desktop {
             return;
         };
         let image = cache.load_mime(bytes, media_type, 1024.0, 2.0);
-        self.widgets.open_thread_media.images.insert(id, image);
+        self.widgets.open_thread_media.insert(id, image);
     }
 
     pub(crate) fn save_prefs(&self, prefs: crate::model::Prefs) {
@@ -450,12 +494,13 @@ impl Desktop {
 /// transition derives the sidebar outline unconditionally, with a post-reduce
 /// guard in [`Desktop::dispatch_inner`] catching selection, draft, or filter
 /// changes even if a hot path ever mutates them.
-fn is_hot_non_sidebar_msg(msg: &Msg, next_snooze_wake: Option<i64>) -> bool {
+fn is_hot_non_sidebar_msg(msg: &Msg, next_snooze_wake: Option<i64>, has_draft: bool) -> bool {
     use crate::update::{ComposerMsg, ServerMsg, SidebarMsg, TimelineMsg};
     match msg {
         Msg::Timeline(TimelineMsg::TickToolClock(now)) => {
             next_snooze_wake.is_none_or(|wake| *now < wake)
         }
+        Msg::Composer(ComposerMsg::DraftChanged) => !has_draft,
         Msg::Timeline(TimelineMsg::SetFarFromBottom(_))
         | Msg::Sidebar(SidebarMsg::HoverRow(_) | SidebarMsg::HoverCard(_))
         | Msg::Composer(
@@ -463,8 +508,13 @@ fn is_hot_non_sidebar_msg(msg: &Msg, next_snooze_wake: Option<i64>) -> bool {
             | ComposerMsg::PollCompletion { .. }
             | ComposerMsg::CompletionHover(_),
         )
-        | Msg::Server(ServerMsg::ThreadLive { .. }) => true,
-        Msg::Session { msg: inner, .. } => matches!(inner.as_ref(), ServerMsg::ThreadLive { .. }),
+        | Msg::Server(ServerMsg::ThreadLive { .. } | ServerMsg::ThreadView { reset: false, .. }) => {
+            true
+        }
+        Msg::Session { msg: inner, .. } => matches!(
+            inner.as_ref(),
+            ServerMsg::ThreadLive { .. } | ServerMsg::ThreadView { reset: false, .. }
+        ),
         _ => false,
     }
 }

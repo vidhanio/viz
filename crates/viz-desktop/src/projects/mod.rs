@@ -147,7 +147,7 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
                     .detail(match env.status {
                         EnvironmentStatus::Local => "Local",
                         EnvironmentStatus::Reachable => "Connected peer",
-                        EnvironmentStatus::Unreachable => "Unavailable",
+                        EnvironmentStatus::Unreachable => "Offline",
                     })
                     .disabled(env.status == EnvironmentStatus::Unreachable)
             })
@@ -176,22 +176,39 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
         _ => Vec::new(),
     };
     if !matches!(page.view, View::Folders(_)) {
-        let ranker = FuzzyRanker::new(&page.query, false);
-        let mut scored: Vec<_> = options
-            .into_iter()
-            .filter_map(|item| {
-                let score = ranker.best(
-                    [Some(item.title.as_str()), item.subtitle.as_deref()]
-                        .into_iter()
-                        .flatten(),
-                )?;
-                Some((score, item))
-            })
-            .collect();
-        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        options = scored.into_iter().map(|(_, item)| item).collect();
+        options = rank(options, &page.query);
     }
     options
+}
+
+/// Filters `options` by `query`, best match first within each section.
+///
+/// Sections keep the order they first appear in. Ranking across sections
+/// interleaved them, so a filtered Settings page drew the same section
+/// header several times, once per run of rows.
+fn rank(options: Vec<OptionRow>, query: &str) -> Vec<OptionRow> {
+    let ranker = FuzzyRanker::new(query, false);
+    let mut sections: Vec<Option<&'static str>> = Vec::new();
+    let mut scored: Vec<_> = options
+        .into_iter()
+        .filter_map(|item| {
+            let score = ranker.best(
+                [Some(item.title.as_str()), item.subtitle.as_deref()]
+                    .into_iter()
+                    .flatten(),
+            )?;
+            let section = sections
+                .iter()
+                .position(|known| *known == item.section)
+                .unwrap_or_else(|| {
+                    sections.push(item.section);
+                    sections.len() - 1
+                });
+            Some((section, score, item))
+        })
+        .collect();
+    scored.sort_by_key(|(section, score, _)| (*section, std::cmp::Reverse(*score)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
 fn folder_options(page: &ProjectPage) -> Vec<OptionRow> {
@@ -326,62 +343,160 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
     }
     match (&page.view, &page.data) {
         (View::Folders(destination), Some(ProjectReply::Folders(data))) => {
-            if let Destination::Clone { name, .. } = destination {
-                body = body.child(status(&format!("Clone into {}/{}", data.path.trim_end_matches('/'), name), t));
-            }
-            let mut location = row().gap(S8).center_y().child(text(&data.path).font(t.mono_small).color(t.muted).truncate().grow(1.0).min_w(0.0));
-            for tag in folder_badges(data.git, data.project) { location = location.child(rune_kit::Badge::new(tag).build(&t.k)); }
-            body = body.child(location);
-            let mut tools = row().gap(S4);
-            for (label, path) in [("Home", &data.home), ("Up", &data.parent)] {
-                if let Some(path) = path { tools = tools.child(button(label, ButtonVariant::Outline, Action::Browse(path.clone()), page.pending(), t)); }
-            }
-            tools = tools.child(button(if page.show_hidden { "Hide hidden" } else { "Show hidden" }, ButtonVariant::Outline, Action::Hidden, page.pending(), t));
-            if data.issue.is_none() {
-                tools = tools.child(button("New folder", ButtonVariant::Outline, push(View::NewFolder), page.pending(), t));
-                if !data.git && *destination == Destination::Add {
-                    tools = tools.child(button("Initialize Git", ButtonVariant::Outline, Action::Init, page.pending(), t));
-                }
-            }
-            body = body.child(tools);
-            if let Some(issue) = data.issue { body = body.child(status(issue_label(issue), t)); }
-            else if count == 0 { body = body.child(status("No matching directories", t)); }
+            body = folders_context(body, destination, data, page, count, t);
         }
         (View::Cloning, Some(ProjectReply::Clone(clone))) => {
-            match &clone.state {
-                CloneState::Running { phase, percent } => {
-                    let phase = match phase {
-                        viz_client::protocol::ClonePhase::Preparing => "Preparing",
-                        viz_client::protocol::ClonePhase::Counting => "Counting objects",
-                        viz_client::protocol::ClonePhase::Compressing => "Compressing objects",
-                        viz_client::protocol::ClonePhase::Receiving => "Receiving objects",
-                        viz_client::protocol::ClonePhase::Resolving => "Resolving deltas",
-                        viz_client::protocol::ClonePhase::CheckingOut => "Checking out files",
-                    };
-                    let clamped = percent.map(|pct| pct.min(100));
-                    body = body.child(status(&clamped.map_or_else(|| phase.into(), |pct| format!("{phase} · {pct}%")), t));
-                    if let Some(pct) = clamped {
-                        body = body.child(row().h(S4).w_full().radius(S4).fill(t.selected_subtle)
-                            .child(row().h(S4).w_frac((f32::from(pct) / 100.0).clamp(0.0, 1.0)).radius(S4).fill(t.accent)));
-                    }
-                    body = body.child(button("Cancel clone", ButtonVariant::Outline, Action::CancelClone, false, t));
-                }
-                CloneState::Completed { project } => body = body.child(status(&format!("Cloned {project}"), t)),
-                CloneState::Failed { message } => body = body.child(status(message, t)),
-                CloneState::Cancelled => body = body.child(status("Clone cancelled", t)),
-            }
+            body = cloning_context(body, &clone.state, t);
         }
         (View::Settings(project) | View::Icon(project), _) => {
             if let Some(project) = s.model.cache().project(project) {
                 body = body.child(settings::preview(project, t));
             }
         }
-        (View::NewProject(parent), _) => body = body.child(status(&format!("Create in {parent}"), t)),
-        (View::Remove(project), _) => body = body.child(status(&format!("Remove {project} from viz? The folder remains on disk."), t)),
-        (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if !result.supported => body = body.child(status("This harness cannot list saved sessions.", t)),
-        (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if result.sessions.is_empty() => body = body.child(status("No saved sessions", t)),
-        (View::Edit { field: crate::model::projects::Field::Options, .. }, _) => body = body.child(status("Use a JSON object with option IDs and string or boolean values. Clear the field to use harness defaults.", t)),
+        (View::NewProject(parent), _) => {
+            body = body.child(status(&format!("Create in {parent}"), t));
+        }
+        (View::Remove(project), _) => {
+            body = body.child(status(
+                &format!("Remove {project} from viz? The folder remains on disk."),
+                t,
+            ));
+        }
+        (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if !result.supported => {
+            body = body.child(status("This harness cannot list saved sessions.", t));
+        }
+        (View::Sessions { .. }, Some(ProjectReply::Sessions(result)))
+            if result.sessions.is_empty() =>
+        {
+            body = body.child(status("No saved sessions", t));
+        }
+        (
+            View::Edit {
+                field: crate::model::projects::Field::Options,
+                ..
+            },
+            _,
+        ) => {
+            body = body.child(status(
+                concat!(
+                    "Use a JSON object with option IDs and string or boolean values. ",
+                    "Clear the field to use harness defaults."
+                ),
+                t,
+            ));
+        }
         _ => {}
+    }
+    body
+}
+
+fn folders_context(
+    mut body: El,
+    destination: &Destination,
+    data: &viz_client::protocol::FolderEntries,
+    page: &ProjectPage,
+    count: usize,
+    t: &Theme,
+) -> El {
+    if let Destination::Clone { name, .. } = destination {
+        body = body.child(status(
+            &format!("Clone into {}/{}", data.path.trim_end_matches('/'), name),
+            t,
+        ));
+    }
+    let mut location = row().gap(S8).center_y().child(
+        text(&data.path)
+            .font(t.mono_small)
+            .color(t.muted)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    for tag in folder_badges(data.git, data.project) {
+        location = location.child(rune_kit::Badge::new(tag).build(&t.k));
+    }
+    body = body.child(location);
+    let mut tools = row().gap(S4);
+    for (label, path) in [("Home", &data.home), ("Up", &data.parent)] {
+        if let Some(path) = path {
+            tools = tools.child(button(
+                label,
+                ButtonVariant::Outline,
+                Action::Browse(path.clone()),
+                page.pending(),
+                t,
+            ));
+        }
+    }
+    tools = tools.child(button(
+        if page.show_hidden {
+            "Hide hidden"
+        } else {
+            "Show hidden"
+        },
+        ButtonVariant::Outline,
+        Action::Hidden,
+        page.pending(),
+        t,
+    ));
+    if data.issue.is_none() {
+        tools = tools.child(button(
+            "New folder",
+            ButtonVariant::Outline,
+            push(View::NewFolder),
+            page.pending(),
+            t,
+        ));
+        if !data.git && *destination == Destination::Add {
+            tools = tools.child(button(
+                "Initialize Git",
+                ButtonVariant::Outline,
+                Action::Init,
+                page.pending(),
+                t,
+            ));
+        }
+    }
+    body = body.child(tools);
+    if let Some(issue) = data.issue {
+        body = body.child(status(issue_label(issue), t));
+    } else if count == 0 {
+        body = body.child(status("No matching directories", t));
+    }
+    body
+}
+
+fn cloning_context(mut body: El, state: &CloneState, t: &Theme) -> El {
+    match state {
+        CloneState::Running { phase, percent } => {
+            let phase = match phase {
+                viz_client::protocol::ClonePhase::Preparing => "Preparing",
+                viz_client::protocol::ClonePhase::Counting => "Counting objects",
+                viz_client::protocol::ClonePhase::Compressing => "Compressing objects",
+                viz_client::protocol::ClonePhase::Receiving => "Receiving objects",
+                viz_client::protocol::ClonePhase::Resolving => "Resolving deltas",
+                viz_client::protocol::ClonePhase::CheckingOut => "Checking out files",
+            };
+            let fraction = percent.map(|pct| f32::from(pct.min(100)) / 100.0);
+            body = body.child(
+                rune_kit::Progress::new(fraction)
+                    .label(phase)
+                    .show_value()
+                    .build(&t.overlay),
+            );
+            body = body.child(button(
+                "Cancel clone",
+                ButtonVariant::Outline,
+                Action::CancelClone,
+                false,
+                t,
+            ));
+        }
+        CloneState::Completed { project } => {
+            body = body.child(status(&format!("Cloned {project}"), t));
+        }
+        CloneState::Failed { message } => body = body.child(status(message, t)),
+        CloneState::Cancelled => body = body.child(status("Clone cancelled", t)),
     }
     body
 }

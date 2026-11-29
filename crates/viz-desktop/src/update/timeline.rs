@@ -11,7 +11,8 @@ use super::selection::{focus_draft, open_in_environment, open_thread, select_thr
 use crate::{
     effects::{EditSync, Effect, ServerEffect},
     model::{
-        EntryAction, FilePreview, FilePreviewBody, Model, PreviewFile, PreviewLines, TimelineItem,
+        AsyncSlot, EntryAction, FilePreview, FilePreviewBody, Model, PreviewFile, PreviewLines,
+        TimelineItem,
     },
 };
 
@@ -53,6 +54,9 @@ pub enum TimelineMsg {
     LoadLater,
     /// Hydrate trimmed stored entries over the content plane.
     HydrateEntries(Vec<(String, EntryId)>),
+    /// Fetch inline image attachments of visible prompts that have no
+    /// decoded image (never fetched, or evicted from the bounded cache).
+    LoadImages(Vec<String>),
     /// Copy the original prompt, hydrating it first when needed.
     CopyPrompt { key: String, entry: EntryId },
     /// View a full entry in the modal viewer.
@@ -196,6 +200,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                 open.history = None;
                 open.history_request = None;
                 model.timeline.bump_fold_rev();
+                super::composer_actions::end_history_recall(model);
             }
             model.timeline.far_from_bottom = false;
             model.timeline.unseen_activity = false;
@@ -228,6 +233,7 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
                 request_entry(model, key, entry, &mut effects);
             }
         }
+        TimelineMsg::LoadImages(ids) => request_images(model, ids, &mut effects),
         TimelineMsg::CopyPrompt { key, entry } => {
             if let Some(thread) = model.selection.selected().filter(|_| model.connected()) {
                 model
@@ -651,6 +657,39 @@ pub(super) fn apply_entry_loaded(
 fn copy_feedback(model: &mut Model, key: String, text: String, effects: &mut Vec<Effect>) {
     model.timeline.copied_key = Some(key);
     effects.push(Effect::CopyText(text));
+}
+
+/// Starts inline preview reads for visible image attachments `ids`.
+///
+/// A slot that already loaded but whose decoded image was evicted reloads.
+/// A failed slot stays failed: visible rows report on every scroll frame, so
+/// retrying errors here would hammer the content plane.
+fn request_images(model: &mut Model, ids: Vec<String>, effects: &mut Vec<Effect>) {
+    let Some(thread) = model.selection.selected().filter(|_| model.connected()) else {
+        return;
+    };
+    for id in ids {
+        let ticket = model.ticket();
+        let slot = model
+            .cache_mut()
+            .open_thread_mut(thread)
+            .media_slots
+            .entry(id.clone())
+            .or_default();
+        match slot {
+            AsyncSlot::Loading(_) | AsyncSlot::Error(_) => continue,
+            AsyncSlot::Ready(()) => *slot = AsyncSlot::Idle,
+            AsyncSlot::Idle => {}
+        }
+        let started = slot.begin(ticket);
+        if started && model.connection.live.request_media(thread, id.clone()) {
+            effects.push(Effect::Server(ServerEffect::ReadAttachment {
+                thread,
+                id,
+                preview_request: crate::model::timeline::AttachmentRead::Inline(ticket),
+            }));
+        }
+    }
 }
 
 fn request_entry(model: &mut Model, key: String, entry: EntryId, effects: &mut Vec<Effect>) {

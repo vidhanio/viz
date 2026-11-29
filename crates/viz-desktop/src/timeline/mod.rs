@@ -890,6 +890,7 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
     if paging {
         s.dispatch_local(Msg::Timeline(TimelineMsg::LoadEarlier));
     }
+    let images = visible_images(s, range.clone());
     let mut seen = HashSet::new();
     let index = &s.widgets.timeline_rows.index;
     let total = index.len();
@@ -925,12 +926,41 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
             .then(|| (item.key().to_owned(), entry))
         })
         .collect();
+    if !images.is_empty() {
+        s.dispatch_local(Msg::Timeline(TimelineMsg::LoadImages(images)));
+    }
     if requests.is_empty() {
         paging
     } else {
         s.dispatch_local(Msg::Timeline(TimelineMsg::HydrateEntries(requests)));
         true
     }
+}
+
+/// Image attachment ids of visible prompts with no decoded image, marking
+/// decoded ones as recently seen so the bounded image cache keeps them.
+fn visible_images(s: &mut Desktop, range: std::ops::Range<usize>) -> Vec<String> {
+    let Some(thread) = s.model.selection.selected() else {
+        return Vec::new();
+    };
+    let index = &s.widgets.timeline_rows.index;
+    let clamped = range.start.min(index.len())..range.end.min(index.len());
+    let transcript = s.model.transcript();
+    let media = &mut s.widgets.open_thread_media;
+    media.sync(s.model.active_env_key(), Some(thread));
+    clamped
+        .filter_map(|row| match index.get(row)?.kind {
+            RowKind::Item(item, _) => match item_by_index(transcript, item)? {
+                TimelineItem::User(user) => Some(user),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flat_map(|user| user.prompt.attachments())
+        .filter(|attachment| attachment.mime.starts_with("image/"))
+        .map(|attachment| attachment.id)
+        .filter(|id| !media.touch(id))
+        .collect()
 }
 
 /// The scrolling timeline with a floating jump-to-latest pill and

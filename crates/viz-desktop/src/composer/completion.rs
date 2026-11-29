@@ -1,4 +1,4 @@
-//! Key adapter for the composer's `@`, `^`, `&`, `/`, `$`, and `#` completion
+//! Key adapter for the composer's `@`, `^`, `&`, `/`, and `$` completion
 //! panels.
 
 use rune::{Key, KeyEvent, Tx};

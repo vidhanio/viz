@@ -109,6 +109,12 @@ pub struct Theme {
     pub on_accent: Color,
     /// Steer mode, `$skill` chips, and extra-high effort accent (`base09`).
     pub steer: Color,
+    /// High-contrast ink over filled `steer` controls.
+    ///
+    /// The Steer button drew `on_accent` over the `steer` fill; on schemes
+    /// whose `base09` and `base0D` sit on opposite sides of mid-lightness
+    /// the glyph fell below legible contrast.
+    pub on_steer: Color,
     /// Remote environment badge accent (`base0C`).
     pub remote: Color,
     /// Informational banner, question drawer, and `@file` chip accent

@@ -6,9 +6,7 @@ use rune_kit::{Kit, RollingText};
 
 use super::{
     presence::fade,
-    tokens::{
-        FOLD_FEATHER, GLIDE, MORPH_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR, SETTLE, SNAP,
-    },
+    tokens::{FOLD_FEATHER, MORPH_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR, SETTLE, SNAP},
 };
 use crate::theme::{S6, Theme};
 
@@ -140,5 +138,5 @@ pub fn shared_pill(id: impl Into<String>, target: El) -> El {
 /// Shared-element surface flight that crops instead of stretching text as
 /// aspect changes.
 pub fn shared_surface(id: impl Into<String>, target: El) -> El {
-    target.matched(id).matched_crop().motion(GLIDE)
+    target.matched(id).matched_crop().motion(REFLOW)
 }

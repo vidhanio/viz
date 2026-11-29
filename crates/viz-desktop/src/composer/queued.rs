@@ -177,8 +177,7 @@ fn queued_actions(
         .help("Edit queued message")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
-        .expanded(editing)
-        .disabled(!connected)
+        .state(ui::toggle_state(editing, !connected))
         .on_press_tx(move |s: &mut Desktop, tx| {
             if editing {
                 s.dispatch(Msg::Composer(ComposerMsg::CancelEditQueued), tx);
@@ -187,6 +186,7 @@ fn queued_actions(
             }
         })
         .build(&t.k)
+        .checked(editing)
         .key("edit");
 
     let remove = rune_kit::IconButton::new(&ui::CLOSE)

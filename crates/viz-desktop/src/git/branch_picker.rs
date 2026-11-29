@@ -32,11 +32,7 @@ pub(super) fn mount(s: &Desktop, anchor: &str, t: &'static Theme, overlays: &mut
 fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
     let git = &s.model.git;
     let count = git.branch_choice_count();
-    let active = git
-        .branch_highlight
-        .as_ref()
-        .filter(|key| git.has_branch_choice_key(key))
-        .cloned();
+    let active = git.branch_target_key();
     let search = rune_kit::TextInput::new(&s.widgets.git_query)
         .placeholder("Search refs…")
         .leading_icon(&ui::SEARCH)
@@ -146,12 +142,16 @@ fn choice_msg(action: &BranchChoiceAction) -> GitMsg {
 }
 
 fn branch_row(s: &Desktop, choice: &BranchChoice, t: &Theme) -> El {
-    let disabled = choice.disabled
-        || (s.model.busy() && matches!(choice.action, BranchChoiceAction::Choose { .. }));
+    let git = &s.model.git;
+    let disabled = s.model.busy() && matches!(choice.action, BranchChoiceAction::Choose { .. });
+    let highlighted = git.branch_highlight.as_ref().map_or_else(
+        || git.branch_choice_key(0).as_ref() == Some(&choice.key),
+        |key| *key == choice.key,
+    );
     let mut row = ui::list_row(&choice.key, &choice.title)
         .density(ui::RowDensity::Compact)
         .detail(choice.tag)
-        .highlighted(s.model.git.branch_highlight.as_ref() == Some(&choice.key))
+        .highlighted(highlighted)
         .selected(choice.tag == "current")
         .disabled(disabled)
         .focus_ring_for(crate::update::GIT_BRANCH_SEARCH);
@@ -180,9 +180,13 @@ fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if count == 0 {
         return false;
     }
-    let active = git.branch_highlight.as_deref().and_then(|target| {
-        (0..count).position(|idx| git.branch_choice_key(idx).as_deref() == Some(target))
-    });
+    let active = git
+        .branch_highlight
+        .as_deref()
+        .and_then(|target| {
+            (0..count).position(|idx| git.branch_choice_key(idx).as_deref() == Some(target))
+        })
+        .or(Some(0));
     let pos = match key {
         NavKey::Down | NavKey::Up => {
             let Some(pos) = step_index(active, count, key == NavKey::Down) else {

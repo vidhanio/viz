@@ -180,6 +180,7 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
             .unwrap_or(bg)
     };
     let on_accent = on_fill(accent);
+    let on_steer = on_fill(steer);
     let (danger, warning, success, info, delegated) = (
         leg(b[0x8], 4.5),
         leg(b[0xA], 4.5),
@@ -378,6 +379,7 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         accent_text,
         on_accent,
         steer,
+        on_steer,
         remote: info,
         info,
         delegated,

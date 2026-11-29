@@ -18,6 +18,10 @@ pub enum RequestMsg {
     Back(HarnessRequestId, String),
     Choose(HarnessRequestId, FormValue, bool),
     Next(HarnessRequestId, String),
+    /// Text typed into the current step's free-text field, kept in the form
+    /// so it survives thread switches and can be rescued if the question
+    /// closes unanswered.
+    Typed(HarnessRequestId, String),
 }
 
 fn answer(model: &mut Model, id: HarnessRequestId, answer: RequestAnswer) -> Vec<Effect> {
@@ -68,6 +72,28 @@ fn step_back(model: &mut Model, id: HarnessRequestId, text: String) {
     form.error = None;
 }
 
+fn record_typed(model: &mut Model, id: HarnessRequestId, text: String) {
+    let Some(schema) = pending(model).find_map(|request| match &request.body {
+        RequestBody::Question { schema, .. } if request.id == id => Some(schema.clone()),
+        _ => None,
+    }) else {
+        return;
+    };
+    let steps = question_fields(&schema);
+    let form = model.requests.form_mut(id);
+    let Some(field) = steps
+        .get(form.step)
+        .filter(|field| field.options.is_empty())
+    else {
+        return;
+    };
+    if text.is_empty() {
+        form.raw_inputs.remove(field.name);
+    } else {
+        form.raw_inputs.insert(field.name.to_owned(), text);
+    }
+}
+
 pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
     let (id, text, choice, advance) = match msg {
         RequestMsg::Answer(id, value) => return answer(model, id, value),
@@ -94,6 +120,10 @@ pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
         }
         RequestMsg::Back(id, text) => {
             step_back(model, id, text);
+            return Vec::new();
+        }
+        RequestMsg::Typed(id, text) => {
+            record_typed(model, id, text);
             return Vec::new();
         }
         RequestMsg::Choose(id, value, advance) => (id, None, Some(value), advance),

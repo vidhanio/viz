@@ -4,6 +4,7 @@ use rune::{El, ScrollSpec, Tx, icon, row, text};
 use rune_kit::ButtonVariant;
 use viz_client::protocol::{PermissionKind, RequestAnswer, RequestBody, RunRequest};
 
+use super::Digits;
 use crate::{
     app::Desktop,
     model::{TimelineItem, requests::pending},
@@ -74,7 +75,7 @@ fn card(app: &Desktop, request: &RunRequest, t: &Theme) -> Option<El> {
                     .wrap()
                     .children(options.iter().enumerate().map(|(index, option)| {
                         let option_id = option.id.clone();
-                        super::choice_button(&option.label, index, disabled)
+                        super::choice_button(&option.label, index, disabled, Digits::Alt)
                             .variant(if matches!(option.kind, PermissionKind::AllowOnce) {
                                 ButtonVariant::Submit
                             } else {
@@ -88,13 +89,15 @@ fn card(app: &Desktop, request: &RunRequest, t: &Theme) -> Option<El> {
                     })),
             )
             .on_key(move |app: &mut Desktop, event, tx| {
-                if !disabled
-                    && let Some(option) = super::numeric_choice(event, shortcut_options.iter())
-                {
-                    choose(app, id, option.clone(), tx);
-                    return true;
-                }
-                false
+                !disabled
+                    && super::on_digit(
+                        app,
+                        event,
+                        tx,
+                        Digits::Bare,
+                        shortcut_options.iter(),
+                        |app, option, tx| choose(app, id, option.clone(), tx),
+                    )
             }),
     )
 }
@@ -111,6 +114,11 @@ fn choose(
     );
 }
 
+/// The command, edited files, or input the permission covers.
+///
+/// Edits list each path with its line counts rather than the new text: a
+/// permission for writing a large file rebuilt the full file contents into
+/// one string on every frame while the card was up.
 fn detail(app: &Desktop, call: &str, title: &str) -> Option<String> {
     let transcript = app.model.transcript();
     let tool = transcript
@@ -130,9 +138,15 @@ fn detail(app: &Desktop, call: &str, title: &str) -> Option<String> {
             return tool
                 .record
                 .diffs()
-                .map(|diff| format!("{}\n{}", diff.path, diff.new_text))
+                .map(|diff| {
+                    if diff.old_text.is_none() {
+                        format!("{}  (new file, +{})", diff.path, diff.added)
+                    } else {
+                        format!("{}  (+{} −{})", diff.path, diff.added, diff.removed)
+                    }
+                })
                 .collect::<Vec<_>>()
-                .join("\n\n");
+                .join("\n");
         }
         tool.pending_input
             .clone()

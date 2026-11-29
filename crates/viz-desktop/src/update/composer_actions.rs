@@ -1,5 +1,5 @@
 //! Pure composer helper transitions: sending/queueing prompts with
-//! typed references, `@`/`/`/`$`/`#` completion acceptance, prompt history
+//! typed references, `@`/`^`/`&`/`/`/`$` completion acceptance, prompt history
 //! recall, and queued message editing.
 
 use std::{mem, time::Duration};
@@ -462,20 +462,20 @@ pub(super) fn step_history(model: &mut Model, up: bool, effects: &mut Vec<Effect
     if entries.is_empty() {
         return;
     }
-    let next_idx = match (model.composer.history_cursor, up) {
+    let last = entries.len() - 1;
+    let next_idx = match (model.composer.history_cursor.map(|idx| idx.min(last)), up) {
         (None, true) => {
             model.composer.history_stash = Some(model.composer.draft.clone());
-            Some(entries.len() - 1)
+            Some(last)
         }
         (None, false) => return,
-        (Some(0), true) => Some(0),
-        (Some(idx), true) => Some(idx - 1),
-        (Some(idx), false) if idx + 1 < entries.len() => Some(idx + 1),
+        (Some(idx), true) => Some(idx.saturating_sub(1)),
+        (Some(idx), false) if idx < last => Some(idx + 1),
         (Some(_), false) => None,
     };
     model.composer.history_cursor = next_idx;
-    if let Some(idx) = next_idx {
-        load_prompt(model, &entries[idx], effects);
+    if let Some(prompt) = next_idx.and_then(|idx| entries.get(idx)) {
+        load_prompt(model, prompt, effects);
     } else if let Some(stashed) = model.composer.history_stash.take() {
         let text = stashed.text.clone();
         let pills = stashed.pills.clone();
@@ -488,6 +488,23 @@ pub(super) fn step_history(model: &mut Model, up: bool, effects: &mut Vec<Effect
     }
 }
 
+/// Ends prompt recall after the transcript the cursor indexed was replaced
+/// (baseline reset, detached jump, or return to the live tail).
+///
+/// The cursor indexes [`thread_prompt_history`], which is rebuilt from the
+/// current transcript window; a cursor carried across a window swap would
+/// point at an unrelated prompt or past the end of a shorter list.
+pub(super) fn end_history_recall(model: &mut Model) {
+    model.composer.history_cursor = None;
+    model.composer.history_stash = None;
+}
+
+/// Transcript prompts in order, then locally sent prompts the transcript does
+/// not show yet (in flight, or outside the loaded window).
+///
+/// Local prompts already echoed by the transcript are skipped so each sent
+/// prompt is recalled once instead of twice (transcript copy plus local
+/// copy) after the server commits it.
 fn thread_prompt_history(
     model: &Model,
     thread: viz_client::protocol::ThreadId,
@@ -503,9 +520,10 @@ fn thread_prompt_history(
             _ => None,
         })
         .collect();
+    let committed = history.len();
     if let Some(local) = model.cache().prompt_history.get(&thread) {
         for prompt in local {
-            if history.last() != Some(prompt) {
+            if !history[..committed].contains(prompt) && history.last() != Some(prompt) {
                 history.push(prompt.clone());
             }
         }

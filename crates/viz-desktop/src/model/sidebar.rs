@@ -146,8 +146,20 @@ pub struct UndoTriage {
     pub prior: Lifecycle,
 }
 
-/// Computes the shelf for `thread` at `now`, matching the server lifecycle
-/// policy.
+/// Whether `thread` has a pending permission or question that blocks it.
+#[must_use]
+pub const fn awaits_answer(thread: &ThreadSummary) -> bool {
+    matches!(
+        thread.attention,
+        Some(Attention::Approval | Attention::Question)
+    )
+}
+
+/// Computes the shelf for `thread` at `now`.
+///
+/// A pending approval or question outranks a snooze: a snoozed thread that
+/// asked for permission sat collapsed on the Snoozed shelf, blocked, until
+/// the snooze ran out.
 #[must_use]
 pub const fn effective_shelf(thread: &ThreadSummary, now: i64) -> Shelf {
     if thread.lifecycle.archived {
@@ -156,17 +168,15 @@ pub const fn effective_shelf(thread: &ThreadSummary, now: i64) -> Shelf {
     if matches!(thread.lifecycle.standing, Standing::Settled { .. }) {
         return Shelf::Settled;
     }
+    if awaits_answer(thread) {
+        return Shelf::Working;
+    }
     if let Some(until) = thread.lifecycle.snoozed_until
         && (now == 0 || until > now)
     {
         return Shelf::Snoozed;
     }
-    let working = matches!(thread.status, ThreadStatus::Working)
-        || thread.waiting_on > 0
-        || matches!(
-            thread.attention,
-            Some(Attention::Approval | Attention::Question)
-        );
+    let working = matches!(thread.status, ThreadStatus::Working) || thread.waiting_on > 0;
     if working {
         return Shelf::Working;
     }
@@ -176,10 +186,7 @@ pub const fn effective_shelf(thread: &ThreadSummary, now: i64) -> Shelf {
 /// Recomputes `summary.shelf` and `summary.attention` after a lifecycle change.
 pub const fn sync_summary_derived(summary: &mut ThreadSummary, now: i64) {
     summary.shelf = effective_shelf(summary, now);
-    if !matches!(
-        summary.attention,
-        Some(Attention::Approval | Attention::Question)
-    ) {
+    if !awaits_answer(summary) {
         summary.attention = if !summary.lifecycle.unread {
             None
         } else if matches!(summary.status, ThreadStatus::Failed) {

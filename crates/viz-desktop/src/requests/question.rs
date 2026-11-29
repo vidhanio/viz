@@ -7,7 +7,7 @@ use viz_client::protocol::{
     question_fields,
 };
 
-use super::{choice_button, numeric_choice};
+use super::{Digits, choice_button, on_digit};
 use crate::{
     app::Desktop,
     model::requests::question,
@@ -104,40 +104,52 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
         {
             let id = request.id;
             let fields = question_fields(schema);
-            if let Some(field) = fields.get(form.map_or(0, |form| form.step))
-                && let Some(value) =
-                    numeric_choice(event, field.options.iter().map(|option| option.value))
-            {
+            let Some(field) = fields.get(form.map_or(0, |form| form.step)) else {
+                return false;
+            };
+            let kind = field.kind;
+            let chosen = super::digit(event, tx, Digits::Bare)
+                .and_then(|digit| field.options.get(digit - 1))
+                .map(|option| option.value.to_owned());
+            if let Some(value) = chosen {
                 if !tx.key_repeat() {
-                    let value = value.to_owned();
-                    select(app, id, field.kind, &value, tx);
+                    select(app, id, kind, &value, tx);
                 }
                 return true;
             }
             return false;
         }
     }
-    let permission_choice = crate::model::requests::pending(&app.model)
+    let Some((id, options)) = crate::model::requests::pending(&app.model)
         .find(|request| matches!(request.body, RequestBody::Permission { .. }))
         .filter(|request| !app.model.requests.sending.contains(&request.id))
         .and_then(|request| match &request.body {
-            RequestBody::Permission { options, .. } => {
-                numeric_choice(event, options.iter().map(|option| option.id.as_str()))
-                    .map(|option| (request.id, option.to_owned()))
-            }
+            RequestBody::Permission { options, .. } => Some((
+                request.id,
+                options
+                    .iter()
+                    .map(|option| option.id.clone())
+                    .collect::<Vec<_>>(),
+            )),
             RequestBody::Question { .. } => None,
-        });
-    if let Some((id, option)) = permission_choice {
-        if !tx.key_repeat() {
+        })
+    else {
+        return false;
+    };
+    on_digit(
+        app,
+        event,
+        tx,
+        Digits::Alt,
+        options.into_iter(),
+        |app, option, tx| {
             dispatch(
                 app,
                 RequestMsg::Answer(id, RequestAnswer::Permission { option }),
                 tx,
             );
-        }
-        return true;
-    }
-    false
+        },
+    )
 }
 
 fn prose(source: &str, t: &Theme) -> El {
@@ -190,6 +202,10 @@ fn editor(
             .width(None)
             .disabled(disabled)
             .on_edit(|app: &mut Desktop| &mut app.widgets.request_edit)
+            .on_change(move |app: &mut Desktop, tx| {
+                let value = app.widgets.request_edit.text.clone();
+                dispatch(app, RequestMsg::Typed(id, value), tx);
+            })
             .on_submit(move |app: &mut Desktop, tx| {
                 let value = app.widgets.request_edit.text.clone();
                 dispatch(app, RequestMsg::Next(id, value), tx);
@@ -229,14 +245,15 @@ fn editor(
                 .center_y()
                 .gap(S8)
                 .child(
-                    choice_button(option.label, index, disabled)
+                    choice_button(option.label, index, disabled, Digits::Bare)
                         .variant(ButtonVariant::Ghost)
                         .control_size(Size::Small.kit())
-                        .expanded(active)
+                        .state(ui::toggle_state(active, disabled))
                         .on_press_tx(move |app: &mut Desktop, tx| {
                             select(app, id, kind, &value, tx);
                         })
-                        .build(&t.k),
+                        .build(&t.k)
+                        .checked(active),
                 )
                 .children(
                     option
@@ -245,13 +262,15 @@ fn editor(
                 )
         }))
         .on_key(move |app: &mut Desktop, event, tx| {
-            if !disabled
-                && let Some(value) = numeric_choice(event, keyboard.iter().map(String::as_str))
-            {
-                select(app, id, kind, value, tx);
-                return true;
-            }
-            false
+            !disabled
+                && on_digit(
+                    app,
+                    event,
+                    tx,
+                    Digits::Bare,
+                    keyboard.iter(),
+                    |app, value, tx| select(app, id, kind, value, tx),
+                )
         })
 }
 

@@ -64,7 +64,7 @@ pub fn strip(s: &Desktop, t: &Theme) -> Option<El> {
             col().key("draft-files-row").w_full().gap(S4).children(
                 files
                     .into_iter()
-                    .map(|(index, file)| file_row(s, index, file, t)),
+                    .map(|(index, file)| file_row(index, file, t)),
             ),
         );
     }
@@ -155,7 +155,7 @@ fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
         .key("insert-reference")
 }
 
-fn file_row(_s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
+fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
     let bytes = attachment.bytes.len();
     let size_label = (bytes > 0).then(|| compact_bytes(bytes as u64));
     let glyph = rune_kit::file_icon(&attachment.name);

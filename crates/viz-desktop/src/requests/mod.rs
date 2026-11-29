@@ -5,25 +5,78 @@ mod question;
 
 pub use approval::approval_rows;
 pub use question::{drawer as question_drawer, on_draft_key, sync};
-use rune::{Key, KeyEvent};
+use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent, Tx};
 
-/// The option a bare `1`–`9` key picks, counting from one.
-fn numeric_choice<T>(event: &KeyEvent, mut options: impl Iterator<Item = T>) -> Option<T> {
-    let Key::Text(text) = &event.key else {
-        return None;
-    };
-    if event.mods.cmd || event.mods.alt || event.mods.ctrl || text.len() != 1 {
-        return None;
-    }
-    let index = text.parse::<usize>().ok()?.checked_sub(1)?;
-    options.nth(index)
+use crate::app::Desktop;
+
+/// Which digit chords pick a request option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Digits {
+    /// A bare `1`–`9`, or `Alt` with it. Used where a digit cannot be draft
+    /// text (focus inside a request card) and for question choices from the
+    /// empty composer, which select a field rather than grant access.
+    Bare,
+    /// `Alt`+`1`–`9` only. Used for permission approvals from the composer:
+    /// a bare digit typed into the empty draft (the first character of a
+    /// message such as "2 more things") answered an irreversible approval.
+    Alt,
 }
 
-/// An option button that shows the digit choosing it, for the first nine.
-fn choice_button(label: &str, index: usize, disabled: bool) -> rune_kit::Button {
+/// The 1-based digit `event` presses under `digits`, if any.
+fn digit(event: &KeyEvent, tx: &Tx, digits: Digits) -> Option<usize> {
+    if let Key::Text(text) = &event.key
+        && !event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && digits == Digits::Bare
+        && let Ok(digit @ 1..=9) = text.parse::<usize>()
+        && text.len() == 1
+    {
+        return Some(digit);
+    }
+    ('1'..='9')
+        .zip(1..)
+        .find(|&(c, _)| {
+            Chord::new(ChordKey::Char(c))
+                .with(ChordMod::Alt)
+                .matches_tx(event, tx)
+        })
+        .map(|(_, digit)| digit)
+}
+
+/// Runs `choose` with the option `event`'s digit names, counting from one,
+/// and reports whether the key named an option.
+///
+/// An auto-repeated press is swallowed without choosing: holding `1` on a
+/// card answered that request, then the next card that slid into its place.
+fn on_digit<T>(
+    app: &mut Desktop,
+    event: &KeyEvent,
+    tx: &mut Tx,
+    digits: Digits,
+    mut options: impl Iterator<Item = T>,
+    choose: impl FnOnce(&mut Desktop, T, &mut Tx),
+) -> bool {
+    let Some(option) = digit(event, tx, digits).and_then(|digit| options.nth(digit - 1)) else {
+        return false;
+    };
+    if !tx.key_repeat() {
+        choose(app, option, tx);
+    }
+    true
+}
+
+/// An option button that shows the chord choosing it, for the first nine.
+fn choice_button(label: &str, index: usize, disabled: bool, digits: Digits) -> rune_kit::Button {
     let button = rune_kit::Button::new(label).disabled(disabled);
     if index < 9 {
-        button.shortcut((index + 1).to_string()).show_shortcut()
+        let digit = index + 1;
+        button
+            .shortcut(match digits {
+                Digits::Bare => digit.to_string(),
+                Digits::Alt => format!("alt+{digit}"),
+            })
+            .show_shortcut()
     } else {
         button
     }

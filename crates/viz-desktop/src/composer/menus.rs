@@ -30,7 +30,7 @@ const MAX_LIST_HEIGHT: f32 = 316.0;
 const THINKING_BAR_HEIGHT: f32 = 34.0;
 
 /// Mounts the completion surface into `layer` while the draft field holds an
-/// active `@`, `^`, `&`, `/`, `$`, or `#` token.
+/// active `@`, `^`, `&`, `/`, or `$` token.
 #[expect(
     clippy::too_many_lines,
     reason = "single exhaustive dispatcher across all six completion trigger kinds"
