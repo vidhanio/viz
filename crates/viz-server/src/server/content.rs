@@ -363,7 +363,10 @@ async fn run_upload(
             }
             None => return Ok(()),
         }
-        next = inbox.recv().await;
+        next = tokio::time::timeout(std::time::Duration::from_secs(60), inbox.recv())
+            .await
+            .ok()
+            .flatten();
     }
 }
 

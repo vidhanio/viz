@@ -99,14 +99,18 @@ impl WatchInbox {
     }
 }
 
-/// Receives coalesced, ignore-filtered status invalidations while the watcher
-/// is alive.
-pub struct StatusWatch {
+struct WatchInner {
     watcher: RecommendedWatcher,
     repo: git2::Repository,
     checkout: Option<PathBuf>,
     refs_dir: PathBuf,
     watched_dirs: HashSet<PathBuf>,
+}
+
+/// Receives coalesced, ignore-filtered status invalidations while the watcher
+/// is alive.
+pub struct StatusWatch {
+    inner: Arc<Mutex<WatchInner>>,
     inbox: Arc<WatchInbox>,
     debounce: Duration,
     /// The first and last relevant events survive a cancelled wait when the
@@ -121,9 +125,13 @@ const _: () = {
 
 impl std::fmt::Debug for StatusWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let watched_dirs = self
+            .inner
+            .lock()
+            .map_or(0, |inner| inner.watched_dirs.len());
         f.debug_struct("StatusWatch")
             .field("debounce", &self.debounce)
-            .field("watched_dirs", &self.watched_dirs.len())
+            .field("watched_dirs", &watched_dirs)
             .finish_non_exhaustive()
     }
 }
@@ -156,8 +164,15 @@ impl Repository {
             let mut watched_dirs = HashSet::new();
             if let Some(checkout) = &identity.checkout {
                 for dir in non_ignored_dirs(checkout)? {
-                    watcher.watch(&dir, RecursiveMode::NonRecursive)?;
-                    watched_dirs.insert(dir);
+                    match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                        Ok(()) => {
+                            watched_dirs.insert(dir);
+                        }
+                        Err(error)
+                            if dir != *checkout
+                                && matches!(error.kind, notify::ErrorKind::PathNotFound) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
             watcher.watch(&identity.git_dir, RecursiveMode::NonRecursive)?;
@@ -173,11 +188,13 @@ impl Repository {
                 watcher.watch(&refs_dir, RecursiveMode::Recursive)?;
             }
             Ok(StatusWatch {
-                watcher,
-                repo,
-                checkout: identity.checkout,
-                refs_dir,
-                watched_dirs,
+                inner: Arc::new(Mutex::new(WatchInner {
+                    watcher,
+                    repo,
+                    checkout: identity.checkout,
+                    refs_dir,
+                    watched_dirs,
+                })),
                 inbox,
                 debounce,
                 burst: None,
@@ -188,6 +205,7 @@ impl Repository {
 }
 
 fn non_ignored_dirs(root: &Path) -> Result<Vec<PathBuf>, Error> {
+    std::fs::metadata(root)?;
     let mut dirs = Vec::new();
     let mut walk = WalkBuilder::new(root);
     walk.hidden(false)
@@ -202,7 +220,9 @@ fn non_ignored_dirs(root: &Path) -> Result<Vec<PathBuf>, Error> {
                     && entry.file_name() != ".git")
         });
     for entry in walk.build() {
-        let entry = entry?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             dirs.push(entry.into_path());
         }
@@ -241,7 +261,13 @@ impl StatusWatch {
     pub async fn changed(&mut self, cancel: &CancellationToken) -> Result<(), Error> {
         let inbox = Arc::clone(&self.inbox);
         loop {
-            if self.process_pending()? {
+            let inner = Arc::clone(&self.inner);
+            let pending_inbox = Arc::clone(&self.inbox);
+            let relevant = blocking(cancel, move |_| {
+                process_pending_locked(&inner, &pending_inbox)
+            })
+            .await?;
+            if relevant {
                 let now = Instant::now();
                 self.burst.get_or_insert((now, now)).1 = now;
             }
@@ -265,14 +291,19 @@ impl StatusWatch {
             }
         }
     }
+}
 
-    fn process_pending(&mut self) -> Result<bool, Error> {
+fn process_pending_locked(inner: &Mutex<WatchInner>, inbox: &WatchInbox) -> Result<bool, Error> {
+    inner
+        .lock()
+        .expect("status watch inner poisoned")
+        .process_pending(inbox)
+}
+
+impl WatchInner {
+    fn process_pending(&mut self, inbox: &WatchInbox) -> Result<bool, Error> {
         let pending = {
-            let mut state = self
-                .inbox
-                .state
-                .lock()
-                .expect("status watch state poisoned");
+            let mut state = inbox.state.lock().expect("status watch state poisoned");
             if let Some(error) = state.error.take() {
                 return Err(Error::Watch(error));
             }
@@ -335,7 +366,10 @@ impl StatusWatch {
         let stale: Vec<PathBuf> = self.watched_dirs.difference(&desired).cloned().collect();
         for dir in stale {
             if let Err(error) = self.watcher.unwatch(&dir)
-                && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+                && !matches!(
+                    error.kind,
+                    notify::ErrorKind::WatchNotFound | notify::ErrorKind::PathNotFound
+                )
             {
                 return Err(error.into());
             }
@@ -346,6 +380,9 @@ impl StatusWatch {
                 && let Err(error) = self.watcher.watch(&dir, RecursiveMode::NonRecursive)
             {
                 self.watched_dirs.remove(&dir);
+                if dir != checkout && matches!(error.kind, notify::ErrorKind::PathNotFound) {
+                    continue;
+                }
                 return Err(error.into());
             }
         }

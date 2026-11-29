@@ -135,8 +135,12 @@ impl Host {
     }
 
     async fn create(&self, request: CreateTerminalRequest) -> Result<TerminalId, Error> {
-        let cwd = request.cwd.as_deref().unwrap_or(&self.cwd);
-        let cwd = tokio::fs::canonicalize(cwd)
+        let requested = match request.cwd.as_deref() {
+            Some(path) if path.is_absolute() => std::borrow::Cow::Borrowed(path),
+            Some(path) => std::borrow::Cow::Owned(self.cwd.join(path)),
+            None => std::borrow::Cow::Borrowed(self.cwd.as_path()),
+        };
+        let cwd = tokio::fs::canonicalize(requested.as_ref())
             .await
             .map_err(Error::into_internal_error)?;
         if !self.root.as_ref().is_some_and(|root| cwd.starts_with(root)) {

@@ -188,6 +188,7 @@ async fn scan_git_files(
         .args([
             "ls-files",
             "-z",
+            "--deduplicate",
             "--cached",
             "--others",
             "--exclude-standard",
@@ -206,6 +207,7 @@ async fn scan_git_files(
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::with_capacity(256);
     let mut seen_dirs = HashSet::<String>::new();
+    let mut last_file = String::new();
     let mut count = 0usize;
 
     loop {
@@ -240,18 +242,33 @@ async fn scan_git_files(
         let Ok(display) = std::str::from_utf8(buf.strip_suffix(&[0]).unwrap_or(&buf)) else {
             continue;
         };
-        push_candidate(display, false, pattern, matcher, utf32, selected, limit);
-        let mut cursor = display;
-        while let Some((parent, _)) = cursor.rsplit_once('/') {
-            if seen_dirs.contains(parent) {
-                break;
-            }
-            seen_dirs.insert(parent.to_owned());
-            push_candidate(parent, true, pattern, matcher, utf32, selected, limit);
-            cursor = parent;
+        if display != last_file {
+            last_file.clear();
+            last_file.push_str(display);
+            record_git_path(
+                display,
+                &mut seen_dirs,
+                pattern,
+                matcher,
+                utf32,
+                selected,
+                limit,
+            );
         }
     }
 
+    if !wait_git_child(&mut child, deadline, cancel).await? {
+        selected.clear();
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+async fn wait_git_child(
+    child: &mut Box<dyn process_wrap::tokio::ChildWrapper>,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<bool, Error> {
     let result = tokio::select! {
         () = cancel.cancelled() => Err(Error::Cancelled),
         status = tokio::time::timeout_at(deadline, child.wait()) => status.map_or_else(
@@ -259,18 +276,34 @@ async fn scan_git_files(
             |status| status.map_err(Error::from),
         ),
     };
-    let status = match result {
-        Ok(status) => status,
+    match result {
+        Ok(status) => Ok(status.success()),
         Err(error) => {
-            kill_group(&mut child).await;
-            return Err(error);
+            kill_group(child).await;
+            Err(error)
         }
-    };
-    if !status.success() {
-        selected.clear();
-        return Ok(false);
     }
-    Ok(true)
+}
+
+fn record_git_path(
+    display: &str,
+    seen_dirs: &mut HashSet<String>,
+    pattern: &Pattern,
+    matcher: &mut Matcher,
+    utf32: &mut Vec<char>,
+    selected: &mut BinaryHeap<Ranked>,
+    limit: usize,
+) {
+    push_candidate(display, false, pattern, matcher, utf32, selected, limit);
+    let mut cursor = display;
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        if seen_dirs.contains(parent) {
+            break;
+        }
+        seen_dirs.insert(parent.to_owned());
+        push_candidate(parent, true, pattern, matcher, utf32, selected, limit);
+        cursor = parent;
+    }
 }
 
 fn scan_walk(
@@ -282,6 +315,7 @@ fn scan_walk(
     limit: usize,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
+    std::fs::metadata(root)?;
     let mut walk = WalkBuilder::new(root);
     walk.require_git(false)
         .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
@@ -292,7 +326,9 @@ fn scan_walk(
         if count >= MAX_ENTRIES_PER_ROOT {
             break;
         }
-        let entry = entry?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         if entry.depth() == 0 {
             continue;
         }

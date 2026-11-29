@@ -24,8 +24,8 @@ pub use submission::{AttachmentTarget, Submission, SubmissionKey, SubmissionOutc
 pub use ticket::Ticket;
 use viz_protocol::{
     Delta, GitSnapshot, GitStatus, Hello, Notification, Snapshot, StreamId, ThreadChange, ThreadId,
-    ThreadSnapshot, TranscriptFold, Watch, WatchGit, WatchWorkspace, WorkspaceChange,
-    WorkspaceSnapshot,
+    ThreadSnapshot, TranscriptFold, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace,
+    WorkspaceChange, WorkspaceSnapshot,
 };
 
 use crate::Error;
@@ -35,7 +35,9 @@ use crate::Error;
 pub enum Command {
     WatchWorkspace(WatchWorkspace),
     WatchThread(Watch),
+    UnwatchThread(Unwatch),
     WatchGit(WatchGit),
+    UnwatchGit(UnwatchGit),
     Query { ticket: Ticket, query: Query },
 }
 
@@ -49,7 +51,7 @@ pub enum Event {
     WatchThread(ThreadId),
     WatchGit(ThreadId),
     UnwatchThread,
-    WatchThreadFailed,
+    WatchThreadFailed(StreamId),
     UnwatchGit,
     WorkspaceSnapshot(Snapshot<WorkspaceSnapshot>),
     ThreadSnapshot(Box<Snapshot<ThreadSnapshot>>),
@@ -243,16 +245,33 @@ impl Core {
                 })
                 .into();
             }
-            Event::WatchThreadFailed => self.thread = self.previous_thread.take(),
+            Event::WatchThreadFailed(stream) => {
+                if self
+                    .thread
+                    .is_some_and(|(_, cursor)| cursor.stream == stream && cursor.seq.is_none())
+                {
+                    self.thread = self.previous_thread.take();
+                }
+            }
             Event::UnwatchThread => {
+                let release = self
+                    .thread
+                    .take()
+                    .filter(|(_, cursor)| cursor.seq.is_some())
+                    .or_else(|| self.previous_thread.take());
                 self.previous_thread = None;
-                self.thread = None;
                 self.state.thread = None;
                 self.state.queries.change_thread();
+                if let Some((thread, _)) = release {
+                    return Command::UnwatchThread(Unwatch { thread }).into();
+                }
             }
             Event::UnwatchGit => {
-                self.git = None;
+                let release = self.git.take();
                 self.state.git = None;
+                if let Some((thread, _)) = release {
+                    return Command::UnwatchGit(UnwatchGit { thread }).into();
+                }
             }
             Event::WorkspaceSnapshot(snapshot) => {
                 if self
@@ -357,12 +376,29 @@ impl Core {
                 }
             }
             Notification::ThreadDelta(delta) => {
-                if let Some((thread, cursor)) = self.thread.as_mut() {
+                let active = self.thread.as_mut().and_then(|(thread, cursor)| {
                     let thread = *thread;
                     match cursor.delta(&delta, false) {
+                        Acceptance::Ignore => None,
+                        outcome => Some((thread, outcome)),
+                    }
+                });
+                let matched = active.or_else(|| {
+                    self.previous_thread.as_mut().and_then(|(thread, cursor)| {
+                        let thread = *thread;
+                        match cursor.delta(&delta, false) {
+                            Acceptance::Ignore => None,
+                            outcome => Some((thread, outcome)),
+                        }
+                    })
+                });
+                if let Some((thread, outcome)) = matched {
+                    match outcome {
                         Acceptance::Resync => return self.apply(Event::WatchThread(thread)),
                         Acceptance::Apply => {
-                            if let Some(state) = &mut self.state.thread {
+                            if let Some(state) = &mut self.state.thread
+                                && state.thread == thread
+                            {
                                 match &delta.change {
                                     ThreadChange::Append(entries) => {
                                         state.transcript.extend(entries.iter().cloned());

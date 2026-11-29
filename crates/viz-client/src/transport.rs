@@ -342,6 +342,22 @@ impl<V: Send + 'static> Transport<V> {
         self.cancel.cancel();
         self.pending.clear();
     }
+
+    /// Best-effort fire-and-forget frame dispatch used by RAII cleanup guards
+    /// such as [`crate::ContentClient`]'s upload abort.
+    pub fn send_fire_and_forget(&self, message: Message) {
+        if self.is_closed() {
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(message)) = self.outgoing.try_send(message)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let outgoing = self.outgoing.clone();
+            handle.spawn(async move {
+                let _ = outgoing.send(message).await;
+            });
+        }
+    }
 }
 
 pub type RpcReply = serde_json::Result<Result<Value, RpcError>>;

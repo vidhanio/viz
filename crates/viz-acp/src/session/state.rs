@@ -355,6 +355,13 @@ impl Session {
         }
     }
 
+    /// Latest reported context-window usage (`used` tokens) for seeding
+    /// compaction deltas at turn start.
+    #[must_use]
+    pub fn latest_usage(&self) -> Option<u64> {
+        lock(&self.state).usage.as_ref().map(|usage| usage.used)
+    }
+
     /// The snapshot for a publish: `Some` when session state changed since the
     /// last one.
     #[must_use]
@@ -378,10 +385,11 @@ impl SessionSink {
     ) -> bool {
         let (target, signal) = {
             let mut state = lock(&self.state);
+            let (report, delivery) = classify(&notification.update);
             match &state.session_id {
                 Some(id) if id.as_str() != notification.session_id.0.as_ref() => return true,
                 None => {
-                    if is_report(&notification.update) {
+                    if report {
                         state.opening_bytes += frame_bytes;
                         if state.opening_bytes > OPENING_BYTES {
                             return false;
@@ -396,23 +404,35 @@ impl SessionSink {
                 }
                 Some(_) => {}
             }
-            let report = is_report(&notification.update);
-            let content = is_content(&notification.update);
             if report {
                 state.dirty |= state.apply_report(notification.update.clone());
             }
             let mut signal = state.dirty && report;
             let mut target = None;
-            if content {
-                let update = ObservedUpdate {
-                    update: notification.update,
-                    observed_at,
-                };
-                if let Some(turn) = &state.turn {
-                    target = Some((turn.clone(), update));
-                } else if let Some(idle) = &state.idle {
-                    idle.send_idle(update);
-                    signal = true;
+            match delivery {
+                TurnDelivery::None => {}
+                TurnDelivery::ActiveTurnOnly => {
+                    if let Some(turn) = &state.turn {
+                        target = Some((
+                            turn.clone(),
+                            ObservedUpdate {
+                                update: notification.update,
+                                observed_at,
+                            },
+                        ));
+                    }
+                }
+                TurnDelivery::ActiveOrIdle => {
+                    let update = ObservedUpdate {
+                        update: notification.update,
+                        observed_at,
+                    };
+                    if let Some(turn) = &state.turn {
+                        target = Some((turn.clone(), update));
+                    } else if let Some(idle) = &state.idle {
+                        idle.send_idle(update);
+                        signal = true;
+                    }
                 }
             }
             drop(state);
@@ -438,34 +458,46 @@ pub(super) fn update_sink(
     })
 }
 
-const fn is_content(update: &SessionUpdate) -> bool {
-    matches!(
-        update,
-        SessionUpdate::AgentMessageChunk(_)
-            | SessionUpdate::AgentThoughtChunk(_)
-            | SessionUpdate::ToolCall(_)
-            | SessionUpdate::ToolCallUpdate(_)
-            | SessionUpdate::Plan(_)
-            | SessionUpdate::PlanUpdate(_)
-            | SessionUpdate::CompactionUpdate(_)
-            | SessionUpdate::CompactionSummaryChunk(_)
-            | SessionUpdate::UsageUpdate(_)
-    )
+/// How an ACP session notification routes into turn transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnDelivery {
+    /// Session metadata only; never enters a turn or idle queue.
+    None,
+    /// Telemetry (`UsageUpdate`) needed by an active turn's compaction math;
+    /// never queued while idle so trailing usage updates cannot open an
+    /// unprompted continuation run.
+    ActiveTurnOnly,
+    /// Agent transcript output routed to the active turn or buffered as idle
+    /// autonomous continuation activity.
+    ActiveOrIdle,
 }
 
-const fn is_report(update: &SessionUpdate) -> bool {
-    matches!(
-        update,
+const fn classify(update: &SessionUpdate) -> (bool, TurnDelivery) {
+    match update {
+        SessionUpdate::AgentMessageChunk(_)
+        | SessionUpdate::AgentThoughtChunk(_)
+        | SessionUpdate::ToolCall(_)
+        | SessionUpdate::ToolCallUpdate(_)
+        | SessionUpdate::Plan(_)
+        | SessionUpdate::CompactionUpdate(_)
+        | SessionUpdate::CompactionSummaryChunk(_) => (false, TurnDelivery::ActiveOrIdle),
+        SessionUpdate::PlanUpdate(_) => (true, TurnDelivery::ActiveOrIdle),
+        SessionUpdate::UsageUpdate(_) => (true, TurnDelivery::ActiveTurnOnly),
         SessionUpdate::ConfigOptionUpdate(_)
-            | SessionUpdate::AvailableCommandsUpdate(_)
-            | SessionUpdate::SessionInfoUpdate(_)
-            | SessionUpdate::CurrentModeUpdate(_)
-            | SessionUpdate::PromptSuggestionsUpdate(_)
-            | SessionUpdate::UsageUpdate(_)
-            | SessionUpdate::PlanUpdate(_)
-            | SessionUpdate::PlanRemoved(_)
-            | SessionUpdate::SubagentUpdate(_)
-    )
+        | SessionUpdate::AvailableCommandsUpdate(_)
+        | SessionUpdate::SessionInfoUpdate(_)
+        | SessionUpdate::CurrentModeUpdate(_)
+        | SessionUpdate::PromptSuggestionsUpdate(_)
+        | SessionUpdate::PlanRemoved(_)
+        | SessionUpdate::SubagentUpdate(_) => (true, TurnDelivery::None),
+        _ => (false, TurnDelivery::None),
+    }
+}
+
+/// Whether a replayed update represents agent turn output rather than session
+/// metadata or user input.
+pub const fn is_replay_agent_update(update: &SessionUpdate) -> bool {
+    matches!(classify(update).1, TurnDelivery::ActiveOrIdle)
 }
 
 impl State {

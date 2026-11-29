@@ -72,6 +72,14 @@ impl Transcript {
         }
     }
 
+    /// Seeds the latest context-window usage from the session snapshot before
+    /// the turn observes any new usage updates.
+    #[must_use]
+    pub const fn with_usage(mut self, used: Option<u64>) -> Self {
+        self.latest_usage = used;
+        self
+    }
+
     /// The last assistant message after the last tool call.
     #[must_use]
     pub fn answer(&self) -> &str {

@@ -127,7 +127,8 @@ impl Session {
     {
         self.prompted = true;
         let receipts = Arc::new(Receipts::default());
-        let mut transcript = Transcript::new(input.turn, Arc::clone(&receipts));
+        let mut transcript =
+            Transcript::new(input.turn, Arc::clone(&receipts)).with_usage(self.latest_usage());
         let (sender, receiver) = update_channel();
         let mut pending = self.begin_prompt(sender);
         let tools = self
@@ -312,7 +313,6 @@ impl Session {
         let mut state = lock(&self.state);
         state.turn = Some(sender);
         state.turn_usage = None;
-        state.dirty = false;
         drop(state);
         self.idle_updates()
     }

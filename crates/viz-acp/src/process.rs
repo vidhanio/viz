@@ -208,9 +208,26 @@ pub fn runtime_env() -> impl Iterator<Item = (String, String)> {
 }
 
 enum TaskExit {
+    Reader(String),
     Pipe(String),
     Stderr,
     Request,
+}
+
+/// Grace period for `connection::read` to drain buffered stdout frames after
+/// `SIGCHLD` arrives (a harness often writes a final JSON-RPC error or chunk
+/// immediately before exiting).
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+async fn drain_reader(tasks: &mut JoinSet<TaskExit>) {
+    let drain = async {
+        while let Some(task) = tasks.join_next().await {
+            if matches!(task, Ok(TaskExit::Reader(_))) {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(EXIT_DRAIN_GRACE, drain).await;
 }
 
 #[expect(
@@ -239,7 +256,7 @@ async fn supervise(
     let mut tasks = JoinSet::new();
     let reader = Arc::clone(&connection);
     tasks.spawn(
-        async move { TaskExit::Pipe(connection::read(stdout, reader, updates, jobs).await) },
+        async move { TaskExit::Reader(connection::read(stdout, reader, updates, jobs).await) },
     );
     tasks.spawn(async move { TaskExit::Pipe(connection::write(stdin, lines).await) });
     tasks.spawn(async move {
@@ -247,6 +264,8 @@ async fn supervise(
         TaskExit::Stderr
     });
     let mut reaped = None;
+    let mut reader_done = false;
+    let mut child_exited = false;
     let reason = {
         let exited = group.wait_for_exit();
         tokio::pin!(exited);
@@ -257,7 +276,10 @@ async fn supervise(
                 () = workspace.cancelled() => break "the workspace is shutting down".to_owned(),
                 () = connection.failed.cancelled() => break connection.reason(),
                 result = &mut exited, if !fallback_wait => match result {
-                    Ok(()) => break "the harness process exited".to_owned(),
+                    Ok(()) => {
+                        child_exited = true;
+                        break "the harness process exited".to_owned();
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "falling back to direct harness wait");
                         fallback_wait = true;
@@ -266,6 +288,7 @@ async fn supervise(
                 status = child.wait(), if fallback_wait => {
                     group.disarm();
                     reaped = Some(status);
+                    child_exited = true;
                     break "the harness process exited".to_owned();
                 }
                 Some(job) = incoming.recv() => {
@@ -277,12 +300,22 @@ async fn supervise(
                 }
                 Some(task) = tasks.join_next() => match task {
                     Ok(TaskExit::Request | TaskExit::Stderr) => {}
+                    Ok(TaskExit::Reader(reason)) => {
+                        reader_done = true;
+                        break reason;
+                    }
                     Ok(TaskExit::Pipe(reason)) => break reason,
                     Err(error) => break format!("ACP task failed: {error}"),
                 },
             }
         }
     };
+    if child_exited && !reader_done {
+        if reaped.is_none() {
+            group.kill();
+        }
+        drain_reader(&mut tasks).await;
+    }
     connection.close(reason);
     connection.incoming.host.shutdown();
     if reaped.is_none() {

@@ -120,9 +120,14 @@ impl Workspace {
                 if let Some(thread) = bound(&mut db, &harness_name, &input.session).await? {
                     return Ok(thread);
                 }
-                let title = input
-                    .title
-                    .or_else(|| turns.first().map(|turn| turn.prompt.clone()));
+                let derived_title = if input.title.is_none() {
+                    turns
+                        .first()
+                        .map(|turn| super::decisions::titles::from_prompt(&turn.prompt))
+                        .filter(|title| !title.is_empty())
+                } else {
+                    None
+                };
                 let turns = prepare_turns(&mut db, &ws, &input.session, turns).await?;
                 let thread = sql::orm_transaction(&mut db, async |tx| {
                     let thread = store::create_thread_record(
@@ -134,7 +139,7 @@ impl Workspace {
                             project: input.project.as_deref(),
                             parent: None,
                             parent_environment: None,
-                            title: title.as_deref(),
+                            title: input.title.as_deref(),
                             session: SavedSession {
                                 session_id: Some(input.session.clone()),
                                 ..SavedSession::default()
@@ -142,6 +147,13 @@ impl Workspace {
                         },
                     )
                     .await?;
+                    if let Some(title) = derived_title.as_deref() {
+                        store::StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
+                            .update()
+                            .title(title)
+                            .exec(tx)
+                            .await?;
+                    }
                     super::attachments::link_media_blobs(tx, thread, &extracted).await?;
                     persist_turns(tx, thread, &input.session, &turns).await?;
                     Ok(thread)

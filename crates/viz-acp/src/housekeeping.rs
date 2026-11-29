@@ -186,7 +186,7 @@ fn fold_history(updates: Vec<ObservedUpdate>, turn_key: &str) -> Vec<LoadedTurn>
             if let ContentBlock::Text(text) = &chunk.content {
                 prompt.push_str(&text.text);
             }
-        } else {
+        } else if crate::session::is_replay_agent_update(&update.update) {
             agent.push(update);
         }
     }
@@ -206,8 +206,12 @@ fn finish_turn(
     let mut transcript = Transcript::new(format!("{turn_key}:{}", turns.len()), Arc::default());
     let mut entries = transcript.apply(std::mem::take(agent));
     entries.extend(transcript.finish());
+    let prompt = std::mem::take(prompt);
+    if prompt.is_empty() && entries.is_empty() {
+        return;
+    }
     turns.push(LoadedTurn {
-        prompt: std::mem::take(prompt),
+        prompt,
         entries,
         answer: transcript.answer().to_owned(),
     });

@@ -11,19 +11,27 @@ use crate::{
 /// # Errors
 ///
 /// Returns the underlying request error.
-pub async fn execute(client: &Client, command: Command) -> Result<Event> {
+pub async fn execute(client: &Client, command: Command) -> Result<Option<Event>> {
     Ok(match command {
         Command::WatchWorkspace(request) => {
-            Event::WorkspaceSnapshot(client.request(&request).await?)
+            Some(Event::WorkspaceSnapshot(client.request(&request).await?))
         }
-        Command::WatchThread(request) => {
-            Event::ThreadSnapshot(Box::new(client.request(&request).await?))
+        Command::WatchThread(request) => Some(Event::ThreadSnapshot(Box::new(
+            client.request(&request).await?,
+        ))),
+        Command::UnwatchThread(request) => {
+            client.request(&request).await?;
+            None
         }
-        Command::WatchGit(request) => Event::GitSnapshot(client.request(&request).await?),
-        Command::Query { ticket, query } => Event::QueryReply {
+        Command::WatchGit(request) => Some(Event::GitSnapshot(client.request(&request).await?)),
+        Command::UnwatchGit(request) => {
+            client.request(&request).await?;
+            None
+        }
+        Command::Query { ticket, query } => Some(Event::QueryReply {
             ticket,
             result: fetch(client, query).await?,
-        },
+        }),
     })
 }
 
@@ -110,14 +118,18 @@ impl Driver {
         let Some(command) = transition.command else {
             return Ok(transition);
         };
-        let watching_thread = matches!(command, Command::WatchThread(_));
+        let watching_stream = match &command {
+            Command::WatchThread(request) => Some(request.stream),
+            _ => None,
+        };
         match execute(&self.connection.client, command).await {
-            Ok(event) => Ok(self.core.apply(event)),
+            Ok(Some(event)) => Ok(self.core.apply(event)),
+            Ok(None) => Ok(Transition::default()),
             Err(error) => {
                 if matches!(error, crate::Error::Closed) {
                     self.core.apply(Event::Disconnected);
-                } else if watching_thread {
-                    self.core.apply(Event::WatchThreadFailed);
+                } else if let Some(stream) = watching_stream {
+                    self.core.apply(Event::WatchThreadFailed(stream));
                 }
                 Err(error)
             }

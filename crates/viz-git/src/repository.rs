@@ -130,10 +130,15 @@ pub fn fast_head_branch(path: &Path) -> Option<Option<String>> {
 }
 
 fn locate_git_dir(start: &Path) -> Option<PathBuf> {
-    let mut current = if std::fs::metadata(start).ok()?.is_file() {
-        start.parent()?
+    let owned = if start.is_absolute() {
+        start.to_path_buf()
     } else {
-        start
+        std::env::current_dir().ok()?.join(start)
+    };
+    let mut current = if std::fs::metadata(&owned).ok()?.is_file() {
+        owned.parent()?
+    } else {
+        owned.as_path()
     };
     let start_dev = device_id(current)?;
     loop {

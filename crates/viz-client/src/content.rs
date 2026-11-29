@@ -226,77 +226,9 @@ impl ContentClient {
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
         const MAX_RETRIES: usize = 3;
-        let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
         for attempt in 0..MAX_RETRIES {
-            let first_id = self.transport.next_id();
-            let first_req = ContentRequest::GetEntry {
-                id: first_id,
-                thread,
-                entry,
-                rev: None,
-                offset: 0,
-                len: chunk_len,
-            };
-            let (resp, payload) = self.call("content.get_entry", &first_req, &[]).await?;
-            let (total_size, rev, eof) = match resp {
-                ContentResponse::Chunk {
-                    total_size,
-                    offset,
-                    eof,
-                    rev,
-                    ..
-                } => {
-                    if offset != 0 {
-                        return Err(Error::Rpc {
-                            method: "content.get_entry",
-                            code: ErrorCode::INTERNAL,
-                            message: "out-of-order entry chunk offset".into(),
-                            git_failure: None,
-                        });
-                    }
-                    if total_size > max_bytes as u64 || payload.len() > max_bytes {
-                        return Err(Error::Rpc {
-                            method: "content.get_entry",
-                            code: ErrorCode::INVALID_PARAMS,
-                            message: format!("entry exceeds {max_bytes}-byte client limit"),
-                            git_failure: None,
-                        });
-                    }
-                    (total_size, rev, eof)
-                }
-                _ => {
-                    return Err(Error::Rpc {
-                        method: "content.get_entry",
-                        code: ErrorCode::INTERNAL,
-                        message: "unexpected entry chunk response".into(),
-                        git_failure: None,
-                    });
-                }
-            };
-            let reserve = usize::try_from(total_size).unwrap_or(0).min(max_bytes);
-            let mut bytes = Vec::with_capacity(reserve);
-            bytes.extend_from_slice(&payload);
-            if eof || payload.is_empty() || (bytes.len() as u64) >= total_size {
-                return Ok(bytes);
-            }
-            match self
-                .pull_remaining(
-                    "content.get_entry",
-                    total_size,
-                    (max_bytes as u64, bytes.len() as u64),
-                    &mut bytes,
-                    |id, offset, len| ContentRequest::GetEntry {
-                        id,
-                        thread,
-                        entry,
-                        rev,
-                        offset,
-                        len,
-                    },
-                )
-                .await
-            {
-                Ok(_) => return Ok(bytes),
+            match self.get_entry_once(thread, entry, max_bytes).await {
+                Ok(bytes) => return Ok(bytes),
                 Err(Error::Rpc {
                     code: ErrorCode::UNAVAILABLE,
                     ..
@@ -312,6 +244,98 @@ impl ContentClient {
         })
     }
 
+    async fn get_entry_once(
+        &self,
+        thread: ThreadId,
+        entry: EntryId,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
+        let first_id = self.transport.next_id();
+        let first_req = ContentRequest::GetEntry {
+            id: first_id,
+            thread,
+            entry,
+            rev: None,
+            offset: 0,
+            len: chunk_len,
+        };
+        let (resp, payload) = self.call("content.get_entry", &first_req, &[]).await?;
+        let (total_size, rev, eof) = match resp {
+            ContentResponse::Chunk {
+                total_size,
+                offset,
+                eof,
+                rev,
+                ..
+            } => {
+                if offset != 0 {
+                    return Err(Error::Rpc {
+                        method: "content.get_entry",
+                        code: ErrorCode::INTERNAL,
+                        message: "out-of-order entry chunk offset".into(),
+                        git_failure: None,
+                    });
+                }
+                if total_size > max_bytes as u64 || payload.len() > max_bytes {
+                    return Err(Error::Rpc {
+                        method: "content.get_entry",
+                        code: ErrorCode::INVALID_PARAMS,
+                        message: format!("entry exceeds {max_bytes}-byte client limit"),
+                        git_failure: None,
+                    });
+                }
+                (total_size, rev, eof)
+            }
+            _ => {
+                return Err(Error::Rpc {
+                    method: "content.get_entry",
+                    code: ErrorCode::INTERNAL,
+                    message: "unexpected entry chunk response".into(),
+                    git_failure: None,
+                });
+            }
+        };
+        let reserve = usize::try_from(total_size).unwrap_or(0).min(max_bytes);
+        let mut bytes = Vec::with_capacity(reserve);
+        bytes.extend_from_slice(&payload);
+        if eof {
+            if bytes.len() as u64 != total_size {
+                return Err(Error::Rpc {
+                    method: "content.get_entry",
+                    code: ErrorCode::INTERNAL,
+                    message: "entry size changed during download".into(),
+                    git_failure: None,
+                });
+            }
+            return Ok(bytes);
+        }
+        if payload.is_empty() || bytes.len() as u64 >= total_size {
+            return Err(Error::Rpc {
+                method: "content.get_entry",
+                code: ErrorCode::INTERNAL,
+                message: "incomplete entry chunk stream".into(),
+                git_failure: None,
+            });
+        }
+        self.pull_remaining(
+            "content.get_entry",
+            total_size,
+            (max_bytes as u64, bytes.len() as u64),
+            &mut bytes,
+            |id, offset, len| ContentRequest::GetEntry {
+                id,
+                thread,
+                entry,
+                rev,
+                offset,
+                len,
+            },
+        )
+        .await?;
+        Ok(bytes)
+    }
+
     /// Streams raw bytes in 256 KiB binary chunks and commits them into the
     /// blob store under a principal-scoped staging lease so a subsequent
     /// `thread.launch`, `thread.send`, or `task.delegate` request
@@ -322,14 +346,15 @@ impl ContentClient {
     /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
     /// content socket disconnects.
     pub async fn stage_blob(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
-        let upload = self.stream_upload_chunks(bytes).await?;
+        let mut guard = self.stream_upload_chunks(bytes).await?;
         let id = self.transport.next_id();
         let stage = ContentRequest::UploadStage {
             id,
-            upload,
+            upload: guard.upload,
             name: name.to_owned(),
             mime: mime.to_owned(),
         };
+        guard.disarm();
         self.finish_upload(&stage, "content.upload_stage").await
     }
 
@@ -347,20 +372,22 @@ impl ContentClient {
         mime: &str,
         bytes: &[u8],
     ) -> Result<BlobInfo> {
-        let upload = self.stream_upload_chunks(bytes).await?;
+        let mut guard = self.stream_upload_chunks(bytes).await?;
         let id = self.transport.next_id();
         let finish = ContentRequest::UploadFinish {
             id,
-            upload,
+            upload: guard.upload,
             thread,
             name: name.to_owned(),
             mime: mime.to_owned(),
         };
+        guard.disarm();
         self.finish_upload(&finish, "content.upload_finish").await
     }
 
-    async fn stream_upload_chunks(&self, bytes: &[u8]) -> Result<u64> {
+    async fn stream_upload_chunks(&self, bytes: &[u8]) -> Result<UploadGuard<'_>> {
         let upload = self.next_upload.fetch_add(1, Ordering::Relaxed);
+        let mut guard = UploadGuard::new(self, upload);
         let mut offset = 0usize;
         while offset < bytes.len() {
             let end = (offset + limits::CONTENT_CHUNK_BYTES).min(bytes.len());
@@ -370,6 +397,7 @@ impl ContentClient {
                 upload,
                 offset: offset as u64,
             };
+            guard.arm();
             let (resp, _) = self
                 .call("content.upload", &req, &bytes[offset..end])
                 .await?;
@@ -385,7 +413,7 @@ impl ContentClient {
                 }
             }
         }
-        Ok(upload)
+        Ok(guard)
     }
 
     async fn finish_upload(&self, req: &ContentRequest, method: &'static str) -> Result<BlobInfo> {
@@ -467,7 +495,24 @@ impl ContentClient {
             .await
             .map_err(Error::WriteContent)?;
         let mut written = payload.len() as u64;
-        if !eof && written != 0 && written < total_size {
+        if eof {
+            if written != total_size {
+                return Err(Error::Rpc {
+                    method: "content.get",
+                    code: ErrorCode::INTERNAL,
+                    message: "content size changed during download".into(),
+                    git_failure: None,
+                });
+            }
+        } else {
+            if written == 0 || written >= total_size {
+                return Err(Error::Rpc {
+                    method: "content.get",
+                    code: ErrorCode::INTERNAL,
+                    message: "incomplete content chunk stream".into(),
+                    git_failure: None,
+                });
+            }
             written = self
                 .pull_remaining(
                     "content.get",
@@ -493,6 +538,7 @@ impl ContentClient {
         let chunk_step = u64::from(chunk_len);
         let mut next_offset = written;
         let mut in_flight = FuturesOrdered::new();
+        let mut saw_eof = false;
         loop {
             while in_flight.len() < PULL_PIPELINE && next_offset < total_size {
                 let req = build(self.transport.next_id(), next_offset, chunk_len);
@@ -505,10 +551,19 @@ impl ContentClient {
             let (resp, payload) = result?;
             match resp {
                 ContentResponse::Chunk {
+                    total_size: reported_total,
                     offset: reported_offset,
                     eof,
                     ..
                 } => {
+                    if reported_total != total_size {
+                        return Err(Error::Rpc {
+                            method,
+                            code: ErrorCode::INTERNAL,
+                            message: "content size changed during download".into(),
+                            git_failure: None,
+                        });
+                    }
                     if reported_offset != expected || expected != written {
                         return Err(Error::Rpc {
                             method,
@@ -531,8 +586,17 @@ impl ContentClient {
                         .await
                         .map_err(Error::WriteContent)?;
                     written = end;
-                    if eof || payload.is_empty() {
+                    if eof {
+                        saw_eof = true;
                         break;
+                    }
+                    if payload.is_empty() {
+                        return Err(Error::Rpc {
+                            method,
+                            code: ErrorCode::INTERNAL,
+                            message: "incomplete content chunk stream".into(),
+                            git_failure: None,
+                        });
                     }
                 }
                 _ => {
@@ -544,6 +608,14 @@ impl ContentClient {
                     });
                 }
             }
+        }
+        if !saw_eof || written != total_size {
+            return Err(Error::Rpc {
+                method,
+                code: ErrorCode::INTERNAL,
+                message: "content size changed during download".into(),
+                git_failure: None,
+            });
         }
         Ok(written)
     }
@@ -581,6 +653,50 @@ impl ContentClient {
                 git_failure: None,
             }),
             _ => Ok((response, payload)),
+        }
+    }
+}
+
+/// Sends a best-effort [`ContentRequest::UploadAbort`] if a multi-chunk upload
+/// is cancelled or fails before its `UploadStage`/`UploadFinish` frame is sent,
+/// preventing leaked server temp files and upload-slot exhaustion.
+struct UploadGuard<'a> {
+    client: &'a ContentClient,
+    upload: u64,
+    armed: bool,
+}
+
+impl<'a> UploadGuard<'a> {
+    const fn new(client: &'a ContentClient, upload: u64) -> Self {
+        Self {
+            client,
+            upload,
+            armed: false,
+        }
+    }
+
+    const fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UploadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let abort = ContentRequest::UploadAbort {
+            id: self.client.transport.next_id(),
+            upload: self.upload,
+        };
+        if let Ok(frame) = encode_content_frame(&abort, &[]) {
+            self.client
+                .transport
+                .send_fire_and_forget(Message::Binary(Bytes::from(frame)));
         }
     }
 }

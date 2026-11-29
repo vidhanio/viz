@@ -505,7 +505,6 @@ impl Session<'_> {
                     code: ErrorCode::NOT_FOUND,
                     ..
                 }) => {
-                    self.core.apply(Event::UnwatchThread);
                     *selected = None;
                     None
                 }
@@ -804,7 +803,6 @@ impl Session<'_> {
             }
             Ok(None) => return Err(Error::Closed),
             Err(error) => {
-                self.core.apply(Event::WatchThreadFailed);
                 self.dispatch(ServerMsg::SelectFailed {
                     generation,
                     failed: thread,
@@ -828,8 +826,20 @@ impl Session<'_> {
         let Some(command) = transition.command else {
             return Ok(transition.change);
         };
-        let reply = driver::execute(client, command).await?;
-        Ok(core.apply(reply).change)
+        let watching_stream = match &command {
+            viz_client::core::Command::WatchThread(request) => Some(request.stream),
+            _ => None,
+        };
+        match driver::execute(client, command).await {
+            Ok(Some(reply)) => Ok(core.apply(reply).change),
+            Ok(None) => Ok(None),
+            Err(error) => {
+                if let Some(stream) = watching_stream {
+                    core.apply(Event::WatchThreadFailed(stream));
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn on_notification(&mut self, notification: Notification) -> viz_client::Result<()> {
@@ -917,9 +927,13 @@ impl Session<'_> {
         if let Some(thread) = thread {
             return self.select(thread, Ticket::default()).await;
         }
-        self.core.apply(Event::UnwatchThread);
-        if let Some(previous) = self.watched.take() {
-            self.release(previous).await?;
+        self.watched = None;
+        if let Err(error) = Self::execute(&self.client, &mut self.core, Event::UnwatchThread).await
+        {
+            if matches!(error, Error::Closed) {
+                return Err(error);
+            }
+            toast(self.ui, "Couldn’t release thread watch", error.to_string());
         }
         Ok(())
     }

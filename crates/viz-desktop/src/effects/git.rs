@@ -3,7 +3,7 @@
 use viz_client::{
     Client,
     core::Event,
-    protocol::{BranchList, InitRepository, ListBranches, ThreadId, UnwatchGit},
+    protocol::{BranchList, InitRepository, ListBranches, ThreadId},
 };
 
 use super::server::Session;
@@ -32,11 +32,8 @@ impl Session<'_> {
         next: Option<ThreadId>,
         generation: crate::model::Ticket,
     ) -> viz_client::Result<()> {
-        if let Some((previous, _)) = self.git_watched.take() {
-            self.core.apply(Event::UnwatchGit);
-            self.client
-                .request(&UnwatchGit { thread: previous })
-                .await?;
+        if self.git_watched.take().is_some() {
+            Self::execute(&self.client, &mut self.core, Event::UnwatchGit).await?;
         }
         if let Some(thread) = next.filter(|id| self.watched == Some(*id)) {
             let change =

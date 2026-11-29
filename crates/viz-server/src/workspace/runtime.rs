@@ -57,6 +57,16 @@ impl ContinuationEnd {
     }
 }
 
+fn update_open_patches(open: &mut HashSet<String>, patches: Vec<(String, ToolCallStatus)>) {
+    for (id, status) in patches {
+        if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) {
+            open.insert(id);
+        } else {
+            open.remove(&id);
+        }
+    }
+}
+
 impl Workspace {
     /// Persist buffered autonomous output before claiming queued input. While
     /// a continuation is running, queued input takes priority once open tools
@@ -70,7 +80,7 @@ impl Workspace {
         driver: &Arc<Driver>,
         session: &Session,
     ) -> Result<(), Error> {
-        if !session.has_idle_updates() || driver.lifetime.is_cancelled() {
+        if !session.is_alive() || !session.has_idle_updates() || driver.lifetime.is_cancelled() {
             return Ok(());
         }
         let Some((turn, entry, _occupancy)) = self.begin_continuation(thread, driver).await? else {
@@ -78,7 +88,8 @@ impl Workspace {
         };
         let run = turn.run;
         let cancel = &turn.cancel;
-        let mut transcript = Transcript::new(entry.to_string(), Arc::default());
+        let mut transcript =
+            Transcript::new(entry.to_string(), Arc::default()).with_usage(session.latest_usage());
         let result = driver
             .interpret(&turn, async {
                 let mut pending = session.idle_updates();
@@ -96,13 +107,7 @@ impl Workspace {
                             session.take_snapshot(),
                         )
                         .await?;
-                    for (id, status) in patches {
-                        if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) {
-                            open_patches.insert(id);
-                        } else {
-                            open_patches.remove(&id);
-                        }
-                    }
+                    update_open_patches(&mut open_patches, patches);
                     let idle = !transcript.has_open_tools() && open_patches.is_empty();
                     let deadline = if idle {
                         tool_deadline = None;
@@ -121,7 +126,7 @@ impl Workspace {
                             }
                             break;
                         }
-                        if idle && self.db.orm_read(move |db| Box::pin(async move { runs::has_queue(db, thread).await })).await? {
+                        if idle && self.has_queued_runs(thread).await? {
                             break 'continuation ContinuationEnd::Quiet;
                         }
                         tokio::select! {
@@ -168,6 +173,12 @@ impl Workspace {
         }
         driver.end();
         result
+    }
+
+    async fn has_queued_runs(&self, thread: ThreadId) -> Result<bool, Error> {
+        self.db
+            .orm_read(move |db| Box::pin(async move { runs::has_queue(db, thread).await }))
+            .await
     }
 
     /// Claims a run only while its checkout can be occupied.
