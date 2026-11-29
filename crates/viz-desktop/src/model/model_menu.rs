@@ -155,8 +155,8 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
         return None;
     }
     if let Some(draft) = model.selection.new_thread() {
-        let entry = draft
-            .active_harness(model.harnesses())
+        let entry = model
+            .resolve_launch_harness(Some(draft))
             .filter(|_| !model.launch_sending())?;
         return Some(PickerScope {
             target: OptionTarget::Draft(draft),
@@ -170,7 +170,7 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
         if !model.cache().has_projects() {
             return None;
         }
-        let entry = super::state::resolve_harness(None, model.harnesses())?;
+        let entry = model.resolve_launch_harness(None)?;
         return Some(PickerScope {
             target: OptionTarget::Home,
             harness: &entry.id,

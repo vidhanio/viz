@@ -515,6 +515,7 @@ impl Transcript {
                 Body::Tool(record) => {
                     if let Some(TimelineItem::Tool(tool)) =
                         indexed.and_then(|i| self.items.get_mut(i))
+                        && tool.entry == Some(id)
                     {
                         let mut parsed = project_tool(None, &record, true);
                         parsed.key.clone_from(&tool.key);
@@ -562,8 +563,13 @@ impl Transcript {
                 }
             }
             EntryData::ToolUpdate { entry, record } => {
-                self.update_tool(entry, id, &record, None);
-                changed = true;
+                if let Some(&index) = self.entry_indices.get(&entry)
+                    && let Some(TimelineItem::Tool(tool)) = self.items.get(index)
+                    && tool.entry == Some(id)
+                {
+                    self.update_tool(entry, id, &record, None);
+                    changed = true;
+                }
             }
             EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => {}
         }

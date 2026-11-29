@@ -581,6 +581,12 @@ pub(super) fn apply_attachments_loaded(
             }
         }
     }
+    if let AttachmentTarget::Draft(id) = target {
+        model
+            .cache_mut()
+            .launch_drafts
+            .retain(|waiting| waiting.thread.id != id || !waiting.draft.is_empty());
+    }
     if !errors.is_empty() {
         effects.push(Effect::Toast {
             title: "Couldn’t attach files".into(),

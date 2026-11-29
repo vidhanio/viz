@@ -70,9 +70,9 @@ pub(super) fn update(model: &mut Model, msg: SelectionMsg) -> Vec<Effect> {
             }
             effects.push(focus_draft());
         }
-        SelectionMsg::ToggleDraftRemoteBase => toggle_draft_remote_base(model),
+        SelectionMsg::ToggleDraftRemoteBase => toggle_draft_remote_base(model, &mut effects),
         SelectionMsg::ChooseDraftBranch { name, upstream } => {
-            choose_draft_branch(model, name, upstream, &mut effects);
+            choose_draft_branch(model, name, upstream.as_deref(), &mut effects);
         }
         SelectionMsg::MoveThread { thread, worktree } => {
             model.composer.open_picker = None;
@@ -136,7 +136,7 @@ fn start_without_project(model: &mut Model, effects: &mut Vec<Effect>) {
     effects.push(focus_draft());
 }
 
-fn toggle_draft_remote_base(model: &mut Model) {
+fn toggle_draft_remote_base(model: &mut Model, effects: &mut Vec<Effect>) {
     let project_path = model
         .selection
         .new_thread()
@@ -153,58 +153,39 @@ fn toggle_draft_remote_base(model: &mut Model) {
     let Some(draft) = model.editable_launch() else {
         return;
     };
-    draft.remote_base = !draft.remote_base;
+    let want_remote = !draft.remote_base;
     if let Some(WorktreeTarget::New { base, .. }) = &mut draft.worktree
         && let Some(current) = base.clone().or(project_branch)
     {
-        let next = if draft.remote_base {
-            branches
-                .iter()
-                .find(|branch| branch.name == current)
-                .map_or_else(
-                    || {
-                        if current.contains('/') {
-                            current.clone()
-                        } else {
-                            format!("origin/{current}")
-                        }
-                    },
-                    |branch| {
-                        if branch.remote {
-                            branch.name.clone()
-                        } else if let Some(upstream) = &branch.upstream {
-                            upstream.clone()
-                        } else if current.contains('/') {
-                            current.clone()
-                        } else {
-                            format!("origin/{current}")
-                        }
-                    },
-                )
+        if want_remote {
+            let Some(remote) =
+                crate::model::git::remote_branch_counterpart(&current, None, &branches)
+            else {
+                draft.remote_base = false;
+                effects.push(Effect::Toast {
+                    title: format!("No remote branch for {current}"),
+                    detail: Some("Choose a branch with a remote tracking ref.".into()),
+                    tone: crate::ui::Tone::Neutral,
+                });
+                return;
+            };
+            draft.remote_base = true;
+            *base = Some(remote);
         } else {
-            branches
-                .iter()
-                .find(|branch| {
-                    !branch.remote && branch.upstream.as_deref() == Some(current.as_str())
-                })
-                .map_or_else(
-                    || {
-                        current
-                            .strip_prefix("origin/")
-                            .unwrap_or(&current)
-                            .to_owned()
-                    },
-                    |branch| branch.name.clone(),
-                )
-        };
-        *base = Some(next);
+            draft.remote_base = false;
+            *base = Some(crate::model::git::local_branch_counterpart(
+                &current, &branches,
+            ));
+        }
+    } else {
+        draft.remote_base = want_remote;
     }
 }
 
 fn choose_draft_branch(
     model: &mut Model,
     name: String,
-    upstream: Option<String>,
+    upstream: Option<&str>,
     effects: &mut Vec<Effect>,
 ) {
     model.composer.open_picker = None;
@@ -213,15 +194,28 @@ fn choose_draft_branch(
     effects.push(Effect::SyncEdit(EditSync::Clear(
         EditTarget::DraftBranchQuery,
     )));
+    let branches = model
+        .selection
+        .new_thread()
+        .and_then(|draft| draft.project.as_deref())
+        .and_then(|path| model.checkouts(path))
+        .map(|checkouts| checkouts.branches.clone())
+        .unwrap_or_default();
     if let Some(draft) = model.editable_launch() {
         let base = if draft.remote_base {
-            upstream.unwrap_or_else(|| {
-                if name.contains('/') {
-                    name
-                } else {
-                    format!("origin/{name}")
-                }
-            })
+            if let Some(remote) =
+                crate::model::git::remote_branch_counterpart(&name, upstream, &branches)
+            {
+                remote
+            } else {
+                draft.remote_base = false;
+                effects.push(Effect::Toast {
+                    title: format!("No remote branch for {name}"),
+                    detail: Some("Using the local branch as the base.".into()),
+                    tone: crate::ui::Tone::Neutral,
+                });
+                name
+            }
         } else {
             name
         };

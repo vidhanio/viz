@@ -286,11 +286,8 @@ pub fn available_commands(model: &Model) -> &[SlashCommand] {
     if let Some(state) = model.thread_state() {
         return &state.commands;
     }
-    let chosen = model
-        .selection
-        .new_thread()
-        .and_then(|draft| draft.harness.as_deref());
-    super::state::resolve_harness(chosen, model.harnesses())
+    model
+        .resolve_launch_harness(model.selection.new_thread())
         .map_or(&[], |harness| harness.commands.as_slice())
 }
 

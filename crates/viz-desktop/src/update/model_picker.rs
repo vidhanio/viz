@@ -327,19 +327,32 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
         return true;
     }
     let harnesses = model.harnesses().to_vec();
+    let project_default = model
+        .selection
+        .new_thread()
+        .and_then(|draft| draft.project.as_deref())
+        .and_then(|path| model.cache().project(path))
+        .and_then(|project| project.settings.default_harness.clone());
     let Some(draft) = model.ensure_editable_launch() else {
         return false;
     };
-    if draft
-        .active_harness(&harnesses)
-        .is_none_or(|h| h.id != row.harness)
+    if crate::model::state::resolve_harness(
+        draft.harness.as_deref(),
+        project_default.as_deref(),
+        &harnesses,
+    )
+    .is_none_or(|h| h.id != row.harness)
     {
         draft.harness = Some(row.harness.clone());
         draft.options.clear();
         draft.access = None;
     }
     draft.options.insert(id.clone(), chosen);
-    let Some(harness) = draft.active_harness(&harnesses) else {
+    let Some(harness) = crate::model::state::resolve_harness(
+        draft.harness.as_deref(),
+        project_default.as_deref(),
+        &harnesses,
+    ) else {
         return true;
     };
     let (stale, fetch) = match ModelPicker::new(OptionTarget::Draft(draft), &harness.options) {

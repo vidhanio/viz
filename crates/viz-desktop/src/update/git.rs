@@ -123,7 +123,7 @@ fn branches(model: &mut Model, offset: Option<usize>, effects: &mut Vec<Effect>)
 fn choose_branch(
     model: &mut Model,
     name: String,
-    upstream: Option<String>,
+    upstream: Option<&str>,
     create: bool,
     effects: &mut Vec<Effect>,
 ) {
@@ -147,19 +147,21 @@ fn choose_branch(
             .as_ref()
             .and_then(|status| status.branch.clone())
     } else if remote_base {
-        Some(upstream.unwrap_or_else(|| {
-            if name.contains('/')
-                && model.git.branches.as_ref().is_some_and(|page| {
-                    page.branches
-                        .iter()
-                        .any(|branch| branch.name == name && branch.remote)
-                })
-            {
-                name.clone()
-            } else {
-                format!("origin/{name}")
-            }
-        }))
+        let branches = model
+            .git
+            .branches
+            .as_ref()
+            .map_or(&[][..], |page| page.branches.as_slice());
+        let Some(remote) = crate::model::git::remote_branch_counterpart(&name, upstream, branches)
+        else {
+            effects.push(Effect::Toast {
+                title: format!("No remote branch for {name}"),
+                detail: Some("Turn off Start from remote or pick a tracked branch.".into()),
+                tone: crate::ui::Tone::Neutral,
+            });
+            return;
+        };
+        Some(remote)
     } else {
         Some(name.clone())
     };
@@ -269,7 +271,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             name,
             upstream,
             create,
-        } => choose_branch(model, name, upstream, create, &mut effects),
+        } => choose_branch(model, name, upstream.as_deref(), create, &mut effects),
         GitMsg::Request(request) => send(model, request, &mut effects),
         GitMsg::Status(generation, thread, status)
             if model.git.generation == Some(generation)

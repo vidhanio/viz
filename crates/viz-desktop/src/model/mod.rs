@@ -505,13 +505,26 @@ impl Model {
             self.connected()
                 && self.cache().has_projects()
                 && self.connection.live.harness_request.is_none()
-                && state::resolve_harness(None, self.harnesses()).is_some()
+                && self.resolve_launch_harness(None).is_some()
         };
         ready
             && self.selection.new_thread().is_none_or(|thread| {
                 self.connection.live.harness_request.is_none()
-                    && thread.active_harness(self.harnesses()).is_some()
+                    && self.resolve_launch_harness(Some(thread)).is_some()
             })
+    }
+
+    /// Resolves the effective harness for a launch draft or the Home composer:
+    /// explicit draft choice (when configured) -> project default harness
+    /// (when configured) -> server default -> first configured harness.
+    #[must_use]
+    pub fn resolve_launch_harness(&self, draft: Option<&NewThread>) -> Option<&Harness> {
+        let chosen = draft.and_then(|thread| thread.harness.as_deref());
+        let project_default = draft
+            .and_then(|thread| thread.project.as_deref())
+            .and_then(|path| self.cache().project(path))
+            .and_then(|project| project.settings.default_harness.as_deref());
+        state::resolve_harness(chosen, project_default, self.harnesses())
     }
 
     /// Whether any non-archived thread in the active environment is unread.

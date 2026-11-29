@@ -39,7 +39,11 @@ pub fn sync(app: &mut Desktop) {
             return None;
         };
         let name = question_fields(schema).get(step)?.name;
-        let value = app.model.requests.forms.get(&id)?.fields.get(name)?;
+        let form = app.model.requests.forms.get(&id)?;
+        if let Some(raw) = form.raw_inputs.get(name) {
+            return Some(raw.clone());
+        }
+        let value = form.fields.get(name)?;
         match value {
             FormValue::Text(text) => Some(text.clone()),
             FormValue::Number(number) => Some(number.to_string()),
@@ -104,8 +108,10 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
                 && let Some(value) =
                     numeric_choice(event, field.options.iter().map(|option| option.value))
             {
-                let value = value.to_owned();
-                select(app, id, field.kind, &value, tx);
+                if !tx.key_repeat() {
+                    let value = value.to_owned();
+                    select(app, id, field.kind, &value, tx);
+                }
                 return true;
             }
             return false;
@@ -122,11 +128,13 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
             RequestBody::Question { .. } => None,
         });
     if let Some((id, option)) = permission_choice {
-        dispatch(
-            app,
-            RequestMsg::Answer(id, RequestAnswer::Permission { option }),
-            tx,
-        );
+        if !tx.key_repeat() {
+            dispatch(
+                app,
+                RequestMsg::Answer(id, RequestAnswer::Permission { option }),
+                tx,
+            );
+        }
         return true;
     }
     false

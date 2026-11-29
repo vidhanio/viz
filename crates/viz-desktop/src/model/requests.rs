@@ -56,6 +56,9 @@ pub struct Form {
     pub step: usize,
     pub collapsed: bool,
     pub fields: BTreeMap<String, FormValue>,
+    /// Unparsed raw text retained per field so stepping Back and returning
+    /// preserves partial or invalid edits (such as `-` in a number field).
+    pub raw_inputs: BTreeMap<String, String>,
     pub error: Option<String>,
 }
 

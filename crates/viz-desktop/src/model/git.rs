@@ -1,8 +1,69 @@
 //! Git workspace state and responsive details layout.
 
-use viz_client::protocol::{BranchList, GitStatus, ThreadId};
+use viz_client::protocol::{BranchList, GitBranch, GitStatus, ThreadId};
 
 pub const CARD_WIDTH: f32 = 280.0;
+
+/// Resolves the remote tracking counterpart for `name` using known `GitBranch`
+/// metadata. Never fabricates an unverified `origin/...` ref or treats a local
+/// branch containing `/` (such as `feature/topic`) as remote.
+#[must_use]
+pub fn remote_branch_counterpart(
+    name: &str,
+    upstream: Option<&str>,
+    branches: &[GitBranch],
+) -> Option<String> {
+    if let Some(branch) = branches.iter().find(|branch| branch.name == name) {
+        if branch.remote {
+            return Some(branch.name.clone());
+        }
+        if let Some(tracked) = branch.upstream.as_deref() {
+            return Some(tracked.to_owned());
+        }
+    }
+    if let Some(tracked) = upstream {
+        return Some(tracked.to_owned());
+    }
+    let origin_candidate = format!("origin/{name}");
+    if let Some(remote) = branches
+        .iter()
+        .find(|branch| branch.remote && branch.name == origin_candidate)
+    {
+        return Some(remote.name.clone());
+    }
+    let suffix = format!("/{name}");
+    let mut matching = branches
+        .iter()
+        .filter(|branch| branch.remote && branch.name.ends_with(&suffix));
+    let first = matching.next()?;
+    matching.next().is_none().then(|| first.name.clone())
+}
+
+/// Resolves the local branch corresponding to `name` when switching off
+/// remote-base mode.
+#[must_use]
+pub fn local_branch_counterpart(name: &str, branches: &[GitBranch]) -> String {
+    if let Some(local) = branches
+        .iter()
+        .find(|branch| !branch.remote && branch.name == name)
+    {
+        return local.name.clone();
+    }
+    if let Some(local) = branches
+        .iter()
+        .find(|branch| !branch.remote && branch.upstream.as_deref() == Some(name))
+    {
+        return local.name.clone();
+    }
+    if let Some((_, short)) = name.split_once('/')
+        && let Some(local) = branches
+            .iter()
+            .find(|branch| !branch.remote && branch.name == short)
+    {
+        return local.name.clone();
+    }
+    name.to_owned()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Density {

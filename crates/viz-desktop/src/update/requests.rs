@@ -49,10 +49,17 @@ fn step_back(model: &mut Model, id: HarnessRequestId, text: String) {
         if let Some(field) = steps.get(form.step)
             && field.options.is_empty()
         {
+            if text.is_empty() {
+                form.raw_inputs.remove(field.name);
+            } else {
+                form.raw_inputs.insert(field.name.to_owned(), text.clone());
+            }
             if text.trim().is_empty() {
                 form.fields.remove(field.name);
             } else if let Ok(value) = field.parse_text(text) {
                 form.fields.insert(field.name.to_owned(), value);
+            } else {
+                form.fields.remove(field.name);
             }
         }
     }
@@ -111,6 +118,11 @@ pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
         }
         let selectable = !field.options.is_empty();
         if let Some(text) = text.filter(|_| !selectable) {
+            if text.is_empty() {
+                form.raw_inputs.remove(name);
+            } else {
+                form.raw_inputs.insert(name.to_owned(), text.clone());
+            }
             if text.trim().is_empty() {
                 form.fields.remove(name);
             } else {
@@ -119,6 +131,7 @@ pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
                         form.fields.insert(name.to_owned(), value);
                     }
                     Err(error) => {
+                        form.fields.remove(name);
                         form.error = Some(
                             match error {
                                 FormParseError::InvalidInteger => "Enter a whole number.",

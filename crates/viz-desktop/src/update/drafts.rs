@@ -81,7 +81,14 @@ pub(super) fn leave(model: &mut Model, effects: &mut Vec<Effect>) {
     model.composer.draft_dirty = false;
     let draft = mem::take(&mut model.composer.draft);
     match mem::take(&mut model.selection.target) {
-        ActiveTarget::Draft(thread) if !draft.is_empty() => {
+        ActiveTarget::Draft(thread)
+            if !draft.is_empty()
+                || model
+                    .connection
+                    .live
+                    .attachment_reads
+                    .contains(&crate::model::AttachmentTarget::Draft(thread.id)) =>
+        {
             model.cache_mut().launch_drafts.push(LaunchDraft {
                 thread: *thread,
                 draft,

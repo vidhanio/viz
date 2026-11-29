@@ -48,11 +48,14 @@ pub(super) fn send_input(
     let prompt = viz_client::core::codec::encode(&submitted);
     let environment = model.active_env_key().to_owned();
     let (target, request, fingerprint) = if let Some(thread) = model.selection.new_thread() {
+        let harness = model
+            .resolve_launch_harness(Some(thread))
+            .map(|runner| runner.id.clone());
         let params = LaunchThread {
             placement: viz_client::protocol::Placement {
                 project: thread.project.clone(),
                 worktree: thread.worktree.clone(),
-                harness: thread.harness.clone(),
+                harness,
                 ..viz_client::protocol::Placement::default()
             },
             options: thread.options.clone(),

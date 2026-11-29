@@ -290,7 +290,7 @@ impl AccessView<'_> {
 #[must_use]
 pub fn access_view(model: &Model) -> Option<AccessView<'_>> {
     if let Some(draft) = model.selection.new_thread() {
-        let harness = draft.active_harness(model.harnesses())?;
+        let harness = model.resolve_launch_harness(Some(draft))?;
         let offered = harness.access.as_slice();
         let current = draft
             .access
@@ -308,7 +308,7 @@ pub fn access_view(model: &Model) -> Option<AccessView<'_>> {
         if !model.connected() || !model.cache().has_projects() {
             return None;
         }
-        let harness = super::state::resolve_harness(None, model.harnesses())?;
+        let harness = model.resolve_launch_harness(None)?;
         let offered = harness.access.as_slice();
         let current = offered
             .iter()
