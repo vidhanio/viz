@@ -18,11 +18,12 @@ use tokio::sync::{mpsc, oneshot};
 use viz_acp::{ClientEvents, ClientRequest, TerminalAccess};
 use viz_protocol::{
     AccessMode, AnswerRequest, AnsweredBy, HarnessRequestId, OptionValue, RequestAnswer,
-    RequestBody, RequestState, RunId, RunRequest, SetProjectAccess, ThreadId, Withdrawal,
+    RequestBody, RequestState, RunId, RunRequest, RunStatus, SetProjectAccess, ThreadId,
+    Withdrawal,
 };
 
 use super::{
-    Workspace,
+    Workspace, runs,
     sessions::StoredCatalog,
     sql,
     store::{self, StoredRequest, StoredThread},
@@ -136,11 +137,10 @@ impl Workspace {
     /// Answers at once under full access; otherwise records the request for
     /// the thread's active run. Requests outside a run are refused.
     async fn admit(&self, thread: ThreadId, body: RequestBody) -> Result<Admitted, Error> {
-        let Some(run) = self
-            .workers
-            .get(thread)
-            .and_then(|driver| driver.active_run())
-        else {
+        let Some(driver) = self.workers.get(thread) else {
+            return Ok(Admitted::Refuse);
+        };
+        let Some(run) = driver.active_run() else {
             return Ok(Admitted::Refuse);
         };
         let updates = Arc::clone(&self.updates);
@@ -148,6 +148,12 @@ impl Workspace {
         let admitted = self
             .db
             .orm_write(async move |mut db| {
+                if !driver.is_current(run)
+                    || driver.stopping(run)
+                    || runs::status(&mut db, thread, run).await? != Some(RunStatus::Running)
+                {
+                    return Ok(Admitted::Refuse);
+                }
                 let binding = StoredThread::require(&mut db, thread)
                     .await?
                     .into_binding()?;
@@ -209,6 +215,7 @@ impl Workspace {
             answer,
         } = input;
         let requests = Arc::clone(&self.requests);
+        let environment = self.environment.clone();
         let (request, delivered) = self
             .db
             .orm_write(async move |mut db| {
@@ -224,7 +231,7 @@ impl Workspace {
                 let asker = Asker {
                     parent: binding
                         .parent
-                        .filter(|_| binding.parent_environment.is_none()),
+                        .filter(|_| binding.is_local_origin(&environment)),
                 };
                 request.state = requests::decide(
                     &request.state,

@@ -7,7 +7,7 @@ use viz_protocol::{ForkPoint, ForkThread, Forked, Prompt, ThreadId};
 
 use super::{
     Workspace,
-    attachments::copy_prompt_attachments,
+    attachments::copy_attachments,
     sql,
     store::{self, Handoff, History, NewThread, SavedSession, StoredThread},
     worktree::{self, Placement},
@@ -280,7 +280,13 @@ impl Workspace {
                     .await?;
                     let shared = history.copy_history(tx, source, thread, &cut).await?;
                     if let Some(prompt) = &prompt {
-                        copy_prompt_attachments(tx, source, thread, prompt.attachments()).await?;
+                        copy_attachments(
+                            tx,
+                            source,
+                            thread,
+                            prompt.attachments().map(|item| item.id),
+                        )
+                        .await?;
                     }
                     StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
                         .update()

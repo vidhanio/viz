@@ -12,7 +12,7 @@ use super::{
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
     sql,
-    store::{self, Handoff, PreparedEntry, Publisher, StoredThread},
+    store::{Handoff, PreparedEntry, Publisher, StoredThread},
     worker::{Driver, Turn},
 };
 use crate::{
@@ -169,9 +169,8 @@ impl Workspace {
             Err(error) => Err(error),
         };
         if let Err(error) = &result {
-            self.abandon(thread, run, error).await;
+            self.abandon(thread, driver, run, error).await;
         }
-        driver.end();
         result
     }
 
@@ -228,6 +227,7 @@ impl Workspace {
         self.db
             .orm_write(async move |mut db| {
                 if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
+                    driver.end();
                     requests.release_run(run);
                     let _ = updates.live(thread, None);
                     return Ok(());
@@ -259,6 +259,7 @@ impl Workspace {
                     .await
                 })
                 .await?;
+                driver.end();
                 requests.release_run(run);
                 let _ = updates.live(thread, None);
                 Ok(())
@@ -273,8 +274,15 @@ impl Workspace {
     /// Settles it as orphaned, with its end entry, lifecycle, and follow-ups,
     /// like any other run; only if that fails too is it marked failed with a
     /// bare update.
-    pub(super) async fn abandon(&self, thread: ThreadId, run: RunId, error: &Error) {
-        self.requests.release_run(run);
+    pub(super) async fn abandon(
+        &self,
+        thread: ThreadId,
+        driver: &Arc<Driver>,
+        run: RunId,
+        error: &Error,
+    ) {
+        let driver = Arc::clone(driver);
+        let requests = Arc::clone(&self.requests);
         let message = format!("settling the run failed: {error}");
         let updates = Arc::clone(&self.updates);
         let environment = self.environment.clone();
@@ -310,6 +318,8 @@ impl Workspace {
                         runs::mark_failed(&mut db, run, message).await
                     }
                 };
+                driver.end();
+                requests.release_run(run);
                 let _ = updates.live(thread, None);
                 outcome
             })
@@ -332,31 +342,29 @@ impl Workspace {
         let files =
             attachments::materialize(self, thread, claim.id, claim.prompt.attachments().collect())
                 .await?;
-        let mut prompt = claim.prompt;
-        let (cwd, handoff) = self
+        let prompt = claim.prompt;
+        let (cwd, handoff, saved) = self
             .db
             .orm_snapshot(move |tx| {
                 Box::pin(async move {
                     let binding = StoredThread::require(tx, thread).await?.into_binding()?;
-                    let note = match binding.session.handoff {
+                    let handoff = match &binding.session.handoff {
+                        Some(Handoff::Forked { session: Some(_) }) | None => None,
                         Some(from) => {
-                            Some(handoff_note(tx, thread, &binding.checkout.cwd, &from).await?)
+                            Some(handoff_note(tx, thread, &binding.checkout.cwd, from).await?)
                         }
-                        None => None,
                     };
-                    Ok((binding.checkout.cwd, note))
+                    Ok((binding.checkout.cwd, handoff, binding.session))
                 })
             })
             .await?;
-        if let Some(note) = &handoff {
-            prompt.text.insert_str(0, note);
-        }
         let id = session.id().to_owned();
         let id = id.as_str();
         let outcome = session
             .prompt(
                 Prompt {
                     prompt: &prompt,
+                    handoff: handoff.as_deref(),
                     cwd: std::path::Path::new(&cwd),
                     turn: claim.entry.to_string(),
                     run: claim.id,
@@ -371,21 +379,11 @@ impl Workspace {
                 },
             )
             .await;
-        if handoff.is_some() && outcome.is_ok() {
-            self.db
-                .orm_write_tx(move |tx| {
-                    Box::pin(async move {
-                        let mut record = StoredThread::require(tx, thread).await?;
-                        let mut session = record.saved_session()?;
-                        session.handoff = None;
-                        record
-                            .update()
-                            .session(store::json(&session)?)
-                            .exec(tx)
-                            .await?;
-                        Ok(())
-                    })
-                })
+        let restorable = session.is_restorable().then_some(id);
+        let handoff_consumed = saved.handoff.is_some() && outcome.is_ok();
+        let pending_handoff = saved.handoff.filter(|_| !handoff_consumed);
+        if restorable != saved.session_id.as_deref() || handoff_consumed {
+            self.persist_session_binding(thread, restorable.map(str::to_owned), pending_handoff)
                 .await?;
         }
         outcome.map_err(Error::from)

@@ -1,12 +1,16 @@
 //! Copy a thread's history into its fork.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use toasty::{Executor, stmt::Value};
 use viz_protocol::{EntryId, Prompt, RunId, ThreadId};
 
 use super::{
-    super::{attachments::copy_prompt_attachments, blobs::BlobStore, runs::StoredRun},
+    super::{
+        attachments::{copy_attachments, media_blob},
+        blobs::BlobStore,
+        runs::StoredRun,
+    },
     transcript::{self, PreparedEntry, StoredEntry, StoredEntryKind},
 };
 use crate::{
@@ -98,6 +102,7 @@ pub(in crate::workspace) async fn fork_prompt(
 pub(in crate::workspace) struct History {
     entries: Vec<CopiedEntry>,
     ids: HashMap<EntryId, EntryId>,
+    media: HashSet<String>,
     last: Option<EntryId>,
 }
 
@@ -110,6 +115,7 @@ struct CopiedEntry {
 impl History {
     /// Unchanged records share their existing blobs. Tool updates whose
     /// target changes need their revised payload staged before the write.
+    /// Media projections retain the blob reference for the membership ledger.
     pub(in crate::workspace) async fn prepare(
         db: &mut dyn Executor,
         blobs: &BlobStore,
@@ -127,6 +133,12 @@ impl History {
             .await?;
         let mut history = Self::default();
         for original in rows {
+            if matches!(original.kind, StoredEntryKind::Transcript)
+                && let NewEntry::Transcript(entry) = original.projection()?
+                && let Some(blob) = media_blob(&entry.body)
+            {
+                history.media.insert(blob.id.clone());
+            }
             let id = EntryId::new();
             let original_id = original.entry_id()?;
             let rewritten = if matches!(original.kind, StoredEntryKind::ToolUpdate)
@@ -165,6 +177,7 @@ impl History {
                 entry.original.copy_to(db, fork, entry.id).await?;
             }
         }
+        copy_attachments(db, source, fork, self.media.iter().cloned()).await?;
         for run in &cut.runs {
             let Some(run) = StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
                 .first()
@@ -180,7 +193,13 @@ impl History {
                     .and_then(|entry| self.ids.get(&entry))
                     .map(|id| id.as_uuid().as_bytes().to_vec()))
             };
-            copy_prompt_attachments(db, source, fork, run.prompt.0.attachments()).await?;
+            copy_attachments(
+                db,
+                source,
+                fork,
+                run.prompt.0.attachments().map(|item| item.id),
+            )
+            .await?;
             StoredRun::create()
                 .id(RunId::new().as_uuid().as_bytes().to_vec())
                 .thread(fork.as_uuid().as_bytes().to_vec())

@@ -423,27 +423,41 @@ pub(crate) struct LocalNew<'a> {
     pub(crate) request_id: Option<&'a str>,
 }
 
+#[derive(Default)]
+pub(crate) struct ReleasedTasks {
+    pub(crate) stopped: Vec<TaskId>,
+    pub(crate) removed: Vec<TaskId>,
+}
+
 /// Release what a deleted thread delegated, and its stop requests. Tasks still
 /// under way are stopped first (see [`decisions::orphan`]).
-pub(crate) async fn release(db: &mut dyn Executor, parent: ThreadId) -> Result<(), Error> {
+pub(crate) async fn release(
+    db: &mut dyn Executor,
+    parent: ThreadId,
+) -> Result<ReleasedTasks, Error> {
     let key = parent.as_uuid().as_bytes().to_vec();
     let tasks = StoredTask::filter(StoredTask::fields().parent().eq(key.clone()))
         .exec(db)
         .await?;
+    let mut released = ReleasedTasks::default();
     for task in tasks {
         let task = task.into_record()?;
         match decisions::orphan(&task.state) {
             Orphan::Remove => {
                 StoredTask::delete_by_id(db, task.id.as_uuid().as_bytes().to_vec()).await?;
+                released.removed.push(task.id);
             }
-            Orphan::Stop(next) => save_task(db, task.id, next).await?,
+            Orphan::Stop(next) => {
+                save_task(db, task.id, next).await?;
+                released.stopped.push(task.id);
+            }
         }
     }
     StoppedTaskRun::filter(StoppedTaskRun::fields().thread().eq(key))
         .delete()
         .exec(db)
         .await?;
-    Ok(())
+    Ok(released)
 }
 
 pub(super) async fn insert(db: &mut dyn Executor, new: New<'_>) -> Result<(), Error> {

@@ -106,13 +106,12 @@ impl Workspace {
                 OpenSession::Fork { .. } if fell_back => {
                     Some(Some(Handoff::Forked { session: None }))
                 }
-                OpenSession::Fork { .. } => Some(None),
-                OpenSession::Restore { .. } | OpenSession::New => None,
+                OpenSession::Fork { .. } if running.is_restorable() => Some(None),
+                OpenSession::Fork { .. } | OpenSession::Restore { .. } | OpenSession::New => None,
             };
-            if session.session_id.as_deref() != Some(running.id()) || handoff.is_some() {
-                let handoff = handoff.as_ref().unwrap_or(&session.handoff);
-                let running_id = running.id().to_owned();
-                let handoff = handoff.clone();
+            let running_id = running.is_restorable().then(|| running.id().to_owned());
+            if session.session_id != running_id || handoff.is_some() {
+                let handoff = handoff.unwrap_or_else(|| session.handoff.clone());
                 self.persist_session_binding(thread, running_id, handoff)
                     .await?;
             }
@@ -152,10 +151,10 @@ impl Workspace {
         })
     }
 
-    async fn persist_session_binding(
+    pub(super) async fn persist_session_binding(
         &self,
         thread: ThreadId,
-        running_id: String,
+        running_id: Option<String>,
         handoff: Option<Handoff>,
     ) -> Result<(), Error> {
         self.db
@@ -163,7 +162,7 @@ impl Workspace {
                 Box::pin(async move {
                     let mut record = StoredThread::require(tx, thread).await?;
                     let mut session = record.saved_session()?;
-                    session.session_id = Some(running_id);
+                    session.session_id = running_id;
                     session.handoff = handoff;
                     record
                         .update()
@@ -481,7 +480,6 @@ pub(super) async fn persist_snapshot(
         record.user_title,
         snapshot.title.as_deref(),
     );
-    session.session_id = Some(snapshot.session_id);
     session.options = snapshot.options;
     session.commands = snapshot.commands.into_iter().map(slash_command).collect();
     session.images = snapshot.images;

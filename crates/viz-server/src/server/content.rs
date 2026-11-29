@@ -105,7 +105,9 @@ const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) 
     match request {
         ContentRequest::GetAttachment { .. } => (attachment, "content.getAttachment"),
         ContentRequest::GetFile { .. } => (MethodScope::OPERATOR, "content.getFile"),
-        ContentRequest::GetEntry { .. } => (attachment, "content.getEntry"),
+        ContentRequest::GetEntry { .. } => {
+            (attachment.union(MethodScope::PEER_TOOL), "content.getEntry")
+        }
         ContentRequest::UploadChunk { .. } => (stage, "content.uploadChunk"),
         ContentRequest::UploadStage { .. } => (stage, "content.uploadStage"),
         ContentRequest::UploadFinish { .. } => (attachment, "content.uploadFinish"),

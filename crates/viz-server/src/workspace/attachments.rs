@@ -14,7 +14,7 @@ use viz_protocol::{
 
 use super::{
     Workspace,
-    reconcile::{BlobPermit, ResourceLeases},
+    reconcile::{BlobPermit, ResourceLeases, StoredBlobRelease},
     store::{self, StoredThread},
     thumbs,
 };
@@ -70,9 +70,7 @@ const TOTAL_LIMIT: usize = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
 /// `thread_attachments` rows commit.
 #[derive(Debug)]
 pub(super) struct ExtractedMedia {
-    blob: String,
-    mime: String,
-    size: u64,
+    blob: MediaBlob,
     _permit: BlobPermit,
 }
 
@@ -90,21 +88,18 @@ pub(super) async fn stage_committed(
     size: u64,
     permit: BlobPermit,
 ) -> Result<BlobInfo, Error> {
-    validate_name(&name)?;
-    if size > TOTAL_LIMIT as u64 {
-        return Err(too_large());
-    }
     let now = store::now();
     let blob_for_write = blob_id.clone();
     let mime_for_write = mime.clone();
-    workspace
+    let committed = workspace
         .db
         .orm_write_tx(move |tx| {
             Box::pin(
                 async move { record_blob(tx, blob_for_write, size, mime_for_write, now).await },
             )
         })
-        .await?;
+        .await;
+    release_failed_upload(workspace, &blob_id, committed).await?;
     workspace.leases.mark_client_staged(principal_key, &blob_id);
     if thumbs::is_raster_image_mime(&mime) {
         let _ = ensure_preview(workspace, &blob_id, &mime, size).await;
@@ -118,6 +113,36 @@ pub(super) async fn stage_committed(
         },
         size,
     })
+}
+
+/// A failed upload commit can leave an adopted file without metadata.
+async fn release_failed_upload(
+    workspace: &Workspace,
+    blob: &str,
+    committed: Result<(), Error>,
+) -> Result<(), Error> {
+    if let Err(error) = committed {
+        let id = blob.to_owned();
+        let released = workspace
+            .db
+            .orm_write_tx(move |tx| {
+                Box::pin(async move {
+                    if StoredBlob::filter_by_id(&id).count().exec(tx).await? == 0 {
+                        StoredBlobRelease::upsert_by_id(id)
+                            .or_ignore()
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        if let Err(release_error) = released {
+            tracing::warn!(%blob, %release_error, "recording failed upload release");
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Ensures a persisted 1024 px preview blob exists for oversized raster
@@ -338,27 +363,42 @@ pub(super) async fn extract_media_blobs(
     for output in entries {
         if let Output::Entry(entry) = output
             && let Body::Media(media) = &mut entry.body
-            && let Some(item) = extract_media(workspace, media).await?
+            && let Some(permit) = extract_media(workspace, media).await?
+            && let Some(blob) = media_blob(&entry.body)
         {
-            extracted.push(item);
+            extracted.push(ExtractedMedia {
+                blob: blob.clone(),
+                _permit: permit,
+            });
         }
     }
     if let Some(live) = live {
         for entry in &mut live.entries {
             if let Body::Media(media) = &mut entry.body
-                && let Some(item) = extract_media(workspace, media).await?
+                && let Some(permit) = extract_media(workspace, media).await?
+                && let Some(blob) = media_blob(&entry.body)
             {
-                extracted.push(item);
+                extracted.push(ExtractedMedia {
+                    blob: blob.clone(),
+                    _permit: permit,
+                });
             }
         }
     }
     Ok(extracted)
 }
 
+pub(super) fn media_blob(body: &Body) -> Option<&MediaBlob> {
+    match body {
+        Body::Media(media) => media.blob.as_ref(),
+        _ => None,
+    }
+}
+
 async fn extract_media(
     workspace: &Workspace,
     media: &mut Media,
-) -> Result<Option<ExtractedMedia>, Error> {
+) -> Result<Option<BlobPermit>, Error> {
     if media.blob.is_some() {
         return Ok(None);
     }
@@ -421,16 +461,11 @@ async fn extract_media(
     let (blob_id, size, permit) = workspace.blobs.put(bytes).await?;
     strip_inline_media_data(media);
     media.blob = Some(MediaBlob {
-        id: blob_id.clone(),
-        mime: mime.clone(),
-        size,
-    });
-    Ok(Some(ExtractedMedia {
-        blob: blob_id,
+        id: blob_id,
         mime,
         size,
-        _permit: permit,
-    }))
+    });
+    Ok(Some(permit))
 }
 
 fn strip_inline_media_data(media: &mut Media) {
@@ -462,17 +497,17 @@ pub(super) async fn link_media_blobs(
     items: &[ExtractedMedia],
 ) -> Result<(), Error> {
     let now = store::now();
-    for item in items {
-        record_blob(db, item.blob.clone(), item.size, item.mime.clone(), now).await?;
+    for ExtractedMedia { blob, .. } in items {
+        record_blob(db, blob.id.clone(), blob.size, blob.mime.clone(), now).await?;
         StoredThreadAttachment::upsert_by_thread_and_id(
             thread.as_uuid().as_bytes().to_vec(),
-            &item.blob,
+            &blob.id,
         )
         .on_create(|create| {
             create
-                .blob(&item.blob)
-                .name(format!("media-{}", &item.blob[..8]))
-                .mime(&item.mime)
+                .blob(&blob.id)
+                .name(format!("media-{}", &blob.id[..8]))
+                .mime(&blob.mime)
         })
         .or_ignore()
         .exec(db)
@@ -481,16 +516,16 @@ pub(super) async fn link_media_blobs(
     Ok(())
 }
 
-pub(super) async fn copy_prompt_attachments(
+pub(super) async fn copy_attachments(
     db: &mut dyn Executor,
     source: ThreadId,
     target: ThreadId,
-    attachments: impl Iterator<Item = PromptAttachment> + Send,
+    ids: impl Iterator<Item = String> + Send,
 ) -> Result<(), Error> {
-    for attachment in attachments {
+    for id in ids {
         if let Some(row) = StoredThreadAttachment::filter_by_thread_and_id(
             source.as_uuid().as_bytes().to_vec(),
-            attachment.id.as_str(),
+            id,
         )
         .first()
         .exec(db)
@@ -581,15 +616,11 @@ pub(super) async fn store_committed(
     size: u64,
     permit: BlobPermit,
 ) -> Result<BlobInfo, Error> {
-    validate_name(&name)?;
-    if size > TOTAL_LIMIT as u64 {
-        return Err(too_large());
-    }
     let now = store::now();
     let blob_for_tx = blob_id.clone();
     let name_for_tx = name.clone();
     let mime_for_tx = mime.clone();
-    workspace
+    let committed = workspace
         .db
         .orm_write_tx(move |tx| {
             Box::pin(async move {
@@ -602,7 +633,8 @@ pub(super) async fn store_committed(
                 Ok(())
             })
         })
-        .await?;
+        .await;
+    release_failed_upload(workspace, &blob_id, committed).await?;
     if thumbs::is_raster_image_mime(&mime) {
         let _ = ensure_preview(workspace, &blob_id, &mime, size).await;
     }
@@ -694,6 +726,7 @@ pub(super) async fn materialize(
     if refs.is_empty() {
         return Ok(Vec::new());
     }
+    let _files = workspace.leases.read_blob_files().await;
     let resolved = workspace
         .db
         .orm_snapshot(move |tx| {
@@ -775,7 +808,7 @@ async fn lookup(
     }))
 }
 
-fn validate_name(name: &str) -> Result<(), Error> {
+pub(super) fn validate_name(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name == "."
         || name == ".."

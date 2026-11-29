@@ -753,6 +753,10 @@ pub(in crate::workspace) async fn entries_after(
 }
 
 impl StoredEntry {
+    pub(super) fn projection(&self) -> Result<NewEntry, Error> {
+        from_json(&self.data)
+    }
+
     pub(super) async fn read_data(
         &self,
         blobs: &super::super::blobs::BlobStore,
@@ -762,7 +766,7 @@ impl StoredEntry {
                 let bytes = u64::try_from(bytes).map_err(Error::corrupt)?;
                 serde_json::from_slice(&blobs.read(blob, bytes).await?).map_err(Error::corrupt)
             }
-            (None, None) => from_json(&self.data),
+            (None, None) => self.projection(),
             _ => Err(Error::corrupt("incomplete transcript payload reference")),
         }
     }

@@ -87,6 +87,8 @@ async fn collect_blob_metadata(
     Ok(())
 }
 
+/// Prompt and transcript media references are indexed by thread membership
+/// when committed or forked, so collecting them needs no payload parsing.
 /// Toasty 29e06a6 can drop sibling negated subqueries from a conjunction.
 async fn orphaned_blobs(db: &mut dyn Executor) -> Result<Vec<StoredBlobRelease>, Error> {
     use toasty::stmt::Value;
@@ -339,12 +341,17 @@ impl Workspace {
         }
     }
 
-    /// Rechecks active leases under the file gate before unlinking candidates.
+    /// Readers may save a generated preview while holding the file gate.
+    /// Waiting for that gate on the SQLite writer would deadlock their commits,
+    /// so a busy gate defers collection to the next reconciliation.
     async fn gc_blobs(&self) -> Result<(), Error> {
         let leases = Arc::clone(&self.leases);
         let root = self.blobs.root().to_owned();
         self.db
             .orm_write(async move |mut db| {
+                let Ok(files) = leases.blob_files.clone().try_write_owned() else {
+                    return Ok(());
+                };
                 let active = {
                     let mut state = leases.lock();
                     state.expire_stages();
@@ -361,7 +368,6 @@ impl Workspace {
                     .select(StoredBlobRelease::fields().id())
                     .exec(&mut db)
                     .await?;
-                let files = leases.blob_files.clone().write_owned().await;
                 let candidates = {
                     let state = leases.lock();
                     let active = state.active_blobs();
@@ -494,7 +500,10 @@ impl Workspace {
             let scratch: Vec<PathBuf> = list_child_entries(&scratch_root)
                 .into_iter()
                 .map(|(_, path)| path)
-                .filter(|path| !leases.is_scratch_leased(path))
+                .filter(|path| {
+                    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                    !leases.is_scratch_leased(&canonical)
+                })
                 .collect();
             (attachments, scratch)
         })
@@ -518,7 +527,6 @@ impl Workspace {
                 let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if !live_paths.contains(&path)
                     && !live_paths.contains(&canonical)
-                    && !leases.is_scratch_leased(&path)
                     && !leases.is_scratch_leased(&canonical)
                 {
                     remove_path(&path, "orphaned scratch directory");

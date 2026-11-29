@@ -13,6 +13,8 @@ use super::{
     Workspace,
     admission::selection,
     attachments,
+    drafts::thread_draft_id,
+    notifications::EntityChange,
     reconcile::StoredWorktreeRelease,
     runs::{self, NewRun},
     sql,
@@ -610,10 +612,10 @@ impl Workspace {
             .map(|(path, token, _)| (path.clone(), token.clone()));
         let workers = Arc::clone(&self.workers);
         let updates = Arc::clone(&self.updates);
-        let (driver, binding) = self
+        let (driver, binding, tasks, draft) = self
             .db
             .orm_write(async move |mut db| {
-                let binding = sql::orm_transaction(&mut db, async |tx| {
+                let (binding, tasks, draft) = sql::orm_transaction(&mut db, async |tx| {
                     let record = StoredThread::require(tx, thread).await?;
                     let binding = record.into_binding()?;
                     if let Some((path, token)) = release {
@@ -627,17 +629,18 @@ impl Workspace {
                             .exec(tx)
                             .await?;
                     }
-                    tasks::store::release(tx, thread).await?;
+                    let tasks = tasks::store::release(tx, thread).await?;
+                    let draft = thread_draft_id(tx, thread).await?;
                     StoredThread::delete_by_id(tx, thread.as_uuid().as_bytes().to_vec()).await?;
-                    Ok(binding)
+                    Ok((binding, tasks, draft))
                 })
                 .await?;
                 updates.remove(thread);
                 let driver = workers.remove(thread);
-                Ok((driver, binding))
+                Ok((driver, binding, tasks, draft))
             })
             .await?;
-        self.thread_removed(thread);
+        self.publish_deletion(thread, tasks, draft);
         self.due.notify_one();
         if let Some(driver) = driver {
             driver.close().await;
@@ -657,5 +660,23 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+
+    fn publish_deletion(
+        &self,
+        thread: ThreadId,
+        tasks: tasks::store::ReleasedTasks,
+        draft: Option<viz_protocol::DraftId>,
+    ) {
+        self.thread_removed(thread);
+        for task in tasks.stopped {
+            self.task_upserted(task, None);
+        }
+        for task in tasks.removed {
+            self.task_removed(task, None);
+        }
+        if let Some(draft) = draft {
+            self.emit_entity(EntityChange::DraftRemoved(draft));
+        }
     }
 }

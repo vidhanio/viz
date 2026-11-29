@@ -348,27 +348,14 @@ impl Tools {
         let environment = environment.unwrap_or(&self.peers.local);
         let link = Some((input.thread, environment));
         if let Some(wanted) = input.entry {
-            if environment == self.peers.local {
-                let entry = self.workspace.read_entry_raw(input.thread, wanted).await?;
-                return output(&views::whole(entry), link);
-            }
-            let request = ListEntries {
-                thread: input.thread,
-                anchor: EntryAnchor::Before {
-                    entry: EntryId::from_u128(wanted.as_uuid().as_u128().saturating_add(1)),
-                },
-                limit: Some(1),
+            let entry = if environment == self.peers.local {
+                self.workspace.read_entry_raw(input.thread, wanted).await?
+            } else {
+                self.peers
+                    .read_entry(environment, input.thread, wanted)
+                    .await?
             };
-            let mut page = self
-                .dispatch::<ListEntries, _>(environment, request, Duration::ZERO)
-                .await?;
-            return match page.entries.pop() {
-                Some(entry) if entry.id == wanted => output(&views::whole(entry), link),
-                _ => Err(Error::not_found(format!(
-                    "no entry {wanted} in thread {}",
-                    input.thread
-                ))),
-            };
+            return output(&views::whole(entry), link);
         }
         let request = ListEntries {
             thread: input.thread,

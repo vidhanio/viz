@@ -309,6 +309,37 @@ impl Peers {
         Ok(())
     }
 
+    pub(crate) async fn read_entry(
+        &self,
+        id: &str,
+        thread: viz_protocol::ThreadId,
+        entry: viz_protocol::EntryId,
+    ) -> Result<viz_protocol::Entry, Error> {
+        let peer = self.require(id)?;
+        let _permit = peer
+            .permits
+            .acquire()
+            .await
+            .map_err(|error| Self::finish_error(id, error.into()))?;
+        let reply = async {
+            let _ = peer.control(true).await?;
+            let client = peer.content(self.identity(id)).await?;
+            timeout(
+                RPC_TIMEOUT,
+                client.get_entry(thread, entry, viz_protocol::limits::ATTACHMENT_TOTAL_BYTES),
+            )
+            .await?
+            .map_err(PeerRpcError::from)
+        }
+        .await;
+        let bytes = Self::finish(id, reply)?;
+        Ok(viz_protocol::Entry {
+            id: entry,
+            full: None,
+            data: serde_json::from_slice(&bytes).map_err(Error::corrupt)?,
+        })
+    }
+
     fn require(&self, id: &str) -> Result<&Peer, Error> {
         self.get(id)
             .ok_or_else(|| Error::unavailable(format!("unknown environment {id}")))
@@ -378,7 +409,7 @@ pub(crate) enum PeerRpcError {
 impl Peer {
     async fn control(&self, wake_if_needed: bool) -> Result<Client, PeerRpcError> {
         let mut rx = self.state.subscribe();
-        {
+        let mut connecting = {
             let current = rx.borrow_and_update().clone();
             if let Some(client) = current.client() {
                 return Ok(client);
@@ -389,10 +420,12 @@ impl Peer {
                     _ => Err(PeerRpcError::Unavailable),
                 };
             }
-            if !matches!(current, LinkState::Connecting) {
+            let connecting = matches!(current, LinkState::Connecting);
+            if !connecting {
                 self.wake.notify_one();
             }
-        }
+            connecting
+        };
         let waited = timeout(CONNECT_TIMEOUT, async {
             loop {
                 if rx.changed().await.is_err() {
@@ -402,8 +435,13 @@ impl Peer {
                 match state {
                     LinkState::Connected(client) if !client.is_closed() => return Ok(client),
                     LinkState::Stalled { error, .. } => return Err(PeerRpcError::Stalled(error)),
-                    LinkState::Reconnecting { .. } => return Err(PeerRpcError::Unavailable),
-                    LinkState::Disconnected | LinkState::Connecting | LinkState::Connected(_) => {}
+                    LinkState::Reconnecting { .. } if connecting => {
+                        return Err(PeerRpcError::Unavailable);
+                    }
+                    LinkState::Connecting => connecting = true,
+                    LinkState::Disconnected
+                    | LinkState::Reconnecting { .. }
+                    | LinkState::Connected(_) => {}
                 }
             }
         })

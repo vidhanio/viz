@@ -19,7 +19,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     CancelTask, ClearTasks, Cleared, DelegateInput, DelegateTask, DeleteTask, Empty, ListTasks,
-    TaskId, TaskList, TaskResult, TaskStatusRequest, TaskStatusResult, peer::ReceiveTask,
+    TaskId, TaskList, TaskResult, TaskStatus, TaskStatusRequest, TaskStatusResult,
+    peer::ReceiveTask,
 };
 
 use self::store::{New, Stored, find_request, is_stopping};
@@ -102,7 +103,7 @@ handlers! {
     }
 }
 
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq)]
 enum Job {
     Task(TaskId),
     FollowUp {
@@ -277,7 +278,7 @@ impl Tasks {
             self.scan.notify_one();
         }
         let task = self.admitted(&id, parent).await?;
-        if awaited.is_some() {
+        if awaited.is_some() && task.thread.is_none() && task.status == TaskStatus::Failed {
             self.apply(&id, Command::Seen).await?;
         }
         drop(awaited);

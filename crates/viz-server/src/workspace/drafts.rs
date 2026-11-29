@@ -1,6 +1,6 @@
 //! Typed storage for unsent thread and launch drafts.
 
-use toasty::Model;
+use toasty::{Executor, Model};
 use uuid::Uuid;
 use viz_protocol::{Draft, DraftId, DraftTarget, ThreadId};
 
@@ -21,6 +21,24 @@ pub(super) struct StoredDraft {
     launch: Option<String>,
     prompt: String,
     updated_at: i64,
+}
+
+pub(super) async fn thread_draft_id(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+) -> Result<Option<DraftId>, Error> {
+    let fields = StoredDraft::fields();
+    StoredDraft::filter(
+        fields
+            .thread()
+            .eq(Some(thread.as_uuid().as_bytes().to_vec())),
+    )
+    .select(fields.id())
+    .first()
+    .exec(db)
+    .await?
+    .map(|id| uuid(&id).map(DraftId::from_uuid))
+    .transpose()
 }
 
 impl Workspace {

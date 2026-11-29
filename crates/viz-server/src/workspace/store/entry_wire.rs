@@ -146,11 +146,11 @@ fn segment_preview(entry: &mut TranscriptEntry) -> bool {
                 return false;
             }
             if let Some(obj) = media.block.payload.as_object_mut() {
-                obj.remove("data");
+                let mut removed = obj.remove("data").is_some();
                 if let Some(res) = obj.get_mut("resource").and_then(Value::as_object_mut) {
-                    res.remove("blob");
+                    removed |= res.remove("blob").is_some();
                     if let Some(Value::String(text)) = res.get_mut("text") {
-                        return truncate_head(text, TEXT_CAP);
+                        return removed | truncate_head(text, TEXT_CAP);
                     }
                 }
             }

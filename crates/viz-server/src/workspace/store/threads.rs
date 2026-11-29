@@ -61,6 +61,14 @@ pub(in crate::workspace) struct Binding {
     pub(in crate::workspace) session: SavedSession,
 }
 
+impl Binding {
+    pub(in crate::workspace) fn is_local_origin(&self, environment: &str) -> bool {
+        self.parent_environment
+            .as_deref()
+            .is_none_or(|origin| origin == environment)
+    }
+}
+
 /// A change of metadata as reported to the client.
 pub(in crate::workspace) fn updated(prior: &Metadata, next: &Metadata) -> ThreadUpdated {
     ThreadUpdated {

@@ -308,10 +308,9 @@ impl Workspace {
     }
 
     /// Applies an option at once when the worker is free. A turn under way
-    /// holds the session, so a request made during one, or overtaken by one,
-    /// is saved as the thread's choice and applied when the turn ends; the
-    /// caller, often answering or changing access for that very turn, does not
-    /// wait for it.
+    /// holds the session, so a request made during a turn is saved before
+    /// entering the worker's mailbox. A caller overtaken by a turn can return
+    /// once the request is queued, which lets it answer that turn's requests.
     pub(super) async fn configure(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -319,47 +318,51 @@ impl Workspace {
         value: OptionValue,
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
-        let (driver, options) = self
+        let (reply, result) = oneshot::channel();
+        let (driver, deferred) = self
             .db
             .orm_write(async move |mut db| {
                 let options = store::StoredThread::require(&mut db, thread)
                     .await?
                     .saved_session()?
                     .options;
+                if !options.is_empty()
+                    && !crate::workspace::decisions::options::offers(&options, &option, &value)
+                {
+                    return Err(Error::invalid(format!("invalid value for option {option}")));
+                }
                 let driver = ws.driver(thread)?;
-                Ok((driver, options))
+                let deferred = if driver.active_run().is_some() {
+                    let relist =
+                        sessions::defer_option(&mut db, thread, &option, value.clone()).await?;
+                    Some(relist)
+                } else {
+                    None
+                };
+                driver
+                    .inbox
+                    .send(Request::Configure {
+                        option,
+                        value,
+                        reply,
+                    })
+                    .map_err(|_| worker_closed())?;
+                Ok((driver, deferred))
             })
             .await?;
-        if !options.is_empty()
-            && !crate::workspace::decisions::options::offers(&options, &option, &value)
-        {
-            return Err(Error::invalid(format!("invalid value for option {option}")));
+        if let Some(relist) = deferred {
+            if relist {
+                self.relist(thread);
+            } else {
+                self.changed(Some(thread));
+            }
+            return Ok(());
         }
-        let (reply, result) = oneshot::channel();
-        driver
-            .inbox
-            .send(Request::Configure {
-                option: option.clone(),
-                value: value.clone(),
-                reply,
-            })
-            .map_err(|_| worker_closed())?;
         let mut active = driver.active.subscribe();
         tokio::select! {
             biased;
             result = result => result.map_err(|_| worker_closed())?,
-            true = async { active.wait_for(Option::is_some).await.is_ok() } => {
-                let relist = self
-                    .db
-                    .orm_write_tx(move |tx| Box::pin(async move { sessions::defer_option(tx, thread, &option, value).await }))
-                    .await?;
-                if relist {
-                    self.relist(thread);
-                } else {
-                    self.changed(Some(thread));
-                }
-                Ok(())
-            }
+            true = async { active.wait_for(Option::is_some).await.is_ok() } => Ok(()),
         }
     }
 
@@ -397,7 +400,6 @@ impl Workspace {
                             more
                         }
                         Err(error) => {
-                            driver.end();
                             tracing::error!(%thread, %error, "ACP scheduler failed");
                             if prepare {
                                 driver.prepare.store(true, Ordering::Relaxed);
@@ -463,6 +465,13 @@ impl Workspace {
         slot: &mut SessionSlot,
         prepare: bool,
     ) -> Result<bool, Error> {
+        if slot
+            .current
+            .as_ref()
+            .is_some_and(|session| !session.is_alive())
+        {
+            slot.close().await;
+        }
         if let Some(session) = slot.current.as_ref() {
             let result = self.continue_idle(thread, driver, session).await;
             if !session.is_alive() {
@@ -505,10 +514,9 @@ impl Workspace {
                 self.harness_failed(thread, error).await;
             }
             if let Err(error) = self.finish(thread, driver, &turn, turn_end(result)).await {
-                self.abandon(thread, turn.run, &error).await;
+                self.abandon(thread, driver, turn.run, &error).await;
                 return Err(error);
             }
-            driver.end();
             return Ok(true);
         }
         if !prepare {

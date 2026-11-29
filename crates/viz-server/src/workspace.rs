@@ -132,6 +132,7 @@ impl Workspace {
             .create(&dir)
             .await
             .with_context(|| format!("creating workspace directory {}", dir.display()))?;
+        let dir = tokio::fs::canonicalize(&dir).await?;
         let worktrees = dir.join("worktrees");
         tokio::fs::create_dir_all(&worktrees)
             .await
@@ -520,6 +521,7 @@ impl Workspace {
         mime: String,
         upload: Option<StagedUpload>,
     ) -> Result<viz_protocol::BlobInfo, Error> {
+        attachments::validate_name(&name)?;
         let (blob_id, size, permit) = match upload {
             Some(upload) => upload.finish().await?,
             None => self.blobs.put(Vec::new()).await?,
@@ -535,6 +537,12 @@ impl Workspace {
         mime: String,
         upload: Option<StagedUpload>,
     ) -> Result<viz_protocol::BlobInfo, Error> {
+        attachments::validate_name(&name)?;
+        self.db
+            .orm_read(move |db| {
+                Box::pin(async move { store::StoredThread::require(db, thread).await.map(drop) })
+            })
+            .await?;
         let (blob_id, size, permit) = match upload {
             Some(upload) => upload.finish().await?,
             None => self.blobs.put(Vec::new()).await?,
@@ -553,6 +561,7 @@ impl Workspace {
         offset: u64,
         len: usize,
     ) -> Result<(Vec<u8>, u64, String), Error> {
+        let _files = self.leases.read_blob_files().await;
         let info = self.stat_blob(thread, attachment).await?;
         match variant {
             viz_protocol::ContentVariant::Original => {

@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{Semaphore, broadcast, watch},
-    task::JoinHandle,
+    task::JoinSet,
     time,
 };
 use viz_protocol::{
@@ -40,7 +40,8 @@ impl Tasks {
         let task_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS - 2 * CONTROL_SLOTS));
         let stop_slots = Arc::new(Semaphore::new(CONTROL_SLOTS));
         let follow_up_slots = Arc::new(Semaphore::new(CONTROL_SLOTS));
-        let mut jobs: HashMap<Job, JoinHandle<()>> = HashMap::new();
+        let mut jobs = HashMap::new();
+        let mut workers = JoinSet::new();
         let mut events = self.workspace.subscribe();
         self.scan.notify_one();
         loop {
@@ -48,8 +49,17 @@ impl Tasks {
                 () = self.shutdown.cancelled() => break,
                 () = self.scan.notified() => {},
                 () = wait_supervise_event(&mut events) => {},
+                Some(completed) = workers.join_next_with_id() => {
+                    let id = match completed {
+                        Ok((id, ())) => id,
+                        Err(error) => {
+                            tracing::error!(%error, "durable task worker exited");
+                            error.id()
+                        }
+                    };
+                    jobs.retain(|_, worker| *worker != id);
+                }
             }
-            jobs.retain(|_, worker| !worker.is_finished());
             match self.pending_jobs().await {
                 Ok(pending) => {
                     for job in pending {
@@ -59,16 +69,24 @@ impl Tasks {
                                 Job::Stop { .. } => &stop_slots,
                                 Job::FollowUp { .. } => &follow_up_slots,
                             };
-                            self.start_job(job, Arc::clone(slots))
+                            let tasks = Arc::clone(&self);
+                            let slots = Arc::clone(slots);
+                            let job = job.clone();
+                            workers
+                                .spawn(async move {
+                                    tokio::select! {
+                                        () = tasks.shutdown.cancelled() => {},
+                                        () = tasks.run_job(job, &slots) => {},
+                                    }
+                                })
+                                .id()
                         });
                     }
                 }
                 Err(error) => tracing::error!(%error, "scanning durable tasks"),
             }
         }
-        for (_, worker) in jobs {
-            let _ = worker.await;
-        }
+        while workers.join_next().await.is_some() {}
     }
 
     async fn pending_jobs(&self) -> Result<Vec<Job>, Error> {
@@ -78,43 +96,17 @@ impl Tasks {
             .await
     }
 
-    fn start_job(self: &Arc<Self>, job: &Job, slots: Arc<Semaphore>) -> JoinHandle<()> {
-        let tasks = Arc::clone(self);
+    async fn run_job(&self, job: Job, slots: &Semaphore) {
         match job {
-            Job::Task(id) => {
-                let id = *id;
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = tasks.shutdown.cancelled() => {},
-                        () = tasks.drive_task(&id, &slots) => {},
-                    }
-                    tasks.scan.notify_one();
-                })
-            }
+            Job::Task(id) => self.drive_task(&id, slots).await,
             Job::FollowUp {
                 environment,
                 task,
                 run,
             } => {
-                let (environment, task, run) = (environment.clone(), *task, *run);
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = tasks.shutdown.cancelled() => {},
-                        () = tasks.drive_follow_up(&environment, &task, run, &slots) => {},
-                    }
-                    tasks.scan.notify_one();
-                })
+                self.drive_follow_up(&environment, &task, run, slots).await;
             }
-            Job::Stop { thread, run } => {
-                let (thread, run) = (*thread, *run);
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = tasks.shutdown.cancelled() => {},
-                        () = tasks.drive_stop(thread, run, &slots) => {},
-                    }
-                    tasks.scan.notify_one();
-                })
-            }
+            Job::Stop { thread, run } => self.drive_stop(thread, run, slots).await,
         }
     }
 
@@ -126,32 +118,26 @@ impl Tasks {
         slots: &Semaphore,
     ) {
         let mut task_changes = self.changed.subscribe();
-        let peer_link = (!self.is_local(environment))
-            .then(|| self.peers.subscribe(environment))
-            .flatten();
-        if let Some(mut link) = peer_link
-            && !link.borrow_and_update().is_connected()
-        {
-            wait_peer_connected(&mut link).await;
-            return;
-        }
-        let result = {
-            let _slot = slots.acquire().await.expect("task slots stay open");
-            self.send_follow_up(environment, task, run).await
-        };
-        match result {
-            Ok(true) => {}
-            Ok(false) if self.is_local(environment) => {
-                wait_task_change(&mut task_changes).await;
+        loop {
+            if !self.is_local(environment)
+                && let Some(mut link) = self.peers.subscribe(environment)
+                && !link.borrow_and_update().is_connected()
+            {
+                wait_peer_connected(&mut link).await;
+                continue;
             }
-            Ok(false) => time::sleep(POLL).await,
-            Err(error) => {
-                tracing::debug!(%task, %run, %error, "delivering task follow-up");
-                if let Some(mut link) = self.peers.subscribe(environment)
-                    && !link.borrow_and_update().is_connected()
-                {
-                    wait_peer_connected(&mut link).await;
-                } else {
+            let result = {
+                let _slot = slots.acquire().await.expect("task slots stay open");
+                self.send_follow_up(environment, task, run).await
+            };
+            match result {
+                Ok(true) => return,
+                Ok(false) if self.is_local(environment) => {
+                    wait_task_change(&mut task_changes).await;
+                }
+                Ok(false) => time::sleep(POLL).await,
+                Err(error) => {
+                    tracing::debug!(%task, %run, %error, "delivering task follow-up");
                     time::sleep(POLL).await;
                 }
             }
@@ -417,8 +403,8 @@ impl Tasks {
         cancel: bool,
         events: &mut broadcast::Receiver<()>,
     ) {
+        let mut workspace = self.workspace.subscribe();
         loop {
-            wait_task_change(events).await;
             let transitioned = match self
                 .workspace
                 .db
@@ -434,6 +420,10 @@ impl Tasks {
             };
             if transitioned {
                 return;
+            }
+            tokio::select! {
+                () = wait_task_change(events) => {},
+                () = wait_poll_event(&mut workspace, id) => {},
             }
         }
     }
@@ -601,6 +591,24 @@ async fn wait_task_change(tasks: &mut broadcast::Receiver<()>) {
     match tasks.recv().await {
         Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
         Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+    }
+}
+
+async fn wait_poll_event(events: &mut broadcast::Receiver<Change>, id: TaskId) {
+    loop {
+        match events.recv().await {
+            Ok(Change::Entity {
+                change: EntityChange::TaskUpsert(task) | EntityChange::TaskRemoved(task),
+                ..
+            }) if task == id => return,
+            Ok(Change::Entity {
+                change: EntityChange::ThreadRemoved(_) | EntityChange::Resync,
+                ..
+            })
+            | Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+        }
     }
 }
 

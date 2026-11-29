@@ -23,6 +23,7 @@ use crate::{
 #[derive(Debug)]
 pub struct Prompt<'a> {
     pub prompt: &'a viz_protocol::Prompt,
+    pub handoff: Option<&'a str>,
     pub cwd: &'a std::path::Path,
     /// The live turn's identity; text run keys extend it.
     pub turn: String,
@@ -90,6 +91,11 @@ impl Session {
             &attachments,
             self.agent.capabilities(),
         )?;
+        if let Some(handoff) = input.handoff
+            && let Some(ContentBlock::Text(text)) = blocks.first_mut()
+        {
+            text.text.insert_str(0, handoff);
+        }
         if let Some(history) = &self.handoff
             && let Some(ContentBlock::Text(text)) = blocks.first_mut()
         {
