@@ -27,9 +27,9 @@ pub fn has_timeline_status(m: &crate::model::Model) -> bool {
     }
     if m.summary(selected).is_some_and(|summary| {
         matches!(
-            summary.shelf,
+            crate::model::sidebar::effective_shelf(summary, m.clock_ms()),
             Shelf::Snoozed | Shelf::Settled | Shelf::Archived
-        ) || summary.lifecycle.snoozed_until.is_some()
+        )
     }) {
         return true;
     }
@@ -253,60 +253,58 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
     let thread = summary.id;
     let disabled = !m.connected();
 
-    if summary.shelf == Shelf::Snoozed || summary.lifecycle.snoozed_until.is_some() {
-        let label = summary
-            .lifecycle
-            .snoozed_until
-            .filter(|&until| until > now)
-            .map_or_else(
-                || "Snoozed".to_owned(),
-                |until| format_snoozed_label(until, now),
-            );
-        return Some(status_line(
-            "status-lifecycle-snoozed",
-            None,
-            icon_box(icon(&ui::CLOCK, ICON_MD).color(t.muted)),
-            label,
-            None,
-            vec![triage_action(
-                "wake-thread",
-                "Wake now",
-                thread,
-                TriageAction::Wake,
-                disabled,
+    match crate::model::sidebar::effective_shelf(summary, now) {
+        Shelf::Snoozed => {
+            let label = summary
+                .lifecycle
+                .snoozed_until
+                .filter(|&until| until > now)
+                .map_or_else(
+                    || "Snoozed".to_owned(),
+                    |until| format_snoozed_label(until, now),
+                );
+            Some(status_line(
+                "status-lifecycle-snoozed",
+                None,
+                icon_box(icon(&ui::CLOCK, ICON_MD).color(t.muted)),
+                label,
+                None,
+                vec![triage_action(
+                    "wake-thread",
+                    "Wake now",
+                    thread,
+                    TriageAction::Wake,
+                    disabled,
+                    t,
+                )],
                 t,
-            )],
-            t,
-        ));
-    }
-
-    if summary.shelf == Shelf::Settled {
-        let label = match summary.lifecycle.standing {
-            Standing::Settled { at, .. } if at > 0 && now > 0 => {
-                format!("Settled {}", time::relative_ago(at, now))
-            }
-            _ => "Settled".to_owned(),
-        };
-        return Some(status_line(
-            "status-lifecycle-settled",
-            None,
-            icon_box(icon(&ui::CIRCLE_CHECK, ICON_MD).color(t.muted)),
-            label,
-            None,
-            vec![triage_action(
-                "unsettle-thread",
-                "Un-settle",
-                thread,
-                TriageAction::Reopen,
-                disabled,
+            ))
+        }
+        Shelf::Settled => {
+            let label = match summary.lifecycle.standing {
+                Standing::Settled { at, .. } if at > 0 && now > 0 => {
+                    format!("Settled {}", time::relative_ago(at, now))
+                }
+                _ => "Settled".to_owned(),
+            };
+            Some(status_line(
+                "status-lifecycle-settled",
+                None,
+                icon_box(icon(&ui::CIRCLE_CHECK, ICON_MD).color(t.muted)),
+                label,
+                None,
+                vec![triage_action(
+                    "unsettle-thread",
+                    "Un-settle",
+                    thread,
+                    TriageAction::Reopen,
+                    disabled,
+                    t,
+                )],
                 t,
-            )],
-            t,
-        ));
-    }
-
-    if summary.shelf == Shelf::Archived {
-        return Some(status_line(
+            ))
+        }
+        Shelf::Archived => Some(status_line(
             "status-lifecycle-archived",
             None,
             icon_box(icon(&ui::ARCHIVE, ICON_MD).color(t.muted)),
@@ -321,10 +319,9 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
                 t,
             )],
             t,
-        ));
+        )),
+        Shelf::Working | Shelf::Active => None,
     }
-
-    None
 }
 
 fn triage_action(

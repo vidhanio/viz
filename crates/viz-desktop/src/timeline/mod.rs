@@ -130,6 +130,7 @@ impl RowKey {
 struct TimelineScope {
     epoch: u64,
     page: String,
+    transcript_instance: u64,
 }
 
 /// Indexed timeline rows maintained incrementally across state transitions:
@@ -718,6 +719,7 @@ pub fn sync_rows(s: &mut Desktop) {
     let scope = TimelineScope {
         epoch: m.connection.epoch,
         page: m.timeline_page_key(),
+        transcript_instance: thread.instance,
     };
     let committed_full_rev = thread.committed_full_rev;
     let committed_append_rev = thread.committed_append_rev;
@@ -777,10 +779,76 @@ pub fn sync_rows(s: &mut Desktop) {
     state.tool_diffs = tool_diffs;
 }
 
+fn render_version(s: &Desktop, t: &Theme) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let m = &s.model;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.widgets.timeline_rows.version.hash(&mut hasher);
+    t.k.dark.hash(&mut hasher);
+    m.timeline.copied_key.hash(&mut hasher);
+    m.timeline.open_plan_menu.hash(&mut hasher);
+    m.timeline.wrapped_code.len().hash(&mut hasher);
+    for key in &m.timeline.wrapped_code {
+        key.hash(&mut hasher);
+    }
+    s.widgets.open_thread_media.len().hash(&mut hasher);
+    for request in crate::model::requests::pending(m) {
+        if matches!(request.body, RequestBody::Permission { .. }) {
+            request.id.hash(&mut hasher);
+        }
+    }
+    std::mem::discriminant(&m.connection.status).hash(&mut hasher);
+    if let Some(selected) = m.selection.selected() {
+        if let Some(summary) = m.summary(selected) {
+            let shelf = crate::model::sidebar::effective_shelf(summary, m.clock_ms());
+            std::mem::discriminant(&shelf).hash(&mut hasher);
+            summary.lifecycle.snoozed_until.hash(&mut hasher);
+            if shelf == viz_client::protocol::Shelf::Snoozed {
+                (m.clock_ms() / 60_000).hash(&mut hasher);
+            }
+        }
+        for task in m.tasks() {
+            if task.parent == selected
+                && matches!(
+                    task.status,
+                    viz_client::protocol::TaskStatus::Running
+                        | viz_client::protocol::TaskStatus::Queued
+                )
+            {
+                task.id.hash(&mut hasher);
+                std::mem::discriminant(&task.status).hash(&mut hasher);
+                task.thread.hash(&mut hasher);
+            }
+        }
+        for thread in m.cache().threads() {
+            if thread.parent == Some(selected)
+                && matches!(
+                    thread.attention,
+                    Some(
+                        viz_client::protocol::Attention::Approval
+                            | viz_client::protocol::Attention::Question
+                    )
+                )
+            {
+                thread.id.hash(&mut hasher);
+                thread
+                    .attention
+                    .map(|attention| std::mem::discriminant(&attention))
+                    .hash(&mut hasher);
+            }
+        }
+    }
+    if m.busy() {
+        (m.clock_ms() / 500).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn build_rows(s: &Desktop, t: &'static Theme) -> El {
     let rows = &s.widgets.timeline_rows;
     let count = rows.index.len();
-    let version = rows.version;
+    let version = render_version(s, t);
     motion::fold_container(
         col()
             .key("timeline-turns")

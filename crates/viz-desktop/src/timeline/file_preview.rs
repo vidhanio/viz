@@ -201,7 +201,7 @@ fn entry_body(request: crate::model::Ticket, count: usize, max_h: f32, t: &'stat
                 el()
             },
         )
-        .virtual_rows_version(request);
+        .virtual_rows_version((request, t.k.dark));
     col()
         .key(format!("entry-output-{}", request.number()))
         .w_full()
@@ -465,7 +465,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
             |_: &Desktop, index| format!("preview-line-{}", index + 1).into(),
             move |s: &Desktop, index| code_line(s, request, index, range, gutter, t),
         )
-        .virtual_rows_version((request, lines.start, lines.rows.len(), digits))
+        .virtual_rows_version((request, lines.start, lines.rows.len(), digits, t.k.dark))
         .on_visible_rows(move |s: &mut Desktop, rows| {
             let Some(preview) = s.model.timeline.file_preview.as_ref() else {
                 return false;

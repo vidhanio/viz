@@ -235,7 +235,12 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
                 effects.push(Effect::SyncEdit(EditSync::Clear(EditTarget::GitQuery)));
             }
         }
-        GitMsg::HighlightBranch(key) => model.git.branch_highlight = Some(key),
+        GitMsg::HighlightBranch(key) => {
+            if model.git.branch_highlight.as_ref() != Some(&key) {
+                model.git.branch_highlight = Some(key);
+                model.git.bump_branches_rev();
+            }
+        }
         GitMsg::Search(query) => {
             model.git.branch_highlight = None;
             model.git.query = query;
@@ -244,11 +249,8 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             branches(model, None, &mut effects);
         }
         GitMsg::MoreBranches => {
-            if let Some(offset) = model
-                .git
-                .branches
-                .as_mut()
-                .and_then(|page| page.next.take())
+            if model.git.branch_request.is_none()
+                && let Some(offset) = model.git.branches.as_ref().and_then(|page| page.next)
             {
                 model.git.bump_branches_rev();
                 branches(model, Some(offset), &mut effects);

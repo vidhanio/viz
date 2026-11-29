@@ -106,8 +106,12 @@ impl PreviewLines {
         let end = self.start + self.rows.len();
         if visible.start < self.start {
             Some(visible.start.saturating_sub(96))
-        } else if visible.end > end && visible.start > self.start {
-            Some(visible.start)
+        } else if visible.end > end && end < self.count {
+            Some(if visible.start > self.start {
+                visible.start
+            } else {
+                end
+            })
         } else {
             None
         }

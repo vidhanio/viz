@@ -66,7 +66,7 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
             t,
         ))
     } else {
-        shell.list(branch_list(count, git.branches_rev, t))
+        shell.list(branch_list(count, git.branches_rev, s.model.busy(), t))
     };
     shell = shell.footer(
         rune_kit::Switch::new(git.remote_base)
@@ -77,7 +77,7 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
     shell
 }
 
-fn branch_list(count: usize, version: u64, t: &'static Theme) -> El {
+fn branch_list(count: usize, version: u64, busy: bool, t: &'static Theme) -> El {
     col()
         .key("git-branch-scroll")
         .w_full()
@@ -111,13 +111,14 @@ fn branch_list(count: usize, version: u64, t: &'static Theme) -> El {
                             .map_or_else(rune::el, |choice| branch_row(s, &choice, t))
                     },
                 )
-                .virtual_rows_version(version)
+                .virtual_rows_version((version, t.k.dark, busy))
                 .on_visible_rows(|s: &mut Desktop, visible| {
                     let Some(page) = &s.model.git.branches else {
                         return false;
                     };
                     if s.model.git.popup != Some(Popup::Branch)
                         || !s.model.connected()
+                        || s.model.git.branch_request.is_some()
                         || page.next.is_none()
                         || visible.end < page.branches.len().div_ceil(2)
                     {
@@ -145,12 +146,14 @@ fn choice_msg(action: &BranchChoiceAction) -> GitMsg {
 }
 
 fn branch_row(s: &Desktop, choice: &BranchChoice, t: &Theme) -> El {
+    let disabled = choice.disabled
+        || (s.model.busy() && matches!(choice.action, BranchChoiceAction::Choose { .. }));
     let mut row = ui::list_row(&choice.key, &choice.title)
         .density(ui::RowDensity::Compact)
         .detail(choice.tag)
         .highlighted(s.model.git.branch_highlight.as_ref() == Some(&choice.key))
         .selected(choice.tag == "current")
-        .disabled(choice.disabled)
+        .disabled(disabled)
         .focus_ring_for(crate::update::GIT_BRANCH_SEARCH);
     if choice.key == "create-git-branch" {
         row = row.leading_icon(&ui::GIT_BRANCH_PLUS);

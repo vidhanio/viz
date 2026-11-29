@@ -1,11 +1,20 @@
 //! Pure transcript data model: user prompts, assistant prose/reasoning,
 //! rich tool records, plans, compactions, media, and run ends.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use viz_client::protocol::{
     Compaction, Entry, EntryId, Media, Plan, RunEnd, Segment, TaskId, ToolCall,
 };
+
+static NEXT_TRANSCRIPT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_transcript_id() -> u64 {
+    NEXT_TRANSCRIPT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Metadata paired 1:1 with each live item in [`Transcript::acp_partial`] so
 /// streaming [`viz_client::protocol::LiveDelta`] patches update only the
@@ -17,9 +26,26 @@ pub(super) struct LiveEntryMeta {
     pub(super) committed_prefix_len: usize,
 }
 
+/// Tracks whether newly appended entries can still belong to a leading
+/// incomplete turn at the start of the oldest loaded page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum LeadingPrefix {
+    /// No committed entries have been folded yet.
+    #[default]
+    Empty,
+    /// The oldest entry began mid-turn and no turn-start entry has arrived yet.
+    MidTurn,
+    /// A turn boundary has been observed; no subsequent entry belongs to
+    /// `leading_raw`.
+    TurnSeen,
+}
+
 /// A thread's transcript window and live uncommitted ACP tail.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Transcript {
+    /// Unique monotonic identity for this transcript instance, ensuring
+    /// replacing a detached history window always triggers a full row rebuild.
+    pub instance: u64,
     /// Monotonic revision bumped when committed history is reset, prepended, or
     /// mutated in place (hydration, `ToolUpdate`, in-place plan/compaction
     /// merge), requiring committed prefix rows to re-index.
@@ -44,7 +70,12 @@ pub struct Transcript {
     pub(super) plan: Option<(Option<String>, usize)>,
     pub(super) ended_run: bool,
     pub(super) acp_turn: Option<String>,
-    /// Index in [`Self::items`] where the current uncommitted/active run began.
+    /// Index in [`Self::items`] where the active run began (not reset by
+    /// steered user prompts so unfinished pre-steer tools still settle on
+    /// `RunEnd`).
+    pub(super) run_start: usize,
+    /// Index in [`Self::items`] where the current turn's prose/live boundary
+    /// began.
     pub acp_start: usize,
     pub(super) acp_text_index: Option<usize>,
     /// Active turn id for [`Self::acp_partial`].
@@ -60,10 +91,36 @@ pub struct Transcript {
     /// Number of items at the start of [`Self::items`] produced by
     /// [`Self::leading_raw`].
     pub(super) leading_item_count: usize,
-    /// Whether any entry has been loaded yet.
-    pub(super) has_entries: bool,
-    /// Whether the oldest entry loaded started a turn.
-    pub(super) starts_at_turn_boundary: bool,
+    /// Leading-turn state machine replacing separate boundary booleans.
+    pub(super) leading_prefix: LeadingPrefix,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            instance: next_transcript_id(),
+            committed_full_rev: 0,
+            committed_append_rev: 0,
+            live_rev: 0,
+            items: Vec::new(),
+            before: None,
+            message_rows: BTreeMap::new(),
+            entry_indices: HashMap::new(),
+            committed_turn_tools: HashSet::new(),
+            plan: None,
+            ended_run: false,
+            acp_turn: None,
+            run_start: 0,
+            acp_start: 0,
+            acp_text_index: None,
+            live_turn: None,
+            live_meta: Vec::new(),
+            acp_partial: Vec::new(),
+            leading_raw: Vec::new(),
+            leading_item_count: 0,
+            leading_prefix: LeadingPrefix::Empty,
+        }
+    }
 }
 
 /// Semantic error severity for inline turn error banners.

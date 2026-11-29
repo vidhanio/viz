@@ -41,6 +41,12 @@ impl OpenThreadMedia {
             self.images.clear();
         }
     }
+
+    /// Number of decoded inline image handles for the active open thread.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.images.len()
+    }
 }
 
 /// Stateful Rune and `rune-kit` widget controllers kept outside the pure
@@ -90,6 +96,9 @@ pub struct ShellWidgets {
     /// decorations for the active theme only.
     pub last_dark: std::cell::Cell<bool>,
     pub draft_outline: DraftOutline,
+    /// Deferred `ScrollToBottom` target queued by a `Tx`-less callback (such as
+    /// `detached_bottom`), flushed on the next `Tx`-bearing dispatch or poll.
+    pub pending_scroll_bottom: Option<String>,
 }
 
 impl std::fmt::Debug for ShellWidgets {
@@ -130,6 +139,7 @@ impl Default for ShellWidgets {
             sidebar_outline: crate::model::SidebarOutline::default(),
             last_dark: std::cell::Cell::new(false),
             draft_outline: DraftOutline::default(),
+            pending_scroll_bottom: None,
         }
     }
 }
@@ -192,11 +202,10 @@ impl Desktop {
 
     pub(crate) fn dispatch_inner(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
         let before_selected = self.model.selection.selected();
-        let rebuild_sidebar = sidebar_affected(
-            &msg,
-            self.model.selection.new_thread().is_some(),
-            self.widgets.sidebar_outline.next_snooze_wake,
-        );
+        let before_has_draft = self.model.selection.new_thread().is_some();
+        let before_filter = self.model.sidebar.project_filter.clone();
+        let skip_sidebar =
+            is_hot_non_sidebar_msg(&msg, self.widgets.sidebar_outline.next_snooze_wake);
         let effects = self.reduce(msg);
         self.apply_effects(effects, tx.as_deref_mut());
         if self.model.selection.selected() != before_selected
@@ -208,10 +217,17 @@ impl Desktop {
         crate::requests::sync(self);
         self.decode_draft_attachments();
         crate::timeline::sync_rows(self);
-        if rebuild_sidebar || self.model.selection.selected() != before_selected {
+        if !skip_sidebar
+            || self.model.selection.selected() != before_selected
+            || self.model.selection.new_thread().is_some() != before_has_draft
+            || self.model.sidebar.project_filter != before_filter
+        {
             self.sync_sidebar_outline();
         }
         if let Some(tx) = tx {
+            if let Some(key) = self.widgets.pending_scroll_bottom.take() {
+                tx.scroll_to_bottom(key);
+            }
             let title = self.model.window_title();
             if self.last_window_title != Some(title) {
                 self.last_window_title = Some(title);
@@ -425,105 +441,29 @@ impl Desktop {
     }
 }
 
-/// Whether `msg` can change sidebar shelf membership, ordering, or draft cards.
-///
-/// Hot non-sidebar events (live token streaming, hover tracking, timeline
-/// scroll and disclosure toggles, completion polling, Git/request state, and
-/// clock ticks before any snoozed thread wakes) skip rebuilding and re-sorting
-/// the sidebar.
-const fn sidebar_affected(msg: &Msg, has_new_thread: bool, next_snooze_wake: Option<i64>) -> bool {
-    use crate::update::{ComposerMsg, SidebarMsg, TimelineMsg};
+/// Skips rebuilding [`ShellWidgets::sidebar_outline`] only for high-frequency
+/// events that cannot mutate sidebar state (live token deltas, pointer hover,
+/// timeline scroll, completion polling, and sub-wake clock ticks). Every other
+/// transition derives the sidebar outline unconditionally, with a post-reduce
+/// guard in [`Desktop::dispatch_inner`] catching selection, draft, or filter
+/// changes even if a hot path ever mutates them.
+fn is_hot_non_sidebar_msg(msg: &Msg, next_snooze_wake: Option<i64>) -> bool {
+    use crate::update::{ComposerMsg, ServerMsg, SidebarMsg, TimelineMsg};
     match msg {
         Msg::Timeline(TimelineMsg::TickToolClock(now)) => {
-            if let Some(wake) = next_snooze_wake {
-                *now >= wake
-            } else {
-                false
-            }
+            next_snooze_wake.is_none_or(|wake| *now < wake)
         }
-        Msg::Git(_)
-        | Msg::Requests(_)
-        | Msg::Shell(_)
-        | Msg::Timeline(_)
-        | Msg::Sidebar(
-            SidebarMsg::HoverRow(_)
-            | SidebarMsg::HoverCard(_)
-            | SidebarMsg::ToggleProjectFilter
-            | SidebarMsg::CloseProjectFilter
-            | SidebarMsg::ProjectFilterQueryChanged(_)
-            | SidebarMsg::ToggleShelf(_)
-            | SidebarMsg::LoadMoreSettled
-            | SidebarMsg::ToggleSnoozePopover(_)
-            | SidebarMsg::CloseSnoozePopover
-            | SidebarMsg::ToggleEnvMenu
-            | SidebarMsg::CloseEnvMenu
-            | SidebarMsg::ToggleInfoMenu
-            | SidebarMsg::CloseInfoMenu
-            | SidebarMsg::OpenRowMenuAt { .. }
-            | SidebarMsg::CloseRowMenu
-            | SidebarMsg::SetSubmenu(..)
-            | SidebarMsg::CopyText { .. }
-            | SidebarMsg::StartInlineRename(_)
-            | SidebarMsg::InlineRenameChanged(_)
-            | SidebarMsg::CancelInlineRename
-            | SidebarMsg::OpenEdit(_)
-            | SidebarMsg::CloseEdit
-            | SidebarMsg::OpenAddProject
-            | SidebarMsg::OpenDeleteThread(_)
-            | SidebarMsg::TogglePane
-            | SidebarMsg::DismissTransient,
-        )
+        Msg::Timeline(TimelineMsg::SetFarFromBottom(_))
+        | Msg::Sidebar(SidebarMsg::HoverRow(_) | SidebarMsg::HoverCard(_))
         | Msg::Composer(
             ComposerMsg::SetDragOver(_)
-            | ComposerMsg::OpenLightbox(_)
-            | ComposerMsg::ToggleQueuedExpanded
             | ComposerMsg::PollCompletion { .. }
-            | ComposerMsg::CompletionHover(_)
-            | ComposerMsg::ToggleHomeProjectPicker
-            | ComposerMsg::CloseHomeProjectPicker
-            | ComposerMsg::HomeProjectQueryChanged(_)
-            | ComposerMsg::ToggleDraftBranchPicker(_)
-            | ComposerMsg::DraftBranchQueryChanged(_)
-            | ComposerMsg::TogglePicker(_)
-            | ComposerMsg::ToggleCheckoutPicker { .. }
-            | ComposerMsg::ClosePicker
-            | ComposerMsg::Abort
-            | ComposerMsg::AbortAt(_),
-        ) => false,
-        Msg::Composer(ComposerMsg::DraftChanged) => has_new_thread,
-        Msg::Server(inner) => server_msg_affects_sidebar(inner),
-        Msg::Session { msg: inner, .. } => server_msg_affects_sidebar(inner),
-        Msg::Selection(_)
-        | Msg::Sidebar(_)
-        | Msg::Composer(_)
-        | Msg::ModelPicker(_)
-        | Msg::Palette(_) => true,
+            | ComposerMsg::CompletionHover(_),
+        )
+        | Msg::Server(ServerMsg::ThreadLive { .. }) => true,
+        Msg::Session { msg: inner, .. } => matches!(inner.as_ref(), ServerMsg::ThreadLive { .. }),
+        _ => false,
     }
-}
-
-const fn server_msg_affects_sidebar(msg: &crate::update::ServerMsg) -> bool {
-    use crate::update::ServerMsg;
-    !matches!(
-        msg,
-        ServerMsg::Git(_)
-            | ServerMsg::Endpoint(_)
-            | ServerMsg::RequestAnswered { .. }
-            | ServerMsg::ThreadState { .. }
-            | ServerMsg::ThreadLive { .. }
-            | ServerMsg::ThreadView { .. }
-            | ServerMsg::HistoryLoaded { .. }
-            | ServerMsg::Configured(_)
-            | ServerMsg::HarnessOptionsLoaded { .. }
-            | ServerMsg::DraftWriteFailed { .. }
-            | ServerMsg::DraftWritten { .. }
-            | ServerMsg::QueuedEditFailed { .. }
-            | ServerMsg::FileSearchResult { .. }
-            | ServerMsg::ThreadSearchResult { .. }
-            | ServerMsg::RequestFailed { .. }
-            | ServerMsg::EntryLoaded { .. }
-            | ServerMsg::FilePreviewLoaded { .. }
-            | ServerMsg::ThreadAttachmentLoaded { .. }
-    )
 }
 
 /// Converts the pure [`PaneSwitch`] direction to [`crate::motion::Switch`].

@@ -511,8 +511,13 @@ fn apply_file_preview_loaded(
                         lines: crate::model::PreviewLines::new(&preview.path, &text, start, count),
                         size: content.size,
                     };
-                    if initial && start > 0 {
-                        effects.push(crate::timeline::file_preview::scroll_to_line(start));
+                    if initial
+                        && let Some(target) = preview
+                            .lines
+                            .map(|(line, _)| line.saturating_sub(1))
+                            .filter(|&line| line > 0)
+                    {
+                        effects.push(crate::timeline::file_preview::scroll_to_line(target));
                     }
                     if let Some(visible) = visible {
                         super::timeline::file_preview_visible(model, request, visible, effects);

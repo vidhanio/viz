@@ -217,7 +217,12 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     } else {
         false
     };
+    let scrolled = s.widgets.pending_scroll_bottom.take().is_some_and(|key| {
+        tx.scroll_to_bottom(key);
+        true
+    });
     s.expire_toasts(clock, tx)
+        || scrolled
         || pane_changed
         || zoom
         || draft_marks_changed

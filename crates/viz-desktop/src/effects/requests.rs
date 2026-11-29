@@ -229,6 +229,10 @@ impl Session<'_> {
                 Ok(page) => (page, None),
                 Err(error) => (None, Some(error)),
             };
+            let outcome = match error {
+                Some(error) if matches!(error, viz_client::Error::Closed) => Err(error),
+                _ => Ok(()),
+            };
             (
                 Some(ServerMsg::HistoryLoaded {
                     generation,
@@ -237,7 +241,7 @@ impl Session<'_> {
                     anchor,
                     page,
                 }),
-                error.map_or(Ok(()), Err),
+                outcome,
             )
         });
     }

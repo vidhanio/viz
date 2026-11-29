@@ -908,7 +908,7 @@ fn open_attachment_preview(
     thread: ThreadId,
     id: String,
     name: String,
-    mime: &str,
+    _mime: &str,
     effects: &mut Vec<Effect>,
 ) {
     let request = model.ticket();
@@ -918,11 +918,7 @@ fn open_attachment_preview(
         path: name,
         lines: None,
         source: None,
-        body: if mime.starts_with("image/") {
-            crate::model::FilePreviewBody::Image { size: 0 }
-        } else {
-            crate::model::FilePreviewBody::Loading
-        },
+        body: crate::model::FilePreviewBody::Loading,
     });
     if !model.connected() {
         if let Some(preview) = model.timeline.file_preview.as_mut() {

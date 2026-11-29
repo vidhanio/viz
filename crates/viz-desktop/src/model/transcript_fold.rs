@@ -11,8 +11,8 @@ use viz_client::protocol::{
 use super::{
     tool_row::project_tool,
     transcript::{
-        CompactionRow, ErrorKind, LiveEntryMeta, MediaRow, PlanRow, RunSummaryRow, TaskResultRow,
-        TimelineItem, ToolBadge, Transcript, User,
+        CompactionRow, ErrorKind, LeadingPrefix, LiveEntryMeta, MediaRow, PlanRow, RunSummaryRow,
+        TaskResultRow, TimelineItem, ToolBadge, Transcript, User,
     },
 };
 
@@ -82,6 +82,7 @@ impl Transcript {
         }
 
         self.sort_live_entries();
+        self.refresh_leading_live_text_prefix();
         self.bump_live_rev();
     }
 
@@ -102,6 +103,7 @@ impl Transcript {
             self.upsert_live_entry(&live.turn, entry);
         }
         self.sort_live_entries();
+        self.refresh_leading_live_text_prefix();
         self.bump_live_rev();
     }
 
@@ -152,11 +154,19 @@ impl Transcript {
         self.refresh_leading_live_text_prefix();
     }
 
-    /// If the first live item is prose/thinking continuing the last committed
-    /// item of the same kind, re-sync its committed prefix in place so
-    /// [`Self::displayed_history`] never duplicates or drops newly committed
-    /// segments.
+    /// Enforces the invariant that only `acp_partial[0]` may carry a merged
+    /// committed prefix, and only while `items.last()` is a matching committed
+    /// text/thought segment; strips stale prefixes whenever another entry
+    /// commits or sorts ahead of it.
     fn refresh_leading_live_text_prefix(&mut self) {
+        for (item, meta) in self
+            .acp_partial
+            .iter_mut()
+            .zip(self.live_meta.iter_mut())
+            .skip(1)
+        {
+            strip_committed_prefix(item, meta);
+        }
         let Some((first_item, first_meta)) =
             self.acp_partial.first_mut().zip(self.live_meta.first_mut())
         else {
@@ -170,6 +180,7 @@ impl Transcript {
         let Some((committed_key, committed_text, committed_started)) =
             preceding_committed_text(&self.items, self.acp_start, thinking)
         else {
+            strip_committed_prefix(first_item, first_meta);
             return;
         };
         let (TimelineItem::Text {
@@ -199,8 +210,9 @@ impl Transcript {
         *started_at = committed_started.or(*started_at);
     }
 
-    /// Upserts a streaming prose or thinking segment, merging it onto the
-    /// preceding committed segment of the same kind when it continues one.
+    /// Upserts a streaming prose or thinking segment. Committed-prefix merging
+    /// happens exclusively after sorting in
+    /// [`Self::refresh_leading_live_text_prefix`].
     fn upsert_live_text(
         &mut self,
         entry: &TranscriptEntry,
@@ -235,35 +247,15 @@ impl Transcript {
                 }
             }
         }
-        let preceding = preceding_committed_text(&self.items, self.acp_start, thinking);
-        let (key, text, started_at, prefix_len) = preceding.map_or_else(
-            || {
-                (
-                    entry.key.clone(),
-                    segment.text.clone(),
-                    segment.started_at,
-                    0,
-                )
-            },
-            |(key, earlier, s)| {
-                let mut buf = String::with_capacity(earlier.len() + segment.text.len());
-                buf.push_str(earlier);
-                buf.push_str(&segment.text);
-                (key.to_owned(), buf, s.or(segment.started_at), earlier.len())
-            },
-        );
-        let merged = Segment {
-            text,
-            message: segment.message.clone(),
-            started_at,
-            ended_at: segment.ended_at,
-        };
-        self.acp_partial
-            .push(TimelineItem::from_segment(key, merged, thinking));
+        self.acp_partial.push(TimelineItem::from_segment(
+            entry.key.clone(),
+            segment.clone(),
+            thinking,
+        ));
         self.live_meta.push(LiveEntryMeta {
             wire_key: entry.key.clone(),
             order: entry.order,
-            committed_prefix_len: prefix_len,
+            committed_prefix_len: 0,
         });
     }
 
@@ -441,6 +433,7 @@ impl Transcript {
         } else {
             let removed_items = self.leading_item_count.min(self.items.len());
             self.items.drain(..removed_items);
+            self.run_start = self.run_start.saturating_sub(removed_items);
             self.acp_start = self.acp_start.saturating_sub(removed_items);
             if let Some((_, plan_idx)) = &mut self.plan {
                 if *plan_idx < removed_items {
@@ -481,6 +474,7 @@ impl Transcript {
         }
 
         let shift = prefix.items.len();
+        self.run_start = self.run_start.saturating_add(shift);
         self.acp_start = self.acp_start.saturating_add(shift);
         if let Some((_, plan_idx)) = &mut self.plan {
             *plan_idx = plan_idx.saturating_add(shift);
@@ -492,8 +486,13 @@ impl Transcript {
         self.message_rows.extend(prefix.message_rows);
         self.leading_raw = prefix.leading_raw;
         self.leading_item_count = prefix.leading_item_count;
-        self.starts_at_turn_boundary = prefix.starts_at_turn_boundary;
-        self.has_entries = true;
+        self.leading_prefix = if self.leading_prefix == LeadingPrefix::TurnSeen
+            || prefix.leading_prefix == LeadingPrefix::TurnSeen
+        {
+            LeadingPrefix::TurnSeen
+        } else {
+            prefix.leading_prefix
+        };
 
         let mut combined = prefix.items;
         combined.append(&mut self.items);
@@ -563,7 +562,7 @@ impl Transcript {
                 }
             }
             EntryData::ToolUpdate { entry, record } => {
-                self.update_tool(entry, &record, None);
+                self.update_tool(entry, id, &record, None);
                 changed = true;
             }
             EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => {}
@@ -578,14 +577,18 @@ impl Transcript {
     /// plan/compaction merge) rather than purely appended.
     fn entry(&mut self, entry: &Entry) -> bool {
         let is_turn_start = viz_client::protocol::starts_turn(&entry.data);
-        if !self.has_entries {
-            self.has_entries = true;
-            self.starts_at_turn_boundary = is_turn_start;
-        }
-        let record_leading = !self.starts_at_turn_boundary && self.acp_turn.is_none();
-        if record_leading && !is_turn_start {
-            self.leading_raw.push(entry.clone());
-        }
+        let record_leading = match self.leading_prefix {
+            LeadingPrefix::Empty | LeadingPrefix::MidTurn if is_turn_start => {
+                self.leading_prefix = LeadingPrefix::TurnSeen;
+                false
+            }
+            LeadingPrefix::Empty | LeadingPrefix::MidTurn => {
+                self.leading_prefix = LeadingPrefix::MidTurn;
+                self.leading_raw.push(entry.clone());
+                true
+            }
+            LeadingPrefix::TurnSeen => false,
+        };
 
         let Entry { id, full, data } = entry;
         let mutated_existing = match data {
@@ -602,7 +605,7 @@ impl Transcript {
                         steered,
                     }));
                 }
-                self.start(*id);
+                self.start(*id, steered);
                 false
             }
             EntryData::Continued | EntryData::Resumed => {
@@ -610,7 +613,7 @@ impl Transcript {
                     key: format!("e{id}"),
                     resumed: matches!(data, EntryData::Resumed),
                 });
-                self.start(*id);
+                self.start(*id, false);
                 false
             }
             EntryData::TaskResult { task, text } => {
@@ -624,11 +627,11 @@ impl Transcript {
                         *task,
                         text,
                     )));
-                self.start(*id);
+                self.start(*id, false);
                 false
             }
             EntryData::ToolUpdate { entry, record } => {
-                self.update_tool(*entry, record, *full);
+                self.update_tool(*entry, *id, record, *full);
                 true
             }
             EntryData::Transcript(entry) => self.transcript_entry(*id, *full, entry),
@@ -733,21 +736,27 @@ impl Transcript {
         let mut prose_parts = Vec::new();
         let mut started_at: Option<i64> = None;
         let mut ended_at: Option<i64> = None;
-        for item in &mut self.items[self.acp_start..] {
+        let run_start = self.run_start.min(self.acp_start).min(self.items.len());
+        let acp_start = self.acp_start.min(self.items.len());
+        for (offset, item) in self.items[run_start..].iter_mut().enumerate() {
+            let in_final_segment = run_start + offset >= acp_start;
             match item {
                 TimelineItem::Tool(tool) => {
                     if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
                         tool.status = ToolBadge::Abandoned;
                     }
-                    started_at = min_opt(started_at, tool.record.started_at);
-                    ended_at = max_opt(ended_at, tool.record.ended_at.or(tool.record.started_at));
+                    if in_final_segment {
+                        started_at = min_opt(started_at, tool.record.started_at);
+                        ended_at =
+                            max_opt(ended_at, tool.record.ended_at.or(tool.record.started_at));
+                    }
                 }
                 TimelineItem::Text {
                     text,
                     started_at: s,
                     ended_at: e,
                     ..
-                } => {
+                } if in_final_segment => {
                     started_at = min_opt(started_at, *s);
                     ended_at = max_opt(ended_at, (*e).or(*s));
                     if !text.trim().is_empty() {
@@ -758,11 +767,11 @@ impl Transcript {
                     started_at: s,
                     ended_at: e,
                     ..
-                } => {
+                } if in_final_segment => {
                     started_at = min_opt(started_at, *s);
                     ended_at = max_opt(ended_at, (*e).or(*s));
                 }
-                TimelineItem::Compaction(c) => {
+                TimelineItem::Compaction(c) if in_final_segment => {
                     started_at = min_opt(started_at, (c.started_at > 0).then_some(c.started_at));
                     ended_at = max_opt(ended_at, (c.ended_at > 0).then_some(c.ended_at));
                 }
@@ -820,20 +829,30 @@ impl Transcript {
         }
     }
 
-    fn update_tool(&mut self, entry: EntryId, record: &ToolCall, full: Option<u64>) {
-        if let Some(&index) = self.entry_indices.get(&entry)
+    fn update_tool(
+        &mut self,
+        target: EntryId,
+        payload_id: EntryId,
+        record: &ToolCall,
+        full: Option<u64>,
+    ) {
+        if let Some(&index) = self.entry_indices.get(&target)
             && let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index)
         {
             let mut updated = project_tool(None, record, full.is_none());
             updated.key.clone_from(&tool.key);
-            updated.entry = Some(entry);
+            updated.entry = Some(payload_id);
             updated.full = full;
             **tool = updated;
+            self.entry_indices.insert(payload_id, index);
         }
     }
 
-    fn start(&mut self, id: EntryId) {
+    fn start(&mut self, id: EntryId, steered: bool) {
         self.acp_turn = Some(id.to_string());
+        if !steered || self.ended_run {
+            self.run_start = self.items.len();
+        }
         self.ended_run = false;
         self.acp_start = self.items.len();
         self.acp_text_index = None;
@@ -877,6 +896,18 @@ impl Transcript {
             thinking,
         ));
     }
+}
+
+fn strip_committed_prefix(item: &mut TimelineItem, meta: &mut LiveEntryMeta) {
+    if meta.committed_prefix_len == 0 {
+        return;
+    }
+    if let TimelineItem::Text { key, text, .. } | TimelineItem::Thinking { key, text, .. } = item {
+        let drain = meta.committed_prefix_len.min(text.len());
+        text.drain(..drain);
+        key.clone_from(&meta.wire_key);
+    }
+    meta.committed_prefix_len = 0;
 }
 
 fn preceding_committed_text(

@@ -109,7 +109,10 @@ impl Desktop {
                 }
                 Effect::ScrollToBottom(key) => {
                     if let Some(tx) = tx.as_deref_mut() {
+                        self.widgets.pending_scroll_bottom = None;
                         tx.scroll_to_bottom(key);
+                    } else {
+                        self.widgets.pending_scroll_bottom = Some(key);
                     }
                 }
                 Effect::ScrollToInstant { key, x, y } => {
