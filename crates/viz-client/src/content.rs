@@ -321,6 +321,7 @@ impl ContentClient {
         self.pull_remaining(
             "content.get_entry",
             total_size,
+            rev,
             (max_bytes as u64, bytes.len() as u64),
             &mut bytes,
             |id, offset, len| ContentRequest::GetEntry {
@@ -346,7 +347,7 @@ impl ContentClient {
     /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
     /// content socket disconnects.
     pub async fn stage_blob(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
-        let mut guard = self.stream_upload_chunks(bytes).await?;
+        let guard = self.stream_upload_chunks(bytes).await?;
         let id = self.transport.next_id();
         let stage = ContentRequest::UploadStage {
             id,
@@ -354,8 +355,8 @@ impl ContentClient {
             name: name.to_owned(),
             mime: mime.to_owned(),
         };
-        guard.disarm();
-        self.finish_upload(&stage, "content.upload_stage").await
+        self.finish_upload(&stage, "content.upload_stage", guard)
+            .await
     }
 
     /// Streams raw attachment bytes in 256 KiB binary chunks and commits them
@@ -372,7 +373,7 @@ impl ContentClient {
         mime: &str,
         bytes: &[u8],
     ) -> Result<BlobInfo> {
-        let mut guard = self.stream_upload_chunks(bytes).await?;
+        let guard = self.stream_upload_chunks(bytes).await?;
         let id = self.transport.next_id();
         let finish = ContentRequest::UploadFinish {
             id,
@@ -381,8 +382,8 @@ impl ContentClient {
             name: name.to_owned(),
             mime: mime.to_owned(),
         };
-        guard.disarm();
-        self.finish_upload(&finish, "content.upload_finish").await
+        self.finish_upload(&finish, "content.upload_finish", guard)
+            .await
     }
 
     async fn stream_upload_chunks(&self, bytes: &[u8]) -> Result<UploadGuard<'_>> {
@@ -416,8 +417,15 @@ impl ContentClient {
         Ok(guard)
     }
 
-    async fn finish_upload(&self, req: &ContentRequest, method: &'static str) -> Result<BlobInfo> {
-        let (resp, _) = self.call(method, req, &[]).await?;
+    async fn finish_upload(
+        &self,
+        req: &ContentRequest,
+        method: &'static str,
+        mut guard: UploadGuard<'_>,
+    ) -> Result<BlobInfo> {
+        let (resp, _) = self
+            .call_with_on_sent(method, req, &[], || guard.disarm())
+            .await?;
         match resp {
             ContentResponse::Uploaded { info, .. } => Ok(info),
             _ => Err(Error::Rpc {
@@ -455,10 +463,11 @@ impl ContentClient {
         let first_id = self.transport.next_id();
         let first_req = build(first_id, 0, chunk_len);
         let (resp, payload) = self.call("content.get", &first_req, &[]).await?;
-        let (total_size, mime, eof) = match resp {
+        let (total_size, mime, rev, eof) = match resp {
             ContentResponse::Chunk {
                 total_size,
                 mime,
+                rev,
                 offset,
                 eof,
                 ..
@@ -479,7 +488,7 @@ impl ContentClient {
                         git_failure: None,
                     });
                 }
-                (total_size, mime, eof)
+                (total_size, mime, rev, eof)
             }
             _ => {
                 return Err(Error::Rpc {
@@ -517,6 +526,7 @@ impl ContentClient {
                 .pull_remaining(
                     "content.get",
                     total_size,
+                    rev,
                     (total_size, written),
                     destination,
                     build,
@@ -530,6 +540,7 @@ impl ContentClient {
         &self,
         method: &'static str,
         total_size: u64,
+        expected_rev: Option<u64>,
         (max_bytes, mut written): (u64, u64),
         destination: &mut (impl AsyncWrite + Unpin),
         mut build: impl FnMut(u64, u64, u32) -> ContentRequest,
@@ -552,15 +563,16 @@ impl ContentClient {
             match resp {
                 ContentResponse::Chunk {
                     total_size: reported_total,
+                    rev: reported_rev,
                     offset: reported_offset,
                     eof,
                     ..
                 } => {
-                    if reported_total != total_size {
+                    if reported_total != total_size || reported_rev != expected_rev {
                         return Err(Error::Rpc {
                             method,
                             code: ErrorCode::INTERNAL,
-                            message: "content size changed during download".into(),
+                            message: "content changed during download".into(),
                             git_failure: None,
                         });
                     }
@@ -635,6 +647,16 @@ impl ContentClient {
         header: &ContentRequest,
         payload: &[u8],
     ) -> Result<(ContentResponse, Bytes)> {
+        self.call_with_on_sent(method, header, payload, || {}).await
+    }
+
+    async fn call_with_on_sent(
+        &self,
+        method: &'static str,
+        header: &ContentRequest,
+        payload: &[u8],
+        on_sent: impl FnOnce(),
+    ) -> Result<(ContentResponse, Bytes)> {
         let frame = encode_content_frame(header, payload).map_err(|error| Error::Rpc {
             method,
             code: ErrorCode::INVALID_PARAMS,
@@ -643,7 +665,7 @@ impl ContentClient {
         })?;
         let (response, payload) = self
             .transport
-            .call(header.id(), Message::Binary(Bytes::from(frame)))
+            .call_with_on_sent(header.id(), Message::Binary(Bytes::from(frame)), on_sent)
             .await?;
         match response {
             ContentResponse::Error { code, message, .. } => Err(Error::Rpc {

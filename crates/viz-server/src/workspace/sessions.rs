@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::ThreadId;
 
 use super::{
-    Workspace,
+    Workspace, runs,
     store::{self, Binding, Handoff, StoredThread},
 };
 use crate::{
@@ -52,6 +52,24 @@ impl SessionSlot {
     }
 }
 
+fn resolved_handoff(
+    operation: OpenSession<'_>,
+    current: Option<&Handoff>,
+    fell_back: bool,
+    restorable: bool,
+    has_history: bool,
+) -> Option<Handoff> {
+    match operation {
+        OpenSession::Restore { .. } if fell_back => Some(Handoff::Reopened),
+        OpenSession::Fork { .. } if fell_back => Some(Handoff::Forked { session: None }),
+        OpenSession::Fork { .. } if restorable => None,
+        OpenSession::New if has_history && current.is_none() => Some(Handoff::Reopened),
+        OpenSession::Fork { .. } | OpenSession::Restore { .. } | OpenSession::New => {
+            current.cloned()
+        }
+    }
+}
+
 impl Workspace {
     pub(super) async fn session<'slot>(
         self: &Arc<Self>,
@@ -59,16 +77,23 @@ impl Workspace {
         slot: &'slot mut SessionSlot,
         cancel: &CancellationToken,
     ) -> Result<Bound<'slot>, Error> {
-        let Binding {
-            harness,
-            checkout,
-            session,
-            project,
-            ..
-        } = self
+        let (
+            Binding {
+                harness,
+                checkout,
+                session,
+                project,
+                ..
+            },
+            has_history,
+        ) = self
             .db
             .orm_read(move |db| {
-                Box::pin(async move { StoredThread::require(db, thread).await?.into_binding() })
+                Box::pin(async move {
+                    let binding = StoredThread::require(db, thread).await?.into_binding()?;
+                    let has_history = !runs::replay_prompts(db, thread, true).await?.is_empty();
+                    Ok((binding, has_history))
+                })
             })
             .await?;
         if slot.current.as_ref().is_some_and(Session::is_alive) {
@@ -101,17 +126,15 @@ impl Workspace {
         let setup = async {
             let fell_back = running.take_handoff().is_some();
             tracing::info!(%thread, session = running.id(), ?operation, fell_back, "opened ACP session");
-            let handoff = match operation {
-                OpenSession::Restore { .. } if fell_back => Some(Some(Handoff::Reopened)),
-                OpenSession::Fork { .. } if fell_back => {
-                    Some(Some(Handoff::Forked { session: None }))
-                }
-                OpenSession::Fork { .. } if running.is_restorable() => Some(None),
-                OpenSession::Fork { .. } | OpenSession::Restore { .. } | OpenSession::New => None,
-            };
+            let handoff = resolved_handoff(
+                operation,
+                session.handoff.as_ref(),
+                fell_back,
+                running.is_restorable(),
+                has_history,
+            );
             let running_id = running.is_restorable().then(|| running.id().to_owned());
-            if session.session_id != running_id || handoff.is_some() {
-                let handoff = handoff.unwrap_or_else(|| session.handoff.clone());
+            if session.session_id != running_id || handoff != session.handoff {
                 self.persist_session_binding(thread, running_id, handoff)
                     .await?;
             }

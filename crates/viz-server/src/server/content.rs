@@ -132,7 +132,8 @@ async fn handle_request(
             let reply = server
                 .workspace
                 .read_attachment_chunk(thread, &attachment, variant, offset, clamp_chunk_len(len))
-                .await;
+                .await
+                .map(|(chunk, total, mime)| (chunk, total, mime, None));
             send_chunk_reply(outgoing, id, offset, reply).await?;
         }
         ContentRequest::GetFile {
@@ -146,7 +147,8 @@ async fn handle_request(
             let reply = server
                 .workspace
                 .read_file_chunk(root, &path, variant, offset, clamp_chunk_len(len))
-                .await;
+                .await
+                .map(|(chunk, total, mime, rev)| (chunk, total, mime, Some(rev)));
             send_chunk_reply(outgoing, id, offset, reply).await?;
         }
         ContentRequest::GetEntry {
@@ -438,10 +440,10 @@ async fn send_chunk_reply(
     outgoing: &mpsc::Sender<Message>,
     id: u64,
     offset: u64,
-    reply: Result<(Vec<u8>, u64, String), Error>,
+    reply: Result<(Vec<u8>, u64, String, Option<u64>), Error>,
 ) -> Result<()> {
     match reply {
-        Ok((chunk, total_size, mime)) => {
+        Ok((chunk, total_size, mime, rev)) => {
             let eof = offset.saturating_add(chunk.len() as u64) >= total_size;
             send_frame(
                 outgoing,
@@ -449,7 +451,7 @@ async fn send_chunk_reply(
                     id,
                     total_size,
                     mime,
-                    rev: None,
+                    rev,
                     offset,
                     eof,
                 },

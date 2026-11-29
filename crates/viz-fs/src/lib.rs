@@ -291,6 +291,7 @@ impl Root {
 pub struct RegularFile {
     file: File,
     size: u64,
+    revision: u64,
 }
 
 impl fmt::Debug for RegularFile {
@@ -335,8 +336,10 @@ impl RegularFile {
         if !meta.is_file() {
             return Err(FsError::NotRegularFile);
         }
+        let revision = file_revision(&meta);
         Ok(Self {
             size: meta.len(),
+            revision,
             file,
         })
     }
@@ -345,6 +348,13 @@ impl RegularFile {
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.size
+    }
+
+    /// Deterministic fingerprint of this descriptor's `fstat` identity and
+    /// timestamps, used to detect mid-transfer replacement or same-size edits.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether the file is empty according to `fstat`.
@@ -732,4 +742,39 @@ fn map_nofollow_err(error: io::Error) -> FsError {
     } else {
         FsError::Io(error)
     }
+}
+
+fn file_revision(meta: &cap_std::fs::Metadata) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mix = |mut hash: u64, value: u64| -> u64 {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    };
+    let mut hash = mix(FNV_OFFSET, meta.len());
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        hash = mix(hash, meta.dev());
+        hash = mix(hash, meta.ino());
+        hash = mix(hash, meta.mtime().cast_unsigned());
+        hash = mix(hash, meta.mtime_nsec().cast_unsigned());
+        hash = mix(hash, meta.ctime().cast_unsigned());
+        hash = mix(hash, meta.ctime_nsec().cast_unsigned());
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(modified) = meta.modified()
+            && let Ok(elapsed) = modified
+                .into_std()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        {
+            hash = mix(hash, elapsed.as_secs());
+            hash = mix(hash, u64::from(elapsed.subsec_nanos()));
+        }
+    }
+    hash
 }

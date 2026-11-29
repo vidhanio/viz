@@ -105,6 +105,7 @@ struct WatchInner {
     checkout: Option<PathBuf>,
     refs_dir: PathBuf,
     watched_dirs: HashSet<PathBuf>,
+    pending_relevant: bool,
 }
 
 /// Receives coalesced, ignore-filtered status invalidations while the watcher
@@ -194,6 +195,7 @@ impl Repository {
                     checkout: identity.checkout,
                     refs_dir,
                     watched_dirs,
+                    pending_relevant: false,
                 })),
                 inbox,
                 debounce,
@@ -263,10 +265,11 @@ impl StatusWatch {
         loop {
             let inner = Arc::clone(&self.inner);
             let pending_inbox = Arc::clone(&self.inbox);
-            let relevant = blocking(cancel, move |_| {
+            blocking(cancel, move |_| {
                 process_pending_locked(&inner, &pending_inbox)
             })
             .await?;
+            let relevant = take_pending_relevant(&self.inner);
             if relevant {
                 let now = Instant::now();
                 self.burst.get_or_insert((now, now)).1 = now;
@@ -293,7 +296,16 @@ impl StatusWatch {
     }
 }
 
-fn process_pending_locked(inner: &Mutex<WatchInner>, inbox: &WatchInbox) -> Result<bool, Error> {
+fn take_pending_relevant(inner: &Mutex<WatchInner>) -> bool {
+    std::mem::take(
+        &mut inner
+            .lock()
+            .expect("status watch inner poisoned")
+            .pending_relevant,
+    )
+}
+
+fn process_pending_locked(inner: &Mutex<WatchInner>, inbox: &WatchInbox) -> Result<(), Error> {
     inner
         .lock()
         .expect("status watch inner poisoned")
@@ -301,7 +313,7 @@ fn process_pending_locked(inner: &Mutex<WatchInner>, inbox: &WatchInbox) -> Resu
 }
 
 impl WatchInner {
-    fn process_pending(&mut self, inbox: &WatchInbox) -> Result<bool, Error> {
+    fn process_pending(&mut self, inbox: &WatchInbox) -> Result<(), Error> {
         let pending = {
             let mut state = inbox.state.lock().expect("status watch state poisoned");
             if let Some(error) = state.error.take() {
@@ -342,7 +354,8 @@ impl WatchInner {
             }
         }
 
-        Ok(relevant)
+        self.pending_relevant |= relevant;
+        Ok(())
     }
 
     fn is_path_ignored(&self, abs: &Path, rel: &Path) -> Result<bool, Error> {

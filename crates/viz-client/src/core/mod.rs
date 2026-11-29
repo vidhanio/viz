@@ -52,6 +52,7 @@ pub enum Event {
     WatchGit(ThreadId),
     UnwatchThread,
     WatchThreadFailed(StreamId),
+    WatchGitFailed(StreamId),
     UnwatchGit,
     WorkspaceSnapshot(Snapshot<WorkspaceSnapshot>),
     ThreadSnapshot(Box<Snapshot<ThreadSnapshot>>),
@@ -188,6 +189,40 @@ enum Acceptance {
     Resync,
 }
 
+fn begin_watch(
+    current: &mut Option<(ThreadId, Cursor)>,
+    previous: &mut Option<(ThreadId, Cursor)>,
+    thread: ThreadId,
+    cursor: Cursor,
+) {
+    if let Some(active) = current.filter(|(_, cursor)| cursor.seq.is_some()) {
+        *previous = Some(active);
+    }
+    *current = Some((thread, cursor));
+}
+
+fn rollback_watch(
+    current: &mut Option<(ThreadId, Cursor)>,
+    previous: &mut Option<(ThreadId, Cursor)>,
+    stream: StreamId,
+) {
+    if current.is_some_and(|(_, cursor)| cursor.stream == stream && cursor.seq.is_none()) {
+        *current = previous.take();
+    }
+}
+
+fn take_watch(
+    current: &mut Option<(ThreadId, Cursor)>,
+    previous: &mut Option<(ThreadId, Cursor)>,
+) -> Option<ThreadId> {
+    let release = current
+        .take()
+        .filter(|(_, cursor)| cursor.seq.is_some())
+        .or_else(|| previous.take());
+    *previous = None;
+    release.map(|(thread, _)| thread)
+}
+
 /// Sans-I/O session state. Consumers execute returned commands and feed their
 /// replies back through the same entry point as notifications.
 #[derive(Debug, Default)]
@@ -198,6 +233,7 @@ pub struct Core {
     thread: Option<(ThreadId, Cursor)>,
     previous_thread: Option<(ThreadId, Cursor)>,
     git: Option<(ThreadId, Cursor)>,
+    previous_git: Option<(ThreadId, Cursor)>,
 }
 
 impl Core {
@@ -226,10 +262,7 @@ impl Core {
             }
             Event::WatchThread(thread) => {
                 let cursor = self.cursor();
-                if let Some(active) = self.thread.filter(|(_, cursor)| cursor.seq.is_some()) {
-                    self.previous_thread = Some(active);
-                }
-                self.thread = Some((thread, cursor));
+                begin_watch(&mut self.thread, &mut self.previous_thread, thread, cursor);
                 return Command::WatchThread(Watch {
                     thread,
                     stream: cursor.stream,
@@ -238,7 +271,7 @@ impl Core {
             }
             Event::WatchGit(thread) => {
                 let cursor = self.cursor();
-                self.git = Some((thread, cursor));
+                begin_watch(&mut self.git, &mut self.previous_git, thread, cursor);
                 return Command::WatchGit(WatchGit {
                     thread,
                     stream: cursor.stream,
@@ -246,30 +279,21 @@ impl Core {
                 .into();
             }
             Event::WatchThreadFailed(stream) => {
-                if self
-                    .thread
-                    .is_some_and(|(_, cursor)| cursor.stream == stream && cursor.seq.is_none())
-                {
-                    self.thread = self.previous_thread.take();
-                }
+                rollback_watch(&mut self.thread, &mut self.previous_thread, stream);
+            }
+            Event::WatchGitFailed(stream) => {
+                rollback_watch(&mut self.git, &mut self.previous_git, stream);
             }
             Event::UnwatchThread => {
-                let release = self
-                    .thread
-                    .take()
-                    .filter(|(_, cursor)| cursor.seq.is_some())
-                    .or_else(|| self.previous_thread.take());
-                self.previous_thread = None;
                 self.state.thread = None;
                 self.state.queries.change_thread();
-                if let Some((thread, _)) = release {
+                if let Some(thread) = take_watch(&mut self.thread, &mut self.previous_thread) {
                     return Command::UnwatchThread(Unwatch { thread }).into();
                 }
             }
             Event::UnwatchGit => {
-                let release = self.git.take();
                 self.state.git = None;
-                if let Some((thread, _)) = release {
+                if let Some(thread) = take_watch(&mut self.git, &mut self.previous_git) {
                     return Command::UnwatchGit(UnwatchGit { thread }).into();
                 }
             }
@@ -284,18 +308,7 @@ impl Core {
                 }
             }
             Event::ThreadSnapshot(snapshot) => return self.thread_snapshot(*snapshot),
-            Event::GitSnapshot(snapshot) => {
-                if let Some((thread, cursor)) = self.git.as_mut()
-                    && cursor.accept_snapshot(&snapshot)
-                {
-                    self.state.git = Some((*thread, snapshot.state.clone()));
-                    return Change::Git {
-                        thread: *thread,
-                        status: snapshot.state,
-                    }
-                    .into();
-                }
-            }
+            Event::GitSnapshot(snapshot) => return self.git_snapshot(snapshot),
             Event::Notification(notification) => return self.notification(notification),
             Event::Query { ticket, query } => {
                 self.state.queries.begin(&query, ticket);
@@ -310,6 +323,29 @@ impl Core {
         Transition::default()
     }
 
+    fn git_snapshot(&mut self, snapshot: GitSnapshot) -> Transition {
+        let Some((thread, cursor)) = self.git.as_mut() else {
+            return Transition::default();
+        };
+        if !cursor.accept_snapshot(&snapshot) {
+            return Transition::default();
+        }
+        let thread = *thread;
+        let release = self
+            .previous_git
+            .take()
+            .filter(|(old, _)| *old != thread)
+            .map(|(old, _)| Command::UnwatchGit(UnwatchGit { thread: old }));
+        self.state.git = Some((thread, snapshot.state.clone()));
+        Transition {
+            command: release,
+            change: Some(Change::Git {
+                thread,
+                status: snapshot.state,
+            }),
+        }
+    }
+
     fn thread_snapshot(&mut self, snapshot: Snapshot<ThreadSnapshot>) -> Transition {
         let Some((thread, cursor)) = self.thread.as_mut() else {
             return Transition::default();
@@ -318,7 +354,11 @@ impl Core {
             return Transition::default();
         }
         let thread = *thread;
-        self.previous_thread = None;
+        let release = self
+            .previous_thread
+            .take()
+            .filter(|(old, _)| *old != thread)
+            .map(|(old, _)| Command::UnwatchThread(Unwatch { thread: old }));
         if self
             .state
             .thread
@@ -335,11 +375,13 @@ impl Core {
             state: snapshot.state.state.clone(),
             transcript,
         });
-        Change::ThreadSnapshot {
-            thread,
-            state: Box::new(snapshot.state),
+        Transition {
+            command: release,
+            change: Some(Change::ThreadSnapshot {
+                thread,
+                state: Box::new(snapshot.state),
+            }),
         }
-        .into()
     }
 
     const fn cursor(&mut self) -> Cursor {

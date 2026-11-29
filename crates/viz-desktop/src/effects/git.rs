@@ -32,9 +32,6 @@ impl Session<'_> {
         next: Option<ThreadId>,
         generation: crate::model::Ticket,
     ) -> viz_client::Result<()> {
-        if self.git_watched.take().is_some() {
-            Self::execute(&self.client, &mut self.core, Event::UnwatchGit).await?;
-        }
         if let Some(thread) = next.filter(|id| self.watched == Some(*id)) {
             let change =
                 Self::execute(&self.client, &mut self.core, Event::WatchGit(thread)).await?;
@@ -42,6 +39,8 @@ impl Session<'_> {
             if let Some(change) = change {
                 self.on_change(change);
             }
+        } else if self.git_watched.take().is_some() {
+            Self::execute(&self.client, &mut self.core, Event::UnwatchGit).await?;
         }
         Ok(())
     }

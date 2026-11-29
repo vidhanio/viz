@@ -110,7 +110,9 @@ impl Client {
                         Ok(response) => {
                             return Ok(restored(id, response.modes, response.config_options));
                         }
-                        Err(error) if method_missing(&error) => {}
+                        Err(error)
+                            if method_missing(&error)
+                                || (replay.is_some() && session_missing(&error)) => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -119,7 +121,9 @@ impl Client {
                         Ok(response) => {
                             return Ok(restored(id, response.modes, response.config_options));
                         }
-                        Err(error) if method_missing(&error) => {}
+                        Err(error)
+                            if method_missing(&error)
+                                || (replay.is_some() && session_missing(&error)) => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -390,6 +394,18 @@ pub const fn require(supported: bool, capability: &'static str) -> Result<()> {
 
 pub fn method_missing(error: &Error) -> bool {
     matches!(error, Error::Protocol { source, .. } if source.code == ErrorCode::METHOD_NOT_FOUND)
+}
+
+/// Harnesses that drop or never persisted a session report missing-resource or
+/// invalid-params on restore; when replay text is available we fall back to a
+/// fresh session with durable history instead of wedging the thread.
+fn session_missing(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Protocol { source, .. }
+            if source.code == ErrorCode::RESOURCE_NOT_FOUND
+                || source.code == ErrorCode::INVALID_PARAMS
+    )
 }
 
 fn validate_path(path: &Path) -> Result<()> {

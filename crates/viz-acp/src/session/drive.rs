@@ -131,7 +131,6 @@ impl Session {
         Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.prompted = true;
         let receipts = Arc::new(Receipts::default());
         let mut transcript =
             Transcript::new(input.turn, Arc::clone(&receipts)).with_usage(self.latest_usage());
@@ -156,6 +155,7 @@ impl Session {
             settled: false,
         };
         let mut turn = Turn::new(Instant::now(), !pending.is_empty());
+        let mut saw_update = false;
         let result = loop {
             let signal = tokio::select! {
                 biased;
@@ -168,6 +168,7 @@ impl Session {
                 () = input.steer.cancelled(), if turn.accepts_steer() => Signal::Steer,
                 () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
                 Some(update) = receiver.recv() => {
+                    saw_update = true;
                     pending.push(update);
                     if pending.len() >= UPDATE_CAPACITY {
                         Signal::BatchReady
@@ -183,7 +184,9 @@ impl Session {
                 }
                 Action::Timeout => break Err(Error::CancelTimeout),
                 Action::Publish => {
+                    let before_drain = pending.len();
                     receiver.drain(&mut pending);
+                    saw_update |= pending.len() > before_drain;
                     if !pending.is_empty() {
                         let entries = transcript.apply(mem::take(&mut pending));
                         let publishing = self.publish_batch(entries, transcript.live(), updates);
@@ -211,7 +214,9 @@ impl Session {
             state.turn = None;
             state.turn_usage.take()
         };
+        let before_drain = pending.len();
         receiver.drain(&mut pending);
+        self.prompted |= saw_update || pending.len() > before_drain || result.is_ok();
         let mut entries = transcript.apply(pending);
         entries.extend(transcript.finish());
         self.fill_terminals(&mut entries);

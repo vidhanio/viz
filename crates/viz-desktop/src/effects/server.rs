@@ -13,7 +13,7 @@ use viz_client::{
     protocol::{
         CancelTask, ClientInfo, ClientKind, ConfigureThread, DeleteDraft, DeleteThread, Draft,
         DraftId, ListEnvironments, ListHarnesses, ListTasks, MoveThread, Notification, SaveDraft,
-        StopThread, ThreadChange, ThreadId, Unwatch,
+        StopThread, ThreadChange, ThreadId,
     },
 };
 
@@ -797,9 +797,6 @@ impl Session<'_> {
                 self.watched = Some(thread);
                 self.watch_generation = generation;
                 self.on_change(change);
-                if let Some(old) = previous.filter(|old| *old != thread) {
-                    self.release(old).await?;
-                }
             }
             Ok(None) => return Err(Error::Closed),
             Err(error) => {
@@ -826,16 +823,32 @@ impl Session<'_> {
         let Some(command) = transition.command else {
             return Ok(transition.change);
         };
-        let watching_stream = match &command {
-            viz_client::core::Command::WatchThread(request) => Some(request.stream),
+        let failed = match &command {
+            viz_client::core::Command::WatchThread(request) => {
+                Some(Event::WatchThreadFailed(request.stream))
+            }
+            viz_client::core::Command::WatchGit(request) => {
+                Some(Event::WatchGitFailed(request.stream))
+            }
             _ => None,
         };
         match driver::execute(client, command).await {
-            Ok(Some(reply)) => Ok(core.apply(reply).change),
+            Ok(Some(reply)) => {
+                let next = core.apply(reply);
+                if let Some(followup) = next.command
+                    && let Err(error) = driver::execute(client, followup).await
+                {
+                    if matches!(error, Error::Closed) {
+                        return Err(error);
+                    }
+                    tracing::debug!(%error, "releasing replaced watch subscription");
+                }
+                Ok(next.change)
+            }
             Ok(None) => Ok(None),
             Err(error) => {
-                if let Some(stream) = watching_stream {
-                    core.apply(Event::WatchThreadFailed(stream));
+                if let Some(failure) = failed {
+                    core.apply(failure);
                 }
                 Err(error)
             }
@@ -930,16 +943,6 @@ impl Session<'_> {
         self.watched = None;
         if let Err(error) = Self::execute(&self.client, &mut self.core, Event::UnwatchThread).await
         {
-            if matches!(error, Error::Closed) {
-                return Err(error);
-            }
-            toast(self.ui, "Couldn’t release thread watch", error.to_string());
-        }
-        Ok(())
-    }
-
-    async fn release(&self, thread: ThreadId) -> viz_client::Result<()> {
-        if let Err(error) = self.client.request(&Unwatch { thread }).await {
             if matches!(error, Error::Closed) {
                 return Err(error);
             }

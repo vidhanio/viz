@@ -316,6 +316,15 @@ impl<V: Send + 'static> Transport<V> {
     }
 
     pub async fn call(&self, id: u64, message: Message) -> Result<V> {
+        self.call_with_on_sent(id, message, || {}).await
+    }
+
+    pub async fn call_with_on_sent(
+        &self,
+        id: u64,
+        message: Message,
+        on_sent: impl FnOnce(),
+    ) -> Result<V> {
         let (tx, rx) = oneshot::channel();
         self.pending
             .0
@@ -332,6 +341,7 @@ impl<V: Send + 'static> Transport<V> {
             .send(message)
             .await
             .map_err(|_| Error::Closed)?;
+        on_sent();
         rx.await.map_err(|_| Error::Closed)
     }
 

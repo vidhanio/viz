@@ -653,7 +653,7 @@ impl Workspace {
         variant: viz_protocol::ContentVariant,
         offset: u64,
         len: usize,
-    ) -> Result<(Vec<u8>, u64, String), Error> {
+    ) -> Result<(Vec<u8>, u64, String, u64), Error> {
         let rel =
             viz_fs::RelPath::parse(path).map_err(|error| Error::invalid(error.to_string()))?;
         let root_dir = match root {
@@ -681,6 +681,7 @@ impl Workspace {
             let file = root
                 .open_regular(&rel)
                 .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
+            let rev = file.revision();
             match variant {
                 viz_protocol::ContentVariant::Original => {
                     let (bytes, total) = file
@@ -693,7 +694,7 @@ impl Workspace {
                             .first_raw()
                             .unwrap_or("application/octet-stream")
                     };
-                    Ok((bytes, total, mime.to_owned()))
+                    Ok((bytes, total, mime.to_owned(), rev))
                 }
                 viz_protocol::ContentVariant::Preview { max_px } => {
                     let clamped = thumbs::clamp_px(max_px);
@@ -711,28 +712,35 @@ impl Workspace {
                         if end <= header.len() as u64 {
                             let start = usize::try_from(offset).unwrap_or(header.len());
                             let finish = usize::try_from(end).unwrap_or(header.len());
-                            return Ok((header[start..finish].to_vec(), total, mime.to_owned()));
+                            return Ok((
+                                header[start..finish].to_vec(),
+                                total,
+                                mime.to_owned(),
+                                rev,
+                            ));
                         }
-                        let (bytes, total) = root
-                            .open_regular(&rel)
-                            .map_err(|error| {
-                                Error::invalid(format!("couldn't open file: {error}"))
-                            })?
-                            .read_range(offset, len)
-                            .map_err(|error| {
-                                Error::invalid(format!("couldn't read image: {error}"))
-                            })?;
-                        return Ok((bytes, total, mime.to_owned()));
+                        let file = root.open_regular(&rel).map_err(|error| {
+                            Error::invalid(format!("couldn't open file: {error}"))
+                        })?;
+                        let rev = file.revision();
+                        let (bytes, total) = file.read_range(offset, len).map_err(|error| {
+                            Error::invalid(format!("couldn't read image: {error}"))
+                        })?;
+                        return Ok((bytes, total, mime.to_owned(), rev));
                     }
-                    let raw = root
+                    let file = root
                         .open_regular(&rel)
-                        .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?
+                        .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
+                    let rev = file.revision();
+                    let raw = file
                         .read_exact_bounded(viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64)
                         .map_err(|error| Error::invalid(format!("couldn't read image: {error}")))?;
-                    Ok(thumbs::render_if_larger(mime, &raw, clamped)?.map_or_else(
-                        || slice_bytes(&raw, mime.to_owned(), offset, len),
-                        |preview| slice_preview(&preview, offset, len),
-                    ))
+                    let (bytes, total, mime) = thumbs::render_if_larger(mime, &raw, clamped)?
+                        .map_or_else(
+                            || slice_bytes(&raw, mime.to_owned(), offset, len),
+                            |preview| slice_preview(&preview, offset, len),
+                        );
+                    Ok((bytes, total, mime, rev))
                 }
             }
         })

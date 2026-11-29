@@ -118,18 +118,30 @@ impl Driver {
         let Some(command) = transition.command else {
             return Ok(transition);
         };
-        let watching_stream = match &command {
-            Command::WatchThread(request) => Some(request.stream),
+        let failed = match &command {
+            Command::WatchThread(request) => Some(Event::WatchThreadFailed(request.stream)),
+            Command::WatchGit(request) => Some(Event::WatchGitFailed(request.stream)),
             _ => None,
         };
         match execute(&self.connection.client, command).await {
-            Ok(Some(event)) => Ok(self.core.apply(event)),
+            Ok(Some(event)) => {
+                let mut next = self.core.apply(event);
+                if let Some(followup) = next.command.take()
+                    && let Err(error) = execute(&self.connection.client, followup).await
+                {
+                    if matches!(error, crate::Error::Closed) {
+                        self.core.apply(Event::Disconnected);
+                    }
+                    return Err(error);
+                }
+                Ok(next)
+            }
             Ok(None) => Ok(Transition::default()),
             Err(error) => {
                 if matches!(error, crate::Error::Closed) {
                     self.core.apply(Event::Disconnected);
-                } else if let Some(stream) = watching_stream {
-                    self.core.apply(Event::WatchThreadFailed(stream));
+                } else if let Some(failure) = failed {
+                    self.core.apply(failure);
                 }
                 Err(error)
             }
