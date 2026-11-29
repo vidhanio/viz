@@ -141,7 +141,9 @@ impl Client {
                                 handoff: None,
                             });
                         }
-                        Err(error) if method_missing(&error) => {}
+                        Err(error)
+                            if method_missing(&error)
+                                || (replay.is_some() && session_missing(&error)) => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -179,11 +181,9 @@ impl Client {
     ) -> Result<LoadSessionResponse> {
         require(self.capabilities().load, "session/load")?;
         self.validate_setup(setup)?;
-        self.request(setup_request!(
-            LoadSessionRequest::new(id.to_owned(), &setup.cwd),
-            setup
-        ))
-        .await
+        let request = setup_request!(LoadSessionRequest::new(id.to_owned(), &setup.cwd), setup);
+        self.with_deadline("session/load".to_owned(), self.connection.load(request, id))
+            .await
     }
 
     /// Reopens the session without replaying history.

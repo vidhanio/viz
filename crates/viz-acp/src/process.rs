@@ -550,19 +550,68 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// Buffer complete lines so a token spanning stderr reads cannot leak in
+/// fragments. Discard overlong lines with the same rule.
 async fn log(stream: impl AsyncRead + Unpin, label: &str) {
+    const MAX_LINE: usize = 16 * 1024;
     let mut stream = BufReader::new(stream);
-    while let Ok(bytes) = stream.fill_buf().await {
+    let home = std::env::var("HOME").ok().filter(|home| home.len() > 1);
+    let mut line = Vec::new();
+    let mut overflow = false;
+    loop {
+        let bytes = match stream.fill_buf().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::debug!(%error, "reading ACP stderr");
+                break;
+            }
+        };
         if bytes.is_empty() {
+            if !overflow {
+                log_line(label, &line, home.as_deref());
+            }
             break;
         }
-        let len = bytes.len();
-        for line in String::from_utf8_lossy(bytes)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-        {
-            tracing::info!("ACP {label}: {line}");
+        let newline = bytes.iter().position(|&byte| byte == b'\n');
+        let end = newline.unwrap_or(bytes.len());
+        overflow |= line.len() + end > MAX_LINE;
+        if !overflow {
+            line.extend_from_slice(&bytes[..end]);
         }
-        stream.consume(len);
+        if newline.is_some() {
+            if overflow {
+                tracing::info!("ACP {label}: [overlong diagnostic omitted]");
+            } else {
+                log_line(label, &line, home.as_deref());
+            }
+            line.clear();
+            overflow = false;
+        }
+        stream.consume(end + usize::from(newline.is_some()));
     }
+}
+
+fn log_line(label: &str, bytes: &[u8], home: Option<&str>) {
+    let line = String::from_utf8_lossy(bytes).replace('\0', "");
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let lower = line.to_ascii_lowercase();
+    let secret = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+        .any(|part| {
+            matches!(part, "bearer" | "basic" | "x-api-key")
+                || ["sk-", "ghp_", "xox"]
+                    .iter()
+                    .any(|prefix| part.starts_with(prefix))
+        });
+    let line = if secret || lower.contains("https://") || lower.contains("http://") {
+        std::borrow::Cow::Borrowed("[credential or sign-in diagnostic redacted]")
+    } else if let Some(home) = home {
+        std::borrow::Cow::Owned(line.replace(home, "~"))
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    };
+    tracing::info!("ACP {label}: {line}");
 }

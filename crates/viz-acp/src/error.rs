@@ -22,6 +22,8 @@ pub enum Error {
         #[source]
         source: Box<agent_client_protocol::Error>,
     },
+    #[error("outgoing ACP frame exceeded maximum line length")]
+    FrameTooLarge,
     #[error("serializing JSON-RPC")]
     Json(#[from] serde_json::Error),
     #[error("unsupported ACP protocol version {0}")]

@@ -19,6 +19,10 @@ pub type Desired = BTreeMap<String, OptionValue>;
 
 const MODEL: &str = "model";
 const THOUGHT_LEVEL: &str = "thought_level";
+
+fn category_matches(category: Option<&str>, expected: &str) -> bool {
+    category == Some(expected) || (expected == THOUGHT_LEVEL && category == Some("thinking"))
+}
 /// The category of a runner's own mode selector, which viz shows but never sets
 /// from config.
 const MODE: &str = "mode";
@@ -66,7 +70,9 @@ impl Catalog {
         );
         let template: Vec<ConfigOption> = options
             .iter()
-            .filter(|option| profile.is_none() || option.category.as_deref() != Some(THOUGHT_LEVEL))
+            .filter(|option| {
+                profile.is_none() || !category_matches(option.category.as_deref(), THOUGHT_LEVEL)
+            })
             .map(|option| {
                 let baseline = previous
                     .and_then(|catalog| catalog.options.iter().find(|known| known.id == option.id))
@@ -141,7 +147,9 @@ impl Catalog {
         let mut options: Vec<ConfigOption> = self
             .options
             .iter()
-            .filter(|option| profile.is_none() || option.category.as_deref() != Some(THOUGHT_LEVEL))
+            .filter(|option| {
+                profile.is_none() || !category_matches(option.category.as_deref(), THOUGHT_LEVEL)
+            })
             .map(|option| match &value {
                 Some(value) if Some(option.id.as_str()) == model_id => ConfigOption {
                     value: value.clone(),
@@ -191,7 +199,8 @@ pub fn model_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
 
 pub fn thinking_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
     options.iter().find(|option| {
-        option.category.as_deref() == Some(THOUGHT_LEVEL) && option.kind == OptionKind::Select
+        category_matches(option.category.as_deref(), THOUGHT_LEVEL)
+            && option.kind == OptionKind::Select
     })
 }
 
@@ -216,7 +225,7 @@ pub fn defaults(config: &HarnessConfig, options: &[ConfigOption]) -> Desired {
         let Some(value) = value else { continue };
         let option = options
             .iter()
-            .find(|option| option.category.as_deref() == Some(category))
+            .find(|option| category_matches(option.category.as_deref(), category))
             .or_else(|| options.iter().find(|option| option.id == key));
         let value = OptionValue::Select(value.clone());
         if let Some(option) = option.filter(|option| valid_value(option, &value)) {
@@ -268,9 +277,16 @@ fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
         .and_then(|category| serde_json::to_value(category).ok())
         .and_then(|value| value.as_str().map(str::to_owned))
         .or_else(|| {
-            [MODEL, THOUGHT_LEVEL, MODE]
+            [MODEL, THOUGHT_LEVEL, "thinking", MODE]
                 .contains(&id.as_str())
                 .then(|| id.clone())
+        })
+        .map(|category| {
+            if category == "thinking" {
+                THOUGHT_LEVEL.to_owned()
+            } else {
+                category
+            }
         });
     let (kind, value, choices) = match option.kind {
         SessionConfigKind::Select(select) => {
@@ -345,7 +361,7 @@ fn choice(
                 }
             }
         }
-        Some(THOUGHT_LEVEL) => {
+        Some(THOUGHT_LEVEL | "thinking") => {
             if let Some(rest) = name
                 .strip_prefix(option)
                 .and_then(|rest| rest.strip_prefix(": "))

@@ -14,6 +14,10 @@ use crate::{
     },
 };
 
+/// 20 MiB of media expands to about 27 MiB in base64.
+const TOOL_CONTENT_BYTES: usize = 28 * 1024 * 1024;
+const TOOL_OUTPUT_BYTES: usize = 1024 * 1024;
+
 /// Metadata that streams a terminal and is not kept as metadata.
 const TERMINAL_META: [&str; 4] = [
     "terminal_info",
@@ -164,7 +168,7 @@ impl ToolReport for ToolCall {
                     signal: None,
                 });
             }
-            self.raw_output = Some(output);
+            self.raw_output = Some(bound_raw_output(output));
         }
         if let Some(content) = fields.content {
             self.replace_content(content, receipts);
@@ -233,6 +237,7 @@ impl ToolReport for ToolCall {
             };
             self.content.push(item);
         }
+        bound_content(&mut self.content);
     }
 
     fn terminal(&mut self, id: &str) -> &mut Terminal {
@@ -277,7 +282,9 @@ impl ToolReport for ToolCall {
                 self.viz = link;
             }
             if let Some(id) = terminal_id(&chunk) {
-                self.terminal(id).output.push_str(&data);
+                let terminal = self.terminal(id);
+                terminal.output.push_str(&data);
+                terminal.truncated |= retain_tail(&mut terminal.output, TOOL_OUTPUT_BYTES);
             }
         }
         if let Some(status) = exit
@@ -297,6 +304,82 @@ impl ToolReport for ToolCall {
             self.meta.get_or_insert_with(Meta::new).extend(meta);
         }
     }
+}
+
+fn retain_tail(text: &mut String, limit: usize) -> bool {
+    let excess = text.len().saturating_sub(limit);
+    if excess == 0 {
+        return false;
+    }
+    text.drain(..text.ceil_char_boundary(excess));
+    true
+}
+
+fn bound_raw_output(output: Value) -> Value {
+    if let Value::String(mut text) = output {
+        bound_json_string(&mut text, TOOL_OUTPUT_BYTES - 2);
+        return Value::String(text);
+    }
+    let Ok(mut text) = serde_json::to_string(&output) else {
+        return Value::Null;
+    };
+    if text.len() <= TOOL_OUTPUT_BYTES {
+        return output;
+    }
+    bound_json_string(&mut text, TOOL_OUTPUT_BYTES - 2);
+    Value::String(text)
+}
+
+/// Budget the encoded suffix, including JSON's escaping of control bytes.
+fn bound_json_string(text: &mut String, mut budget: usize) {
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        let bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        let Some(remaining) = budget.checked_sub(bytes) else {
+            break;
+        };
+        start = index;
+        budget = remaining;
+    }
+    text.drain(..start);
+}
+
+fn bound_content(content: &mut Vec<ToolContent>) {
+    let mut remaining = TOOL_CONTENT_BYTES - 2;
+    let mut kept = Vec::new();
+    for mut item in content.drain(..).rev() {
+        let Ok(encoded) = serde_json::to_vec(&item) else {
+            continue;
+        };
+        let separator = usize::from(!kept.is_empty());
+        if encoded.len() + separator <= remaining {
+            remaining -= encoded.len() + separator;
+            kept.push(item);
+            continue;
+        }
+        if let ToolContent::Block(block) = &mut item
+            && block.kind == viz_protocol::ContentKind::Text
+            && let Some(Value::String(text)) = block.payload.get_mut("text")
+        {
+            let original = std::mem::take(text);
+            let overhead = serde_json::to_vec(&item).map_or(usize::MAX, |bytes| bytes.len());
+            if let Some(budget) = remaining.saturating_sub(separator).checked_sub(overhead)
+                && budget > 0
+                && let ToolContent::Block(block) = &mut item
+            {
+                let mut tail = original;
+                bound_json_string(&mut tail, budget);
+                block.payload["text"] = Value::String(tail);
+                kept.push(item);
+            }
+        }
+        break;
+    }
+    content.extend(kept.into_iter().rev());
 }
 
 fn terminal_id(value: &Value) -> Option<&str> {

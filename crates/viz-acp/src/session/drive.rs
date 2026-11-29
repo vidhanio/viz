@@ -108,7 +108,13 @@ impl Session {
             return Err(Error::Cancelled);
         }
         self.broken = true;
-        let (outcome, settled) = self.drive_turn(input, blocks, &mut updates).await?;
+        let (outcome, settled) = match self.drive_turn(input, blocks, &mut updates).await {
+            Err(Error::FrameTooLarge) => {
+                self.broken = self.agent.is_closed();
+                return Err(Error::FrameTooLarge);
+            }
+            result => result?,
+        };
         if outcome.stop_reason != StopReason::Cancelled {
             self.handoff = None;
         }

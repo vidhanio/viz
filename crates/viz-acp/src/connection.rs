@@ -43,7 +43,7 @@ use crate::{
 
 /// Maximum single newline-delimited JSON-RPC frame accepted from an ACP
 /// harness (`32 MiB`).
-const MAX_ACP_LINE_BYTES: usize = viz_protocol::limits::MAX_WS_FRAME;
+const MAX_ACP_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum concurrent harness-initiated requests served per ACP connection.
 pub const MAX_INCOMING_REQUESTS: usize = 32;
 /// Bounded outgoing queue capacity for requests, replies, and busy rejections.
@@ -104,6 +104,7 @@ struct Waiter {
     method: String,
     response: oneshot::Sender<Result<Value>>,
     on_response: Option<ResponseHook>,
+    load: Option<(String, watch::Sender<Option<tokio::time::Instant>>)>,
 }
 
 pub struct Connection {
@@ -137,8 +138,7 @@ impl Connection {
         }
         let line = serde_json::to_string(message)?;
         if line.len() > MAX_ACP_LINE_BYTES {
-            self.fail("outgoing ACP frame exceeded maximum line length");
-            return Err(self.closed_error());
+            return Err(Error::FrameTooLarge);
         }
         Ok(line)
     }
@@ -231,6 +231,30 @@ impl Connection {
         request: R,
         on_response: Option<ResponseHook>,
     ) -> Result<R::Response> {
+        self.request_inner(request, on_response, None).await
+    }
+
+    pub async fn load(
+        &self,
+        request: crate::schema::LoadSessionRequest,
+        session: &str,
+    ) -> Result<crate::schema::LoadSessionResponse> {
+        self.request_inner(request, None, Some(session)).await
+    }
+
+    async fn request_inner<R: JsonRpcRequest>(
+        &self,
+        request: R,
+        on_response: Option<ResponseHook>,
+        load_session: Option<&str>,
+    ) -> Result<R::Response> {
+        let (load, activity) = load_session.map_or_else(
+            || (None, None),
+            |session| {
+                let (tx, rx) = watch::channel(None);
+                (Some((session.to_owned(), tx)), Some(rx))
+            },
+        );
         let msg = request
             .to_untyped_message()
             .map_err(|error| Error::protocol(request.method(), error))?;
@@ -247,6 +271,7 @@ impl Connection {
                     method: request.method().to_owned(),
                     response: waiter,
                     on_response,
+                    load,
                 },
             );
         let mut guard = Pending {
@@ -259,9 +284,55 @@ impl Connection {
         }
         self.send(&message).await?;
         guard.sent = true;
-        let result = response.await.map_err(|_| self.closed_error())??;
+        let result = if let Some(activity) = activity {
+            tokio::select! {
+                biased;
+                result = response => result.map_err(|_| self.closed_error())??,
+                () = replay_idle(activity) => {
+                    guard.sent = false;
+                    Value::Object(serde_json::Map::new())
+                }
+            }
+        } else {
+            response.await.map_err(|_| self.closed_error())??
+        };
         R::Response::from_json(request.method(), result)
             .map_err(|error| Error::protocol(request.method(), error))
+    }
+
+    fn observe_load_replay(&self, notification: &SessionNotification) {
+        if !matches!(notification.update, SessionUpdate::UserMessageChunk(_))
+            && !crate::session::is_replay_agent_update(&notification.update)
+        {
+            return;
+        }
+        let pending = self.pending.lock().expect("ACP pending lock poisoned");
+        for (session, updates) in pending.values().filter_map(|waiter| waiter.load.as_ref()) {
+            if notification.session_id.0.as_ref() == session {
+                updates.send_replace(Some(tokio::time::Instant::now()));
+            }
+        }
+    }
+}
+
+/// Some harnesses stream history without a session/load reply. A quiet window
+/// after replay traffic allows restore to complete without cancelling the load.
+async fn replay_idle(mut activity: watch::Receiver<Option<tokio::time::Instant>>) {
+    loop {
+        let last = *activity.borrow_and_update();
+        if let Some(last) = last {
+            tokio::select! {
+                biased;
+                change = activity.changed() => {
+                    if change.is_err() {
+                        return std::future::pending().await;
+                    }
+                }
+                () = tokio::time::sleep_until(last + Duration::from_secs(2)) => return,
+            }
+        } else if activity.changed().await.is_err() {
+            return std::future::pending().await;
+        }
     }
 }
 
@@ -342,6 +413,7 @@ async fn dispatch(
                                 .unwrap_or_default();
                             let observed_at =
                                 i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+                            connection.observe_load_replay(&update);
                             if !updates.deliver(update, observed_at, line.len()).await {
                                 connection.fail("ACP session update buffer overflow");
                             }
@@ -405,7 +477,17 @@ async fn dispatch_request(
 impl Connection {
     pub async fn answer(&self, (job, _permit): (Job, tokio::sync::OwnedSemaphorePermit)) {
         let reply = job.answer(&self.closed).await;
-        let _ = self.send(&reply).await;
+        if matches!(self.send(&reply).await, Err(Error::FrameTooLarge))
+            && let RawJsonRpcMessage::Response(
+                RawJsonRpcResponse::Result { id, .. } | RawJsonRpcResponse::Error { id, .. },
+            ) = reply
+        {
+            let error = agent_client_protocol::Error::internal_error()
+                .data("outgoing ACP frame exceeded maximum line length");
+            let _ = self
+                .send(&RawJsonRpcMessage::response(id, Err(error)))
+                .await;
+        }
     }
 }
 

@@ -24,7 +24,7 @@ const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A running, initialized ACP harness. Dropping it shuts the process down.
 pub struct Client {
-    connection: Arc<Connection>,
+    pub(super) connection: Arc<Connection>,
     capabilities: Capabilities,
     label: String,
     has_mcp_endpoint: bool,
