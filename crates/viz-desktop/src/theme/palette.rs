@@ -216,6 +216,8 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
     let border_overlay = ink(if dark { 0.16 } else { 0.17 });
     let border_strong = ink(0.24);
     let border_dashed = muted.alpha(0.45);
+    let (solid_hairline, solid_border_control, solid_border_strong, solid_border_overlay) =
+        opaque_kit_borders(surface, overlay_fill, text, dark);
     let state = |fg: Color| StateColors {
         bg: surface.mix(fg, 0.12),
         fg,
@@ -251,9 +253,9 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         icon_inverse: bg,
         icon_contrast: bg,
         icon_accent: accent_text,
-        border_muted: hairline,
-        border_base: border_control,
-        border_strong,
+        border_muted: solid_hairline,
+        border_base: solid_border_control,
+        border_strong: solid_border_strong,
         border_focus: accent,
         hover: hover_wash,
         pressed: pressed_wash,
@@ -278,15 +280,15 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         surface_raised_hover: hover_wash,
         surface_float: text,
         surface_disabled: surface_recessed,
-        border_weak: hairline,
-        border_hover: border_strong,
-        border_active: border_strong,
-        border_disabled: hairline,
+        border_weak: solid_hairline,
+        border_hover: solid_border_strong,
+        border_active: solid_border_strong,
+        border_disabled: solid_hairline,
         text_strong,
         text_weak: muted,
         text_invert_strong: bg,
         icon_weaker: faint,
-        std_border: border_control,
+        std_border: solid_border_control,
         std_icon: muted,
         std_icon_invert: bg,
         std_icon_strong: text_strong,
@@ -347,7 +349,7 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
     overlay.c.surface_raised = overlay_fill;
     overlay.c.hover = selected;
     overlay.c.surface_raised_hover = hover_wash;
-    overlay.c.std_border = border_overlay;
+    overlay.c.std_border = solid_border_overlay;
 
     Theme {
         shell,
@@ -409,4 +411,24 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         mono_micro: ty.mono_micro,
         k,
     }
+}
+
+/// Opaque border tokens for `rune_kit::Palette`.
+///
+/// `rune_kit::popover::raised` and `Menu` paint overlay frames with
+/// `k.alpha(c.std_border, 0.5)`, which replaces alpha rather than multiplying
+/// it. Passing a translucent ink color (`text.alpha(0.16)`) caused
+/// `.alpha(0.5)` to turn dark-mode popover borders into 50% bright white.
+fn opaque_kit_borders(
+    surface: Color,
+    overlay_fill: Color,
+    text: Color,
+    dark: bool,
+) -> (Color, Color, Color, Color) {
+    (
+        over(surface, text, if dark { 0.11 } else { 0.12 }),
+        over(surface, text, if dark { 0.16 } else { 0.18 }),
+        over(surface, text, 0.24),
+        over(overlay_fill, text, if dark { 0.26 } else { 0.28 }),
+    )
 }
