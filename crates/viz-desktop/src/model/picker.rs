@@ -33,9 +33,12 @@ pub fn option_role(option: &ConfigOption) -> OptionRole {
     }
 }
 
-/// Whose options the composer shows: a fresh draft or an open thread.
+/// Whose options the composer shows: the Home composer, a fresh draft, or an
+/// open thread.
 #[derive(Debug, Clone, Copy)]
 pub enum OptionTarget<'a> {
+    /// Connected Home composer before a draft has been materialized.
+    Home,
     /// Local unsent draft (options sent on launch).
     Draft(&'a NewThread),
     /// Existing server thread (options applied via `thread.configure`).
@@ -47,8 +50,8 @@ impl<'a> OptionTarget<'a> {
     #[must_use]
     pub fn value(self, option: &'a ConfigOption) -> &'a OptionValue {
         match self {
+            Self::Home | Self::Thread(_) => &option.value,
             Self::Draft(thread) => thread.options.get(&option.id).unwrap_or(&option.value),
-            Self::Thread(_) => &option.value,
         }
     }
 }
@@ -142,7 +145,7 @@ impl<'a> ModelLevels<'a> {
         };
         let chosen = match target {
             OptionTarget::Draft(thread) => thread.options.get(self.id()),
-            OptionTarget::Thread(_) => None,
+            OptionTarget::Home | OptionTarget::Thread(_) => None,
         };
         [chosen, Some(own)]
             .into_iter()

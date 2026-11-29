@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
+use viz_client::protocol::{GitBranch, Project};
 
 use super::{
     Model,
@@ -95,23 +95,11 @@ pub fn draft_branch_options<'a>(model: &'a Model, project: &'a Project) -> Vec<&
     let Some(checkouts) = model.checkouts(&project.path) else {
         return Vec::new();
     };
-    let is_new_worktree = model
-        .selection
-        .new_thread()
-        .is_some_and(|draft| matches!(draft.worktree, Some(WorktreeTarget::New { .. })));
-    let remote_base = model
-        .selection
-        .new_thread()
-        .is_some_and(|draft| draft.remote_base);
     let mut branches: Vec<(u32, &GitBranch)> = checkouts
         .branches
         .iter()
         .filter_map(|branch| {
-            let local_base =
-                is_new_worktree && remote_base && !branch.remote && branch.upstream.is_none();
-            let score = ranker
-                .score(&branch.name)
-                .or_else(|| local_base.then_some(0))?;
+            let score = ranker.score(&branch.name)?;
             Some((score, branch))
         })
         .collect();

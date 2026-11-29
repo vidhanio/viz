@@ -434,6 +434,18 @@ impl Model {
         self.selection.new_thread_mut()
     }
 
+    /// Returns the editable launch draft, promoting connected
+    /// [`state::ActiveTarget::Home`] to a fresh [`NewThread`] draft on demand.
+    pub fn ensure_editable_launch(&mut self) -> Option<&mut NewThread> {
+        if self.launch_sending() {
+            return None;
+        }
+        if self.connected() && matches!(self.selection.target, state::ActiveTarget::Home) {
+            self.selection.target = state::ActiveTarget::Draft(Box::new(NewThread::new(None)));
+        }
+        self.selection.new_thread_mut()
+    }
+
     /// Current composer target accepting attachments, if ready.
     #[must_use]
     pub fn attachment_target(&self) -> Option<AttachmentTarget> {
@@ -465,7 +477,8 @@ impl Model {
     /// accept dropped, pasted, or picked attachments.
     #[must_use]
     pub fn can_attach_here(&self) -> bool {
-        self.can_attach() || (self.connected() && self.selection.selected().is_none())
+        self.can_attach()
+            || (self.connected() && matches!(self.selection.target, state::ActiveTarget::Home))
     }
 
     /// Whether the composer can submit the current draft.
@@ -489,7 +502,10 @@ impl Model {
         {
             self.can_attach()
         } else {
-            self.connected() && self.cache().has_projects()
+            self.connected()
+                && self.cache().has_projects()
+                && self.connection.live.harness_request.is_none()
+                && state::resolve_harness(None, self.harnesses()).is_some()
         };
         ready
             && self.selection.new_thread().is_none_or(|thread| {

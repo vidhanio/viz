@@ -568,9 +568,19 @@ impl Fence {
 
     fn decorate(&self, text: &str, info: &str, style: &mut Decorations, theme: &Theme) {
         let opening = text.get(self.opening.clone()).unwrap_or("");
-        let first = opening.as_bytes().first().copied().unwrap_or(b'`');
-        let ticks = opening.bytes().take_while(|&byte| byte == first).count();
-        let label = opening.get(ticks..).unwrap_or("").trim_start();
+        let indent = opening
+            .as_bytes()
+            .iter()
+            .take(3)
+            .take_while(|&&byte| byte == b' ')
+            .count();
+        let after_indent = opening.get(indent..).unwrap_or("");
+        let first = after_indent.as_bytes().first().copied().unwrap_or(b'`');
+        let ticks = after_indent
+            .bytes()
+            .take_while(|&byte| byte == first)
+            .count();
+        let label = after_indent.get(ticks..).unwrap_or("").trim_start();
         let label_start = self.opening.end.saturating_sub(label.len());
         let label_end = label_start + label.split_whitespace().next().map_or(0, str::len);
         let body_slice = text.get(self.body.clone()).unwrap_or("");

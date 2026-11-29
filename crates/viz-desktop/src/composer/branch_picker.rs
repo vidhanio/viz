@@ -51,11 +51,10 @@ pub(super) fn selector(
         }
         None | Some(WorktreeTarget::Local) => project.branch.as_deref(),
     };
-    let label = match (is_new_worktree, current_ref, remote_base) {
-        (true, Some(base), true) => format!("From {base} (remote)"),
-        (true, Some(base), false) => format!("From {base}"),
-        (false, Some(branch), _) => branch.to_owned(),
-        (_, None, _) => "Select ref".to_owned(),
+    let label = match (is_new_worktree, current_ref) {
+        (true, Some(base)) => format!("From {base}"),
+        (false, Some(branch)) => branch.to_owned(),
+        (_, None) => "Select ref".to_owned(),
     };
     let path = project.path.clone();
     let trigger = strip_pill(
@@ -135,11 +134,12 @@ fn popover(
         .iter()
         .enumerate()
         .map(|(index, branch)| branch_row(branch, project, current, index == active_idx, t));
-    let loading = s.model.checkouts(&project.path).is_none();
-    let empty_text = if loading {
-        "Loading refs…"
-    } else {
-        "No matching refs"
+    let (empty_text, loading) = match s.model.cache().checkouts.get(&project.path) {
+        None | Some(crate::model::AsyncSlot::Idle | crate::model::AsyncSlot::Loading(_)) => {
+            ("Loading refs…", true)
+        }
+        Some(crate::model::AsyncSlot::Error(error)) => (error.as_str(), false),
+        Some(crate::model::AsyncSlot::Ready(_)) => ("No matching refs", false),
     };
     let mut shell = ui::combobox_shell(DRAFT_BRANCH_LIST)
         .width(BRANCH_POPOVER_WIDTH)

@@ -20,9 +20,10 @@ pub(super) fn toolbar(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     if !m.connected() {
         return bar;
     }
-    let bar = match m.selection.new_thread() {
-        Some(_) => draft::status(s, bar, t),
-        None => bar,
+    let bar = if m.selection.selected().is_none() {
+        draft::status(s, bar, t)
+    } else {
+        bar
     };
     bar.children(model_picker::trigger_button(s, t, layer))
 }

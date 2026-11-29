@@ -251,7 +251,13 @@ pub fn completion_token_at(
         return None;
     }
     let after = text.get(cursor.focus..)?;
-    let end = cursor.focus + after.find(char::is_whitespace).unwrap_or(after.len());
+    let whitespace_end = cursor.focus + after.find(char::is_whitespace).unwrap_or(after.len());
+    let next_pill_start = pills
+        .iter()
+        .filter(|pill| pill.range.start >= cursor.focus)
+        .map(|pill| pill.range.start)
+        .min();
+    let end = next_pill_start.map_or(whitespace_end, |pill_start| whitespace_end.min(pill_start));
     let mut chars = word.chars();
     let trigger = chars.next()?;
     let query = chars.as_str();
@@ -280,12 +286,11 @@ pub fn available_commands(model: &Model) -> &[SlashCommand] {
     if let Some(state) = model.thread_state() {
         return &state.commands;
     }
-    model
+    let chosen = model
         .selection
         .new_thread()
-        .and_then(|draft| draft.active_harness(model.harnesses()))
-        .or_else(|| model.harnesses().iter().find(|h| h.default))
-        .or_else(|| model.harnesses().first())
+        .and_then(|draft| draft.harness.as_deref());
+    super::state::resolve_harness(chosen, model.harnesses())
         .map_or(&[], |harness| harness.commands.as_slice())
 }
 

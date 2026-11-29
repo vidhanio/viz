@@ -258,15 +258,23 @@ impl NewThread {
         self.remote_base = false;
     }
 
-    /// Resolves the active harness for this draft from `runners`.
+    /// Resolves the active harness for this draft from `runners`, falling back
+    /// to the server default or first configured harness when none is marked
+    /// default or an explicit choice is no longer configured.
     #[must_use]
     pub fn active_harness<'a>(&self, runners: &'a [Harness]) -> Option<&'a Harness> {
-        runners.iter().find(|runner| {
-            self.harness
-                .as_deref()
-                .map_or(runner.default, |id| id == runner.id)
-        })
+        resolve_harness(self.harness.as_deref(), runners)
     }
+}
+
+/// Resolves the active harness from `runners`: explicit `chosen` id first,
+/// then the server-marked default harness, then the first configured harness.
+#[must_use]
+pub fn resolve_harness<'a>(chosen: Option<&str>, runners: &'a [Harness]) -> Option<&'a Harness> {
+    chosen
+        .and_then(|id| runners.iter().find(|runner| runner.id == id))
+        .or_else(|| runners.iter().find(|runner| runner.default))
+        .or_else(|| runners.first())
 }
 
 /// Destination currently presented in the main pane.

@@ -166,6 +166,19 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
             locked: false,
         });
     }
+    if model.selection.selected().is_none() {
+        if !model.cache().has_projects() {
+            return None;
+        }
+        let entry = super::state::resolve_harness(None, model.harnesses())?;
+        return Some(PickerScope {
+            target: OptionTarget::Home,
+            harness: &entry.id,
+            entry: Some(entry),
+            options: &entry.options,
+            locked: false,
+        });
+    }
     let thread = model.selection.selected()?;
     let state = model.thread_state()?;
     Some(PickerScope {

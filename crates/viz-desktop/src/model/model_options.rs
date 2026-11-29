@@ -88,6 +88,30 @@ fn is_speed(option: &ConfigOption) -> bool {
         .any(|needle| id.contains(needle))
 }
 
+const fn select_value(value: &OptionValue) -> Option<&str> {
+    match value {
+        OptionValue::Select(value) => Some(value.as_str()),
+        OptionValue::Boolean(_) => None,
+    }
+}
+
+fn catalog_default_thinking<'a>(
+    list: &PickerList<'a>,
+    model: &ModelRef,
+) -> Option<&'a ConfigOption> {
+    let catalog = list.catalog(&model.harness)?;
+    let model_opt = catalog.model_option()?;
+    let is_default = matches!(
+        &model_opt.value,
+        OptionValue::Select(value) if value == &model.value
+    );
+    is_default.then(|| {
+        catalog.options.iter().find(|option| {
+            option_role(option) == OptionRole::Thinking && option.kind == OptionKind::Select
+        })
+    })?
+}
+
 /// Derives the options column for the list's previewed model.
 #[must_use]
 pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> EffortColumn<'a> {
@@ -111,10 +135,12 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
         .map(|row| row.label)
         .or_else(|| current.as_ref().and_then(super::ModelPicker::model_label));
     let dependent = preview.and_then(|row| row.choice.thinking.as_ref());
-    let default = dependent.and_then(|levels| match &levels.value {
-        OptionValue::Select(value) => Some(value.as_str()),
-        OptionValue::Boolean(_) => None,
-    });
+    let catalog_thinking = preview
+        .filter(|_| dependent.is_none())
+        .and_then(|row| catalog_default_thinking(list, &row.model));
+    let default = dependent
+        .and_then(|levels| select_value(&levels.value))
+        .or_else(|| catalog_thinking.and_then(|option| select_value(&option.value)));
     let levels = if preview.is_none_or(|row| row.selected) {
         current
             .as_ref()
@@ -123,6 +149,7 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
     } else {
         dependent
             .map(ModelLevels::Model)
+            .or_else(|| catalog_thinking.map(ModelLevels::Current))
             .filter(|levels| levels.choices().len() > 1)
             .map(|levels| (levels, default))
     };
@@ -258,7 +285,8 @@ impl AccessView<'_> {
     }
 }
 
-/// Access modes for the current draft or thread, when its harness offers any.
+/// Access modes for the current draft, Home composer, or thread, when its
+/// harness offers any.
 #[must_use]
 pub fn access_view(model: &Model) -> Option<AccessView<'_>> {
     if let Some(draft) = model.selection.new_thread() {
@@ -269,6 +297,22 @@ pub fn access_view(model: &Model) -> Option<AccessView<'_>> {
             .as_ref()
             .and_then(|chosen| offered.iter().find(|mode| *mode == chosen))
             .or_else(|| offered.iter().find(|mode| mode.kind == AccessKind::Full))
+            .or_else(|| offered.first())?;
+        return Some(AccessView {
+            current,
+            modes: offered,
+            thread: None,
+        });
+    }
+    if model.selection.selected().is_none() {
+        if !model.connected() || !model.cache().has_projects() {
+            return None;
+        }
+        let harness = super::state::resolve_harness(None, model.harnesses())?;
+        let offered = harness.access.as_slice();
+        let current = offered
+            .iter()
+            .find(|mode| mode.kind == AccessKind::Full)
             .or_else(|| offered.first())?;
         return Some(AccessView {
             current,

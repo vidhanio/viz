@@ -500,24 +500,32 @@ pub(super) fn apply_attachments_loaded(
     let mut errors = loaded.errors;
     if !loaded.attachments.is_empty() {
         let env = model.active_env_key().to_owned();
-        let (is_active, draft) = match target {
+        let target_draft = match target {
             AttachmentTarget::Draft(id) => {
                 if model
                     .selection
                     .new_thread()
-                    .is_none_or(|thread| thread.id != id)
+                    .is_some_and(|thread| thread.id == id)
                 {
-                    return;
+                    Some((true, &mut model.composer.draft))
+                } else {
+                    model
+                        .cache_mut()
+                        .launch_drafts
+                        .iter_mut()
+                        .find(|waiting| waiting.thread.id == id)
+                        .map(|waiting| (false, &mut waiting.draft))
                 }
-                (true, &mut model.composer.draft)
             }
-            AttachmentTarget::Thread(id) if model.selection.selected() == Some(id) => model
-                .composer
-                .editing_queued
-                .as_mut()
-                .map_or((true, &mut model.composer.draft), |edit| {
-                    (false, &mut edit.ordinary)
-                }),
+            AttachmentTarget::Thread(id) if model.selection.selected() == Some(id) => Some(
+                model
+                    .composer
+                    .editing_queued
+                    .as_mut()
+                    .map_or((true, &mut model.composer.draft), |edit| {
+                        (false, &mut edit.ordinary)
+                    }),
+            ),
             AttachmentTarget::Queued { thread, run }
                 if model.selection.selected() == Some(thread)
                     && model
@@ -526,15 +534,14 @@ pub(super) fn apply_attachments_loaded(
                         .as_ref()
                         .is_some_and(|edit| edit.run == run) =>
             {
-                (true, &mut model.composer.draft)
+                Some((true, &mut model.composer.draft))
             }
-            AttachmentTarget::Queued { run, .. } => {
-                let Some(draft) = model.cache_mut().queued_drafts.get_mut(&run) else {
-                    return;
-                };
-                (false, draft)
-            }
-            AttachmentTarget::Thread(id) => (
+            AttachmentTarget::Queued { run, .. } => model
+                .cache_mut()
+                .queued_drafts
+                .get_mut(&run)
+                .map(|draft| (false, draft)),
+            AttachmentTarget::Thread(id) => Some((
                 false,
                 model
                     .envs
@@ -543,32 +550,34 @@ pub(super) fn apply_attachments_loaded(
                     .drafts
                     .entry(id)
                     .or_default(),
-            ),
+            )),
         };
-        let existing = &mut draft.attachments;
-        let prior_len = existing.len();
-        let mut size: usize = existing.iter().map(|file| file.bytes.len()).sum();
-        for file in loaded.attachments {
-            if size + file.bytes.len() > viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES {
-                errors.push(format!(
-                    "{}: attachments exceed the message limit",
-                    file.name
-                ));
-            } else {
-                size += file.bytes.len();
-                existing.push(file);
+        if let Some((is_active, draft)) = target_draft {
+            let existing = &mut draft.attachments;
+            let prior_len = existing.len();
+            let mut size: usize = existing.iter().map(|file| file.bytes.len()).sum();
+            for file in loaded.attachments {
+                if size + file.bytes.len() > viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES {
+                    errors.push(format!(
+                        "{}: attachments exceed the message limit",
+                        file.name
+                    ));
+                } else {
+                    size += file.bytes.len();
+                    existing.push(file);
+                }
             }
-        }
-        if existing.len() > prior_len {
-            let refs = existing[prior_len..]
-                .iter()
-                .map(crate::model::DraftAttachment::pill)
-                .collect::<Vec<_>>();
-            if is_active {
-                effects.push(Effect::Animate);
-                effects.push(Effect::SyncEdit(EditSync::InsertDraftRefs(refs)));
-            } else {
-                viz_client::core::codec::append(draft, refs);
+            if existing.len() > prior_len {
+                let refs = existing[prior_len..]
+                    .iter()
+                    .map(crate::model::DraftAttachment::pill)
+                    .collect::<Vec<_>>();
+                if is_active {
+                    effects.push(Effect::Animate);
+                    effects.push(Effect::SyncEdit(EditSync::InsertDraftRefs(refs)));
+                } else {
+                    viz_client::core::codec::append(draft, refs);
+                }
             }
         }
     }

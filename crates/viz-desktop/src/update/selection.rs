@@ -65,16 +65,12 @@ pub(super) fn update(model: &mut Model, msg: SelectionMsg) -> Vec<Effect> {
         SelectionMsg::StartWithoutProject => start_without_project(model, &mut effects),
         SelectionMsg::ChooseDraftWorktree(target) => {
             model.composer.open_picker = None;
-            if let Some(draft) = model.editable_launch() {
+            if let Some(draft) = model.ensure_editable_launch() {
                 draft.worktree = (target != WorktreeTarget::Local).then_some(target);
             }
             effects.push(focus_draft());
         }
-        SelectionMsg::ToggleDraftRemoteBase => {
-            if let Some(draft) = model.editable_launch() {
-                draft.remote_base = !draft.remote_base;
-            }
-        }
+        SelectionMsg::ToggleDraftRemoteBase => toggle_draft_remote_base(model),
         SelectionMsg::ChooseDraftBranch { name, upstream } => {
             choose_draft_branch(model, name, upstream, &mut effects);
         }
@@ -138,6 +134,71 @@ fn start_without_project(model: &mut Model, effects: &mut Vec<Effect>) {
         return;
     }
     effects.push(focus_draft());
+}
+
+fn toggle_draft_remote_base(model: &mut Model) {
+    let project_path = model
+        .selection
+        .new_thread()
+        .and_then(|draft| draft.project.clone());
+    let project_branch = project_path
+        .as_deref()
+        .and_then(|path| model.cache().project(path))
+        .and_then(|project| project.branch.clone());
+    let branches = project_path
+        .as_deref()
+        .and_then(|path| model.checkouts(path))
+        .map(|checkouts| checkouts.branches.clone())
+        .unwrap_or_default();
+    let Some(draft) = model.editable_launch() else {
+        return;
+    };
+    draft.remote_base = !draft.remote_base;
+    if let Some(WorktreeTarget::New { base, .. }) = &mut draft.worktree
+        && let Some(current) = base.clone().or(project_branch)
+    {
+        let next = if draft.remote_base {
+            branches
+                .iter()
+                .find(|branch| branch.name == current)
+                .map_or_else(
+                    || {
+                        if current.contains('/') {
+                            current.clone()
+                        } else {
+                            format!("origin/{current}")
+                        }
+                    },
+                    |branch| {
+                        if branch.remote {
+                            branch.name.clone()
+                        } else if let Some(upstream) = &branch.upstream {
+                            upstream.clone()
+                        } else if current.contains('/') {
+                            current.clone()
+                        } else {
+                            format!("origin/{current}")
+                        }
+                    },
+                )
+        } else {
+            branches
+                .iter()
+                .find(|branch| {
+                    !branch.remote && branch.upstream.as_deref() == Some(current.as_str())
+                })
+                .map_or_else(
+                    || {
+                        current
+                            .strip_prefix("origin/")
+                            .unwrap_or(&current)
+                            .to_owned()
+                    },
+                    |branch| branch.name.clone(),
+                )
+        };
+        *base = Some(next);
+    }
 }
 
 fn choose_draft_branch(

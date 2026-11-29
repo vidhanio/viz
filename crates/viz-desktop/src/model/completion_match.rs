@@ -47,6 +47,9 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
             ),
         ];
         for (name, description, builtin) in builtins {
+            if builtin == BuiltinCommand::Model && super::picker_scope(model).is_none() {
+                continue;
+            }
             if let Some(score) = score_named_item(&ranker, name, description) {
                 let is_harness_compact = builtin == BuiltinCommand::Compact
                     && harness_commands

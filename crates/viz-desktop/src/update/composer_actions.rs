@@ -370,6 +370,9 @@ fn apply_completion_choice(
             ));
         }
         CompletionChoice::Builtin(BuiltinCommand::New) => {
+            remove_draft_range(&mut model.composer.draft, start, end);
+            model.composer.draft_dirty = true;
+            clear_token_range(start, end, effects);
             let project = model.project().cloned();
             let draft = NewThread::new(project.as_ref());
             prepare_draft(model, draft, effects);
@@ -398,6 +401,25 @@ fn apply_completion_choice(
                 trailing_space: needs_space,
             }));
             effects.push(focus_draft());
+        }
+    }
+}
+
+fn remove_draft_range(draft: &mut crate::model::DraftData, start: usize, end: usize) {
+    let start = start.min(draft.text.len());
+    let end = end.min(draft.text.len()).max(start);
+    if start == end || !draft.text.is_char_boundary(start) || !draft.text.is_char_boundary(end) {
+        return;
+    }
+    draft.text.drain(start..end);
+    let delta = end - start;
+    draft
+        .pills
+        .retain(|pill| pill.range.end <= start || pill.range.start >= end);
+    for pill in &mut draft.pills {
+        if pill.range.start >= end {
+            pill.range.start -= delta;
+            pill.range.end -= delta;
         }
     }
 }

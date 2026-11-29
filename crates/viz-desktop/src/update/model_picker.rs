@@ -160,9 +160,12 @@ pub(super) fn update(model: &mut Model, msg: ModelPickerMsg) -> Vec<Effect> {
 }
 
 fn open(model: &mut Model, fx: &mut Vec<Effect>) {
+    let Some(scope) = picker_scope(model) else {
+        return;
+    };
+    let selected = scope.selected();
     model.composer.open_picker = Some(Picker::Model);
     model.composer.model_menu = ModelMenuState::default();
-    let selected = picker_scope(model).and_then(|scope| scope.selected());
     fx.push(Effect::SyncEdit(EditSync::Clear(EditTarget::ModelQuery)));
     fx.push(Effect::Focus {
         key: MODEL_FIELD,
@@ -300,7 +303,7 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
         return true;
     }
     let harnesses = model.harnesses().to_vec();
-    let Some(draft) = model.selection.new_thread_mut() else {
+    let Some(draft) = model.ensure_editable_launch() else {
         return false;
     };
     if draft
@@ -327,7 +330,7 @@ fn choose_model(model: &mut Model, row: &ModelRef, fx: &mut Vec<Effect>) -> bool
             ((!kept).then(|| vec![levels.id().to_owned()]), false)
         }
         _ if unseen_model_levels(harness, &id, &row.value) => (Some(thinking_ids(harness)), true),
-        _ => (None, false),
+        _ => (Some(thinking_ids(harness)), false),
     };
     for level in stale.into_iter().flatten() {
         draft.options.remove(&level);
@@ -369,9 +372,7 @@ pub(super) fn apply_option(
     value: OptionValue,
     fx: &mut Vec<Effect>,
 ) {
-    if let Some(draft) = model.selection.new_thread_mut() {
-        draft.options.insert(option, value);
-    } else if let Some(thread) = model.selection.selected() {
+    if let Some(thread) = model.selection.selected() {
         let ticket = model.ticket();
         fx.push(Effect::Server(ServerEffect::Configure {
             ticket,
@@ -379,6 +380,8 @@ pub(super) fn apply_option(
             option,
             value,
         }));
+    } else if let Some(draft) = model.ensure_editable_launch() {
+        draft.options.insert(option, value);
     }
 }
 
@@ -398,7 +401,7 @@ fn choose_access(model: &mut Model, index: usize, fx: &mut Vec<Effect>) {
         }
         return;
     }
-    if let Some(draft) = model.selection.new_thread_mut() {
+    if let Some(draft) = model.ensure_editable_launch() {
         draft.access = Some(mode);
     }
 }
