@@ -10,8 +10,7 @@ use super::{EntryId, Patch, RunId, TaskId, ThreadId, ToolCall, TranscriptEntry};
 /// Content digest and presentation metadata for a named attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BlobRef {
-    /// Canonical lowercase SHA-256 hex digest returned by `UploadStage` or
-    /// `UploadFinish`.
+    /// Canonical lowercase SHA-256 hex digest returned by `UploadStage`.
     pub blob: crate::BlobDigest,
     /// Display name.
     pub name: String,

@@ -316,6 +316,6 @@ macro_rules! string_key {
 }
 
 string_key!(BlobDigest, { "type": "string", "pattern": "^[0-9a-f]{64}$" });
-string_key!(IdempotencyKey, { "type": "string", "minLength": 1, "maxLength": 256 });
-string_key!(HostId, { "type": "string", "minLength": 1, "maxLength": 256 });
-string_key!(CloneId, { "type": "string", "minLength": 1, "maxLength": 256 });
+string_key!(IdempotencyKey, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });
+string_key!(HostId, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });
+string_key!(CloneId, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });

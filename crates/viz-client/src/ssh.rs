@@ -142,7 +142,6 @@ impl SshProcess {
                 "host key verification failed",
                 "permission denied",
                 "authentication failed",
-                "could not resolve hostname",
                 "command not found",
                 "remote host identification has changed",
             ]

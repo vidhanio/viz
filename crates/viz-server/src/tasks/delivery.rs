@@ -1,7 +1,7 @@
 //! Interpret settled results, continuation outboxes, and durable stop requests.
 //! The delivery lease serializes prompt wakes against family cancellation.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use tokio::{sync::broadcast, time};
 use viz_protocol::{
@@ -16,7 +16,7 @@ use super::{
 use crate::{
     error::Error,
     workspace::{
-        Change, EntityChange, NewWake, Woken,
+        Change, EntityChange, NewWake, Woken, Workspace,
         decisions::{
             runs::is_open,
             tasks::{self as decisions, Command, Step, WakeSource},
@@ -51,8 +51,8 @@ impl Tasks {
         };
         let id = task.id;
         let parent = task.parent;
-        let outcome = self
-            .workspace
+        let changed = self.changed.clone();
+        self.workspace
             .wake(
                 wake,
                 move |tx| {
@@ -93,13 +93,18 @@ impl Tasks {
                         Ok(Some(false))
                     })
                 },
+                move |ws, &removed| {
+                    if let Some(removed) = removed {
+                        let _ = changed.send(());
+                        if removed {
+                            ws.task_removed(id, None);
+                        } else {
+                            ws.task_upserted(id, Some(parent));
+                        }
+                    }
+                },
             )
             .await?;
-        match outcome {
-            Some(true) => self.signal_removed(&task.id, None),
-            Some(false) => self.signal_upsert(&task.id, Some(parent)),
-            None => {}
-        }
         Ok(())
     }
 
@@ -220,7 +225,8 @@ impl Tasks {
             text,
             mode,
         };
-        let (acknowledged, notified) = self
+        let changed = self.changed.clone();
+        let (acknowledged, _) = self
             .workspace
             .wake(
                 wake,
@@ -264,11 +270,14 @@ impl Tasks {
                         Ok((acknowledged, false))
                     })
                 },
+                move |ws, &(_, notified)| {
+                    if notified {
+                        let _ = changed.send(());
+                        ws.task_upserted(task_id, Some(parent));
+                    }
+                },
             )
             .await?;
-        if notified {
-            self.signal_upsert(&task_id, Some(parent));
-        }
         Ok(acknowledged)
     }
 
@@ -280,7 +289,7 @@ impl Tasks {
         run: RunId,
         cancel: bool,
     ) -> Result<Option<viz_protocol::Run>, Error> {
-        let (run_progress, active_to_stop) = self.progress_once(thread, run, cancel).await?;
+        let (run_progress, active_to_stop) = self.progress_once(None, thread, run, cancel).await?;
         if let Some(active) = active_to_stop {
             self.workspace.stop_family_runs(thread, &active).await?;
         }
@@ -294,14 +303,18 @@ impl Tasks {
         thread: ThreadId,
         run: RunId,
     ) -> Result<(), Error> {
-        let (_, active_to_stop) = self.progress_once(thread, run, true).await?;
+        let (_, active_to_stop) = self.progress_once(None, thread, run, true).await?;
         if let Some(active) = active_to_stop {
             self.workspace.stop_family_runs(thread, &active).await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn progress(&self, request: ProgressRequest) -> Result<ProgressResult, Error> {
+    pub(crate) async fn progress(
+        &self,
+        peer: &str,
+        request: ProgressRequest,
+    ) -> Result<ProgressResult, Error> {
         let ProgressRequest {
             thread,
             run,
@@ -313,7 +326,7 @@ impl Tasks {
             .map(|ms| Duration::from_millis(ms).min(MAX_PROGRESS_WAIT));
         let mut runs = self.workspace.subscribe();
         let mut tasks = self.changed.subscribe();
-        let (initial, _) = self.progress_once(thread, run, cancel).await?;
+        let (initial, _) = self.progress_once(Some(peer), thread, run, cancel).await?;
         let Some(wait) = wait else {
             return Ok(ProgressResult { run: initial });
         };
@@ -339,7 +352,7 @@ impl Tasks {
                     &mut tasks,
                 ) => true,
             };
-            let (latest, _) = self.progress_once(thread, run, cancel).await?;
+            let (latest, _) = self.progress_once(Some(peer), thread, run, cancel).await?;
             if !woken {
                 return Ok(ProgressResult { run: latest });
             }
@@ -354,16 +367,21 @@ impl Tasks {
 
     async fn progress_once(
         &self,
+        peer: Option<&str>,
         thread: ThreadId,
         run: RunId,
         cancel: bool,
     ) -> Result<(Option<viz_protocol::Run>, Option<Vec<RunId>>), Error> {
         let _delivery = self.delivery.lock().await;
+        let read_peer = peer.map(str::to_owned);
         let current = self
             .workspace
             .db
             .orm_snapshot(move |tx| {
                 Box::pin(async move {
+                    if let Some(peer) = read_peer {
+                        Workspace::require_peer_receipt(tx, &peer, thread, run).await?;
+                    }
                     let (family, _) = snapshot(tx, thread, run).await?;
                     let stopped = is_stopping(tx, thread, run).await?;
                     let needs_stop = family.should_record_stop(cancel, stopped);
@@ -374,41 +392,51 @@ impl Tasks {
         if !current.1 {
             return Ok((current.0, None));
         }
-        let (run_progress, recorded_stop, suppressed, active) = self
+        let peer = peer.map(str::to_owned);
+        let changed = self.changed.clone();
+        let scan = Arc::clone(&self.scan);
+        let (run_progress, recorded_stop, _, active) = self
             .workspace
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let (family, tasks) = snapshot(tx, thread, run).await?;
-                    let stopped = is_stopping(tx, thread, run).await?;
-                    let recorded_stop = family.should_record_stop(cancel, stopped);
-                    let active = if recorded_stop {
-                        family.active.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    let suppressed = if recorded_stop {
-                        StoppedTaskRun::record(tx, thread, run).await?;
-                        suppress(tx, tasks).await?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((
-                        family.progress(thread, run, stopped || recorded_stop),
-                        recorded_stop,
-                        suppressed,
-                        active,
-                    ))
-                })
-            })
+            .write_and_publish(
+                move |tx| {
+                    Box::pin(async move {
+                        if let Some(peer) = peer {
+                            Workspace::require_peer_receipt(tx, &peer, thread, run).await?;
+                        }
+                        let (family, tasks) = snapshot(tx, thread, run).await?;
+                        let stopped = is_stopping(tx, thread, run).await?;
+                        let recorded_stop = family.should_record_stop(cancel, stopped);
+                        let active = if recorded_stop {
+                            family.active.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let suppressed = if recorded_stop {
+                            StoppedTaskRun::record(tx, thread, run).await?;
+                            suppress(tx, tasks).await?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((
+                            family.progress(thread, run, stopped || recorded_stop),
+                            recorded_stop,
+                            suppressed,
+                            active,
+                        ))
+                    })
+                },
+                move |ws, (_, recorded_stop, suppressed, _)| {
+                    for &(task, parent) in suppressed {
+                        ws.task_upserted(task, Some(parent));
+                    }
+                    if *recorded_stop {
+                        scan.notify_one();
+                        let _ = changed.send(());
+                        ws.workspace_resync();
+                    }
+                },
+            )
             .await?;
-        for (task, parent) in suppressed {
-            self.signal_upsert(&task, Some(parent));
-        }
-        if recorded_stop {
-            self.scan.notify_one();
-            self.signal_resync();
-        }
         Ok((run_progress, recorded_stop.then_some(active)))
     }
 
@@ -439,34 +467,42 @@ impl Tasks {
     }
 
     async fn stop_family(&self, thread: ThreadId, run: RunId) -> Result<bool, Error> {
-        let (active, suppressed) = {
+        let active = {
             let _delivery = self.delivery.lock().await;
+            let changed = self.changed.clone();
+            let scan = Arc::clone(&self.scan);
             let outcome = self
                 .workspace
-                .db
-                .orm_write_tx(move |tx| {
-                    Box::pin(async move {
-                        let (family, tasks) = snapshot(tx, thread, run).await?;
-                        if !family.pending() {
-                            StoppedTaskRun::finish(tx, thread, run).await?;
-                            return Ok(None);
+                .write_and_publish(
+                    move |tx| {
+                        Box::pin(async move {
+                            let (family, tasks) = snapshot(tx, thread, run).await?;
+                            if !family.pending() {
+                                StoppedTaskRun::finish(tx, thread, run).await?;
+                                return Ok(None);
+                            }
+                            let suppressed = suppress(tx, tasks).await?;
+                            Ok(Some((family.active, suppressed)))
+                        })
+                    },
+                    move |ws, outcome| {
+                        if let Some((_, suppressed)) = outcome
+                            && !suppressed.is_empty()
+                        {
+                            for &(task, parent) in suppressed {
+                                ws.task_upserted(task, Some(parent));
+                            }
+                            let _ = changed.send(());
+                            scan.notify_one();
                         }
-                        let suppressed = suppress(tx, tasks).await?;
-                        Ok(Some((family.active, suppressed)))
-                    })
-                })
+                    },
+                )
                 .await?;
             match outcome {
-                Some(pair) => pair,
+                Some((active, _)) => active,
                 None => return Ok(true),
             }
         };
-        if !suppressed.is_empty() {
-            for (task, parent) in suppressed {
-                self.signal_upsert(&task, Some(parent));
-            }
-            self.scan.notify_one();
-        }
         self.workspace.stop_family_runs(thread, &active).await?;
         Ok(false)
     }

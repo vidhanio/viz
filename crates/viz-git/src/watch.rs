@@ -1,10 +1,10 @@
 //! Debounced, ignore-aware invalidation for worktree and repository metadata.
 //!
 //! Uses a single [`RecommendedWatcher`] per checkout and registers
-//! non-recursive watches only on non-ignored directories discovered via
-//! [`ignore::WalkBuilder`] (plus `.git` metadata), avoiding inotify exhaustion
-//! and spurious refreshes from ignored build trees such as `target/` or
-//! `node_modules/`.
+//! non-recursive watches on directories discovered via [`ignore::WalkBuilder`]
+//! or containing indexed files, plus `.git` metadata, avoiding inotify
+//! exhaustion and spurious refreshes from ignored build trees such as `target/`
+//! or `node_modules/`.
 
 use std::{
     collections::HashSet,
@@ -68,7 +68,13 @@ impl WatchInbox {
                                 state.metadata_dirty = true;
                                 state.rescan_dirs |= matches!(
                                     rel.to_str(),
-                                    Some("info" | "info/exclude" | "config" | "config.worktree")
+                                    Some(
+                                        "index"
+                                            | "info"
+                                            | "info/exclude"
+                                            | "config"
+                                            | "config.worktree"
+                                    )
                                 );
                                 if rel
                                     .components()
@@ -164,7 +170,7 @@ impl Repository {
 
             let mut watched_dirs = HashSet::new();
             if let Some(checkout) = &identity.checkout {
-                for dir in non_ignored_dirs(checkout)? {
+                for dir in checkout_dirs(checkout, &repo.index()?)? {
                     match watcher.watch(&dir, RecursiveMode::NonRecursive) {
                         Ok(()) => {
                             watched_dirs.insert(dir);
@@ -206,9 +212,9 @@ impl Repository {
     }
 }
 
-fn non_ignored_dirs(root: &Path) -> Result<Vec<PathBuf>, Error> {
+fn checkout_dirs(root: &Path, index: &git2::Index) -> Result<HashSet<PathBuf>, Error> {
     std::fs::metadata(root)?;
-    let mut dirs = Vec::new();
+    let mut dirs = HashSet::new();
     let mut walk = WalkBuilder::new(root);
     walk.hidden(false)
         .ignore(false)
@@ -226,7 +232,22 @@ fn non_ignored_dirs(root: &Path) -> Result<Vec<PathBuf>, Error> {
             continue;
         };
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            dirs.push(entry.into_path());
+            dirs.insert(entry.into_path());
+        }
+    }
+    let mut indexed = HashSet::new();
+    for entry in index.iter() {
+        let path = PathBuf::from(crate::path_bytes(&entry.path));
+        for parent in path.ancestors().skip(1) {
+            let dir = root.join(parent);
+            if dirs.contains(&dir) || !indexed.insert(dir) {
+                break;
+            }
+        }
+    }
+    for dir in indexed {
+        if dir.canonicalize().is_ok_and(|canonical| canonical == dir) && dir.is_dir() {
+            dirs.insert(dir);
         }
     }
     Ok(dirs)
@@ -328,7 +349,11 @@ impl WatchInner {
         let mut relevant = pending.metadata_dirty;
         let mut rescan_dirs = pending.rescan_dirs;
 
-        if let Some(checkout) = self.checkout.clone() {
+        if let Some(checkout) = self.checkout.clone()
+            && (rescan_dirs || !pending.checkout_paths.is_empty())
+        {
+            let mut index = self.repo.index()?;
+            index.read(false)?;
             for path in pending.checkout_paths {
                 let Ok(rel) = path.strip_prefix(&checkout) else {
                     continue;
@@ -341,7 +366,7 @@ impl WatchInner {
                     relevant = true;
                     continue;
                 }
-                if self.is_path_ignored(&path, rel)? {
+                if self.is_path_ignored(&path, rel, &index)? {
                     continue;
                 }
                 relevant = true;
@@ -350,7 +375,7 @@ impl WatchInner {
                 }
             }
             if rescan_dirs {
-                self.sync_watched_dirs(&checkout)?;
+                self.sync_watched_dirs(&checkout, &index)?;
             }
         }
 
@@ -358,24 +383,31 @@ impl WatchInner {
         Ok(())
     }
 
-    fn is_path_ignored(&self, abs: &Path, rel: &Path) -> Result<bool, Error> {
-        if self.repo.is_path_ignored(rel)? {
-            return Ok(true);
-        }
-        if !abs.exists()
-            && !self.watched_dirs.contains(abs)
-            && let Some(rel_str) = rel.to_str()
+    fn is_path_ignored(&self, abs: &Path, rel: &Path, index: &git2::Index) -> Result<bool, Error> {
+        let missing = !abs.exists();
+        let mut ignored = self.repo.is_path_ignored(rel)?;
+        if !ignored
+            && missing
+            && let Some(rel) = rel.to_str()
         {
-            let as_dir = format!("{rel_str}/");
-            if self.repo.is_path_ignored(Path::new(&as_dir))? {
-                return Ok(true);
-            }
+            ignored = self.repo.is_path_ignored(Path::new(&format!("{rel}/")))?;
         }
-        Ok(false)
+        if !ignored || self.watched_dirs.contains(abs) {
+            return Ok(false);
+        }
+        if (0..=3).any(|stage| index.get_path(rel, stage).is_some()) {
+            return Ok(false);
+        }
+        if abs.is_dir() || missing {
+            let mut prefix = rel.as_os_str().as_encoded_bytes().to_vec();
+            prefix.push(b'/');
+            return Ok(index.find_prefix(prefix).is_err());
+        }
+        Ok(true)
     }
 
-    fn sync_watched_dirs(&mut self, checkout: &Path) -> Result<(), Error> {
-        let desired: HashSet<PathBuf> = non_ignored_dirs(checkout)?.into_iter().collect();
+    fn sync_watched_dirs(&mut self, checkout: &Path, index: &git2::Index) -> Result<(), Error> {
+        let desired = checkout_dirs(checkout, index)?;
         let stale: Vec<PathBuf> = self.watched_dirs.difference(&desired).cloned().collect();
         for dir in stale {
             if let Err(error) = self.watcher.unwatch(&dir)

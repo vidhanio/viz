@@ -72,7 +72,7 @@ pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Err
         ));
     }
     let prefix = prefix(&source, &source_path)?;
-    let cwd = requested.join(prefix);
+    let cwd = worktree_cwd(&requested, prefix).await?;
     Ok(Placement {
         checkout: Checkout {
             cwd: store::path_text(&cwd)?.to_owned(),
@@ -127,20 +127,29 @@ pub(super) async fn create(
             .map(|branch| branch.name.as_str()),
     );
     let path = vacant(&parent, &branch).await?;
-    let cwd = store::path_text(&path.join(prefix))?.to_owned();
     let path_text = store::path_text(&path)?.to_owned();
     repo.add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
         .await?;
-    if let Err(error) = mark(root, &path, &cancel).await {
-        if repo
-            .remove_worktree_with(&path, WorktreeRemoval::Clean, &cancel)
-            .await
-            .is_ok()
-        {
-            let _ = repo.discard_branch(&branch, &cancel).await;
-        }
-        return Err(error);
+    let prepared = async {
+        let cwd = worktree_cwd(&path, prefix).await?;
+        let cwd = store::path_text(&cwd)?.to_owned();
+        mark(root, &path, &cancel).await?;
+        Ok::<_, Error>(cwd)
     }
+    .await;
+    let cwd = match prepared {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            if repo
+                .remove_worktree_with(&path, WorktreeRemoval::Clean, &cancel)
+                .await
+                .is_ok()
+            {
+                let _ = repo.discard_branch(&branch, &cancel).await;
+            }
+            return Err(error);
+        }
+    };
     Ok(Placement {
         checkout: Checkout {
             cwd,
@@ -148,6 +157,14 @@ pub(super) async fn create(
         },
         created: Some(branch),
     })
+}
+
+async fn worktree_cwd(root: &Path, prefix: &Path) -> Result<PathBuf, Error> {
+    let cwd = store::directory(&root.join(prefix)).await?;
+    if !cwd.starts_with(root) {
+        return Err(Error::invalid("directory is outside the target worktree"));
+    }
+    Ok(cwd)
 }
 
 async fn vacant(parent: &Path, branch: &str) -> Result<PathBuf, Error> {

@@ -46,18 +46,6 @@ pub struct DraftLaunch {
     pub options: BTreeMap<String, OptionValue>,
 }
 
-/// `drafts.list` params.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ListDrafts {}
-
-/// `drafts.list` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct DraftList {
-    /// Monotonic workspace revision at or before this snapshot was read.
-    pub rev: u64,
-    pub drafts: Vec<Draft>,
-}
-
 /// Create or replace a draft. A thread's draft replaces any other draft of
 /// that thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

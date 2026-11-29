@@ -26,7 +26,6 @@ use crate::{
     acp::Housekeeping,
     error::Error,
     tasks,
-    wire::NewEntry,
     workspace::decisions::{placement, requests, runs as decisions, threads, titles},
 };
 
@@ -173,15 +172,8 @@ impl Workspace {
         } else {
             None
         };
-        let result = self
-            .launch_tx(principal_key, args, placement, scratch.as_ref())
-            .await;
-        if !matches!(result, Ok((_, true)))
-            && let Some(scratch) = scratch
-        {
-            scratch.discard().await;
-        }
-        result
+        self.launch_tx(principal_key, args, placement, scratch)
+            .await
     }
 
     async fn launch_tx(
@@ -189,15 +181,14 @@ impl Workspace {
         principal_key: String,
         args: LaunchThread,
         placement: Option<&Placement>,
-        scratch: Option<&super::scratch::PreparedScratch>,
+        scratch: Option<super::scratch::PreparedScratch>,
     ) -> Result<(Launched, bool), Error> {
         let placement_checkout = placement.map(|p| p.checkout.clone());
-        let scratch_cwd = scratch.map(|s| s.cwd.clone());
+        let scratch_cwd = scratch.as_ref().map(|s| s.cwd.clone());
         let ws = Arc::clone(self);
-        let (launched, created) = self
-            .db
+        self.db
             .orm_write(async move |mut db| {
-                let (launched, created) = sql::orm_transaction(&mut db, async |tx| {
+                let result = sql::orm_transaction(&mut db, async |tx| {
                     if let Some(found) = StoredLaunch::read(
                         tx,
                         args.request_id
@@ -278,17 +269,16 @@ impl Workspace {
                     }
                     Ok((Launched { thread, run }, true))
                 })
-                .await?;
+                .await;
+                super::scratch::discard_unused(scratch, matches!(result, Ok((_, true)))).await;
+                let (launched, created) = result?;
                 if created {
+                    ws.relist(launched.thread);
                     ws.kick(launched.thread, launched.run.is_none());
                 }
                 Ok((launched, created))
             })
-            .await?;
-        if created {
-            self.relist(launched.thread);
-        }
-        Ok((launched, created))
+            .await
     }
 
     pub(crate) async fn send(
@@ -298,8 +288,7 @@ impl Workspace {
     ) -> Result<Sent, Error> {
         let thread = args.thread;
         let ws = Arc::clone(self);
-        let (sent, created) = self
-            .db
+        self.db
             .orm_write(async move |mut db| {
                 let (sent, created, steer) = sql::orm_transaction(&mut db, async |tx| {
                     StoredThread::require(tx, thread).await?;
@@ -349,51 +338,40 @@ impl Workspace {
                     if let Some(active) = steer {
                         ws.steer_active(thread, active);
                     }
+                    ws.relist(thread);
                     ws.kick(thread, false);
                 }
-                Ok((sent, created))
+                Ok(sent)
             })
-            .await?;
-        if created {
-            self.relist(thread);
-        }
-        Ok(sent)
+            .await
     }
 
     /// Queue a run that asks the agent to continue, marked by a `resumed`
     /// entry in place of a prompt.
     pub(crate) async fn resume_thread(self: &Arc<Self>, thread: ThreadId) -> Result<Sent, Error> {
         let ws = Arc::clone(self);
-        let sent = self
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
+        self.db
+            .orm_write(async move |mut db| {
+                let sent = sql::orm_transaction(&mut db, async |tx| {
                     StoredThread::require(tx, thread).await?;
-                    let data = NewEntry::Resumed;
-                    let entry = store::append_entry(
-                        tx,
-                        thread,
-                        &data,
-                        &store::PreparedEntry::inline(&data)?,
-                    )
-                    .await?;
                     let prompt = viz_protocol::Prompt::new(RESUME_PROMPT);
                     let run = runs::enqueue(
                         tx,
                         thread,
                         NewRun {
-                            existing_entry: Some(entry),
+                            resume: true,
                             ..NewRun::new(&prompt)
                         },
                     )
                     .await?;
                     Ok(Sent { run })
                 })
+                .await?;
+                ws.relist(thread);
+                ws.kick(thread, false);
+                Ok(sent)
             })
-            .await?;
-        ws.kick(thread, false);
-        self.relist(thread);
-        Ok(sent)
+            .await
     }
 
     /// Call after committing the withdrawal of the run's pending requests.
@@ -405,13 +383,14 @@ impl Workspace {
     }
 
     pub(crate) async fn stop(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         requested: Option<RunId>,
     ) -> Result<(), Error> {
         let requests = Arc::clone(&self.requests);
         let workers = Arc::clone(&self.workers);
-        let (active, suppressed) = self
+        let ws = Arc::clone(self);
+        let active = self
             .db
             .orm_write(async move |mut db| {
                 let (active, suppressed) = sql::orm_transaction(&mut db, async |tx| {
@@ -430,7 +409,7 @@ impl Workspace {
                         &cancellation.queued,
                     )
                     .await?;
-                    let family_active =
+                    let (family_active, _) =
                         runs::cancel_subset(tx, thread, &families.family_runs).await?;
                     let active = cancellation.active.or(family_active);
                     if let Some(active) = active {
@@ -445,13 +424,13 @@ impl Workspace {
                         driver.signal(active, Intent::Stop);
                     }
                 }
-                Ok((active, suppressed))
+                for (task, parent) in suppressed {
+                    ws.task_upserted(task, Some(parent));
+                }
+                ws.settled(thread);
+                Ok(active)
             })
             .await?;
-        for (task, parent) in suppressed {
-            self.task_upserted(task, Some(parent));
-        }
-        self.settled(thread);
         if let Some(active) = active {
             let result = self
                 .wait_run(thread, Some(active), Duration::from_secs(120))
@@ -467,7 +446,7 @@ impl Workspace {
     /// `Intent::Stop` on any running member so the worker cannot claim a queued
     /// steer or wake run as the active run settles.
     pub(crate) async fn stop_family_runs(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         runs: &[RunId],
     ) -> Result<(), Error> {
@@ -477,8 +456,8 @@ impl Workspace {
         let targets = runs.to_vec();
         let requests = Arc::clone(&self.requests);
         let workers = Arc::clone(&self.workers);
-        let existed = self
-            .db
+        let ws = Arc::clone(self);
+        self.db
             .orm_write(async move |mut db| {
                 let outcome = sql::orm_transaction(&mut db, async |tx| {
                     if StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
@@ -489,29 +468,39 @@ impl Workspace {
                     {
                         return Ok(None);
                     }
-                    let active = runs::cancel_subset(tx, thread, &targets).await?;
-                    if let Some(active) = active {
-                        store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
-                    }
-                    Ok(Some(active))
+                    let (active, changed) = runs::cancel_subset(tx, thread, &targets).await?;
+                    let withdrawn = if let Some(active) = active {
+                        !store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled)
+                            .await?
+                            .is_empty()
+                    } else {
+                        false
+                    };
+                    Ok(Some((active, changed, withdrawn)))
                 })
                 .await?;
-                if let Some(Some(active)) = outcome {
+                if let Some((Some(active), _, _)) = outcome {
                     requests.release_run(active);
                     if let Some(driver) = workers.get(thread) {
                         driver.signal(active, Intent::Stop);
                     }
                 }
-                Ok(outcome.is_some())
+                if let Some((_, changed, withdrawn)) = outcome {
+                    if changed {
+                        ws.settled(thread);
+                    } else if withdrawn {
+                        ws.relist(thread);
+                    }
+                }
+                Ok(())
             })
-            .await?;
-        if existed {
-            self.settled(thread);
-        }
-        Ok(())
+            .await
     }
 
-    pub(super) async fn update(&self, args: UpdateThread) -> Result<ThreadUpdated, Error> {
+    pub(super) async fn update(
+        self: &Arc<Self>,
+        args: UpdateThread,
+    ) -> Result<ThreadUpdated, Error> {
         let UpdateThread {
             thread,
             title,
@@ -519,18 +508,20 @@ impl Workspace {
         } = args;
         let changes = threads::Changes { title, project };
         let (current, updated) = self
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let (current, in_worktree) = store::metadata(tx, thread).await?;
-                    if let Patch::Set(project) = &changes.project {
-                        store::StoredProject::require(tx, project).await?;
-                    }
-                    let updated = threads::update(current.clone(), in_worktree, changes)?;
-                    store::save_metadata(tx, thread, &updated).await?;
-                    Ok((current, updated))
-                })
-            })
+            .write_and_publish(
+                move |tx| {
+                    Box::pin(async move {
+                        let (current, in_worktree) = store::metadata(tx, thread).await?;
+                        if let Patch::Set(project) = &changes.project {
+                            store::StoredProject::require(tx, project).await?;
+                        }
+                        let updated = threads::update(current.clone(), in_worktree, changes)?;
+                        store::save_metadata(tx, thread, &updated).await?;
+                        Ok((current, updated))
+                    })
+                },
+                move |ws, _| ws.relist(thread),
+            )
             .await?;
         if let threads::Title::User(title) = &updated.title
             && updated.title != current.title
@@ -538,7 +529,6 @@ impl Workspace {
         {
             driver.title(title.clone());
         }
-        self.relist(thread);
         Ok(store::updated(&current, &updated))
     }
 
@@ -612,7 +602,8 @@ impl Workspace {
             .map(|(path, token, _)| (path.clone(), token.clone()));
         let workers = Arc::clone(&self.workers);
         let updates = Arc::clone(&self.updates);
-        let (driver, binding, tasks, draft) = self
+        let ws = Arc::clone(self);
+        let (driver, binding) = self
             .db
             .orm_write(async move |mut db| {
                 let (binding, tasks, draft) = sql::orm_transaction(&mut db, async |tx| {
@@ -637,21 +628,19 @@ impl Workspace {
                 .await?;
                 updates.remove(thread);
                 let driver = workers.remove(thread);
-                Ok((driver, binding, tasks, draft))
+                ws.publish_deletion(thread, tasks, draft);
+                ws.due.notify_one();
+                Ok((driver, binding))
             })
             .await?;
-        self.publish_deletion(thread, tasks, draft);
-        self.due.notify_one();
         if let Some(driver) = driver {
             driver.close().await;
         }
         self.housekeep(&binding, Housekeeping::Delete);
-        match tokio::fs::remove_dir_all(self.attachment_dir(thread)).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(%thread, %error, "removing materialized thread attachments");
-            }
+        if let Err(error) = tokio::fs::remove_dir_all(self.attachment_dir(thread)).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%thread, %error, "removing materialized thread attachments");
         }
         if let Some((path, _, _reservation)) = reserved {
             self.remove_released_worktree(&path).await?;

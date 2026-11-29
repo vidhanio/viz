@@ -79,6 +79,10 @@ pub(in crate::workspace) struct PreparedEntry {
 }
 
 impl PreparedEntry {
+    pub(in crate::workspace) fn blob_id(&self) -> Option<&str> {
+        self.blob.as_ref().map(|(id, _, _)| id.as_str())
+    }
+
     pub(in crate::workspace) fn inline(data: &NewEntry) -> Result<Self, Error> {
         Ok(Self {
             data: serde_json::to_string(data)?,
@@ -312,7 +316,16 @@ impl Publisher {
         {
             self.tools.insert(call.id.clone(), (id, entry.clone()));
         }
-        let prepared = PreparedEntry::stage(blobs, &data).await?;
+        let prepared = match PreparedEntry::stage(blobs, &data).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let blob = revision
+                    .as_ref()
+                    .and_then(|(_, prepared, _)| prepared.blob_id());
+                super::super::attachments::release_unadopted(db, blob.as_slice()).await;
+                return Err(error);
+            }
+        };
         Ok(Publication {
             entry: Some(PublicationEntry { id, data, prepared }),
             revision,
@@ -322,6 +335,17 @@ impl Publisher {
 }
 
 impl Publication {
+    pub(in crate::workspace) fn blob_ids(&self) -> [Option<&str>; 2] {
+        [
+            self.entry
+                .as_ref()
+                .and_then(|entry| entry.prepared.blob_id()),
+            self.revision
+                .as_ref()
+                .and_then(|(_, prepared, _)| prepared.blob_id()),
+        ]
+    }
+
     pub(in crate::workspace) async fn publish(
         &self,
         db: &mut dyn Executor,
@@ -590,7 +614,7 @@ async fn page_around(
         .await?
         .map(|key| entry_id(&key))
         .transpose()?;
-    let half_limit = (limit / 2).max(1);
+    let half_limit = limit / 2;
     let half_budget = (budget / 2).max(limits::ENTRY_WIRE_BUDGET);
     let back_fetched = sized_entries(
         db,
@@ -628,7 +652,7 @@ async fn page_around(
     }
     back.reverse();
 
-    let fwd_limit = limit.saturating_sub(back.len()).max(1);
+    let fwd_limit = limit - back.len();
     let fwd_budget = budget.saturating_sub(back_bytes);
     let fwd_fetched = sized_entries(
         db,

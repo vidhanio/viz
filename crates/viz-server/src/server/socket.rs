@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     ConnectionChannel, Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, TaskId,
-    ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, Watching,
+    ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace,
     WorkspaceChange, WorkspaceSnapshot,
 };
 
@@ -363,9 +363,9 @@ impl SessionHandler<Unwatch> for Subscriptions {
         &mut self,
         _: &CallCtx,
         Unwatch { thread }: Unwatch,
-    ) -> impl Future<Output = Result<Watching, Error>> {
+    ) -> impl Future<Output = Result<Empty, Error>> {
         self.watches.remove(&thread);
-        ready(Ok(Watching { watching: false }))
+        ready(Ok(Empty {}))
     }
 }
 

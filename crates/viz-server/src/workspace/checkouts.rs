@@ -271,7 +271,6 @@ impl Workspace {
                     worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
                 }
                 result?;
-                workspace.relist(thread);
                 Ok(moved(placement.checkout).await)
             })
             .await
@@ -297,7 +296,7 @@ impl Workspace {
 
     /// Only the session owner may change the binding while the thread is idle.
     pub(super) async fn apply_checkout(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         before: &store::Binding,
         placement: &Placement,
@@ -313,8 +312,8 @@ impl Workspace {
         let expected_checkout = before.checkout.clone();
         let next_checkout = placement.checkout.clone();
         let reservations = Arc::clone(&self.reservations);
-        self.db
-            .orm_write_tx(move |tx| {
+        self.write_and_publish(
+            move |tx| {
                 Box::pin(async move {
                     let current = StoredThread::require(tx, thread).await?.into_binding()?;
                     if current.checkout != expected_checkout {
@@ -342,8 +341,10 @@ impl Workspace {
                         .await?;
                     Ok(())
                 })
-            })
-            .await
+            },
+            move |ws, ()| ws.relist(thread),
+        )
+        .await
     }
 }
 

@@ -1,5 +1,7 @@
 //! Typed storage for unsent thread and launch drafts.
 
+use std::sync::Arc;
+
 use toasty::{Executor, Model};
 use uuid::Uuid;
 use viz_protocol::{Draft, DraftId, DraftTarget, ThreadId};
@@ -77,11 +79,10 @@ impl Workspace {
             .await
     }
 
-    pub(crate) async fn save_draft(&self, draft: Draft) -> Result<(), Error> {
+    pub(crate) async fn save_draft(self: &Arc<Self>, draft: Draft) -> Result<(), Error> {
         let id = draft.id;
-        let replaced = self
-            .db
-            .orm_write_tx(move |tx| {
+        self.write_and_publish(
+            move |tx| {
                 Box::pin(async move {
                     let (thread, launch, replaced) = match &draft.target {
                         DraftTarget::Thread { thread } => {
@@ -123,24 +124,29 @@ impl Workspace {
                         .await?;
                     Ok(replaced)
                 })
-            })
-            .await?;
-        if let Some(draft) = replaced {
-            self.emit_entity(EntityChange::DraftRemoved(draft));
-        }
-        self.emit_entity(EntityChange::DraftUpsert(id));
+            },
+            move |ws, replaced| {
+                if let Some(draft) = *replaced {
+                    ws.emit_entity(EntityChange::DraftRemoved(draft));
+                }
+                ws.emit_entity(EntityChange::DraftUpsert(id));
+            },
+        )
+        .await?;
         Ok(())
     }
 
-    pub(crate) async fn delete_draft(&self, draft: DraftId) -> Result<(), Error> {
-        self.db
-            .orm_write(async move |mut db| {
-                StoredDraft::delete_by_id(&mut db, draft.as_uuid().as_bytes().to_vec()).await?;
-                Ok(())
-            })
-            .await?;
-        self.emit_entity(EntityChange::DraftRemoved(draft));
-        Ok(())
+    pub(crate) async fn delete_draft(self: &Arc<Self>, draft: DraftId) -> Result<(), Error> {
+        self.write_and_publish(
+            move |tx| {
+                Box::pin(async move {
+                    StoredDraft::delete_by_id(tx, draft.as_uuid().as_bytes().to_vec()).await?;
+                    Ok(())
+                })
+            },
+            move |ws, ()| ws.emit_entity(EntityChange::DraftRemoved(draft)),
+        )
+        .await
     }
 }
 

@@ -113,6 +113,14 @@ struct CopiedEntry {
 }
 
 impl History {
+    pub(in crate::workspace) fn staged_blobs(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.rewritten.as_ref())
+            .filter_map(|(_, payload)| payload.blob_id())
+            .collect()
+    }
+
     /// Unchanged records share their existing blobs. Tool updates whose
     /// target changes need their revised payload staged before the write.
     /// Media projections retain the blob reference for the membership ledger.
@@ -206,6 +214,7 @@ impl History {
                 .kind(run.kind)
                 .status(run.status)
                 .position(0)
+                .resume(false)
                 .prompt(run.prompt)
                 .prompt_entry(target(run.prompt_entry.as_deref())?)
                 .end_entry(target(run.end_entry.as_deref())?)

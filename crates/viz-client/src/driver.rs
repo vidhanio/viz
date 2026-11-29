@@ -119,6 +119,7 @@ impl Driver {
             return Ok(transition);
         };
         let failed = match &command {
+            Command::WatchWorkspace(request) => Some(Event::WatchWorkspaceFailed(request.stream)),
             Command::WatchThread(request) => Some(Event::WatchThreadFailed(request.stream)),
             Command::WatchGit(request) => Some(Event::WatchGitFailed(request.stream)),
             _ => None,

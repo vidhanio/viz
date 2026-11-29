@@ -98,7 +98,7 @@ impl Workspace {
         }
     }
 
-    async fn serve(&self, thread: ThreadId, request: ClientRequest) {
+    async fn serve(self: &Arc<Self>, thread: ThreadId, request: ClientRequest) {
         let ClientRequest { body, mut reply } = request;
         let admitted = match self.admit(thread, body).await {
             Ok(admitted) => admitted,
@@ -136,7 +136,11 @@ impl Workspace {
 
     /// Answers at once under full access; otherwise records the request for
     /// the thread's active run. Requests outside a run are refused.
-    async fn admit(&self, thread: ThreadId, body: RequestBody) -> Result<Admitted, Error> {
+    async fn admit(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        body: RequestBody,
+    ) -> Result<Admitted, Error> {
         let Some(driver) = self.workers.get(thread) else {
             return Ok(Admitted::Refuse);
         };
@@ -145,8 +149,8 @@ impl Workspace {
         };
         let updates = Arc::clone(&self.updates);
         let requests = Arc::clone(&self.requests);
-        let admitted = self
-            .db
+        let ws = Arc::clone(self);
+        self.db
             .orm_write(async move |mut db| {
                 if !driver.is_current(run)
                     || driver.stopping(run)
@@ -181,13 +185,10 @@ impl Workspace {
                         answer: sender,
                     },
                 );
+                ws.relist(thread);
                 Ok(Admitted::Wait(request.id, receiver))
             })
-            .await?;
-        if matches!(admitted, Admitted::Wait(_, _)) {
-            self.relist(thread);
-        }
-        Ok(admitted)
+            .await
     }
 
     /// Resolves a pending request even if the RPC caller disconnects while
@@ -205,7 +206,7 @@ impl Workspace {
     }
 
     async fn apply_answer(
-        &self,
+        self: &Arc<Self>,
         input: AnswerRequest,
         by: AnsweredBy,
     ) -> Result<RunRequest, Error> {
@@ -216,6 +217,7 @@ impl Workspace {
         } = input;
         let requests = Arc::clone(&self.requests);
         let environment = self.environment.clone();
+        let ws = Arc::clone(self);
         let (request, delivered) = self
             .db
             .orm_write(async move |mut db| {
@@ -261,10 +263,10 @@ impl Workspace {
                     };
                     StoredRequest::save_state(&mut db, &request).await?;
                 }
+                ws.relist(thread);
                 Ok((request, delivered))
             })
             .await?;
-        self.relist(thread);
         if !delivered {
             return Err(Error::unavailable(
                 "the harness no longer waits for this request",
@@ -274,16 +276,16 @@ impl Workspace {
     }
 
     async fn withdraw_one(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         id: HarnessRequestId,
         reason: Withdrawal,
     ) -> Result<(), Error> {
-        let changed = self
-            .db
+        let ws = Arc::clone(self);
+        self.db
             .orm_write(async move |mut db| {
                 let Some(mut request) = StoredRequest::read(&mut db, thread, id).await? else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 let asker = Asker { parent: None };
                 let Ok(state) = requests::decide(
@@ -293,17 +295,14 @@ impl Workspace {
                     Command::Withdraw(reason),
                     store::now(),
                 ) else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 request.state = state;
                 StoredRequest::save_state(&mut db, &request).await?;
-                Ok(true)
+                ws.relist(thread);
+                Ok(())
             })
-            .await?;
-        if changed {
-            self.relist(thread);
-        }
-        Ok(())
+            .await
     }
 
     /// Chooses the thread's access mode, switching the harness's own mode
@@ -335,16 +334,19 @@ impl Workspace {
             self.configure(thread, native.option, OptionValue::Select(native.value))
                 .await?;
         }
-        self.db
-            .orm_write(async move |mut db| store::save_thread_access(&mut db, thread, mode).await)
-            .await?;
-        self.relist(thread);
-        Ok(())
+        self.write_and_publish(
+            move |tx| Box::pin(async move { store::save_thread_access(tx, thread, mode).await }),
+            move |ws, ()| ws.relist(thread),
+        )
+        .await
     }
 
     /// Sets a project's default access mode for one harness. A harness mode
     /// must be one the harness has reported.
-    pub(crate) async fn set_project_access(&self, input: SetProjectAccess) -> Result<(), Error> {
+    pub(crate) async fn set_project_access(
+        self: &Arc<Self>,
+        input: SetProjectAccess,
+    ) -> Result<(), Error> {
         let SetProjectAccess {
             project,
             harness,
@@ -353,8 +355,8 @@ impl Workspace {
         let (_, config) = self.harness(Some(&harness))?;
         let config = config.clone();
         let project_for_emit = project.clone();
-        self.db
-            .orm_write_tx(move |tx| {
+        self.write_and_publish(
+            move |tx| {
                 Box::pin(async move {
                     store::StoredProject::require(tx, &project).await?;
                     let access = match access {
@@ -368,9 +370,9 @@ impl Workspace {
                     };
                     store::save_project_access(tx, &project, &harness, access).await
                 })
-            })
-            .await?;
-        self.project_changed(project_for_emit);
-        Ok(())
+            },
+            move |ws, ()| ws.project_changed(project_for_emit),
+        )
+        .await
     }
 }

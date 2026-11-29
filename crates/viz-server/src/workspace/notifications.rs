@@ -203,7 +203,34 @@ pub(crate) async fn capture_revision<T>(call: impl Future<Output = T>) -> (T, Op
         .await
 }
 
+pub(super) fn record_revision(revision: u64) {
+    let _ = MUTATION_REVISION.try_with(|current| current.set(Some(revision)));
+}
+
 impl Workspace {
+    /// Publishes a committed mutation while the writer still owns its place in
+    /// the queue. A caller dropping its reply cannot drop the revision.
+    pub(crate) async fn write_and_publish<T: Send + 'static>(
+        self: &Arc<Self>,
+        write: impl for<'a, 'db> FnOnce(
+            &'a mut toasty::Transaction<'db>,
+        )
+            -> futures_util::future::BoxFuture<'a, Result<T, Error>>
+        + Send
+        + 'static,
+        publish: impl FnOnce(&Self, &T) + Send + 'static,
+    ) -> Result<T, Error> {
+        let workspace = Arc::clone(self);
+        self.db
+            .orm_write(async move |mut db| {
+                let result =
+                    super::sql::orm_transaction(&mut db, async |tx| write(tx).await).await?;
+                publish(&workspace, &result);
+                Ok(result)
+            })
+            .await
+    }
+
     /// Current monotonic workspace revision.
     ///
     /// Standalone lists read this before querying. The workspace subscription
@@ -222,7 +249,7 @@ impl Workspace {
         let mut rev = self.updates.rev.lock().expect("workspace lock poisoned");
         let base_rev = *rev;
         *rev += 1;
-        let _ = MUTATION_REVISION.try_with(|revision| revision.set(Some(*rev)));
+        record_revision(*rev);
         let _ = self.updates.changes.send(Change::Entity {
             base_rev,
             rev: *rev,

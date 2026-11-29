@@ -1,6 +1,9 @@
 //! Projectless workspaces and promotion of an existing scratch checkout.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use viz_protocol::{ProjectId, PromoteThread, PromotedThread, ThreadId};
 
@@ -23,6 +26,12 @@ impl PreparedScratch {
         if let Err(error) = tokio::fs::remove_dir(&self.path).await {
             tracing::warn!(%error, path = %self.path.display(), "could not remove unused scratch folder");
         }
+    }
+}
+
+pub(super) async fn discard_unused(scratch: Option<PreparedScratch>, used: bool) {
+    if !used && let Some(scratch) = scratch {
+        scratch.discard().await;
     }
 }
 
@@ -68,7 +77,7 @@ impl Workspace {
     }
 
     pub(super) async fn promote_thread(
-        &self,
+        self: &Arc<Self>,
         args: PromoteThread,
     ) -> Result<PromotedThread, Error> {
         let root = self.scratch_root().await?;
@@ -95,61 +104,66 @@ impl Workspace {
         let requested_name = args.name;
         let current_for_tx = current.clone();
         let (project, threads) = self
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let record = store::StoredThread::require(tx, thread_id).await?;
-                    let title = record.title.clone();
-                    let binding = record.into_binding()?;
-                    if binding.checkout.cwd != current_for_tx || binding.project.is_some() {
-                        return Err(Error::invalid("thread placement changed"));
+            .write_and_publish(
+                move |tx| {
+                    Box::pin(async move {
+                        let record = store::StoredThread::require(tx, thread_id).await?;
+                        let title = record.title.clone();
+                        let binding = record.into_binding()?;
+                        if binding.checkout.cwd != current_for_tx || binding.project.is_some() {
+                            return Err(Error::invalid("thread placement changed"));
+                        }
+                        let name = placement::ScratchPromotion::name(requested_name, title)?;
+                        let project = store::StoredProject::upsert_by_path(&current_for_tx)
+                            .on_create(|create| {
+                                create
+                                    .id(ProjectId::new().as_uuid().as_bytes().to_vec())
+                                    .name(name)
+                                    .created_at(store::now())
+                                    .settings(
+                                        toasty::Json(viz_protocol::ProjectSettings::default()),
+                                    )
+                            })
+                            .or_ignore()
+                            .exec(tx)
+                            .await?
+                            .ok_or_else(|| Error::invalid("scratch folder is already a project"))?;
+                        let fields = store::StoredThread::fields();
+                        let filed = store::StoredThread::filter(
+                            fields
+                                .cwd()
+                                .eq(&current_for_tx)
+                                .and(fields.project().is_none()),
+                        );
+                        let threads = filed
+                            .clone()
+                            .order_by(fields.id().asc())
+                            .select(fields.id())
+                            .exec(tx)
+                            .await?
+                            .into_iter()
+                            .map(|id| {
+                                uuid::Uuid::from_slice(&id)
+                                    .map(ThreadId::from_uuid)
+                                    .map_err(Error::corrupt)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        filed
+                            .update()
+                            .project(Some(current_for_tx))
+                            .exec(tx)
+                            .await?;
+                        Ok((project.into_project_row()?, threads))
+                    })
+                },
+                move |ws, (_, threads)| {
+                    ws.project_changed(current);
+                    for &thread in threads {
+                        ws.relist(thread);
                     }
-                    let name = placement::ScratchPromotion::name(requested_name, title)?;
-                    let project = store::StoredProject::upsert_by_path(&current_for_tx)
-                        .on_create(|create| {
-                            create
-                                .id(ProjectId::new().as_uuid().as_bytes().to_vec())
-                                .name(name)
-                                .created_at(store::now())
-                                .settings(toasty::Json(viz_protocol::ProjectSettings::default()))
-                        })
-                        .or_ignore()
-                        .exec(tx)
-                        .await?
-                        .ok_or_else(|| Error::invalid("scratch folder is already a project"))?;
-                    let fields = store::StoredThread::fields();
-                    let filed = store::StoredThread::filter(
-                        fields
-                            .cwd()
-                            .eq(&current_for_tx)
-                            .and(fields.project().is_none()),
-                    );
-                    let threads = filed
-                        .clone()
-                        .order_by(fields.id().asc())
-                        .select(fields.id())
-                        .exec(tx)
-                        .await?
-                        .into_iter()
-                        .map(|id| {
-                            uuid::Uuid::from_slice(&id)
-                                .map(ThreadId::from_uuid)
-                                .map_err(Error::corrupt)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    filed
-                        .update()
-                        .project(Some(current_for_tx))
-                        .exec(tx)
-                        .await?;
-                    Ok((project.into_project_row()?, threads))
-                })
-            })
+                },
+            )
             .await?;
-        self.project_changed(current.clone());
-        for &thread in &threads {
-            self.relist(thread);
-        }
         let project = store::project_at(project).await;
         Ok(PromotedThread { project, threads })
     }

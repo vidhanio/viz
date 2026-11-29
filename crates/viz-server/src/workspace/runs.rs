@@ -2,16 +2,21 @@
 
 use std::collections::HashSet;
 
-use toasty::{Embed, Executor, Json, Model};
+use toasty::{
+    Embed, Executor, Json, Model,
+    stmt::{Expr, IntoExpr as _},
+};
 use viz_protocol::{Patch, Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
 
 use super::{
+    attachments,
     blobs::BlobStore,
     sql,
     store::{self, PreparedEntry, StoredThread},
 };
 use crate::{
     error::Error,
+    tasks::store::StoredWake,
     wire::{EntryId, NewEntry, Run, RunId, RunKind, RunStatus, ThreadId},
     workspace::decisions::{
         lifecycle,
@@ -74,6 +79,7 @@ pub(super) struct StoredRun {
     pub(super) status: StoredRunStatus,
     position: i64,
     request_id: Option<String>,
+    resume: bool,
     #[column(type = text)]
     pub(super) prompt: Json<Prompt>,
     pub(super) prompt_entry: Option<Vec<u8>>,
@@ -94,9 +100,15 @@ pub(super) async fn read_queue(
 ) -> Result<(Vec<QueuedInput>, ThreadStatus), Error> {
     let fields = StoredRun::fields();
     let runs = StoredRun::filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()));
+    let wake = StoredWake::fields();
+    let key = thread.as_uuid().as_bytes().to_vec();
+    let run: Expr<Option<Vec<u8>>> = wake.run().into_expr();
+    let wakes = StoredWake::filter(wake.thread().eq(key).and(wake.run().is_some()))
+        .select(run.cast::<Vec<u8>>());
     let queue = runs
         .clone()
         .filter(fields.status().eq(StoredRunStatus::Queued))
+        .filter(fields.id().in_query(wakes).not())
         .order_by((fields.position().asc(), fields.id().asc()))
         .select((fields.id(), fields.prompt()))
         .exec(db)
@@ -112,7 +124,11 @@ pub(super) async fn read_queue(
     let working = !queue.is_empty()
         || runs
             .clone()
-            .filter(fields.status().eq(StoredRunStatus::Running))
+            .filter(
+                fields
+                    .status()
+                    .in_list([StoredRunStatus::Queued, StoredRunStatus::Running]),
+            )
             .select(fields.id())
             .first()
             .exec(db)
@@ -196,8 +212,9 @@ pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) request_id: Option<&'a str>,
     /// An entry already appended that stands in for the prompt, such as a
-    /// task's result or a resume marker.
+    /// task's result.
     pub(super) existing_entry: Option<EntryId>,
+    pub(super) resume: bool,
     /// The input is the agent's, not the user's, so it does not count as the
     /// user's activity.
     pub(super) by_agent: bool,
@@ -212,6 +229,7 @@ impl<'a> NewRun<'a> {
             prompt,
             request_id: None,
             existing_entry: None,
+            resume: false,
             by_agent: false,
             place: Place::End,
             steered_from: None,
@@ -253,6 +271,7 @@ pub(super) async fn enqueue(
         .position(position)
         .prompt(Json(new.prompt.clone()))
         .request_id(new.request_id.map(str::to_owned))
+        .resume(new.resume)
         .prompt_entry(
             new.existing_entry
                 .map(|entry| entry.as_uuid().as_bytes().to_vec()),
@@ -399,8 +418,6 @@ pub(super) async fn replay_prompts(
     thread: ThreadId,
     finished: bool,
 ) -> Result<Vec<ReplayPrompt>, Error> {
-    use toasty::stmt::{Expr, IntoExpr as _};
-
     let key = thread.as_uuid().as_bytes().to_vec();
     let entry = store::StoredEntry::fields();
     let entry_id: Expr<Vec<u8>> = entry.id().into_expr();
@@ -413,7 +430,12 @@ pub(super) async fn replay_prompts(
     .select(entry_id.cast::<Option<Vec<u8>>>());
     let fields = StoredRun::fields();
     let query = StoredRun::filter(fields.thread().eq(key))
-        .filter(fields.kind().eq(StoredRunKind::Prompt))
+        .filter(
+            fields
+                .kind()
+                .eq(StoredRunKind::Prompt)
+                .and(fields.resume().eq(false)),
+        )
         .filter(
             fields
                 .prompt_entry()
@@ -508,9 +530,7 @@ pub(super) async fn claim(
             .await?
             .ok_or(Error::NoRun { thread, run: id })?;
         let prepared = if record.prompt_entry.is_none() {
-            let data = NewEntry::Prompt {
-                prompt: record.prompt.0.clone(),
-            };
+            let data = queued_entry(&record);
             Some(PreparedEntry::stage(blobs, &data).await?)
         } else {
             None
@@ -519,7 +539,7 @@ pub(super) async fn claim(
     } else {
         None
     };
-    sql::orm_transaction(db, async |tx| {
+    let result = sql::orm_transaction(db, async |tx| {
         if let Some(run) = orphan {
             let settlement = Settlement::orphaned();
             let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
@@ -535,7 +555,12 @@ pub(super) async fn claim(
             recovered: orphan.is_some(),
         })
     })
-    .await
+    .await;
+    let payload = queued
+        .as_ref()
+        .and_then(|(_, _, entry)| entry.as_ref())
+        .and_then(PreparedEntry::blob_id);
+    attachments::release_failed_adoption(db, payload.as_slice(), result).await
 }
 
 fn run_id(id: &[u8]) -> Result<RunId, Error> {
@@ -548,6 +573,16 @@ fn entry_id(id: &[u8]) -> Result<EntryId, Error> {
     uuid::Uuid::from_slice(id)
         .map(EntryId::from_uuid)
         .map_err(Error::corrupt)
+}
+
+fn queued_entry(run: &StoredRun) -> NewEntry {
+    if run.resume {
+        NewEntry::Resumed
+    } else {
+        NewEntry::Prompt {
+            prompt: run.prompt.0.clone(),
+        }
+    }
 }
 
 async fn start(
@@ -564,9 +599,7 @@ async fn start(
         store::append_entry(
             db,
             thread,
-            &NewEntry::Prompt {
-                prompt: prompt.clone(),
-            },
+            &queued_entry(run),
             prepared.expect("queued prompt without an entry was staged"),
         )
         .await?
@@ -593,6 +626,7 @@ pub(super) async fn begin_unprompted(
         .kind(StoredRunKind::Unprompted)
         .status(StoredRunStatus::Running)
         .position(0)
+        .resume(false)
         .prompt(Json(Prompt::default()))
         .prompt_entry(Some(entry.as_uuid().as_bytes().to_vec()))
         .exec(db)
@@ -770,12 +804,36 @@ async fn cancel_queued(db: &mut dyn Executor, runs: &[RunId], reason: &str) -> R
     Ok(())
 }
 
+async fn require_user_input(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<(), Error> {
+    let wake = StoredWake::fields();
+    if StoredWake::filter(
+        wake.thread()
+            .eq(thread.as_uuid().as_bytes().to_vec())
+            .and(wake.run().eq(Some(run.as_uuid().as_bytes().to_vec()))),
+    )
+    .count()
+    .exec(db)
+    .await?
+        != 0
+    {
+        return Err(Error::invalid(
+            "task wake cannot be edited, removed, or steered",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn promote(
     db: &mut dyn Executor,
     thread: ThreadId,
     run: RunId,
     steered_from: Option<RunId>,
 ) -> Result<(), Error> {
+    require_user_input(db, thread, run).await?;
     let order = decisions::promote(&queue(db, thread).await?, run)?;
     save_order(db, &order).await?;
     if let Some(active) = steered_from {
@@ -819,6 +877,7 @@ pub(super) async fn remove(
     thread: ThreadId,
     run: RunId,
 ) -> Result<(), Error> {
+    require_user_input(db, thread, run).await?;
     let run = decisions::remove(&queue(db, thread).await?, run)?;
     cancel_queued(db, &[run], "removed from queue").await
 }
@@ -839,15 +898,14 @@ pub(super) async fn cancel(
     Ok(cancellation)
 }
 
-/// Cancels every queued run in `targets` atomically and returns the thread's
-/// active run if it is in `targets`.
+/// Cancels queued targets and reports the status transition and active target.
 pub(super) async fn cancel_subset(
     db: &mut dyn Executor,
     thread: ThreadId,
     targets: &[RunId],
-) -> Result<Option<RunId>, Error> {
+) -> Result<(Option<RunId>, bool), Error> {
     if targets.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
     let wanted: HashSet<RunId> = targets.iter().copied().collect();
     let queued: Vec<RunId> = queue(db, thread)
@@ -859,7 +917,7 @@ pub(super) async fn cancel_subset(
     let active = active_run_from(db, thread)
         .await?
         .filter(|run| wanted.contains(run));
-    Ok(active)
+    Ok((active, !queued.is_empty()))
 }
 
 pub(super) async fn require_idle(db: &mut dyn Executor, thread: ThreadId) -> Result<(), Error> {
@@ -903,6 +961,7 @@ pub(super) async fn update_queue(
     prompt: Option<&Prompt>,
     before: Patch<RunId>,
 ) -> Result<(), Error> {
+    require_user_input(db, thread, run).await?;
     let placement = match before {
         Patch::Set(target) => Move::Before(target),
         Patch::Clear => Move::End,
@@ -915,6 +974,7 @@ pub(super) async fn update_queue(
         StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
             .update()
             .prompt(Json(prompt.clone()))
+            .resume(false)
             .exec(db)
             .await?;
     }

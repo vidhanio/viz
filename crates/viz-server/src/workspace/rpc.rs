@@ -9,15 +9,14 @@ use std::{
 use viz_fs::{FsError, LineWindowSpec, RelPath, Root, sniff_mime};
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, CancelClone, ConfigureThread, CreateFolder,
-    CreateProject, DeleteDraft, DeleteThread, DraftList, Empty, FileBody, FileContent, FileList,
-    FileRoot, ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession,
-    InitRepository, LaunchThread, ListBranches, ListDrafts, ListEntries, ListHarnessSessions,
-    ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread, ProjectList,
-    ProjectResult, PromoteThread, ReadClone, ReadFile, ReadProject, ReadThreadState, RemoveProject,
-    RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft, SearchFiles,
-    SearchHits, SearchThreads, SendInput, SetProjectAccess, SetThreadAccess, StartClone,
-    SteerQueuedInput, StopThread, ThreadList, ThreadStateResult, TriageThread, UpdateProject,
-    UpdateQueuedInput, UpdateThread, WaitThread,
+    CreateProject, DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot,
+    ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession, InitRepository,
+    LaunchThread, ListBranches, ListEntries, ListHarnessSessions, ListHarnesses, ListProjects,
+    ListThreads, ListWorktrees, MoveThread, ProjectList, ProjectResult, PromoteThread, ReadClone,
+    ReadFile, ReadProject, ReadThreadState, RemoveProject, RemoveQueuedInput, RemoveWorktree,
+    ResumeThread, RetitleThread, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput,
+    SetProjectAccess, SetThreadAccess, StartClone, SteerQueuedInput, StopThread, ThreadList,
+    ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
 };
 
 use super::{Workspace, runs, store};
@@ -31,7 +30,7 @@ handlers! {
             Ok(ThreadList { rev, threads })
         }
         ListEntries, |workspace, ListEntries { thread, anchor, limit }| {
-            workspace.entries(thread, anchor, page_limit(limit, 500)?).await
+            workspace.entries(thread, anchor, page_limit(limit, usize::from(viz_protocol::limits::MAX_PAGE_LIMIT))?).await
         }
         ReadThreadState, |workspace, ReadThreadState { thread }| {
             Ok(ThreadStateResult { state: workspace.state(thread).await? })
@@ -68,11 +67,6 @@ handlers! {
         }
         ReadFile, |workspace, args| {
             workspace.read_file_preview(args).await
-        }
-        ListDrafts, |workspace, _| {
-            let rev = workspace.revision();
-            let drafts = workspace.list_drafts().await?;
-            Ok(DraftList { rev, drafts })
         }
         SaveDraft, |workspace, SaveDraft { draft }| {
             workspace.save_draft(draft).await?;
@@ -183,13 +177,11 @@ handlers! {
         }
         RemoveQueuedInput, |workspace, RemoveQueuedInput { thread, run }| {
             workspace
-                .db
-                .orm_write_tx(move |tx| Box::pin(async move {
+                .write_and_publish(move |tx| Box::pin(async move {
                     store::StoredThread::require(tx, thread).await?;
                     runs::remove(tx, thread, run).await
-                }))
+                }), move |ws, ()| ws.settled(thread))
                 .await?;
-            workspace.settled(thread);
             Ok(Empty {})
         }
         UpdateQueuedInput, |workspace, ctx, input| {
@@ -229,7 +221,7 @@ handlers! {
 
 impl Workspace {
     async fn update_queue(
-        &self,
+        self: &Arc<Self>,
         principal_key: String,
         input: UpdateQueuedInput,
     ) -> Result<(), Error> {
@@ -240,8 +232,8 @@ impl Workspace {
             prompt,
         } = input;
         let leases = Arc::clone(&self.leases);
-        self.db
-            .orm_write_tx(move |tx| {
+        self.write_and_publish(
+            move |tx| {
                 Box::pin(async move {
                     store::StoredThread::require(tx, thread).await?;
                     if let Some(prompt) = &prompt {
@@ -256,10 +248,10 @@ impl Workspace {
                     }
                     runs::update_queue(tx, thread, run, prompt.as_ref(), before).await
                 })
-            })
-            .await?;
-        self.changed(Some(thread));
-        Ok(())
+            },
+            move |ws, ()| ws.changed(Some(thread)),
+        )
+        .await
     }
 
     async fn steer_queue(self: &Arc<Self>, input: SteerQueuedInput) -> Result<(), Error> {
@@ -285,12 +277,11 @@ impl Workspace {
                 if let Some(active) = active {
                     ws.steer_active(thread, active);
                 }
+                ws.changed(Some(thread));
                 ws.kick(thread, false);
                 Ok(())
             })
-            .await?;
-        self.changed(Some(thread));
-        Ok(())
+            .await
     }
 
     async fn read_file_preview(&self, args: ReadFile) -> Result<FileContent, Error> {
@@ -331,7 +322,7 @@ impl Workspace {
             let root = Root::open(&root_path).map_err(|error| {
                 Error::invalid(format!("couldn't open workspace root: {error}"))
             })?;
-            let file = root
+            let mut file = root
                 .open_regular(&rel)
                 .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
             let size = file.len();

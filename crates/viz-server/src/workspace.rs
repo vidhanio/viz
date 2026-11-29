@@ -325,7 +325,6 @@ impl Workspace {
         anchor: viz_protocol::EntryAnchor,
         limit: usize,
     ) -> Result<EntryPage, Error> {
-        let limit = limit.clamp(1, 1000);
         let budget = match anchor {
             viz_protocol::EntryAnchor::Latest => viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
             _ => viz_protocol::limits::PAGE_WIRE_BYTES,
@@ -520,34 +519,15 @@ impl Workspace {
         name: String,
         mime: String,
         upload: Option<StagedUpload>,
+        expected_size: u64,
     ) -> Result<viz_protocol::BlobInfo, Error> {
         attachments::validate_name(&name)?;
         let (blob_id, size, permit) = match upload {
-            Some(upload) => upload.finish().await?,
-            None => self.blobs.put(Vec::new()).await?,
+            Some(upload) => upload.finish(expected_size).await?,
+            None if expected_size == 0 => self.blobs.put(Vec::new()).await?,
+            None => return Err(Error::invalid("upload handle is missing")),
         };
         attachments::stage_committed(self, principal_key, name, mime, blob_id, size, permit).await
-    }
-
-    /// Commits a disk-streamed upload directly onto `thread`.
-    pub(crate) async fn store_committed_attachment(
-        &self,
-        thread: ThreadId,
-        name: String,
-        mime: String,
-        upload: Option<StagedUpload>,
-    ) -> Result<viz_protocol::BlobInfo, Error> {
-        attachments::validate_name(&name)?;
-        self.db
-            .orm_read(move |db| {
-                Box::pin(async move { store::StoredThread::require(db, thread).await.map(drop) })
-            })
-            .await?;
-        let (blob_id, size, permit) = match upload {
-            Some(upload) => upload.finish().await?,
-            None => self.blobs.put(Vec::new()).await?,
-        };
-        attachments::store_committed(self, thread, name, mime, blob_id, size, permit).await
     }
 
     /// Reads one content-plane chunk for a thread-owned attachment, serving
@@ -678,7 +658,7 @@ impl Workspace {
         tokio::task::spawn_blocking(move || {
             let root = viz_fs::Root::open(&root_path)
                 .map_err(|error| Error::invalid(format!("couldn't open root: {error}")))?;
-            let file = root
+            let mut file = root
                 .open_regular(&rel)
                 .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
             let rev = file.revision();
@@ -719,19 +699,11 @@ impl Workspace {
                                 rev,
                             ));
                         }
-                        let file = root.open_regular(&rel).map_err(|error| {
-                            Error::invalid(format!("couldn't open file: {error}"))
-                        })?;
-                        let rev = file.revision();
                         let (bytes, total) = file.read_range(offset, len).map_err(|error| {
                             Error::invalid(format!("couldn't read image: {error}"))
                         })?;
                         return Ok((bytes, total, mime.to_owned(), rev));
                     }
-                    let file = root
-                        .open_regular(&rel)
-                        .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
-                    let rev = file.revision();
                     let raw = file
                         .read_exact_bounded(viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64)
                         .map_err(|error| Error::invalid(format!("couldn't read image: {error}")))?;
@@ -772,18 +744,17 @@ impl Workspace {
         ) -> futures_util::future::BoxFuture<'a, Result<T, Error>>
         + Send
         + 'static,
+        publish: impl FnOnce(&Self, &T) + Send + 'static,
     ) -> Result<T, Error> {
-        let thread = wake.thread;
         let ws = Arc::clone(self);
-        let (result, woken) = self
-            .db
+        self.db
             .orm_write(async move |mut db| {
                 let entry = NewEntry::TaskResult {
                     task: wake.task,
                     text: wake.text.clone(),
                 };
                 let prepared = store::PreparedEntry::stage(&ws.blobs, &entry).await?;
-                let (result, woken) = sql::orm_transaction(&mut db, async |tx| {
+                let committed = sql::orm_transaction(&mut db, async |tx| {
                     let woken = if let Some(mode) = resolve(tx).await? {
                         let resolved = NewWake {
                             mode,
@@ -796,17 +767,23 @@ impl Workspace {
                     let result = then(tx, woken).await?;
                     Ok((result, woken))
                 })
+                .await;
+                let (result, woken) = attachments::release_failed_adoption(
+                    &mut db,
+                    prepared.blob_id().as_slice(),
+                    committed,
+                )
                 .await?;
+                publish(&ws, &result);
+                if matches!(woken, Some(Woken::Run(_) | Woken::Entry)) {
+                    ws.relist(wake.thread);
+                }
                 if matches!(woken, Some(Woken::Run(_))) {
                     ws.kick(wake.thread, false);
                 }
-                Ok((result, woken))
+                Ok(result)
             })
-            .await?;
-        if matches!(woken, Some(Woken::Run(_) | Woken::Entry)) {
-            self.relist(thread);
-        }
-        Ok(result)
+            .await
     }
 
     async fn append_wake(

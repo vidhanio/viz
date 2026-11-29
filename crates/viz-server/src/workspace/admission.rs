@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     acp::Selection,
-    error::Error,
+    error::{Error, RequestError},
     tasks::store::{self as task_store, LocalNew, Stored as StoredTaskRecord},
     workspace::decisions::{
         placement::{self, Place, Placed},
@@ -87,6 +87,32 @@ impl StoredTaskReceipt {
 }
 
 impl Workspace {
+    pub(crate) async fn require_peer_receipt(
+        db: &mut dyn Executor,
+        environment: &str,
+        thread: ThreadId,
+        run: RunId,
+    ) -> Result<(), Error> {
+        let receipt = StoredTaskReceipt::fields();
+        if StoredTaskReceipt::filter(
+            receipt
+                .environment()
+                .eq(environment.to_owned())
+                .and(receipt.thread().eq(thread.as_uuid().as_bytes().to_vec()))
+                .and(receipt.run().eq(run.as_uuid().as_bytes().to_vec())),
+        )
+        .count()
+        .exec(db)
+        .await?
+            == 0
+        {
+            return Err(
+                RequestError::Forbidden("run is outside the peer's task receipts".into()).into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Admits a local delegated task directly in one SQLite write transaction,
     /// creating the child thread, enqueuing its run, and inserting the task in
     /// `Accepted` phase without writing `payload`, `task_receipts`, or
@@ -195,15 +221,7 @@ impl Workspace {
         } else {
             None
         };
-        let result = self
-            .admit_local_tx(args, placement, parent, scratch.as_ref())
-            .await;
-        if !matches!(result, Ok((_, true)))
-            && let Some(scratch) = scratch
-        {
-            scratch.discard().await;
-        }
-        result
+        self.admit_local_tx(args, placement, parent, scratch).await
     }
 
     async fn admit_local_tx(
@@ -211,15 +229,14 @@ impl Workspace {
         args: LocalDelegation,
         placement: Option<&Placement>,
         parent: Option<Parent>,
-        scratch: Option<&super::scratch::PreparedScratch>,
+        scratch: Option<super::scratch::PreparedScratch>,
     ) -> Result<(StoredTaskRecord, bool), Error> {
         let placement_checkout = placement.map(|p| p.checkout.clone());
-        let scratch_cwd = scratch.map(|s| s.cwd.clone());
+        let scratch_cwd = scratch.as_ref().map(|s| s.cwd.clone());
         let ws = Arc::clone(self);
-        let (stored, child_thread, created) = self
-            .db
+        self.db
             .orm_write(async move |mut db| {
-                let (stored, child_thread, created) = sql::orm_transaction(&mut db, async |tx| {
+                let result = sql::orm_transaction(&mut db, async |tx| {
                     if let Some(request_id) = args
                         .input
                         .request_id
@@ -253,7 +270,10 @@ impl Workspace {
                         )
                         .await?;
                     let mut prompt = viz_protocol::Prompt::new(&args.input.text);
-                    for attachment in attachments::link_peer(tx, thread, &args.attachments).await? {
+                    for attachment in
+                        attachments::copy_delegated(tx, args.parent, thread, &args.attachments)
+                            .await?
+                    {
                         prompt.append_attachment(attachment);
                     }
                     let run = runs::enqueue(tx, thread, NewRun::new(&prompt)).await?;
@@ -278,25 +298,31 @@ impl Workspace {
                     .await?;
                     Ok((stored, Some(thread), true))
                 })
-                .await?;
+                .await;
+                super::scratch::discard_unused(scratch, matches!(result, Ok((_, _, true)))).await;
+                let (stored, child_thread, created) = result?;
                 if let Some(thread) = child_thread {
+                    ws.relist(thread);
                     ws.kick(thread, false);
                 }
-                Ok((stored, child_thread, created))
+                if created {
+                    ws.task_upserted(stored.id, Some(stored.parent));
+                }
+                Ok((stored, created))
             })
-            .await?;
-        if let Some(thread) = child_thread {
-            self.relist(thread);
-        }
-        Ok((stored, created))
+            .await
     }
 
     /// Resolve a worktree target before taking the write transaction, in a
     /// tracked job so a new worktree is either recorded or discarded.
-    pub(crate) async fn receive(self: &Arc<Self>, args: ReceiveTask) -> Result<Received, Error> {
+    pub(crate) async fn receive(
+        self: &Arc<Self>,
+        args: ReceiveTask,
+        principal: Option<String>,
+    ) -> Result<Received, Error> {
         let Some(target) = args.target.worktree.clone() else {
             return self
-                .receive_in(args, None)
+                .receive_in(args, None, principal)
                 .await
                 .map(|(received, _)| received);
         };
@@ -354,7 +380,9 @@ impl Workspace {
                         &titles::from_prompt(&args.text),
                     )
                     .await?;
-                let result = workspace.receive_in(args, Some(&placement)).await;
+                let result = workspace
+                    .receive_in(args, Some(&placement), principal)
+                    .await;
                 if !matches!(result, Ok((_, true))) {
                     worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
                 }
@@ -368,6 +396,7 @@ impl Workspace {
         self: &Arc<Self>,
         args: ReceiveTask,
         placement: Option<&Placement>,
+        principal: Option<String>,
     ) -> Result<(Received, bool), Error> {
         let parent_binding = if args.thread.is_none() {
             let origin_env = args.origin_environment.clone();
@@ -418,15 +447,8 @@ impl Workspace {
         } else {
             None
         };
-        let result = self
-            .receive_tx(args, placement, parent, scratch.as_ref())
-            .await;
-        if !matches!(result, Ok((_, true)))
-            && let Some(scratch) = scratch
-        {
-            scratch.discard().await;
-        }
-        result
+        self.receive_tx(args, placement, parent, scratch, principal)
+            .await
     }
 
     async fn receive_tx(
@@ -434,15 +456,15 @@ impl Workspace {
         args: ReceiveTask,
         placement: Option<&Placement>,
         parent: Option<Parent>,
-        scratch: Option<&super::scratch::PreparedScratch>,
+        scratch: Option<super::scratch::PreparedScratch>,
+        principal: Option<String>,
     ) -> Result<(Received, bool), Error> {
         let placement_checkout = placement.map(|p| p.checkout.clone());
-        let scratch_cwd = scratch.map(|s| s.cwd.clone());
+        let scratch_cwd = scratch.as_ref().map(|s| s.cwd.clone());
         let ws = Arc::clone(self);
-        let (received, created) = self
-            .db
+        self.db
             .orm_write(async move |mut db| {
-                let (received, created) = sql::orm_transaction(&mut db, async |tx| {
+                let result = sql::orm_transaction(&mut db, async |tx| {
                     let key = args.task.as_uuid().as_bytes().to_vec();
                     let found =
                         StoredTaskReceipt::read(tx, &args.origin_environment, args.task).await?;
@@ -478,7 +500,14 @@ impl Workspace {
                         )
                         .await?;
                     let mut prompt = viz_protocol::Prompt::new(&args.text);
-                    for attachment in attachments::link_peer(tx, thread, &args.attachments).await? {
+                    let linked = if let Some(principal) = principal.as_deref() {
+                        attachments::link_peer(tx, &ws.leases, principal, thread, &args.attachments)
+                            .await?
+                    } else {
+                        attachments::copy_delegated(tx, args.parent, thread, &args.attachments)
+                            .await?
+                    };
+                    for attachment in linked {
                         prompt.append_attachment(attachment);
                     }
                     let run = runs::enqueue(tx, thread, NewRun::new(&prompt)).await?;
@@ -491,17 +520,16 @@ impl Workspace {
                         .await?;
                     Ok((Received { thread, run }, true))
                 })
-                .await?;
+                .await;
+                super::scratch::discard_unused(scratch, matches!(result, Ok((_, true)))).await;
+                let (received, created) = result?;
                 if created {
+                    ws.relist(received.thread);
                     ws.kick(received.thread, false);
                 }
                 Ok((received, created))
             })
-            .await?;
-        if created {
-            self.relist(received.thread);
-        }
-        Ok((received, created))
+            .await
     }
 
     /// Resolves whether the local parent sits within its project repository

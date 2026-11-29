@@ -10,7 +10,8 @@
 //! `--config` or `$VIZ_*_CONFIG` path that does not exist returns an error.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read as _},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -139,7 +140,7 @@ impl Component {
 
 fn read(config_path: &ConfigPath) -> Result<toml::Table> {
     let path = config_path.as_path();
-    let text = match fs::read_to_string(path) {
+    let text = match read_regular(path) {
         Ok(text) => text,
         Err(source)
             if source.kind() == io::ErrorKind::NotFound
@@ -155,6 +156,29 @@ fn read(config_path: &ConfigPath) -> Result<toml::Table> {
         }
     };
     toml::from_str(&text).map_err(|source| parse_error(path, &text, &source))
+}
+
+fn read_regular(path: &Path) -> io::Result<String> {
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags, open};
+        fs::File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "config must be a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn take<T: DeserializeOwned + Default>(

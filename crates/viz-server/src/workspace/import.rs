@@ -112,7 +112,18 @@ impl Workspace {
                 super::attachments::extract_media_blobs(self, &mut turn.entries, None).await?,
             );
         }
-        let harness_name = harness.to_owned();
+        self.record_import(input, harness.to_owned(), checkout, turns, extracted)
+            .await
+    }
+
+    async fn record_import(
+        self: &Arc<Self>,
+        input: ImportSession,
+        harness_name: String,
+        checkout: super::decisions::placement::Checkout,
+        turns: Vec<viz_acp::LoadedTurn>,
+        extracted: Vec<super::attachments::ExtractedMedia>,
+    ) -> Result<Launched, Error> {
         let ws = Arc::clone(self);
         let thread = self
             .db
@@ -129,7 +140,7 @@ impl Workspace {
                     None
                 };
                 let turns = prepare_turns(&mut db, &ws, &input.session, turns).await?;
-                let thread = sql::orm_transaction(&mut db, async |tx| {
+                let committed = sql::orm_transaction(&mut db, async |tx| {
                     let thread = store::create_thread_record(
                         &ws.reservations,
                         tx,
@@ -154,18 +165,39 @@ impl Workspace {
                             .exec(tx)
                             .await?;
                     }
-                    super::attachments::link_media_blobs(tx, thread, &extracted).await?;
-                    persist_turns(tx, thread, &input.session, &turns).await?;
+                    super::attachments::link_media_blobs(tx, thread, extracted.as_slice()).await?;
+                    persist_turns(tx, thread, &input.session, turns.as_slice()).await?;
                     Ok(thread)
                 })
-                .await?;
+                .await;
+                let thread = match committed {
+                    Ok(thread) => thread,
+                    Err(error) => {
+                        let mut staged: Vec<_> = extracted
+                            .iter()
+                            .map(super::attachments::ExtractedMedia::blob_id)
+                            .collect();
+                        for turn in &turns {
+                            staged.extend(turn.start.2.blob_id());
+                            staged.extend(turn.end.2.blob_id());
+                            staged.extend(
+                                turn.entries
+                                    .iter()
+                                    .flat_map(Publication::blob_ids)
+                                    .flatten(),
+                            );
+                        }
+                        super::attachments::release_unadopted(&mut db, &staged).await;
+                        return Err(error);
+                    }
+                };
                 drop(turns);
                 drop(extracted);
+                ws.relist(thread);
                 ws.kick(thread, true);
                 Ok(thread)
             })
             .await?;
-        self.relist(thread);
         Ok(Launched { thread, run: None })
     }
 }
@@ -238,6 +270,7 @@ async fn persist_turns(
             .kind(StoredRunKind::Prompt)
             .status(StoredRunStatus::Completed)
             .position(0)
+            .resume(false)
             .prompt(Json(turn.prompt.clone()))
             .prompt_entry(Some(prompt.as_uuid().as_bytes().to_vec()))
             .end_entry(Some(end.as_uuid().as_bytes().to_vec()))

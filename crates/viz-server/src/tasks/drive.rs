@@ -148,8 +148,8 @@ impl Tasks {
         let mut last_reachable: Option<bool> = None;
         loop {
             let next = {
-                let _slot = slots.acquire().await.expect("task slots stay open");
-                self.advance(id, &mut last_reachable).await
+                let slot = slots.acquire().await.expect("task slots stay open");
+                self.advance(id, &mut last_reachable, slot).await
             };
             match next {
                 Ok(Advance::Done) => return,
@@ -186,6 +186,7 @@ impl Tasks {
         &self,
         id: &TaskId,
         last_reachable: &mut Option<bool>,
+        slot: tokio::sync::SemaphorePermit<'_>,
     ) -> Result<Advance, Error> {
         let task_changes = self.changed.subscribe();
         let id_owned = *id;
@@ -217,6 +218,12 @@ impl Tasks {
                 tasks: task_changes,
             });
         }
+        let _slot = if !self.is_local(target) && matches!(step, Step::Poll { .. }) {
+            drop(slot);
+            None
+        } else {
+            Some(slot)
+        };
         let advance = match step {
             Step::Offer => {
                 self.apply(id, Command::Offer).await?;
@@ -261,7 +268,7 @@ impl Tasks {
         };
         let request: ReceiveTask = serde_json::from_str(&payload).map_err(Error::corrupt)?;
         let result = if self.is_local(target) {
-            self.workspace.receive(request).await
+            self.workspace.receive(request, None).await
         } else {
             let mut upload_err = None;
             for attachment in &request.attachments {
@@ -445,23 +452,27 @@ impl Tasks {
     pub(super) async fn apply(&self, id: &TaskId, command: Command<'_>) -> Result<(), Error> {
         let id_owned = *id;
         let owned = OwnedCommand::from(command);
-        let parent = self
-            .workspace
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let task = store::read_task(tx, id_owned, None).await?;
-                    let Some(next) = decisions::decide(&task.state, owned.as_command()) else {
-                        return Ok(None);
-                    };
-                    store::save_task(tx, id_owned, next).await?;
-                    Ok(Some(task.parent))
-                })
-            })
+        let changed = self.changed.clone();
+        self.workspace
+            .write_and_publish(
+                move |tx| {
+                    Box::pin(async move {
+                        let task = store::read_task(tx, id_owned, None).await?;
+                        let Some(next) = decisions::decide(&task.state, owned.as_command()) else {
+                            return Ok(None);
+                        };
+                        store::save_task(tx, id_owned, next).await?;
+                        Ok(Some(task.parent))
+                    })
+                },
+                move |ws, &parent| {
+                    if let Some(parent) = parent {
+                        let _ = changed.send(());
+                        ws.task_upserted(id_owned, Some(parent));
+                    }
+                },
+            )
             .await?;
-        if let Some(parent) = parent {
-            self.signal_upsert(id, Some(parent));
-        }
         Ok(())
     }
 }

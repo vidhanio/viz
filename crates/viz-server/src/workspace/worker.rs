@@ -335,9 +335,10 @@ impl Workspace {
                 let deferred = if driver.active_run().is_some() {
                     let relist =
                         sessions::defer_option(&mut db, thread, &option, value.clone()).await?;
-                    Some(relist)
+                    ws.session_changed(thread, relist);
+                    true
                 } else {
-                    None
+                    false
                 };
                 driver
                     .inbox
@@ -350,12 +351,7 @@ impl Workspace {
                 Ok((driver, deferred))
             })
             .await?;
-        if let Some(relist) = deferred {
-            if relist {
-                self.relist(thread);
-            } else {
-                self.changed(Some(thread));
-            }
+        if deferred {
             return Ok(());
         }
         let mut active = driver.active.subscribe();
@@ -377,6 +373,16 @@ impl Workspace {
                 () = driver.lifetime.cancelled() => break,
                 request = worker.inbox.recv() => {
                     if let Some(request) = request {
+                        if let Some(session) = &worker.slot.current
+                            && !session.is_alive()
+                        {
+                            session.disconnect().await;
+                            if let Err(error) = self.continue_idle(thread, driver, session).await {
+                                tracing::error!(%thread, %error, "saving idle ACP output");
+                            } else {
+                                worker.slot.close().await;
+                            }
+                        }
                         self.handle_request(thread, driver, &mut worker.slot, request).await;
                         idle_at = Instant::now() + IDLE_SESSION;
                     } else {
@@ -411,7 +417,14 @@ impl Workspace {
                     idle_at = Instant::now() + IDLE_SESSION;
                 }
                 () = retry.due() => ready = true,
-                () = sleep_until(idle_at), if restorable => worker.slot.close().await,
+                () = sleep_until(idle_at), if restorable => {
+                    if let Some(session) = &worker.slot.current
+                        && let Err(error) = self.continue_idle(thread, driver, session).await
+                    {
+                        tracing::error!(%thread, %error, "saving idle ACP output");
+                    }
+                    worker.slot.close().await;
+                },
             }
         }
         worker.slot.close().await;
@@ -465,30 +478,26 @@ impl Workspace {
         slot: &mut SessionSlot,
         prepare: bool,
     ) -> Result<bool, Error> {
-        if slot
-            .current
-            .as_ref()
-            .is_some_and(|session| !session.is_alive())
-        {
-            slot.close().await;
-        }
         if let Some(session) = slot.current.as_ref() {
-            let result = self.continue_idle(thread, driver, session).await;
+            if !session.is_alive() {
+                session.disconnect().await;
+            }
+            self.continue_idle(thread, driver, session).await?;
             if !session.is_alive() {
                 slot.close().await;
             }
-            result?;
         }
         let root = self.turn_root(thread).await?;
         let driver_for_write = Arc::clone(driver);
         let reservations = Arc::clone(&self.reservations);
         let blobs = self.blobs.clone();
         let environment = self.environment.clone();
-        let (claim, recovered) = self
+        let ws = Arc::clone(self);
+        let claim = self
             .db
             .orm_write(async move |mut db| {
                 if driver_for_write.lifetime.is_cancelled() {
-                    return Ok((None, false));
+                    return Ok(None);
                 }
                 let occupancy = reservations.occupy(root.as_deref());
                 let found = match &occupancy {
@@ -499,14 +508,16 @@ impl Workspace {
                     let turn = driver_for_write.begin(claim.id);
                     (claim, turn, occupancy)
                 });
-                Ok((claim, found.recovered))
+                if found.recovered {
+                    ws.settled(thread);
+                }
+                if claim.is_some() {
+                    ws.changed(Some(thread));
+                }
+                Ok(claim)
             })
             .await?;
-        if recovered {
-            self.settled(thread);
-        }
         if let Some((claim, turn, _occupancy)) = claim {
-            self.changed(Some(thread));
             let result = driver
                 .interpret(&turn, Box::pin(self.prompt(thread, slot, claim, &turn)))
                 .await;
@@ -528,8 +539,8 @@ impl Workspace {
         {
             tracing::warn!(%thread, %error, "ACP thread setup failed");
             let updates = Arc::clone(&self.updates);
-            self.db
-                .orm_write_tx(move |tx| {
+            self.write_and_publish(
+                move |tx| {
                     Box::pin(async move {
                         store::StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
                             .update()
@@ -541,9 +552,10 @@ impl Workspace {
                             on_run_end(&current, RunStatus::Failed, updates.is_watched(thread));
                         store::save_lifecycle(tx, thread, &next).await
                     })
-                })
-                .await?;
-            self.relist(thread);
+                },
+                move |ws, ()| ws.relist(thread),
+            )
+            .await?;
         }
         Ok(true)
     }

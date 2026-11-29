@@ -61,6 +61,7 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
                                 }
                                 Err(request) => request,
                             };
+                            while jobs.try_join_next().is_some() {}
                             if jobs.len() >= MAX_CONTENT_REQUESTS {
                                 send_error(
                                     &outgoing,
@@ -110,7 +111,6 @@ const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) 
         }
         ContentRequest::UploadChunk { .. } => (stage, "content.uploadChunk"),
         ContentRequest::UploadStage { .. } => (stage, "content.uploadStage"),
-        ContentRequest::UploadFinish { .. } => (attachment, "content.uploadFinish"),
         ContentRequest::UploadAbort { .. } => (stage, "content.uploadAbort"),
     }
 }
@@ -167,7 +167,6 @@ async fn handle_request(
         }
         ContentRequest::UploadChunk { .. }
         | ContentRequest::UploadStage { .. }
-        | ContentRequest::UploadFinish { .. }
         | ContentRequest::UploadAbort { .. } => unreachable!("uploads routed by the session"),
     }
     Ok(())
@@ -181,7 +180,7 @@ enum UploadOp {
     },
     Finish {
         id: u64,
-        thread: Option<viz_protocol::ThreadId>,
+        expected_size: u64,
         name: String,
         mime: String,
     },
@@ -207,28 +206,14 @@ impl UploadOp {
             ContentRequest::UploadStage {
                 id,
                 upload,
+                expected_size,
                 name,
                 mime,
             } => (
                 upload,
                 Self::Finish {
                     id,
-                    thread: None,
-                    name,
-                    mime,
-                },
-            ),
-            ContentRequest::UploadFinish {
-                id,
-                upload,
-                thread,
-                name,
-                mime,
-            } => (
-                upload,
-                Self::Finish {
-                    id,
-                    thread: Some(thread),
+                    expected_size,
                     name,
                     mime,
                 },
@@ -341,24 +326,38 @@ async fn run_upload(
             }
             Some(UploadOp::Finish {
                 id,
-                thread,
+                expected_size,
                 name,
                 mime,
             }) => {
-                let reply = match thread {
-                    Some(thread) => {
-                        server
-                            .workspace
-                            .store_committed_attachment(thread, name, mime, staged)
-                            .await
-                    }
-                    None => {
-                        server
-                            .workspace
-                            .stage_committed_blob(principal, name, mime, staged)
-                            .await
-                    }
-                };
+                let reply = async {
+                    let info = viz_protocol::BlobInfo {
+                        reference: viz_protocol::BlobRef {
+                            blob: "0".repeat(64).try_into().map_err(Error::corrupt)?,
+                            name,
+                            mime,
+                        },
+                        size: expected_size,
+                    };
+                    let header = ContentResponse::Uploaded { id, info };
+                    encode_content_frame(&header, &[]).map_err(|_| {
+                        Error::invalid("upload metadata exceeds content header budget")
+                    })?;
+                    let ContentResponse::Uploaded { info, .. } = header else {
+                        unreachable!()
+                    };
+                    server
+                        .workspace
+                        .stage_committed_blob(
+                            principal,
+                            info.reference.name,
+                            info.reference.mime,
+                            staged,
+                            expected_size,
+                        )
+                        .await
+                }
+                .await;
                 return send_uploaded_reply(outgoing, id, reply).await;
             }
             Some(UploadOp::Abort { id }) => {
@@ -481,7 +480,17 @@ async fn send_frame(
     header: &ContentResponse,
     payload: &[u8],
 ) -> Result<()> {
-    let bytes = encode_content_frame(header, payload)?;
+    let bytes = match encode_content_frame(header, payload) {
+        Ok(bytes) => bytes,
+        Err(_) => encode_content_frame(
+            &ContentResponse::Error {
+                id: header.id(),
+                code: viz_protocol::rpc::ErrorCode::INTERNAL,
+                message: "content reply exceeds frame budget".to_owned(),
+            },
+            &[],
+        )?,
+    };
     outgoing.send(Message::Binary(bytes.into())).await?;
     Ok(())
 }

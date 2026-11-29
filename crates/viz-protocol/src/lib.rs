@@ -41,13 +41,13 @@ pub use connections::{
     Environment, EnvironmentList, EnvironmentStatus, ListEnvironments, ListTasks, Notification,
     ReadProject, ReadThreadState, Run, RunKind, RunState, RunStatus, Task, TaskList, TaskResult,
     TaskStatus, TaskStatusRequest, TaskStatusResult, ThreadStateResult, Unwatch, WaitResult,
-    WaitThread, Watch, Watching, WorkspaceChange,
+    WaitThread, Watch, WorkspaceChange,
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ConnectionChannel, ContentFrameError, ContentRequest,
     ContentResponse, ContentVariant, decode_content_frame_offset, encode_content_frame,
 };
-pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftList, DraftTarget, ListDrafts, SaveDraft};
+pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftTarget, SaveDraft};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{
     BrowseFolders, CancelClone, ClonePhase, CloneState, CloneStatus, CreateFolder, FolderCreated,
@@ -313,7 +313,6 @@ macro_rules! with_methods {
             workspace $crate::StopThread => "thread.stop", Empty, OP_PEER;
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
-            workspace $crate::ListDrafts => "drafts.list", DraftList, OP;
             workspace $crate::SaveDraft => "draft.save", Empty, OP, revisioned;
             workspace $crate::DeleteDraft => "draft.delete", Empty, OP, revisioned;
             workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
@@ -339,7 +338,7 @@ macro_rules! with_methods {
             workspace $crate::ResumeThread => "thread.resume", Sent, OP_PEER;
             session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
             session $crate::WatchWorkspace => "workspace.watch", Snapshot<WorkspaceSnapshot>, OP;
-            session $crate::Unwatch => "thread.unwatch", Watching, OP;
+            session $crate::Unwatch => "thread.unwatch", Empty, OP;
             workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
             workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;
             workspace $crate::AnswerRequest => "thread.answer", RunRequest, OP_AGENT;

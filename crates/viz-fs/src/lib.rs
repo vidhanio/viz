@@ -369,18 +369,27 @@ impl RegularFile {
     /// # Errors
     ///
     /// Returns [`FsError::Io`] on seek or read failure.
-    pub fn read_range(mut self, offset: u64, len: usize) -> Result<(Vec<u8>, u64), FsError> {
+    pub fn read_range(&mut self, offset: u64, len: usize) -> Result<(Vec<u8>, u64), FsError> {
         let total = self.size;
-        if offset >= total || len == 0 {
-            return Ok((Vec::new(), total));
-        }
-        self.file.seek(SeekFrom::Start(offset))?;
-        let remaining = usize::try_from(total - offset).unwrap_or(len).min(len);
+        let remaining = usize::try_from(total.saturating_sub(offset))
+            .unwrap_or(len)
+            .min(len);
         let mut bytes = Vec::with_capacity(remaining);
-        self.file
-            .take(u64::try_from(len).unwrap_or(u64::MAX))
-            .read_to_end(&mut bytes)?;
+        if remaining != 0 {
+            self.file.seek(SeekFrom::Start(offset))?;
+            (&mut self.file)
+                .take(remaining as u64)
+                .read_to_end(&mut bytes)?;
+        }
+        self.verify_revision()?;
         Ok((bytes, total))
+    }
+
+    fn verify_revision(&self) -> Result<(), FsError> {
+        if file_revision(&self.file.metadata()?) != self.revision {
+            return Err(std::io::Error::other("file changed during read").into());
+        }
+        Ok(())
     }
 
     /// Reads the entire file, failing with [`FsError::TooLarge`] if it exceeds
@@ -390,17 +399,19 @@ impl RegularFile {
     ///
     /// Returns [`FsError::TooLarge`] if the file size or read stream exceeds
     /// `limit`, or [`FsError::Io`] on read failure.
-    pub fn read_exact_bounded(self, limit: u64) -> Result<Vec<u8>, FsError> {
+    pub fn read_exact_bounded(mut self, limit: u64) -> Result<Vec<u8>, FsError> {
         if self.size > limit {
             return Err(FsError::TooLarge { limit });
         }
         let mut bytes = Vec::new();
-        self.file
+        self.file.seek(SeekFrom::Start(0))?;
+        (&mut self.file)
             .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(FsError::TooLarge { limit });
         }
+        self.verify_revision()?;
         Ok(bytes)
     }
 

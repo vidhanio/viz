@@ -1,6 +1,6 @@
 //! Project registry operations exposed by workspace RPCs.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use toasty::Json;
 use viz_protocol::{Patch, ProjectId, ProjectSettingsPatch, ThreadId};
@@ -13,7 +13,7 @@ use crate::{error::Error, wire::Project, workspace::decisions::projects};
 
 impl Workspace {
     pub(super) async fn create_project(
-        &self,
+        self: &Arc<Self>,
         path: &str,
         name: Option<String>,
     ) -> Result<Project, Error> {
@@ -31,43 +31,44 @@ impl Workspace {
         });
         let path_for_tx = path.clone();
         let project = self
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let current = StoredProject::filter_by_path(&path_for_tx)
-                        .first()
-                        .exec(tx)
-                        .await?;
-                    let project = if let Some(mut project) = current {
-                        let settings = projects::edit(
-                            project.settings.0.clone(),
-                            ProjectSettingsPatch {
-                                archived: Some(false),
-                                ..ProjectSettingsPatch::default()
-                            },
-                        )?;
-                        project.update().settings(Json(settings)).exec(tx).await?;
-                        project
-                    } else {
-                        StoredProject::create()
-                            .id(ProjectId::new().as_uuid().as_bytes().to_vec())
-                            .path(path_for_tx)
-                            .name(name)
-                            .created_at(store::now())
-                            .settings(Json(viz_protocol::ProjectSettings::default()))
+            .write_and_publish(
+                move |tx| {
+                    Box::pin(async move {
+                        let current = StoredProject::filter_by_path(&path_for_tx)
+                            .first()
                             .exec(tx)
-                            .await?
-                    };
-                    project.into_project_row()
-                })
-            })
+                            .await?;
+                        let project = if let Some(mut project) = current {
+                            let settings = projects::edit(
+                                project.settings.0.clone(),
+                                ProjectSettingsPatch {
+                                    archived: Some(false),
+                                    ..ProjectSettingsPatch::default()
+                                },
+                            )?;
+                            project.update().settings(Json(settings)).exec(tx).await?;
+                            project
+                        } else {
+                            StoredProject::create()
+                                .id(ProjectId::new().as_uuid().as_bytes().to_vec())
+                                .path(path_for_tx)
+                                .name(name)
+                                .created_at(store::now())
+                                .settings(Json(viz_protocol::ProjectSettings::default()))
+                                .exec(tx)
+                                .await?
+                        };
+                        project.into_project_row()
+                    })
+                },
+                move |ws, _| ws.project_changed(path),
+            )
             .await?;
-        self.project_changed(path);
         Ok(store::project_at(project).await)
     }
 
     pub(super) async fn update_project(
-        &self,
+        self: &Arc<Self>,
         path: &str,
         name: Option<String>,
         mut changes: ProjectSettingsPatch,
@@ -93,8 +94,8 @@ impl Workspace {
         }
         let path_owned = path.to_owned();
         let path_for_tx = path_owned.clone();
-        self.db
-            .orm_write_tx(move |tx| {
+        self.write_and_publish(
+            move |tx| {
                 Box::pin(async move {
                     let mut project = StoredProject::require(tx, &path_for_tx).await?;
                     let settings = projects::edit(project.settings.0.clone(), changes)?;
@@ -107,18 +108,17 @@ impl Workspace {
                         .await?;
                     Ok(())
                 })
-            })
-            .await?;
-        self.project_changed(path_owned);
-        Ok(())
+            },
+            move |ws, ()| ws.project_changed(path_owned),
+        )
+        .await
     }
 
-    pub(super) async fn remove_project(&self, project: &str) -> Result<(), Error> {
+    pub(super) async fn remove_project(self: &Arc<Self>, project: &str) -> Result<(), Error> {
         let project_owned = project.to_owned();
         let project_for_tx = project_owned.clone();
-        let threads: Vec<ThreadId> = self
-            .db
-            .orm_write_tx(move |tx| {
+        self.write_and_publish(
+            move |tx| {
                 Box::pin(async move {
                     let project = StoredProject::require(tx, &project_for_tx).await?;
                     let fields = StoredThread::fields();
@@ -135,12 +135,15 @@ impl Workspace {
                         })
                         .collect()
                 })
-            })
-            .await?;
-        self.project_removed(project_owned);
-        for thread in threads {
-            self.relist(thread);
-        }
+            },
+            move |ws, threads: &Vec<ThreadId>| {
+                ws.project_removed(project_owned);
+                for &thread in threads {
+                    ws.relist(thread);
+                }
+            },
+        )
+        .await?;
         Ok(())
     }
 }

@@ -108,7 +108,7 @@ tools! {
     "thread_launch", LaunchThread, LaunchThread, |response: &Launched| Some(response.thread), identity,
         "Start an independent thread for the user. Use delegate_task instead when you need its result.";
     "thread_fork", ForkThread, ForkThread, |forked: &Forked| Some(forked.thread), identity,
-        "Copy a thread's history into a new idle thread: up to its head, through an entry's run, or before a prompt ({\"at\":\"before\",\"entry\":…}). Pass placement.worktree {\"mode\":\"new\"} to give it its own checkout.";
+        "Copy a thread's history into a new idle thread: up to its head, through an entry's run, or before a prompt ({\"at\":\"before\",\"entry\":…}). Pass worktree {\"mode\":\"new\"} to give it its own checkout.";
     "thread_send", SendInput, SendText, no_link, identity,
         "Send an input to an existing thread. mode \"steer\" ends its current turn for this input; otherwise it queues. Returns the run to wait for.";
     "thread_wait", WaitThread, WaitRun, no_link, views::waited,
@@ -309,8 +309,8 @@ impl Tools {
         let environment = environment.as_deref().unwrap_or(&self.peers.local);
         let (thread, wait) = (input.thread(), input.extra_wait());
         let result = self.dispatch::<M, T>(environment, input, wait).await?;
-        let link = thread
-            .or_else(|| child(&result))
+        let link = child(&result)
+            .or(thread)
             .map(|thread| (thread, environment));
         output(&view(result), link)
     }

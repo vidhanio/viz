@@ -45,7 +45,7 @@ pub(crate) struct Tasks {
     workspace: Arc<Workspace>,
     peers: Arc<Peers>,
     changed: broadcast::Sender<()>,
-    scan: Notify,
+    scan: Arc<Notify>,
     shutdown: CancellationToken,
     /// Serializes a cancellation's entry-only decision against delivery of its
     /// descendants.
@@ -123,7 +123,7 @@ impl Tasks {
             workspace,
             peers,
             changed: broadcast::channel(64).0,
-            scan: Notify::new(),
+            scan: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
             delivery: AsyncMutex::new(()),
             awaited: Mutex::default(),
@@ -194,7 +194,7 @@ impl Tasks {
                 })
                 .await?;
             if created {
-                self.signal_upsert(&stored.id, Some(parent));
+                let _ = self.changed.send(());
                 self.scan.notify_one();
             }
             return Ok(self.task(stored));
@@ -269,13 +269,15 @@ impl Tasks {
                 })
                 .await?;
                 let awaited = (created && turn.is_some()).then(|| hold_admission(&tasks, &id));
+                if created {
+                    tasks.signal_upsert(&id, Some(parent));
+                    tasks.scan.notify_one();
+                }
                 Ok((id, awaited, created))
             })
             .await?;
         if created {
             self.peers.wake(&environment_for_wake);
-            self.signal_upsert(&id, Some(parent));
-            self.scan.notify_one();
         }
         let task = self.admitted(&id, parent).await?;
         if awaited.is_some() && task.thread.is_none() && task.status == TaskStatus::Failed {
@@ -299,50 +301,56 @@ impl Tasks {
         parent: Option<ThreadId>,
     ) -> Result<(), Error> {
         let task_owned = *task;
-        let owner = self
-            .workspace
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let stored = store::read_task(tx, task_owned, parent).await?;
-                    store::save_task(tx, task_owned, decisions::dismiss(&stored.state)?).await?;
-                    Ok(stored.parent)
-                })
-            })
+        let changed = self.changed.clone();
+        self.workspace
+            .write_and_publish(
+                move |tx| {
+                    Box::pin(async move {
+                        let stored = store::read_task(tx, task_owned, parent).await?;
+                        store::save_task(tx, task_owned, decisions::dismiss(&stored.state)?)
+                            .await?;
+                        Ok(stored.parent)
+                    })
+                },
+                move |ws, &owner| {
+                    let _ = changed.send(());
+                    ws.task_removed(task_owned, Some(owner));
+                },
+            )
             .await?;
-        self.signal_removed(task, Some(owner));
         Ok(())
     }
 
     /// Remove every removable task from a thread's list.
     pub(crate) async fn clear(&self, parent: ThreadId) -> Result<usize, Error> {
+        let changed = self.changed.clone();
         let removed: Vec<TaskId> = self
             .workspace
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let mut removed = Vec::new();
-                    for task in store::list_tasks(tx, Some(parent)).await? {
-                        if let Ok(next) = decisions::dismiss(&task.state) {
-                            store::save_task(tx, task.id, next).await?;
-                            removed.push(task.id);
+            .write_and_publish(
+                move |tx| {
+                    Box::pin(async move {
+                        let mut removed = Vec::new();
+                        for task in store::list_tasks(tx, Some(parent)).await? {
+                            if let Ok(next) = decisions::dismiss(&task.state) {
+                                store::save_task(tx, task.id, next).await?;
+                                removed.push(task.id);
+                            }
                         }
+                        Ok(removed)
+                    })
+                },
+                move |ws, removed| {
+                    if !removed.is_empty() {
+                        let _ = changed.send(());
+                        for &task in removed {
+                            ws.emit_entity(crate::workspace::EntityChange::TaskRemoved(task));
+                        }
+                        ws.emit_entity(crate::workspace::EntityChange::ThreadUpsert(parent));
                     }
-                    Ok(removed)
-                })
-            })
+                },
+            )
             .await?;
-        let count = removed.len();
-        if count > 0 {
-            let _ = self.changed.send(());
-            for task in removed {
-                self.workspace
-                    .emit_entity(crate::workspace::EntityChange::TaskRemoved(task));
-            }
-            self.workspace
-                .emit_entity(crate::workspace::EntityChange::ThreadUpsert(parent));
-        }
-        Ok(count)
+        Ok(removed.len())
     }
 
     pub(crate) async fn status(
@@ -482,16 +490,6 @@ impl Tasks {
     fn signal_upsert(&self, task: &TaskId, parent: Option<ThreadId>) {
         let _ = self.changed.send(());
         self.workspace.task_upserted(*task, parent);
-    }
-
-    fn signal_removed(&self, task: &TaskId, parent: Option<ThreadId>) {
-        let _ = self.changed.send(());
-        self.workspace.task_removed(*task, parent);
-    }
-
-    fn signal_resync(&self) {
-        let _ = self.changed.send(());
-        self.workspace.workspace_resync();
     }
 }
 

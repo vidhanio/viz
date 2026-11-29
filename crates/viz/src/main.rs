@@ -1,7 +1,7 @@
 //! `viz`: inspect configuration and talk to the server from a terminal.
 
 use std::{
-    io,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -49,6 +49,19 @@ enum Command {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    match run().await {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -76,15 +89,19 @@ fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Result<
     print_path("server", &Component::Server.path(None)?)?;
     print_path("desktop", &Component::Desktop.path(None)?)?;
     print_path("cli", &Component::Cli.path(explicit)?)?;
-    println!("\n[client.server]");
+    writeln!(io::stdout().lock(), "\n[client.server]")?;
     match endpoint {
-        Endpoint::Unix { path } => println!("socket: {}", path.display()),
+        Endpoint::Unix { path } => writeln!(io::stdout().lock(), "socket: {}", path.display())?,
         Endpoint::Ssh {
             destination,
             command,
         } => {
-            println!("ssh: {destination}");
-            println!("command: {}", command.as_deref().unwrap_or("viz-server"));
+            writeln!(io::stdout().lock(), "ssh: {destination}")?;
+            writeln!(
+                io::stdout().lock(),
+                "command: {}",
+                command.as_deref().unwrap_or("viz-server")
+            )?;
         }
     }
     Ok(())
@@ -94,11 +111,12 @@ fn print_path(component: &str, path: &Path) -> anyhow::Result<()> {
     let exists = path
         .try_exists()
         .with_context(|| format!("checking {}", path.display()))?;
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "{component}: {} ({})",
         path.display(),
         if exists { "exists" } else { "missing" }
-    );
+    )?;
     Ok(())
 }
 
@@ -109,12 +127,13 @@ async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
         .hello
         .as_ref()
         .context("missing server hello")?;
-    println!(
+    writeln!(
+        io::stdout().lock(),
         "{endpoint}: viz-server {} (protocol {}), environment {}",
         hello.version,
         hello.protocol.context("missing negotiated protocol")?,
         hello.environment
-    );
+    )?;
     Ok(())
 }
 
@@ -163,7 +182,7 @@ async fn send(endpoint: &Endpoint, thread: ThreadId, text: String) -> anyhow::Re
         match run.state {
             RunState::Completed { answer } => {
                 if let Some(answer) = answer {
-                    println!("{answer}");
+                    writeln!(io::stdout().lock(), "{answer}")?;
                     return Ok(());
                 }
                 bail!("run completed without an answer");

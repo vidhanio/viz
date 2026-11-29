@@ -74,6 +74,12 @@ pub(super) struct ExtractedMedia {
     _permit: BlobPermit,
 }
 
+impl ExtractedMedia {
+    pub(super) fn blob_id(&self) -> &str {
+        &self.blob.id
+    }
+}
+
 /// Records a disk-streamed upload from `ContentRequest::UploadStage` in
 /// `blobs`, pre-renders a compact 1024 px preview blob for large raster images,
 /// and grants `principal_key` a temporary stage lease so a subsequent
@@ -91,20 +97,24 @@ pub(super) async fn stage_committed(
     let now = store::now();
     let blob_for_write = blob_id.clone();
     let mime_for_write = mime.clone();
-    let committed = workspace
+    let leases = std::sync::Arc::clone(&workspace.leases);
+    let principal_key = principal_key.to_owned();
+    workspace
         .db
-        .orm_write_tx(move |tx| {
-            Box::pin(
-                async move { record_blob(tx, blob_for_write, size, mime_for_write, now).await },
-            )
+        .orm_write(async move |mut db| {
+            let committed = super::sql::orm_transaction(&mut db, async |tx| {
+                record_blob(tx, blob_for_write.clone(), size, mime_for_write, now).await
+            })
+            .await;
+            release_failed_adoption(&mut db, &[blob_for_write.as_str()], committed).await?;
+            leases.mark_client_staged(&principal_key, &blob_for_write);
+            drop(permit);
+            Ok(())
         })
-        .await;
-    release_failed_upload(workspace, &blob_id, committed).await?;
-    workspace.leases.mark_client_staged(principal_key, &blob_id);
+        .await?;
     if thumbs::is_raster_image_mime(&mime) {
         let _ = ensure_preview(workspace, &blob_id, &mime, size).await;
     }
-    drop(permit);
     Ok(BlobInfo {
         reference: BlobRef {
             blob: digest(blob_id)?,
@@ -115,34 +125,36 @@ pub(super) async fn stage_committed(
     })
 }
 
-/// A failed upload commit can leave an adopted file without metadata.
-async fn release_failed_upload(
-    workspace: &Workspace,
-    blob: &str,
-    committed: Result<(), Error>,
-) -> Result<(), Error> {
-    if let Err(error) = committed {
-        let id = blob.to_owned();
-        let released = workspace
-            .db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    if StoredBlob::filter_by_id(&id).count().exec(tx).await? == 0 {
-                        StoredBlobRelease::upsert_by_id(id)
-                            .or_ignore()
-                            .exec(tx)
-                            .await?;
-                    }
-                    Ok(())
-                })
-            })
-            .await;
-        if let Err(release_error) = released {
-            tracing::warn!(%blob, %release_error, "recording failed upload release");
-        }
-        return Err(error);
+/// An adopted file can survive a rolled-back reference. The writer records
+/// its release while the leases are still held so reconciliation can recheck
+/// ownership before unlinking it.
+pub(super) async fn release_failed_adoption<T>(
+    db: &mut dyn Executor,
+    blobs: &[&str],
+    result: Result<T, Error>,
+) -> Result<T, Error> {
+    if result.is_err() {
+        release_unadopted(db, blobs).await;
     }
-    Ok(())
+    result
+}
+
+pub(super) async fn release_unadopted(db: &mut dyn Executor, blobs: &[&str]) {
+    for &blob in blobs {
+        let release = async {
+            if StoredBlob::filter_by_id(blob).count().exec(db).await? == 0 {
+                StoredBlobRelease::upsert_by_id(blob)
+                    .or_ignore()
+                    .exec(db)
+                    .await?;
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(error) = release {
+            tracing::warn!(%blob, %error, "recording unadopted blob release");
+        }
+    }
 }
 
 /// Ensures a persisted 1024 px preview blob exists for oversized raster
@@ -549,6 +561,36 @@ pub(super) async fn copy_attachments(
 /// stays within the unified prompt byte budget.
 pub(super) async fn link_peer(
     db: &mut dyn Executor,
+    leases: &ResourceLeases,
+    principal: &str,
+    thread: ThreadId,
+    refs: &[PeerAttachment],
+) -> Result<Vec<PromptAttachment>, Error> {
+    for item in refs {
+        if !leases.has_client_stage(principal, item.reference.blob.as_str()) {
+            return Err(Error::unavailable(
+                "attachment has no stage lease for this peer",
+            ));
+        }
+    }
+    link_delegated(db, thread, refs).await
+}
+
+/// Copies blobs already claimed and budgeted by the local parent.
+pub(super) async fn copy_delegated(
+    db: &mut dyn Executor,
+    parent: ThreadId,
+    thread: ThreadId,
+    refs: &[PeerAttachment],
+) -> Result<Vec<PromptAttachment>, Error> {
+    for item in refs {
+        owned(db, parent, item.reference.blob.as_str()).await?;
+    }
+    link_delegated(db, thread, refs).await
+}
+
+async fn link_delegated(
+    db: &mut dyn Executor,
     thread: ThreadId,
     refs: &[PeerAttachment],
 ) -> Result<Vec<PromptAttachment>, Error> {
@@ -603,50 +645,6 @@ async fn link_attachment(
         .exec(db)
         .await?;
     Ok(())
-}
-
-/// Records a disk-streamed attachment upload directly on `thread`, returning
-/// its persisted [`BlobInfo`].
-pub(super) async fn store_committed(
-    workspace: &Workspace,
-    thread: ThreadId,
-    name: String,
-    mime: String,
-    blob_id: String,
-    size: u64,
-    permit: BlobPermit,
-) -> Result<BlobInfo, Error> {
-    let now = store::now();
-    let blob_for_tx = blob_id.clone();
-    let name_for_tx = name.clone();
-    let mime_for_tx = mime.clone();
-    let committed = workspace
-        .db
-        .orm_write_tx(move |tx| {
-            Box::pin(async move {
-                let key = thread.as_uuid().as_bytes().to_vec();
-                if StoredThread::filter_by_id(&key).count().exec(tx).await? == 0 {
-                    return Err(Error::NoThread(thread));
-                }
-                record_blob(tx, blob_for_tx.clone(), size, mime_for_tx.clone(), now).await?;
-                link_attachment(tx, thread, blob_for_tx, name_for_tx, mime_for_tx).await?;
-                Ok(())
-            })
-        })
-        .await;
-    release_failed_upload(workspace, &blob_id, committed).await?;
-    if thumbs::is_raster_image_mime(&mime) {
-        let _ = ensure_preview(workspace, &blob_id, &mime, size).await;
-    }
-    drop(permit);
-    Ok(BlobInfo {
-        reference: BlobRef {
-            blob: digest(blob_id)?,
-            name,
-            mime,
-        },
-        size,
-    })
 }
 
 /// Converts a parent thread's staged and stored attachments into

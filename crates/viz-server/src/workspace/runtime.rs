@@ -75,12 +75,12 @@ impl Workspace {
     /// The harness acts on its own, so the continuation occupies its checkout
     /// only when the worktree is not being removed.
     pub(super) async fn continue_idle(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         driver: &Arc<Driver>,
         session: &Session,
     ) -> Result<(), Error> {
-        if !session.is_alive() || !session.has_idle_updates() || driver.lifetime.is_cancelled() {
+        if !session.has_idle_updates() || driver.lifetime.is_cancelled() {
             return Ok(());
         }
         let Some((turn, entry, _occupancy)) = self.begin_continuation(thread, driver).await? else {
@@ -140,11 +140,11 @@ impl Workspace {
                                 };
                             }
                             update = session.next_idle_update() => {
-                                let Some(update) = update else {
-                                    break 'continuation ContinuationEnd::TransportLost;
-                                };
-                                pending = vec![update];
+                                pending = update.into_iter().collect();
                                 pending.extend(session.idle_updates());
+                                if pending.is_empty() {
+                                    break 'continuation ContinuationEnd::TransportLost;
+                                }
                                 break;
                             }
                             () = driver.queued.notified() => {},
@@ -210,7 +210,7 @@ impl Workspace {
     /// Settle the turn's run unless something else already has. Either way
     /// the turn's live view and request waiters end with it.
     pub(super) async fn finish(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         driver: &Arc<Driver>,
         turn: &Turn,
@@ -224,6 +224,7 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let blobs = self.blobs.clone();
         let environment = self.environment.clone();
+        let ws = Arc::clone(self);
         self.db
             .orm_write(async move |mut db| {
                 if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
@@ -246,7 +247,7 @@ impl Workspace {
                     &crate::wire::NewEntry::Run(settlement.end.clone()),
                 )
                 .await?;
-                sql::orm_transaction(&mut db, async |tx| {
+                let result = sql::orm_transaction(&mut db, async |tx| {
                     runs::settle(
                         tx,
                         &environment,
@@ -258,15 +259,20 @@ impl Workspace {
                     )
                     .await
                 })
+                .await;
+                attachments::release_failed_adoption(
+                    &mut db,
+                    prepared.blob_id().as_slice(),
+                    result,
+                )
                 .await?;
                 driver.end();
                 requests.release_run(run);
                 let _ = updates.live(thread, None);
+                ws.settled(thread);
                 Ok(())
             })
-            .await?;
-        self.settled(thread);
-        Ok(())
+            .await
     }
 
     /// Fallback when [`Self::finish`] fails: a run left `running` would make
@@ -275,7 +281,7 @@ impl Workspace {
     /// like any other run; only if that fails too is it marked failed with a
     /// bare update.
     pub(super) async fn abandon(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         driver: &Arc<Driver>,
         run: RunId,
@@ -286,6 +292,7 @@ impl Workspace {
         let message = format!("settling the run failed: {error}");
         let updates = Arc::clone(&self.updates);
         let environment = self.environment.clone();
+        let ws = Arc::clone(self);
         let failed = self
             .db
             .orm_write(async move |mut db| {
@@ -321,14 +328,16 @@ impl Workspace {
                 driver.end();
                 requests.release_run(run);
                 let _ = updates.live(thread, None);
+                if outcome.is_ok() {
+                    ws.settled(thread);
+                    ws.relist(thread);
+                }
                 outcome
             })
             .await;
         if let Err(error) = failed {
             tracing::error!(%thread, %run, %error, "could not fail an unsettled run");
         }
-        self.settled(thread);
-        self.relist(thread);
     }
 
     pub(super) async fn prompt(
@@ -349,7 +358,7 @@ impl Workspace {
                 Box::pin(async move {
                     let binding = StoredThread::require(tx, thread).await?.into_binding()?;
                     let handoff = match &binding.session.handoff {
-                        Some(Handoff::Forked { session: Some(_) }) | None => None,
+                        None => None,
                         Some(from) => {
                             Some(handoff_note(tx, thread, &binding.checkout.cwd, from).await?)
                         }
@@ -380,7 +389,10 @@ impl Workspace {
             )
             .await;
         let restorable = session.is_restorable().then_some(id);
-        let handoff_consumed = saved.handoff.is_some() && outcome.is_ok();
+        let handoff_consumed = saved.handoff.is_some()
+            && outcome
+                .as_ref()
+                .is_ok_and(|outcome| outcome.stop_reason != StopReason::Cancelled);
         let pending_handoff = saved.handoff.filter(|_| !handoff_consumed);
         if restorable != saved.session_id.as_deref() || handoff_consumed {
             self.persist_session_binding(thread, restorable.map(str::to_owned), pending_handoff)
@@ -390,7 +402,7 @@ impl Workspace {
     }
 
     async fn publish(
-        &self,
+        self: &Arc<Self>,
         thread: ThreadId,
         run: RunId,
         session: &str,
@@ -403,62 +415,76 @@ impl Workspace {
         let workers = Arc::clone(&self.workers);
         let updates = Arc::clone(&self.updates);
         let blobs = self.blobs.clone();
-        let (active, persisted, relist, patches, live_delta) = self
-            .db
+        let ws = Arc::clone(self);
+        self.db
             .orm_write(async move |mut db| {
                 let current = workers
                     .get(thread)
                     .is_some_and(|driver| driver.is_current(run));
                 let mut patches = Vec::new();
                 if !current {
-                    return Ok((false, false, false, patches, None));
+                    let staged: Vec<_> = extracted
+                        .iter()
+                        .map(attachments::ExtractedMedia::blob_id)
+                        .collect();
+                    attachments::release_unadopted(&mut db, &staged).await;
+                    return Ok(patches);
                 }
                 let persisted = !entries.is_empty() || snapshot.is_some();
                 let relist = if persisted || !extracted.is_empty() {
                     let mut publisher = Publisher::default();
                     let mut prepared = Vec::with_capacity(entries.len());
-                    for entry in entries {
-                        prepared.push(
-                            publisher
-                                .prepare(&mut db, &blobs, Some(thread), &session, entry)
-                                .await?,
-                        );
-                    }
-                    let relist = sql::orm_transaction(&mut db, async |tx| {
-                        attachments::link_media_blobs(tx, thread, &extracted).await?;
-                        let relist = if let Some(snapshot) = snapshot {
-                            persist_snapshot(tx, thread, snapshot, None).await?
-                        } else {
-                            false
-                        };
-                        for entry in &prepared {
-                            if let Some(patch) = entry.publish(tx, thread, &session).await? {
-                                patches.push(patch);
-                            }
+                    let result = async {
+                        for entry in entries {
+                            prepared.push(
+                                publisher
+                                    .prepare(&mut db, &blobs, Some(thread), &session, entry)
+                                    .await?,
+                            );
                         }
-                        Ok(relist)
-                    })
-                    .await?;
-                    drop(prepared);
-                    relist
+                        sql::orm_transaction(&mut db, async |tx| {
+                            attachments::link_media_blobs(tx, thread, &extracted).await?;
+                            let relist = if let Some(snapshot) = snapshot {
+                                persist_snapshot(tx, thread, snapshot, None).await?
+                            } else {
+                                false
+                            };
+                            for entry in &prepared {
+                                if let Some(patch) = entry.publish(tx, thread, &session).await? {
+                                    patches.push(patch);
+                                }
+                            }
+                            Ok(relist)
+                        })
+                        .await
+                    }
+                    .await;
+                    let staged: Vec<_> = extracted
+                        .iter()
+                        .map(attachments::ExtractedMedia::blob_id)
+                        .chain(
+                            prepared
+                                .iter()
+                                .flat_map(super::store::Publication::blob_ids)
+                                .flatten(),
+                        )
+                        .collect();
+                    attachments::release_failed_adoption(&mut db, &staged, result).await?
                 } else {
                     false
                 };
                 drop(extracted);
                 let delta = updates.live(thread, live);
-                Ok((true, persisted, relist, patches, delta))
+                if relist {
+                    ws.relist(thread);
+                } else if persisted {
+                    ws.changed(Some(thread));
+                } else if let Some(delta) = delta {
+                    ws.live_delta(thread, delta);
+                }
+                Ok(patches)
             })
-            .await?;
-        if active {
-            if relist {
-                self.relist(thread);
-            } else if persisted {
-                self.changed(Some(thread));
-            } else if let Some(delta) = live_delta {
-                self.live_delta(thread, delta);
-            }
-        }
-        Ok(patches)
+            .await
     }
 }
 

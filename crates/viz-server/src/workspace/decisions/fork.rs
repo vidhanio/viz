@@ -21,8 +21,6 @@ pub(crate) struct Cut {
     /// The last shared entry; `None` shares nothing.
     pub(crate) through: Option<EntryId>,
     pub(crate) runs: Vec<RunId>,
-    /// Everything there is.
-    pub(crate) head: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -78,33 +76,5 @@ pub(crate) fn cut(
         .filter(|turn| turn.end.is_some() && turn.end <= through)
         .map(|turn| turn.run)
         .collect();
-    Ok(Cut {
-        through,
-        runs,
-        head: running.is_none() && through == last,
-    })
-}
-
-/// How the fork's first prompt gets its context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Transfer {
-    /// The harness forks its own session.
-    Native,
-    /// The prompt carries the shared turns.
-    Handoff,
-    /// There is none.
-    Nothing,
-}
-
-/// Choose the transfer. A harness forks a session as it is now, so only the
-/// head of a saved session in the same directory can be forked natively.
-#[must_use]
-pub(crate) const fn transfer(cut: &Cut, native: bool) -> Transfer {
-    if cut.runs.is_empty() {
-        Transfer::Nothing
-    } else if native && cut.head {
-        Transfer::Native
-    } else {
-        Transfer::Handoff
-    }
+    Ok(Cut { through, runs })
 }

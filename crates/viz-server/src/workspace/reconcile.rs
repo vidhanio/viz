@@ -525,8 +525,9 @@ impl Workspace {
             }
             for path in scratch_candidates {
                 let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if !live_paths.contains(&path)
-                    && !live_paths.contains(&canonical)
+                if !live_paths
+                    .iter()
+                    .any(|live| live.starts_with(&path) || live.starts_with(&canonical))
                     && !leases.is_scratch_leased(&canonical)
                 {
                     remove_path(&path, "orphaned scratch directory");
@@ -583,7 +584,10 @@ fn sweep_attachment_dirs(root: &Path, live_threads: &HashSet<String>) {
 fn sweep_scratch_dirs(root: &Path, live_paths: &HashSet<PathBuf>) {
     for (_, path) in list_child_entries(root) {
         let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !live_paths.contains(&path) && !live_paths.contains(&canonical) {
+        if !live_paths
+            .iter()
+            .any(|live| live.starts_with(&path) || live.starts_with(&canonical))
+        {
             remove_path(&path, "orphaned startup scratch directory");
         }
     }

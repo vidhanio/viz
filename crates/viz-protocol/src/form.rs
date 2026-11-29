@@ -135,7 +135,6 @@ impl QuestionField<'_> {
                 .trim()
                 .parse::<i64>()
                 .map(serde_json::Number::from)
-                .or_else(|_| text.trim().parse::<u64>().map(serde_json::Number::from))
                 .map(FormValue::Number)
                 .map_err(|_| FormParseError::InvalidInteger),
             FieldKind::Number => text
@@ -156,7 +155,7 @@ impl QuestionField<'_> {
         match (self.kind, value) {
             (FieldKind::Boolean, FormValue::Boolean(_))
             | (FieldKind::Number, FormValue::Number(_)) => true,
-            (FieldKind::Integer, FormValue::Number(number)) => number.is_i64() || number.is_u64(),
+            (FieldKind::Integer, FormValue::Number(number)) => number.is_i64(),
             (FieldKind::Text, FormValue::Text(text)) => {
                 (!self.required || !text.trim().is_empty())
                     && (self.options.is_empty() || offered(text))

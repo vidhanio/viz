@@ -39,8 +39,31 @@ macro_rules! peer_handlers {
 }
 
 peer_handlers! {
-    ReceiveTask => workspace.receive,
     RetractTask => workspace.retract,
-    ProgressRequest => tasks.progress,
     FollowUp => tasks.follow_up,
+}
+
+impl Handler<ReceiveTask> for Server {
+    async fn handle(
+        &self,
+        ctx: &CallCtx,
+        input: ReceiveTask,
+    ) -> Result<<ReceiveTask as viz_protocol::Method>::Response, Error> {
+        self.workspace
+            .receive(input, Some(ctx.principal.key()))
+            .await
+    }
+}
+
+impl Handler<ProgressRequest> for Server {
+    async fn handle(
+        &self,
+        ctx: &CallCtx,
+        input: ProgressRequest,
+    ) -> Result<<ProgressRequest as viz_protocol::Method>::Response, Error> {
+        let peer = ctx
+            .peer()
+            .ok_or_else(|| RequestError::Forbidden("peer credential required".into()))?;
+        self.tasks.progress(peer, input).await
+    }
 }

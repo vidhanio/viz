@@ -49,6 +49,9 @@ pub enum Error {
         /// The underlying error.
         source: serde_json::Error,
     },
+    /// The content request exceeded its deadline.
+    #[error("{0}: content request timed out")]
+    ContentTimeout(&'static str),
     /// A local content destination could not be written.
     #[error("writing downloaded content: {0}")]
     WriteContent(#[source] std::io::Error),

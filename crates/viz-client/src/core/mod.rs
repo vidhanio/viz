@@ -51,6 +51,7 @@ pub enum Event {
     WatchThread(ThreadId),
     WatchGit(ThreadId),
     UnwatchThread,
+    WatchWorkspaceFailed(StreamId),
     WatchThreadFailed(StreamId),
     WatchGitFailed(StreamId),
     UnwatchGit,
@@ -230,6 +231,7 @@ pub struct Core {
     state: State,
     ticket: Ticket,
     workspace: Option<Cursor>,
+    pending_workspace: Option<Cursor>,
     thread: Option<(ThreadId, Cursor)>,
     previous_thread: Option<(ThreadId, Cursor)>,
     git: Option<(ThreadId, Cursor)>,
@@ -254,7 +256,7 @@ impl Core {
             }
             Event::WatchWorkspace => {
                 let cursor = self.cursor();
-                self.workspace = Some(cursor);
+                self.pending_workspace = Some(cursor);
                 return Command::WatchWorkspace(WatchWorkspace {
                     stream: cursor.stream,
                 })
@@ -278,6 +280,14 @@ impl Core {
                 })
                 .into();
             }
+            Event::WatchWorkspaceFailed(stream) => {
+                if self
+                    .pending_workspace
+                    .is_some_and(|cursor| cursor.stream == stream)
+                {
+                    self.pending_workspace = None;
+                }
+            }
             Event::WatchThreadFailed(stream) => {
                 rollback_watch(&mut self.thread, &mut self.previous_thread, stream);
             }
@@ -299,10 +309,11 @@ impl Core {
             }
             Event::WorkspaceSnapshot(snapshot) => {
                 if self
-                    .workspace
+                    .pending_workspace
                     .as_mut()
                     .is_some_and(|cursor| cursor.accept_snapshot(&snapshot))
                 {
+                    self.workspace = self.pending_workspace.take();
                     self.state.workspace = Some(snapshot.clone());
                     return Change::WorkspaceSnapshot(snapshot).into();
                 }
@@ -400,7 +411,9 @@ impl Core {
                     .as_mut()
                     .map(|cursor| cursor.delta(&delta, invalidate))
                 {
-                    Some(Acceptance::Resync) => return self.apply(Event::WatchWorkspace),
+                    Some(Acceptance::Resync) => {
+                        return self.apply(Event::WatchWorkspace);
+                    }
                     Some(Acceptance::Apply) => {
                         if let Some(snapshot) = &mut self.state.workspace {
                             for change in delta.change.iter().cloned() {

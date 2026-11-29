@@ -73,9 +73,15 @@ impl StagedUpload {
 
     /// Flushes and atomically adopts the streamed file under its SHA-256
     /// digest.
-    pub(crate) async fn finish(mut self) -> Result<(String, u64, BlobPermit), Error> {
+    pub(crate) async fn finish(
+        mut self,
+        expected_size: u64,
+    ) -> Result<(String, u64, BlobPermit), Error> {
         use tokio::io::AsyncWriteExt as _;
 
+        if self.written != expected_size {
+            return Err(Error::invalid("upload size does not match expected size"));
+        }
         let mut file = self.file.take().expect("open upload");
         file.flush()
             .await
@@ -196,7 +202,7 @@ impl BlobStore {
         let root_path = self.root.clone();
         tokio::task::spawn_blocking(move || {
             let root = Root::open(&root_path)?;
-            let file = root.open_regular_nofollow(&rel)?;
+            let mut file = root.open_regular_nofollow(&rel)?;
             file.read_range(offset, len)
         })
         .await

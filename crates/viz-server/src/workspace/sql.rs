@@ -213,12 +213,17 @@ impl Database {
         sender
             .send(Box::new(move |db| {
                 Box::pin(async move {
-                    let _ = reply.send(operation(db).await);
+                    let work: BoxFuture<'static, Result<T, Error>> = Box::pin(operation(db));
+                    let _ = reply.send(super::notifications::capture_revision(work).await);
                 })
             }))
             .await
             .map_err(|_| Error::WriterStopped)?;
-        result.await.map_err(|_| Error::WriterStopped)?
+        let (result, revision) = result.await.map_err(|_| Error::WriterStopped)?;
+        if let Some(revision) = revision {
+            super::notifications::record_revision(revision);
+        }
+        result
     }
 
     /// Runs a typed mutation on the serialized write path, committing on

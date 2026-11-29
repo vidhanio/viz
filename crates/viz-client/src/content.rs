@@ -38,6 +38,7 @@ pub struct DownloadedContent {
 pub struct ContentClient {
     transport: Transport<(ContentResponse, Bytes)>,
     next_upload: Arc<AtomicU64>,
+    reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl ContentClient {
@@ -112,6 +113,7 @@ impl ContentClient {
         Ok(Self {
             transport,
             next_upload: Arc::new(AtomicU64::new(1)),
+            reads: Arc::new(tokio::sync::Semaphore::new(6)),
         })
     }
 
@@ -352,37 +354,11 @@ impl ContentClient {
         let stage = ContentRequest::UploadStage {
             id,
             upload: guard.upload,
+            expected_size: bytes.len() as u64,
             name: name.to_owned(),
             mime: mime.to_owned(),
         };
         self.finish_upload(&stage, "content.upload_stage", guard)
-            .await
-    }
-
-    /// Streams raw attachment bytes in 256 KiB binary chunks and commits them
-    /// directly to `thread`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
-    /// content socket disconnects.
-    pub async fn upload_attachment(
-        &self,
-        thread: ThreadId,
-        name: &str,
-        mime: &str,
-        bytes: &[u8],
-    ) -> Result<BlobInfo> {
-        let guard = self.stream_upload_chunks(bytes).await?;
-        let id = self.transport.next_id();
-        let finish = ContentRequest::UploadFinish {
-            id,
-            upload: guard.upload,
-            thread,
-            name: name.to_owned(),
-            mime: mime.to_owned(),
-        };
-        self.finish_upload(&finish, "content.upload_finish", guard)
             .await
     }
 
@@ -663,10 +639,21 @@ impl ContentClient {
             message: error.to_string(),
             git_failure: None,
         })?;
-        let (response, payload) = self
-            .transport
-            .call_with_on_sent(header.id(), Message::Binary(Bytes::from(frame)), on_sent)
-            .await?;
+        let (response, payload) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let _permit = match header {
+                ContentRequest::GetAttachment { .. }
+                | ContentRequest::GetFile { .. }
+                | ContentRequest::GetEntry { .. } => {
+                    Some(self.reads.acquire().await.map_err(|_| Error::Closed)?)
+                }
+                _ => None,
+            };
+            self.transport
+                .call_with_on_sent(header.id(), Message::Binary(Bytes::from(frame)), on_sent)
+                .await
+        })
+        .await
+        .map_err(|_| Error::ContentTimeout(method))??;
         match response {
             ContentResponse::Error { code, message, .. } => Err(Error::Rpc {
                 method,
@@ -680,7 +667,7 @@ impl ContentClient {
 }
 
 /// Sends a best-effort [`ContentRequest::UploadAbort`] if a multi-chunk upload
-/// is cancelled or fails before its `UploadStage`/`UploadFinish` frame is sent,
+/// is cancelled or fails before its `UploadStage` frame is sent,
 /// preventing leaked server temp files and upload-slot exhaustion.
 struct UploadGuard<'a> {
     client: &'a ContentClient,

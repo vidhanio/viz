@@ -129,20 +129,8 @@ pub enum ContentRequest {
         id: u64,
         /// Connection-local upload identifier.
         upload: u64,
-        /// Original filename.
-        name: String,
-        /// MIME media type.
-        mime: String,
-    },
-    /// Commit a streamed upload directly into `thread`'s attachments and
-    /// return its [`BlobInfo`].
-    UploadFinish {
-        /// Caller-assigned request id echoed on the reply.
-        id: u64,
-        /// Connection-local upload identifier.
-        upload: u64,
-        /// Thread receiving ownership of the uploaded attachment.
-        thread: ThreadId,
+        /// Total byte length promised by the uploader.
+        expected_size: u64,
         /// Original filename.
         name: String,
         /// MIME media type.
@@ -167,7 +155,6 @@ impl ContentRequest {
             | Self::GetEntry { id, .. }
             | Self::UploadChunk { id, .. }
             | Self::UploadStage { id, .. }
-            | Self::UploadFinish { id, .. }
             | Self::UploadAbort { id, .. } => *id,
         }
     }
@@ -204,8 +191,7 @@ pub enum ContentResponse {
         /// Total bytes buffered so far for `upload`.
         received: u64,
     },
-    /// Result of [`ContentRequest::UploadStage`] or
-    /// [`ContentRequest::UploadFinish`].
+    /// Result of [`ContentRequest::UploadStage`].
     Uploaded {
         /// Echoed request id.
         id: u64,

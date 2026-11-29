@@ -39,3 +39,8 @@ snapshot_name = ""
 id = 26
 name = "0026_run_steers.sql"
 snapshot_name = ""
+
+[[migrations]]
+id = 27
+name = "0027_run_resume.sql"
+snapshot_name = ""

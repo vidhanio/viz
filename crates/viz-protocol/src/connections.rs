@@ -22,13 +22,6 @@ pub struct Unwatch {
     pub thread: ThreadId,
 }
 
-/// `thread.watch` and `thread.unwatch` result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-pub struct Watching {
-    /// Whether this client now watches the thread.
-    pub watching: bool,
-}
-
 /// One incremental workspace entity mutation delivered inside
 /// [`Notification::WorkspaceDelta`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
