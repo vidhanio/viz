@@ -146,22 +146,23 @@ pub fn modal(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
         FilePreviewBody::Image { .. } => unreachable!(),
     };
 
-    let sheet = col()
-        .key(format!("file-preview-sheet-{}", preview.request.number()))
-        .role("dialog")
-        .label(format!("Preview {}", preview.path))
-        .w(card_w)
-        .max_h(card_h)
-        .radius(RADIUS_CARD)
-        .clip_rounded(RADIUS_CARD)
-        .fill(t.surface_raised)
-        .border(HAIRLINE, t.border_overlay)
-        .child(header(s, preview, t))
-        .child(ui::rule(t))
-        .child(body)
-        .modal(true, |s: &mut Desktop| {
-            s.dispatch_local(Msg::Timeline(TimelineMsg::CloseFilePreview));
-        });
+    let sheet = ui::overlay_surface(
+        col()
+            .key(format!("file-preview-sheet-{}", preview.request.number()))
+            .role("dialog")
+            .label(format!("Preview {}", preview.path))
+            .w(card_w)
+            .max_h(card_h)
+            .clip_rounded(RADIUS_CARD),
+        RADIUS_CARD,
+        t,
+    )
+    .child(header(s, preview, t))
+    .child(ui::rule(t))
+    .child(body)
+    .modal(true, |s: &mut Desktop| {
+        s.dispatch_local(Msg::Timeline(TimelineMsg::CloseFilePreview));
+    });
 
     let centered = col()
         .key("file-preview-center")
@@ -254,13 +255,12 @@ fn mount_image_lightbox(
         );
     let window = [s.model.panels.window_width, s.model.panels.window_height];
     let action_overlay = file_action(s, preview, t).map(|button| {
-        row()
-            .pin(None, Some(S16), Some(S16), None)
-            .padding(S4)
-            .radius(RADIUS_SM)
-            .fill(t.surface_raised)
-            .border(HAIRLINE, t.border_overlay)
-            .child(button)
+        ui::overlay_surface(
+            row().pin(None, Some(S16), Some(S16), None).padding(S4),
+            RADIUS_SM,
+            t,
+        )
+        .child(button)
     });
     ui::image_lightbox(
         "file-preview-img-scrim",

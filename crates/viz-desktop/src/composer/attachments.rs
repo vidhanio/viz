@@ -126,7 +126,7 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         .center()
         .radius(RADIUS_PILL)
         .fill(t.surface_raised)
-        .border(HAIRLINE, t.border_overlay)
+        .border(HAIRLINE, t.border_control)
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .group_opacity(0.0, 1.0)
@@ -223,14 +223,16 @@ pub fn lightbox(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
             || {
                 (
                     [320.0, 240.0],
-                    col()
-                        .key(format!("lightbox-fallback-{index}"))
-                        .center()
-                        .gap(S6)
-                        .fill(t.surface_raised)
-                        .border(HAIRLINE, t.border_overlay)
-                        .child(icon(&ui::EYE, ICON_SMALL + S8).color(t.muted))
-                        .child(text(&attachment.name).font(t.ui).color(t.text)),
+                    ui::overlay_surface(
+                        col()
+                            .key(format!("lightbox-fallback-{index}"))
+                            .center()
+                            .gap(S6),
+                        0.0,
+                        t,
+                    )
+                    .child(icon(&ui::EYE, ICON_SMALL + S8).color(t.muted))
+                    .child(text(&attachment.name).font(t.ui).color(t.text)),
                 )
             },
             |image| {

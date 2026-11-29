@@ -1178,23 +1178,24 @@ fn bare_working(t: &Theme) -> El {
 /// Flat opaque floating jump-to-latest pill displayed when scrolled > `120pt`
 /// above the bottom.
 fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
-    let mut pill = row()
-        .key("scroll-to-end")
-        .role("button")
-        .label("Jump to latest")
-        .h(Size::Compact.height())
-        .px(S12)
-        .gap(S6)
-        .center_y()
-        .radius(RADIUS_PILL)
-        .fill(t.surface_raised)
-        .border(HAIRLINE, t.border_overlay)
-        .hover(t.hover_wash)
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(Msg::Timeline(TimelineMsg::ScrollToEnd), tx);
-        });
+    let mut pill = ui::overlay_surface(
+        row()
+            .key("scroll-to-end")
+            .role("button")
+            .label("Jump to latest")
+            .h(Size::Compact.height())
+            .px(S12)
+            .gap(S6)
+            .center_y(),
+        RADIUS_PILL,
+        t,
+    )
+    .hover(t.hover_wash)
+    .focusable(true)
+    .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+    .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
+        s.dispatch(Msg::Timeline(TimelineMsg::ScrollToEnd), tx);
+    });
     if unseen {
         pill = pill.child(ui::dot(t.accent));
     }

@@ -132,6 +132,52 @@ pub fn popover(s: &Desktop, anchor: &str, t: &Theme) -> Vec<El> {
         .or(current)
         .and_then(|index| view.modes.get(index))
         .unwrap_or(view.current);
+    let standalone = s.model.composer.open_picker == Some(Picker::Access);
+    let track = access_track(view.modes, current, standalone, t);
+    let kind = kind_name(preview.kind);
+    let mut title = row()
+        .gap(S6)
+        .center_y()
+        .child(text(&preview.label).font(t.ui_medium).color(t.text_strong));
+    if !preview.label.eq_ignore_ascii_case(kind) {
+        title = title.child(text(kind).font(t.micro).color(t.faint));
+    }
+    let body = col().w_full().padding(S12).gap(S10).child(track).child(
+        col()
+            .key("access-preview")
+            .w_full()
+            .gap(S4)
+            .instant_changes()
+            .child(title)
+            .child(
+                text(access_summary(preview.kind))
+                    .font(t.small)
+                    .color(t.muted)
+                    .wrap(),
+            ),
+    );
+    let close = |s: &mut Desktop| s.dispatch_local(Msg::ModelPicker(ModelPickerMsg::CloseAccess));
+    let frame = if standalone {
+        ui::popover_frame("access-popover", WIDTH, t)
+    } else {
+        ui::nested_popover_frame("access-popover", WIDTH, t)
+    }
+    .modal(true, close);
+    vec![
+        scrim("access-scrim", close),
+        ui::anchored_popover(
+            frame,
+            anchor,
+            (Side::Top, Align::End),
+            S4,
+            s.model.panels.viewport(),
+            body,
+        )
+        .paint_order(42),
+    ]
+}
+
+fn access_track(modes: &[AccessMode], current: Option<usize>, standalone: bool, t: &Theme) -> El {
     let mut track = row()
         .key("access-modes")
         .role("radiogroup")
@@ -141,8 +187,7 @@ pub fn popover(s: &Desktop, anchor: &str, t: &Theme) -> Vec<El> {
         .gap(S2)
         .radius(RADIUS_CONTROL)
         .fill(t.surface_recessed);
-    let standalone = s.model.composer.open_picker == Some(Picker::Access);
-    for (index, mode) in view.modes.iter().enumerate() {
+    for (index, mode) in modes.iter().enumerate() {
         let on = current == Some(index);
         let mut item = row()
             .key(format!("access-mode-{index}"))
@@ -180,40 +225,5 @@ pub fn popover(s: &Desktop, anchor: &str, t: &Theme) -> Vec<El> {
                 ),
         );
     }
-    let kind = kind_name(preview.kind);
-    let mut title = row()
-        .gap(S6)
-        .center_y()
-        .child(text(&preview.label).font(t.ui_medium).color(t.text_strong));
-    if !preview.label.eq_ignore_ascii_case(kind) {
-        title = title.child(text(kind).font(t.micro).color(t.faint));
-    }
-    let body = col().w_full().padding(S12).gap(S10).child(track).child(
-        col()
-            .key("access-preview")
-            .w_full()
-            .gap(S4)
-            .instant_changes()
-            .child(title)
-            .child(
-                text(access_summary(preview.kind))
-                    .font(t.small)
-                    .color(t.muted)
-                    .wrap(),
-            ),
-    );
-    let close = |s: &mut Desktop| s.dispatch_local(Msg::ModelPicker(ModelPickerMsg::CloseAccess));
-    let frame = ui::popover_frame("access-popover", WIDTH, t).modal(true, close);
-    vec![
-        scrim("access-scrim", close),
-        ui::anchored_popover(
-            frame,
-            anchor,
-            (Side::Top, Align::End),
-            S4,
-            s.model.panels.viewport(),
-            body,
-        )
-        .paint_order(42),
-    ]
+    track
 }

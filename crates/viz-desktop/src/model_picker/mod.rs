@@ -4,8 +4,8 @@
 //! Layout is a `44pt` harness rail ([`rail`]), a `316pt` searchable model
 //! list ([`models`]), a `192pt` effort-and-options column naming the model it
 //! configures ([`options`]), and a `44pt` footer with the speed tier and the
-//! access-mode trigger ([`access`]). The surface is flat `surface_raised` with
-//! a `1pt` `border_overlay` hairline and no shadow (`decisions.md` #8).
+//! access-mode trigger ([`access`]). The surface is flat `surface_raised`
+//! (borderless in dark mode, `hairline` in light) with no shadow.
 //!
 //! Keyboard focus never leaves the search field: the model's
 //! [`PickerColumn`] decides where arrows, Enter, Tab and type-ahead go, and

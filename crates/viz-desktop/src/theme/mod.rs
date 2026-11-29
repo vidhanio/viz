@@ -52,7 +52,8 @@ pub struct Theme {
     pub k: Kit,
     /// `k` with square main-pane corners for flush `SplitView` layouts.
     pub shell: Kit,
-    /// `k` for flat opaque overlays framed by a `1px` `border_overlay` ring.
+    /// `k` for flat opaque overlays (borderless in dark mode, hairline in
+    /// light).
     pub overlay: Kit,
     /// Main timeline and home backdrop (`base00`).
     pub canvas: Color,
@@ -62,6 +63,9 @@ pub struct Theme {
     pub surface_recessed: Color,
     /// Opaque flat elevated surface for popovers, menus, dialogs, and palette.
     pub surface_raised: Color,
+    /// Second elevation step for popovers stacked directly over another raised
+    /// overlay (such as a submenu or nested access picker) without a border.
+    pub surface_nested: Color,
     /// Tucked composer drawer surface behind the composer hairline.
     pub surface_drawer: Color,
     /// Recessed fill for inline chips, `<Kbd>` caps, and subtle badges.
@@ -82,8 +86,6 @@ pub struct Theme {
     pub hairline: Color,
     /// Standard `1px` border for outline buttons, inputs, and code blocks.
     pub border_control: Color,
-    /// Crisp `1px` frame around menus, popovers, dialogs, and floating cards.
-    pub border_overlay: Color,
     /// Emphasized `1px` border for hovered outline controls and active inputs.
     pub border_strong: Color,
     /// Muted border colour for queued message cards and dashed empty slots.

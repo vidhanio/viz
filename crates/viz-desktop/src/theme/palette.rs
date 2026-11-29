@@ -140,6 +140,11 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
     } else {
         lightest
     };
+    let surface_nested = if dark {
+        shift_lightness(overlay_fill, 0.045)
+    } else {
+        lightest
+    };
     let scrim = darkest.alpha(if dark { 0.50 } else { 0.32 });
 
     let surfaces = [
@@ -148,10 +153,12 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         surface_recessed,
         mine,
         overlay_fill,
+        surface_nested,
         over(bg, interactive, selected.a),
         over(surface, interactive, selected.a),
         over(sidebar_bg, interactive, selected.a),
         over(overlay_fill, interactive, selected.a),
+        over(surface_nested, interactive, selected.a),
     ];
     let leg = |c: Color, min: f32| legible(c, &surfaces, dark, min);
     let text = leg(b[0x5], 5.5);
@@ -213,7 +220,6 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
     let ink = |a: f32| k.alpha(text, a);
     let hairline = ink(if dark { 0.11 } else { 0.12 });
     let border_control = ink(if dark { 0.15 } else { 0.17 });
-    let border_overlay = ink(if dark { 0.16 } else { 0.17 });
     let border_strong = ink(0.24);
     let border_dashed = muted.alpha(0.45);
     let (solid_hairline, solid_border_control, solid_border_strong, solid_border_overlay) =
@@ -358,6 +364,7 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         surface,
         surface_recessed,
         surface_raised: overlay_fill,
+        surface_nested,
         surface_drawer,
         chip_fill,
         mine,
@@ -368,7 +375,6 @@ pub(super) fn build_theme(scheme: &Scheme) -> Theme {
         pressed_wash,
         hairline,
         border_control,
-        border_overlay,
         border_strong,
         border_dashed,
         text,

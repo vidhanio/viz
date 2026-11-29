@@ -1,7 +1,7 @@
 //! Cards, flat popovers, combobox shells, tucked drawers, scroll viewports,
 //! and inline pickers.
 
-use rune::{Align, El, ScrollFade, ScrollSpec, Side, col, row, text};
+use rune::{Align, Color, El, ScrollFade, ScrollSpec, Side, col, row, text};
 use rune_kit::{Keybind, Menu, MenuItem, Placement, ScrollBar, ScrollBarStyle, scrim};
 
 use super::rule;
@@ -87,16 +87,49 @@ impl Card {
     }
 }
 
-/// The kit's raised popover surface (`rune_kit::popover::raised`) at a fixed
-/// width for app-drawn popovers, pickers, and details cards.
+/// Flat overlay surface matching borderless dark-mode context menus.
+///
+/// Dark mode separates floating surfaces by stepping `fill` above the surface
+/// underneath, so no outer border is needed. Light mode sits white-on-white
+/// without shadows, so it keeps a quiet `t.hairline` edge.
+fn overlay_fill_surface(el: El, radius: f32, fill: Color, t: &Theme) -> El {
+    let surface = el.radius(radius).fill(fill);
+    if t.k.dark {
+        surface
+    } else {
+        surface.border(HAIRLINE, t.hairline)
+    }
+}
+
+/// Flat raised overlay surface matching borderless dark-mode context menus.
+pub fn overlay_surface(el: El, radius: f32, t: &Theme) -> El {
+    overlay_fill_surface(el, radius, t.surface_raised, t)
+}
+
+/// Flat raised popover surface at a fixed width for app-drawn popovers,
+/// pickers, and details cards.
 ///
 /// The [`RADIUS_CONTROL`] corner is concentric with [`RADIUS_XS`] rows inset
 /// by [`MENU_INSET`], so list bodies should pad by exactly that inset.
 pub fn popover_frame(key: impl Into<String>, width: f32, t: &Theme) -> El {
-    rune_kit::popover::raised(
-        &t.overlay,
+    overlay_surface(
         col().key(key).w(width).clip_rounded(RADIUS_CONTROL),
         RADIUS_CONTROL,
+        t,
+    )
+}
+
+/// Flat raised popover surface for a secondary popover anchored directly over
+/// another raised overlay (such as a submenu or nested access picker).
+///
+/// Dark mode steps up to `t.surface_nested` so the child separates from its
+/// parent without an outer border; light mode relies on its `t.hairline` edge.
+pub fn nested_popover_frame(key: impl Into<String>, width: f32, t: &Theme) -> El {
+    overlay_fill_surface(
+        col().key(key).w(width).clip_rounded(RADIUS_CONTROL),
+        RADIUS_CONTROL,
+        t.surface_nested,
+        t,
     )
 }
 
@@ -139,6 +172,7 @@ pub struct ComboboxShell {
     strip: Option<El>,
     footer: Option<El>,
     footer_padded: bool,
+    nested: bool,
 }
 
 /// Starts a flat [`ComboboxShell`] whose scroll viewport is keyed `key`, so
@@ -157,6 +191,7 @@ pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
         strip: None,
         footer: None,
         footer_padded: true,
+        nested: false,
     }
 }
 
@@ -164,6 +199,13 @@ impl ComboboxShell {
     /// Sets the shell's fixed width in points (default `280pt`).
     pub const fn width(mut self, points: f32) -> Self {
         self.width = points;
+        self
+    }
+
+    /// Uses the second dark-mode elevation step when the combobox opens on top
+    /// of another raised overlay surface.
+    pub const fn nested(mut self, nested: bool) -> Self {
+        self.nested = nested;
         self
     }
 
@@ -294,7 +336,12 @@ impl ComboboxShell {
                 footer
             });
         }
-        rune_kit::popover::raised(&t.overlay, shell, RADIUS_CONTROL)
+        let fill = if self.nested {
+            t.surface_nested
+        } else {
+            t.surface_raised
+        };
+        overlay_fill_surface(shell, RADIUS_CONTROL, fill, t)
     }
 
     /// Builds the combobox shell as a modal anchored dialog with a

@@ -295,7 +295,7 @@ pub(super) fn submenu(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> Opti
     }
     Some(
         ui::anchored_popover(
-            ui::popover_frame("model-submenu", SUBMENU_WIDTH, t),
+            ui::nested_popover_frame("model-submenu", SUBMENU_WIDTH, t),
             &option_key(&option.id),
             (Side::Right, Align::Start),
             S4,

@@ -4,9 +4,10 @@
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
+use super::overlay_surface;
 use crate::{
     motion,
-    theme::{DIALOG_INSET, HAIRLINE, RADIUS_SURFACE, S8, Size, Theme},
+    theme::{DIALOG_INSET, RADIUS_SURFACE, S8, Size, Theme},
 };
 
 /// A frameless modal sheet without a header row (for the command palette or
@@ -30,9 +31,8 @@ pub fn sheet<S: 'static>(
     );
 }
 
-/// Mounts a flat opaque modal panel (`t.surface_raised`) framed by a `1px`
-/// `t.border_overlay` hairline and scrim (`t.scrim`) with Escape and
-/// outside-click dismissal.
+/// Mounts a flat opaque modal panel (`t.surface_raised`) over a scrim
+/// (`t.scrim`) with Escape and outside-click dismissal.
 fn modal<S: 'static>(
     key: &str,
     panel: El,
@@ -41,17 +41,18 @@ fn modal<S: 'static>(
     t: &Theme,
     layer: &mut Vec<El>,
 ) {
-    let panel = panel
-        .key(format!("{key}-dialog"))
-        .role("dialog")
-        .w_full()
-        .max_w(width)
-        .radius(RADIUS_SURFACE)
-        .fill(t.surface_raised)
-        .border(HAIRLINE, t.border_overlay)
-        .clip_rounded(RADIUS_SURFACE)
-        .transition(motion::dialog())
-        .modal(true, close);
+    let panel = overlay_surface(
+        panel
+            .key(format!("{key}-dialog"))
+            .role("dialog")
+            .w_full()
+            .max_w(width),
+        RADIUS_SURFACE,
+        t,
+    )
+    .clip_rounded(RADIUS_SURFACE)
+    .transition(motion::dialog())
+    .modal(true, close);
     layer.push(
         el().key(format!("{key}-scrim"))
             .absolute(0.0, 0.0)

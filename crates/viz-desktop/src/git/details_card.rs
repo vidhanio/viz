@@ -15,7 +15,7 @@ use crate::{
         git::{self, CARD_WIDTH, Density},
         local_child, spawned_subagent, subagent_title, thread_title,
     },
-    theme::{HAIRLINE, RADIUS_CARD, S12, Theme},
+    theme::{RADIUS_CARD, S12, Theme},
     ui,
     update::{GitMsg, Msg, TimelineMsg},
 };
@@ -49,18 +49,19 @@ pub fn card(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
         .scroll_anchor()
         .max_h(height);
     Some(
-        col()
-            .key("thread-details-card")
-            .pin(None, Some(S12), Some(S12), None)
-            .paint_order(25)
-            .w(CARD_WIDTH)
-            .radius(RADIUS_CARD)
-            .fill(t.surface_raised)
-            .border(HAIRLINE, t.border_overlay)
-            .clip_rounded(RADIUS_CARD)
-            .motion(crate::motion::SETTLE)
-            .transition(crate::motion::popover(-crate::motion::TRAVEL_DRAWER))
-            .child(body),
+        ui::overlay_surface(
+            col()
+                .key("thread-details-card")
+                .pin(None, Some(S12), Some(S12), None)
+                .paint_order(25)
+                .w(CARD_WIDTH),
+            RADIUS_CARD,
+            t,
+        )
+        .clip_rounded(RADIUS_CARD)
+        .motion(crate::motion::SETTLE)
+        .transition(crate::motion::popover(-crate::motion::TRAVEL_DRAWER))
+        .child(body),
     )
 }
 
