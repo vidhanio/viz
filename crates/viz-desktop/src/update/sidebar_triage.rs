@@ -74,6 +74,7 @@ pub(super) fn apply_triage(
 ) {
     model.sidebar.menu = None;
     model.sidebar.snooze_popover = None;
+    model.sidebar.hovered_thread = None;
     model.sidebar.hover_card = None;
     if !model.connected() {
         return;
@@ -104,10 +105,49 @@ pub(super) fn start_inline_rename(model: &mut Model, thread: ThreadId, effects: 
     if !model.connected() {
         return;
     }
-    let Some(title) = model.summary(thread).map(|t| t.title.clone()) else {
+    let Some(summary) = model.summary(thread).cloned() else {
         return;
     };
+    let shelf = crate::model::sidebar::effective_shelf(&summary, model.clock_ms());
+    if shelf == viz_client::protocol::Shelf::Archived {
+        return;
+    }
+    if !model.panels.sidebar.open {
+        model.panels.sidebar.open = true;
+        effects.push(Effect::SyncSidebarPane {
+            open: Some(true),
+            width: None,
+        });
+    }
+    let known: std::collections::HashSet<&str> = model
+        .cache()
+        .projects()
+        .map(|project| project.path.as_str())
+        .collect();
+    if !model
+        .sidebar
+        .project_filter
+        .accepts(summary.project.as_deref(), &known)
+    {
+        model.sidebar.project_filter = ProjectFilter::All;
+    }
+    match shelf {
+        viz_client::protocol::Shelf::Working => {
+            model.sidebar.collapsed_shelves.remove("working");
+        }
+        viz_client::protocol::Shelf::Snoozed => {
+            model.sidebar.collapsed_shelves.remove("snoozed");
+        }
+        viz_client::protocol::Shelf::Settled => {
+            model.sidebar.collapsed_shelves.remove("settled");
+            let total = model.cache().threads().count();
+            model.sidebar.settled_limit = model.sidebar.settled_limit.max(total);
+        }
+        viz_client::protocol::Shelf::Active | viz_client::protocol::Shelf::Archived => {}
+    }
+    let title = summary.title;
     model.sidebar.menu = None;
+    model.sidebar.hovered_thread = None;
     model.sidebar.hover_card = None;
     model.sidebar.snooze_popover = None;
     model.sidebar.inline_rename = Some(InlineRename {
@@ -152,6 +192,7 @@ pub(super) const fn open_edit(model: &mut Model, edit: SidebarEdit) {
         return;
     }
     model.sidebar.menu = None;
+    model.sidebar.hovered_thread = None;
     model.sidebar.hover_card = None;
     model.sidebar.snooze_popover = None;
     model.sidebar.edit = Some(edit);

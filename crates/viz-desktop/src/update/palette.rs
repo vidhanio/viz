@@ -68,6 +68,7 @@ pub(super) fn update(model: &mut Model, msg: PaletteMsg) -> Vec<Effect> {
             if model.connected() {
                 open(model, &mut effects);
                 if !projects::clone_active(model) {
+                    model.palette.pages.stack.clear();
                     projects::push(model, view, String::new(), &mut effects);
                 }
             }

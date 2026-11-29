@@ -194,6 +194,7 @@ fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .child(footer);
     let frame = ui::popover_frame("model-picker", width, t)
         .child(content)
+        .modal(true, close)
         .focus_return(TRIGGER);
     layer.push(scrim("model-scrim", close));
     layer.push(rune_kit::popover::anchored(
@@ -220,7 +221,10 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let state = &s.model.composer.model_menu;
     let typing = state.column == PickerColumn::Models && state.submenu.is_none();
+    let searching = !edit.text.is_empty();
     let caret = edit.anchor.min(edit.focus);
+    let left_edge = edit.text.is_empty() || (caret == 0 && edit.anchor == edit.focus);
+    let right_edge = edit.anchor == edit.focus && edit.focus == edit.text.len();
     let picked = match (&ev.key, ev.mods.ctrl || ev.mods.cmd || ev.mods.alt) {
         (Key::Command(ch), _) if ch.is_ascii_digit() && *ch != '0' => {
             Some(PickerKey::Digit(*ch as u8 - b'0'))
@@ -228,12 +232,12 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         (_, true) => None,
         (Key::Up, _) => Some(PickerKey::Up),
         (Key::Down, _) => Some(PickerKey::Down),
-        (Key::Left, _) => Some(PickerKey::Left {
-            edge: edit.text.is_empty() || (caret == 0 && edit.anchor == edit.focus),
-        }),
-        (Key::Right, _) => Some(PickerKey::Right {
-            edge: edit.anchor == edit.focus && edit.focus == edit.text.len(),
-        }),
+        (Key::Left, _) if !typing => Some(PickerKey::Left { edge: left_edge }),
+        (Key::Left, _) if !ev.mods.shift && left_edge && !searching => {
+            Some(PickerKey::Left { edge: true })
+        }
+        (Key::Right, _) if !typing => Some(PickerKey::Right { edge: right_edge }),
+        (Key::Right, _) if !ev.mods.shift && right_edge => Some(PickerKey::Right { edge: true }),
         (Key::Enter, _) if !tx.key_repeat() => Some(PickerKey::Enter),
         (Key::Enter, _) => return true,
         (Key::Tab, _) => Some(PickerKey::Tab {

@@ -105,6 +105,14 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     shell::build(s, slots, cx.titlebar_inset(), reduced, t)
 }
 
+const fn has_blocking_overlay(model: &model::Model) -> bool {
+    model.composer.open_picker.is_some()
+        || model.composer.lightbox.is_some()
+        || model.timeline.file_preview.is_some()
+        || model.git.popup.is_some()
+        || model.sidebar.edit.is_some()
+}
+
 fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt {
         s.dispatch(Msg::Palette(PaletteMsg::Toggle), tx);
@@ -115,6 +123,9 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if model_picker::shortcut(s, ev, tx) {
         return true;
+    }
+    if has_blocking_overlay(&s.model) {
+        return false;
     }
     if ev.is_command('p') && ev.mods.shift && !ev.mods.alt && home::is_active(&s.model) {
         s.dispatch(Msg::Composer(ComposerMsg::ToggleHomeProjectPicker), tx);
@@ -127,7 +138,9 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.shift || ev.mods.alt {
         return false;
     }
-    if ev.is_command('b') {
+    if ev.is_command('b')
+        && !(s.widgets.draft.focused && s.widgets.draft.anchor != s.widgets.draft.focus)
+    {
         s.dispatch(Msg::Sidebar(SidebarMsg::TogglePane), tx);
         return true;
     }

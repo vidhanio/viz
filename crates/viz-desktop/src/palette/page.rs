@@ -143,8 +143,27 @@ fn project_input(s: &Desktop, placeholder: &str, input: ProjectInput, t: &Theme)
             if s.widgets.palette_query.preedit().is_some() {
                 return false;
             }
+            let allow_backspace_pop = !matches!(
+                s.model.palette.pages.stack.last().map(|page| &page.view),
+                Some(
+                    crate::model::projects::ProjectView::Edit { .. }
+                        | crate::model::projects::ProjectView::NewFolder
+                        | crate::model::projects::ProjectView::NewProject { .. }
+                        | crate::model::projects::ProjectView::CloneUrl
+                )
+            );
             let action = match ev.key {
-                Key::Backspace if s.widgets.palette_query.text.is_empty() => Some(PaletteMsg::Back),
+                Key::Backspace
+                    if allow_backspace_pop
+                        && s.widgets.palette_query.text.is_empty()
+                        && !tx.key_repeat()
+                        && !ev.mods.ctrl
+                        && !ev.mods.cmd
+                        && !ev.mods.alt
+                        && !ev.mods.shift =>
+                {
+                    Some(PaletteMsg::Back)
+                }
                 Key::Enter if !tx.key_repeat() => {
                     let highlighted = (!ev.mods.ctrl && !ev.mods.cmd)
                         .then(|| choices.iter().find(|(i, _)| Some(*i) == active))

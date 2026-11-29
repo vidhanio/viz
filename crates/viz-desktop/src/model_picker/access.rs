@@ -141,18 +141,23 @@ pub fn popover(s: &Desktop, anchor: &str, t: &Theme) -> Vec<El> {
         .gap(S2)
         .radius(RADIUS_CONTROL)
         .fill(t.surface_recessed);
+    let standalone = s.model.composer.open_picker == Some(Picker::Access);
     for (index, mode) in view.modes.iter().enumerate() {
         let on = current == Some(index);
+        let mut item = row()
+            .key(format!("access-mode-{index}"))
+            .role("radio")
+            .label(&mode.label)
+            .help(&mode.label)
+            .checked(on)
+            .focusable(standalone);
+        if standalone {
+            item = item.focus_ring(HAIRLINE, -HAIRLINE, t.accent);
+        } else {
+            item = item.preserve_focus_on_press(true);
+        }
         track = track.child(
-            row()
-                .key(format!("access-mode-{index}"))
-                .role("radio")
-                .label(&mode.label)
-                .help(&mode.label)
-                .checked(on)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .grow(1.0)
+            item.grow(1.0)
                 .h(S32)
                 .center()
                 .radius(RADIUS_SM)
@@ -198,10 +203,11 @@ pub fn popover(s: &Desktop, anchor: &str, t: &Theme) -> Vec<El> {
             ),
     );
     let close = |s: &mut Desktop| s.dispatch_local(Msg::ModelPicker(ModelPickerMsg::CloseAccess));
+    let frame = ui::popover_frame("access-popover", WIDTH, t).modal(true, close);
     vec![
         scrim("access-scrim", close),
         ui::anchored_popover(
-            ui::popover_frame("access-popover", WIDTH, t),
+            frame,
             anchor,
             (Side::Top, Align::End),
             S4,

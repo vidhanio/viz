@@ -85,29 +85,48 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
 }
 
 pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
-    let Some(request) = question(&app.model) else {
-        return false;
-    };
-    let RequestBody::Question { schema, .. } = &request.body else {
-        return false;
-    };
-    let form = app.model.requests.forms.get(&request.id);
-    if form.is_some_and(|form| form.collapsed)
-        || app.model.requests.sending.contains(&request.id)
+    if app.widgets.draft.preedit().is_some()
+        || !app.widgets.draft.text.is_empty()
         || !app.model.connected()
     {
         return false;
     }
-    let id = request.id;
-    let fields = question_fields(schema);
-    let Some(field) = fields.get(form.map_or(0, |form| form.step)) else {
-        return false;
-    };
-    if app.widgets.draft.text.is_empty()
-        && let Some(value) = numeric_choice(event, field.options.iter().map(|option| option.value))
+    if let Some(request) = question(&app.model)
+        && let RequestBody::Question { schema, .. } = &request.body
     {
-        let value = value.to_owned();
-        select(app, id, field.kind, &value, tx);
+        let form = app.model.requests.forms.get(&request.id);
+        if !form.is_some_and(|form| form.collapsed)
+            && !app.model.requests.sending.contains(&request.id)
+        {
+            let id = request.id;
+            let fields = question_fields(schema);
+            if let Some(field) = fields.get(form.map_or(0, |form| form.step))
+                && let Some(value) =
+                    numeric_choice(event, field.options.iter().map(|option| option.value))
+            {
+                let value = value.to_owned();
+                select(app, id, field.kind, &value, tx);
+                return true;
+            }
+            return false;
+        }
+    }
+    let permission_choice = crate::model::requests::pending(&app.model)
+        .find(|request| matches!(request.body, RequestBody::Permission { .. }))
+        .filter(|request| !app.model.requests.sending.contains(&request.id))
+        .and_then(|request| match &request.body {
+            RequestBody::Permission { options, .. } => {
+                numeric_choice(event, options.iter().map(|option| option.id.as_str()))
+                    .map(|option| (request.id, option.to_owned()))
+            }
+            RequestBody::Question { .. } => None,
+        });
+    if let Some((id, option)) = permission_choice {
+        dispatch(
+            app,
+            RequestMsg::Answer(id, RequestAnswer::Permission { option }),
+            tx,
+        );
         return true;
     }
     false
@@ -144,6 +163,18 @@ fn editor(
 ) -> El {
     let options = &field.options;
     let label = field.title;
+    if field.kind == FieldKind::Unsupported {
+        return col()
+            .w_full()
+            .gap(S4)
+            .child(text(label).font(t.small_medium).color(t.text_strong))
+            .child(
+                text("This field type isn’t supported in the inline form. Use Decline to skip.")
+                    .font(t.small)
+                    .color(t.muted)
+                    .wrap(),
+            );
+    }
     if options.is_empty() {
         let input = rune_kit::TextInput::new(&app.widgets.request_edit)
             .label(label)
@@ -318,7 +349,8 @@ fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &T
         .child(rune::el().grow(1.0))
         .children((step > 0).then(|| {
             action("Back", ButtonVariant::Ghost, disabled, t, move |app, tx| {
-                dispatch(app, RequestMsg::Back(id), tx);
+                let text = app.widgets.request_edit.text.clone();
+                dispatch(app, RequestMsg::Back(id, text), tx);
             })
         }))
         .child(action(

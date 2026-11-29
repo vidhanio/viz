@@ -15,7 +15,7 @@ pub enum RequestMsg {
     Answer(HarnessRequestId, RequestAnswer),
     Finished(HarnessRequestId, Result<(), String>),
     Collapse(HarnessRequestId),
-    Back(HarnessRequestId),
+    Back(HarnessRequestId, String),
     Choose(HarnessRequestId, FormValue, bool),
     Next(HarnessRequestId, String),
 }
@@ -36,6 +36,29 @@ fn answer(model: &mut Model, id: HarnessRequestId, answer: RequestAnswer) -> Vec
         request: id,
         answer,
     }))]
+}
+
+fn step_back(model: &mut Model, id: HarnessRequestId, text: String) {
+    let schema = pending(model).find_map(|request| match &request.body {
+        RequestBody::Question { schema, .. } if request.id == id => Some(schema.clone()),
+        _ => None,
+    });
+    if let Some(schema) = schema {
+        let steps = question_fields(&schema);
+        let form = model.requests.form_mut(id);
+        if let Some(field) = steps.get(form.step)
+            && field.options.is_empty()
+        {
+            if text.trim().is_empty() {
+                form.fields.remove(field.name);
+            } else if let Ok(value) = field.parse_text(text) {
+                form.fields.insert(field.name.to_owned(), value);
+            }
+        }
+    }
+    let form = model.requests.form_mut(id);
+    form.step = form.step.saturating_sub(1);
+    form.error = None;
 }
 
 pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
@@ -62,10 +85,8 @@ pub fn update(model: &mut Model, msg: RequestMsg) -> Vec<Effect> {
             form.collapsed = !form.collapsed;
             return Vec::new();
         }
-        RequestMsg::Back(id) => {
-            let form = model.requests.form_mut(id);
-            form.step = form.step.saturating_sub(1);
-            form.error = None;
+        RequestMsg::Back(id, text) => {
+            step_back(model, id, text);
             return Vec::new();
         }
         RequestMsg::Choose(id, value, advance) => (id, None, Some(value), advance),

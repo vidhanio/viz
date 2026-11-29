@@ -230,6 +230,7 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Them
                 .child(stack(&option.name, if on { "On" } else { "Off" }, t))
                 .child(
                     rune_kit::Switch::new(on)
+                        .disabled(!editable)
                         .on_toggle_tx(toggle)
                         .build(&t.k)
                         .a11y_hidden(),

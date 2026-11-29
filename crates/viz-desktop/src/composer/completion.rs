@@ -14,7 +14,12 @@ use crate::{
 /// `Ctrl+P`/`Ctrl+N`, `Enter`/`Tab`, and `Escape` while a completion panel is
 /// open.
 pub(super) fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.model.composer.completion.dismissed || ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+    if s.widgets.draft.preedit().is_some()
+        || s.model.composer.completion.dismissed
+        || ev.mods.cmd
+        || ev.mods.alt
+        || ev.mods.shift
+    {
         return false;
     }
     let cursor = s.draft_cursor();

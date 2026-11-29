@@ -173,8 +173,8 @@ fn picker_row(
                 .center()
                 .radius(RADIUS_SM)
                 .hover(t.hover_wash)
-                .focusable(true)
-                .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+                .focusable(false)
+                .preserve_focus_on_press(true)
                 .group_opacity(if pinned { 1.0 } else { 0.0 }, 1.0)
                 .on_press_tx(move |s: &mut Desktop, tx| {
                     s.dispatch(

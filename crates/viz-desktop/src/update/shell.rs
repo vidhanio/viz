@@ -68,6 +68,9 @@ pub(super) fn update(model: &mut Model, msg: ShellMsg) -> Vec<Effect> {
                 || (model.panels.sidebar.width - width).abs() >= 0.5;
             if changed {
                 model.panels.sidebar.open = open;
+                if !open {
+                    model.sidebar.dismiss_overlays();
+                }
                 model.panels.sidebar.width = width
                     .round()
                     .clamp(model.panels.sidebar.min, model.panels.sidebar.max);

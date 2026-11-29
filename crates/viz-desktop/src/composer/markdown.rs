@@ -697,6 +697,13 @@ pub fn handle_key(edit: &mut TextEdit, outline: &DraftOutline, ev: &KeyEvent) ->
         return handle_enter(edit, outline, ev.mods.shift || ev.mods.alt);
     }
 
+    if let Key::Command(ch) = ev.key
+        && !ev.mods.alt
+    {
+        let mut buf = [0u8; 4];
+        return handle_shortcut(edit, ch.encode_utf8(&mut buf), ev.mods.shift);
+    }
+
     if let Key::Text(ch) = &ev.key {
         if primary && !ev.mods.alt {
             return handle_shortcut(edit, ch, ev.mods.shift);

@@ -208,6 +208,9 @@ impl Desktop {
             is_hot_non_sidebar_msg(&msg, self.widgets.sidebar_outline.next_snooze_wake);
         let effects = self.reduce(msg);
         self.apply_effects(effects, tx.as_deref_mut());
+        if !self.model.panels.details_open || self.model.selection.selected() != before_selected {
+            self.widgets.subagent_hover = None;
+        }
         if self.model.selection.selected() != before_selected
             && let Some(id) = self.model.selection.selected()
         {

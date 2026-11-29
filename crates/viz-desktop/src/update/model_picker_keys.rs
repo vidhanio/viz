@@ -174,7 +174,7 @@ fn options_activate(model: &mut Model, nav: &PickerNav, key: PickerKey, fx: &mut
         return;
     }
     match nav.extras.get(cursor - nav.levels.len()) {
-        Some(ExtraNav::Toggle { option, on }) if key != (PickerKey::Right { edge: true }) => {
+        Some(ExtraNav::Toggle { option, on }) if !matches!(key, PickerKey::Right { .. }) => {
             apply_option(model, option.clone(), OptionValue::Boolean(!on), fx);
         }
         Some(ExtraNav::Select { option, .. }) if key != PickerKey::Space => {

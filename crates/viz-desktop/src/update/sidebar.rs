@@ -363,7 +363,10 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
             }
         }
         SidebarMsg::CommitInlineRename => commit_inline_rename(model, &mut effects),
-        SidebarMsg::CancelInlineRename => model.sidebar.inline_rename = None,
+        SidebarMsg::CancelInlineRename => {
+            model.sidebar.inline_rename = None;
+            model.sidebar.hovered_thread = None;
+        }
         SidebarMsg::OpenEdit(edit) => open_edit(model, edit),
         SidebarMsg::CloseEdit => model.sidebar.edit = None,
         SidebarMsg::SubmitEdit => submit_edit(model, &mut effects),
@@ -378,6 +381,9 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
         }
         SidebarMsg::TogglePane => {
             model.panels.sidebar.open = !model.panels.sidebar.open;
+            if !model.panels.sidebar.open {
+                model.sidebar.dismiss_overlays();
+            }
             effects.push(Effect::SyncSidebarPane {
                 open: Some(model.panels.sidebar.open),
                 width: None,

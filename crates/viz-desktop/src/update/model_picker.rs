@@ -121,7 +121,16 @@ pub(super) fn update(model: &mut Model, msg: ModelPickerMsg) -> Vec<Effect> {
             option,
             value,
         } => choose_level(model, &row, option, value, fx),
-        ModelPickerMsg::SetOption { option, value } => apply_option(model, option, value, fx),
+        ModelPickerMsg::SetOption { option, value } => {
+            apply_option(model, option, value, fx);
+            if model.composer.open_picker == Some(Picker::Model) {
+                fx.push(Effect::Focus {
+                    key: MODEL_FIELD,
+                    select_all: false,
+                    when_shown: false,
+                });
+            }
+        }
         ModelPickerMsg::OpenSubmenu(option) => open_submenu(model, option),
         ModelPickerMsg::CloseSubmenu => model.composer.model_menu.submenu = None,
         ModelPickerMsg::SetFast(fast) => {
@@ -135,20 +144,16 @@ pub(super) fn update(model: &mut Model, msg: ModelPickerMsg) -> Vec<Effect> {
             if let Some((option, value)) = change {
                 apply_option(model, option, value, fx);
             }
-        }
-        ModelPickerMsg::Key(key) => on_key(model, key, fx),
-        ModelPickerMsg::ToggleAccess => {
             if model.composer.open_picker == Some(Picker::Model) {
-                let menu = &mut model.composer.model_menu;
-                menu.access_open = !menu.access_open;
-                menu.access_preview = None;
-            } else if model.composer.open_picker == Some(Picker::Access) {
-                model.composer.open_picker = None;
-            } else {
-                model.composer.open_picker = Some(Picker::Access);
-                model.composer.model_menu.access_preview = None;
+                fx.push(Effect::Focus {
+                    key: MODEL_FIELD,
+                    select_all: false,
+                    when_shown: false,
+                });
             }
         }
+        ModelPickerMsg::Key(key) => on_key(model, key, fx),
+        ModelPickerMsg::ToggleAccess => toggle_access(model, fx),
         ModelPickerMsg::CloseAccess => close_access(model),
         ModelPickerMsg::PreviewAccess(index) => model.composer.model_menu.access_preview = index,
         ModelPickerMsg::ChooseAccess(index) => {
@@ -187,6 +192,25 @@ pub(super) fn close(model: &mut Model, fx: &mut Vec<Effect>) {
     model.composer.model_menu = ModelMenuState::default();
     fx.push(Effect::SyncEdit(EditSync::Clear(EditTarget::ModelQuery)));
     fx.push(focus_draft());
+}
+
+fn toggle_access(model: &mut Model, fx: &mut Vec<Effect>) {
+    if model.composer.open_picker == Some(Picker::Model) {
+        let menu = &mut model.composer.model_menu;
+        menu.access_open = !menu.access_open;
+        menu.access_preview = None;
+    } else if model.composer.open_picker == Some(Picker::Access) {
+        model.composer.open_picker = None;
+        fx.push(focus_draft());
+    } else {
+        model.composer.open_picker = Some(Picker::Access);
+        model.composer.model_menu.access_preview = None;
+        fx.push(Effect::Focus {
+            key: "access-mode-0",
+            select_all: false,
+            when_shown: true,
+        });
+    }
 }
 
 pub(super) fn close_access(model: &mut Model) {
@@ -250,11 +274,11 @@ pub(super) fn choose_and_advance(model: &mut Model, row: &ModelRef, fx: &mut Vec
     if !choose_model(model, row, fx) {
         return;
     }
+    model.composer.model_menu.highlight = Some(row.clone());
     let nav = picker_nav(model);
     let menu = &mut model.composer.model_menu;
-    menu.highlight = Some(row.clone());
     match nav {
-        Some(nav) if !nav.levels.is_empty() || menu.loading_levels.is_some() => {
+        Some(nav) if nav.option_rows() > 0 || menu.loading_levels.is_some() => {
             menu.column = PickerColumn::Options;
             menu.option_cursor = nav.checked_level.unwrap_or_default();
         }

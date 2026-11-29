@@ -224,6 +224,9 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             model.git.popup = None;
         }
         GitMsg::Popup(popup) => {
+            if popup.is_some() {
+                model.composer.open_picker = None;
+            }
             model.git.popup = popup;
             model.git.error = None;
             if popup == Some(Popup::Branch) {
@@ -257,6 +260,7 @@ pub(super) fn update(model: &mut Model, msg: GitMsg) -> Vec<Effect> {
             }
         }
         GitMsg::NewWorktree => {
+            model.composer.open_picker = None;
             model.git.popup = Some(Popup::Branch);
             open_branch_picker(model, &mut effects);
         }
