@@ -16,3 +16,5 @@ Follow the root `AGENTS.md` first.
   ```
 
   To verify a change, give the run its own temporary state directory, config, and socket. Kill only processes you started.
+
+- **ACP smoke test.** Run `cargo test -p viz-server --test acp_smoke` in the dev shell. It starts the real server on a private temporary socket, drives it through `viz-client`, and checks prompt delivery, replay after reconnect, and approval on a snoozed thread. The fixture is `tests/fixtures/echo_acp.py`.

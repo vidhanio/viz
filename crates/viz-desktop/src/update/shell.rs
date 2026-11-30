@@ -54,7 +54,6 @@ pub(super) fn update(model: &mut Model, msg: ShellMsg) -> Vec<Effect> {
                     model,
                     id,
                     ThreadChange::Triage(TriageAction::MarkRead),
-                    model.disclosure.tool_clock,
                     &mut effects,
                 );
             }

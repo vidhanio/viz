@@ -313,13 +313,7 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
                 } else {
                     TriageAction::Archive
                 };
-                apply_thread_change(
-                    model,
-                    id,
-                    ThreadChange::Triage(action),
-                    model.disclosure.tool_clock,
-                    effects,
-                );
+                apply_thread_change(model, id, ThreadChange::Triage(action), effects);
             }
         }
         PaletteCommand::Delete => {

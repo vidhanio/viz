@@ -14,7 +14,7 @@ use super::{
     Model, NewThread,
     cache::EnvState,
     filter::{FuzzyRanker, cmp_ignore_case},
-    sidebar::{ProjectFilter, effective_shelf},
+    sidebar::ProjectFilter,
     timeline::first_non_empty_line,
 };
 
@@ -97,9 +97,6 @@ pub struct SidebarOutline {
     pub snoozed: Vec<ThreadId>,
     /// Settled threads ordered most recently settled/updated first.
     pub settled: Vec<ThreadId>,
-    /// Earliest Unix ms timestamp at which a snoozed thread wakes up and shifts
-    /// shelves, used to skip clock-tick rebuilds when nothing can wake yet.
-    pub next_snooze_wake: Option<i64>,
 }
 
 impl SidebarOutline {
@@ -109,7 +106,7 @@ impl SidebarOutline {
         Self::with_draft(model, now, &model.composer.draft.text)
     }
 
-    pub fn with_draft(model: &Model, now: i64, text: &str) -> Self {
+    pub fn with_draft(model: &Model, _now: i64, text: &str) -> Self {
         let cache = model.cache();
         let known_projects: HashSet<_> = cache.projects().map(|p| p.path.as_str()).collect();
         let filter = &model.sidebar.project_filter;
@@ -119,7 +116,6 @@ impl SidebarOutline {
         let mut active: Vec<&ThreadSummary> = Vec::new();
         let mut snoozed: Vec<&ThreadSummary> = Vec::new();
         let mut settled: Vec<&ThreadSummary> = Vec::new();
-        let mut next_snooze_wake: Option<i64> = None;
 
         for thread in cache.threads() {
             if open != Some(thread.id)
@@ -136,17 +132,11 @@ impl SidebarOutline {
             if !filter.accepts(thread.project.as_deref(), &known_projects) {
                 continue;
             }
-            match effective_shelf(thread, now) {
+            match thread.shelf {
                 Shelf::Archived => {}
                 Shelf::Working => working.push(thread),
                 Shelf::Active => active.push(thread),
-                Shelf::Snoozed => {
-                    if let Some(until) = thread.lifecycle.snoozed_until {
-                        next_snooze_wake =
-                            Some(next_snooze_wake.map_or(until, |cur| cur.min(until)));
-                    }
-                    snoozed.push(thread);
-                }
+                Shelf::Snoozed => snoozed.push(thread),
                 Shelf::Settled => settled.push(thread),
             }
         }
@@ -173,7 +163,6 @@ impl SidebarOutline {
             active: active.into_iter().map(|t| t.id).collect(),
             snoozed: snoozed.into_iter().map(|t| t.id).collect(),
             settled: settled.into_iter().map(|t| t.id).collect(),
-            next_snooze_wake,
         }
     }
 
@@ -267,7 +256,7 @@ fn draft_preview(
 /// projects"`, pinned projects alphabetically, other projects alphabetically,
 /// and `"No project"`.
 #[must_use]
-pub fn project_filter_options(model: &Model, now: i64) -> Vec<ProjectFilterOption<'_>> {
+pub fn project_filter_options(model: &Model, _now: i64) -> Vec<ProjectFilterOption<'_>> {
     let cache = model.cache();
     let known: HashSet<_> = cache.projects().map(|p| p.path.as_str()).collect();
 
@@ -278,10 +267,7 @@ pub fn project_filter_options(model: &Model, now: i64) -> Vec<ProjectFilterOptio
         if thread.parent.is_some() {
             continue;
         }
-        if matches!(
-            effective_shelf(thread, now),
-            Shelf::Archived | Shelf::Settled
-        ) {
+        if matches!(thread.shelf, Shelf::Archived | Shelf::Settled) {
             continue;
         }
         total += 1;

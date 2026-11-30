@@ -108,7 +108,7 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
                 return false;
             };
             let kind = field.kind;
-            let chosen = super::digit(event, tx, Digits::Bare)
+            let chosen = super::digit(event, tx, Digits::Alt)
                 .and_then(|digit| field.options.get(digit - 1))
                 .map(|option| option.value.to_owned());
             if let Some(value) = chosen {

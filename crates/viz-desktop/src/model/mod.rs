@@ -73,7 +73,7 @@ pub use self::{
     prefs::Prefs,
     sidebar::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED,
-        SHELF_SNOOZED, SnoozePreset, UndoTriage, apply_optimistic_triage, format_wake_label,
+        SHELF_SNOOZED, SnoozePreset, UndoTriage, format_wake_label,
     },
     sidebar_outline::{
         DraftPreview, ProjectFilterOption, SidebarOutline, nth_visible_thread,

@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
-use viz_client::protocol::{ForkSource, RequestBody};
+use viz_client::protocol::ForkSource;
 
 use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
@@ -90,7 +90,6 @@ enum RowKey {
     WorkGroupEnd(String),
     Answer(String),
     BareWorking,
-    PendingRequests,
     StatusLines,
 }
 
@@ -119,7 +118,6 @@ impl RowKey {
             Self::WorkGroupEnd(turn) => format!("{turn}-workgroup-end"),
             Self::Answer(turn) => format!("{turn}-answer"),
             Self::BareWorking => "working-bare".to_owned(),
-            Self::PendingRequests => "pending-requests".to_owned(),
             Self::StatusLines => "thread-status-lines".to_owned(),
         }
     }
@@ -145,7 +143,6 @@ pub struct TimelineRows {
     fold_rev: u64,
     busy: bool,
     forked_from: Option<ForkSource>,
-    has_pending_requests: bool,
     has_status: bool,
     version: u64,
     index: RowIndex,
@@ -189,7 +186,7 @@ struct RowIndex {
     /// Final turn (may contain live `acp_partial` entries or receive new
     /// committed appends).
     tail_turn: Option<ProjectedTurn>,
-    /// Flat rows for `tail_turn` + bookends (`BareWorking`, `PendingRequests`,
+    /// Flat rows for `tail_turn` + bookends (`BareWorking`,
     /// `StatusLines`).
     tail_rows: Vec<RowSpec>,
 }
@@ -220,7 +217,6 @@ enum RowKind {
     WorkGroupEnd(TurnSlot),
     Answer(TurnSlot),
     BareWorking,
-    PendingRequests,
     StatusLines,
 }
 
@@ -257,13 +253,7 @@ impl RowIndex {
         self.tail_rows.clear();
     }
 
-    fn rebuild_all(
-        &mut self,
-        s: &Desktop,
-        forked_from: Option<ForkSource>,
-        has_pending_requests: bool,
-        has_status: bool,
-    ) {
+    fn rebuild_all(&mut self, s: &Desktop, forked_from: Option<ForkSource>, has_status: bool) {
         self.clear();
         if let Some(source) = forked_from {
             self.prefix_rows.push(RowSpec {
@@ -271,7 +261,7 @@ impl RowIndex {
                 kind: RowKind::ForkedFrom(source),
             });
         }
-        self.reindex_from_tail(s, has_pending_requests, has_status);
+        self.reindex_from_tail(s, has_status);
     }
 
     /// Rebuilds rows from existing pre-projected turns after a fold toggle
@@ -280,7 +270,6 @@ impl RowIndex {
         &mut self,
         s: &Desktop,
         forked_from: Option<ForkSource>,
-        has_pending_requests: bool,
         has_status: bool,
     ) {
         self.prefix_rows.clear();
@@ -305,12 +294,7 @@ impl RowIndex {
         if let Some(tail) = &self.tail_turn {
             push_turn_rows(s, transcript, tail, TurnSlot::Tail, &mut self.tail_rows);
         }
-        push_bookends(
-            &s.model,
-            has_pending_requests,
-            has_status,
-            &mut self.tail_rows,
-        );
+        push_bookends(&s.model, has_status, &mut self.tail_rows);
     }
 
     /// Re-indexes only from [`Self::prefix_item_end`] onward, promoting any
@@ -319,12 +303,7 @@ impl RowIndex {
     ///
     /// Returns the starting item index that was re-indexed so callers only
     /// refresh `tool_diffs` for newly indexed items.
-    fn reindex_from_tail(
-        &mut self,
-        s: &Desktop,
-        has_pending_requests: bool,
-        has_status: bool,
-    ) -> usize {
+    fn reindex_from_tail(&mut self, s: &Desktop, has_status: bool) -> usize {
         let m = &s.model;
         let transcript = m.transcript();
         let history_len = transcript.displayed_history().len();
@@ -366,7 +345,7 @@ impl RowIndex {
             );
             projected
         });
-        push_bookends(m, has_pending_requests, has_status, &mut self.tail_rows);
+        push_bookends(m, has_status, &mut self.tail_rows);
         start_offset
     }
 
@@ -424,18 +403,6 @@ impl RowIndex {
                 work_log::work_group_end_row(&turn.spec.key)
             }),
             RowKind::BareWorking => lane(bare_working(t)),
-            RowKind::PendingRequests => {
-                let approvals: Vec<El> = crate::requests::approval_rows(s, t).collect();
-                lane(
-                    col().key("pending-requests").w_full().pt(S8).child(
-                        col()
-                            .key("approval-rows")
-                            .w_full()
-                            .gap(S8)
-                            .children(approvals),
-                    ),
-                )
-            }
             RowKind::StatusLines => status_line::timeline_status(s, t).map_or_else(
                 || lane(rune::el().key("thread-status-lines").h(0.0).a11y_hidden()),
                 lane,
@@ -444,23 +411,12 @@ impl RowIndex {
     }
 }
 
-fn push_bookends(
-    m: &crate::model::Model,
-    has_pending_requests: bool,
-    has_status: bool,
-    rows: &mut Vec<RowSpec>,
-) {
+fn push_bookends(m: &crate::model::Model, has_status: bool, rows: &mut Vec<RowSpec>) {
     let transcript = m.transcript();
     if transcript.items.is_empty() && transcript.acp_partial.is_empty() && m.busy() {
         rows.push(RowSpec {
             key: RowKey::BareWorking,
             kind: RowKind::BareWorking,
-        });
-    }
-    if has_pending_requests {
-        rows.push(RowSpec {
-            key: RowKey::PendingRequests,
-            kind: RowKind::PendingRequests,
         });
     }
     if has_status {
@@ -704,8 +660,6 @@ pub fn sync_rows(s: &mut Desktop) {
     let m = &s.model;
     let thread = m.transcript();
     let has_status = status_line::has_timeline_status(m);
-    let has_pending_requests = crate::model::requests::pending(m)
-        .any(|request| matches!(request.body, RequestBody::Permission { .. }));
     let forked_from = thread
         .before
         .is_none()
@@ -733,10 +687,7 @@ pub fn sync_rows(s: &mut Desktop) {
         && rows.committed_full_rev == committed_full_rev
         && rows.forked_from == forked_from;
     let same_committed = same_committed_full && rows.committed_append_rev == committed_append_rev;
-    let same_live = rows.live_rev == live_rev
-        && rows.busy == busy
-        && rows.has_pending_requests == has_pending_requests
-        && rows.has_status == has_status;
+    let same_live = rows.live_rev == live_rev && rows.busy == busy && rows.has_status == has_status;
     let same_folds = rows.fold_rev == fold_rev;
 
     if same_committed && same_live && same_folds {
@@ -748,19 +699,19 @@ pub fn sync_rows(s: &mut Desktop) {
 
     if !same_scope {
         tool_diffs.clear();
-        index.rebuild_all(s, forked_from, has_pending_requests, has_status);
+        index.rebuild_all(s, forked_from, has_status);
         tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
     } else if !same_committed_full || s.model.transcript().acp_start < index.prefix_item_end() {
-        index.rebuild_all(s, forked_from, has_pending_requests, has_status);
+        index.rebuild_all(s, forked_from, has_status);
         tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
     } else if same_committed && same_live && !same_folds {
-        index.rebuild_rows_for_folds(s, forked_from, has_pending_requests, has_status);
+        index.rebuild_rows_for_folds(s, forked_from, has_status);
     } else if !same_folds {
-        index.rebuild_rows_for_folds(s, forked_from, has_pending_requests, has_status);
-        let start = index.reindex_from_tail(s, has_pending_requests, has_status);
+        index.rebuild_rows_for_folds(s, forked_from, has_status);
+        let start = index.reindex_from_tail(s, has_status);
         sync_tool_diffs_range(s.model.transcript(), start, &mut tool_diffs);
     } else {
-        let start = index.reindex_from_tail(s, has_pending_requests, has_status);
+        let start = index.reindex_from_tail(s, has_status);
         sync_tool_diffs_range(s.model.transcript(), start, &mut tool_diffs);
     }
 
@@ -772,7 +723,6 @@ pub fn sync_rows(s: &mut Desktop) {
     state.fold_rev = fold_rev;
     state.busy = busy;
     state.forked_from = forked_from;
-    state.has_pending_requests = has_pending_requests;
     state.has_status = has_status;
     state.version = state.version.wrapping_add(1);
     state.index = index;
@@ -793,15 +743,10 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
         key.hash(&mut hasher);
     }
     s.widgets.open_thread_media.len().hash(&mut hasher);
-    for request in crate::model::requests::pending(m) {
-        if matches!(request.body, RequestBody::Permission { .. }) {
-            request.id.hash(&mut hasher);
-        }
-    }
     std::mem::discriminant(&m.connection.status).hash(&mut hasher);
     if let Some(selected) = m.selection.selected() {
         if let Some(summary) = m.summary(selected) {
-            let shelf = crate::model::sidebar::effective_shelf(summary, m.clock_ms());
+            let shelf = summary.shelf;
             std::mem::discriminant(&shelf).hash(&mut hasher);
             summary.lifecycle.snoozed_until.hash(&mut hasher);
             if shelf == viz_client::protocol::Shelf::Snoozed {
@@ -970,12 +915,9 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
     let thread = m.transcript();
     plan_card::mount_menu(s, t, layer);
     let has_status = status_line::has_timeline_status(m);
-    let has_pending_requests = crate::model::requests::pending(m)
-        .any(|request| matches!(request.body, RequestBody::Permission { .. }));
     let is_empty = thread.items.is_empty()
         && thread.before.is_none()
         && !m.busy()
-        && !has_pending_requests
         && !has_status
         && crate::model::requests::pending(m).next().is_none();
 

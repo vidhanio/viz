@@ -5,7 +5,7 @@ use viz_client::protocol::{ThreadId, TriageAction, WorktreeTarget};
 
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
-    model::{Model, NewThread, PaneSwitch, Status, apply_optimistic_triage},
+    model::{Model, NewThread, PaneSwitch, Status},
 };
 
 /// Messages governing the active thread, draft, checkout target, and
@@ -293,7 +293,6 @@ pub(super) fn open_thread(model: &mut Model, thread: ThreadId, effects: &mut Vec
             model,
             thread,
             ThreadChange::Triage(TriageAction::MarkRead),
-            model.disclosure.tool_clock,
             effects,
         );
     }
@@ -458,21 +457,18 @@ pub(super) fn open_in_environment(
     }));
 }
 
-/// Applies a thread metadata/triage change optimistically to the cache,
-/// exposing the local edit until a server update or matching reply and emitting
-/// the corresponding server RPC.
+/// Submits a thread mutation. Metadata edits can be displayed before the reply.
 pub(super) fn apply_thread_change(
     model: &mut Model,
     thread: ThreadId,
     change: ThreadChange,
-    now_ms: i64,
     effects: &mut Vec<Effect>,
 ) {
-    let op_id = model.summary(thread).cloned().map(|mut summary| {
+    let op_id = model.summary(thread).cloned().and_then(|mut summary| {
         match &change {
             ThreadChange::Title(title) => summary.title.clone_from(title),
-            ThreadChange::Triage(action) => apply_optimistic_triage(&mut summary, action, now_ms),
             ThreadChange::Project(project) => summary.project.clone_from(project),
+            ThreadChange::Triage(_) => return None,
         }
         let ticket = model.ticket();
         model
@@ -480,7 +476,7 @@ pub(super) fn apply_thread_change(
             .edits
             .threads
             .insert(thread, viz_client::core::PendingEdit::new(ticket, summary));
-        ticket
+        Some(ticket)
     });
     effects.push(Effect::Server(ServerEffect::Update {
         op_id,

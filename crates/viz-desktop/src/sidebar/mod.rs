@@ -67,7 +67,7 @@ pub fn overlays(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         && let Some(thread) = s.model.summary(id)
     {
         let now = s.model.clock_ms();
-        let shelf = crate::model::sidebar::effective_shelf(thread, now);
+        let shelf = thread.shelf;
         menu::thread_context_menu(s, thread, context.target, shelf, now, t, layer);
     }
     actions::dialog(s, t, layer);

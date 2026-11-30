@@ -202,6 +202,7 @@
               pkgs.cargo-deny
               pkgs.pkg-config
               pkgs.nil
+              pkgs.python3
               config.treefmt.build.wrapper
             ]
             ++ linkedLibs;

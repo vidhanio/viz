@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Renders the bottom-docked composer stack (dashed queued deck, tucked
-/// Question drawer, and composer card, with the completion popup in `layer`)
+/// request dock, and composer card, with the completion popup in `layer`)
 /// when an active thread is selected.
 pub fn composer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
@@ -32,7 +32,7 @@ pub fn composer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     if let Some(queued) = queued::stack(s, t) {
         column = column.child(queued);
     }
-    if let Some(drawer) = crate::requests::question_drawer(s, t) {
+    if let Some(drawer) = crate::requests::dock(s, t) {
         column = column.child(drawer);
     }
     menus::popup(s, t, layer);

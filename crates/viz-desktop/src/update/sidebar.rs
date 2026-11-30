@@ -294,7 +294,6 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
                     ThreadChange::Triage(TriageAction::Restore {
                         lifecycle: undo.prior,
                     }),
-                    model.disclosure.tool_clock,
                     &mut effects,
                 );
             }
@@ -352,7 +351,6 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
                 model,
                 thread,
                 ThreadChange::Project(project),
-                model.disclosure.tool_clock,
                 &mut effects,
             );
         }

@@ -27,7 +27,7 @@ pub fn has_timeline_status(m: &crate::model::Model) -> bool {
     }
     if m.summary(selected).is_some_and(|summary| {
         matches!(
-            crate::model::sidebar::effective_shelf(summary, m.clock_ms()),
+            summary.shelf,
             Shelf::Snoozed | Shelf::Settled | Shelf::Archived
         )
     }) {
@@ -253,7 +253,7 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
     let thread = summary.id;
     let disabled = !m.connected();
 
-    match crate::model::sidebar::effective_shelf(summary, now) {
+    match summary.shelf {
         Shelf::Snoozed => {
             let label = summary
                 .lifecycle

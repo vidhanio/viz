@@ -95,7 +95,7 @@ pub(super) fn apply_triage(
     let next_after_settle = settling_selected
         .then(|| next_active_after_settle(model, thread, now))
         .flatten();
-    apply_thread_change(model, thread, ThreadChange::Triage(action), now, effects);
+    apply_thread_change(model, thread, ThreadChange::Triage(action), effects);
     if settling_selected {
         if let Some(next) = next_after_settle {
             super::selection::select_thread(model, next, effects);
@@ -141,7 +141,7 @@ pub(super) fn start_inline_rename(model: &mut Model, thread: ThreadId, effects: 
     let Some(summary) = model.summary(thread).cloned() else {
         return;
     };
-    let shelf = crate::model::sidebar::effective_shelf(&summary, model.clock_ms());
+    let shelf = summary.shelf;
     if shelf == viz_client::protocol::Shelf::Archived {
         return;
     }
@@ -206,13 +206,7 @@ pub(super) fn commit_inline_rename(model: &mut Model, effects: &mut Vec<Effect>)
             .summary(rename.thread)
             .is_some_and(|summary| summary.title != trimmed)
     {
-        apply_thread_change(
-            model,
-            rename.thread,
-            ThreadChange::Title(trimmed),
-            model.disclosure.tool_clock,
-            effects,
-        );
+        apply_thread_change(model, rename.thread, ThreadChange::Title(trimmed), effects);
     }
 }
 

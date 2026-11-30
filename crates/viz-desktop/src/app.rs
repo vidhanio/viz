@@ -245,11 +245,7 @@ impl Desktop {
         let before_selected = self.model.selection.selected();
         let before_has_draft = self.model.selection.new_thread().is_some();
         let before_filter = self.model.sidebar.project_filter.clone();
-        let skip_sidebar = is_hot_non_sidebar_msg(
-            &msg,
-            self.widgets.sidebar_outline.next_snooze_wake,
-            before_has_draft,
-        );
+        let skip_sidebar = is_hot_non_sidebar_msg(&msg, before_has_draft);
         let effects = self.reduce(msg);
         self.apply_effects(effects, tx.as_deref_mut());
         if !self.model.panels.details_open || self.model.selection.selected() != before_selected {
@@ -490,18 +486,15 @@ impl Desktop {
 
 /// Skips rebuilding [`ShellWidgets::sidebar_outline`] only for high-frequency
 /// events that cannot mutate sidebar state (live token deltas, pointer hover,
-/// timeline scroll, completion polling, and sub-wake clock ticks). Every other
+/// timeline scroll, completion polling, and clock ticks). Every other
 /// transition derives the sidebar outline unconditionally, with a post-reduce
 /// guard in [`Desktop::dispatch_inner`] catching selection, draft, or filter
 /// changes even if a hot path ever mutates them.
-fn is_hot_non_sidebar_msg(msg: &Msg, next_snooze_wake: Option<i64>, has_draft: bool) -> bool {
+fn is_hot_non_sidebar_msg(msg: &Msg, has_draft: bool) -> bool {
     use crate::update::{ComposerMsg, ServerMsg, SidebarMsg, TimelineMsg};
     match msg {
-        Msg::Timeline(TimelineMsg::TickToolClock(now)) => {
-            next_snooze_wake.is_none_or(|wake| *now < wake)
-        }
         Msg::Composer(ComposerMsg::DraftChanged) => !has_draft,
-        Msg::Timeline(TimelineMsg::SetFarFromBottom(_))
+        Msg::Timeline(TimelineMsg::SetFarFromBottom(_) | TimelineMsg::TickToolClock(_))
         | Msg::Sidebar(SidebarMsg::HoverRow(_) | SidebarMsg::HoverCard(_))
         | Msg::Composer(
             ComposerMsg::SetDragOver(_)

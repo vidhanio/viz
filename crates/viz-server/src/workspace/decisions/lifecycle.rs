@@ -246,12 +246,15 @@ pub(crate) const fn shelf(lifecycle: &Lifecycle, activity: &Activity, now: i64) 
     if matches!(lifecycle.standing, Standing::Settled { .. }) {
         return Shelf::Settled;
     }
+    if activity.awaiting.is_some() {
+        return Shelf::Working;
+    }
     if let Some(until) = lifecycle.snoozed_until
         && until > now
     {
         return Shelf::Snoozed;
     }
-    if activity.working || activity.waiting_on > 0 || activity.awaiting.is_some() {
+    if activity.working || activity.waiting_on > 0 {
         return Shelf::Working;
     }
     Shelf::Active

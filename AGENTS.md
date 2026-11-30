@@ -1,46 +1,23 @@
 # AGENTS.md
 
-viz is a single-user workspace for running ACP harnesses on code across environments: run agents, review their work across Git checkouts, follow delegation, and find things. Each environment stores its state in SQLite and can delegate tasks to peers over SSH. Harnesses run every model over ACP; viz owns no model loop.
+viz is a single-user workspace for running ACP harnesses, reviewing work across Git checkouts, and delegating across environments. Each environment owns its SQLite state and connects to peers over SSH. Harnesses own model execution.
 
-Development is active and single-user. Change configs, wire types, and clients directly, without compatibility shims. Improve an existing surface rather than adding one. Delete what becomes redundant in the same change. Pick a good default rather than adding a setting.
+## Architecture
 
-## Gate
+- **Server** owns durable workspace state and business rules, including threads, runs, tasks, projects, saved drafts, attachments, lifecycle, and canonical history. It validates commands, commits changes, and publishes authoritative results and updates.
+- **Client library** owns server communication through one implementation for local and SSH connections, control and content channels, requests, reconnect, subscriptions, and recovery. It defines the pure read model for subscribers. A client keeps one disposable replica and rebuilds it from the server.
+- **CLI and desktop** translate user intent into client library calls and present the results. They own transient interaction state such as selection, focus, edits in progress, and display preferences. Server policy and connection mechanics belong in their respective layers.
+- **Protocol** defines shared wire types. Update the server, client, consumers, and generated schema together when changing the contract.
 
-Enter the dev shell (`direnv allow` or `nix develop`), then:
+## Development
 
-```sh
-treefmt --fail-on-change
-cargo clippy --workspace --all-targets -- -D warnings
-```
+- Prefer direct, conventional Rust with clear ownership and narrow APIs. Use established crates for hard problems and workspace dependencies for shared versions. Improve existing surfaces, remove redundant code, and choose good defaults.
+- Fix queries, I/O, and render work at the source. Cache across expensive network, process, or decode boundaries only when bounded and explicitly invalidated.
+- Change the implementation directly during active single-user development. Use doc comments to explain concrete invariants and failure modes.
+- Keep signed, linear Conventional Commits. Record the reasons and alternatives for substantive decisions in the commit body. Keep local configuration and secrets out of Git.
 
-Crates with their own run and verify steps have their own `AGENTS.md` (see below).
+## Verification
 
-## Rules
+Use the dev shell and run `treefmt --fail-on-change` and `cargo clippy --workspace --all-targets -- -D warnings`. Add focused tests or deterministic ACP fixtures when they make an invariant easy to verify. Favor a documented, single-command workflow that runs real viz binaries against isolated temporary state and checks observable results. Use real harnesses for provider-specific behavior.
 
-- **No tests.** No unit or integration tests, `cargo test`, fixtures, or faux-model harnesses. Verify invariants from code, and exercise real binaries against a temporary state directory without touching a running server's state.
-- **Caching is cope.** Fix the data structure, query, I/O path, or render work instead of adding caches, TTL maps, or memoization. Cache only across real network, process, or GPU-decode boundaries, with explicit bounds and invalidation.
-- **Use conventional libraries for hard problems.** Parsing, process supervision, file watching, atomic I/O, and similar work go through well-known crates, not hand-rolled code. Delete the hand-rolled version when adopting one.
-- **Doc comments only.** Use `///` and `//!`, never `//`. Rationale lives in doc comments and `*.example.toml`. There is no `docs/`, no ADRs, and no session logs.
-- **Document incidents, not directives.** When code guards against a non-obvious failure, say what fails (trigger, consequence) and why this shape prevents it, so a later reader can judge whether the guard still matters. Don't write "always" or "never" orders. A guard whose reason can't be stated is a candidate for deletion.
-- **Workspace dependencies.** Declare them under `[workspace.dependencies]` in the root `Cargo.toml` and inherit with `.workspace = true`.
-- **Commits.**
-  - Commit each coherent change once it passes the gate. Keep API and config changes together with their callers and generated artifacts.
-  - Use lowercase Conventional Commit subjects and signed commits.
-  - Keep history linear: rebase and fast-forward.
-  - Never commit local config or print secrets.
-- **Commit bodies are case briefs.** The log is the decision record. Write non-trivial bodies so `git log` traces a decision's lineage:
-  - **Facts:** what was observed (bug, incident, measurement, or request), with concrete triggers.
-  - **Issue:** the question the change answers.
-  - **Holding:** what was decided and changed.
-  - **Reasoning:** why, naming each rejected alternative.
-  - **Precedent:** the prior commits this builds on, refines, or overturns, by short hash.
-
-  Trivial commits (formatting, typos, regenerated artifacts) need only a subject.
-
-## Where to look
-
-- Crate boundaries and architecture: root `Cargo.toml`, and each crate's `//!` docs in `src/lib.rs` or `src/main.rs`.
-- Server work (storage, migrations, wire schema, local runs): `crates/viz-server/AGENTS.md`.
-- Desktop work (UI rules, scenes, Rune): `crates/viz-desktop/AGENTS.md`.
-- Configuration keys and `Secret` syntax: `config.example.toml` and `crates/viz-config`. Config is one TOML file with a table per program (`[server]`, `[client]`, `[desktop]`). Project settings live in-app.
-- Packaging and Home Manager: `flake.nix` and `nix/home-module.nix` (`nix build .#server .#desktop`).
+See [server guidance](crates/viz-server/AGENTS.md) for migrations and protocol generation, [desktop guidance](crates/viz-desktop/AGENTS.md) for scene verification, and [config.example.toml](config.example.toml) for configuration.

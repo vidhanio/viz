@@ -1,12 +1,8 @@
-//! Pure unified triage sidebar state types, snooze presets, and optimistic
-//! lifecycle transitions.
+//! Sidebar state and snooze presets.
 
 use std::collections::HashSet;
 
-use viz_client::protocol::{
-    Attention, Lifecycle, SettledBy, Shelf, Standing, ThreadId, ThreadStatus, ThreadSummary,
-    TriageAction,
-};
+use viz_client::protocol::{Attention, Lifecycle, ThreadId, ThreadSummary};
 
 use super::time::{DAY_MS, HOUR_MS};
 
@@ -153,94 +149,6 @@ pub const fn awaits_answer(thread: &ThreadSummary) -> bool {
         thread.attention,
         Some(Attention::Approval | Attention::Question)
     )
-}
-
-/// Computes the shelf for `thread` at `now`.
-///
-/// A pending approval or question outranks a snooze: a snoozed thread that
-/// asked for permission sat collapsed on the Snoozed shelf, blocked, until
-/// the snooze ran out.
-#[must_use]
-pub const fn effective_shelf(thread: &ThreadSummary, now: i64) -> Shelf {
-    if thread.lifecycle.archived {
-        return Shelf::Archived;
-    }
-    if matches!(thread.lifecycle.standing, Standing::Settled { .. }) {
-        return Shelf::Settled;
-    }
-    if awaits_answer(thread) {
-        return Shelf::Working;
-    }
-    if let Some(until) = thread.lifecycle.snoozed_until
-        && (now == 0 || until > now)
-    {
-        return Shelf::Snoozed;
-    }
-    let working = matches!(thread.status, ThreadStatus::Working) || thread.waiting_on > 0;
-    if working {
-        return Shelf::Working;
-    }
-    Shelf::Active
-}
-
-/// Recomputes `summary.shelf` and `summary.attention` after a lifecycle change.
-pub const fn sync_summary_derived(summary: &mut ThreadSummary, now: i64) {
-    summary.shelf = effective_shelf(summary, now);
-    if !awaits_answer(summary) {
-        summary.attention = if !summary.lifecycle.unread {
-            None
-        } else if matches!(summary.status, ThreadStatus::Failed) {
-            Some(Attention::Failure)
-        } else {
-            Some(Attention::Unread)
-        };
-    }
-}
-
-/// Applies `action` optimistically to `summary` so shelves update immediately.
-pub fn apply_optimistic_triage(summary: &mut ThreadSummary, action: &TriageAction, now: i64) {
-    let lc = &mut summary.lifecycle;
-    match action {
-        TriageAction::Settle => {
-            lc.standing = Standing::Settled {
-                at: now,
-                by: SettledBy::User,
-            };
-            lc.snoozed_until = None;
-            lc.unread = false;
-        }
-        TriageAction::Reopen => {
-            if matches!(lc.standing, Standing::Settled { .. }) {
-                lc.standing = Standing::Kept;
-            }
-        }
-        TriageAction::Snooze { until } => {
-            if matches!(lc.standing, Standing::Settled { .. }) {
-                lc.standing = Standing::Kept;
-            }
-            lc.snoozed_until = Some(*until);
-        }
-        TriageAction::Wake => {
-            if lc.snoozed_until.is_some() {
-                lc.snoozed_until = None;
-                lc.standing = Standing::Kept;
-            }
-        }
-        TriageAction::Archive => {
-            lc.archived = true;
-        }
-        TriageAction::Unarchive => {
-            if lc.archived && lc.standing == Standing::Open {
-                lc.standing = Standing::Kept;
-            }
-            lc.archived = false;
-        }
-        TriageAction::MarkUnread => lc.unread = true,
-        TriageAction::MarkRead => lc.unread = false,
-        TriageAction::AutoSettle { mode } => lc.auto_settle = *mode,
-        TriageAction::Restore { lifecycle } => *lc = lifecycle.clone(),
-    }
-    sync_summary_derived(summary, now);
 }
 
 /// Formats a compact wake time label (`in 45m`, `in 2h`, `Tomorrow`, `in 3d`)

@@ -1,10 +1,28 @@
-//! Inline approval controls and the composer's elicitation drawer.
+//! Pending permissions and questions alongside the composer.
 
 mod approval;
 mod question;
 
-pub use approval::approval_rows;
-pub use question::{drawer as question_drawer, on_draft_key, sync};
+pub use question::{on_draft_key, sync};
+
+/// Shows pending requests alongside the composer, independent of scrollback.
+pub fn dock(app: &crate::app::Desktop, theme: &crate::theme::Theme) -> Option<rune::El> {
+    let question = question::drawer(app, theme);
+    let mut approvals = approval::approval_rows(app, theme).peekable();
+    if question.is_none() && approvals.peek().is_none() {
+        return None;
+    }
+    Some(
+        rune::col()
+            .key("request-dock")
+            .w_full()
+            .gap(crate::theme::S8)
+            .max_h(260.0)
+            .scroll(rune::ScrollSpec::default())
+            .children(question)
+            .children(approvals),
+    )
+}
 use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent, Tx};
 
 use crate::app::Desktop;
@@ -13,10 +31,9 @@ use crate::app::Desktop;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Digits {
     /// A bare `1`–`9`, or `Alt` with it. Used where a digit cannot be draft
-    /// text (focus inside a request card) and for question choices from the
-    /// empty composer, which select a field rather than grant access.
+    /// text, such as when focus is inside a request card.
     Bare,
-    /// `Alt`+`1`–`9` only. Used for permission approvals from the composer:
+    /// `Alt`+`1`–`9` only. Used for shortcuts from the composer:
     /// a bare digit typed into the empty draft (the first character of a
     /// message such as "2 more things") answered an irreversible approval.
     Alt,
