@@ -1,56 +1,119 @@
 //! Exercise the real server and client across the ACP process boundary.
 
-use std::{env, fs, path::Path, process::Stdio, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::{process::Command, time};
-use viz_client::{Endpoint, Reconnect, core::Change, driver::Driver};
-use viz_protocol::{
-    AccessKind, AnswerRequest, Attention, ClientInfo, ClientKind, IdempotencyKey, LaunchThread,
-    ListThreads, Prompt, ReadThreadState, RequestAnswer, RunState, SendInput, SetThreadAccess,
-    Shelf, ThreadId, TriageAction, TriageThread, WaitThread,
+use tokio::{
+    process::{Child, Command},
+    time,
 };
+use viz_client::{ContentClient, Endpoint, Reconnect, core::Change, driver::Driver};
+use viz_protocol::{
+    AccessKind, AnswerRequest, Attention, ClientInfo, ClientKind, DeleteThread, IdempotencyKey,
+    LaunchThread, ListThreads, Prompt, ReadThreadState, RequestAnswer, RunState, SendInput,
+    SetThreadAccess, Shelf, ThreadId, TriageAction, TriageThread, WaitThread,
+};
+
+/// An isolated viz daemon whose state survives restarts within one test.
+struct Daemon {
+    root: tempfile::TempDir,
+    config: PathBuf,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let socket = root.path().join("viz.sock");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+        let config = root.path().join("config.toml");
+        fs::write(
+            &config,
+            format!(
+                "[server]\nenvironment = \"smoke\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n\
+                 [server.harnesses.echo]\ncommand = \"python3\"\nargs = [ {} ]\n",
+                toml_string(&socket)?,
+                toml_string(&root.path().join("state"))?,
+                toml_string(root.path())?,
+                toml_string(&fixture)?,
+            ),
+        )?;
+        Ok(Self {
+            root,
+            config,
+            socket,
+        })
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        Endpoint::Unix {
+            path: self.socket.clone(),
+        }
+    }
+
+    fn spawn(&self) -> Result<Child> {
+        Command::new(env!("CARGO_BIN_EXE_viz-server"))
+            .arg("--config")
+            .arg(&self.config)
+            .env_clear()
+            .env(
+                "PATH",
+                env::var_os("PATH").context("Python 3 must be on PATH")?,
+            )
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path())
+            .env("XDG_STATE_HOME", self.root.path())
+            .env("XDG_RUNTIME_DIR", self.root.path())
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("starting isolated viz server")
+    }
+}
+
+fn client_info() -> ClientInfo {
+    ClientInfo {
+        kind: ClientKind::App,
+        name: "acp-smoke".into(),
+    }
+}
+
+/// Retries until the daemon accepts both channels, failing if it exits first.
+async fn connect(server: &mut Child, reconnect: &mut Reconnect) -> Result<(Driver, ContentClient)> {
+    loop {
+        if let Ok(connection) = reconnect.connect().await {
+            return Ok(connection);
+        }
+        if let Some(status) = server.try_wait()? {
+            bail!("viz server exited before accepting connections: {status}");
+        }
+        time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn stop(server: &mut Child) -> Result<()> {
+    if server.try_wait()?.is_none() {
+        server
+            .kill()
+            .await
+            .context("stopping isolated viz server")?;
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn prompt_replay_and_approval() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let socket = root.path().join("viz.sock");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
-    let config = root.path().join("config.toml");
-    fs::write(
-        &config,
-        format!(
-            "[server]\nenvironment = \"smoke\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n\
-             [server.harnesses.echo]\ncommand = \"python3\"\nargs = [ {} ]\n",
-            toml_string(&socket)?,
-            toml_string(&root.path().join("state"))?,
-            toml_string(root.path())?,
-            toml_string(&fixture)?,
-        ),
-    )?;
-    let mut server = Command::new(env!("CARGO_BIN_EXE_viz-server"))
-        .arg("--config")
-        .arg(config)
-        .env_clear()
-        .env(
-            "PATH",
-            env::var_os("PATH").context("Python 3 must be on PATH")?,
-        )
-        .env("HOME", root.path())
-        .env("XDG_CONFIG_HOME", root.path())
-        .env("XDG_STATE_HOME", root.path())
-        .env("XDG_RUNTIME_DIR", root.path())
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("starting isolated viz server")?;
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let endpoint = Endpoint::Unix { path: socket };
-        let info = ClientInfo {
-            kind: ClientKind::App,
-            name: "acp-smoke".into(),
-        };
+        let endpoint = daemon.endpoint();
+        let info = client_info();
         let mut client = loop {
             if let Ok(client) = Driver::connect(&endpoint, info.clone(), None).await {
                 break client;
@@ -89,13 +152,153 @@ async fn prompt_replay_and_approval() -> Result<()> {
         approval_surfaces_on_snoozed_thread(&client, launched.thread).await
     })
     .await;
-    if server.try_wait()?.is_none() {
-        server
-            .kill()
-            .await
-            .context("stopping isolated viz server")?;
-    }
+    stop(&mut server).await?;
     result.context("ACP smoke test timed out")?
+}
+
+/// A terminating daemon closes both channels, and a restart over the same
+/// state restores the selected thread or falls back when it was deleted.
+#[tokio::test]
+async fn daemon_restart_restores_selection() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint(), client_info());
+        let (mut client, content) = connect(&mut server, &mut reconnect).await?;
+        let selected = client.request(&LaunchThread::default()).await?.thread;
+        let deleted = client.request(&LaunchThread::default()).await?.thread;
+        ensure!(
+            complete(&client, selected, "durable").await? == "echo: durable",
+            "echo ACP run did not answer before the restart"
+        );
+        client
+            .request(&DeleteThread {
+                thread: deleted,
+                remove_worktree: false,
+            })
+            .await?;
+        let watches = client.restore_watches(Some(selected)).await?;
+        ensure!(
+            matches!(watches.thread, Some((id, _)) if id == selected),
+            "the selected thread was not watched before the restart"
+        );
+        let environment = reconnect
+            .environment()
+            .context("connecting did not record the environment")?
+            .to_owned();
+
+        terminate(&mut server, &mut client, &content).await?;
+        drop(client);
+
+        server = daemon.spawn()?;
+        let (mut client, content) = connect(&mut server, &mut reconnect).await?;
+        ensure!(
+            reconnect.environment() == Some(environment.as_str()),
+            "reconnect changed the environment across the restart"
+        );
+        restore_after_restart(&mut client, selected, deleted).await?;
+        ensure!(
+            !content.is_closed(),
+            "the restored content channel closed unexpectedly"
+        );
+        // The fixture cannot reload sessions, so the server must prime a new
+        // one with the transcript it persisted before the restart.
+        let answer = complete(&client, selected, "again").await?;
+        ensure!(
+            answer.contains("User: durable") && answer.ends_with("again"),
+            "the restarted harness did not receive the persisted transcript: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("daemon restart test timed out")?
+}
+
+/// Sends SIGTERM and waits for both channels to observe the shutdown.
+async fn terminate(server: &mut Child, client: &mut Driver, content: &ContentClient) -> Result<()> {
+    let pid = server.id().context("viz server has no pid")?;
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await
+        .context("signalling the viz server")?;
+    ensure!(status.success(), "kill -TERM failed: {status}");
+    // Updates published before shutdown may still be queued; the outer
+    // timeout fails the test if the control channel never closes.
+    while client.recv().await.is_some() {}
+    content.closed().await;
+    ensure!(content.is_closed(), "the content channel stayed open");
+    let exit = server.wait().await?;
+    ensure!(
+        exit.success(),
+        "viz server did not shut down cleanly: {exit}"
+    );
+    ensure!(
+        client.request(&ListThreads::default()).await.is_err(),
+        "requests succeeded on a closed control channel"
+    );
+    Ok(())
+}
+
+async fn restore_after_restart(
+    client: &mut Driver,
+    selected: ThreadId,
+    deleted: ThreadId,
+) -> Result<()> {
+    let watches = client.restore_watches(Some(selected)).await?;
+    let threads = &watches.workspace.state.threads;
+    ensure!(
+        threads.iter().any(|summary| summary.id == selected)
+            && !threads.iter().any(|summary| summary.id == deleted),
+        "the restarted workspace did not keep the same threads"
+    );
+    let Some((id, snapshot)) = watches.thread else {
+        bail!("the restart did not restore the selected thread");
+    };
+    ensure!(
+        id == selected && !snapshot.page.entries.is_empty(),
+        "the restored thread lost its history"
+    );
+
+    let watches = client.restore_watches(Some(deleted)).await?;
+    ensure!(
+        watches.thread.is_none()
+            && watches
+                .workspace
+                .state
+                .threads
+                .iter()
+                .any(|summary| summary.id == selected),
+        "a missing selection must restore only the workspace"
+    );
+    Ok(())
+}
+
+/// Runs one prompt to completion and returns the harness's answer.
+async fn complete(client: &Driver, thread: ThreadId, prompt: &str) -> Result<String> {
+    let sent = client
+        .request(&SendInput {
+            thread,
+            prompt: Prompt::new(prompt),
+            request_id: None,
+            mode: None,
+        })
+        .await?;
+    let outcome = client
+        .request(&WaitThread {
+            thread,
+            run: Some(sent.run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    match outcome.run.map(|run| run.state) {
+        Some(RunState::Completed {
+            answer: Some(answer),
+        }) => Ok(answer),
+        other => bail!("echo ACP run did not complete with an answer: {other:?}"),
+    }
 }
 
 async fn replay_prompt(
