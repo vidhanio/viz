@@ -7,13 +7,13 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use rune::AppHandle;
 use tokio::{sync::mpsc, task::JoinSet};
 use viz_client::{
-    Client, Connection, ContentClient, Endpoint, Error,
-    core::{Change, Core, Event},
-    driver,
+    Client, ContentClient, Endpoint, Error,
+    core::Change,
+    driver::Driver,
     protocol::{
         CancelTask, ClientInfo, ClientKind, ConfigureThread, DeleteDraft, DeleteThread, Draft,
-        DraftId, ListEnvironments, ListHarnesses, ListTasks, MoveThread, Notification, SaveDraft,
-        StopThread, ThreadChange, ThreadId,
+        DraftId, ListEnvironments, ListHarnesses, ListTasks, MoveThread, SaveDraft, StopThread,
+        ThreadChange, ThreadId,
     },
 };
 
@@ -27,13 +27,6 @@ use crate::{
 /// Delay between reconnect attempts while disconnected.
 const RETRY: Duration = Duration::from_secs(3);
 const MAX_RETRY: Duration = Duration::from_secs(60);
-/// How often [`Session::drive`] checks the content WebSocket.
-///
-/// The content plane is a second socket: when it alone dropped, the control
-/// socket kept the session alive while every hydration, file, and attachment
-/// read failed against the dead handle until something else reconnected.
-/// [`ContentClient`] exposes only `is_closed`, so the loop samples it.
-const CONTENT_CHECK: Duration = Duration::from_secs(2);
 use viz_client::protocol::rpc::ErrorCode;
 
 /// Starts the background Tokio thread owning the server WebSocket session.
@@ -126,41 +119,33 @@ async fn run(
             kind: ClientKind::App,
             name: "desktop".into(),
         };
-        let lost = match Client::connect(&endpoint, info.clone(), environment.clone()).await {
-            Ok(connection) => {
-                environment = Some(connection.hello.environment.clone());
-                match ContentClient::connect(&endpoint, info, environment.clone()).await {
-                    Ok(content) => {
-                        next_session = next_session.wrapping_add(1).max(1);
-                        let session_id = SessionId(next_session);
-                        match session(
-                            ui,
-                            session_id,
-                            connection,
-                            content,
-                            &mut commands,
-                            &mut selected,
-                            &mut first,
-                        )
-                        .await
-                        {
-                            Ended::Quit => return,
-                            Ended::Environment { target, thread } => {
-                                backoff = RETRY;
-                                selected = thread;
-                                environment = Some(target);
-                                continue;
-                            }
-                            Ended::SetupFailed(error) => error,
-                            Ended::Lost(error) => {
-                                backoff = RETRY;
-                                toast(ui, "Lost the connection to the server", error.to_string());
-                                error
-                            }
-                        }
+        let lost = match Driver::connect_with_content(&endpoint, info, environment.clone()).await {
+            Ok((driver, content)) => {
+                environment = Some(driver.hello().environment.clone());
+                next_session = next_session.wrapping_add(1).max(1);
+                let session_id = SessionId(next_session);
+                match session(
+                    ui,
+                    session_id,
+                    driver,
+                    content,
+                    &mut commands,
+                    &mut selected,
+                    &mut first,
+                )
+                .await
+                {
+                    Ended::Quit => return,
+                    Ended::Environment { target, thread } => {
+                        backoff = RETRY;
+                        selected = thread;
+                        environment = Some(target);
+                        continue;
                     }
-                    Err(error) => {
-                        connection.client.close();
+                    Ended::SetupFailed(error) => error,
+                    Ended::Lost(error) => {
+                        backoff = RETRY;
+                        toast(ui, "Lost the connection to the server", error.to_string());
                         error
                     }
                 }
@@ -205,24 +190,21 @@ enum Ended {
 async fn session(
     ui: &AppHandle<Desktop>,
     id: SessionId,
-    connection: Connection,
+    driver: Driver,
     content: ContentClient,
     commands: &mut mpsc::UnboundedReceiver<ServerEffect>,
     selected: &mut Option<ThreadId>,
     first: &mut Option<std::sync::mpsc::Sender<()>>,
 ) -> Ended {
-    let Connection {
-        client,
-        notifications,
-        hello,
-    } = connection;
+    let hello = driver.hello().clone();
+    let client = driver.requests();
     let mut session = Session {
         id,
         ui,
         client,
         content,
         environment: Arc::from(hello.environment.as_str()),
-        core: Core::default(),
+        driver,
         watched: None,
         watch_generation: Ticket::default(),
         git_watched: None,
@@ -233,7 +215,7 @@ async fn session(
         return Ended::SetupFailed(error);
     }
     signal(first);
-    let ended = session.drive(notifications, commands, selected).await;
+    let ended = session.drive(commands, selected).await;
     session.close();
     ended
 }
@@ -322,7 +304,7 @@ pub(super) struct Session<'a> {
     pub(super) client: Client,
     pub(super) content: ContentClient,
     pub(super) environment: Arc<str>,
-    pub(super) core: Core,
+    pub(super) driver: Driver,
     pub(super) watched: Option<ThreadId>,
     pub(super) watch_generation: Ticket,
     pub(super) git_watched: Option<(ThreadId, Ticket)>,
@@ -338,7 +320,6 @@ impl Session<'_> {
     #[expect(clippy::too_many_lines, reason = "single connection event loop")]
     async fn drive(
         &mut self,
-        mut notifications: mpsc::Receiver<Notification>,
         commands: &mut mpsc::UnboundedReceiver<ServerEffect>,
         selected: &mut Option<ThreadId>,
     ) -> Ended {
@@ -350,8 +331,6 @@ impl Session<'_> {
         )> = std::collections::VecDeque::new();
         let mut configuring = false;
         let mut drafts = DraftOutbox::default();
-        let mut content_check = tokio::time::interval(CONTENT_CHECK);
-        content_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if !configuring && let Some((ticket, thread, option, value)) = configs.pop_front() {
                 configuring = true;
@@ -371,16 +350,21 @@ impl Session<'_> {
                 () = drafts.due(), if drafts.is_pending() => {
                     drafts.flush(self).await
                 }
-                notification = notifications.recv() => match notification {
-                    Some(notification) => self.on_notification(notification).await,
+                incoming = self.driver.recv() => match incoming {
+                    Some(incoming) => match self.driver.accept(incoming).await {
+                    Ok(Some(change)) => {
+                        self.on_change(change);
+                        Ok(())
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => {
+                        tracing::warn!(%error, "control stream closed");
+                        Err(Error::Closed)
+                    }
+                    },
                     None => Err(Error::Closed),
                 },
-                _ = content_check.tick() => if self.content.is_closed() {
-                    tracing::warn!("content connection closed; reconnecting session");
-                    Err(Error::Closed)
-                } else {
-                    Ok(())
-                },
+                () = self.content.closed() => Err(Error::Closed),
                 done = self.jobs.join_next(), if !self.jobs.is_empty() => match done {
                     Some(Ok(
                         BackgroundReply::Msg(msg) | BackgroundReply::OptionalMsg(Some(msg)),
@@ -499,11 +483,10 @@ impl Session<'_> {
         hello: viz_client::protocol::Hello,
         selected: &mut Option<ThreadId>,
     ) -> viz_client::Result<()> {
-        self.core.apply(Event::Connected(hello.clone()));
         let list_harnesses = ListHarnesses {};
         let list_envs = ListEnvironments {};
         let (workspace, harnesses, environments) = tokio::try_join!(
-            Self::execute(&self.client, &mut self.core, Event::WatchWorkspace),
+            self.driver.watch_workspace(),
             self.client.request(&list_harnesses),
             self.client.request(&list_envs),
         )?;
@@ -511,7 +494,7 @@ impl Session<'_> {
             return Err(Error::Closed);
         };
         let initial_thread = if let Some(thread) = *selected {
-            match Self::execute(&self.client, &mut self.core, Event::WatchThread(thread)).await {
+            match self.driver.watch_thread(thread).await {
                 Ok(change) => {
                     self.watched = Some(thread);
                     change
@@ -807,7 +790,7 @@ impl Session<'_> {
 
     async fn select(&mut self, thread: ThreadId, generation: Ticket) -> viz_client::Result<()> {
         let previous = self.watched;
-        match Self::execute(&self.client, &mut self.core, Event::WatchThread(thread)).await {
+        match self.driver.watch_thread(thread).await {
             Ok(Some(change)) => {
                 self.watched = Some(thread);
                 self.watch_generation = generation;
@@ -824,65 +807,6 @@ impl Session<'_> {
                 if matches!(error, Error::Closed) {
                     return Err(error);
                 }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn execute(
-        client: &Client,
-        core: &mut Core,
-        event: Event,
-    ) -> viz_client::Result<Option<Change>> {
-        let transition = core.apply(event);
-        let Some(command) = transition.command else {
-            return Ok(transition.change);
-        };
-        let failed = match &command {
-            viz_client::core::Command::WatchThread(request) => {
-                Some(Event::WatchThreadFailed(request.stream))
-            }
-            viz_client::core::Command::WatchGit(request) => {
-                Some(Event::WatchGitFailed(request.stream))
-            }
-            _ => None,
-        };
-        match driver::execute(client, command).await {
-            Ok(Some(reply)) => {
-                let next = core.apply(reply);
-                if let Some(followup) = next.command
-                    && let Err(error) = driver::execute(client, followup).await
-                {
-                    if matches!(error, Error::Closed) {
-                        return Err(error);
-                    }
-                    tracing::debug!(%error, "releasing replaced watch subscription");
-                }
-                Ok(next.change)
-            }
-            Ok(None) => Ok(None),
-            Err(error) => {
-                if let Some(failure) = failed {
-                    core.apply(failure);
-                }
-                Err(error)
-            }
-        }
-    }
-
-    async fn on_notification(&mut self, notification: Notification) -> viz_client::Result<()> {
-        match Self::execute(
-            &self.client,
-            &mut self.core,
-            Event::Notification(notification),
-        )
-        .await
-        {
-            Ok(Some(change)) => self.on_change(change),
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, "stream resync failed");
-                return Err(Error::Closed);
             }
         }
         Ok(())
@@ -947,7 +871,6 @@ impl Session<'_> {
                     )));
                 }
             }
-            Change::Query { .. } => {}
         }
     }
 
@@ -956,8 +879,7 @@ impl Session<'_> {
             return self.select(thread, Ticket::default()).await;
         }
         self.watched = None;
-        if let Err(error) = Self::execute(&self.client, &mut self.core, Event::UnwatchThread).await
-        {
+        if let Err(error) = self.driver.unwatch_thread().await {
             if matches!(error, Error::Closed) {
                 return Err(error);
             }

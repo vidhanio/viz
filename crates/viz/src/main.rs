@@ -122,11 +122,7 @@ fn print_path(component: &str, path: &Path) -> anyhow::Result<()> {
 
 async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
     let driver = Driver::connect(endpoint, info(), None).await?;
-    let hello = driver
-        .state()
-        .hello
-        .as_ref()
-        .context("missing server hello")?;
+    let hello = driver.hello();
     writeln!(
         io::stdout().lock(),
         "{endpoint}: viz-server {} (protocol {}), environment {}",

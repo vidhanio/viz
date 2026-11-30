@@ -1,9 +1,9 @@
 //! Tokio execution of transport commands emitted by the pure client core.
 
 use crate::{
-    Client, Connection, Endpoint, Result,
-    core::{Command, Core, Event, Query, QueryResult, State, Transition},
-    protocol::{ClientInfo, ListHarnesses, Method},
+    Client, Connection, ContentClient, Endpoint, Result,
+    core::{Change, Command, Core, Event},
+    protocol::{ClientInfo, Hello, Method, Notification, ThreadId},
 };
 
 /// Executes core commands using a connected transport.
@@ -11,7 +11,7 @@ use crate::{
 /// # Errors
 ///
 /// Returns the underlying request error.
-pub async fn execute(client: &Client, command: Command) -> Result<Option<Event>> {
+async fn execute(client: &Client, command: Command) -> Result<Option<Event>> {
     Ok(match command {
         Command::WatchWorkspace(request) => {
             Some(Event::WorkspaceSnapshot(client.request(&request).await?))
@@ -28,49 +28,11 @@ pub async fn execute(client: &Client, command: Command) -> Result<Option<Event>>
             client.request(&request).await?;
             None
         }
-        Command::Query { ticket, query } => Some(Event::QueryReply {
-            ticket,
-            result: fetch(client, query).await?,
-        }),
-    })
-}
-
-async fn fetch(client: &Client, query: Query) -> Result<QueryResult> {
-    fn check<T>(result: Result<T>) -> Result<Result<T, String>> {
-        match result {
-            Err(crate::Error::Closed) => Err(crate::Error::Closed),
-            Err(error) => Ok(Err(error.to_string())),
-            Ok(value) => Ok(Ok(value)),
-        }
-    }
-
-    Ok(match query {
-        Query::History(request) => {
-            let result = check(client.request(&request).await)?;
-            QueryResult::History(request, result)
-        }
-        Query::Files(request) => QueryResult::Files(check(
-            client.request(&request).await.map(|value| value.files),
-        )?),
-        Query::Threads(request) => QueryResult::Threads(check(
-            client.request(&request).await.map(|value| value.hits),
-        )?),
-        Query::Harnesses => QueryResult::Harnesses(check(
-            client
-                .request(&ListHarnesses {})
-                .await
-                .map(|value| value.harnesses),
-        )?),
-        Query::Options(request) => {
-            let result = check(client.request(&request).await)?;
-            QueryResult::Options(request, result)
-        }
     })
 }
 
 /// A tokio-driven, pull-based client for consumers that own their event loop.
-/// Pulling events keeps state borrowed by the consumer and bounds buffering
-/// to the transport queue.
+/// Owns the handshake and subscription cursors for one live connection.
 #[derive(Debug)]
 pub struct Driver {
     connection: Connection,
@@ -89,14 +51,39 @@ impl Driver {
         environment: Option<String>,
     ) -> Result<Self> {
         let connection = Client::connect(endpoint, info, environment).await?;
-        let mut core = Core::default();
-        core.apply(Event::Connected(connection.hello.clone()));
-        Ok(Self { connection, core })
+        Ok(Self {
+            connection,
+            core: Core::default(),
+        })
     }
 
+    /// Server identity and negotiated protocol for this connection.
     #[must_use]
-    pub const fn state(&self) -> &State {
-        self.core.state()
+    pub const fn hello(&self) -> &Hello {
+        &self.connection.hello
+    }
+
+    /// Shares the request handle with jobs running on the same connection.
+    #[must_use]
+    pub fn requests(&self) -> Client {
+        self.connection.client.clone()
+    }
+
+    /// Opens both channels against the same environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection or handshake error for either channel.
+    pub async fn connect_with_content(
+        endpoint: &Endpoint,
+        info: ClientInfo,
+        environment: Option<String>,
+    ) -> Result<(Self, ContentClient)> {
+        let driver = Self::connect(endpoint, info.clone(), environment).await?;
+        let content =
+            ContentClient::connect(endpoint, info, Some(driver.hello().environment.clone()))
+                .await?;
+        Ok((driver, content))
     }
 
     /// Executes a typed one-off method on the current session.
@@ -108,15 +95,10 @@ impl Driver {
         self.connection.client.request(params).await
     }
 
-    /// Feeds an input through the core and executes any resulting command.
-    ///
-    /// # Errors
-    ///
-    /// Returns any transport or server failure from executing the command.
-    pub async fn apply(&mut self, event: Event) -> Result<Transition> {
+    async fn apply(&mut self, event: Event) -> Result<Option<Change>> {
         let transition = self.core.apply(event);
         let Some(command) = transition.command else {
-            return Ok(transition);
+            return Ok(transition.change);
         };
         let failed = match &command {
             Command::WatchWorkspace(request) => Some(Event::WatchWorkspaceFailed(request.stream)),
@@ -132,12 +114,13 @@ impl Driver {
                 {
                     if matches!(error, crate::Error::Closed) {
                         self.core.apply(Event::Disconnected);
+                        return Err(error);
                     }
-                    return Err(error);
+                    tracing::debug!(%error, "releasing replaced watch subscription");
                 }
-                Ok(next)
+                Ok(next.change)
             }
-            Ok(None) => Ok(Transition::default()),
+            Ok(None) => Ok(None),
             Err(error) => {
                 if matches!(error, crate::Error::Closed) {
                     self.core.apply(Event::Disconnected);
@@ -149,19 +132,69 @@ impl Driver {
         }
     }
 
-    /// Waits for the next notification and accepts it or resyncs its stream.
+    /// Starts a workspace watch and reads its baseline.
     ///
     /// # Errors
     ///
-    /// Returns a transport or server failure from a resync command.
-    pub async fn changed(&mut self) -> Result<Transition> {
-        let Some(notification) = self.connection.notifications.recv().await else {
-            self.core.apply(Event::Disconnected);
-            return Err(crate::Error::Closed);
-        };
-        self.apply(Event::Notification(notification)).await
+    /// Returns an error if the watch request fails.
+    pub async fn watch_workspace(&mut self) -> Result<Option<Change>> {
+        self.apply(Event::WatchWorkspace).await
+    }
+
+    /// Switches the thread watch and reads its baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the watch request fails.
+    pub async fn watch_thread(&mut self, thread: ThreadId) -> Result<Option<Change>> {
+        self.apply(Event::WatchThread(thread)).await
+    }
+
+    /// Releases the active thread watch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the unwatch request fails.
+    pub async fn unwatch_thread(&mut self) -> Result<()> {
+        self.apply(Event::UnwatchThread).await.map(drop)
+    }
+
+    /// Switches the checkout watch and reads its baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the watch request fails.
+    pub async fn watch_git(&mut self, thread: ThreadId) -> Result<Option<Change>> {
+        self.apply(Event::WatchGit(thread)).await
+    }
+
+    /// Releases the active checkout watch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the unwatch request fails.
+    pub async fn unwatch_git(&mut self) -> Result<()> {
+        self.apply(Event::UnwatchGit).await.map(drop)
+    }
+
+    /// Pulls one update. Dropping this future leaves the receive queue intact.
+    pub async fn recv(&mut self) -> Option<Incoming> {
+        self.connection.notifications.recv().await.map(Incoming)
+    }
+
+    /// Accepts a received update, recovering its watch if there is a gap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a connection or server error if recovery fails.
+    pub async fn accept(&mut self, incoming: Incoming) -> Result<Option<Change>> {
+        self.apply(Event::Notification(incoming.0)).await
     }
 }
+
+/// A notification awaiting sequencing by its connection driver.
+#[derive(Debug)]
+pub struct Incoming(Notification);
 
 impl Drop for Driver {
     fn drop(&mut self) {

@@ -123,6 +123,11 @@ impl ContentClient {
         self.transport.is_closed()
     }
 
+    /// Waits until this content connection disconnects.
+    pub async fn closed(&self) {
+        self.transport.closed().await;
+    }
+
     /// Closes this content WebSocket and fails any in-flight transfers.
     pub fn close(&self) {
         self.transport.close();

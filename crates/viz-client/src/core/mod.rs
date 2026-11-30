@@ -9,7 +9,6 @@ mod async_slot;
 pub mod codec;
 mod draft;
 mod overlay;
-mod query;
 mod scope;
 mod submission;
 mod ticket;
@@ -18,34 +17,31 @@ pub use async_slot::AsyncSlot;
 pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
 pub use draft::{DraftWrite, thread_draft};
 pub use overlay::{Overlay, PendingEdit};
-pub use query::{Queries, Query, QueryResult};
 pub use scope::{SessionId, ThreadWatch, WatchPhase};
 pub use submission::{AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint};
 pub use ticket::Ticket;
 use viz_protocol::{
-    Delta, GitSnapshot, GitStatus, Hello, Notification, Snapshot, StreamId, ThreadChange, ThreadId,
-    ThreadSnapshot, TranscriptFold, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace,
-    WorkspaceChange, WorkspaceSnapshot,
+    Delta, GitSnapshot, GitStatus, Notification, Snapshot, StreamId, ThreadChange, ThreadId,
+    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, WorkspaceChange,
+    WorkspaceSnapshot,
 };
 
 use crate::Error;
 
 /// A transport operation emitted by the core.
 #[derive(Debug, Clone)]
-pub enum Command {
+pub(crate) enum Command {
     WatchWorkspace(WatchWorkspace),
     WatchThread(Watch),
     UnwatchThread(Unwatch),
     WatchGit(WatchGit),
     UnwatchGit(UnwatchGit),
-    Query { ticket: Ticket, query: Query },
 }
 
 /// Input to a client session. Notifications and replies are scoped to the
 /// current connection by the driver before delivery.
 #[derive(Debug)]
-pub enum Event {
-    Connected(Hello),
+pub(crate) enum Event {
     Disconnected,
     WatchWorkspace,
     WatchThread(ThreadId),
@@ -59,8 +55,6 @@ pub enum Event {
     ThreadSnapshot(Box<Snapshot<ThreadSnapshot>>),
     GitSnapshot(GitSnapshot),
     Notification(Notification),
-    Query { ticket: Ticket, query: Query },
-    QueryReply { ticket: Ticket, result: QueryResult },
 }
 
 /// Accepted state changes for clients using their own application event loop.
@@ -84,15 +78,11 @@ pub enum Change {
         status: Option<GitStatus>,
     },
     Harnesses,
-    Query {
-        ticket: Ticket,
-        result: QueryResult,
-    },
 }
 
 /// One transition's transport work and domain changes.
 #[derive(Debug, Default)]
-pub struct Transition {
+pub(crate) struct Transition {
     pub command: Option<Command>,
     pub change: Option<Change>,
 }
@@ -117,24 +107,6 @@ impl From<Change> for Transition {
 
 /// Connection and accepted live data. Selection and application presentation
 /// can be layered over this session state.
-#[derive(Debug, Default)]
-pub struct State {
-    pub hello: Option<Hello>,
-    pub workspace: Option<Snapshot<WorkspaceSnapshot>>,
-    pub thread: Option<ThreadView>,
-    pub git: Option<(ThreadId, Option<GitStatus>)>,
-    pub queries: Queries,
-}
-
-/// The selected thread's committed transcript and authoritative runtime data.
-#[derive(Debug)]
-pub struct ThreadView {
-    pub thread: ThreadId,
-    pub state: viz_protocol::ThreadState,
-    pub transcript: TranscriptFold,
-    pub before: Option<viz_protocol::EntryId>,
-}
-
 /// Status shared by I/O clients that present connection failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -224,11 +196,9 @@ fn take_watch(
     release.map(|(thread, _)| thread)
 }
 
-/// Sans-I/O session state. Consumers execute returned commands and feed their
-/// replies back through the same entry point as notifications.
+/// Tracks subscription identity and sequence within a live connection.
 #[derive(Debug, Default)]
-pub struct Core {
-    state: State,
+pub(crate) struct Core {
     ticket: Ticket,
     workspace: Option<Cursor>,
     pending_workspace: Option<Cursor>,
@@ -239,15 +209,9 @@ pub struct Core {
 }
 
 impl Core {
-    #[must_use]
-    pub const fn state(&self) -> &State {
-        &self.state
-    }
-
     /// Applies one input and returns its effects.
     pub fn apply(&mut self, event: Event) -> Transition {
         match event {
-            Event::Connected(hello) => self.state.hello = Some(hello),
             Event::Disconnected => {
                 *self = Self {
                     ticket: self.ticket,
@@ -295,14 +259,11 @@ impl Core {
                 rollback_watch(&mut self.git, &mut self.previous_git, stream);
             }
             Event::UnwatchThread => {
-                self.state.thread = None;
-                self.state.queries.change_thread();
                 if let Some(thread) = take_watch(&mut self.thread, &mut self.previous_thread) {
                     return Command::UnwatchThread(Unwatch { thread }).into();
                 }
             }
             Event::UnwatchGit => {
-                self.state.git = None;
                 if let Some(thread) = take_watch(&mut self.git, &mut self.previous_git) {
                     return Command::UnwatchGit(UnwatchGit { thread }).into();
                 }
@@ -314,22 +275,12 @@ impl Core {
                     .is_some_and(|cursor| cursor.accept_snapshot(&snapshot))
                 {
                     self.workspace = self.pending_workspace.take();
-                    self.state.workspace = Some(snapshot.clone());
                     return Change::WorkspaceSnapshot(snapshot).into();
                 }
             }
             Event::ThreadSnapshot(snapshot) => return self.thread_snapshot(*snapshot),
             Event::GitSnapshot(snapshot) => return self.git_snapshot(snapshot),
             Event::Notification(notification) => return self.notification(notification),
-            Event::Query { ticket, query } => {
-                self.state.queries.begin(&query, ticket);
-                return Command::Query { ticket, query }.into();
-            }
-            Event::QueryReply { ticket, result } => {
-                if self.state.queries.finish(ticket, &result) {
-                    return Change::Query { ticket, result }.into();
-                }
-            }
         }
         Transition::default()
     }
@@ -347,7 +298,6 @@ impl Core {
             .take()
             .filter(|(old, _)| *old != thread)
             .map(|(old, _)| Command::UnwatchGit(UnwatchGit { thread: old }));
-        self.state.git = Some((thread, snapshot.state.clone()));
         Transition {
             command: release,
             change: Some(Change::Git {
@@ -370,22 +320,6 @@ impl Core {
             .take()
             .filter(|(old, _)| *old != thread)
             .map(|(old, _)| Command::UnwatchThread(Unwatch { thread: old }));
-        if self
-            .state
-            .thread
-            .as_ref()
-            .is_none_or(|view| view.thread != thread)
-        {
-            self.state.queries.change_thread();
-        }
-        let mut transcript = TranscriptFold::default();
-        transcript.extend(snapshot.state.page.entries.iter().cloned());
-        self.state.thread = Some(ThreadView {
-            thread,
-            before: snapshot.state.page.before,
-            state: snapshot.state.state.clone(),
-            transcript,
-        });
         Transition {
             command: release,
             change: Some(Change::ThreadSnapshot {
@@ -415,12 +349,6 @@ impl Core {
                         return self.apply(Event::WatchWorkspace);
                     }
                     Some(Acceptance::Apply) => {
-                        if let Some(snapshot) = &mut self.state.workspace {
-                            for change in delta.change.iter().cloned() {
-                                snapshot.state.apply(change);
-                            }
-                            snapshot.seq = delta.seq;
-                        }
                         return Change::Workspace {
                             seq: delta.seq,
                             changes: delta.change,
@@ -451,19 +379,6 @@ impl Core {
                     match outcome {
                         Acceptance::Resync => return self.apply(Event::WatchThread(thread)),
                         Acceptance::Apply => {
-                            if let Some(state) = &mut self.state.thread
-                                && state.thread == thread
-                            {
-                                match &delta.change {
-                                    ThreadChange::Append(entries) => {
-                                        state.transcript.extend(entries.iter().cloned());
-                                    }
-                                    ThreadChange::State(next) => state.state.clone_from(next),
-                                    ThreadChange::Live(live) => {
-                                        live.clone().apply(&mut state.state.live);
-                                    }
-                                }
-                            }
                             return Change::Thread {
                                 thread,
                                 change: delta.change,
@@ -480,7 +395,6 @@ impl Core {
                     match cursor.delta(&delta, false) {
                         Acceptance::Resync => return self.apply(Event::WatchGit(thread)),
                         Acceptance::Apply => {
-                            self.state.git = Some((thread, delta.change.clone()));
                             return Change::Git {
                                 thread,
                                 status: delta.change,

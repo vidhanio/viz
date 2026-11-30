@@ -348,13 +348,7 @@ impl Session<'_> {
     }
 
     pub(super) async fn refresh_list(&mut self) -> Result<()> {
-        if let Some(change) = Self::execute(
-            &self.client,
-            &mut self.core,
-            viz_client::core::Event::WatchWorkspace,
-        )
-        .await?
-        {
+        if let Some(change) = self.driver.watch_workspace().await? {
             self.on_change(change);
         }
         Ok(())

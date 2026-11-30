@@ -4,7 +4,7 @@ use std::{env, fs, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{process::Command, time};
-use viz_client::{Endpoint, driver::Driver};
+use viz_client::{Endpoint, core::Change, driver::Driver};
 use viz_protocol::{
     AccessKind, AnswerRequest, Attention, ClientInfo, ClientKind, IdempotencyKey, LaunchThread,
     ListThreads, Prompt, ReadThreadState, RequestAnswer, RunState, SendInput, SetThreadAccess,
@@ -48,10 +48,10 @@ async fn prompt_replay_and_approval() -> Result<()> {
     let result = time::timeout(Duration::from_secs(30), async {
         let endpoint = Endpoint::Unix { path: socket };
         let info = ClientInfo {
-            kind: ClientKind::Cli,
+            kind: ClientKind::App,
             name: "acp-smoke".into(),
         };
-        let client = loop {
+        let mut client = loop {
             if let Ok(client) = Driver::connect(&endpoint, info.clone(), None).await {
                 break client;
             }
@@ -60,38 +60,22 @@ async fn prompt_replay_and_approval() -> Result<()> {
             }
             time::sleep(Duration::from_millis(25)).await;
         };
+        ensure!(
+            matches!(
+                client.watch_workspace().await?,
+                Some(Change::WorkspaceSnapshot(_))
+            ),
+            "workspace watch did not return a baseline"
+        );
         let launched = client.request(&LaunchThread::default()).await?;
-        let input = SendInput {
-            thread: launched.thread,
-            prompt: Prompt::new("smoke"),
-            request_id: Some(IdempotencyKey::from(uuid::Uuid::new_v4())),
-            mode: None,
-        };
-        let sent = client.request(&input).await?;
-        drop(client);
-
-        let client = Driver::connect(&endpoint, info, None).await?;
-        let replayed = client.request(&input).await?;
-        ensure!(sent.run == replayed.run, "retry created a second run");
-        let outcome = client
-            .request(&WaitThread {
-                thread: launched.thread,
-                run: Some(sent.run),
-                timeout_ms: Some(10_000),
-            })
-            .await?;
-        ensure!(!outcome.timed_out, "echo ACP run did not finish");
-        let run = outcome
-            .run
-            .context("server did not return the submitted run")?;
-        match run.state {
-            RunState::Completed {
-                answer: Some(answer),
-            } => {
-                ensure!(answer == "echo: smoke", "unexpected ACP answer: {answer:?}");
-            }
-            other => bail!("echo ACP run did not complete with an answer: {other:?}"),
-        }
+        ensure!(
+            matches!(
+                client.watch_thread(launched.thread).await?,
+                Some(Change::ThreadSnapshot { thread, .. }) if thread == launched.thread
+            ),
+            "thread watch did not return the selected thread's baseline"
+        );
+        let client = replay_prompt(client, &endpoint, info, launched.thread).await?;
         approval_surfaces_on_snoozed_thread(&client, launched.thread).await
     })
     .await;
@@ -102,6 +86,46 @@ async fn prompt_replay_and_approval() -> Result<()> {
             .context("stopping isolated viz server")?;
     }
     result.context("ACP smoke test timed out")?
+}
+
+async fn replay_prompt(
+    client: Driver,
+    endpoint: &Endpoint,
+    info: ClientInfo,
+    thread: ThreadId,
+) -> Result<Driver> {
+    let input = SendInput {
+        thread,
+        prompt: Prompt::new("smoke"),
+        request_id: Some(IdempotencyKey::from(uuid::Uuid::new_v4())),
+        mode: None,
+    };
+    let sent = client.request(&input).await?;
+    drop(client);
+
+    let client = Driver::connect(endpoint, info, None).await?;
+    let replayed = client.request(&input).await?;
+    ensure!(sent.run == replayed.run, "retry created a second run");
+    let outcome = client
+        .request(&WaitThread {
+            thread,
+            run: Some(sent.run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    ensure!(!outcome.timed_out, "echo ACP run did not finish");
+    let run = outcome
+        .run
+        .context("server did not return the submitted run")?;
+    match run.state {
+        RunState::Completed {
+            answer: Some(answer),
+        } => {
+            ensure!(answer == "echo: smoke", "unexpected ACP answer: {answer:?}");
+        }
+        other => bail!("echo ACP run did not complete with an answer: {other:?}"),
+    }
+    Ok(client)
 }
 
 async fn approval_surfaces_on_snoozed_thread(client: &Driver, thread: ThreadId) -> Result<()> {
