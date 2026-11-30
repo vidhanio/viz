@@ -119,6 +119,10 @@ pub struct ShellWidgets {
     /// Toasts whose close button was pressed, dismissed on the next poll
     /// (`rune_kit::Toast::on_close` runs without a [`Tx`]).
     pub closed_toasts: Vec<u64>,
+    /// Context menu Rune asked the app to draw because the platform has no
+    /// native pop-up menus (Linux): text-field Cut/Copy/Paste, selected-text
+    /// Copy, and link and image menus. Answered with `Tx::resolve_popup_menu`.
+    pub popup_menu: Option<rune::PopupMenuRequest>,
     /// Off-thread image decoder cache initialized in `AppSpec::setup`.
     pub images: Option<ImageCache>,
     /// Decoded image currently shown in the file/attachment preview lightbox.
@@ -172,6 +176,7 @@ impl Default for ShellWidgets {
                 .range(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
             toasts: ToastStack::default(),
             closed_toasts: Vec::new(),
+            popup_menu: None,
             images: None,
             preview_image: None,
             open_thread_media: OpenThreadMedia::default(),

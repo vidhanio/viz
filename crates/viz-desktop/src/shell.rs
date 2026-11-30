@@ -100,6 +100,7 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
         .reduced_motion(reduced)
         .build(&t.shell);
     overlays.extend(toasts(s, t));
+    popup_menu(s, t, &mut overlays);
     rune_kit::root(split, overlays)
         .hover_motion_within(motion::INSTANT, motion::HOVER_OUT)
         .on_layout_tx(window_resized)
@@ -114,6 +115,28 @@ pub fn window_resized(s: &mut Desktop, [_, _, width, height]: [f32; 4], tx: &mut
             tx,
         );
     }
+}
+
+/// Holds a context menu Rune can't show natively, replacing any still open.
+pub fn open_popup_menu(s: &mut Desktop, request: rune::PopupMenuRequest, _: &mut rune::Tx) {
+    s.widgets.popup_menu = Some(request);
+}
+
+/// Draws the pending [`open_popup_menu`] request in-window.
+fn popup_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
+    let Some(request) = &s.widgets.popup_menu else {
+        return;
+    };
+    let anchor = rune_kit::Menu::from_popup_menu(
+        "popup-menu",
+        request,
+        |s: &mut Desktop, picked, tx: &mut rune::Tx| {
+            s.widgets.popup_menu = None;
+            tx.resolve_popup_menu(picked);
+        },
+    )
+    .build(&t.overlay, layer);
+    layer.push(anchor);
 }
 
 /// The floating toast stack, including triage undo toasts, when non-empty.

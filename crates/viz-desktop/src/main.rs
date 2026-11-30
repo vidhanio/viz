@@ -437,7 +437,8 @@ fn main() {
         }
         desktop
     })
-    .on_focus(Desktop::set_focus);
+    .on_focus(Desktop::set_focus)
+    .on_popup_menu(shell::open_popup_menu);
     if let Some(detail) = theme_error {
         app.handle().update(move |s, tx| {
             s.dispatch(
