@@ -1,9 +1,8 @@
-//! Adaptive, flat thread details floating persistently at the top-right corner
-//! of the main chat area.
+//! Checkout and thread details shown alongside the transcript.
 
 use std::{collections::HashSet, time::Duration};
 
-use rune::{El, col, text};
+use rune::{El, ScrollSpec, col, text};
 use rune_kit::{Placement, Progress, SidebarHeader};
 use viz_client::protocol::{ThreadId, ThreadStatus, ThreadSummary};
 
@@ -11,28 +10,24 @@ use crate::{
     app::Desktop,
     effects::git::Request,
     model::{
-        AgentStanding, TimelineItem, child_link, delegated_task, first_non_empty_line,
-        git::{self, CARD_WIDTH, Density},
-        local_child, spawned_subagent, subagent_title, thread_title,
+        AgentStanding, TimelineItem, child_link, delegated_task, first_non_empty_line, local_child,
+        spawned_subagent, subagent_title, thread_title,
     },
-    theme::{RADIUS_CARD, S12, Theme},
+    theme::{S12, Theme},
     ui,
     update::{GitMsg, Msg, TimelineMsg},
 };
 
 pub const ANCHOR: &str = "thread-details-trigger";
 
-/// Renders the persistent floating thread details card pinned to the top-right
-/// of the main chat area with [`S12`] padding, or `None` when closed.
-pub fn card(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
+/// Renders thread details in a scrollable pane when opened.
+pub fn pane(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
     let id = s.model.selection.selected()?;
     if !s.model.panels.details_open {
         return None;
     }
-    let height = (s.model.panels.window_height - 108.0).max(100.0);
-    let density = git::density(height);
     let sections = [
-        workspace(s, density, t),
+        workspace(s, t),
         subagents(s, id, t, layer),
         usage(s, t),
         changed_files(s, t),
@@ -44,45 +39,23 @@ pub fn card(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
         }
         body = body.child(item);
     }
-    let body = rune_kit::popover::fit_scroll(body)
-        .key("thread-details-scroll")
-        .scroll_anchor()
-        .max_h(height);
     Some(
-        ui::overlay_surface(
-            col()
-                .key("thread-details-card")
-                .pin(None, Some(S12), Some(S12), None)
-                .paint_order(25)
-                .w(CARD_WIDTH),
-            RADIUS_CARD,
-            t,
-        )
-        .clip_rounded(RADIUS_CARD)
-        .motion(crate::motion::SETTLE)
-        .transition(crate::motion::popover(-crate::motion::TRAVEL_DRAWER))
-        .child(body),
+        col()
+            .key("thread-details-pane")
+            .min_h(0.0)
+            .h_full()
+            .scroll(ScrollSpec::default())
+            .child(body.padding(S12)),
     )
 }
 
-fn workspace(s: &Desktop, density: Density, t: &Theme) -> Option<El> {
-    if density == Density::Essential {
-        return None;
-    }
+fn workspace(s: &Desktop, t: &Theme) -> Option<El> {
     let state = s.model.thread_state()?;
     let path = state.cwd.clone();
-    let environment = s.model.active_env_key();
-    let (title, detail) = if density == Density::Full {
-        (environment, Some(path.as_str()))
-    } else {
-        (path.as_str(), None)
-    };
-    let mut workspace = ui::list_row("workspace-path", title)
+    let workspace = ui::list_row("workspace-path", s.model.active_env_key())
+        .subtitle(&path)
         .leading_icon(&ui::FOLDER)
         .trailing(ui::lead(rune::icon(&ui::COPY, 14.0).color(t.muted), 18.0));
-    if let Some(detail) = detail {
-        workspace = workspace.subtitle(detail);
-    }
     Some(section(
         "Workspace",
         [workspace
@@ -142,7 +115,7 @@ fn changed_files(s: &Desktop, t: &Theme) -> Option<El> {
         None
     };
     Some(section(
-        "Changed Files",
+        "Checkout changes",
         rows.chain(notice.map(|notice| text(notice).font(t.small).color(t.muted).padding(8.0))),
         t,
     ))

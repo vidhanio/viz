@@ -66,13 +66,6 @@ pub fn local_branch_counterpart(name: &str, branches: &[GitBranch]) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Density {
-    Full,
-    Compact,
-    Essential,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popup {
     Branch,
 }
@@ -232,15 +225,5 @@ impl GitState {
     pub fn has_branch_choice_key(&self, key: &str) -> bool {
         (0..self.branch_choice_count())
             .any(|idx| self.branch_choice_key(idx).as_deref() == Some(key))
-    }
-}
-
-pub fn density(height: f32) -> Density {
-    if height >= 540.0 {
-        Density::Full
-    } else if height >= 420.0 {
-        Density::Compact
-    } else {
-        Density::Essential
     }
 }

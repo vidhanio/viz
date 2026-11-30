@@ -32,11 +32,18 @@ pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El>
     let branch = worktree.map_or(project.branch.as_deref(), |worktree| {
         worktree.branch.as_deref()
     });
-    let label = if worktree.is_some() {
-        branch.unwrap_or("Previous worktree")
-    } else {
-        "Current checkout"
-    };
+    let current_branch = m
+        .git
+        .status
+        .as_ref()
+        .and_then(|status| status.branch.as_deref());
+    let label = current_branch.or(branch).unwrap_or_else(|| {
+        if worktree.is_some() {
+            "Previous worktree"
+        } else {
+            "Current checkout"
+        }
+    });
     let glyph = if worktree.is_some() {
         &ui::GIT_BRANCH_PLUS
     } else {
@@ -47,12 +54,7 @@ pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El>
     if !disabled {
         trigger = trigger.on_press_tx(toggle(Picker::ThreadCheckout, &project.path));
     }
-    let mismatch = worktree.is_none()
-        && m.git
-            .status
-            .as_ref()
-            .and_then(|status| status.branch.as_deref())
-            != branch;
+    let mismatch = worktree.is_none() && current_branch != branch;
     let trigger = if m.busy() {
         ui::with_tooltip(trigger, "Stop the thread to move it", None)
     } else if mismatch && m.git.status.is_some() {

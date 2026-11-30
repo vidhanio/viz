@@ -43,7 +43,7 @@ mod update;
 use std::{path::PathBuf, time::Duration};
 
 use clap::Parser;
-use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
+use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col, el, row};
 use tokio::sync::mpsc;
 use viz_client::Endpoint;
 use viz_config::Component;
@@ -75,20 +75,49 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
             .min_h(0.0)
             .child(home::view(s, t, &mut overlays))
     } else {
-        let dock = composer::composer(s, t, &mut overlays);
-        let mut main = col()
-            .key("main")
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .child(timeline::timeline(s, t, &mut overlays));
-        if let Some(dock) = dock {
-            main = main.child(dock);
+        let details = git::details_card::pane(s, t, &mut overlays);
+        let sidebar_width = if s.widgets.sidebar_pane.is_open() {
+            s.widgets.sidebar_pane.width()
+        } else {
+            0.0
+        };
+        let content_width = s.model.panels.window_width - sidebar_width;
+        match details {
+            Some(details) if content_width < 720.0 => col()
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .child(
+                    ui::list_row("back-to-conversation", "Back to conversation")
+                        .leading_icon(&ui::ARROW_LEFT)
+                        .on_press_tx(|s: &mut Desktop, tx| {
+                            s.dispatch(Msg::Git(update::GitMsg::ToggleDetails), tx);
+                        })
+                        .build(t),
+                )
+                .child(ui::rule(t))
+                .child(details.w_full().grow(1.0).shrink()),
+            details => {
+                let conversation = col()
+                    .key("main")
+                    .w_full()
+                    .h_full()
+                    .min_h(0.0)
+                    .child(timeline::timeline(s, t, &mut overlays))
+                    .children(composer::composer(s, t, &mut overlays));
+                if let Some(details) = details {
+                    row()
+                        .w_full()
+                        .h_full()
+                        .min_h(0.0)
+                        .child(conversation.min_w(0.0).grow(1.0).shrink())
+                        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
+                        .child(details.w(280.0))
+                } else {
+                    conversation
+                }
+            }
         }
-        if let Some(card) = git::details_card::card(s, t, &mut overlays) {
-            main = main.child(card);
-        }
-        main
     };
     let sidebar = sidebar::sidebar(s, cx.titlebar_inset(), t, &mut overlays);
     let toolbar = header::toolbar(s, t, &mut overlays);

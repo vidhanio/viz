@@ -21,8 +21,6 @@ type Scene = (&'static str, fn(&mut Desktop));
 pub const SCENES: &[Scene] = &[
     ("workspace", workspace),
     ("git-details", git::full),
-    ("git-details-compact", git::compact),
-    ("git-details-essential", git::essential),
     ("git-branches", git::branch),
     ("request-approval", requests::approval),
     ("request-question", requests::question),

@@ -60,16 +60,6 @@ pub fn full(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
-pub fn compact(s: &mut Desktop) {
-    full(s);
-    s.model.panels.window_height = 570.0;
-}
-
-pub fn essential(s: &mut Desktop) {
-    full(s);
-    s.model.panels.window_height = 490.0;
-}
-
 pub fn branch(s: &mut Desktop) {
     full(s);
     s.model.git.popup = Some(Popup::Branch);

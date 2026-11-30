@@ -30,8 +30,7 @@ pub use self::{
     },
     tokens::{
         HOVER_OUT, INSTANT, LOADING_DELAY, PRESS_SCALE, QUICK, QUICK_PAIR, SETTLE, SETTLE_PAIR,
-        SNAP, TITLE_ENTER_DELAY, TITLE_PAIR, TRAVEL_DRAWER, TRAVEL_PANE, TRAVEL_SMALL,
-        TRAVEL_TITLE,
+        SNAP, TITLE_ENTER_DELAY, TITLE_PAIR, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
     },
     widgets::{
         chevron, fold_container, fold_row, icon_morph, reflow, reflow_container, rolling_count,
