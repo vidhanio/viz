@@ -2,15 +2,14 @@
 //!
 //! Every spring is critically damped (`bounce = 0.0`) so utility motion stays
 //! calm and preserves instantaneous position and velocity on mid-flight
-//! interruption. Elevation during motion (overlays, popovers, lifted drag
-//! cards) uses opaque base16 fills and `1px` hairlines — never drop shadows,
-//! blur, or glow.
+//! interruption. Elevation during motion (overlays, popovers) uses opaque
+//! base16 fills and `1px` hairlines — never drop shadows, blur, or glow.
 //!
 //! Surfaces map onto these primitives directly:
 //! - Presence enter/exit: [`fade`], [`popover`], [`anchored_popover`],
 //!   [`dialog`], [`scrim`], [`tucked_deck`], [`tucked_menu`], [`chip_enter`],
 //!   [`Switch`].
-//! - List reorder / FLIP: [`reflow`], [`reflow_container`].
+//! - List position changes (FLIP): [`reflow`], [`reflow_container`].
 //! - Height disclosure with scroll anchoring: [`fold_container`], [`fold_row`],
 //!   [`toggle_anchored`], [`chevron`].
 //! - In-place icon crossfade / morph: [`icon_morph`].

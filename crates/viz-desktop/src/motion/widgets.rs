@@ -1,5 +1,5 @@
-//! Interactive motion primitives: reflow, fold, morph, rolling counters,
-//! shared elements, and drag reorder.
+//! Interactive motion primitives: reflow, fold, morph, rolling counters, and
+//! shared elements.
 
 use rune::{Color, El, GrowthSpec, Icon, TextStyle, Transition, Tx, icon, row};
 use rune_kit::{Kit, RollingText};
