@@ -3,7 +3,10 @@
 use crate::{
     Client, Connection, ContentClient, Endpoint, Result,
     core::{Change, Command, Core, Event},
-    protocol::{ClientInfo, Hello, Method, Notification, ThreadId},
+    protocol::{
+        ClientInfo, Hello, Method, Notification, Snapshot, ThreadId, ThreadSnapshot,
+        WorkspaceSnapshot, rpc::ErrorCode,
+    },
 };
 
 /// Executes core commands using a connected transport.
@@ -37,6 +40,13 @@ async fn execute(client: &Client, command: Command) -> Result<Option<Event>> {
 pub struct Driver {
     connection: Connection,
     core: Core,
+}
+
+/// Baselines for an interactive session's workspace and selected thread.
+#[derive(Debug)]
+pub struct RestoredWatches {
+    pub workspace: Snapshot<WorkspaceSnapshot>,
+    pub thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
 }
 
 impl Driver {
@@ -130,6 +140,31 @@ impl Driver {
                 Err(error)
             }
         }
+    }
+
+    /// Restores the workspace and, if it still exists, the selected thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a watch error unless the selected thread has been deleted.
+    pub async fn restore_watches(&mut self, selected: Option<ThreadId>) -> Result<RestoredWatches> {
+        let Some(Change::WorkspaceSnapshot(workspace)) = self.watch_workspace().await? else {
+            return Err(crate::Error::Closed);
+        };
+        let thread = if let Some(id) = selected {
+            match self.watch_thread(id).await {
+                Ok(Some(Change::ThreadSnapshot { thread, state })) => Some((thread, state)),
+                Err(crate::Error::Rpc {
+                    code: ErrorCode::NOT_FOUND,
+                    ..
+                }) => None,
+                Err(error) => return Err(error),
+                Ok(_) => return Err(crate::Error::Closed),
+            }
+        } else {
+            None
+        };
+        Ok(RestoredWatches { workspace, thread })
     }
 
     /// Starts a workspace watch and reads its baseline.

@@ -4,7 +4,7 @@ use std::{env, fs, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{process::Command, time};
-use viz_client::{Endpoint, core::Change, driver::Driver};
+use viz_client::{Endpoint, Reconnect, core::Change, driver::Driver};
 use viz_protocol::{
     AccessKind, AnswerRequest, Attention, ClientInfo, ClientKind, IdempotencyKey, LaunchThread,
     ListThreads, Prompt, ReadThreadState, RequestAnswer, RunState, SendInput, SetThreadAccess,
@@ -75,7 +75,17 @@ async fn prompt_replay_and_approval() -> Result<()> {
             ),
             "thread watch did not return the selected thread's baseline"
         );
-        let client = replay_prompt(client, &endpoint, info, launched.thread).await?;
+        let other = client.request(&LaunchThread::default()).await?;
+        for thread in [other.thread, launched.thread] {
+            ensure!(
+                matches!(
+                    client.watch_thread(thread).await?,
+                    Some(Change::ThreadSnapshot { thread: watched, .. }) if watched == thread
+                ),
+                "replacement watch did not return the requested baseline"
+            );
+        }
+        let client = replay_prompt(client, endpoint, info, launched.thread).await?;
         approval_surfaces_on_snoozed_thread(&client, launched.thread).await
     })
     .await;
@@ -90,7 +100,7 @@ async fn prompt_replay_and_approval() -> Result<()> {
 
 async fn replay_prompt(
     client: Driver,
-    endpoint: &Endpoint,
+    endpoint: Endpoint,
     info: ClientInfo,
     thread: ThreadId,
 ) -> Result<Driver> {
@@ -103,7 +113,20 @@ async fn replay_prompt(
     let sent = client.request(&input).await?;
     drop(client);
 
-    let client = Driver::connect(endpoint, info, None).await?;
+    let mut reconnect = Reconnect::new(endpoint, info);
+    let (mut client, content) = reconnect.connect().await?;
+    let watches = client.restore_watches(Some(thread)).await?;
+    ensure!(
+        watches
+            .workspace
+            .state
+            .threads
+            .iter()
+            .any(|summary| summary.id == thread)
+            && matches!(watches.thread, Some((id, _)) if id == thread),
+        "reconnect did not restore the workspace and selected thread"
+    );
+    content.close();
     let replayed = client.request(&input).await?;
     ensure!(sent.run == replayed.run, "retry created a second run");
     let outcome = client

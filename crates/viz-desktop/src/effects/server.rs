@@ -2,12 +2,12 @@
 //! watches the selected thread, and feeds typed [`crate::update::ServerMsg`]
 //! events back into the UI.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
 use rune::AppHandle;
 use tokio::{sync::mpsc, task::JoinSet};
 use viz_client::{
-    Client, ContentClient, Endpoint, Error,
+    Client, ContentClient, Endpoint, Error, Reconnect,
     core::Change,
     driver::Driver,
     protocol::{
@@ -23,11 +23,6 @@ use crate::{
     model::{SessionId, Status, Ticket},
     update::{Msg, ServerMsg},
 };
-
-/// Delay between reconnect attempts while disconnected.
-const RETRY: Duration = Duration::from_secs(3);
-const MAX_RETRY: Duration = Duration::from_secs(60);
-use viz_client::protocol::rpc::ErrorCode;
 
 /// Starts the background Tokio thread owning the server WebSocket session.
 /// `first` fires once the first connection attempt has reached the UI queue.
@@ -111,17 +106,17 @@ async fn run(
     };
     dispatch_global(ui, ServerMsg::Endpoint(endpoint.to_string()));
     let mut selected = None;
-    let mut environment = None;
     let mut next_session = 0_u64;
-    let mut backoff = RETRY;
-    loop {
-        let info = ClientInfo {
+    let mut reconnect = Reconnect::new(
+        endpoint,
+        ClientInfo {
             kind: ClientKind::App,
             name: "desktop".into(),
-        };
-        let lost = match Driver::connect_with_content(&endpoint, info, environment.clone()).await {
+        },
+    );
+    loop {
+        let lost = match reconnect.connect().await {
             Ok((driver, content)) => {
-                environment = Some(driver.hello().environment.clone());
                 next_session = next_session.wrapping_add(1).max(1);
                 let session_id = SessionId(next_session);
                 match session(
@@ -137,14 +132,13 @@ async fn run(
                 {
                     Ended::Quit => return,
                     Ended::Environment { target, thread } => {
-                        backoff = RETRY;
+                        reconnect.select_environment(target);
                         selected = thread;
-                        environment = Some(target);
                         continue;
                     }
                     Ended::SetupFailed(error) => error,
                     Ended::Lost(error) => {
-                        backoff = RETRY;
+                        reconnect.reset();
                         toast(ui, "Lost the connection to the server", error.to_string());
                         error
                     }
@@ -152,20 +146,23 @@ async fn run(
             }
             Err(error) => error,
         };
-        let automatic = !lost.is_permanent();
-        tracing::debug!(%endpoint, automatic, "server connection unavailable");
+        reconnect.failed(&lost);
         dispatch_global(ui, ServerMsg::StatusChanged(Status::from(&lost)));
         signal(&mut first);
-        let retry = tokio::time::sleep(backoff);
-        backoff = (backoff * 2).min(MAX_RETRY);
-        tokio::pin!(retry);
         loop {
             tokio::select! {
-                () = &mut retry, if automatic => break,
+                () = reconnect.wait() => break,
                 command = commands.recv() => match command {
-                    Some(command) => if !offline::handle(ui, command, &mut selected, &mut environment) {
-                        backoff = RETRY;
-                        break;
+                    Some(command) => {
+                        let mut target = reconnect.environment().map(str::to_owned);
+                        if !offline::handle(ui, command, &mut selected, &mut target) {
+                            if let Some(target) = target {
+                                reconnect.select_environment(target);
+                            } else {
+                                reconnect.reset();
+                            }
+                            break;
+                        }
                     },
                     None => return,
                 },
@@ -485,32 +482,20 @@ impl Session<'_> {
     ) -> viz_client::Result<()> {
         let list_harnesses = ListHarnesses {};
         let list_envs = ListEnvironments {};
-        let (workspace, harnesses, environments) = tokio::try_join!(
-            self.driver.watch_workspace(),
+        let (watches, harnesses, environments) = tokio::try_join!(
+            self.driver.restore_watches(*selected),
             self.client.request(&list_harnesses),
             self.client.request(&list_envs),
         )?;
-        let Some(Change::WorkspaceSnapshot(workspace)) = workspace else {
-            return Err(Error::Closed);
-        };
-        let initial_thread = if let Some(thread) = *selected {
-            match self.driver.watch_thread(thread).await {
-                Ok(change) => {
-                    self.watched = Some(thread);
-                    change
-                }
-                Err(Error::Rpc {
-                    code: ErrorCode::NOT_FOUND,
-                    ..
-                }) => {
-                    *selected = None;
-                    None
-                }
-                Err(error) => return Err(error),
+        let workspace = watches.workspace;
+        let initial_thread = watches.thread.map(|(thread, snapshot)| {
+            self.watched = Some(thread);
+            Change::ThreadSnapshot {
+                thread,
+                state: snapshot,
             }
-        } else {
-            None
-        };
+        });
+        *selected = self.watched;
         let host = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
             .await
             .ok()
