@@ -721,3 +721,72 @@ const fn watch_scope(msg: &ServerMsg) -> Option<(ThreadWatch, bool)> {
     };
     Some((ThreadWatch { thread, generation }, baseline))
 }
+
+#[cfg(test)]
+mod tests {
+    //! What a reconnect, including one after a server restart, does to the
+    //! selection. The connection task restores the selected thread's watch
+    //! and reports `watched: None` when the server no longer has it.
+
+    use viz_client::protocol::ThreadId;
+
+    use crate::{
+        model::{Model, SessionId, Status},
+        scenes::data::{THREAD, list},
+        update::{Msg, ServerMsg},
+    };
+
+    fn connected(session: u64, watched: Option<ThreadId>) -> Msg {
+        Msg::Server(ServerMsg::Connected {
+            session: SessionId(session),
+            version: "test".into(),
+            environment: "local".into(),
+            local_host: true,
+            rev: 1,
+            environments: Vec::new(),
+            harnesses: Vec::new(),
+            projects: Vec::new(),
+            drafts: Vec::new(),
+            threads: list(),
+            tasks: Vec::new(),
+            watched,
+        })
+    }
+
+    /// A live session with `THREAD` selected, then lost.
+    fn lost_with_selection() -> Model {
+        let mut model = Model::default();
+        _ = super::super::update(&mut model, connected(1, Some(THREAD)), None);
+        assert_eq!(model.selection.selected(), Some(THREAD));
+        _ = super::super::update(
+            &mut model,
+            Msg::Server(ServerMsg::StatusChanged(Status::Error("lost".into()))),
+            None,
+        );
+        assert!(!model.connected());
+        assert_eq!(model.selection.selected(), Some(THREAD));
+        model
+    }
+
+    #[test]
+    fn reconnect_restores_the_watched_thread() {
+        let mut model = lost_with_selection();
+        _ = super::super::update(&mut model, connected(2, Some(THREAD)), None);
+        assert!(model.connected());
+        assert_eq!(model.connection.live.id, SessionId(2));
+        assert_eq!(model.selection.selected(), Some(THREAD));
+        assert_eq!(
+            model.selection.watch.requested().map(|watch| watch.thread),
+            Some(THREAD),
+        );
+    }
+
+    #[test]
+    fn reconnect_clears_a_thread_the_server_lost() {
+        let mut model = lost_with_selection();
+        _ = super::super::update(&mut model, connected(2, None), None);
+        assert!(model.connected());
+        assert_eq!(model.selection.selected(), None);
+        assert_eq!(model.selection.watch.requested(), None);
+    }
+}

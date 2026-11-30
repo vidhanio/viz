@@ -10,10 +10,10 @@ use viz_client::protocol::{
 
 use crate::model::Transcript;
 
-pub(super) const THREAD: ThreadId = ThreadId::from_u128(11);
+pub const THREAD: ThreadId = ThreadId::from_u128(11);
 pub(super) const WORKTREE: &str = "/state/worktrees/workbench/viz-trim-export-whitespace";
 
-pub(super) fn list() -> Vec<ThreadSummary> {
+pub fn list() -> Vec<ThreadSummary> {
     use ThreadStatus::{Failed, Idle, Working};
 
     [

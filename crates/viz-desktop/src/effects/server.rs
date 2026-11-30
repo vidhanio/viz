@@ -2,7 +2,10 @@
 //! watches the selected thread, and feeds typed [`crate::update::ServerMsg`]
 //! events back into the UI.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use rune::AppHandle;
 use tokio::{sync::mpsc, task::JoinSet};
@@ -86,17 +89,21 @@ fn signal(first: &mut Option<std::sync::mpsc::Sender<()>>) {
 
 async fn run(
     ui: &AppHandle<Desktop>,
-    mut commands: mpsc::UnboundedReceiver<ServerEffect>,
+    commands: mpsc::UnboundedReceiver<ServerEffect>,
     first: std::sync::mpsc::Sender<()>,
     endpoint: Result<Endpoint, String>,
 ) {
+    let mut commands = Commands {
+        receiver: commands,
+        backlog: VecDeque::new(),
+    };
     let mut first = Some(first);
     let endpoint = match endpoint {
         Ok(endpoint) => endpoint,
         Err(detail) => {
             dispatch_global(ui, ServerMsg::StatusChanged(Status::Error(detail.clone())));
             signal(&mut first);
-            while let Some(command) = commands.recv().await {
+            while let Some(command) = commands.receiver.recv().await {
                 if !offline::handle(ui, command, &mut None, &mut None) {
                     dispatch_global(ui, ServerMsg::StatusChanged(Status::Error(detail.clone())));
                 }
@@ -115,7 +122,10 @@ async fn run(
         },
     );
     loop {
-        let lost = match reconnect.connect().await {
+        let Some(dialed) = dial(ui, &mut reconnect, &mut commands, &mut selected).await else {
+            return;
+        };
+        let lost = match dialed {
             Ok((driver, content)) => {
                 next_session = next_session.wrapping_add(1).max(1);
                 let session_id = SessionId(next_session);
@@ -132,6 +142,7 @@ async fn run(
                 {
                     Ended::Quit => return,
                     Ended::Environment { target, thread } => {
+                        commands.answer_offline(ui, &mut None, reconnect.environment());
                         reconnect.select_environment(target);
                         selected = thread;
                         continue;
@@ -153,11 +164,12 @@ async fn run(
             }
         };
         dispatch_global(ui, ServerMsg::StatusChanged(Status::from(&lost)));
+        commands.answer_offline(ui, &mut selected, reconnect.environment());
         signal(&mut first);
         loop {
             tokio::select! {
                 () = reconnect.wait() => break,
-                command = commands.recv() => match command {
+                command = commands.receiver.recv() => match command {
                     Some(command) => {
                         let mut target = reconnect.environment().map(str::to_owned);
                         if !offline::handle(ui, command, &mut selected, &mut target) {
@@ -173,6 +185,75 @@ async fn run(
                 },
             }
         }
+    }
+}
+
+/// UI commands for the connection task, with any held back while dialing.
+struct Commands {
+    receiver: mpsc::UnboundedReceiver<ServerEffect>,
+    backlog: VecDeque<ServerEffect>,
+}
+
+impl Commands {
+    /// Takes held commands before new ones, preserving order. Cancel-safe:
+    /// the backlog is only popped when the future completes.
+    async fn next(&mut self) -> Option<ServerEffect> {
+        match self.backlog.pop_front() {
+            Some(command) => Some(command),
+            None => self.receiver.recv().await,
+        }
+    }
+
+    /// Answers held commands with their offline contract after the session
+    /// they were waiting for failed or targeted another environment.
+    fn answer_offline(
+        &mut self,
+        ui: &AppHandle<Desktop>,
+        selected: &mut Option<ThreadId>,
+        environment: Option<&str>,
+    ) {
+        let mut target = environment.map(str::to_owned);
+        for command in std::mem::take(&mut self.backlog) {
+            offline::handle(ui, command, selected, &mut target);
+        }
+    }
+}
+
+/// Dials the current destination while holding other commands for the next
+/// session, so requests made during startup still reach the server.
+///
+/// Selection changes apply immediately so the session restores the latest
+/// thread instead of briefly watching a stale one. An environment switch
+/// answers the held commands offline, since they targeted the old
+/// environment, and redials. Returns `None` once the UI has quit.
+async fn dial(
+    ui: &AppHandle<Desktop>,
+    reconnect: &mut Reconnect,
+    commands: &mut Commands,
+    selected: &mut Option<ThreadId>,
+) -> Option<viz_client::Result<(Driver, ContentClient)>> {
+    loop {
+        let (environment, thread) = {
+            let connect = reconnect.connect();
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    result = &mut connect => return Some(result),
+                    command = commands.receiver.recv() => match command? {
+                        ServerEffect::Select(thread, _) => *selected = Some(thread),
+                        ServerEffect::ClearSelection => *selected = None,
+                        ServerEffect::Reconnect => {}
+                        ServerEffect::Environment { environment, thread } => {
+                            break (environment, thread);
+                        }
+                        command => commands.backlog.push_back(command),
+                    },
+                }
+            }
+        };
+        commands.answer_offline(ui, &mut None, reconnect.environment());
+        reconnect.select_environment(environment);
+        *selected = thread;
     }
 }
 
@@ -194,7 +275,7 @@ async fn session(
     id: SessionId,
     driver: Driver,
     content: ContentClient,
-    commands: &mut mpsc::UnboundedReceiver<ServerEffect>,
+    commands: &mut Commands,
     selected: &mut Option<ThreadId>,
     first: &mut Option<std::sync::mpsc::Sender<()>>,
 ) -> Ended {
@@ -320,11 +401,7 @@ impl Session<'_> {
     }
 
     #[expect(clippy::too_many_lines, reason = "single connection event loop")]
-    async fn drive(
-        &mut self,
-        commands: &mut mpsc::UnboundedReceiver<ServerEffect>,
-        selected: &mut Option<ThreadId>,
-    ) -> Ended {
+    async fn drive(&mut self, commands: &mut Commands, selected: &mut Option<ThreadId>) -> Ended {
         let mut configs: std::collections::VecDeque<(
             Ticket,
             ThreadId,
@@ -395,7 +472,7 @@ impl Session<'_> {
                         return Ended::Lost(Error::Closed);
                     }
                 },
-                command = commands.recv() => match command {
+                command = commands.next() => match command {
                     Some(ServerEffect::Environment { environment, thread }) => {
                         let _ = drafts.flush(self).await;
                         return Ended::Environment { target: environment, thread };

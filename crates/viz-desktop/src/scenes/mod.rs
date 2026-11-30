@@ -1,7 +1,7 @@
 //! Deterministic `AppSpec` scenes building pure [`crate::model::Model`]
 //! fixtures for headless visual verification across dark and light themes.
 
-mod data;
+pub mod data;
 mod fixtures;
 mod git;
 mod home_composer;
