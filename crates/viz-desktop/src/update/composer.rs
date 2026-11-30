@@ -113,6 +113,8 @@ pub enum ComposerMsg {
     HomeProjectQueryChanged(String),
     /// Keyboard navigation inside the Home hero Project Picker.
     HomeProjectKey(NavKey),
+    /// The pointer highlighted Home hero Project Picker option `index`.
+    HomeProjectHover(usize),
     /// Pin or unpin a project directly from the Home hero Project Picker.
     ToggleProjectPin(String),
     /// Open or close the Home context strip branch picker and refresh refs.
@@ -121,6 +123,8 @@ pub enum ComposerMsg {
     DraftBranchQueryChanged(String),
     /// Keyboard navigation inside the Home context strip branch picker.
     DraftBranchKey(NavKey),
+    /// The pointer highlighted Home context strip branch picker option `index`.
+    DraftBranchHover(usize),
     /// Open or close an inline picker menu.
     TogglePicker(Picker),
     /// Open or close a checkout picker, loading branches/worktrees on open.
@@ -293,6 +297,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
             model.composer.home_project.highlighted = 0;
         }
         ComposerMsg::HomeProjectKey(key) => handle_home_project_key(model, key, &mut effects),
+        ComposerMsg::HomeProjectHover(index) => model.composer.home_project.highlighted = index,
         ComposerMsg::ToggleProjectPin(path) => toggle_project_pin(model, path, &mut effects),
         ComposerMsg::ToggleDraftBranchPicker(project) => {
             toggle_draft_branch_picker(model, project, &mut effects);
@@ -302,6 +307,7 @@ pub(super) fn update(model: &mut Model, msg: ComposerMsg) -> Vec<Effect> {
             model.composer.draft_branch.highlighted = 0;
         }
         ComposerMsg::DraftBranchKey(key) => handle_draft_branch_key(model, key, &mut effects),
+        ComposerMsg::DraftBranchHover(index) => model.composer.draft_branch.highlighted = index,
         ComposerMsg::TogglePicker(picker) => {
             let blocked_draft = picker == Picker::HomeProject && model.launch_sending();
             if model.composer.open_picker == Some(picker) || blocked_draft {

@@ -56,12 +56,7 @@ pub(super) fn handle_home_project_key(model: &mut Model, key: NavKey, effects: &
         NavKey::Down | NavKey::Up => {
             let current = Some(model.composer.home_project.highlighted);
             if let Some(next) = step_index(current, options.len(), key == NavKey::Down) {
-                let item = options[next].key();
                 model.composer.home_project.highlighted = next;
-                effects.push(Effect::ScrollIntoView {
-                    list: HOME_PROJECT_LIST,
-                    item,
-                });
             }
         }
         NavKey::Enter => {
@@ -149,12 +144,7 @@ pub(super) fn handle_draft_branch_key(model: &mut Model, key: NavKey, effects: &
         NavKey::Down | NavKey::Up => {
             let current = Some(model.composer.draft_branch.highlighted);
             if let Some(next) = step_index(current, branches.len(), key == NavKey::Down) {
-                let item = format!("draft-branch-{}", branches[next].name);
                 model.composer.draft_branch.highlighted = next;
-                effects.push(Effect::ScrollIntoView {
-                    list: DRAFT_BRANCH_LIST,
-                    item,
-                });
             }
         }
         NavKey::Enter => {

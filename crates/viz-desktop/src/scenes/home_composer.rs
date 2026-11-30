@@ -119,6 +119,14 @@ pub(super) fn home_project_menu(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
+/// Home State B with the Context Strip branch picker open on cached refs.
+pub(super) fn draft_branches(s: &mut Desktop) {
+    home_project(s);
+    s.model.composer.draft_branch.highlighted = 1;
+    s.model.composer.open_picker = Some(Picker::DraftBranch);
+    s.sync_widgets_from_model();
+}
+
 /// Home State B: Project selected (`"What should we build in Workbench?"`)
 /// with the bottom Context Strip showing Environment, Worktree mode, Branch,
 /// and Access Mode.

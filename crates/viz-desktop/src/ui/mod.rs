@@ -12,6 +12,7 @@ mod feedback;
 
 mod entity;
 mod icons;
+mod options;
 mod project_icon;
 mod row;
 mod surface;
@@ -36,6 +37,7 @@ pub use self::{
         STAR_FILLED, STOP, TERMINAL, TEXT_WRAP, THREAD, TIMER, TRASH, TRIANGLE_ALERT, UNLOCK,
         WRENCH, ZAP, harness_icon, harness_mark, kit_glyphs, swap_kit_icon,
     },
+    options::{option_key, option_list, option_title, option_trailing},
     project_icon::{project_icon, project_mark},
     row::{RowDensity, list_header, list_row},
     surface::{

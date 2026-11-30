@@ -1,8 +1,10 @@
 //! Searchable branch / base-ref combobox for the Home bottom Context Strip,
 //! reusing cached project checkouts.
 
+use std::rc::Rc;
+
 use rune::{El, KeyEvent, Tx};
-use rune_kit::Placement;
+use rune_kit::{Placement, PopupItem, PopupList};
 use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
 use super::context_strip::{close_picker, strip_pill};
@@ -10,11 +12,13 @@ use crate::{
     app::Desktop,
     model::{NewThread, Picker, draft_branch_options, worktree_label},
     theme::{S6, Theme},
-    ui::{self, RowDensity},
+    ui,
     update::{ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, Msg, SelectionMsg},
 };
 
 const BRANCH_POPOVER_WIDTH: f32 = 280.0;
+/// Height of a branch row, as compact list rows elsewhere.
+const COMPACT_ROW: f32 = 28.0;
 
 /// Renders the Branch / Base-ref selector pill in the Home Context Strip and
 /// mounts its searchable combobox popover when open.
@@ -109,9 +113,7 @@ fn popover(
         .draft_branch
         .highlighted
         .min(branches.len().saturating_sub(1));
-    let active_key = branches
-        .get(active_idx)
-        .map(|branch| format!("draft-branch-{}", branch.name));
+    let active_key = (!branches.is_empty()).then(|| ui::option_key(DRAFT_BRANCH_LIST, active_idx));
     let search = rune_kit::TextInput::new(&s.widgets.draft_branch_query)
         .placeholder("Search refs…")
         .leading_icon(&ui::SEARCH)
@@ -130,10 +132,35 @@ fn popover(
         .on_key(on_branch_key)
         .build(&t.k)
         .key(DRAFT_BRANCH_SEARCH);
-    let rows = branches
+    let items: Vec<PopupItem> = branches
         .iter()
         .enumerate()
-        .map(|(index, branch)| branch_row(branch, project, current, index == active_idx, t));
+        .map(|(index, branch)| branch_item(index, branch, project, current, index == active_idx, t))
+        .collect();
+    let choices: Rc<[(String, Option<String>)]> = branches
+        .iter()
+        .map(|branch| (branch.name.clone(), branch.upstream.clone()))
+        .collect();
+    let list = PopupList::new(DRAFT_BRANCH_LIST, "")
+        .label("Branches")
+        .items(items)
+        .active(Some(active_idx))
+        .on_active(|s: &mut Desktop, index| {
+            s.dispatch_local(Msg::Composer(ComposerMsg::DraftBranchHover(index)));
+        })
+        .on_choose(move |s: &mut Desktop, id, tx| {
+            let Some((name, upstream)) = id.parse::<usize>().ok().and_then(|i| choices.get(i))
+            else {
+                return;
+            };
+            s.dispatch(
+                Msg::Selection(SelectionMsg::ChooseDraftBranch {
+                    name: name.clone(),
+                    upstream: upstream.clone(),
+                }),
+                tx,
+            );
+        });
     let (empty_text, loading) = match s.model.cache().checkouts.get(&project.path) {
         None | Some(crate::model::AsyncSlot::Idle | crate::model::AsyncSlot::Loading(_)) => {
             ("Loading refs…", true)
@@ -143,10 +170,12 @@ fn popover(
     };
     let mut shell = ui::combobox_shell(DRAFT_BRANCH_LIST)
         .width(BRANCH_POPOVER_WIDTH)
-        .max_height(224.0)
-        .search(search)
-        .items(rows)
-        .empty(ui::list_status(empty_text, loading, t));
+        .search(search);
+    shell = if branches.is_empty() {
+        shell.empty(ui::list_status(empty_text, loading, t))
+    } else {
+        shell.list(ui::option_list(list, COMPACT_ROW, 224.0, t))
+    };
     if is_new_worktree {
         shell = shell.footer(
             rune_kit::Switch::new(remote_base)
@@ -168,13 +197,14 @@ fn popover(
     );
 }
 
-fn branch_row(
+fn branch_item(
+    index: usize,
     branch: &GitBranch,
     project: &Project,
     current: Option<&str>,
     highlighted: bool,
     t: &Theme,
-) -> El {
+) -> PopupItem {
     let selected = current == Some(branch.name.as_str());
     let tag = if selected {
         "current"
@@ -187,26 +217,13 @@ fn branch_row(
     } else {
         ""
     };
-    let name = branch.name.clone();
-    let upstream = branch.upstream.clone();
-    let mut row = ui::list_row(format!("draft-branch-{}", branch.name), &branch.name)
-        .density(RowDensity::Compact)
-        .selected(selected)
-        .highlighted(highlighted)
-        .focus_ring_for(DRAFT_BRANCH_SEARCH)
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(
-                Msg::Selection(SelectionMsg::ChooseDraftBranch {
-                    name: name.clone(),
-                    upstream: upstream.clone(),
-                }),
-                tx,
-            );
-        });
-    if !tag.is_empty() {
-        row = row.detail(tag);
-    }
-    row.build(t)
+    PopupItem::new(index.to_string(), &branch.name)
+        .label_with(ui::option_title(&branch.name, highlighted || selected, t))
+        .trailing(ui::option_trailing(
+            (!tag.is_empty()).then_some(tag),
+            selected,
+            t,
+        ))
 }
 
 fn on_branch_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {

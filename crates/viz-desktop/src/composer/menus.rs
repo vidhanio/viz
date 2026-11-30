@@ -3,7 +3,7 @@
 //! and `$` skills.
 
 use rune::{Color, El, col, icon, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Placement, PopupItem, PopupList, PopupRowMetrics};
+use rune_kit::{Badge, BadgeVariant, Placement, PopupItem, PopupList};
 use viz_client::protocol::{
     Attention, FileSearchKind, FileSearchMatch, Shelf, TaskStatus, ThreadStatus,
 };
@@ -16,7 +16,7 @@ use crate::{
         matching_threads_and_tasks,
     },
     theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme},
-    ui::{self, MENU_INSET},
+    ui,
     update::{COMPLETION_LIST, ComposerMsg, Msg},
 };
 
@@ -26,8 +26,6 @@ const ANCHOR: &str = "composer-card";
 const WIDTH: f32 = 468.0;
 /// Maximum height of the scrollable result list in points.
 const MAX_LIST_HEIGHT: f32 = 316.0;
-/// Maximum height of the rows inside the list's [`MENU_INSET`] padding.
-const ROWS_MAX_HEIGHT: f32 = MAX_LIST_HEIGHT - 2.0 * MENU_INSET;
 /// Fixed height of the pinned `^` thinking-level bar in points.
 const THINKING_BAR_HEIGHT: f32 = 34.0;
 
@@ -165,7 +163,6 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     let footer = footer_hints(thinking_hint, token.kind == CompletionKind::Model, t);
     let mut shell = ui::combobox_shell(COMPLETION_LIST)
         .width(width)
-        .max_height(MAX_LIST_HEIGHT)
         .header(header)
         .footer_raw(footer);
     shell = if rows.is_empty() {
@@ -248,16 +245,10 @@ fn footer_hints(show_thinking: bool, is_model_mode: bool, t: &Theme) -> El {
 /// scrolls the highlighted one into view, and moves the highlight with the
 /// pointer, while focus and typing stay in the draft.
 fn list(kind: CompletionKind, title: &str, rows: Vec<PopupItem>, active: usize, t: &Theme) -> El {
-    let mut kit = t.overlay.clone();
-    kit.metrics.popup_row = Some(PopupRowMetrics {
-        height: row_height(kind),
-        radius: RADIUS_XS,
-    });
     let list = PopupList::new(COMPLETION_LIST, "")
         .label(title)
         .items(rows)
         .active(Some(active))
-        .max_height(ROWS_MAX_HEIGHT)
         .on_active(|s: &mut Desktop, index| {
             s.dispatch_local(Msg::Composer(ComposerMsg::CompletionHover(index)));
         })
@@ -270,9 +261,8 @@ fn list(kind: CompletionKind, title: &str, rows: Vec<PopupItem>, active: usize, 
                 Msg::Composer(ComposerMsg::ChooseCompletion { index, cursor }),
                 tx,
             );
-        })
-        .build_list(&kit);
-    col().w_full().padding(MENU_INSET).child(list)
+        });
+    ui::option_list(list, row_height(kind), MAX_LIST_HEIGHT, t)
 }
 
 /// Every row of a kind shares one height, since the list is virtual: two

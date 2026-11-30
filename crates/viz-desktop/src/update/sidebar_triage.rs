@@ -7,7 +7,7 @@ use viz_client::protocol::{ThreadId, TriageAction};
 use super::{
     NavKey,
     selection::{apply_thread_change, prepare_draft},
-    sidebar::{INLINE_RENAME_INPUT, PROJECT_FILTER_LIST, close_project_filter},
+    sidebar::{INLINE_RENAME_INPUT, close_project_filter},
 };
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
@@ -42,12 +42,7 @@ pub(super) fn handle_filter_key(
         NavKey::Down | NavKey::Up => {
             let current = Some(model.sidebar.filter_active);
             if let Some(next) = step_index(current, options.len(), key == NavKey::Down) {
-                let item = options[next].key();
                 model.sidebar.filter_active = next;
-                effects.push(Effect::ScrollIntoView {
-                    list: PROJECT_FILTER_LIST,
-                    item,
-                });
             }
         }
         NavKey::Enter => {

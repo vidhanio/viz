@@ -60,16 +60,6 @@ pub enum ProjectFilterOption<'a> {
 }
 
 impl ProjectFilterOption<'_> {
-    /// Stable key for listbox rows and active-descendant attributes.
-    #[must_use]
-    pub fn key(self) -> String {
-        match self {
-            Self::All { .. } => "project-filter-all".to_owned(),
-            Self::Project { project, .. } => format!("project-filter-{}", project.path),
-            Self::NoProject { .. } => "project-filter-none".to_owned(),
-        }
-    }
-
     /// Filter value applied when this option is chosen.
     #[must_use]
     pub fn to_filter(self) -> ProjectFilter {

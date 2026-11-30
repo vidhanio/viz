@@ -20,15 +20,6 @@ pub enum HomeProjectOption<'a> {
 }
 
 impl HomeProjectOption<'_> {
-    /// Stable element key for listbox rows and active-descendant wiring.
-    #[must_use]
-    pub fn key(self) -> String {
-        match self {
-            Self::Project(project) => format!("home-project-{}", project.path),
-            Self::NoProject => "home-project-none".to_owned(),
-        }
-    }
-
     /// Project path assigned when selected (`None` for `"No project"`).
     #[must_use]
     pub fn path(self) -> Option<String> {

@@ -86,6 +86,7 @@ pub const SCENES: &[Scene] = &[
     ("sidebar-collapsed", sidebar::collapsed),
     ("home-no-project", home_composer::home_no_project),
     ("home-project-menu", home_composer::home_project_menu),
+    ("draft-branches", home_composer::draft_branches),
     ("home-project", home_composer::home_project),
     ("home-empty", home_composer::home_empty),
     ("composer-chips", home_composer::composer_chips),

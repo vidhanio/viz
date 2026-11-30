@@ -4,20 +4,24 @@
 //! remaining registered projects, and `"No project"`, with search filtering,
 //! thread counts, project monograms/icons, and keyboard navigation.
 
+use std::rc::Rc;
+
 use rune::{El, KeyEvent, Tx, icon};
-use rune_kit::Placement;
+use rune_kit::{Placement, PopupItem, PopupList};
 
 use crate::{
     app::Desktop,
     model::{ProjectFilter, ProjectFilterOption, project_filter_options},
     theme::{ICON_MD, S6, Theme},
-    ui::{self, RowDensity},
+    ui,
     update::{Msg, NavKey, PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST, SidebarMsg},
 };
 
 /// Element key of the Row 2 filter trigger button used as the combobox anchor.
 pub(super) const FILTER_TRIGGER_KEY: &str = "sidebar-project-filter-trigger";
 const COMBOBOX_WIDTH: f32 = 248.0;
+/// Height of a project row, as compact list rows elsewhere.
+const COMPACT_ROW: f32 = 28.0;
 
 /// Mounts the searchable project filter combobox into `layer` while open.
 pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
@@ -27,7 +31,7 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
     }
     let options = project_filter_options(m, now);
     let active_idx = m.sidebar.filter_active.min(options.len().saturating_sub(1));
-    let active_key = options.get(active_idx).map(|opt| opt.key());
+    let active_key = (!options.is_empty()).then(|| ui::option_key(PROJECT_FILTER_LIST, active_idx));
 
     let search = {
         let input = rune_kit::TextInput::new(&s.widgets.project_filter_query)
@@ -65,27 +69,48 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
     .build(&t.k)
     .key(PROJECT_FILTER_INPUT);
 
-    let items: Vec<El> = options
+    let filters: Rc<[ProjectFilter]> = options.iter().map(|option| option.to_filter()).collect();
+    let empty = options.is_empty();
+    let items: Vec<PopupItem> = options
         .into_iter()
         .enumerate()
-        .map(|(index, option)| filter_row(s, option, index == active_idx, t))
+        .map(|(index, option)| filter_item(s, index, option, index == active_idx, t))
         .collect();
-
-    ui::combobox_shell(PROJECT_FILTER_LIST)
-        .width(COMBOBOX_WIDTH)
-        .max_height(280.0)
-        .search(search)
+    let list = PopupList::new(PROJECT_FILTER_LIST, "")
+        .label("Projects")
         .items(items)
-        .empty(ui::list_status("No matching projects", false, t))
-        .mount(
-            FILTER_TRIGGER_KEY,
-            Placement::BottomStart,
-            S6,
-            "Filter by project",
-            close,
-            t,
-            layer,
-        );
+        .active(Some(active_idx))
+        .on_active(|s: &mut Desktop, index| {
+            s.dispatch_local(Msg::Sidebar(SidebarMsg::ProjectFilterHover(index)));
+        })
+        .on_choose(move |s: &mut Desktop, id, tx| {
+            let Some(filter) = id.parse::<usize>().ok().and_then(|i| filters.get(i)) else {
+                return;
+            };
+            tx.instant();
+            s.dispatch(
+                Msg::Sidebar(SidebarMsg::SetProjectFilter(filter.clone())),
+                tx,
+            );
+        });
+
+    let shell = ui::combobox_shell(PROJECT_FILTER_LIST)
+        .width(COMBOBOX_WIDTH)
+        .search(search);
+    let shell = if empty {
+        shell.empty(ui::list_status("No matching projects", false, t))
+    } else {
+        shell.list(ui::option_list(list, COMPACT_ROW, 280.0, t))
+    };
+    shell.mount(
+        FILTER_TRIGGER_KEY,
+        Placement::BottomStart,
+        S6,
+        "Filter by project",
+        close,
+        t,
+        layer,
+    );
 }
 
 fn close(s: &mut Desktop) {
@@ -104,10 +129,14 @@ fn on_filter_key(s: &mut Desktop, ev: &KeyEvent, now: i64, tx: &mut Tx) -> bool 
     true
 }
 
-fn filter_row(s: &Desktop, option: ProjectFilterOption<'_>, highlighted: bool, t: &Theme) -> El {
-    let target = option.to_filter();
-    let selected = s.model.sidebar.project_filter == target;
-    let key = option.key();
+fn filter_item(
+    s: &Desktop,
+    index: usize,
+    option: ProjectFilterOption<'_>,
+    highlighted: bool,
+    t: &Theme,
+) -> PopupItem {
+    let selected = s.model.sidebar.project_filter == option.to_filter();
     let (label, count, leading) = match option {
         ProjectFilterOption::All { count } => (
             "All projects",
@@ -129,24 +158,11 @@ fn filter_row(s: &Desktop, option: ProjectFilterOption<'_>, highlighted: bool, t
                 .a11y_hidden(),
         ),
     };
-
-    let mut row = ui::list_row(key, label)
-        .density(RowDensity::Compact)
-        .leading(leading)
-        .selected(selected)
-        .highlighted(highlighted)
-        .focus_ring_for(PROJECT_FILTER_INPUT)
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            tx.instant();
-            s.dispatch(
-                Msg::Sidebar(SidebarMsg::SetProjectFilter(target.clone())),
-                tx,
-            );
-        });
-    if count > 0 {
-        row = row.detail(count.to_string());
-    }
-    row.build(t)
+    let count = (count > 0).then(|| count.to_string());
+    PopupItem::new(index.to_string(), label)
+        .leading(leading.a11y_hidden())
+        .label_with(ui::option_title(label, highlighted || selected, t))
+        .trailing(ui::option_trailing(count.as_deref(), selected, t))
 }
 
 /// Display label and leading mark for the conditional active project filter

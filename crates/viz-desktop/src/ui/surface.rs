@@ -9,8 +9,8 @@ use crate::{
     motion,
     theme::{
         CARD_INSET, COMPOSER_DRAWER_INSET, COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, HAIRLINE,
-        ICON_SMALL, RADIUS_CARD, RADIUS_CONTROL, RADIUS_XS, S2, S4, S6, S8, S10, S12, S16, S28,
-        Size, Theme,
+        ICON_SMALL, RADIUS_CARD, RADIUS_CONTROL, RADIUS_XS, S4, S6, S8, S10, S12, S16, S28, Size,
+        Theme,
     },
 };
 
@@ -155,35 +155,29 @@ pub fn anchored_popover(
         .motion_intent(rune::MotionIntent::CUT)
 }
 
-/// Reusable flat combobox / command-palette / completion shell: optional
-/// header or plain search input, hairline rules, instant-update scrollable
-/// list with linear fades (or a custom/virtual list viewport), empty or
-/// loading fallback, optional pinned strip, and optional footer.
+/// Reusable flat combobox / completion shell: optional header or plain search
+/// input, hairline rules, a list (usually [`super::option_list`]) or an empty
+/// or loading fallback, optional pinned strip, and optional footer.
 pub struct ComboboxShell {
     key: String,
     width: f32,
-    max_height: f32,
     header: Option<El>,
     search: Option<El>,
     list: Option<El>,
-    items: Vec<El>,
     empty: Option<El>,
     strip: Option<El>,
     footer: Option<El>,
     footer_padded: bool,
 }
 
-/// Starts a flat [`ComboboxShell`] whose scroll viewport is keyed `key`, so
-/// reducers can pass the same constant to `Effect::ScrollIntoView`.
+/// Starts a flat [`ComboboxShell`] keyed `key`.
 pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
     ComboboxShell {
         key: key.into(),
         width: 280.0,
-        max_height: 280.0,
         header: None,
         search: None,
         list: None,
-        items: Vec::new(),
         empty: None,
         strip: None,
         footer: None,
@@ -195,12 +189,6 @@ impl ComboboxShell {
     /// Sets the shell's fixed width in points (default `280pt`).
     pub const fn width(mut self, points: f32) -> Self {
         self.width = points;
-        self
-    }
-
-    /// Sets the scrollable list's maximum height in points (default `280pt`).
-    pub const fn max_height(mut self, points: f32) -> Self {
-        self.max_height = points;
         self
     }
 
@@ -217,16 +205,9 @@ impl ComboboxShell {
         self
     }
 
-    /// Supplies a custom scroll list viewport (for example virtual rows),
-    /// bypassing the built-in list wrapper when non-empty.
+    /// Sets the scrollable list, shown instead of [`Self::empty`].
     pub fn list(mut self, viewport: El) -> Self {
         self.list = Some(viewport);
-        self
-    }
-
-    /// Populates the scrollable option rows.
-    pub fn items(mut self, items: impl IntoIterator<Item = El>) -> Self {
-        self.items = items.into_iter().collect();
         self
     }
 
@@ -278,31 +259,8 @@ impl ComboboxShell {
 
         if let Some(list) = self.list {
             shell = shell.child(list);
-        } else if self.items.is_empty() {
-            if let Some(empty) = self.empty {
-                shell = shell.child(row().w_full().padding(S12).center().child(empty));
-            }
-        } else {
-            let list = col()
-                .key(format!("{}-list", self.key))
-                .role("listbox")
-                .w_full()
-                .padding(MENU_INSET)
-                .gap(S2)
-                .instant_changes()
-                .children(self.items);
-            let viewport = col()
-                .key(&self.key)
-                .w_full()
-                .max_h(self.max_height)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_fade(ScrollFade::strength(S16).linear())
-                .scroll_margin(S8)
-                .child(list)
-                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.overlay));
-            shell = shell.child(viewport);
+        } else if let Some(empty) = self.empty {
+            shell = shell.child(row().w_full().padding(S12).center().child(empty));
         }
 
         if let Some(strip) = self.strip {

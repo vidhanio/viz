@@ -2,20 +2,24 @@
 //! `combobox_shell` with pinned projects, hover/pinned pin toggles, remote
 //! environment badge, `"No project"`, and `"Add project"` footer).
 
+use std::rc::Rc;
+
 use rune::{El, KeyEvent, Tx, icon, row, text};
-use rune_kit::Placement;
+use rune_kit::{Placement, PopupItem, PopupList};
 
 use super::PROJECT_TRIGGER_KEY;
 use crate::{
     app::Desktop,
     model::{HomeProjectOption, home_project_options},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S4, S6, S8, Theme},
-    ui::{self, RowDensity},
+    ui,
     update::{ComposerMsg, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH, Msg, SelectionMsg},
 };
 
 /// Width of the Home hero Project Picker combobox popup (`w-72` = `288pt`).
 const PROJECT_PICKER_WIDTH: f32 = 288.0;
+/// Height of a project row, as compact list rows elsewhere.
+const COMPACT_ROW: f32 = 28.0;
 
 /// Mounts the searchable Home hero Project Picker combobox popover anchored
 /// beneath [`PROJECT_TRIGGER_KEY`].
@@ -27,7 +31,7 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .home_project
         .highlighted
         .min(options.len().saturating_sub(1));
-    let active_key = options.get(active_idx).map(|opt| opt.key());
+    let active_key = (!options.is_empty()).then(|| ui::option_key(HOME_PROJECT_LIST, active_idx));
 
     let search = rune_kit::TextInput::new(&s.widgets.home_project_query)
         .placeholder("Search projects...")
@@ -55,13 +59,61 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .as_deref()
         .filter(|env| !m.is_local_env(env));
 
-    let items: Vec<El> = options
+    let paths: Rc<[Option<String>]> = options.iter().map(|option| option.path()).collect();
+    let empty = options.is_empty();
+    let items: Vec<PopupItem> = options
         .into_iter()
         .enumerate()
-        .map(|(index, option)| picker_row(option, current_path, remote_env, index == active_idx, t))
+        .map(|(index, option)| {
+            picker_item(
+                index,
+                option,
+                current_path,
+                remote_env,
+                index == active_idx,
+                t,
+            )
+        })
         .collect();
+    let list = PopupList::new(HOME_PROJECT_LIST, "")
+        .label("Projects")
+        .items(items)
+        .active(Some(active_idx))
+        .on_active(|s: &mut Desktop, index| {
+            s.dispatch_local(Msg::Composer(ComposerMsg::HomeProjectHover(index)));
+        })
+        .on_choose(move |s: &mut Desktop, id, tx| {
+            let Some(path) = id.parse::<usize>().ok().and_then(|i| paths.get(i)) else {
+                return;
+            };
+            s.dispatch(
+                Msg::Selection(SelectionMsg::ChooseDraftProject(path.clone())),
+                tx,
+            );
+        });
 
-    let footer = row()
+    let shell = ui::combobox_shell(HOME_PROJECT_LIST)
+        .width(PROJECT_PICKER_WIDTH)
+        .search(search);
+    let shell = if empty {
+        shell.empty(ui::list_status("No matching projects", false, t))
+    } else {
+        shell.list(ui::option_list(list, COMPACT_ROW, 240.0, t))
+    };
+    shell.footer(add_project_row(t)).mount(
+        PROJECT_TRIGGER_KEY,
+        Placement::Bottom,
+        S6,
+        "Choose project",
+        close_project_picker,
+        t,
+        layer,
+    );
+}
+
+/// The footer row that opens project sources to add a project.
+fn add_project_row(t: &Theme) -> El {
+    row()
         .key("home-project-add")
         .role("button")
         .label("Add project")
@@ -96,55 +148,32 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                 .color(t.muted)
                 .group_color(t.text)
                 .a11y_hidden(),
-        );
-
-    ui::combobox_shell(HOME_PROJECT_LIST)
-        .width(PROJECT_PICKER_WIDTH)
-        .max_height(240.0)
-        .search(search)
-        .items(items)
-        .empty(ui::list_status("No matching projects", false, t))
-        .footer(footer)
-        .mount(
-            PROJECT_TRIGGER_KEY,
-            Placement::Bottom,
-            S6,
-            "Choose project",
-            close_project_picker,
-            t,
-            layer,
-        );
+        )
 }
 
-fn picker_row(
+fn picker_item(
+    index: usize,
     option: HomeProjectOption<'_>,
     current_path: Option<&str>,
     remote_env: Option<&str>,
     highlighted: bool,
     t: &Theme,
-) -> El {
+) -> PopupItem {
     match option {
         HomeProjectOption::NoProject => {
             let selected = current_path.is_none();
-            ui::list_row(option.key(), "No project")
-                .density(RowDensity::Compact)
+            PopupItem::new(index.to_string(), "No project")
                 .leading(
                     icon(&ui::MESSAGE_SQUARE_DASHED, ICON_MD)
                         .color(if selected { t.accent_text } else { t.faint })
                         .a11y_hidden(),
                 )
-                .selected(selected)
-                .highlighted(highlighted)
-                .focus_ring_for(HOME_PROJECT_SEARCH)
-                .on_press_tx(|s: &mut Desktop, tx| {
-                    s.dispatch(Msg::Selection(SelectionMsg::ChooseDraftProject(None)), tx);
-                })
-                .build(t)
+                .label_with(ui::option_title("No project", highlighted || selected, t))
+                .trailing(ui::option_trailing(None, selected, t))
         }
         HomeProjectOption::Project(project) => {
             let selected = current_path == Some(project.path.as_str());
             let pinned = project.settings.pinned;
-            let select_path = project.path.clone();
             let pin_path = project.path.clone();
 
             let mut trailing = row().gap(S4).center_y();
@@ -156,6 +185,7 @@ fn picker_row(
                         .a11y_hidden(),
                 );
             }
+            // The highlighted row is the hovered one, so its pin shows then.
             let pin_btn = row()
                 .key(format!("pin-{}", project.path))
                 .role("button")
@@ -175,7 +205,7 @@ fn picker_row(
                 .hover(t.hover_wash)
                 .focusable(false)
                 .preserve_focus_on_press(true)
-                .group_opacity(if pinned { 1.0 } else { 0.0 }, 1.0)
+                .opacity(if pinned || highlighted { 1.0 } else { 0.0 })
                 .on_press_tx(move |s: &mut Desktop, tx| {
                     s.dispatch(
                         Msg::Composer(ComposerMsg::ToggleProjectPin(pin_path.clone())),
@@ -187,22 +217,14 @@ fn picker_row(
                         .color(if pinned { t.accent_text } else { t.faint })
                         .a11y_hidden(),
                 );
-            trailing = trailing.child(pin_btn);
+            trailing = trailing
+                .child(pin_btn)
+                .child(ui::option_trailing(None, selected, t));
 
-            ui::list_row(option.key(), &project.name)
-                .density(RowDensity::Compact)
+            PopupItem::new(index.to_string(), &project.name)
                 .leading(ui::project_mark(Some(project), 16.0, t))
-                .selected(selected)
-                .highlighted(highlighted)
-                .focus_ring_for(HOME_PROJECT_SEARCH)
+                .label_with(ui::option_title(&project.name, highlighted || selected, t))
                 .trailing(trailing)
-                .on_press_tx(move |s: &mut Desktop, tx| {
-                    s.dispatch(
-                        Msg::Selection(SelectionMsg::ChooseDraftProject(Some(select_path.clone()))),
-                        tx,
-                    );
-                })
-                .build(t)
         }
     }
 }

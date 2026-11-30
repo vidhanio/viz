@@ -53,6 +53,8 @@ pub enum SidebarMsg {
     CloseProjectFilter,
     /// Project filter search text edited.
     ProjectFilterQueryChanged(String),
+    /// The pointer highlighted Project Filter Combobox option `index`.
+    ProjectFilterHover(usize),
     /// Keyboard navigation key inside the Project Filter Combobox.
     ProjectFilterKey {
         /// Navigation key.
@@ -215,6 +217,7 @@ pub(super) fn update(model: &mut Model, msg: SidebarMsg) -> Vec<Effect> {
             model.sidebar.filter_query = query;
             model.sidebar.filter_active = 0;
         }
+        SidebarMsg::ProjectFilterHover(index) => model.sidebar.filter_active = index,
         SidebarMsg::ProjectFilterKey { key, now } => {
             handle_filter_key(model, key, now, &mut effects);
         }
