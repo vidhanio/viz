@@ -280,10 +280,6 @@ pub(super) fn handle_completion_key(
             if let Some(next) = step_index(Some(current), count, key == NavKey::Down) {
                 model.composer.completion.highlighted = next;
                 model.composer.completion.thinking_index = None;
-                effects.push(Effect::ScrollIntoView {
-                    list: COMPLETION_LIST,
-                    item: format!("completion-row-{next}"),
-                });
             }
         }
         NavKey::Left | NavKey::Right if token.kind == CompletionKind::Model && count > 0 => {

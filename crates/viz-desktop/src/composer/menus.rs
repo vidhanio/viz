@@ -3,7 +3,7 @@
 //! and `$` skills.
 
 use rune::{Color, El, col, icon, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Placement};
+use rune_kit::{Badge, BadgeVariant, Placement, PopupItem, PopupList, PopupRowMetrics};
 use viz_client::protocol::{
     Attention, FileSearchKind, FileSearchMatch, Shelf, TaskStatus, ThreadStatus,
 };
@@ -16,7 +16,7 @@ use crate::{
         matching_threads_and_tasks,
     },
     theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme},
-    ui,
+    ui::{self, MENU_INSET},
     update::{COMPLETION_LIST, ComposerMsg, Msg},
 };
 
@@ -26,6 +26,8 @@ const ANCHOR: &str = "composer-card";
 const WIDTH: f32 = 468.0;
 /// Maximum height of the scrollable result list in points.
 const MAX_LIST_HEIGHT: f32 = 316.0;
+/// Maximum height of the rows inside the list's [`MENU_INSET`] padding.
+const ROWS_MAX_HEIGHT: f32 = MAX_LIST_HEIGHT - 2.0 * MENU_INSET;
 /// Fixed height of the pinned `^` thinking-level bar in points.
 const THINKING_BAR_HEIGHT: f32 = 34.0;
 
@@ -50,11 +52,12 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     let mut thinking_strip: Option<El> = None;
     let mut total_matches: Option<usize> = None;
     let mut loading = false;
-    let (sigil, sigil_color, title, rows, empty): (&str, Color, &str, Vec<El>, &str) =
+    let active;
+    let (sigil, sigil_color, title, rows, empty): (&str, Color, &str, Vec<PopupItem>, &str) =
         match token.kind {
             CompletionKind::File => {
                 let files = matching_files(m, &token.query);
-                let active = completion.highlighted.min(files.len().saturating_sub(1));
+                active = completion.highlighted.min(files.len().saturating_sub(1));
                 let empty = match &completion.files {
                     None if m.selection.selected().is_some() || m.project_path().is_some() => {
                         loading = true;
@@ -73,7 +76,7 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             CompletionKind::Model => {
                 let (models, total) = matching_models_counted(m, &token.query);
                 total_matches = Some(total);
-                let active = completion.highlighted.min(models.len().saturating_sub(1));
+                active = completion.highlighted.min(models.len().saturating_sub(1));
                 let any_thinking = models.iter().any(|entry| !entry.thinking_levels.is_empty());
                 if let Some(active_entry) = models.get(active) {
                     thinking_hint = !active_entry.thinking_levels.is_empty();
@@ -105,7 +108,7 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             }
             CompletionKind::Thread => {
                 let items = matching_threads_and_tasks(m, &token.query);
-                let active = completion.highlighted.min(items.len().saturating_sub(1));
+                active = completion.highlighted.min(items.len().saturating_sub(1));
                 let now = m.disclosure.tool_clock;
                 let rows = items
                     .iter()
@@ -122,7 +125,7 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             }
             CompletionKind::Slash => {
                 let commands = matching_commands(m, &token.query, token.range.start == 0);
-                let active = completion.highlighted.min(commands.len().saturating_sub(1));
+                active = completion.highlighted.min(commands.len().saturating_sub(1));
                 let rows = commands
                     .iter()
                     .enumerate()
@@ -138,11 +141,11 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             }
             CompletionKind::Skill => {
                 let skills = matching_skills(m, &token.query);
-                let active = completion.highlighted.min(skills.len().saturating_sub(1));
+                active = completion.highlighted.min(skills.len().saturating_sub(1));
                 let rows = skills
                     .iter()
                     .enumerate()
-                    .map(|(idx, entry)| skill_row(idx, entry, idx == active, t))
+                    .map(|(idx, entry)| skill_row(idx, entry, t))
                     .collect();
                 (
                     "$",
@@ -164,10 +167,12 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .width(width)
         .max_height(MAX_LIST_HEIGHT)
         .header(header)
-        .list_label(title)
-        .items(rows)
-        .empty(ui::list_status(empty, loading, t))
         .footer_raw(footer);
+    shell = if rows.is_empty() {
+        shell.empty(ui::list_status(empty, loading, t))
+    } else {
+        shell.list(list(token.kind, title, rows, active, t))
+    };
     if let Some(strip) = thinking_strip {
         shell = shell.strip(strip);
     }
@@ -239,39 +244,52 @@ fn footer_hints(show_thinking: bool, is_model_mode: bool, t: &Theme) -> El {
     ui::hint_bar(hints, Some((&["Esc"], "Close")), true, t).key("completion-footer")
 }
 
-fn row_shell(index: usize, active: bool, content: El, t: &Theme) -> El {
-    let mut item = row()
-        .key(format!("completion-row-{index}"))
-        .role("option")
-        .w_full()
-        .min_w(0.0)
-        .min_h(S32)
-        .px(S8)
-        .py(S6)
-        .gap(S8)
-        .center_y()
-        .radius(RADIUS_XS)
-        .fill(if active {
-            t.selected
-        } else {
-            Color::TRANSPARENT
+/// The result rows as a [`PopupList`]: it builds only the mounted rows,
+/// scrolls the highlighted one into view, and moves the highlight with the
+/// pointer, while focus and typing stay in the draft.
+fn list(kind: CompletionKind, title: &str, rows: Vec<PopupItem>, active: usize, t: &Theme) -> El {
+    let mut kit = t.overlay.clone();
+    kit.metrics.popup_row = Some(PopupRowMetrics {
+        height: row_height(kind),
+        radius: RADIUS_XS,
+    });
+    let list = PopupList::new(COMPLETION_LIST, "")
+        .label(title)
+        .items(rows)
+        .active(Some(active))
+        .max_height(ROWS_MAX_HEIGHT)
+        .on_active(|s: &mut Desktop, index| {
+            s.dispatch_local(Msg::Composer(ComposerMsg::CompletionHover(index)));
         })
-        .preserve_focus_on_press(true)
-        .on_press_tx(move |s: &mut Desktop, tx| {
+        .on_choose(|s: &mut Desktop, id, tx| {
+            let Ok(index) = id.parse() else {
+                return;
+            };
             let cursor = s.draft_cursor();
             s.dispatch(
                 Msg::Composer(ComposerMsg::ChooseCompletion { index, cursor }),
                 tx,
             );
         })
-        .child(content);
-    if !active {
-        item = item.hover(t.hover_wash).press(t.pressed_wash);
-    }
-    item
+        .build_list(&kit);
+    col().w_full().padding(MENU_INSET).child(list)
 }
 
-fn file_row(index: usize, file: &FileSearchMatch, active: bool, t: &Theme) -> El {
+/// Every row of a kind shares one height, since the list is virtual: two
+/// lines for commands, skills, threads and tasks, one for files and models.
+const fn row_height(kind: CompletionKind) -> f32 {
+    match kind {
+        CompletionKind::File | CompletionKind::Model => S32,
+        CompletionKind::Thread | CompletionKind::Slash | CompletionKind::Skill => 49.0,
+    }
+}
+
+/// A result row, chosen by its index and read by `label`.
+fn item(index: usize, label: impl Into<String>, body: El) -> PopupItem {
+    PopupItem::new(index.to_string(), label).label_with(body)
+}
+
+fn file_row(index: usize, file: &FileSearchMatch, active: bool, t: &Theme) -> PopupItem {
     let path = &file.path;
     let (dir, name) = match path.rsplit_once('/') {
         Some((dir, name)) if !name.is_empty() => (Some(dir), name),
@@ -312,7 +330,7 @@ fn file_row(index: usize, file: &FileSearchMatch, active: bool, t: &Theme) -> El
     } else {
         body = body.child(spacer());
     }
-    row_shell(index, active, body, t)
+    item(index, file.path.clone(), body)
 }
 
 fn model_row(
@@ -321,7 +339,7 @@ fn model_row(
     active: bool,
     selected_thinking: Option<usize>,
     t: &Theme,
-) -> El {
+) -> PopupItem {
     let harness_glyph = icon(ui::harness_icon(&entry.harness_id), ICON_MD)
         .color(if active {
             t.delegated
@@ -373,27 +391,21 @@ fn model_row(
                 )
             },
         );
-        let mut badge = row()
+        let badge = row()
             .key(format!("completion-levels-{index}"))
             .px(S6)
             .py(S2)
             .radius(RADIUS_XS)
             .fill(fill)
-            .preserve_focus_on_press(true)
             .child(text(label).font(t.micro_medium).color(ink).a11y_hidden());
-        if !active {
-            badge = badge
-                .role("button")
-                .label(format!("Configure thinking for {}", entry.model_label))
-                .hover(t.hover_wash)
-                .on_press(move |s: &mut Desktop| {
-                    s.dispatch_local(Msg::Composer(ComposerMsg::CompletionHover(index)));
-                });
-        }
         body = body.child(badge);
     }
 
-    row_shell(index, active, body, t)
+    item(
+        index,
+        format!("{} {}", entry.model_label, entry.harness_name),
+        body,
+    )
 }
 
 fn thinking_bar(
@@ -472,7 +484,7 @@ fn thread_mention_row(
     active: bool,
     now_ms: i64,
     t: &Theme,
-) -> El {
+) -> PopupItem {
     let (dot_color, lead_glyph, subtitle, badge_el): (
         Color,
         &'static rune::Icon,
@@ -582,10 +594,10 @@ fn thread_mention_row(
         .children(badge_el)
         .children(age.map(|label| text(label).font(t.micro).color(t.faint)));
 
-    row_shell(index, active, body, t)
+    item(index, entry.title.clone(), body)
 }
 
-fn slash_row(index: usize, entry: &SlashEntry, active: bool, t: &Theme) -> El {
+fn slash_row(index: usize, entry: &SlashEntry, active: bool, t: &Theme) -> PopupItem {
     let mut body =
         row()
             .w_full()
@@ -632,10 +644,10 @@ fn slash_row(index: usize, entry: &SlashEntry, active: bool, t: &Theme) -> El {
                 .a11y_hidden(),
         );
     }
-    row_shell(index, active, body, t)
+    item(index, format!("/{}", entry.name), body)
 }
 
-fn skill_row(index: usize, entry: &SkillEntry, active: bool, t: &Theme) -> El {
+fn skill_row(index: usize, entry: &SkillEntry, t: &Theme) -> PopupItem {
     let body = row()
         .w_full()
         .min_w(0.0)
@@ -668,5 +680,5 @@ fn skill_row(index: usize, entry: &SkillEntry, active: bool, t: &Theme) -> El {
                 .build(&t.k)
                 .a11y_hidden(),
         );
-    row_shell(index, active, body, t)
+    item(index, format!("${}", entry.name), body)
 }

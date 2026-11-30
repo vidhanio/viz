@@ -165,7 +165,6 @@ pub struct ComboboxShell {
     max_height: f32,
     header: Option<El>,
     search: Option<El>,
-    list_label: Option<String>,
     list: Option<El>,
     items: Vec<El>,
     empty: Option<El>,
@@ -183,7 +182,6 @@ pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
         max_height: 280.0,
         header: None,
         search: None,
-        list_label: None,
         list: None,
         items: Vec::new(),
         empty: None,
@@ -216,12 +214,6 @@ impl ComboboxShell {
     /// `.plain()`).
     pub fn search(mut self, input: El) -> Self {
         self.search = Some(input);
-        self
-    }
-
-    /// Sets the accessibility label on the built-in `listbox` container.
-    pub fn list_label(mut self, label: impl Into<String>) -> Self {
-        self.list_label = Some(label.into());
         self
     }
 
@@ -291,7 +283,7 @@ impl ComboboxShell {
                 shell = shell.child(row().w_full().padding(S12).center().child(empty));
             }
         } else {
-            let mut list = col()
+            let list = col()
                 .key(format!("{}-list", self.key))
                 .role("listbox")
                 .w_full()
@@ -299,9 +291,6 @@ impl ComboboxShell {
                 .gap(S2)
                 .instant_changes()
                 .children(self.items);
-            if let Some(label) = self.list_label {
-                list = list.label(label);
-            }
             let viewport = col()
                 .key(&self.key)
                 .w_full()
