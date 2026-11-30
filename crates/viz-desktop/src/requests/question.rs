@@ -245,7 +245,7 @@ fn editor(
                 .center_y()
                 .gap(S8)
                 .child(
-                    choice_button(option.label, index, disabled, Digits::Bare)
+                    choice_button(option.label, index, disabled, Digits::Alt)
                         .variant(ButtonVariant::Ghost)
                         .control_size(Size::Small.kit())
                         .state(ui::toggle_state(active, disabled))

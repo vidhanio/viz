@@ -293,6 +293,14 @@ pub enum PaletteCommand {
     Scratch,
     /// Show or hide the sidebar.
     Sidebar,
+    /// Settle the selected thread, or reopen it once settled.
+    Settle,
+    /// Snooze the selected thread until a preset wake time.
+    Snooze(super::SnoozePreset),
+    /// End the selected thread's snooze.
+    Wake,
+    /// Mark the selected thread read, or unread once read.
+    Read,
     /// Archive or unarchive the selected thread.
     Archive,
     /// Confirm deleting the selected thread.

@@ -172,7 +172,6 @@ pub struct ComboboxShell {
     strip: Option<El>,
     footer: Option<El>,
     footer_padded: bool,
-    nested: bool,
 }
 
 /// Starts a flat [`ComboboxShell`] whose scroll viewport is keyed `key`, so
@@ -191,7 +190,6 @@ pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
         strip: None,
         footer: None,
         footer_padded: true,
-        nested: false,
     }
 }
 
@@ -199,13 +197,6 @@ impl ComboboxShell {
     /// Sets the shell's fixed width in points (default `280pt`).
     pub const fn width(mut self, points: f32) -> Self {
         self.width = points;
-        self
-    }
-
-    /// Uses the second dark-mode elevation step when the combobox opens on top
-    /// of another raised overlay surface.
-    pub const fn nested(mut self, nested: bool) -> Self {
-        self.nested = nested;
         self
     }
 
@@ -336,12 +327,7 @@ impl ComboboxShell {
                 footer
             });
         }
-        let fill = if self.nested {
-            t.surface_nested
-        } else {
-            t.surface_raised
-        };
-        overlay_fill_surface(shell, RADIUS_CONTROL, fill, t)
+        overlay_fill_surface(shell, RADIUS_CONTROL, t.surface_raised, t)
     }
 
     /// Builds the combobox shell as a modal anchored dialog with a

@@ -388,6 +388,14 @@ pub(super) fn update(model: &mut Model, msg: ServerMsg) -> Vec<Effect> {
             target,
             loaded,
         } => apply_attachments_loaded(model, scope, target, loaded, &mut effects),
+        ServerMsg::Triaged {
+            thread,
+            settled,
+            undo_title,
+            prior,
+        } => {
+            super::sidebar_triage::triaged(model, thread, settled, undo_title, prior, &mut effects);
+        }
         ServerMsg::MutationOk { op_id, rev } => {
             let cache = model.cache_mut();
             cache.edits.acknowledge(op_id, rev, cache.rev);

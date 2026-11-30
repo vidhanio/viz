@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
-use viz_client::protocol::{EntryAnchor, ThreadId, TriageAction};
+use viz_client::protocol::{EntryAnchor, Shelf, ThreadId, TriageAction};
 
 use super::{
     NavKey, projects,
     selection::{apply_thread_change, prepare_draft, select_thread},
     sidebar::open_edit,
+    sidebar_triage::apply_triage,
 };
 use crate::{
     effects::{EditSync, EditTarget, Effect, ServerEffect, ThreadChange},
@@ -283,7 +284,8 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
         .selection
         .selected()
         .and_then(|id| model.summary(id))
-        .map(|thread| (thread.id, thread.lifecycle.archived));
+        .map(|thread| (thread.id, thread.shelf, thread.lifecycle.clone()));
+    let now = model.clock_ms();
     match command {
         PaletteCommand::AddProject
         | PaletteCommand::Projects
@@ -306,9 +308,42 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
             });
             effects.push(Effect::SavePrefs(model.to_prefs()));
         }
+        PaletteCommand::Settle => {
+            if let Some((id, shelf, _)) = thread {
+                let (action, undo) = if shelf == Shelf::Settled {
+                    (TriageAction::Reopen, None)
+                } else {
+                    (TriageAction::Settle, Some("Thread settled"))
+                };
+                apply_triage(model, id, action, undo, now, effects);
+            }
+        }
+        PaletteCommand::Snooze(preset) => {
+            if let Some((id, ..)) = thread {
+                let action = TriageAction::Snooze {
+                    until: preset.until_ms(now),
+                };
+                apply_triage(model, id, action, Some("Thread snoozed"), now, effects);
+            }
+        }
+        PaletteCommand::Wake => {
+            if let Some((id, ..)) = thread {
+                apply_triage(model, id, TriageAction::Wake, None, now, effects);
+            }
+        }
+        PaletteCommand::Read => {
+            if let Some((id, _, lifecycle)) = thread {
+                let action = if lifecycle.unread {
+                    TriageAction::MarkRead
+                } else {
+                    TriageAction::MarkUnread
+                };
+                apply_triage(model, id, action, None, now, effects);
+            }
+        }
         PaletteCommand::Archive => {
-            if let Some((id, archived)) = thread {
-                let action = if archived {
+            if let Some((id, _, lifecycle)) = thread {
+                let action = if lifecycle.archived {
                     TriageAction::Unarchive
                 } else {
                     TriageAction::Archive
@@ -317,7 +352,7 @@ fn run_command(model: &mut Model, command: PaletteCommand, effects: &mut Vec<Eff
             }
         }
         PaletteCommand::Delete => {
-            if let Some((id, _)) = thread {
+            if let Some((id, ..)) = thread {
                 open_edit(model, SidebarEdit::DeleteThread(id));
             }
         }

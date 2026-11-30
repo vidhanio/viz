@@ -295,6 +295,12 @@ pub enum ServerEffect {
         /// Mode to apply.
         access: Option<viz_client::protocol::AccessMode>,
     },
+    /// Apply a triage action initiated by the user.
+    Triage {
+        thread: ThreadId,
+        action: viz_client::protocol::TriageAction,
+        undo_title: Option<&'static str>,
+    },
     /// Update or triage an existing thread, paired with an optional optimistic
     /// `op_id`.
     Update {

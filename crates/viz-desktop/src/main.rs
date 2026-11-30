@@ -96,7 +96,8 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
                         .build(t),
                 )
                 .child(ui::rule(t))
-                .child(details.w_full().grow(1.0).shrink()),
+                .child(details.w_full().grow(1.0).shrink())
+                .children(composer::composer(s, t, &mut overlays)),
             details => {
                 let conversation = col()
                     .key("main")

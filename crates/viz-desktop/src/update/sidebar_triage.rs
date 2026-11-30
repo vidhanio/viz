@@ -1,4 +1,4 @@
-//! Sidebar triage helpers: optimistic lifecycle mutations with 5-second undo
+//! Sidebar triage helpers: lifecycle mutations with 5-second undo
 //! toasts, inline rename, project filter keyboard nav,
 //! and confirmation/rename dialog submission.
 
@@ -69,7 +69,7 @@ pub(super) fn apply_triage(
     thread: ThreadId,
     action: TriageAction,
     undo_title: Option<&'static str>,
-    now: i64,
+    _now: i64,
     effects: &mut Vec<Effect>,
 ) {
     model.sidebar.menu = None;
@@ -79,35 +79,35 @@ pub(super) fn apply_triage(
     if !model.connected() {
         return;
     }
-    let undo_info = undo_title.and_then(|title| {
-        let summary = model.summary(thread)?;
-        Some((
-            title,
-            thread_title(summary).to_owned(),
-            UndoTriage {
-                thread,
-                prior: summary.lifecycle.clone(),
-            },
-        ))
-    });
-    let settling_selected =
-        matches!(action, TriageAction::Settle) && model.selection.selected() == Some(thread);
-    let next_after_settle = settling_selected
-        .then(|| next_active_after_settle(model, thread, now))
-        .flatten();
-    apply_thread_change(model, thread, ThreadChange::Triage(action), effects);
-    if settling_selected {
-        if let Some(next) = next_after_settle {
+    effects.push(Effect::Server(ServerEffect::Triage {
+        thread,
+        action,
+        undo_title,
+    }));
+}
+
+pub(super) fn triaged(
+    model: &mut Model,
+    thread: ThreadId,
+    settled: bool,
+    undo_title: Option<&'static str>,
+    prior: viz_client::protocol::Lifecycle,
+    effects: &mut Vec<Effect>,
+) {
+    if settled && model.selection.selected() == Some(thread) {
+        if let Some(next) = next_active_after_settle(model, thread, model.clock_ms()) {
             super::selection::select_thread(model, next, effects);
         } else {
             super::selection::clear_selection(model, effects);
         }
     }
-    if let Some((title, detail, undo)) = undo_info {
+    if let Some(title) = undo_title {
         effects.push(Effect::UndoToast {
             title: title.to_owned(),
-            detail: Some(detail),
-            undo,
+            detail: model
+                .summary(thread)
+                .map(|summary| thread_title(summary).to_owned()),
+            undo: UndoTriage { thread, prior },
             secs: UNDO_TOAST_SECS,
         });
     }
@@ -118,7 +118,9 @@ pub(super) fn apply_triage(
 fn next_active_after_settle(model: &Model, settling: ThreadId, now: i64) -> Option<ThreadId> {
     let outline = crate::model::SidebarOutline::derive(model, now);
     let visible: Vec<ThreadId> = outline.working.into_iter().chain(outline.active).collect();
-    let idx = visible.iter().position(|&id| id == settling)?;
+    let Some(idx) = visible.iter().position(|&id| id == settling) else {
+        return visible.first().copied();
+    };
     visible.get(idx + 1).copied().or_else(|| {
         idx.checked_sub(1)
             .and_then(|prev| visible.get(prev).copied())

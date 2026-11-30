@@ -48,7 +48,6 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
         .key(crate::update::GIT_BRANCH_SEARCH);
     let mut shell = ui::combobox_shell("git-branch-scroll")
         .width(CARD_WIDTH)
-        .nested(s.model.panels.details_open)
         .search(search);
     shell = if count == 0 {
         let loading = git.branches.is_none() && git.error.is_none();

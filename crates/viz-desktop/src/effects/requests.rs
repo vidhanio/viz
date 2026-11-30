@@ -108,6 +108,30 @@ impl Session<'_> {
         });
     }
 
+    pub(super) fn triage(
+        &mut self,
+        thread: ThreadId,
+        action: viz_client::protocol::TriageAction,
+        undo_title: Option<&'static str>,
+    ) {
+        let client = self.client.clone();
+        self.spawn_outcome(async move {
+            let settled = matches!(action, viz_client::protocol::TriageAction::Settle);
+            match client.request(&TriageThread { thread, action }).await {
+                Ok(reply) => (
+                    Some(ServerMsg::Triaged {
+                        thread,
+                        settled,
+                        undo_title,
+                        prior: reply.prior,
+                    }),
+                    Ok(()),
+                ),
+                Err(error) => mutation_failure(None, error),
+            }
+        });
+    }
+
     pub(super) fn update_thread(
         &mut self,
         op_id: Option<crate::model::Ticket>,

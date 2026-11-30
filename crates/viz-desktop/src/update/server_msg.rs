@@ -15,6 +15,13 @@ use crate::{
 /// Events pushed from the background server runtime or blocking platform tasks.
 #[derive(Debug)]
 pub enum ServerMsg {
+    /// The server accepted an interactive triage action.
+    Triaged {
+        thread: ThreadId,
+        settled: bool,
+        undo_title: Option<&'static str>,
+        prior: viz_client::protocol::Lifecycle,
+    },
     /// Git status or RPC reply routed to [`super::git`].
     Git(super::GitMsg),
     /// Configured display endpoint string.

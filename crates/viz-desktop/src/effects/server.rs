@@ -611,6 +611,14 @@ impl Session<'_> {
                 self.harness_options(ticket, harness, model);
                 Ok(())
             }
+            ServerEffect::Triage {
+                thread,
+                action,
+                undo_title,
+            } => {
+                self.triage(thread, action, undo_title);
+                Ok(())
+            }
             ServerEffect::Update {
                 op_id,
                 thread,

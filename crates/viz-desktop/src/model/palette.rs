@@ -2,15 +2,18 @@
 
 use std::cmp::Reverse;
 
-use viz_client::protocol::{Project, SearchHit, ThreadSummary};
+use viz_client::protocol::{Project, SearchHit, Shelf, ThreadSummary};
 
-use super::{Model, PaletteChoice, PaletteCommand, filter::FuzzyRanker, thread_title};
+use super::{
+    Model, PaletteChoice, PaletteCommand, SnoozePreset, filter::FuzzyRanker,
+    sidebar::awaits_answer, thread_title,
+};
 
 const RECENT_LIMIT: usize = 12;
 const CHAT_LIMIT: usize = 24;
 
 /// All local commands in palette display order.
-pub const PALETTE_COMMANDS: [PaletteCommand; 12] = [
+pub const PALETTE_COMMANDS: [PaletteCommand; 19] = [
     PaletteCommand::NewThread,
     PaletteCommand::AddProject,
     PaletteCommand::Projects,
@@ -20,6 +23,13 @@ pub const PALETTE_COMMANDS: [PaletteCommand; 12] = [
     PaletteCommand::Environments,
     PaletteCommand::Scratch,
     PaletteCommand::Sidebar,
+    PaletteCommand::Settle,
+    PaletteCommand::Snooze(SnoozePreset::OneHour),
+    PaletteCommand::Snooze(SnoozePreset::ThreeHours),
+    PaletteCommand::Snooze(SnoozePreset::TomorrowMorning),
+    PaletteCommand::Snooze(SnoozePreset::NextMonday),
+    PaletteCommand::Wake,
+    PaletteCommand::Read,
     PaletteCommand::Archive,
     PaletteCommand::Delete,
     PaletteCommand::Stop,
@@ -40,6 +50,19 @@ impl PaletteCommand {
             Self::Environments => "Switch environment",
             Self::Scratch => "New thread without a project",
             Self::Sidebar => "Toggle sidebar",
+            Self::Settle if thread.is_some_and(|thread| thread.shelf == Shelf::Settled) => {
+                "Reopen thread"
+            }
+            Self::Settle => "Settle thread",
+            Self::Snooze(SnoozePreset::OneHour) => "Snooze for 1 hour",
+            Self::Snooze(SnoozePreset::ThreeHours) => "Snooze for 3 hours",
+            Self::Snooze(SnoozePreset::TomorrowMorning) => "Snooze until tomorrow 9:00 AM",
+            Self::Snooze(SnoozePreset::NextMonday) => "Snooze until next Monday",
+            Self::Wake => "Unsnooze thread",
+            Self::Read if thread.is_some_and(|thread| thread.lifecycle.unread) => {
+                "Mark thread read"
+            }
+            Self::Read => "Mark thread unread",
             Self::Archive if thread.is_some_and(|thread| thread.lifecycle.archived) => {
                 "Unarchive thread"
             }
@@ -72,6 +95,7 @@ impl PaletteCommand {
             return false;
         }
         let thread = model.selection.selected().and_then(|id| model.summary(id));
+        let open = thread.filter(|_| model.selection.new_thread().is_none());
         match self {
             Self::NewThread => model.selection.new_thread().is_none(),
             Self::AddProject | Self::Sidebar | Self::Scratch => true,
@@ -80,9 +104,10 @@ impl PaletteCommand {
             Self::Import => !model.harnesses().is_empty(),
             Self::Promote => thread.is_some_and(|thread| thread.project.is_none()),
             Self::Environments => model.connection.environments.len() > 1,
-            Self::Archive | Self::Delete => {
-                model.selection.new_thread().is_none() && thread.is_some()
-            }
+            Self::Settle => open.is_some_and(|thread| thread.shelf != Shelf::Working),
+            Self::Snooze(_) => open.is_some_and(|thread| !awaits_answer(thread)),
+            Self::Wake => open.is_some_and(|thread| thread.shelf == Shelf::Snoozed),
+            Self::Read | Self::Archive | Self::Delete => open.is_some(),
             Self::Stop => model.selection.selected().is_some() && model.busy(),
         }
     }
