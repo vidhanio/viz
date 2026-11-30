@@ -32,5 +32,8 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 viz-config.workspace = true
 viz-protocol.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
 [lints]
 workspace = true

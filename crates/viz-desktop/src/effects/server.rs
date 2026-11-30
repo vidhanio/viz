@@ -136,17 +136,22 @@ async fn run(
                         selected = thread;
                         continue;
                     }
-                    Ended::SetupFailed(error) => error,
+                    Ended::SetupFailed(error) => {
+                        reconnect.failed(&error);
+                        error
+                    }
                     Ended::Lost(error) => {
-                        reconnect.reset();
+                        reconnect.lost(&error);
                         toast(ui, "Lost the connection to the server", error.to_string());
                         error
                     }
                 }
             }
-            Err(error) => error,
+            Err(error) => {
+                reconnect.failed(&error);
+                error
+            }
         };
-        reconnect.failed(&lost);
         dispatch_global(ui, ServerMsg::StatusChanged(Status::from(&lost)));
         signal(&mut first);
         loop {
@@ -557,6 +562,17 @@ impl Session<'_> {
             } => {
                 if session == self.id {
                     self.submit(key, request, attachments);
+                } else {
+                    // Stamped before this session reached the UI (typically
+                    // while dialing). Answer as offline so the reducer
+                    // restores the draft instead of waiting forever.
+                    dispatch_global(
+                        self.ui,
+                        ServerMsg::SubmissionFinished {
+                            key,
+                            outcome: crate::model::submission::SubmissionOutcome::Unknown,
+                        },
+                    );
                 }
                 Ok(())
             }
