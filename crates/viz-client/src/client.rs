@@ -34,6 +34,10 @@ pub struct Connection {
     pub notifications: mpsc::Receiver<Notification>,
     /// The `hello` result.
     pub hello: Hello,
+    /// Whether the server shares this process's machine, so workspace paths in
+    /// its replies name files on the local filesystem. False when either side
+    /// lacks a machine identifier, since locality cannot then be established.
+    pub same_host: bool,
 }
 
 const _: () = {
@@ -106,10 +110,18 @@ impl Client {
         .await?;
         let client = Self { transport };
         tracing::debug!(%endpoint, environment = %hello.environment, "connected to viz server");
+        // The first lookup reads the machine id (or spawns a helper on macOS
+        // and Windows); later calls hit the process-wide cache.
+        let local = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
+            .await
+            .ok()
+            .flatten();
+        let same_host = local.as_deref() == Some(hello.host.as_str());
         Ok(Connection {
             client,
             notifications,
             hello,
+            same_host,
         })
     }
 

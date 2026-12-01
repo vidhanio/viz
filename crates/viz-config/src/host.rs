@@ -1,4 +1,4 @@
-//! Host identity shared by the daemon and local desktop.
+//! Host identity shared by the daemon and clients.
 
 use std::sync::OnceLock;
 

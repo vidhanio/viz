@@ -578,10 +578,6 @@ impl Session<'_> {
             }
         });
         *selected = self.watched;
-        let host = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
-            .await
-            .ok()
-            .flatten();
         let mut projects = workspace.state.projects;
         projects.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
         dispatch_global(
@@ -590,7 +586,7 @@ impl Session<'_> {
                 session: self.id,
                 version: hello.version,
                 environment: hello.environment,
-                local_host: host.as_deref() == Some(hello.host.as_str()),
+                local_host: self.driver.same_host(),
                 rev: workspace.seq,
                 environments: environments.environments,
                 harnesses: harnesses.harnesses,

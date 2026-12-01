@@ -73,6 +73,13 @@ impl Driver {
         &self.connection.hello
     }
 
+    /// Whether workspace paths on this connection are on the local filesystem.
+    /// See [`Connection::same_host`].
+    #[must_use]
+    pub const fn same_host(&self) -> bool {
+        self.connection.same_host
+    }
+
     /// Shares the request handle with jobs running on the same connection.
     #[must_use]
     pub fn requests(&self) -> Client {
