@@ -416,7 +416,7 @@ fn file_action(s: &Desktop, preview: &FilePreview, t: &Theme) -> Option<El> {
     {
         return None;
     }
-    let local = file.local_root.is_some();
+    let local = file.local;
     let (glyph, label) = if local {
         (&ui::EXTERNAL_LINK, "Open local file")
     } else {

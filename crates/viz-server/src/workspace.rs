@@ -8,6 +8,7 @@ mod checkouts;
 mod clones;
 pub(crate) mod decisions;
 mod drafts;
+mod files;
 mod folders;
 mod follow_ups;
 mod fork;
@@ -622,44 +623,53 @@ impl Workspace {
         }
     }
 
-    /// Reads one content-plane chunk for a file confined inside a thread or
-    /// project root. Mutable workspace images probe header dimensions first and
-    /// pass through via `read_range` when already within `max_px`, without an
-    /// in-RAM cache.
-    pub(crate) async fn read_file_chunk(
+    /// Resolves a client file path against an optional thread or project root.
+    pub(super) async fn resolve_file_path(
         &self,
-        root: viz_protocol::FileRoot,
+        root: Option<viz_protocol::FileRoot>,
         path: &str,
-        variant: viz_protocol::ContentVariant,
-        offset: u64,
-        len: usize,
-    ) -> Result<(Vec<u8>, u64, String, u64), Error> {
-        let rel =
-            viz_fs::RelPath::parse(path).map_err(|error| Error::invalid(error.to_string()))?;
-        let root_dir = match root {
-            viz_protocol::FileRoot::Thread { thread } => {
+    ) -> Result<PathBuf, Error> {
+        if Path::new(path).is_absolute() || path.starts_with('~') {
+            return files::resolve_path(None, path)
+                .map_err(|error| Error::invalid(error.to_string()));
+        }
+        let base = match root {
+            Some(viz_protocol::FileRoot::Thread { thread }) => Some(
                 self.db
                     .orm_read(move |db| {
                         Box::pin(async move { store::thread_cwd(db, thread).await })
                     })
-                    .await?
-            }
-            viz_protocol::FileRoot::Project { project } => {
+                    .await?,
+            ),
+            Some(viz_protocol::FileRoot::Project { project }) => Some(
                 self.db
                     .orm_read(move |db| {
                         Box::pin(async move {
                             Ok(store::StoredProject::require(db, &project).await?.path)
                         })
                     })
-                    .await?
-            }
+                    .await?,
+            ),
+            None => None,
         };
-        let root_path = PathBuf::from(root_dir);
+        files::resolve_path(base.as_deref().map(Path::new), path)
+            .map_err(|error| Error::invalid(error.to_string()))
+    }
+
+    /// Reads one content-plane chunk for a regular file on the server. Mutable
+    /// images probe header dimensions first and pass through via `read_range`
+    /// when already within `max_px`, without an in-RAM cache.
+    pub(crate) async fn read_file_chunk(
+        &self,
+        root: Option<viz_protocol::FileRoot>,
+        path: &str,
+        variant: viz_protocol::ContentVariant,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Vec<u8>, u64, String, u64), Error> {
+        let resolved = self.resolve_file_path(root, path).await?;
         tokio::task::spawn_blocking(move || {
-            let root = viz_fs::Root::open(&root_path)
-                .map_err(|error| Error::invalid(format!("couldn't open root: {error}")))?;
-            let mut file = root
-                .open_regular(&rel)
+            let mut file = files::RegularFile::open(&resolved)
                 .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
             let rev = file.revision();
             match variant {
@@ -668,9 +678,9 @@ impl Workspace {
                         .read_range(offset, len)
                         .map_err(|error| Error::invalid(format!("couldn't read file: {error}")))?;
                     let mime = if offset == 0 {
-                        viz_fs::sniff_mime(rel.as_path(), &bytes)
+                        files::sniff_mime(&resolved, &bytes)
                     } else {
-                        mime_guess::from_path(rel.as_path())
+                        mime_guess::from_path(&resolved)
                             .first_raw()
                             .unwrap_or("application/octet-stream")
                     };
@@ -683,7 +693,7 @@ impl Workspace {
                             .map_err(|error| {
                                 Error::invalid(format!("couldn't inspect image: {error}"))
                             })?;
-                    let mime = viz_fs::sniff_mime(rel.as_path(), &header);
+                    let mime = files::sniff_mime(&resolved, &header);
                     if !thumbs::is_raster_image_mime(mime)
                         || thumbs::probe_dimensions(&header)
                             .is_some_and(|(w, h)| w <= clamped && h <= clamped)

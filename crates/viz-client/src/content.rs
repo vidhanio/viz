@@ -158,8 +158,8 @@ impl ContentClient {
         .await
     }
 
-    /// Pulls a workspace-confined file (or its server-rendered preview
-    /// thumbnail) in 256 KiB binary chunks up to `max_bytes`.
+    /// Pulls a regular file (or its server-rendered preview thumbnail) in
+    /// 256 KiB binary chunks up to `max_bytes`.
     ///
     /// # Errors
     ///
@@ -167,7 +167,7 @@ impl ContentClient {
     /// content socket disconnects.
     pub async fn get_file(
         &self,
-        root: FileRoot,
+        root: Option<FileRoot>,
         path: &str,
         variant: ContentVariant,
         max_bytes: usize,
@@ -183,7 +183,7 @@ impl ContentClient {
         .await
     }
 
-    /// Streams original workspace file bytes into a writer with bounded memory.
+    /// Streams original file bytes into a writer with bounded memory.
     ///
     /// # Errors
     ///
@@ -191,7 +191,7 @@ impl ContentClient {
     /// fails.
     pub async fn download_file(
         &self,
-        root: FileRoot,
+        root: Option<FileRoot>,
         path: &str,
         destination: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {

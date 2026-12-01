@@ -18,6 +18,7 @@ base64.workspace = true
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 image.workspace = true
+infer.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
 parking_lot.workspace = true
@@ -46,10 +47,15 @@ tokio-util = { workspace = true, features = ["compat", "rt"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 viz-acp.workspace = true
-viz-fs.workspace = true
 viz-git.workspace = true
 viz-protocol.workspace = true
 viz-config.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

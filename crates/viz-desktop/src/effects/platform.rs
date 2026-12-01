@@ -165,17 +165,12 @@ pub fn spawn_notify(thread: ThreadId, title: &str, body: &'static str) {
     });
 }
 
-/// Checks that a preview path still points to a regular file in the workspace
-/// before passing its absolute path to the system handler.
-pub(super) fn open_local_file(directory: &Path, path: &str) -> Result<(), String> {
-    let relative = viz_fs::RelPath::parse(path).map_err(|error| error.to_string())?;
-    let directory = directory
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    let path = directory.join(relative.as_path());
+/// Checks that `path` points to a regular file before passing its resolved
+/// path to the system handler.
+pub(super) fn open_local_file(path: &Path) -> Result<(), String> {
     let resolved = path.canonicalize().map_err(|error| error.to_string())?;
-    if !resolved.starts_with(&directory) || !resolved.is_file() {
-        return Err("File is outside the workspace or is no longer a regular file.".into());
+    if !resolved.is_file() {
+        return Err("Path is not a regular file.".into());
     }
     open_with_system(&resolved)
 }

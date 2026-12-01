@@ -1,12 +1,7 @@
 //! Public workspace methods bind deserialized parameters to typed operations.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, time::Duration};
 
-use viz_fs::{FsError, LineWindowSpec, RelPath, Root, sniff_mime};
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, CancelClone, ConfigureThread, CreateFolder,
     CreateProject, DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot,
@@ -19,7 +14,11 @@ use viz_protocol::{
     ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
 };
 
-use super::{Workspace, runs, store};
+use super::{
+    Workspace,
+    files::{FileError, LineWindowSpec, RegularFile, sniff_mime},
+    runs, store,
+};
 use crate::{error::Error, rpc::handlers};
 
 handlers! {
@@ -285,26 +284,7 @@ impl Workspace {
     }
 
     async fn read_file_preview(&self, args: ReadFile) -> Result<FileContent, Error> {
-        let rel = RelPath::parse(&args.path).map_err(|error| Error::invalid(error.to_string()))?;
-        let root_dir = match args.root {
-            FileRoot::Thread { thread } => {
-                self.db
-                    .orm_read(move |db| {
-                        Box::pin(async move { store::thread_cwd(db, thread).await })
-                    })
-                    .await?
-            }
-            FileRoot::Project { project } => {
-                self.db
-                    .orm_read(move |db| {
-                        Box::pin(async move {
-                            Ok(store::StoredProject::require(db, &project).await?.path)
-                        })
-                    })
-                    .await?
-            }
-        };
-
+        let resolved = self.resolve_file_path(args.root, &args.path).await?;
         let spec = args.window.map_or(
             LineWindowSpec {
                 start: 1,
@@ -317,24 +297,19 @@ impl Workspace {
                     .clamp(1, viz_protocol::limits::MAX_FILE_WINDOW_LINES),
             },
         );
-        let root_path = PathBuf::from(root_dir);
         tokio::task::spawn_blocking(move || {
-            let root = Root::open(&root_path).map_err(|error| {
-                Error::invalid(format!("couldn't open workspace root: {error}"))
-            })?;
-            let mut file = root
-                .open_regular(&rel)
+            let mut file = RegularFile::open(&resolved)
                 .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
             let size = file.len();
-            let path_str = rel.to_string();
-            let guessed = mime_guess::from_path(rel.as_path())
+            let path_str = resolved.to_string_lossy().into_owned();
+            let guessed = mime_guess::from_path(&resolved)
                 .first_raw()
                 .unwrap_or("application/octet-stream");
             if guessed.starts_with("image/") {
                 let (header, total) = file
                     .read_range(0, 4096)
                     .map_err(|error| Error::invalid(format!("couldn't inspect image: {error}")))?;
-                let mime = sniff_mime(rel.as_path(), &header);
+                let mime = sniff_mime(&resolved, &header);
                 let body = if total > viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64 {
                     FileBody::Binary { too_large: true }
                 } else {
@@ -368,7 +343,7 @@ impl Workspace {
                         },
                     })
                 }
-                Err(FsError::InvalidUtf8) => Ok(FileContent {
+                Err(FileError::InvalidUtf8) => Ok(FileContent {
                     path: path_str,
                     mime: guessed.to_owned(),
                     size,

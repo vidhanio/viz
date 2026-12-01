@@ -100,11 +100,11 @@ pub fn build_prompt(prompt: &Prompt) -> Vec<ContentBlock> {
         path: "/work/workbench/crates/viz-acp/src/prompt.rs".into(),
         lines: Some((6, 13)),
         source: Some(crate::model::PreviewFile {
-            root: viz_client::protocol::FileRoot::Project {
+            root: Some(viz_client::protocol::FileRoot::Project {
                 project: "/work/workbench".into(),
-            },
+            }),
             session: s.model.connection.live.id,
-            local_root: None,
+            local: false,
         }),
         body: crate::model::FilePreviewBody::Text {
             lines: crate::model::PreviewLines::new("prompt.rs", &window, 0, 120_000),

@@ -28,7 +28,6 @@ use std::{
 use anyhow::Context as _;
 use toasty::{Executor, Model};
 use tokio::sync::{RwLock, RwLockReadGuard};
-use viz_fs::{FsError, Root};
 
 use super::{
     Workspace,
@@ -117,14 +116,12 @@ async fn orphaned_blobs(db: &mut dyn Executor) -> Result<Vec<StoredBlobRelease>,
 }
 
 fn unlink_blobs(root: &Path, candidates: Vec<String>) -> Result<Vec<String>, Error> {
-    let root = Root::open(root)
-        .map_err(|error| Error::unavailable(format!("opening blob store: {error}")))?;
     let mut removed = Vec::with_capacity(candidates.len());
     for id in candidates {
-        let rel = blobs::blob_rel_path(&id)?;
-        match root.remove_file(&rel) {
+        let path = blobs::blob_path(root, &id)?;
+        match fs::remove_file(&path) {
             Ok(()) => {}
-            Err(FsError::Io(ref error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(ref error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::warn!(%id, %error, "unlinking garbage-collected blob");
                 continue;

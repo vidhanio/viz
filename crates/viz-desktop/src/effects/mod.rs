@@ -426,26 +426,24 @@ pub enum ServerEffect {
         /// Stored entry id.
         entry: EntryId,
     },
-    /// Read a file confined to a thread or project root for the in-app
-    /// preview modal.
+    /// Read a regular file on the server for the in-app preview modal.
     ReadFile {
         /// Monotonic preview request serial.
         request: crate::model::Ticket,
-        /// Workspace root confining the read.
-        root: viz_client::protocol::FileRoot,
-        /// Relative file path within `root`.
+        /// Optional workspace root used to resolve relative paths.
+        root: Option<viz_client::protocol::FileRoot>,
+        /// Absolute path, `~`-prefixed path, or path relative to `root`.
         path: String,
         /// 1-based line window for text previews.
         window: viz_client::protocol::LineWindow,
     },
-    /// Open a validated file on the desktop host.
+    /// Open a regular file on the desktop host.
     OpenLocalFile {
-        directory: std::path::PathBuf,
-        path: String,
+        path: std::path::PathBuf,
     },
-    /// Save a workspace file streamed from a remote host.
+    /// Save a file streamed from a remote host.
     DownloadFile {
-        root: viz_client::protocol::FileRoot,
+        root: Option<viz_client::protocol::FileRoot>,
         path: String,
     },
     /// Read a stored thread attachment over the content channel for preview or

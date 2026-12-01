@@ -19,7 +19,6 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.23"
 bytes = "1"
-cap-std = "4"
 clap = "4"
 crossterm = "0.29"
 fontique = { version = "0.12", default-features = false, features = [
@@ -96,7 +95,6 @@ viz-acp = { path = "crates/viz-acp" }
 viz-client = { path = "crates/viz-client" }
 viz-config = { path = "crates/viz-config" }
 viz-desktop = { path = "crates/viz-desktop" }
-viz-fs = { path = "crates/viz-fs" }
 viz-git = { path = "crates/viz-git" }
 viz-protocol = { path = "crates/viz-protocol" }
 viz-server = { path = "crates/viz-server" }

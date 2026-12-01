@@ -76,14 +76,15 @@ pub enum ContentRequest {
         /// Maximum chunk bytes requested (clamped server-side to 256 KiB).
         len: u32,
     },
-    /// Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a workspace-confined
-    /// file or its preview thumbnail.
+    /// Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a regular file or its
+    /// preview thumbnail.
     GetFile {
         /// Caller-assigned request id echoed on the reply.
         id: u64,
-        /// Workspace root confining `path`.
-        root: FileRoot,
-        /// Relative path inside `root`.
+        /// Optional workspace root used to resolve relative paths.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<FileRoot>,
+        /// Absolute path, `~`-prefixed path, or path relative to `root`.
         path: String,
         /// Original bytes or thumbnail variant.
         #[serde(default)]

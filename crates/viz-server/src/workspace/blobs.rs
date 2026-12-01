@@ -5,7 +5,7 @@
 use std::{
     fs,
     io::{self, Write as _},
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -13,9 +13,11 @@ use std::{
 use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
-use viz_fs::{FsError, RelPath, Root};
 
-use super::reconcile::{BlobPermit, ResourceLeases};
+use super::{
+    files::{FileError, RegularFile, ensure_private_dir, write_atomic_private},
+    reconcile::{BlobPermit, ResourceLeases},
+};
 use crate::error::Error;
 
 /// On-disk content-addressed blob directory backed by [`ResourceLeases`] so
@@ -114,14 +116,13 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Maps a validated SHA-256 hex digest to its confined `sha256/<ab>/<hex>`
-/// relative path inside the blob root.
-pub(crate) fn blob_rel_path(blob_id: &str) -> Result<RelPath, Error> {
+/// Maps a validated SHA-256 hex digest to its `sha256/<ab>/<hex>` path inside
+/// `root`.
+pub(crate) fn blob_path(root: &Path, blob_id: &str) -> Result<PathBuf, Error> {
     if !viz_protocol::BlobDigest::is_valid(blob_id) {
         return Err(Error::invalid("invalid blob identifier"));
     }
-    RelPath::parse(&format!("sha256/{}/{}", &blob_id[..2], blob_id))
-        .map_err(|error| Error::invalid(error.to_string()))
+    Ok(root.join("sha256").join(&blob_id[..2]).join(blob_id))
 }
 
 impl BlobStore {
@@ -173,13 +174,11 @@ impl BlobStore {
         let size = u64::try_from(bytes.len())
             .map_err(|_| Error::invalid("blob exceeds supported byte size"))?;
         let blob_id = sha256_hex(&bytes);
-        let root_path = self.root.clone();
-        let rel = blob_rel_path(&blob_id)?;
+        let path = blob_path(&self.root, &blob_id)?;
         let permit = self.leases.lease_blob(&blob_id).await;
-        let permit = tokio::task::spawn_blocking(move || -> Result<_, FsError> {
-            let root = Root::open(&root_path)?;
-            if !root.exists(&rel) {
-                root.write_atomic_private(&rel, &bytes)?;
+        let permit = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            if !path.exists() {
+                write_atomic_private(&path, &bytes)?;
             }
             Ok(permit)
         })
@@ -198,17 +197,15 @@ impl BlobStore {
         offset: u64,
         len: usize,
     ) -> Result<(Vec<u8>, u64), Error> {
-        let rel = blob_rel_path(blob_id)?;
-        let root_path = self.root.clone();
+        let path = blob_path(&self.root, blob_id)?;
         tokio::task::spawn_blocking(move || {
-            let root = Root::open(&root_path)?;
-            let mut file = root.open_regular_nofollow(&rel)?;
+            let mut file = RegularFile::open(&path)?;
             file.read_range(offset, len)
         })
         .await
         .map_err(|error| Error::unavailable(format!("blob reader failed: {error}")))?
         .map_err(|error| match error {
-            FsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound => {
+            FileError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound => {
                 Error::not_found(format!("blob {blob_id} is missing from disk"))
             }
             other => Error::unavailable(format!("reading blob {blob_id}: {other}")),
@@ -218,20 +215,18 @@ impl BlobStore {
     /// Reads an immutable blob from disk with a strict byte ceiling, outside
     /// any SQLite lock.
     pub(crate) async fn read(&self, blob_id: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
-        let rel = blob_rel_path(blob_id)?;
-        let root_path = self.root.clone();
+        let path = blob_path(&self.root, blob_id)?;
         tokio::task::spawn_blocking(move || {
-            let root = Root::open(&root_path)?;
-            let file = root.open_regular_nofollow(&rel)?;
+            let file = RegularFile::open(&path)?;
             file.read_exact_bounded(max_bytes)
         })
         .await
         .map_err(|error| Error::unavailable(format!("blob reader failed: {error}")))?
         .map_err(|error| match error {
-            FsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound => {
+            FileError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound => {
                 Error::not_found(format!("blob {blob_id} is missing from disk"))
             }
-            FsError::TooLarge { limit } => {
+            FileError::TooLarge { limit } => {
                 Error::invalid(format!("blob exceeds {limit}-byte limit"))
             }
             other => Error::unavailable(format!("reading blob {blob_id}: {other}")),
@@ -266,11 +261,4 @@ impl BlobStore {
         .map_err(|error| Error::unavailable(format!("materializing blob failed: {error}")))?
         .map_err(|error| Error::unavailable(format!("materializing attachment: {error}")))
     }
-}
-
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
 }

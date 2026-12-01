@@ -8621,10 +8621,10 @@
         ],
         "$defs": {
           "FileRoot": {
-            "description": "Root directory confining a workspace file read.",
+            "description": "Directory root used to search files or resolve relative file paths.",
             "oneOf": [
               {
-                "description": "Confine reads to the thread's working directory.",
+                "description": "Use the thread's working directory.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -8642,7 +8642,7 @@
                 ]
               },
               {
-                "description": "Confine reads to a registered project directory.",
+                "description": "Use a registered project directory.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -8735,15 +8735,22 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "ReadFile",
-        "description": "Read a file confined to a thread or project root for in-app preview.",
+        "description": "Read a regular file on the server for in-app preview.",
         "type": "object",
         "properties": {
           "root": {
-            "description": "Workspace root confining the file read.",
-            "$ref": "#/$defs/FileRoot"
+            "description": "Optional workspace root used to resolve relative paths.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FileRoot"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "path": {
-            "description": "Relative path within `root` (no `..` or absolute paths).",
+            "description": "Absolute path, `~`-prefixed path, or path relative to `root`.",
             "type": "string"
           },
           "window": {
@@ -8759,15 +8766,14 @@
           }
         },
         "required": [
-          "root",
           "path"
         ],
         "$defs": {
           "FileRoot": {
-            "description": "Root directory confining a workspace file read.",
+            "description": "Directory root used to search files or resolve relative file paths.",
             "oneOf": [
               {
-                "description": "Confine reads to the thread's working directory.",
+                "description": "Use the thread's working directory.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -8785,7 +8791,7 @@
                 ]
               },
               {
-                "description": "Confine reads to a registered project directory.",
+                "description": "Use a registered project directory.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -8840,7 +8846,7 @@
         "type": "object",
         "properties": {
           "path": {
-            "description": "Normalized relative path within the requested root.",
+            "description": "Resolved path on the server.",
             "type": "string"
           },
           "mime": {
@@ -21272,7 +21278,7 @@
           ]
         },
         {
-          "description": "Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a workspace-confined\nfile or its preview thumbnail.",
+          "description": "Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a regular file or its\npreview thumbnail.",
           "type": "object",
           "properties": {
             "op": {
@@ -21286,11 +21292,18 @@
               "minimum": 0
             },
             "root": {
-              "description": "Workspace root confining `path`.",
-              "$ref": "#/$defs/FileRoot"
+              "description": "Optional workspace root used to resolve relative paths.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileRoot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "path": {
-              "description": "Relative path inside `root`.",
+              "description": "Absolute path, `~`-prefixed path, or path relative to `root`.",
               "type": "string"
             },
             "variant": {
@@ -21316,7 +21329,6 @@
           "required": [
             "op",
             "id",
-            "root",
             "path",
             "offset",
             "len"
@@ -21526,10 +21538,10 @@
           ]
         },
         "FileRoot": {
-          "description": "Root directory confining a workspace file read.",
+          "description": "Directory root used to search files or resolve relative file paths.",
           "oneOf": [
             {
-              "description": "Confine reads to the thread's working directory.",
+              "description": "Use the thread's working directory.",
               "type": "object",
               "properties": {
                 "kind": {
@@ -21547,7 +21559,7 @@
               ]
             },
             {
-              "description": "Confine reads to a registered project directory.",
+              "description": "Use a registered project directory.",
               "type": "object",
               "properties": {
                 "kind": {

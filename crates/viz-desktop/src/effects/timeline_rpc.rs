@@ -62,7 +62,7 @@ impl Session<'_> {
     pub(super) fn read_file_preview(
         &mut self,
         request: crate::model::Ticket,
-        root: FileRoot,
+        root: Option<FileRoot>,
         path: String,
         window: LineWindow,
     ) {
@@ -82,7 +82,7 @@ impl Session<'_> {
                     let payload = content_client
                         .get_file(
                             root,
-                            &path,
+                            &file.path,
                             ContentVariant::Preview { max_px: 1600 },
                             limits::PREVIEW_IMAGE_BYTES,
                         )
@@ -98,14 +98,13 @@ impl Session<'_> {
         });
     }
 
-    pub(super) fn open_local_file(&mut self, directory: std::path::PathBuf, path: String) {
+    pub(super) fn open_local_file(&mut self, path: std::path::PathBuf) {
         self.spawn_opt_msg(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                super::platform::open_local_file(&directory, &path)
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
+            let result =
+                tokio::task::spawn_blocking(move || super::platform::open_local_file(&path))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
             result.err().map(|detail| ServerMsg::RequestFailed {
                 title: "Couldn’t open file".into(),
                 detail,
@@ -113,7 +112,7 @@ impl Session<'_> {
         });
     }
 
-    pub(super) fn download_file(&mut self, root: FileRoot, path: String) {
+    pub(super) fn download_file(&mut self, root: Option<FileRoot>, path: String) {
         let content = self.content.clone();
         self.spawn_opt_msg(async move {
             save_file(&content, root, &path)
@@ -157,7 +156,11 @@ impl Session<'_> {
     }
 }
 
-async fn save_file(content: &ContentClient, root: FileRoot, path: &str) -> Result<(), String> {
+async fn save_file(
+    content: &ContentClient,
+    root: Option<FileRoot>,
+    path: &str,
+) -> Result<(), String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
     let destination = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()

@@ -328,16 +328,16 @@ pub enum FileSearchKind {
     Directory,
 }
 
-/// Root directory confining a workspace file read.
+/// Directory root used to search files or resolve relative file paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileRoot {
-    /// Confine reads to the thread's working directory.
+    /// Use the thread's working directory.
     Thread {
         /// Owning thread id.
         thread: ThreadId,
     },
-    /// Confine reads to a registered project directory.
+    /// Use a registered project directory.
     Project {
         /// Registered project path.
         project: String,
@@ -353,12 +353,13 @@ pub struct LineWindow {
     pub count: u32,
 }
 
-/// Read a file confined to a thread or project root for in-app preview.
+/// Read a regular file on the server for in-app preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadFile {
-    /// Workspace root confining the file read.
-    pub root: FileRoot,
-    /// Relative path within `root` (no `..` or absolute paths).
+    /// Optional workspace root used to resolve relative paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<FileRoot>,
+    /// Absolute path, `~`-prefixed path, or path relative to `root`.
     pub path: String,
     /// Optional 1-based line window for text files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,7 +369,7 @@ pub struct ReadFile {
 /// Preview payload returned by `files.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FileContent {
-    /// Normalized relative path within the requested root.
+    /// Resolved path on the server.
     pub path: String,
     /// Detected MIME media type.
     pub mime: String,

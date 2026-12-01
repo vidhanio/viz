@@ -846,8 +846,8 @@ impl Session<'_> {
                 self.read_file_preview(request, root, path, window);
                 Ok(())
             }
-            ServerEffect::OpenLocalFile { directory, path } => {
-                self.open_local_file(directory, path);
+            ServerEffect::OpenLocalFile { path } => {
+                self.open_local_file(path);
                 Ok(())
             }
             ServerEffect::DownloadFile { root, path } => {

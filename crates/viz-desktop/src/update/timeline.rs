@@ -342,21 +342,21 @@ pub(super) fn update(model: &mut Model, msg: TimelineMsg) -> Vec<Effect> {
         }
         TimelineMsg::OpenLocalFile(request) => {
             if let Some(preview) = active_preview_file(model, request)
-                && let Some(path) = preview
-                    .source
-                    .as_ref()
-                    .and_then(|file| file.local_root.clone())
+                && preview.source.as_ref().is_some_and(|file| file.local)
+                && !matches!(
+                    preview.body,
+                    FilePreviewBody::Loading | FilePreviewBody::Error(_)
+                )
             {
                 effects.push(Effect::Server(ServerEffect::OpenLocalFile {
-                    directory: path,
-                    path: preview.path.clone(),
+                    path: std::path::PathBuf::from(&preview.path),
                 }));
             }
         }
         TimelineMsg::DownloadFile(request) => {
             if let Some(preview) = active_preview_file(model, request)
                 && let Some(file) = &preview.source
-                && file.local_root.is_none()
+                && !file.local
             {
                 effects.push(Effect::Server(ServerEffect::DownloadFile {
                     root: file.root.clone(),
@@ -846,34 +846,28 @@ fn resolve_preview_file(model: &Model, path: &str) -> Result<(String, PreviewFil
     if !model.connected() {
         return Err("Server is offline.");
     }
-    let (root, base) = if let Some(thread) = model.selection.selected() {
-        (
-            FileRoot::Thread { thread },
-            model.thread_state().map(|state| state.cwd.as_str()),
-        )
-    } else {
-        let project = model
-            .project_path()
-            .ok_or("Select a thread or project to preview files.")?;
-        (
-            FileRoot::Project {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("File path is empty.");
+    }
+    let root = model
+        .selection
+        .selected()
+        .map(|thread| FileRoot::Thread { thread })
+        .or_else(|| {
+            model.project_path().map(|project| FileRoot::Project {
                 project: project.to_owned(),
-            },
-            Some(project),
-        )
-    };
-    let relative = workspace_relative_path(base, path)
-        .and_then(|path| viz_fs::RelPath::parse(&path).ok())
-        .ok_or("File is outside the active workspace.")?;
-    let local_root = base
-        .filter(|_| model.connection.live.local_host)
-        .map(std::path::PathBuf::from);
+            })
+        });
+    if !std::path::Path::new(trimmed).is_absolute() && !trimmed.starts_with('~') && root.is_none() {
+        return Err("Select a thread or project to preview relative paths.");
+    }
     Ok((
-        relative.to_string(),
+        trimmed.to_owned(),
         PreviewFile {
             root,
             session: model.connection.live.id,
-            local_root,
+            local: model.connection.live.local_host,
         },
     ))
 }
@@ -922,23 +916,6 @@ pub(super) fn file_preview_visible(
             lines.pending = true;
             read_preview_window(preview, start, effects);
         }
-    }
-}
-
-fn workspace_relative_path(base: Option<&str>, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = std::path::Path::new(trimmed);
-    if path.is_absolute() {
-        let root = std::path::Path::new(base?);
-        let stripped = path.strip_prefix(root).ok()?;
-        let rel = stripped.to_str()?;
-        (!rel.is_empty()).then(|| rel.to_owned())
-    } else {
-        let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
-        (!stripped.is_empty()).then(|| stripped.to_owned())
     }
 }
 

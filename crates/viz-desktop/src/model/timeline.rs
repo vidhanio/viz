@@ -31,12 +31,12 @@ pub struct FilePreview {
     pub body: FilePreviewBody,
 }
 
-/// Workspace location and connection that supplied the preview.
+/// File location and connection that supplied the preview.
 #[derive(Debug, Clone)]
 pub struct PreviewFile {
-    pub root: FileRoot,
+    pub root: Option<FileRoot>,
     pub session: SessionId,
-    pub local_root: Option<std::path::PathBuf>,
+    pub local: bool,
 }
 
 /// A bounded set of highlighted lines and the virtual document extent.
