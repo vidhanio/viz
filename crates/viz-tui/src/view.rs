@@ -11,7 +11,8 @@ use unicode_width::UnicodeWidthStr as _;
 use viz_client::protocol::{RequestBody, WorktreeTarget, question_fields};
 
 use super::{
-    app::{App, CompletionKind, request_choices},
+    app::{Agent, App, CompletionKind, Standing, request_choices},
+    osc,
     picker::truncate,
     render, theme,
     transcript::Tail,
@@ -30,6 +31,7 @@ pub fn region(app: &mut App, width: u16, height: u16) -> (Vec<Line<'static>>, Op
     let mut cursor = None;
 
     bottom.extend(status(app, width));
+    bottom.extend(agents(app, width));
     bottom.extend(queued(app, width));
     bottom.extend(request(app, width));
 
@@ -83,7 +85,12 @@ fn tail(app: &App, width: u16) -> Vec<Line<'static>> {
         lines.push(Line::default());
         lines.extend(render::prompt_lines(prompt));
     }
-    for row in app.transcript.tail() {
+    // Final entries still fetching their full content come first.
+    let outgoing = app
+        .outbox
+        .iter()
+        .map(|outgoing| Tail::Committed(&outgoing.entry));
+    for row in outgoing.chain(app.transcript.tail()) {
         let rendered = match row {
             Tail::Committed(entry) => render::entry(entry, app.options),
             Tail::Live(entry) => render::transcript(entry, app.options),
@@ -132,6 +139,69 @@ fn status(app: &App, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     };
     vec![line]
+}
+
+fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
+    let agents = app.agents();
+    let waiting: Vec<&Agent> = agents
+        .iter()
+        .filter(|agent| matches!(agent.standing, Standing::Waiting(_)))
+        .collect();
+    let running: Vec<&Agent> = agents
+        .iter()
+        .filter(|agent| matches!(agent.standing, Standing::Working | Standing::Queued))
+        .collect();
+    let mut lines = Vec::new();
+    if !waiting.is_empty() {
+        let hint = " · /agents";
+        let (prefix, detail) = if waiting.len() == 1 {
+            let reason = match waiting[0].standing {
+                Standing::Waiting(osc::Blocked::Permission) => "needs approval",
+                _ => "has a question",
+            };
+            ("◆ ", format!("{} · {reason}", waiting[0].title))
+        } else {
+            let titles: Vec<&str> = waiting.iter().map(|agent| agent.title.as_str()).collect();
+            (
+                "◆ ",
+                format!("{} subagents waiting: {}", waiting.len(), titles.join(", ")),
+            )
+        };
+        let room = usize::from(width).saturating_sub(prefix.width() + hint.width());
+        lines.push(Line::from(vec![
+            Span::styled(prefix, theme::warning()),
+            Span::styled(truncate(&detail, room), theme::warning()),
+            Span::styled(hint, theme::dim()),
+        ]));
+    }
+    if !running.is_empty() {
+        let spinner = SPINNER[app.frame % SPINNER.len()];
+        let prefix = format!("{spinner} ");
+        let has_task = running.iter().any(|agent| agent.task.is_some());
+        let hint = if has_task {
+            " · /agents · /cancel"
+        } else {
+            " · /agents"
+        };
+        let label = if running.len() == 1 {
+            let verb = if running[0].standing == Standing::Queued {
+                "Subagent queued"
+            } else {
+                "Subagent"
+            };
+            format!("{verb}: {}", running[0].title)
+        } else {
+            let titles: Vec<&str> = running.iter().map(|agent| agent.title.as_str()).collect();
+            format!("{} subagents: {}", running.len(), titles.join(", "))
+        };
+        let room = usize::from(width).saturating_sub(prefix.width() + hint.width());
+        lines.push(Line::from(vec![
+            Span::styled(prefix, theme::accent()),
+            Span::styled(truncate(&label, room), theme::dim()),
+            Span::styled(hint, theme::dim()),
+        ]));
+    }
+    lines
 }
 
 fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -417,6 +487,9 @@ fn location(app: &App) -> Vec<Span<'static>> {
 
 fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
     let left = location(app);
+    let child = app
+        .summary()
+        .is_some_and(|summary| summary.parent.is_some());
     let title = app.title().map_or_else(
         || {
             if app.thread.is_some() {
@@ -425,7 +498,13 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
                 "new thread".to_owned()
             }
         },
-        str::to_owned,
+        |title| {
+            if child {
+                format!("↳ {title}")
+            } else {
+                title.to_owned()
+            }
+        },
     );
     let first = spread(left, vec![Span::styled(title, theme::dim())], width);
 
@@ -441,6 +520,7 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
             .map(|state| state.access.current.label.clone())
             .or_else(|| app.settings.access.as_ref().map(|mode| mode.label.clone()));
         let parts: Vec<String> = [
+            child.then(|| "subagent (/parent)".to_owned()),
             harness,
             app.current_value("model"),
             app.current_value("thought_level"),

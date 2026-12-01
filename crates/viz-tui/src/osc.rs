@@ -49,10 +49,27 @@ pub struct Status {
     pub message: Option<String>,
 }
 
-/// OSC 7501 report. Each report replaces the record completely, so it always
-/// repeats `app` and the label. Text fields are base64 of UTF-8 with control
-/// characters removed, since terminals refuse a report containing any.
+/// OSC 7501 report for the root record, which stands for the thread.
 pub fn program_status(status: &Status) -> String {
+    record(None, status)
+}
+
+/// OSC 7501 report for a child record, which stands for one of the thread's
+/// subagents. `id` must be 1 to 32 of `[A-Za-z0-9_.+-]`; a child inherits
+/// `app` from the root.
+pub fn agent_status(id: &str, status: &Status) -> String {
+    record(Some(id), status)
+}
+
+/// OSC 7501 removal of a child record.
+pub fn clear_agent(id: &str) -> String {
+    format!("{OSC}7501;state=clear:id={id}{ST}")
+}
+
+/// Each report replaces its record completely, so it always repeats `app`
+/// and the label. Text fields are base64 of UTF-8 with control characters
+/// removed, since terminals refuse a report containing any.
+fn record(id: Option<&str>, status: &Status) -> String {
     let (state, kind) = match status.state {
         State::Idle => ("idle", None),
         State::Working => ("working", None),
@@ -61,7 +78,15 @@ pub fn program_status(status: &Status) -> String {
         State::Blocked(Blocked::Question) => ("blocked", Some("question")),
         State::Error => ("error", None),
     };
-    let mut out = format!("{OSC}7501;state={state}:app={APP}");
+    let mut out = format!("{OSC}7501;state={state}");
+    match id {
+        Some(id) => {
+            let _ = write!(out, ":id={id}");
+        }
+        None => {
+            let _ = write!(out, ":app={APP}");
+        }
+    }
     if let Some(kind) = kind {
         let _ = write!(out, ":kind={kind}");
     }
@@ -193,6 +218,26 @@ mod tests {
         let decoded = STANDARD.decode(encoded).unwrap();
         assert!(decoded.len() <= TITLE_LIMIT);
         assert!(String::from_utf8(decoded).is_ok());
+    }
+
+    #[test]
+    fn agents_are_child_records() {
+        let report = agent_status(
+            "tsk_01a2b3c4",
+            &Status {
+                state: State::Working,
+                title: Some("Tests".into()),
+                message: None,
+            },
+        );
+        assert_eq!(
+            report,
+            "\x1b]7501;state=working:id=tsk_01a2b3c4:title=VGVzdHM=\x1b\\"
+        );
+        assert_eq!(
+            clear_agent("tsk_01a2b3c4"),
+            "\x1b]7501;state=clear:id=tsk_01a2b3c4\x1b\\"
+        );
     }
 
     #[test]

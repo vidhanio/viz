@@ -37,6 +37,9 @@ impl App {
             Builtin::Name => self.rename(args),
             Builtin::Session => self.describe(),
             Builtin::Diff => self.diff(),
+            Builtin::Agents => self.open_agents(),
+            Builtin::Parent => self.open_parent(),
+            Builtin::Cancel => self.open_cancel(),
             Builtin::Continue => match self.thread {
                 Some(_) if self.working() => self.flash("A turn is already running"),
                 Some(thread) => self.effects.push(Effect::Job(Job::Resume(thread))),
@@ -102,6 +105,7 @@ impl App {
         self.last_answer = None;
         self.settings.title = None;
         self.transcript.reset();
+        self.outbox.clear();
         self.history.push(History::Lines(vec![
             Line::default(),
             Line::styled(label.to_owned(), theme::dim()),
@@ -197,6 +201,42 @@ impl App {
         }
         if let Some(title) = self.title() {
             rows.push(("title", title.to_owned()));
+        }
+        if let Some(summary) = self.summary()
+            && let Some(parent) = summary.parent
+        {
+            let local = summary
+                .parent_environment
+                .as_deref()
+                .is_none_or(|environment| environment == self.ctx.environment);
+            let label = if local {
+                self.workspace
+                    .as_ref()
+                    .and_then(|workspace| {
+                        workspace.threads.iter().find(|thread| thread.id == parent)
+                    })
+                    .map_or_else(|| parent.short(), |thread| thread.title.clone())
+            } else {
+                format!(
+                    "{} · on {}",
+                    parent.short(),
+                    summary.parent_environment.as_deref().unwrap_or("")
+                )
+            };
+            rows.push(("parent", label));
+        }
+        let agents = self.agents();
+        if !agents.is_empty() {
+            let active = agents
+                .iter()
+                .filter(|agent| agent.standing.active())
+                .count();
+            let count = if active > 0 {
+                format!("{} ({active} active)", agents.len())
+            } else {
+                agents.len().to_string()
+            };
+            rows.push(("subagents", count));
         }
         if let Some(state) = &self.state {
             rows.push(("harness", state.harness.clone()));

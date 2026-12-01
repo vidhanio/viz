@@ -588,6 +588,8 @@ impl App {
                 })));
                 self.start_new("── deleted; new thread ──");
             }
+            Some(Choice::Task(task)) => self.describe_task(task),
+            Some(Choice::CancelTask(task)) => self.cancel_task(task),
             Some(Choice::Cancel) | None => {}
         }
     }

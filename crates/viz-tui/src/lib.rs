@@ -32,12 +32,12 @@ use futures_util::StreamExt as _;
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
-    Client, Driver, Endpoint, Error, Reconnect,
+    Client, ContentClient, Driver, Endpoint, Error, Reconnect,
     core::Change,
     driver::{Incoming, RestoredWatches},
     protocol::{
-        ClientInfo, ClientKind, CreateProject, ListHarnesses, ListWorktrees, RemoveQueuedInput,
-        ResumeThread, SearchFiles, SearchThreads, StopThread, ThreadId,
+        ClientInfo, ClientKind, CreateProject, EntryData, EntryId, ListHarnesses, ListWorktrees,
+        RemoveQueuedInput, ResumeThread, SearchFiles, SearchThreads, StopThread, ThreadId, limits,
     },
 };
 
@@ -83,7 +83,8 @@ fn client_info() -> ClientInfo {
 /// Returns an error if the first connection fails or the terminal cannot be
 /// driven.
 pub async fn run(start: Start) -> anyhow::Result<()> {
-    let mut driver = Driver::connect(&start.endpoint, client_info(), None).await?;
+    let (mut driver, bulk) =
+        Driver::connect_with_content(&start.endpoint, client_info(), None).await?;
     let restored = driver.restore_watches(start.thread).await?;
     let same_host = driver.same_host();
     let mut settings = start.settings;
@@ -137,6 +138,7 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
         app: &mut app,
         terminal: &mut terminal,
         driver: Some(driver),
+        content: Some(bulk),
         reconnect: Reconnect::new(start.endpoint, client_info()),
     }
     .run()
@@ -149,6 +151,8 @@ struct Session<'a> {
     app: &'a mut App,
     terminal: &'a mut Terminal,
     driver: Option<Driver>,
+    /// The bulk channel for full entries, connected alongside `driver`.
+    content: Option<ContentClient>,
     reconnect: Reconnect,
 }
 
@@ -253,15 +257,15 @@ impl Session<'_> {
             Effect::Job(job) => match &self.driver {
                 Some(driver) => {
                     let client = driver.requests();
+                    let content = self.content.clone();
                     let outcomes = outcomes.clone();
                     tokio::spawn(async move {
-                        let _ = outcomes.send(execute(client, job).await);
+                        let _ = outcomes.send(execute(client, content, job).await);
                     });
                 }
-                None => self.app.on_outcome(Outcome::Failed {
-                    action: job_action(&job),
-                    error: "not connected".to_owned(),
-                }),
+                None => self
+                    .app
+                    .on_outcome(failure(&job, "not connected".to_owned())),
             },
         }
         false
@@ -357,13 +361,14 @@ impl Session<'_> {
     fn lost(&mut self, error: &Error) {
         tracing::debug!(%error, "connection lost");
         self.driver = None;
+        self.content = None;
         self.reconnect.lost(error);
         self.app.set_offline(Some(error.to_string()));
     }
 
     async fn reconnect(&mut self) {
-        let mut driver = match self.reconnect.connect().await {
-            Ok((driver, _content)) => driver,
+        let (mut driver, content) = match self.reconnect.connect().await {
+            Ok(connection) => connection,
             Err(error) => {
                 self.reconnect.failed(&error);
                 self.app.set_offline(Some(error.to_string()));
@@ -379,6 +384,7 @@ impl Session<'_> {
                     self.app.on_change(Change::ThreadSnapshot { thread, state });
                 }
                 self.driver = Some(driver);
+                self.content = Some(content);
                 if let Some(thread) = restored
                     && let Some(driver) = &mut self.driver
                     && let Ok(Some(change)) = driver.watch_git(thread).await
@@ -421,10 +427,44 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Move(_) => "move the thread",
         Job::Worktrees { .. } => "list worktrees",
         Job::Search(_) => "search",
+        Job::CancelTask(_) => "cancel the task",
+        Job::Hydrate { .. } => "fetch the full entry",
     }
 }
 
-async fn execute(client: Client, job: Job) -> Outcome {
+/// The outcome of a job that could not run. A failed fetch still reports back,
+/// so the entry waiting on it is written trimmed.
+const fn failure(job: &Job, error: String) -> Outcome {
+    match job {
+        Job::Hydrate { entry, .. } => Outcome::Hydrated {
+            entry: *entry,
+            data: Err(error),
+        },
+        job => Outcome::Failed {
+            action: job_action(job),
+            error,
+        },
+    }
+}
+
+/// Reads an entry's full stored JSON over the content channel.
+async fn hydrate(
+    content: Option<ContentClient>,
+    thread: ThreadId,
+    payload: EntryId,
+) -> Result<Box<EntryData>, String> {
+    let content = content.ok_or("the content channel is not connected")?;
+    let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
+    let bytes = content
+        .get_entry(thread, payload, limit)
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::from_slice::<EntryData>(&bytes)
+        .map(Box::new)
+        .map_err(|error| error.to_string())
+}
+
+async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Outcome {
     let action = job_action(&job);
     let result = match job {
         Job::Launch {
@@ -485,6 +525,16 @@ async fn execute(client: Client, job: Job) -> Outcome {
                 generation,
                 files: list.files,
             }),
+        // A failed fetch is reported in the outcome, which writes the entry
+        // trimmed instead.
+        Job::Hydrate {
+            thread,
+            entry,
+            payload,
+        } => Ok(Outcome::Hydrated {
+            entry,
+            data: hydrate(content, thread, payload).await,
+        }),
         Job::Resume(thread) => client
             .request(&ResumeThread { thread })
             .await
@@ -506,6 +556,7 @@ async fn execute(client: Client, job: Job) -> Outcome {
                 query,
                 hits: found.hits,
             }),
+        Job::CancelTask(cancel) => client.request(&cancel).await.map(|_| Outcome::Done),
     };
     result.unwrap_or_else(|error| Outcome::Failed {
         action,

@@ -28,6 +28,22 @@ const EXPANDED_LINES: usize = 200;
 
 /// A committed entry; empty when it has nothing to show.
 pub fn entry(entry: &Entry, options: Options) -> Vec<Line<'static>> {
+    let mut lines = body(entry, options);
+    if let Some(size) = entry.full
+        && !lines.is_empty()
+    {
+        lines.push(Line::styled(
+            format!(
+                "  … shortened by the server; the full entry is {}",
+                bytes(size)
+            ),
+            theme::dim(),
+        ));
+    }
+    lines
+}
+
+fn body(entry: &Entry, options: Options) -> Vec<Line<'static>> {
     match &entry.data {
         EntryData::Prompt { prompt } => prompt_lines(&prompt.display_text()),
         EntryData::Transcript(transcript) => self::transcript(transcript, options),
@@ -155,7 +171,7 @@ fn tool(tool: &ToolCall, expanded: bool) -> Vec<Line<'static>> {
     }
     let output = match &tool.payload {
         ToolPayload::Read { .. } if !expanded && tool.status != ToolCallStatus::Failed => None,
-        _ => tool.output_text(),
+        _ => tool.full_output_text(),
     };
     if let Some(output) = output {
         let output = tool.trim_output(&output);
@@ -338,6 +354,19 @@ fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
             line
         })
         .collect()
+}
+
+/// A byte size such as `2.4 MB`.
+fn bytes(size: u64) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "display only")]
+    let value = size as f64;
+    if size >= 1_000_000 {
+        format!("{:.1} MB", value / 1_000_000.0)
+    } else if size >= 1_000 {
+        format!("{:.0} KB", value / 1_000.0)
+    } else {
+        format!("{size} bytes")
+    }
 }
 
 /// A token count such as `12.3k`.

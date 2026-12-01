@@ -7,7 +7,7 @@
 //! settles, and anything committed after an unsettled entry waits behind it.
 //! A turn's end entry writes everything before it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use viz_client::protocol::{
     Body, CompactionStatus, Entry, EntryData, EntryId, LiveDelta, LiveTurn, TranscriptEntry,
@@ -23,7 +23,19 @@ pub struct Transcript {
     pending: Vec<Entry>,
     /// Keys of committed transcript entries, to hide their live previews.
     committed: HashSet<String>,
+    /// For a pending tool updated since it was committed, the update holding
+    /// its latest record: the row to read for its full content.
+    payloads: HashMap<EntryId, EntryId>,
     live: Option<LiveTurn>,
+}
+
+/// An entry ready for scrollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ready {
+    pub entry: Entry,
+    /// The stored row with the entry's full content: the entry itself, or a
+    /// tool's latest update.
+    pub payload: EntryId,
 }
 
 /// One row of the unfinished tail.
@@ -44,6 +56,7 @@ impl Transcript {
     pub fn baseline(&mut self, entries: Vec<Entry>, live: Option<LiveTurn>) {
         self.pending.clear();
         self.committed.clear();
+        self.payloads.clear();
         let written = self.written;
         self.append(
             entries
@@ -63,16 +76,18 @@ impl Transcript {
             {
                 // An update to a tool already in scrollback is dropped: the
                 // tool was written once it settled, and history is final.
-                if let Some(Body::Tool(tool)) = self
+                if let Some(pending) = self
                     .pending
                     .iter_mut()
                     .find(|pending| pending.id == *target)
-                    .and_then(|pending| match &mut pending.data {
-                        EntryData::Transcript(transcript) => Some(&mut transcript.body),
-                        _ => None,
-                    })
+                    && let EntryData::Transcript(TranscriptEntry {
+                        body: Body::Tool(tool),
+                        ..
+                    }) = &mut pending.data
                 {
                     (**tool).clone_from(record);
+                    pending.full = entry.full;
+                    self.payloads.insert(*target, entry.id);
                 }
                 continue;
             }
@@ -92,7 +107,7 @@ impl Transcript {
     }
 
     /// Removes and returns the entries that are ready for scrollback.
-    pub fn drain_ready(&mut self) -> Vec<Entry> {
+    pub fn drain_ready(&mut self) -> Vec<Ready> {
         let blocker = self.live_blocker();
         let forced = self
             .pending
@@ -108,6 +123,12 @@ impl Transcript {
             self.written = Some(last.id);
         }
         drained
+            .into_iter()
+            .map(|entry| Ready {
+                payload: self.payloads.remove(&entry.id).unwrap_or(entry.id),
+                entry,
+            })
+            .collect()
     }
 
     /// The unfinished tail: unwritten committed entries, then the live
@@ -240,8 +261,8 @@ mod tests {
         }
     }
 
-    fn ids(entries: &[Entry]) -> Vec<EntryId> {
-        entries.iter().map(|entry| entry.id).collect()
+    fn ids(ready: &[Ready]) -> Vec<EntryId> {
+        ready.iter().map(|ready| ready.entry.id).collect()
     }
 
     #[test]
@@ -273,7 +294,11 @@ mod tests {
                 },
             },
         )]);
-        assert_eq!(ids(&transcript.drain_ready()), [id(2), id(3)]);
+        let ready = transcript.drain_ready();
+        assert_eq!(ids(&ready), [id(2), id(3)]);
+        // The update holds the tool's latest full record.
+        assert_eq!(ready[0].payload, id(4));
+        assert_eq!(ready[1].payload, id(3));
         assert!(transcript.tail().is_empty());
     }
 
@@ -290,7 +315,7 @@ mod tests {
             remove: Vec::new(),
         });
         transcript.append([entry(1, EntryData::Transcript(text("t:1", 1, "later")))]);
-        assert_eq!(transcript.drain_ready(), Vec::<Entry>::new());
+        assert_eq!(transcript.drain_ready(), Vec::<Ready>::new());
         // The committed text hides its live preview.
         assert_eq!(transcript.tail().len(), 2);
 

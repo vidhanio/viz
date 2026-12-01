@@ -5,7 +5,7 @@
 //! scrollback output for the next frame.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -15,20 +15,25 @@ use ratatui::text::Line;
 use viz_client::{
     core::Change,
     protocol::{
-        AccessMode, AnswerRequest, ConfigureThread, DeleteThread, Entry, EntryData, FileRoot,
-        FileSearchKind, FileSearchMatch, ForkThread, Forked, FormValue, GitStatus, Harness,
-        HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement,
-        Prompt, PromptRef, RequestBody, RequestState, RunRequest, SearchHit, SendMode,
-        SetThreadAccess, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
-        TriageThread, UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget,
+        AccessMode, AnswerRequest, Body, CancelTask, ConfigureThread, DeleteThread, Entry,
+        EntryData, EntryId, FileRoot, FileSearchKind, FileSearchMatch, ForkThread, Forked,
+        FormValue, GitStatus, Harness, HarnessRequestId, LaunchThread, Launched, MoveThread, Moved,
+        OptionValue, Placement, Prompt, PromptRef, RequestBody, RequestState, RunRequest,
+        SearchHit, SendMode, SetThreadAccess, TaskId, ThreadChange, ThreadId, ThreadState,
+        ThreadStatus, ThreadSummary, TranscriptEntry, TriageThread, UpdateThread, UsageCost,
+        WorkspaceSnapshot, Worktree, WorktreeTarget, limits,
     },
 };
 
+mod agents;
 mod command;
 mod options;
 mod requests;
 
-pub use self::requests::request_choices;
+pub use self::{
+    agents::{Agent, Standing},
+    requests::request_choices,
+};
 use super::{
     commands::{self, Candidate},
     editor::Editor,
@@ -127,6 +132,14 @@ pub enum Job {
         project: String,
     },
     Search(String),
+    CancelTask(CancelTask),
+    /// Fetches the full content of an entry trimmed on the control channel.
+    Hydrate {
+        thread: ThreadId,
+        entry: EntryId,
+        /// The stored row holding the content.
+        payload: EntryId,
+    },
 }
 
 /// A finished [`Job`].
@@ -140,6 +153,10 @@ pub enum Outcome {
         files: Vec<FileSearchMatch>,
     },
     Moved(Moved),
+    Hydrated {
+        entry: EntryId,
+        data: Result<Box<EntryData>, String>,
+    },
     Worktrees(Vec<Worktree>),
     Search {
         query: String,
@@ -171,6 +188,8 @@ pub enum Choice {
     Harness(String),
     Worktree(WorktreeTarget),
     Delete(ThreadId),
+    Task(TaskId),
+    CancelTask(TaskId),
     Cancel,
 }
 
@@ -208,6 +227,14 @@ struct Mention {
     target: PromptRef,
 }
 
+/// An entry on its way to scrollback.
+#[derive(Debug)]
+pub struct Outgoing {
+    pub entry: Entry,
+    /// Whether its full content is still being fetched.
+    pub waiting: bool,
+}
+
 /// Progress through answering the first pending request.
 #[derive(Debug)]
 pub struct Answering {
@@ -240,6 +267,8 @@ pub struct App {
     mentions: Vec<Mention>,
     /// The watched checkout's status.
     pub git: Option<GitStatus>,
+    /// Final entries on their way to scrollback, in order.
+    pub outbox: VecDeque<Outgoing>,
     files_generation: u64,
     /// Scrollback output for the next frame.
     pub history: Vec<History>,
@@ -255,6 +284,7 @@ pub struct App {
     /// A finished or failed turn the user has not acted on.
     unseen: Option<osc::State>,
     reported: Option<osc::Status>,
+    reported_agents: BTreeMap<String, osc::State>,
     reported_title: Option<String>,
     reported_cwd: Option<String>,
     /// Why the connection is down, while it is.
@@ -289,6 +319,7 @@ impl App {
             },
             mentions: Vec::new(),
             git: None,
+            outbox: VecDeque::new(),
             files_generation: 0,
             history: Vec::new(),
             control: Vec::new(),
@@ -299,6 +330,7 @@ impl App {
             focused: true,
             unseen: None,
             reported: None,
+            reported_agents: BTreeMap::new(),
             reported_title: None,
             reported_cwd: None,
             offline: None,
@@ -317,7 +349,7 @@ impl App {
 
     /// Whether the spinner and elapsed time need regular frames.
     pub fn animating(&self) -> bool {
-        self.working() || self.launching || self.offline.is_some()
+        self.working() || self.launching || self.offline.is_some() || self.active_agents() > 0
     }
 
     pub fn working(&self) -> bool {
@@ -420,6 +452,7 @@ impl App {
                 self.thread = Some(launched.thread);
                 self.state = None;
                 self.transcript.reset();
+                self.outbox.clear();
                 self.effects.push(Effect::Watch(launched.thread));
             }
             Outcome::Forked(forked) => {
@@ -471,6 +504,7 @@ impl App {
                     );
                 self.say(Line::styled(format!("Moved to {place}"), theme::dim()));
             }
+            Outcome::Hydrated { entry, data } => self.hydrated(entry, data),
             Outcome::Worktrees(worktrees) => self.pick_worktree(&worktrees),
             Outcome::Search { query, hits } => self.pick_search(&query, hits),
             Outcome::Done => {}
@@ -533,11 +567,84 @@ impl App {
         }
     }
 
-    /// Writes the entries that are final to scrollback.
+    /// Queues the entries that are final for scrollback. An entry the server
+    /// trimmed for the control channel waits for its full content when that
+    /// is small enough to fetch without asking, and later entries wait
+    /// behind it, because scrollback cannot be rewritten.
     fn write_ready(&mut self) {
-        for entry in self.transcript.drain_ready() {
-            self.write_entry(&entry);
+        for ready in self.transcript.drain_ready() {
+            let waiting = self.thread.is_some_and(|thread| {
+                let fetch = ready
+                    .entry
+                    .full
+                    .is_some_and(|size| size <= limits::AUTO_HYDRATE_ENTRY_BYTES);
+                if fetch {
+                    self.effects.push(Effect::Job(Job::Hydrate {
+                        thread,
+                        entry: ready.entry.id,
+                        payload: ready.payload,
+                    }));
+                }
+                fetch
+            });
+            self.outbox.push_back(Outgoing {
+                entry: ready.entry,
+                waiting,
+            });
         }
+        self.flush_outbox();
+    }
+
+    /// Writes the queued entries up to the first still waiting.
+    fn flush_outbox(&mut self) {
+        while self
+            .outbox
+            .front()
+            .is_some_and(|outgoing| !outgoing.waiting)
+        {
+            if let Some(outgoing) = self.outbox.pop_front() {
+                self.write_entry(&outgoing.entry);
+            }
+        }
+    }
+
+    /// Replaces a queued entry with its full content, or writes it trimmed if
+    /// the fetch failed.
+    fn hydrated(&mut self, entry: EntryId, data: Result<Box<EntryData>, String>) {
+        let Some(outgoing) = self
+            .outbox
+            .iter_mut()
+            .find(|outgoing| outgoing.entry.id == entry)
+        else {
+            return;
+        };
+        outgoing.waiting = false;
+        match data {
+            Ok(data) => {
+                let complete = match (*data, &mut outgoing.entry.data) {
+                    (
+                        EntryData::ToolUpdate { record, .. },
+                        EntryData::Transcript(TranscriptEntry {
+                            body: Body::Tool(tool),
+                            ..
+                        }),
+                    ) => {
+                        *tool = record;
+                        true
+                    }
+                    (EntryData::ToolUpdate { .. }, _) => false,
+                    (data, current) => {
+                        *current = data;
+                        true
+                    }
+                };
+                if complete {
+                    outgoing.entry.full = None;
+                }
+            }
+            Err(error) => tracing::debug!(%error, "couldn't fetch a full entry"),
+        }
+        self.flush_outbox();
     }
 
     fn write_entry(&mut self, entry: &Entry) {
@@ -554,6 +661,7 @@ impl App {
                 // A prompt mark tells the terminal a new prompt began, which
                 // drops working and blocked status records.
                 self.reported = None;
+                self.reported_agents.clear();
                 return;
             }
             EntryData::Run(end) => {
@@ -613,6 +721,7 @@ impl App {
             out.push(osc::progress(status.state));
             self.reported = Some(status);
         }
+        out.extend(self.agent_reports());
         let title = self
             .title()
             .map_or_else(|| "viz".to_owned(), |title| format!("viz · {title}"));
@@ -660,18 +769,24 @@ impl App {
     /// Sequences for leaving: a thread still running keeps running on the
     /// server, but this terminal no longer follows it.
     pub fn farewell(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .reported_agents
+            .keys()
+            .map(|key| osc::clear_agent(key))
+            .collect();
         let state = self.reported.as_ref().map(|status| status.state);
         match state {
-            Some(osc::State::Working | osc::State::Blocked(_)) => vec![
-                osc::program_status(&osc::Status {
+            Some(osc::State::Working | osc::State::Blocked(_)) => {
+                out.push(osc::program_status(&osc::Status {
                     state: osc::State::Idle,
                     title: self.title().map(str::to_owned),
                     message: None,
-                }),
-                osc::progress(osc::State::Idle),
-            ],
-            _ => vec![osc::progress(osc::State::Idle)],
+                }));
+                out.push(osc::progress(osc::State::Idle));
+            }
+            _ => out.push(osc::progress(osc::State::Idle)),
         }
+        out
     }
 
     // ----- Keys ---------------------------------------------------------
@@ -1140,6 +1255,7 @@ impl App {
         self.pending_prompt = None;
         self.git = None;
         self.transcript.reset();
+        self.outbox.clear();
         let title = title
             .or_else(|| self.summary().map(|summary| summary.title.clone()))
             .unwrap_or_else(|| thread.short());
@@ -1235,6 +1351,109 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.editor.is_empty());
         assert!(app.completion.is_none());
+    }
+
+    fn history_text(app: &App) -> String {
+        app.history
+            .iter()
+            .filter_map(|item| match item {
+                History::Lines(lines) => Some(lines),
+                History::Raw(_) => None,
+            })
+            .flatten()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn finished_tool(key: &str, output: &str) -> TranscriptEntry {
+        let mut tool = viz_client::protocol::ToolCall::new(key.to_owned());
+        tool.title = "build".to_owned();
+        tool.status = viz_client::protocol::ToolCallStatus::Completed;
+        tool.display_output = Some(output.to_owned());
+        TranscriptEntry {
+            key: key.to_owned(),
+            order: 0,
+            body: Body::Tool(Box::new(tool)),
+        }
+    }
+
+    #[test]
+    fn trimmed_entries_wait_for_their_full_content() {
+        let mut app = app();
+        app.thread = Some(ThreadId::from_u128(1));
+        app.take_effects();
+        let trimmed = EntryId::from_u128(1);
+        app.transcript.append([
+            Entry {
+                id: trimmed,
+                full: Some(2_000),
+                data: EntryData::Transcript(finished_tool("t:0", "first lines")),
+            },
+            Entry {
+                id: EntryId::from_u128(2),
+                full: None,
+                data: EntryData::Continued,
+            },
+        ]);
+        app.write_ready();
+        assert!(
+            app.history.is_empty(),
+            "later entries wait behind the fetch"
+        );
+        assert!(app.take_effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Job(Job::Hydrate { entry, payload, .. }) if *entry == trimmed && *payload == trimmed
+        )));
+
+        let full = EntryData::Transcript(finished_tool("t:0", "first lines\nthe real ending"));
+        app.hydrated(trimmed, Ok(Box::new(full)));
+        let text = history_text(&app);
+        assert!(text.contains("the real ending"));
+        assert!(!text.contains("shortened by the server"));
+        assert!(text.contains("continued"), "the held entry follows");
+        assert!(app.outbox.is_empty());
+    }
+
+    #[test]
+    fn hydrated_tool_output_over_preview_cap_shows_real_ending() {
+        let mut app = app();
+        app.thread = Some(ThreadId::from_u128(1));
+        let trimmed = EntryId::from_u128(1);
+        app.transcript.append([Entry {
+            id: trimmed,
+            full: Some(20_000),
+            data: EntryData::Transcript(finished_tool("t:0", "prefix")),
+        }]);
+        app.write_ready();
+
+        let big = format!("{}\nfinal marker line", "x".repeat(12_000));
+        app.hydrated(
+            trimmed,
+            Ok(Box::new(EntryData::Transcript(finished_tool("t:0", &big)))),
+        );
+        let text = history_text(&app);
+        assert!(
+            text.contains("final marker line"),
+            "expected the real ending past 8k chars, got: {text}"
+        );
+    }
+
+    #[test]
+    fn a_failed_fetch_writes_the_trimmed_entry() {
+        let mut app = app();
+        app.thread = Some(ThreadId::from_u128(1));
+        let trimmed = EntryId::from_u128(1);
+        app.transcript.append([Entry {
+            id: trimmed,
+            full: Some(2_000),
+            data: EntryData::Transcript(finished_tool("t:0", "first lines")),
+        }]);
+        app.write_ready();
+        app.hydrated(trimmed, Err("gone".to_owned()));
+        let text = history_text(&app);
+        assert!(text.contains("first lines"));
+        assert!(text.contains("shortened by the server; the full entry is 2 KB"));
     }
 
     #[test]
