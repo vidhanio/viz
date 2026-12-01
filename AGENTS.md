@@ -15,7 +15,7 @@ viz is a single-user workspace for running ACP harnesses, reviewing work across 
 - Prefer direct, conventional Rust with clear ownership and narrow APIs. Use established crates for hard problems and workspace dependencies for shared versions. Improve existing surfaces, remove redundant code, and choose good defaults.
 - Fix queries, I/O, and render work at the source. Cache across expensive network, process, or decode boundaries only when bounded and explicitly invalidated.
 - Change the implementation directly during active single-user development. Use doc comments to explain concrete invariants and failure modes.
-- Keep signed, linear Conventional Commits. Record the reasons and alternatives for substantive decisions in the commit body. Keep local configuration and secrets out of Git.
+- Use linear Conventional Commits. Record the reasons and alternatives for substantive decisions in the commit body. Keep local configuration and secrets out of Git.
 
 ## Verification
 
