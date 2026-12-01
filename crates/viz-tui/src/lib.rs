@@ -9,6 +9,7 @@
 mod app;
 mod commands;
 mod editor;
+mod history;
 mod markdown;
 mod osc;
 mod picker;
@@ -25,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt as _;
 use ratatui::text::Line;
@@ -34,8 +36,8 @@ use viz_client::{
     core::Change,
     driver::{Incoming, RestoredWatches},
     protocol::{
-        ClientInfo, ClientKind, CreateProject, ListHarnesses, RemoveQueuedInput, SearchFiles,
-        StopThread, ThreadId,
+        ClientInfo, ClientKind, CreateProject, ListHarnesses, ListWorktrees, RemoveQueuedInput,
+        ResumeThread, SearchFiles, SearchThreads, StopThread, ThreadId,
     },
 };
 
@@ -47,6 +49,8 @@ use self::{
 
 /// Frames are drawn at most this often while output streams.
 const FRAME: Duration = Duration::from_millis(16);
+/// Transcript matches requested for `/search`.
+const SEARCH_LIMIT: u16 = 50;
 /// Spinner cadence.
 const TICK: Duration = Duration::from_millis(80);
 
@@ -112,6 +116,7 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
         cwd: start.cwd,
     };
     let mut app = App::new(context, settings);
+    app.editor.load_history(history::load());
     app.on_change(Change::WorkspaceSnapshot(restored.workspace));
     if start.resume_latest && thread.is_none() {
         app.say(Line::styled(
@@ -159,10 +164,26 @@ impl Session<'_> {
             .unwrap_or_else(Instant::now);
         loop {
             for effect in self.app.take_effects() {
+                dirty = true;
+                if let Effect::Edit(text) = effect {
+                    // The stream reads stdin in the background; the editor
+                    // needs every keystroke until it exits.
+                    drop(events);
+                    let edited = self.edit(&text).await;
+                    events = EventStream::new();
+                    match edited {
+                        Ok(Some(text)) => self.app.edited(text),
+                        Ok(None) => {}
+                        Err(error) => self.app.on_outcome(Outcome::Failed {
+                            action: "open the editor",
+                            error: format!("{error:#}"),
+                        }),
+                    }
+                    continue;
+                }
                 if self.effect(effect, &outcomes_tx).await {
                     return Ok(());
                 }
-                dirty = true;
             }
             if dirty && drawn.elapsed() >= FRAME {
                 self.draw()?;
@@ -214,22 +235,21 @@ impl Session<'_> {
     async fn effect(&mut self, effect: Effect, outcomes: &mpsc::UnboundedSender<Outcome>) -> bool {
         match effect {
             Effect::Quit => return true,
-            Effect::Watch(thread) => {
+            Effect::Watch(thread) => self.watch(thread).await,
+            Effect::Unwatch => {
                 if let Some(driver) = &mut self.driver {
-                    match driver.watch_thread(thread).await {
-                        Ok(Some(change)) => self.app.on_change(change),
-                        Ok(None) => {}
-                        Err(error) => self.failed("open the thread", &error),
+                    let released = match driver.unwatch_thread().await {
+                        Ok(()) => driver.unwatch_git().await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = released {
+                        self.failed("release the thread", &error);
                     }
                 }
             }
-            Effect::Unwatch => {
-                if let Some(driver) = &mut self.driver
-                    && let Err(error) = driver.unwatch_thread().await
-                {
-                    self.failed("release the thread", &error);
-                }
-            }
+            Effect::Remember(text) => history::append(&text),
+            // Handled by the run loop, which owns the input stream.
+            Effect::Edit(_) => {}
             Effect::Job(job) => match &self.driver {
                 Some(driver) => {
                     let client = driver.requests();
@@ -245,6 +265,67 @@ impl Session<'_> {
             },
         }
         false
+    }
+
+    /// Watches a thread and its checkout. A checkout watch that fails, such
+    /// as outside Git, leaves the footer without a change summary.
+    async fn watch(&mut self, thread: ThreadId) {
+        let Some(driver) = &mut self.driver else {
+            return;
+        };
+        match driver.watch_thread(thread).await {
+            Ok(Some(change)) => self.app.on_change(change),
+            Ok(None) => {}
+            Err(error) => return self.failed("open the thread", &error),
+        }
+        let Some(driver) = &mut self.driver else {
+            return;
+        };
+        match driver.watch_git(thread).await {
+            Ok(Some(change)) => self.app.on_change(change),
+            Ok(None) => {}
+            Err(Error::Closed) => self.lost(&Error::Closed),
+            Err(error) => tracing::debug!(%error, "couldn't watch the checkout"),
+        }
+    }
+
+    /// Edits `text` in `$VISUAL` or `$EDITOR` (default `vi`), returning the
+    /// result, or `None` if the editor failed. The connection keeps running
+    /// while the editor is open.
+    async fn edit(&mut self, text: &str) -> anyhow::Result<Option<String>> {
+        let mut file = tempfile::Builder::new()
+            .prefix("viz-prompt-")
+            .suffix(".md")
+            .tempfile()?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        let editor = ["VISUAL", "EDITOR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|value| value.to_string_lossy().into_owned())
+            .find(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "vi".to_owned());
+        let mut words = shlex::split(&editor)
+            .filter(|words| !words.is_empty())
+            .with_context(|| format!("can't parse the editor command {editor:?}"))?;
+        let program = words.remove(0);
+        self.terminal.suspend()?;
+        let status = tokio::process::Command::new(&program)
+            .args(words)
+            .arg(file.path())
+            .status()
+            .await;
+        self.terminal.resume()?;
+        if !status
+            .with_context(|| format!("running {program}"))?
+            .success()
+        {
+            return Ok(None);
+        }
+        let mut edited = tokio::fs::read_to_string(file.path()).await?;
+        if edited.ends_with('\n') {
+            edited.pop();
+        }
+        Ok(Some(edited))
     }
 
     fn failed(&mut self, action: &'static str, error: &Error) {
@@ -293,10 +374,17 @@ impl Session<'_> {
             Ok(RestoredWatches { workspace, thread }) => {
                 self.app.set_offline(None);
                 self.app.on_change(Change::WorkspaceSnapshot(workspace));
+                let restored = thread.as_ref().map(|(thread, _)| *thread);
                 if let Some((thread, state)) = thread {
                     self.app.on_change(Change::ThreadSnapshot { thread, state });
                 }
                 self.driver = Some(driver);
+                if let Some(thread) = restored
+                    && let Some(driver) = &mut self.driver
+                    && let Ok(Some(change)) = driver.watch_git(thread).await
+                {
+                    self.app.on_change(change);
+                }
             }
             Err(error) => {
                 self.reconnect.failed(&error);
@@ -327,6 +415,12 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Dequeue { .. } => "edit the queue",
         Job::Harnesses => "list harnesses",
         Job::Files { .. } => "search files",
+        Job::Resume(_) => "continue",
+        Job::Triage(_) => "update the thread",
+        Job::Delete(_) => "delete the thread",
+        Job::Move(_) => "move the thread",
+        Job::Worktrees { .. } => "list worktrees",
+        Job::Search(_) => "search",
     }
 }
 
@@ -390,6 +484,27 @@ async fn execute(client: Client, job: Job) -> Outcome {
             .map(|list| Outcome::Files {
                 generation,
                 files: list.files,
+            }),
+        Job::Resume(thread) => client
+            .request(&ResumeThread { thread })
+            .await
+            .map(|_| Outcome::Done),
+        Job::Triage(triage) => client.request(&triage).await.map(|_| Outcome::Done),
+        Job::Delete(delete) => client.request(&delete).await.map(|_| Outcome::Done),
+        Job::Move(move_thread) => client.request(&move_thread).await.map(Outcome::Moved),
+        Job::Worktrees { project } => client
+            .request(&ListWorktrees { project })
+            .await
+            .map(|list| Outcome::Worktrees(list.worktrees)),
+        Job::Search(query) => client
+            .request(&SearchThreads {
+                query: query.clone(),
+                limit: Some(SEARCH_LIMIT),
+            })
+            .await
+            .map(|found| Outcome::Search {
+                query,
+                hits: found.hits,
             }),
     };
     result.unwrap_or_else(|error| Outcome::Failed {

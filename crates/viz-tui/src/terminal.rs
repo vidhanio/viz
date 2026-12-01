@@ -69,15 +69,7 @@ impl Terminal {
         enable_raw_mode()?;
         install_panic_hook();
         let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
-        let mut out = io::stdout().lock();
-        queue!(out, EnableBracketedPaste, EnableFocusChange)?;
-        if keyboard {
-            queue!(
-                out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
-        }
-        out.flush()?;
+        enable_modes(keyboard)?;
         let (width, height) = terminal::size()?;
         Ok(Self {
             width,
@@ -179,23 +171,46 @@ impl Terminal {
 
     /// Clears the region and restores the terminal's modes.
     pub fn leave(&mut self, farewell: &[String]) -> io::Result<()> {
+        self.clear_region()?;
+        let mut out = io::stdout().lock();
+        for sequence in farewell {
+            out.write_all(sequence.as_bytes())?;
+        }
+        out.flush()?;
+        drop(out);
+        disable_modes(self.keyboard)
+    }
+
+    /// Hands the terminal to another program, such as an editor, until
+    /// [`Self::resume`].
+    pub fn suspend(&mut self) -> io::Result<()> {
+        self.clear_region()?;
+        disable_modes(self.keyboard)
+    }
+
+    /// Takes the terminal back after [`Self::suspend`]. The next frame draws
+    /// the region from the cursor's row.
+    pub fn resume(&mut self) -> io::Result<()> {
+        enable_raw_mode()?;
+        enable_modes(self.keyboard)?;
+        let (width, height) = terminal::size()?;
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    /// Erases the region and leaves the cursor where it began.
+    fn clear_region(&mut self) -> io::Result<()> {
         let mut out = io::stdout().lock();
         let up = self.cursor.0.min(self.height.saturating_sub(1));
         if up > 0 {
             queue!(out, MoveUp(up))?;
         }
         queue!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown), Show)?;
-        for sequence in farewell {
-            out.write_all(sequence.as_bytes())?;
-        }
-        if self.keyboard {
-            queue!(out, PopKeyboardEnhancementFlags)?;
-        }
-        queue!(out, DisableFocusChange, DisableBracketedPaste)?;
         out.flush()?;
         self.rows.clear();
         self.cursor = (0, 0);
-        disable_raw_mode()
+        Ok(())
     }
 
     /// Renders already-fitted lines, one row each.
@@ -208,6 +223,32 @@ impl Terminal {
         }
         buffer
     }
+}
+
+/// Turns on bracketed paste, focus reports, and, where supported, the kitty
+/// keyboard protocol so modified Enter and Escape arrive unambiguously.
+fn enable_modes(keyboard: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    queue!(out, EnableBracketedPaste, EnableFocusChange)?;
+    if keyboard {
+        queue!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    out.flush()
+}
+
+/// Undoes [`enable_modes`] and leaves raw mode.
+fn disable_modes(keyboard: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if keyboard {
+        queue!(out, PopKeyboardEnhancementFlags)?;
+    }
+    queue!(out, DisableFocusChange, DisableBracketedPaste)?;
+    out.flush()?;
+    drop(out);
+    disable_raw_mode()
 }
 
 /// Writes one row without trailing blanks, returning its display width.

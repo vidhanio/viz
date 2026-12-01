@@ -18,12 +18,23 @@ percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 ratatui = { workspace = true, features = ["std", "crossterm_0_29"] }
 rustix = { workspace = true, features = ["system"] }
+serde_json.workspace = true
+shlex.workspace = true
 similar.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = [
+  "fs",
+  "macros",
+  "process",
+  "rt",
+  "sync",
+  "time",
+] }
 tracing.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 viz-client.workspace = true
+viz-config.workspace = true
 
 [lints]
 workspace = true

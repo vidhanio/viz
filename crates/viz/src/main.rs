@@ -11,7 +11,10 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
-use viz_client::{Endpoint, protocol::ThreadId};
+use viz_client::{
+    Endpoint,
+    protocol::{ThreadId, WorktreeTarget},
+};
 use viz_config::Component;
 
 #[derive(Debug, Parser)]
@@ -96,6 +99,10 @@ struct ThreadArgs {
     /// Thinking level for new threads.
     #[arg(long)]
     thinking: Option<String>,
+
+    /// Run new threads in a new Git worktree on a new branch.
+    #[arg(short, long)]
+    worktree: bool,
 }
 
 impl ThreadArgs {
@@ -107,6 +114,10 @@ impl ThreadArgs {
             harness: self.harness,
             model: self.model,
             thinking: self.thinking,
+            worktree: self.worktree.then_some(WorktreeTarget::New {
+                base: None,
+                branch: None,
+            }),
             ..viz_tui::Settings::default()
         };
         (settings, self.thread, self.resume_latest)

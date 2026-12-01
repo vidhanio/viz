@@ -1,76 +1,183 @@
 //! Slash commands: the TUI's own, then the harness's.
 
-use viz_client::protocol::SlashCommand;
+use viz_client::protocol::{CommandSource, SlashCommand};
 
 /// A command the TUI runs itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     New,
     Resume,
+    Search,
     Model,
     Thinking,
     Access,
+    Harness,
+    Settings,
+    Worktree,
     Name,
     Session,
+    Diff,
+    Continue,
     Fork,
     Copy,
     Stop,
+    Settle,
+    Archive,
+    Delete,
     Hotkeys,
     Quit,
 }
 
-/// Name, alias, arguments hint, and description of each built-in.
-pub const BUILTINS: &[(Builtin, &str, &[&str], &str)] = &[
-    (Builtin::New, "new", &["clear"], "Start a new thread"),
-    (
+/// How a built-in is typed and described.
+#[derive(Debug)]
+pub struct Spec {
+    pub command: Builtin,
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    /// The arguments it takes, if any. Completing a command with arguments
+    /// waits for them instead of running it.
+    pub args: Option<&'static str>,
+    pub description: &'static str,
+}
+
+const fn spec(
+    command: Builtin,
+    name: &'static str,
+    aliases: &'static [&'static str],
+    args: Option<&'static str>,
+    description: &'static str,
+) -> Spec {
+    Spec {
+        command,
+        name,
+        aliases,
+        args,
+        description,
+    }
+}
+
+pub const BUILTINS: &[Spec] = &[
+    spec(Builtin::New, "new", &["clear"], None, "Start a new thread"),
+    spec(
         Builtin::Resume,
         "resume",
         &["threads"],
+        None,
         "Switch to another thread",
     ),
-    (Builtin::Model, "model", &[], "Choose the model"),
-    (
+    spec(
+        Builtin::Search,
+        "search",
+        &["find"],
+        Some("<text>"),
+        "Search every thread's transcript",
+    ),
+    spec(Builtin::Model, "model", &[], None, "Choose the model"),
+    spec(
         Builtin::Thinking,
         "thinking",
         &["effort"],
+        None,
         "Choose the thinking level",
     ),
-    (
+    spec(
         Builtin::Access,
         "access",
         &["mode"],
+        None,
         "Choose what the agent may do without asking",
     ),
-    (
+    spec(
+        Builtin::Harness,
+        "harness",
+        &["agent"],
+        None,
+        "Choose the harness; a running thread continues as a fork",
+    ),
+    spec(
+        Builtin::Settings,
+        "settings",
+        &["options"],
+        None,
+        "Change the harness's other options",
+    ),
+    spec(
+        Builtin::Worktree,
+        "worktree",
+        &["checkout"],
+        None,
+        "Run in the project checkout, a new worktree, or an existing one",
+    ),
+    spec(
         Builtin::Name,
         "name",
         &["rename", "title"],
-        "Rename this thread: /name <title>",
+        Some("<title>"),
+        "Rename this thread",
     ),
-    (
+    spec(
         Builtin::Session,
         "session",
         &["info"],
+        None,
         "Show this thread's details",
     ),
-    (Builtin::Fork, "fork", &[], "Continue a copy of this thread"),
-    (
+    spec(
+        Builtin::Diff,
+        "diff",
+        &["changes"],
+        None,
+        "List the working tree's changes",
+    ),
+    spec(
+        Builtin::Continue,
+        "continue",
+        &["retry"],
+        None,
+        "Ask the agent to pick up where its last turn stopped",
+    ),
+    spec(
+        Builtin::Fork,
+        "fork",
+        &[],
+        None,
+        "Continue a copy of this thread",
+    ),
+    spec(
         Builtin::Copy,
         "copy",
         &[],
+        None,
         "Copy the last answer to the clipboard",
     ),
-    (Builtin::Stop, "stop", &[], "Stop the running turn"),
-    (
+    spec(Builtin::Stop, "stop", &[], None, "Stop the running turn"),
+    spec(
+        Builtin::Settle,
+        "settle",
+        &["done"],
+        None,
+        "Mark this thread done",
+    ),
+    spec(
+        Builtin::Archive,
+        "archive",
+        &[],
+        None,
+        "Archive this thread and start a new one",
+    ),
+    spec(Builtin::Delete, "delete", &[], None, "Delete this thread"),
+    spec(
         Builtin::Hotkeys,
         "hotkeys",
         &["help", "keys"],
+        None,
         "Show keyboard shortcuts",
     ),
-    (
+    spec(
         Builtin::Quit,
         "quit",
         &["exit", "q"],
+        None,
         "Leave viz; the thread keeps running",
     ),
 ];
@@ -85,6 +192,13 @@ pub struct Candidate {
     pub harness: bool,
 }
 
+impl Candidate {
+    /// Whether completing it should wait for arguments.
+    pub const fn takes_args(&self) -> bool {
+        self.hint.is_some()
+    }
+}
+
 /// Parses `/name args` into a built-in and its arguments.
 pub fn parse(text: &str) -> Option<(Builtin, &str)> {
     let rest = text.strip_prefix('/')?;
@@ -93,29 +207,32 @@ pub fn parse(text: &str) -> Option<(Builtin, &str)> {
         .map_or((rest, ""), |(name, args)| (name, args.trim()));
     BUILTINS
         .iter()
-        .find(|(_, builtin, aliases, _)| *builtin == name || aliases.contains(&name))
-        .map(|(command, ..)| (*command, args))
+        .find(|spec| spec.name == name || spec.aliases.contains(&name))
+        .map(|spec| (spec.command, args))
 }
 
 /// Commands whose name starts with `query`, built-ins first. Harness
-/// commands that a built-in shadows are left out.
+/// commands that a built-in shadows are left out, and so are skills, which
+/// are referenced with `$` instead.
 pub fn complete(query: &str, harness: &[SlashCommand]) -> Vec<Candidate> {
     let query = query.to_ascii_lowercase();
     let builtins = BUILTINS
         .iter()
-        .filter(|(_, name, aliases, _)| {
-            name.starts_with(&query) || aliases.iter().any(|alias| alias.starts_with(&query))
+        .filter(|spec| {
+            spec.name.starts_with(&query)
+                || spec.aliases.iter().any(|alias| alias.starts_with(&query))
         })
-        .map(|(_, name, _, description)| Candidate {
-            name: (*name).to_owned(),
-            description: (*description).to_owned(),
-            hint: None,
+        .map(|spec| Candidate {
+            name: spec.name.to_owned(),
+            description: spec.description.to_owned(),
+            hint: spec.args.map(str::to_owned),
             harness: false,
         });
     let harness = harness
         .iter()
         .filter(|command| {
-            command.name.to_ascii_lowercase().starts_with(&query)
+            command.source != CommandSource::Skill
+                && command.name.to_ascii_lowercase().starts_with(&query)
                 && parse(&format!("/{}", command.name)).is_none()
         })
         .map(|command| Candidate {
@@ -127,6 +244,19 @@ pub fn complete(query: &str, harness: &[SlashCommand]) -> Vec<Candidate> {
     builtins.chain(harness).collect()
 }
 
+/// The harness's skills whose name contains `query`, for `$` completion.
+pub fn skills<'a>(query: &str, commands: &'a [SlashCommand]) -> Vec<&'a SlashCommand> {
+    let query = query.to_lowercase();
+    let mut skills: Vec<&SlashCommand> = commands
+        .iter()
+        .filter(|command| {
+            command.source == CommandSource::Skill && command.name.to_lowercase().contains(&query)
+        })
+        .collect();
+    skills.sort_by_key(|command| !command.name.to_lowercase().starts_with(&query));
+    skills
+}
+
 /// Keyboard shortcuts, for `/hotkeys`.
 pub const HOTKEYS: &[(&str, &str)] = &[
     ("enter", "Send; while a turn runs, queue it to send next"),
@@ -135,6 +265,7 @@ pub const HOTKEYS: &[(&str, &str)] = &[
     ("esc", "Interrupt the running turn"),
     ("ctrl+c", "Clear the prompt; press twice to quit"),
     ("ctrl+d", "Quit when the prompt is empty"),
+    ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
     ("shift+tab", "Cycle the thinking level"),
     ("ctrl+p", "Cycle the model"),
     ("ctrl+l", "Choose the model"),
@@ -143,7 +274,7 @@ pub const HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+o", "Expand or collapse tool output"),
     ("alt+up", "Edit the last queued message"),
     ("up, down", "Move, or browse prompt history at the edges"),
-    ("tab", "Complete a command or @file"),
+    ("tab", "Complete a /command, @file, or $skill"),
     ("ctrl+w, alt+backspace", "Delete the previous word"),
     ("ctrl+u, ctrl+k", "Delete to line start or end"),
     ("ctrl+a, ctrl+e", "Go to line start or end"),
@@ -152,6 +283,15 @@ pub const HOTKEYS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command(name: &str, source: CommandSource) -> SlashCommand {
+        SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            hint: None,
+            source,
+        }
+    }
 
     #[test]
     fn parses_names_aliases_and_arguments() {
@@ -165,20 +305,11 @@ mod tests {
     }
 
     #[test]
-    fn harness_commands_follow_builtins() {
+    fn harness_commands_follow_builtins_without_skills() {
         let harness = vec![
-            SlashCommand {
-                name: "compact".into(),
-                description: "Compact".into(),
-                hint: None,
-                source: viz_client::protocol::CommandSource::Command,
-            },
-            SlashCommand {
-                name: "model".into(),
-                description: "Shadowed".into(),
-                hint: None,
-                source: viz_client::protocol::CommandSource::Command,
-            },
+            command("compact", CommandSource::Command),
+            command("model", CommandSource::Command),
+            command("review", CommandSource::Skill),
         ];
         let names: Vec<_> = complete("", &harness)
             .into_iter()
@@ -186,5 +317,20 @@ mod tests {
             .collect();
         assert_eq!(names.last().map(String::as_str), Some("compact"));
         assert_eq!(names.iter().filter(|name| *name == "model").count(), 1);
+        assert!(!names.iter().any(|name| name == "review"));
+    }
+
+    #[test]
+    fn skills_match_inside_names_prefixes_first() {
+        let commands = vec![
+            command("code-review", CommandSource::Skill),
+            command("review", CommandSource::Skill),
+            command("reviewer", CommandSource::Command),
+        ];
+        let names: Vec<_> = skills("rev", &commands)
+            .into_iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert_eq!(names, ["review", "code-review"]);
     }
 }

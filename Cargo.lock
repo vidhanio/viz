@@ -6910,12 +6910,16 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "rustix 1.1.6",
+ "serde_json",
+ "shlex",
  "similar",
+ "tempfile",
  "tokio",
  "tracing",
  "unicode-segmentation",
  "unicode-width",
  "viz-client",
+ "viz-config",
 ]
 
 [[package]]

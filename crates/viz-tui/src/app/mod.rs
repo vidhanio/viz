@@ -15,20 +15,25 @@ use ratatui::text::Line;
 use viz_client::{
     core::Change,
     protocol::{
-        AccessMode, AnswerRequest, ConfigOption, ConfigureThread, Entry, EntryData, FieldKind,
-        FileRoot, FileSearchKind, FileSearchMatch, ForkPoint, ForkThread, Forked, FormValue,
-        Harness, HarnessRequestId, LaunchThread, Launched, OptionChoice, OptionValue, Patch,
-        Placement, Prompt, PromptRef, RequestAnswer, RequestBody, RequestState, RunRequest,
-        SendMode, SetThreadAccess, ThreadChange, ThreadId, ThreadState, ThreadStatus,
-        ThreadSummary, UpdateThread, UsageCost, WorkspaceSnapshot, question_fields,
+        AccessMode, AnswerRequest, ConfigureThread, DeleteThread, Entry, EntryData, FileRoot,
+        FileSearchKind, FileSearchMatch, ForkThread, Forked, FormValue, GitStatus, Harness,
+        HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement,
+        Prompt, PromptRef, RequestBody, RequestState, RunRequest, SearchHit, SendMode,
+        SetThreadAccess, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
+        TriageThread, UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget,
     },
 };
 
+mod command;
+mod options;
+mod requests;
+
+pub use self::requests::request_choices;
 use super::{
-    commands::{self, Builtin, Candidate},
+    commands::{self, Candidate},
     editor::Editor,
     osc,
-    picker::{Item, Picker},
+    picker::Picker,
     render,
     terminal::History,
     theme,
@@ -65,14 +70,23 @@ pub struct Settings {
     pub thinking: Option<String>,
     pub access: Option<AccessMode>,
     pub title: Option<String>,
+    /// The checkout to run in; `None` uses the workspace default.
+    pub worktree: Option<WorktreeTarget>,
+    /// Other harness options by id.
+    pub options: BTreeMap<String, OptionValue>,
 }
 
 /// Work for the run loop.
 #[derive(Debug)]
 pub enum Effect {
+    /// Watch a thread and its checkout.
     Watch(ThreadId),
     Unwatch,
     Job(Job),
+    /// Save a submitted prompt to the history file.
+    Remember(String),
+    /// Edit this text in the user's editor, suspending the TUI.
+    Edit(String),
     Quit,
 }
 
@@ -105,6 +119,14 @@ pub enum Job {
         query: String,
         generation: u64,
     },
+    Resume(ThreadId),
+    Triage(TriageThread),
+    Delete(DeleteThread),
+    Move(MoveThread),
+    Worktrees {
+        project: String,
+    },
+    Search(String),
 }
 
 /// A finished [`Job`].
@@ -116,6 +138,12 @@ pub enum Outcome {
     Files {
         generation: u64,
         files: Vec<FileSearchMatch>,
+    },
+    Moved(Moved),
+    Worktrees(Vec<Worktree>),
+    Search {
+        query: String,
+        hits: Vec<SearchHit>,
     },
     Done,
     Failed {
@@ -131,12 +159,19 @@ pub type Pick = Picker<Choice>;
 #[derive(Debug, Clone)]
 pub enum Choice {
     Thread(ThreadId),
-    /// A value of the option in a category.
+    /// A value for a harness option.
     Option {
-        category: &'static str,
-        value: String,
+        id: String,
+        category: Option<String>,
+        value: OptionValue,
     },
+    /// An option to choose a value for.
+    Setting(String),
     Access(AccessMode),
+    Harness(String),
+    Worktree(WorktreeTarget),
+    Delete(ThreadId),
+    Cancel,
 }
 
 /// Suggestions under the editor.
@@ -151,6 +186,7 @@ pub struct Completion {
 pub enum CompletionKind {
     Command,
     File { range: std::ops::Range<usize> },
+    Skill { range: std::ops::Range<usize> },
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +197,15 @@ pub struct Suggestion {
     pub insert: String,
     pub directory: bool,
     pub command: Option<Candidate>,
+}
+
+/// A completed reference in the prompt: the text after its sigil and what it
+/// points to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mention {
+    sigil: char,
+    text: String,
+    target: PromptRef,
 }
 
 /// Progress through answering the first pending request.
@@ -190,8 +235,11 @@ pub struct App {
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
     pub options: render::Options,
-    /// Completed `@` mentions: the path and whether it is a directory.
-    mentions: Vec<(String, bool)>,
+    /// Completed `@file` and `$skill` references, turned into prompt
+    /// references on submit.
+    mentions: Vec<Mention>,
+    /// The watched checkout's status.
+    pub git: Option<GitStatus>,
     files_generation: u64,
     /// Scrollback output for the next frame.
     pub history: Vec<History>,
@@ -240,6 +288,7 @@ impl App {
                 tools: false,
             },
             mentions: Vec::new(),
+            git: None,
             files_generation: 0,
             history: Vec::new(),
             control: Vec::new(),
@@ -324,7 +373,7 @@ impl App {
     /// Starts on a thread, or opens the thread picker.
     pub fn open(&mut self, thread: Option<ThreadId>, pick: bool) {
         if let Some(thread) = thread {
-            self.switch_to(thread);
+            self.switch_to(thread, None);
         } else if pick {
             self.open_threads();
         }
@@ -356,6 +405,7 @@ impl App {
                 ThreadChange::State(state) => self.set_state(*state),
                 ThreadChange::Live(delta) => self.transcript.live(delta),
             },
+            Change::Git { thread, status } if Some(thread) == self.thread => self.git = status,
             Change::Harnesses => self.effects.push(Effect::Job(Job::Harnesses)),
             Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
         }
@@ -374,7 +424,9 @@ impl App {
             }
             Outcome::Forked(forked) => {
                 self.say(Line::styled("Forked into a new thread", theme::dim()));
-                self.switch_to(forked.thread);
+                // A fork keeps its source's title.
+                let title = self.title().map(str::to_owned);
+                self.switch_to(forked.thread, title);
                 if let Some(prompt) = forked.prompt {
                     self.editor.set_text(prompt.display_text());
                 }
@@ -382,7 +434,7 @@ impl App {
             Outcome::Harnesses(harnesses) => self.harnesses = harnesses,
             Outcome::Files { generation, files } => {
                 if generation == self.files_generation
-                    && let Some((range, _)) = self.editor.mention_query()
+                    && let Some((range, _)) = self.editor.token('@')
                 {
                     let items: Vec<Suggestion> = files
                         .into_iter()
@@ -409,6 +461,18 @@ impl App {
                     });
                 }
             }
+            Outcome::Moved(moved) => {
+                let place = moved
+                    .worktree
+                    .and_then(|worktree| worktree.branch)
+                    .map_or_else(
+                        || "the project checkout".to_owned(),
+                        |branch| format!("⎇ {branch}"),
+                    );
+                self.say(Line::styled(format!("Moved to {place}"), theme::dim()));
+            }
+            Outcome::Worktrees(worktrees) => self.pick_worktree(&worktrees),
+            Outcome::Search { query, hits } => self.pick_search(&query, hits),
             Outcome::Done => {}
             Outcome::Failed { action, error } => {
                 if action == "launch" {
@@ -645,13 +709,16 @@ impl App {
         self.editor_key(key);
     }
 
+    /// Ctrl+C closes a picker, else clears the prompt (and its suggestions),
+    /// else arms quitting.
     fn interrupt_key(&mut self) {
-        if self.pick.take().is_some() || self.completion.take().is_some() {
+        if self.pick.take().is_some() {
             return;
         }
         if !self.editor.is_empty() {
             self.editor.clear();
             self.mentions.clear();
+            self.completion = None;
             return;
         }
         if self.quit_armed.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
@@ -685,6 +752,12 @@ impl App {
                 } else {
                     self.editor.delete();
                 }
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.completion = None;
+                self.effects
+                    .push(Effect::Edit(self.editor.text().to_owned()));
+                return;
             }
             KeyCode::BackTab => self.cycle_thinking(),
             KeyCode::Char('p') if ctrl => self.cycle_model(),
@@ -784,10 +857,7 @@ impl App {
         };
         match completion.kind {
             CompletionKind::Command => {
-                let candidate = item.command.as_ref();
-                let takes_args = candidate.is_some_and(|candidate| {
-                    candidate.harness && candidate.hint.is_some() || candidate.name == "name"
-                });
+                let takes_args = item.command.as_ref().is_some_and(Candidate::takes_args);
                 if submit && !takes_args {
                     self.editor.set_text(format!("/{}", item.label));
                     self.submit(false);
@@ -797,9 +867,14 @@ impl App {
             }
             CompletionKind::File { range } => {
                 let path = item.label.trim_end_matches('/').to_owned();
-                if !self.mentions.iter().any(|(known, _)| *known == path) {
-                    self.mentions.push((path, item.directory));
-                }
+                self.remember_mention(Mention {
+                    sigil: '@',
+                    text: path.clone(),
+                    target: PromptRef::File {
+                        path,
+                        directory: item.directory,
+                    },
+                });
                 self.editor.replace(range, &item.insert);
                 if item.directory {
                     // Keep completing inside the directory.
@@ -807,18 +882,37 @@ impl App {
                     self.refresh_completion();
                 }
             }
+            CompletionKind::Skill { range } => {
+                self.remember_mention(Mention {
+                    sigil: '$',
+                    text: item.label.clone(),
+                    target: PromptRef::Skill {
+                        name: item.label.clone(),
+                    },
+                });
+                self.editor.replace(range, &item.insert);
+            }
         }
+    }
+
+    fn remember_mention(&mut self, mention: Mention) {
+        if !self.mentions.contains(&mention) {
+            self.mentions.push(mention);
+        }
+    }
+
+    /// The commands and skills the current or next thread's harness offers.
+    fn commands(&self) -> &[viz_client::protocol::SlashCommand] {
+        self.state
+            .as_ref()
+            .map(|state| state.commands.as_slice())
+            .or_else(|| self.harness().map(|harness| harness.commands.as_slice()))
+            .unwrap_or_default()
     }
 
     fn refresh_completion(&mut self) {
         if let Some(query) = self.editor.command_query() {
-            let commands = self
-                .state
-                .as_ref()
-                .map(|state| state.commands.as_slice())
-                .or_else(|| self.harness().map(|harness| harness.commands.as_slice()))
-                .unwrap_or_default();
-            let items: Vec<Suggestion> = commands::complete(query, commands)
+            let items: Vec<Suggestion> = commands::complete(query, self.commands())
                 .into_iter()
                 .map(|candidate| Suggestion {
                     label: candidate.name.clone(),
@@ -842,7 +936,25 @@ impl App {
             });
             return;
         }
-        if let Some((_, query)) = self.editor.mention_query()
+        if let Some((range, query)) = self.editor.token('$') {
+            let items: Vec<Suggestion> = commands::skills(query, self.commands())
+                .into_iter()
+                .map(|skill| Suggestion {
+                    label: skill.name.clone(),
+                    detail: skill.description.clone(),
+                    insert: format!("${} ", skill.name),
+                    directory: false,
+                    command: None,
+                })
+                .collect();
+            self.completion = (!items.is_empty()).then_some(Completion {
+                kind: CompletionKind::Skill { range },
+                items,
+                selected: 0,
+            });
+            return;
+        }
+        if let Some((_, query)) = self.editor.token('@')
             && let Some(root) = self.file_root()
         {
             self.files_generation += 1;
@@ -868,6 +980,12 @@ impl App {
 
     // ----- Submitting ---------------------------------------------------
 
+    /// Replaces the prompt with text returned from the external editor.
+    pub fn edited(&mut self, text: String) {
+        self.editor.set_text(text);
+        self.refresh_completion();
+    }
+
     /// Submits `text` as if typed, such as a prompt given on the command line.
     pub fn submit_text(&mut self, text: &str) {
         self.editor.set_text(text);
@@ -880,7 +998,8 @@ impl App {
         }
         if let Some((command, args)) = commands::parse(self.editor.text().trim()) {
             let args = args.to_owned();
-            self.editor.submit();
+            let text = self.editor.submit();
+            self.effects.push(Effect::Remember(text));
             self.completion = None;
             self.run(command, &args);
             return;
@@ -890,6 +1009,7 @@ impl App {
             return;
         }
         let text = self.editor.submit();
+        self.effects.push(Effect::Remember(text.clone()));
         self.completion = None;
         let prompt = self.prompt(&text);
         if let Some(thread) = self.thread {
@@ -911,37 +1031,40 @@ impl App {
         }
     }
 
-    /// Builds a prompt, turning completed `@` mentions into file references.
+    /// Builds a prompt, turning completed `@file` and `$skill` mentions into
+    /// references. A mention matches only where it is followed by whitespace,
+    /// the end, or (for a directory) a slash; the longest match wins.
     fn prompt(&mut self, text: &str) -> Prompt {
-        let mut prompt = Prompt::new(String::new());
-        let mut rest = text;
-        let mut out = String::new();
         let mentions = std::mem::take(&mut self.mentions);
-        while let Some(at) = rest.find('@') {
+        let mut prompt = Prompt::new(String::new());
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(['@', '$']) {
+            let sigil = rest[at..].chars().next().unwrap_or('@');
             let after = &rest[at + 1..];
+            out.push_str(&rest[..at]);
             let found = mentions
                 .iter()
-                .filter(|(path, _)| {
-                    after.starts_with(path.as_str())
-                        && after[path.len()..]
+                .filter(|mention| {
+                    mention.sigil == sigil
+                        && after.starts_with(mention.text.as_str())
+                        && after[mention.text.len()..]
                             .chars()
                             .next()
-                            .is_none_or(|ch| ch.is_whitespace() || ch == '/')
+                            .is_none_or(|ch| ch.is_whitespace() || (sigil == '@' && ch == '/'))
                 })
-                .max_by_key(|(path, _)| path.len());
-            out.push_str(&rest[..at]);
-            if let Some((path, directory)) = found {
-                let length = path.len() + usize::from(after[path.len()..].starts_with('/'));
-                out.push_str(&prompt.reference(
-                    path,
-                    PromptRef::File {
-                        path: path.clone(),
-                        directory: *directory,
-                    },
-                ));
-                rest = &after[length..];
+                .max_by_key(|mention| mention.text.len());
+            if let Some(mention) = found {
+                let label = if sigil == '$' {
+                    format!("${}", mention.text)
+                } else {
+                    mention.text.clone()
+                };
+                out.push_str(&prompt.reference(&label, mention.target.clone()));
+                let slash = sigil == '@' && after[mention.text.len()..].starts_with('/');
+                rest = &after[mention.text.len() + usize::from(slash)..];
             } else {
-                out.push('@');
+                out.push(sigil);
                 rest = after;
             }
         }
@@ -957,13 +1080,13 @@ impl App {
             request_id: None,
             placement: Placement {
                 project: self.settings.project.clone(),
-                worktree: None,
+                worktree: self.settings.worktree.clone(),
                 harness: self.settings.harness.clone(),
                 model: self.settings.model.clone(),
                 thinking: self.settings.thinking.clone(),
             },
             access: self.settings.access.clone(),
-            options: BTreeMap::new(),
+            options: self.settings.options.clone(),
         };
         let register = self
             .settings
@@ -1001,7 +1124,9 @@ impl App {
         self.effects.push(Effect::Job(Job::Dequeue { thread, run }));
     }
 
-    fn switch_to(&mut self, thread: ThreadId) {
+    /// Leaves the current thread for `thread`, marking the switch in
+    /// scrollback with `title`, or the thread's own title when known.
+    fn switch_to(&mut self, thread: ThreadId, title: Option<String>) {
         if self.thread == Some(thread) {
             return;
         }
@@ -1013,680 +1138,16 @@ impl App {
         self.cost = None;
         self.last_answer = None;
         self.pending_prompt = None;
+        self.git = None;
         self.transcript.reset();
-        let title = self
-            .summary()
-            .map_or_else(|| thread.short(), |summary| summary.title.clone());
+        let title = title
+            .or_else(|| self.summary().map(|summary| summary.title.clone()))
+            .unwrap_or_else(|| thread.short());
         self.history.push(History::Lines(vec![
             Line::default(),
             Line::styled(format!("── {title} ──"), theme::dim()),
         ]));
         self.effects.push(Effect::Watch(thread));
-    }
-
-    // ----- Commands -----------------------------------------------------
-
-    fn run(&mut self, command: Builtin, args: &str) {
-        match command {
-            Builtin::New => {
-                if self.thread.take().is_some() {
-                    self.effects.push(Effect::Unwatch);
-                }
-                self.state = None;
-                self.answering = None;
-                self.unseen = None;
-                self.cost = None;
-                self.last_answer = None;
-                self.settings.title = None;
-                self.transcript.reset();
-                self.history.push(History::Lines(vec![
-                    Line::default(),
-                    Line::styled("── new thread ──", theme::dim()),
-                ]));
-            }
-            Builtin::Resume => self.open_threads(),
-            Builtin::Model => self.open_models(),
-            Builtin::Thinking => self.open_thinking(),
-            Builtin::Access => self.open_access(),
-            Builtin::Name => self.rename(args),
-            Builtin::Session => self.describe(),
-            Builtin::Fork => match self.thread {
-                Some(thread) => self.effects.push(Effect::Job(Job::Fork(ForkThread {
-                    thread,
-                    point: ForkPoint::Head,
-                    worktree: None,
-                    harness: None,
-                    title: None,
-                    request_id: None,
-                }))),
-                None => self.flash("Nothing to fork yet"),
-            },
-            Builtin::Copy => match self.last_answer.clone() {
-                Some(answer) => {
-                    self.control.push(osc::clipboard(&answer));
-                    self.flash("Copied the last answer");
-                }
-                None => self.flash("Nothing to copy yet"),
-            },
-            Builtin::Stop => self.stop(),
-            Builtin::Hotkeys => {
-                let mut lines = vec![
-                    Line::default(),
-                    Line::styled("Keyboard shortcuts", theme::bold()),
-                ];
-                lines.extend(commands::HOTKEYS.iter().map(|(keys, action)| {
-                    Line::from(vec![
-                        ratatui::text::Span::styled(format!("  {keys:<24}"), theme::accent()),
-                        ratatui::text::Span::styled((*action).to_owned(), theme::dim()),
-                    ])
-                }));
-                self.history.push(History::Lines(lines));
-            }
-            Builtin::Quit => self.effects.push(Effect::Quit),
-        }
-    }
-
-    fn rename(&mut self, title: &str) {
-        if title.is_empty() {
-            self.flash("Usage: /name <title>");
-            return;
-        }
-        match self.thread {
-            Some(thread) => self.effects.push(Effect::Job(Job::Retitle(UpdateThread {
-                thread,
-                title: Some(title.to_owned()),
-                project: Patch::Keep,
-            }))),
-            None => self.settings.title = Some(title.to_owned()),
-        }
-        self.flash(format!("Renamed to “{title}”"));
-    }
-
-    fn describe(&mut self) {
-        let mut rows: Vec<(&str, String)> = vec![("environment", self.ctx.environment.clone())];
-        if let Some(thread) = self.thread {
-            rows.push(("thread", thread.to_string()));
-        }
-        if let Some(title) = self.title() {
-            rows.push(("title", title.to_owned()));
-        }
-        if let Some(state) = &self.state {
-            rows.push(("harness", state.harness.clone()));
-            rows.push(("directory", state.cwd.clone()));
-            if let Some(worktree) = &state.worktree {
-                rows.push((
-                    "worktree",
-                    worktree
-                        .branch
-                        .clone()
-                        .unwrap_or_else(|| worktree.path.clone()),
-                ));
-            }
-            rows.push(("access", state.access.current.label.clone()));
-            if let Some(usage) = state.usage {
-                rows.push((
-                    "context",
-                    format!(
-                        "{} of {}",
-                        render::tokens(usage.used),
-                        render::tokens(usage.size)
-                    ),
-                ));
-            }
-        } else if let Some(project) = &self.settings.project {
-            rows.push(("project", project.clone()));
-        }
-        if let Some(model) = self.current_value("model") {
-            rows.push(("model", model));
-        }
-        if let Some(cost) = &self.cost {
-            rows.push(("cost", format!("{} {}", cost.amount, cost.currency)));
-        }
-        let mut lines = vec![Line::default()];
-        lines.extend(rows.into_iter().map(|(label, value)| {
-            Line::from(vec![
-                ratatui::text::Span::styled(format!("{label:<12}"), theme::dim()),
-                ratatui::text::Span::raw(value),
-            ])
-        }));
-        self.history.push(History::Lines(lines));
-    }
-
-    // ----- Options ------------------------------------------------------
-
-    /// The live option of a category, or the catalog's for a new thread.
-    pub fn option(&self, category: &str) -> Option<ConfigOption> {
-        if let Some(state) = &self.state {
-            return state
-                .options
-                .iter()
-                .find(|option| option.category.as_deref() == Some(category))
-                .cloned();
-        }
-        let harness = self.harness()?;
-        if category == "thought_level"
-            && let Some(dependent) = self.model_choice().and_then(|choice| choice.thinking)
-        {
-            return Some(ConfigOption {
-                id: dependent.id,
-                name: dependent.name,
-                description: dependent.description,
-                category: Some(category.to_owned()),
-                kind: viz_client::protocol::OptionKind::Select,
-                value: self
-                    .settings
-                    .thinking
-                    .clone()
-                    .map_or(dependent.value, OptionValue::Select),
-                choices: dependent
-                    .choices
-                    .into_iter()
-                    .map(|choice| OptionChoice {
-                        value: choice.value,
-                        name: choice.name,
-                        description: choice.description,
-                        group: None,
-                        thinking: None,
-                    })
-                    .collect(),
-            });
-        }
-        let mut option = harness
-            .options
-            .iter()
-            .find(|option| option.category.as_deref() == Some(category))
-            .cloned()?;
-        let chosen = match category {
-            "model" => self.settings.model.clone(),
-            "thought_level" => self.settings.thinking.clone(),
-            _ => None,
-        };
-        if let Some(chosen) = chosen {
-            option.value = OptionValue::Select(chosen);
-        }
-        Some(option)
-    }
-
-    fn model_choice(&self) -> Option<OptionChoice> {
-        let harness = self.harness()?;
-        let option = harness
-            .options
-            .iter()
-            .find(|option| option.category.as_deref() == Some("model"))?;
-        let value = self
-            .settings
-            .model
-            .clone()
-            .or_else(|| match &option.value {
-                OptionValue::Select(value) => Some(value.clone()),
-                OptionValue::Boolean(_) => None,
-            })?;
-        option
-            .choices
-            .iter()
-            .find(|choice| choice.value == value)
-            .cloned()
-    }
-
-    /// The display name of an option's current value.
-    pub fn current_value(&self, category: &str) -> Option<String> {
-        let option = self.option(category)?;
-        let OptionValue::Select(value) = &option.value else {
-            return None;
-        };
-        Some(
-            option
-                .choices
-                .iter()
-                .find(|choice| choice.value == *value)
-                .map_or_else(|| value.clone(), |choice| choice.name.clone()),
-        )
-    }
-
-    fn set_option(&mut self, category: &str, value: String) {
-        if let (Some(thread), Some(option)) = (self.thread, self.option(category)) {
-            self.effects
-                .push(Effect::Job(Job::Configure(ConfigureThread {
-                    thread,
-                    option: option.id,
-                    value: OptionValue::Select(value),
-                })));
-            return;
-        }
-        match category {
-            "model" => {
-                self.settings.model = Some(value);
-                self.settings.thinking = None;
-            }
-            "thought_level" => self.settings.thinking = Some(value),
-            _ => {}
-        }
-    }
-
-    fn cycle(&mut self, category: &str, label: &str) {
-        let Some(option) = self
-            .option(category)
-            .filter(|option| !option.choices.is_empty())
-        else {
-            self.flash(format!("This harness has no {label} to choose"));
-            return;
-        };
-        let current = match &option.value {
-            OptionValue::Select(value) => option
-                .choices
-                .iter()
-                .position(|choice| choice.value == *value),
-            OptionValue::Boolean(_) => None,
-        };
-        let next = current.map_or(0, |index| (index + 1) % option.choices.len());
-        let choice = option.choices[next].clone();
-        self.flash(format!("{}: {}", option.name, choice.name));
-        self.set_option(category, choice.value);
-    }
-
-    fn cycle_thinking(&mut self) {
-        self.cycle("thought_level", "thinking levels");
-    }
-
-    fn cycle_model(&mut self) {
-        self.cycle("model", "models");
-    }
-
-    fn option_picker(&self, category: &'static str, title: &str) -> Option<Pick> {
-        let option = self
-            .option(category)
-            .filter(|option| !option.choices.is_empty())?;
-        let current = match &option.value {
-            OptionValue::Select(value) => Some(value.clone()),
-            OptionValue::Boolean(_) => None,
-        };
-        let items = option
-            .choices
-            .into_iter()
-            .map(|choice| Item {
-                current: current.as_deref() == Some(choice.value.as_str()),
-                detail: [choice.group, choice.description]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-                label: choice.name,
-                value: Choice::Option {
-                    category,
-                    value: choice.value,
-                },
-            })
-            .collect();
-        Some(Picker::new(title, items))
-    }
-
-    fn open_models(&mut self) {
-        match self.option_picker("model", "Model") {
-            Some(picker) => self.pick = Some(picker),
-            None => self.flash("This harness has no models to choose"),
-        }
-    }
-
-    fn open_thinking(&mut self) {
-        match self.option_picker("thought_level", "Thinking") {
-            Some(picker) => self.pick = Some(picker),
-            None => self.flash("This model has no thinking levels"),
-        }
-    }
-
-    fn open_access(&mut self) {
-        let (current, modes) = match &self.state {
-            Some(state) => (
-                Some(state.access.current.clone()),
-                state.access.modes.clone(),
-            ),
-            None => (
-                self.settings.access.clone(),
-                self.harness()
-                    .map(|harness| harness.access.clone())
-                    .unwrap_or_default(),
-            ),
-        };
-        if modes.is_empty() {
-            self.flash("This harness has no access modes");
-            return;
-        }
-        let items = modes
-            .into_iter()
-            .map(|mode| Item {
-                current: current.as_ref() == Some(&mode),
-                label: mode.label.clone(),
-                detail: access_detail(mode.kind).to_owned(),
-                value: Choice::Access(mode),
-            })
-            .collect();
-        self.pick = Some(Picker::new("Access", items));
-    }
-
-    fn open_threads(&mut self) {
-        let Some(workspace) = &self.workspace else {
-            self.flash("Loading threads…");
-            return;
-        };
-        let mut threads: Vec<&ThreadSummary> = workspace
-            .threads
-            .iter()
-            .filter(|thread| !thread.lifecycle.archived && thread.parent.is_none())
-            .collect();
-        // Threads in this directory's project first, then the most recent.
-        let project = self.settings.project.as_deref();
-        threads.sort_by(|a, b| {
-            let here =
-                |thread: &ThreadSummary| thread.project.as_deref() == project && project.is_some();
-            here(b).cmp(&here(a)).then(b.updated_at.cmp(&a.updated_at))
-        });
-        let now = jiff::Timestamp::now().as_millisecond();
-        let projects = &workspace.projects;
-        let items = threads
-            .into_iter()
-            .map(|thread| {
-                let project = thread.project.as_deref().map(|path| {
-                    projects
-                        .iter()
-                        .find(|project| project.path == path)
-                        .map_or(path, |project| project.name.as_str())
-                });
-                let status = match thread.status {
-                    ThreadStatus::Working => Some("working"),
-                    ThreadStatus::Failed => Some("failed"),
-                    ThreadStatus::Idle => thread.attention.map(|attention| match attention {
-                        viz_client::protocol::Attention::Approval => "needs approval",
-                        viz_client::protocol::Attention::Question => "has a question",
-                        viz_client::protocol::Attention::Failure => "failed",
-                        viz_client::protocol::Attention::Unread => "unread",
-                    }),
-                };
-                let detail = [
-                    project.map(str::to_owned),
-                    Some(thread.harness_name.clone()),
-                    Some(ago(now - thread.updated_at)),
-                    status.map(str::to_owned),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-                Item {
-                    label: thread.title.clone(),
-                    detail,
-                    current: Some(thread.id) == self.thread,
-                    value: Choice::Thread(thread.id),
-                }
-            })
-            .collect();
-        self.pick = Some(Picker::new(THREADS, items));
-    }
-
-    fn pick_key(&mut self, key: KeyEvent) {
-        let Some(pick) = &mut self.pick else {
-            return;
-        };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc => {
-                self.pick = None;
-            }
-            KeyCode::Enter => {
-                if let Some(pick) = self.pick.take() {
-                    self.chose(pick);
-                }
-            }
-            KeyCode::Up => pick.up(),
-            KeyCode::Char('p') if ctrl => pick.up(),
-            KeyCode::Down => pick.down(),
-            KeyCode::Char('n') if ctrl => pick.down(),
-            KeyCode::PageUp => pick.page_up(),
-            KeyCode::PageDown => pick.page_down(),
-            KeyCode::Backspace => pick.pop(),
-            KeyCode::Char(ch) if !ctrl => pick.push(ch),
-            _ => {}
-        }
-    }
-
-    fn chose(&mut self, pick: Pick) {
-        match pick.into_selected() {
-            Some(Choice::Thread(thread)) => self.switch_to(thread),
-            Some(Choice::Option { category, value }) => self.set_option(category, value),
-            Some(Choice::Access(mode)) => match self.thread {
-                Some(thread) => self.effects.push(Effect::Job(Job::Access(SetThreadAccess {
-                    thread,
-                    access: Some(mode),
-                }))),
-                None => self.settings.access = Some(mode),
-            },
-            None => {}
-        }
-    }
-
-    // ----- Requests -----------------------------------------------------
-
-    /// Handles a key while a request waits; `false` passes it to the editor
-    /// for typing a free-text answer.
-    fn request_key(&mut self, key: KeyEvent) -> bool {
-        let (Some(request), Some(thread)) = (self.request().cloned(), self.thread) else {
-            self.answering = None;
-            return false;
-        };
-        let Some(answering) = &mut self.answering else {
-            return false;
-        };
-        let choices = request_choices(&request, answering.field);
-        let typing = choices.is_none();
-        match key.code {
-            KeyCode::Esc => {
-                match request.body {
-                    RequestBody::Question { .. } => {
-                        self.answer(thread, &request, RequestAnswer::Decline);
-                    }
-                    RequestBody::Permission { .. } => self.stop(),
-                }
-                return true;
-            }
-            _ if typing => {
-                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-                    let text = self.editor.submit();
-                    self.answer_field(thread, &request, Some(text), None);
-                    return true;
-                }
-                return false;
-            }
-            _ => {}
-        }
-        let count = choices.as_ref().map_or(0, Choices::len);
-        let multiple = choices.as_ref().is_some_and(|choices| choices.multiple);
-        match key.code {
-            KeyCode::Up => answering.selected = answering.selected.saturating_sub(1),
-            KeyCode::Down => {
-                answering.selected = (answering.selected + 1).min(count.saturating_sub(1));
-            }
-            KeyCode::Char(' ') if multiple => {
-                if let Some(value) = choices
-                    .as_ref()
-                    .and_then(|choices| choices.values.get(answering.selected))
-                {
-                    if let Some(at) = answering.chosen.iter().position(|chosen| chosen == value) {
-                        answering.chosen.remove(at);
-                    } else {
-                        answering.chosen.push(value.clone());
-                    }
-                }
-            }
-            KeyCode::Char(digit @ '1'..='9') => {
-                let index = usize::from(digit as u8 - b'1');
-                if index < count {
-                    answering.selected = index;
-                    self.choose(thread, &request);
-                }
-            }
-            KeyCode::Enter => self.choose(thread, &request),
-            _ => {}
-        }
-        true
-    }
-
-    fn choose(&mut self, thread: ThreadId, request: &RunRequest) {
-        let Some(answering) = &self.answering else {
-            return;
-        };
-        match &request.body {
-            RequestBody::Permission { options, .. } => {
-                if let Some(option) = options.get(answering.selected) {
-                    let answer = RequestAnswer::Permission {
-                        option: option.id.clone(),
-                    };
-                    self.answer(thread, request, answer);
-                }
-            }
-            RequestBody::Question { .. } => {
-                let Some(choices) = request_choices(request, answering.field) else {
-                    return;
-                };
-                if choices.multiple {
-                    let chosen = answering.chosen.clone();
-                    self.answer_field(thread, request, None, Some(FormValue::Choices(chosen)));
-                } else if let Some(value) = choices.values.get(answering.selected).cloned() {
-                    let value = if choices.boolean {
-                        FormValue::Boolean(value == "true")
-                    } else {
-                        FormValue::Text(value)
-                    };
-                    self.answer_field(thread, request, None, Some(value));
-                }
-            }
-        }
-    }
-
-    /// Records one question field and sends the answer after the last.
-    fn answer_field(
-        &mut self,
-        thread: ThreadId,
-        request: &RunRequest,
-        text: Option<String>,
-        value: Option<FormValue>,
-    ) {
-        let RequestBody::Question { schema, .. } = &request.body else {
-            return;
-        };
-        let fields: Vec<_> = question_fields(schema)
-            .into_iter()
-            .filter(|field| field.kind != FieldKind::Unsupported)
-            .collect();
-        let Some(answering) = &mut self.answering else {
-            return;
-        };
-        let Some(field) = fields.get(answering.field) else {
-            return;
-        };
-        let value = match (value, text) {
-            (Some(value), _) => Ok(value),
-            (None, Some(text)) if text.trim().is_empty() && !field.required => {
-                answering.field += 1;
-                Err(None)
-            }
-            (None, Some(text)) => field
-                .parse_text(text)
-                .map_err(|error| Some(error.to_string())),
-            (None, None) => Err(None),
-        };
-        match value {
-            Ok(value) if field.accepts(&value) => {
-                answering.values.insert(field.name.to_owned(), value);
-                answering.field += 1;
-                answering.error = None;
-            }
-            Ok(_) => answering.error = Some("That answer isn’t allowed".to_owned()),
-            Err(error) => answering.error = error,
-        }
-        answering.selected = 0;
-        answering.chosen.clear();
-        if answering.field >= fields.len() {
-            let fields = std::mem::take(&mut answering.values);
-            self.answer(thread, request, RequestAnswer::Accept { fields });
-        }
-    }
-
-    fn answer(&mut self, thread: ThreadId, request: &RunRequest, answer: RequestAnswer) {
-        self.effects.push(Effect::Job(Job::Answer(AnswerRequest {
-            thread,
-            request: request.id,
-            answer,
-        })));
-        self.answering = None;
-    }
-}
-
-/// The choices of a permission or a question field, or `None` for a field
-/// answered by typing.
-#[derive(Debug)]
-pub struct Choices {
-    pub labels: Vec<String>,
-    pub values: Vec<String>,
-    pub multiple: bool,
-    pub boolean: bool,
-}
-
-impl Choices {
-    pub const fn len(&self) -> usize {
-        self.labels.len()
-    }
-}
-
-pub fn request_choices(request: &RunRequest, field: usize) -> Option<Choices> {
-    match &request.body {
-        RequestBody::Permission { options, .. } => Some(Choices {
-            labels: options.iter().map(|option| option.label.clone()).collect(),
-            values: options.iter().map(|option| option.id.clone()).collect(),
-            multiple: false,
-            boolean: false,
-        }),
-        RequestBody::Question { schema, .. } => {
-            let fields: Vec<_> = question_fields(schema)
-                .into_iter()
-                .filter(|field| field.kind != FieldKind::Unsupported)
-                .collect();
-            let field = fields.get(field)?;
-            (!field.options.is_empty()).then(|| Choices {
-                labels: field
-                    .options
-                    .iter()
-                    .map(|option| option.label.to_owned())
-                    .collect(),
-                values: field
-                    .options
-                    .iter()
-                    .map(|option| option.value.to_owned())
-                    .collect(),
-                multiple: field.kind == FieldKind::Choices,
-                boolean: field.kind == FieldKind::Boolean,
-            })
-        }
-    }
-}
-
-const fn access_detail(kind: viz_client::protocol::AccessKind) -> &'static str {
-    use viz_client::protocol::AccessKind;
-    match kind {
-        AccessKind::Full => "Approve everything",
-        AccessKind::Auto => "The harness decides; asks about the rest",
-        AccessKind::AcceptEdits => "Approve edits; ask for the rest",
-        AccessKind::Ask => "Ask before acting",
-        AccessKind::ReadOnly => "Read and plan only",
-    }
-}
-
-/// A duration in milliseconds as `5m`, `3h`, or `2d` ago.
-fn ago(millis: i64) -> String {
-    let seconds = millis / 1000;
-    match seconds {
-        ..60 => "just now".to_owned(),
-        60..3600 => format!("{}m ago", seconds / 60),
-        3600..86_400 => format!("{}h ago", seconds / 3600),
-        _ => format!("{}d ago", seconds / 86_400),
     }
 }
 
@@ -1709,7 +1170,14 @@ mod tests {
     #[test]
     fn mentions_become_file_references() {
         let mut app = app();
-        app.mentions.push(("src/main.rs".into(), false));
+        app.mentions.push(Mention {
+            sigil: '@',
+            text: "src/main.rs".into(),
+            target: PromptRef::File {
+                path: "src/main.rs".into(),
+                directory: false,
+            },
+        });
         let prompt = app.prompt("fix @src/main.rs and @other");
         assert_eq!(prompt.text, "fix [src\\/main\\.rs](ref:0) and @other");
         assert_eq!(
@@ -1717,6 +1185,26 @@ mod tests {
             [PromptRef::File {
                 path: "src/main.rs".into(),
                 directory: false
+            }]
+        );
+    }
+
+    #[test]
+    fn skills_become_skill_references() {
+        let mut app = app();
+        app.mentions.push(Mention {
+            sigil: '$',
+            text: "review".into(),
+            target: PromptRef::Skill {
+                name: "review".into(),
+            },
+        });
+        let prompt = app.prompt("$review this, costs $5");
+        assert_eq!(prompt.text, "[\\$review](ref:0) this, costs $5");
+        assert_eq!(
+            prompt.refs,
+            [PromptRef::Skill {
+                name: "review".into()
             }]
         );
     }
@@ -1735,6 +1223,18 @@ mod tests {
         assert_eq!(register.as_deref(), Some("/tmp/project"));
         assert_eq!(launch.placement.project.as_deref(), Some("/tmp/project"));
         assert_eq!(app.pending_prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn ctrl_c_clears_the_prompt_while_suggesting() {
+        let mut app = app();
+        app.take_effects();
+        app.editor.insert("/di");
+        app.refresh_completion();
+        assert!(app.completion.is_some());
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.editor.is_empty());
+        assert!(app.completion.is_none());
     }
 
     #[test]

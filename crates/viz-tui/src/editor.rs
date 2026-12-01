@@ -213,6 +213,12 @@ impl Editor {
         self.vertical(width, 1)
     }
 
+    /// Starts with prompts saved by earlier sessions, oldest first.
+    pub fn load_history(&mut self, mut history: Vec<String>) {
+        history.drain(..history.len().saturating_sub(HISTORY_LIMIT));
+        self.history = history;
+    }
+
     /// Replaces the text with the previous prompt in history.
     pub fn history_previous(&mut self) {
         let index = match self.browsing {
@@ -254,14 +260,15 @@ impl Editor {
         (self.cursor >= 1 && self.cursor <= end + 1).then(|| &name[..end])
     }
 
-    /// The `@` token the cursor is in, with its byte range.
-    pub fn mention_query(&self) -> Option<(Range<usize>, &str)> {
+    /// The token the cursor is in when it starts with `sigil` (`@` for files,
+    /// `$` for skills): its byte range and the text after the sigil.
+    pub fn token(&self, sigil: char) -> Option<(Range<usize>, &str)> {
         let before = &self.text[..self.cursor];
         let start = before.rfind(char::is_whitespace).map_or(0, |at| {
             at + before[at..].chars().next().map_or(1, char::len_utf8)
         });
         let token = &before[start..];
-        let query = token.strip_prefix('@')?;
+        let query = token.strip_prefix(sigil)?;
         let end = self.text[self.cursor..]
             .find(char::is_whitespace)
             .map_or(self.text.len(), |at| self.cursor + at);
@@ -455,6 +462,7 @@ mod tests {
         let editor = self::editor("/model x");
         assert_eq!(editor.command_query(), None);
         let editor = self::editor("look at @src/ma");
-        assert_eq!(editor.mention_query(), Some((8..15, "src/ma")));
+        assert_eq!(editor.token('@'), Some((8..15, "src/ma")));
+        assert_eq!(editor.token('$'), None);
     }
 }

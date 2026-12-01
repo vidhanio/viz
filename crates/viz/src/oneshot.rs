@@ -112,7 +112,7 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::
                 prompt: Some(Prompt::new(text)),
                 placement: Placement {
                     project,
-                    worktree: None,
+                    worktree: target.settings.worktree,
                     harness: target.settings.harness,
                     model: target.settings.model,
                     thinking: target.settings.thinking,

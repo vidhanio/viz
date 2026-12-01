@@ -1,0 +1,257 @@
+//! Built-in slash commands.
+
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
+use viz_client::protocol::{
+    ForkPoint, ForkThread, GitFileKind, Patch, TriageAction, TriageThread, UpdateThread,
+};
+
+use super::{App, Effect, Job};
+use crate::{
+    commands::{self, Builtin},
+    osc, render,
+    terminal::History,
+    theme,
+};
+
+impl App {
+    pub(super) fn run(&mut self, command: Builtin, args: &str) {
+        match command {
+            Builtin::New => self.start_new("── new thread ──"),
+            Builtin::Resume => self.open_threads(),
+            Builtin::Search => {
+                if args.is_empty() {
+                    self.flash("Usage: /search <text>");
+                } else {
+                    self.effects.push(Effect::Job(Job::Search(args.to_owned())));
+                }
+            }
+            Builtin::Model => self.open_models(),
+            Builtin::Thinking => self.open_thinking(),
+            Builtin::Access => self.open_access(),
+            Builtin::Harness => self.open_harnesses(),
+            Builtin::Settings => self.open_settings(),
+            Builtin::Worktree => self.open_worktrees(),
+            Builtin::Name => self.rename(args),
+            Builtin::Session => self.describe(),
+            Builtin::Diff => self.diff(),
+            Builtin::Continue => match self.thread {
+                Some(_) if self.working() => self.flash("A turn is already running"),
+                Some(thread) => self.effects.push(Effect::Job(Job::Resume(thread))),
+                None => self.flash("Nothing to continue yet"),
+            },
+            Builtin::Fork => match self.thread {
+                Some(thread) => self.effects.push(Effect::Job(Job::Fork(ForkThread {
+                    thread,
+                    point: ForkPoint::Head,
+                    worktree: None,
+                    harness: None,
+                    title: None,
+                    request_id: None,
+                }))),
+                None => self.flash("Nothing to fork yet"),
+            },
+            Builtin::Copy => match self.last_answer.clone() {
+                Some(answer) => {
+                    self.control.push(osc::clipboard(&answer));
+                    self.flash("Copied the last answer");
+                }
+                None => self.flash("Nothing to copy yet"),
+            },
+            Builtin::Stop => self.stop(),
+            Builtin::Settle => self.triage(TriageAction::Settle, "Marked done"),
+            Builtin::Archive => {
+                if self.thread.is_some() {
+                    self.triage(TriageAction::Archive, "Archived");
+                    self.start_new("── archived; new thread ──");
+                } else {
+                    self.flash("Nothing to archive yet");
+                }
+            }
+            Builtin::Delete => self.confirm_delete(),
+            Builtin::Hotkeys => {
+                let mut lines = vec![
+                    Line::default(),
+                    Line::styled("Keyboard shortcuts", theme::bold()),
+                ];
+                lines.extend(commands::HOTKEYS.iter().map(|(keys, action)| {
+                    Line::from(vec![
+                        Span::styled(format!("  {keys:<24}"), theme::accent()),
+                        Span::styled((*action).to_owned(), theme::dim()),
+                    ])
+                }));
+                self.history.push(History::Lines(lines));
+            }
+            Builtin::Quit => self.effects.push(Effect::Quit),
+        }
+    }
+
+    /// Leaves the current thread for a new one, launched with the next prompt.
+    /// The settings chosen for new threads stay.
+    pub(super) fn start_new(&mut self, label: &str) {
+        if self.thread.take().is_some() {
+            self.effects.push(Effect::Unwatch);
+        }
+        self.state = None;
+        self.answering = None;
+        self.unseen = None;
+        self.cost = None;
+        self.git = None;
+        self.last_answer = None;
+        self.settings.title = None;
+        self.transcript.reset();
+        self.history.push(History::Lines(vec![
+            Line::default(),
+            Line::styled(label.to_owned(), theme::dim()),
+        ]));
+    }
+
+    fn triage(&mut self, action: TriageAction, done: &str) {
+        let Some(thread) = self.thread else {
+            self.flash("Nothing to update yet");
+            return;
+        };
+        self.effects
+            .push(Effect::Job(Job::Triage(TriageThread { thread, action })));
+        self.flash(done.to_owned());
+    }
+
+    /// Lists the checkout's changed files with their line counts.
+    fn diff(&mut self) {
+        let Some(git) = &self.git else {
+            self.flash(if self.thread.is_some() {
+                "No Git status for this thread"
+            } else {
+                "Nothing to show before the thread starts"
+            });
+            return;
+        };
+        let changes = &git.changes;
+        if changes.files.is_empty() {
+            self.flash("No changes");
+            return;
+        }
+        let mut lines = vec![
+            Line::default(),
+            Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{} changed file{}",
+                        changes.files.len(),
+                        if changes.files.len() == 1 { "" } else { "s" }
+                    ),
+                    theme::bold(),
+                ),
+                Span::styled(format!("  +{}", changes.stats.added), theme::added()),
+                Span::styled(format!(" -{}", changes.stats.removed), theme::removed()),
+            ]),
+        ];
+        for file in &changes.files {
+            let path = match (&file.old_path, &file.new_path) {
+                (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
+                (_, Some(path)) | (Some(path), None) => path.clone(),
+                (None, None) => continue,
+            };
+            let (mark, style) = file_mark(file.kind);
+            let mut spans = vec![Span::styled(format!("  {mark} "), style), Span::raw(path)];
+            if let Some(stats) = file.stats {
+                spans.push(Span::styled(format!("  +{}", stats.added), theme::added()));
+                spans.push(Span::styled(
+                    format!(" -{}", stats.removed),
+                    theme::removed(),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+        if changes.incomplete {
+            lines.push(Line::styled(
+                "  … more changes than viz summarizes",
+                theme::dim(),
+            ));
+        }
+        self.history.push(History::Lines(lines));
+    }
+
+    pub(super) fn rename(&mut self, title: &str) {
+        if title.is_empty() {
+            self.flash("Usage: /name <title>");
+            return;
+        }
+        match self.thread {
+            Some(thread) => self.effects.push(Effect::Job(Job::Retitle(UpdateThread {
+                thread,
+                title: Some(title.to_owned()),
+                project: Patch::Keep,
+            }))),
+            None => self.settings.title = Some(title.to_owned()),
+        }
+        self.flash(format!("Renamed to “{title}”"));
+    }
+
+    pub(super) fn describe(&mut self) {
+        let mut rows: Vec<(&str, String)> = vec![("environment", self.ctx.environment.clone())];
+        if let Some(thread) = self.thread {
+            rows.push(("thread", thread.to_string()));
+        }
+        if let Some(title) = self.title() {
+            rows.push(("title", title.to_owned()));
+        }
+        if let Some(state) = &self.state {
+            rows.push(("harness", state.harness.clone()));
+            rows.push(("directory", state.cwd.clone()));
+            if let Some(worktree) = &state.worktree {
+                rows.push((
+                    "worktree",
+                    worktree
+                        .branch
+                        .clone()
+                        .unwrap_or_else(|| worktree.path.clone()),
+                ));
+            }
+            rows.push(("access", state.access.current.label.clone()));
+            if let Some(usage) = state.usage {
+                rows.push((
+                    "context",
+                    format!(
+                        "{} of {}",
+                        render::tokens(usage.used),
+                        render::tokens(usage.size)
+                    ),
+                ));
+            }
+        } else if let Some(project) = &self.settings.project {
+            rows.push(("project", project.clone()));
+        }
+        if let Some(model) = self.current_value("model") {
+            rows.push(("model", model));
+        }
+        if let Some(cost) = &self.cost {
+            rows.push(("cost", format!("{} {}", cost.amount, cost.currency)));
+        }
+        let mut lines = vec![Line::default()];
+        lines.extend(rows.into_iter().map(|(label, value)| {
+            Line::from(vec![
+                Span::styled(format!("{label:<12}"), theme::dim()),
+                Span::raw(value),
+            ])
+        }));
+        self.history.push(History::Lines(lines));
+    }
+}
+
+/// A status letter and its style for a changed file.
+const fn file_mark(kind: GitFileKind) -> (&'static str, Style) {
+    match kind {
+        GitFileKind::Added => ("A", theme::added()),
+        GitFileKind::Untracked => ("?", theme::added()),
+        GitFileKind::Deleted => ("D", theme::removed()),
+        GitFileKind::Modified => ("M", theme::warning()),
+        GitFileKind::Renamed => ("R", theme::warning()),
+        GitFileKind::Copied => ("C", theme::warning()),
+        GitFileKind::TypeChanged => ("T", theme::warning()),
+        GitFileKind::Conflicted => ("U", theme::error()),
+        GitFileKind::Other => ("·", theme::dim()),
+    }
+}

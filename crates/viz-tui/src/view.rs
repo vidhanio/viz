@@ -8,7 +8,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr as _;
-use viz_client::protocol::{RequestBody, question_fields};
+use viz_client::protocol::{RequestBody, WorktreeTarget, question_fields};
 
 use super::{
     app::{App, CompletionKind, request_choices},
@@ -314,6 +314,7 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
             let prefix = match completion.kind {
                 CompletionKind::Command => "/",
                 CompletionKind::File { .. } => "@",
+                CompletionKind::Skill { .. } => "$",
             };
             let label = format!("{prefix}{}", item.label);
             let pad = (label_width + 1).saturating_sub(label.width());
@@ -343,7 +344,8 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
+/// Where the thread runs: its directory, branch, and uncommitted changes.
+fn location(app: &App) -> Vec<Span<'static>> {
     let directory = app
         .state
         .as_ref()
@@ -357,11 +359,26 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
             || directory.clone(),
             |home| format!("~{}", &directory[home.len()..]),
         );
-    let branch = app
-        .state
+    let pending = app
+        .settings
+        .worktree
         .as_ref()
-        .and_then(|state| state.worktree.as_ref())
-        .and_then(|worktree| worktree.branch.clone())
+        .filter(|_| app.state.is_none());
+    let branch = app
+        .git
+        .as_ref()
+        .and_then(|git| git.branch.clone())
+        .or_else(|| {
+            app.state
+                .as_ref()
+                .and_then(|state| state.worktree.as_ref())
+                .and_then(|worktree| worktree.branch.clone())
+        })
+        .or_else(|| match pending {
+            Some(WorktreeTarget::New { .. }) => Some("new worktree".to_owned()),
+            Some(WorktreeTarget::Existing { path }) => Some(path.clone()),
+            Some(WorktreeTarget::Local) | None => None,
+        })
         .or_else(|| {
             let project = app
                 .state
@@ -380,6 +397,26 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
     if let Some(branch) = branch {
         left.push(Span::styled(format!(" ⎇ {branch}"), theme::dim()));
     }
+    if let Some(changes) = app
+        .git
+        .as_ref()
+        .map(|git| &git.changes)
+        .filter(|changes| !changes.files.is_empty())
+    {
+        left.push(Span::styled(
+            format!(" +{}", changes.stats.added),
+            theme::added(),
+        ));
+        left.push(Span::styled(
+            format!(" -{}", changes.stats.removed),
+            theme::removed(),
+        ));
+    }
+    left
+}
+
+fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
+    let left = location(app);
     let title = app.title().map_or_else(
         || {
             if app.thread.is_some() {
