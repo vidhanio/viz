@@ -5,7 +5,7 @@
 
 use rune::{Align, El, TextEdit, col, icon, row, text};
 
-use super::{FIELD, HEADER_HEIGHT, send};
+use super::{FIELD, HEADER_HEIGHT, MODEL_LIST};
 use crate::{
     app::Desktop,
     model::{
@@ -14,7 +14,6 @@ use crate::{
     },
     theme::{ICON, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S20, S24, S28, S32, Theme},
     ui::{self, Tone},
-    update::{ModelPickerMsg, Msg, model_picker::MODEL_LIST},
 };
 
 /// Ring target for rows when the keyboard is in another column: a key no
@@ -37,7 +36,7 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
             .on_edit(|s: &mut Desktop| &mut s.widgets.model_query)
             .on_change(|s: &mut Desktop, tx| {
                 let query = s.widgets.model_query.text.clone();
-                s.dispatch(Msg::ModelPicker(ModelPickerMsg::Query(query)), tx);
+                s.model_picker_query(query, tx);
             })
             .on_key(super::on_key);
         if s.widgets.model_query.text.is_empty() {
@@ -46,7 +45,7 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
             input.clear_button().on_action(|s: &mut Desktop, tx| {
                 s.widgets.model_query = TextEdit::new("");
                 s.widgets.model_query.focused = true;
-                s.dispatch(Msg::ModelPicker(ModelPickerMsg::Query(String::new())), tx);
+                s.model_picker_query(String::new(), tx);
             })
         }
     }
@@ -158,28 +157,25 @@ fn model_row(
     } else {
         0.0
     };
+    let fav_model = model.model.clone();
     trailing = trailing.child(
-        row()
-            .key(format!("{key}-star"))
-            .role("button")
+        rune_kit::IconButton::new(star)
             .label(if model.favorite {
                 "Remove from favorites"
             } else {
                 "Add to favorites"
             })
+            .variant(rune_kit::IconButtonVariant::GhostMuted)
+            .control_size(crate::theme::Size::Micro.kit())
+            .on_press_tx(move |s: &mut Desktop, tx| {
+                s.model_picker_toggle_favorite(&fav_model, tx);
+            })
+            .build(&t.k)
+            .key(format!("{key}-star"))
             .focusable(false)
             .preserve_focus_on_press(true)
-            .size(S20, S20)
-            .center()
-            .radius(RADIUS_CONTROL)
-            .hover(t.hover_wash)
-            .on_press_tx(send(ModelPickerMsg::ToggleFavorite(model.model.clone())))
-            .child(
-                icon(star, ICON_SMALL)
-                    .color(if model.favorite { t.warning } else { t.faint })
-                    .group_opacity(rest, 1.0)
-                    .a11y_hidden(),
-            ),
+            .color(if model.favorite { t.warning } else { t.faint })
+            .group_opacity(rest, 1.0),
     );
     if let Some(hint) = hint {
         trailing = trailing.child(rune_kit::Keybind::new(&[hint.to_string()]).build(&t.k));
@@ -201,7 +197,10 @@ fn model_row(
         item = item.detail(tag.as_ref());
     }
     if !model.disabled {
-        item = item.on_press_tx(send(ModelPickerMsg::Choose(model.model.clone())));
+        let chosen = model.model.clone();
+        item = item.on_press_tx(move |s: &mut Desktop, tx| {
+            s.model_picker_choose(&chosen, tx);
+        });
     }
     let hovered = model.model.clone();
     item.build(t)
@@ -209,7 +208,7 @@ fn model_row(
         .description(model.harness_name)
         .on_hover(move |s: &mut Desktop| {
             if s.model.composer.model_menu.highlight.as_ref() != Some(&hovered) {
-                s.dispatch_local(Msg::ModelPicker(ModelPickerMsg::Highlight(hovered.clone())));
+                s.model_picker_highlight(hovered.clone());
             }
         })
 }
@@ -228,11 +227,14 @@ fn fold(key: &str, expanded: bool, hidden: usize, t: &Theme) -> El {
         .gap(S6)
         .center_y()
         .radius(RADIUS_CONTROL);
+    let fold_key = key.to_owned();
     ui::disclosure(base, expanded, t)
         .label(&label)
         .focusable(false)
         .preserve_focus_on_press(true)
-        .on_press_tx(send(ModelPickerMsg::ToggleFold(key.to_owned())))
+        .on_press_tx(move |s: &mut Desktop, tx| {
+            s.model_picker_toggle_fold(fold_key.clone(), tx);
+        })
         .child(ui::disclosure_chevron(expanded, ICON_SMALL, t))
         .child(
             text(label)

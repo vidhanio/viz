@@ -23,12 +23,7 @@ impl App {
         let typing = choices.is_none();
         match key.code {
             KeyCode::Esc => {
-                match request.body {
-                    RequestBody::Question { .. } => {
-                        self.answer(thread, &request, RequestAnswer::Decline);
-                    }
-                    RequestBody::Permission { .. } => self.stop(),
-                }
+                self.answer(thread, &request, RequestAnswer::Decline);
                 return true;
             }
             _ if typing => {
@@ -77,31 +72,19 @@ impl App {
         let Some(answering) = &self.answering else {
             return;
         };
-        match &request.body {
-            RequestBody::Permission { options, .. } => {
-                if let Some(option) = options.get(answering.selected) {
-                    let answer = RequestAnswer::Permission {
-                        option: option.id.clone(),
-                    };
-                    self.answer(thread, request, answer);
-                }
-            }
-            RequestBody::Question { .. } => {
-                let Some(choices) = request_choices(request, answering.field) else {
-                    return;
-                };
-                if choices.multiple {
-                    let chosen = answering.chosen.clone();
-                    self.answer_field(thread, request, None, Some(FormValue::Choices(chosen)));
-                } else if let Some(value) = choices.values.get(answering.selected).cloned() {
-                    let value = if choices.boolean {
-                        FormValue::Boolean(value == "true")
-                    } else {
-                        FormValue::Text(value)
-                    };
-                    self.answer_field(thread, request, None, Some(value));
-                }
-            }
+        let Some(choices) = request_choices(request, answering.field) else {
+            return;
+        };
+        if choices.multiple {
+            let chosen = answering.chosen.clone();
+            self.answer_field(thread, request, None, Some(FormValue::Choices(chosen)));
+        } else if let Some(value) = choices.values.get(answering.selected).cloned() {
+            let value = if choices.boolean {
+                FormValue::Boolean(value == "true")
+            } else {
+                FormValue::Text(value)
+            };
+            self.answer_field(thread, request, None, Some(value));
         }
     }
 
@@ -113,9 +96,7 @@ impl App {
         text: Option<String>,
         value: Option<FormValue>,
     ) {
-        let RequestBody::Question { schema, .. } = &request.body else {
-            return;
-        };
+        let RequestBody::Question { schema, .. } = &request.body;
         let fields: Vec<_> = question_fields(schema)
             .into_iter()
             .filter(|field| field.kind != FieldKind::Unsupported)
@@ -181,33 +162,24 @@ impl Choices {
 }
 
 pub fn request_choices(request: &RunRequest, field: usize) -> Option<Choices> {
-    match &request.body {
-        RequestBody::Permission { options, .. } => Some(Choices {
-            labels: options.iter().map(|option| option.label.clone()).collect(),
-            values: options.iter().map(|option| option.id.clone()).collect(),
-            multiple: false,
-            boolean: false,
-        }),
-        RequestBody::Question { schema, .. } => {
-            let fields: Vec<_> = question_fields(schema)
-                .into_iter()
-                .filter(|field| field.kind != FieldKind::Unsupported)
-                .collect();
-            let field = fields.get(field)?;
-            (!field.options.is_empty()).then(|| Choices {
-                labels: field
-                    .options
-                    .iter()
-                    .map(|option| option.label.to_owned())
-                    .collect(),
-                values: field
-                    .options
-                    .iter()
-                    .map(|option| option.value.to_owned())
-                    .collect(),
-                multiple: field.kind == FieldKind::Choices,
-                boolean: field.kind == FieldKind::Boolean,
-            })
-        }
-    }
+    let RequestBody::Question { schema, .. } = &request.body;
+    let fields: Vec<_> = question_fields(schema)
+        .into_iter()
+        .filter(|field| field.kind != FieldKind::Unsupported)
+        .collect();
+    let field = fields.get(field)?;
+    (!field.options.is_empty()).then(|| Choices {
+        labels: field
+            .options
+            .iter()
+            .map(|option| option.label.to_owned())
+            .collect(),
+        values: field
+            .options
+            .iter()
+            .map(|option| option.value.to_owned())
+            .collect(),
+        multiple: field.kind == FieldKind::Choices,
+        boolean: field.kind == FieldKind::Boolean,
+    })
 }

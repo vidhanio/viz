@@ -415,7 +415,6 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Stop(_) => "interrupt",
         Job::Answer(_) => "answer",
         Job::Configure(_) => "change the setting",
-        Job::Access(_) => "change access",
         Job::Retitle(_) => "rename",
         Job::Fork(_) => "fork",
         Job::Dequeue { .. } => "edit the queue",
@@ -499,7 +498,6 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             .map(|_| Outcome::Done),
         Job::Answer(answer) => client.request(&answer).await.map(|_| Outcome::Done),
         Job::Configure(configure) => client.request(&configure).await.map(|_| Outcome::Done),
-        Job::Access(access) => client.request(&access).await.map(|_| Outcome::Done),
         Job::Retitle(update) => client.request(&update).await.map(|_| Outcome::Done),
         Job::Fork(fork) => client.request(&fork).await.map(Outcome::Forked),
         Job::Dequeue { thread, run } => client

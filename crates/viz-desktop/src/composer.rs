@@ -11,9 +11,11 @@ mod editor;
 
 pub mod markdown;
 mod menus;
+mod ops;
 mod queued;
 mod toolbar;
 
+pub use ops::COMPLETION_LIST;
 use rune::{El, col};
 
 use crate::{
@@ -25,7 +27,7 @@ use crate::{
 /// Renders the bottom-docked composer stack (dashed queued deck, tucked
 /// request dock, and composer card, with the completion popup in `layer`)
 /// when an active thread is selected.
-pub fn composer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
+pub fn composer(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
     m.selection.selected()?;
     let mut column = col().w_full();
@@ -35,17 +37,23 @@ pub fn composer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     if let Some(drawer) = crate::requests::dock(s, t) {
         column = column.child(drawer);
     }
-    menus::popup(s, t, layer);
-    let card = editor::card(s, false, t, layer);
+    menus::popup(s, window[0], t, layer);
+    let card = editor::card(s, false, window, t, layer);
     Some(ui::reading(column.child(card)).key("composer").pb(S16))
 }
 
 /// Renders the Home screen centered composer card, its completion popup, and
 /// bottom Context Strip.
-pub fn home_composer(s: &Desktop, lane_width: f32, t: &Theme, layer: &mut Vec<El>) -> El {
+pub fn home_composer(
+    s: &Desktop,
+    lane_width: f32,
+    window: [f32; 2],
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
     let column = col().key("home-composer").w_full();
-    menus::popup(s, t, layer);
-    let card = editor::card(s, true, t, layer);
+    menus::popup(s, window[0], t, layer);
+    let card = editor::card(s, true, window, t, layer);
     let strip = context_strip::home_strip(s, lane_width, t, layer);
     column.child(card).child(strip)
 }

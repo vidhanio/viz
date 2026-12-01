@@ -14,7 +14,6 @@ use crate::{
     app::Desktop,
     model::{Model, OptionRole, model_name, option_role, thinking_label, thread_title},
     theme::Theme,
-    update::{Msg, TimelineMsg},
 };
 
 /// Maximum display characters for a resolved entity pill label before
@@ -166,7 +165,7 @@ pub fn with_table_style(
 }
 
 /// Configures `md` with clickable `file://` and canonical `viz://` entity
-/// pills, routing every link click to [`TimelineMsg::OpenUrl`].
+/// pills, routing every link click to [`Desktop::timeline_open_url`].
 pub fn with_entity_pills(
     md: Markdown,
     tooltips: HashMap<String, String>,
@@ -177,7 +176,7 @@ pub fn with_entity_pills(
     let cwd_owned = cwd.map(|p| p.trim_end_matches('/').to_owned());
 
     md.on_link_tx(|s: &mut Desktop, url: &str, tx: &mut Tx| {
-        s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(url.to_owned())), tx);
+        s.timeline_open_url(url, tx);
     })
     .link_style(move |url| pill_style(url, &palette))
     .link_help(move |url| pill_help(url, cwd_owned.as_deref(), &tooltips))

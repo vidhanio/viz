@@ -26,7 +26,7 @@ use crate::{
     acp::Housekeeping,
     error::Error,
     tasks,
-    workspace::decisions::{placement, requests, runs as decisions, threads, titles},
+    workspace::decisions::{placement, runs as decisions, threads, titles},
 };
 
 #[derive(Debug, Model)]
@@ -200,17 +200,7 @@ impl Workspace {
                         return Ok((found, false));
                     }
                     threads::validate_title(args.title.as_deref())?;
-                    let (harness, config) = ws.harness(args.placement.harness.as_deref())?;
-                    let access = if let Some(mode) = args.access {
-                        let options = super::sessions::StoredCatalog::load(tx, harness)
-                            .await?
-                            .map_or_else(Vec::new, |catalog| {
-                                catalog.options(config, args.placement.model.as_deref())
-                            });
-                        Some(requests::choose(&options, &mode)?)
-                    } else {
-                        None
-                    };
+                    let (harness, _) = ws.harness(args.placement.harness.as_deref())?;
                     let checkout = match (placement_checkout, scratch_cwd) {
                         (Some(checkout), _) => checkout,
                         (None, Some(cwd)) => placement::Checkout {
@@ -249,9 +239,6 @@ impl Workspace {
                         },
                     )
                     .await?;
-                    if access.is_some() {
-                        store::save_thread_access(tx, thread, access).await?;
-                    }
                     let run = if let Some(prompt) = &args.prompt {
                         attachments::claim_prompt(tx, &ws.leases, &principal_key, thread, prompt)
                             .await?;
@@ -629,7 +616,6 @@ impl Workspace {
                 updates.remove(thread);
                 let driver = workers.remove(thread);
                 ws.publish_deletion(thread, tasks, draft);
-                ws.due.notify_one();
                 Ok((driver, binding))
             })
             .await?;

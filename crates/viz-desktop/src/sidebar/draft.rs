@@ -8,7 +8,6 @@ use crate::{
     model::{DraftPreview, ProjectFilter, Status},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, S4, S6, S8, S10, S16, Size, Theme},
     ui,
-    update::{Msg, SidebarMsg},
 };
 
 /// Dashed-border card at the top of the triage shelves for an unlaunched
@@ -59,7 +58,7 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(Size::Tiny.kit())
                         .on_press_tx(move |s: &mut Desktop, tx| {
-                            s.dispatch(Msg::Sidebar(SidebarMsg::DiscardDraft(id)), tx);
+                            s.discard_draft(id, tx);
                         })
                         .build(&t.k)
                         .key("discard-draft"),
@@ -110,7 +109,7 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
             .on_press_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(Msg::Sidebar(SidebarMsg::OpenDraft(id)), tx);
+                s.open_draft(id, tx);
             });
     }
     card
@@ -151,7 +150,7 @@ pub(super) fn empty_primary_state(s: &Desktop, t: &Theme) -> El {
                     .variant(rune_kit::ButtonVariant::Ghost)
                     .control_size(crate::theme::Size::Micro.kit())
                     .on_press_tx(|s: &mut Desktop, tx| {
-                        s.dispatch(Msg::Sidebar(SidebarMsg::NewThread), tx);
+                        s.sidebar_new_thread(tx);
                     })
                     .build(&t.k)
             }),
@@ -195,10 +194,7 @@ fn clear_filter_button(t: &Theme) -> El {
         .control_size(crate::theme::Size::Micro.kit())
         .on_press_tx(|s: &mut Desktop, tx| {
             tx.instant();
-            s.dispatch(
-                Msg::Sidebar(SidebarMsg::SetProjectFilter(ProjectFilter::All)),
-                tx,
-            );
+            s.sidebar_set_project_filter(ProjectFilter::All, tx);
         })
         .build(&t.k)
 }

@@ -54,7 +54,6 @@ pub fn launch_of(thread: &NewThread) -> DraftLaunch {
             ..Placement::default()
         },
         remote_base: thread.remote_base,
-        access: thread.access.clone(),
         options: thread.options.clone(),
     }
 }
@@ -69,7 +68,6 @@ pub fn new_thread_from(id: DraftId, launch: DraftLaunch) -> NewThread {
         remote_base: launch.remote_base,
         harness: launch.placement.harness,
         options: launch.options,
-        access: launch.access,
     }
 }
 

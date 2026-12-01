@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 use viz_protocol::{
-    AccessKind, Attention, Body, Entry, EntryData, EntryId, EntryPage, OptionValue, PlanContent,
-    Run, RunId, RunRequest, Shelf, Task, TaskId, TaskStatus, ThreadId, ThreadState, ThreadStatus,
+    Attention, Body, Entry, EntryData, EntryId, EntryPage, OptionValue, PlanContent, Run, RunId,
+    RunRequest, Shelf, Task, TaskId, TaskStatus, ThreadId, ThreadState, ThreadStatus,
     ThreadSummary, ToolCall, ToolCallStatus, WaitResult,
 };
 
@@ -100,9 +100,7 @@ pub(super) struct State {
     live: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     running_tools: Vec<String>,
-    access: AccessKind,
-    /// Approvals and questions waiting for an answer; answer with
-    /// `thread_answer`.
+    /// Questions waiting for an answer; answer with `thread_answer`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     requests: Vec<RunRequest>,
 }
@@ -159,7 +157,6 @@ pub(super) fn state(state: ThreadState) -> State {
             .collect(),
         live,
         running_tools,
-        access: state.access.current.kind,
         requests: state.requests,
     }
 }

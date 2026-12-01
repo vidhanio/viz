@@ -40,7 +40,6 @@ impl Standing {
         match self {
             Self::Queued => "queued",
             Self::Working => "working",
-            Self::Waiting(osc::Blocked::Permission) => "needs approval",
             Self::Waiting(osc::Blocked::Question) => "has a question",
             Self::Done => "done",
             Self::Failed => "failed",
@@ -348,7 +347,6 @@ fn thread_standing(thread: &ThreadSummary) -> Standing {
 
 const fn waiting(thread: &ThreadSummary) -> Option<Standing> {
     match thread.attention {
-        Some(Attention::Approval) => Some(Standing::Waiting(osc::Blocked::Permission)),
         Some(Attention::Question) => Some(Standing::Waiting(osc::Blocked::Question)),
         _ => None,
     }
@@ -429,7 +427,7 @@ mod tests {
         let child_covered = ThreadId::from_u128(2);
 
         let mut covered_summary = thread_summary(2, "Lint", Some(parent));
-        covered_summary.attention = Some(Attention::Approval);
+        covered_summary.attention = Some(Attention::Question);
         let mut uncovered_summary = thread_summary(3, "Docs", Some(parent));
         uncovered_summary.status = ThreadStatus::Working;
         let mut archived_summary = thread_summary(4, "Old", Some(parent));
@@ -460,7 +458,7 @@ mod tests {
         assert_eq!(agents[0].title, "Lint");
         assert_eq!(
             agents[0].standing,
-            Standing::Waiting(osc::Blocked::Permission)
+            Standing::Waiting(osc::Blocked::Question)
         );
         assert_eq!(agents[0].thread, Some(child_covered));
         assert_eq!(agents[1].title, "Prior lint");

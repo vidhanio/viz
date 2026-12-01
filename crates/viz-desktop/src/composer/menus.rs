@@ -8,6 +8,7 @@ use viz_client::protocol::{
     Attention, FileSearchKind, FileSearchMatch, Shelf, TaskStatus, ThreadStatus,
 };
 
+use super::COMPLETION_LIST;
 use crate::{
     app::Desktop,
     model::{
@@ -17,7 +18,6 @@ use crate::{
     },
     theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme},
     ui,
-    update::{COMPLETION_LIST, ComposerMsg, Msg},
 };
 
 /// Element key of the composer card the completion panel anchors to.
@@ -35,7 +35,7 @@ const THINKING_BAR_HEIGHT: f32 = 34.0;
     clippy::too_many_lines,
     reason = "single exhaustive dispatcher across all six completion trigger kinds"
 )]
-pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
+pub(super) fn popup(s: &Desktop, window_width: f32, t: &Theme, layer: &mut Vec<El>) {
     let m = &s.model;
     let completion = &m.composer.completion;
     let Some(token) = completion
@@ -155,7 +155,7 @@ pub(super) fn popup(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             }
         };
 
-    let width = WIDTH.min((m.panels.window_width - S24).max(280.0));
+    let width = WIDTH.min((window_width - S24).max(280.0));
     let count = rows.len();
     let total = total_matches.unwrap_or(count);
 
@@ -250,17 +250,14 @@ fn list(kind: CompletionKind, title: &str, rows: Vec<PopupItem>, active: usize, 
         .items(rows)
         .active(Some(active))
         .on_active(|s: &mut Desktop, index| {
-            s.dispatch_local(Msg::Composer(ComposerMsg::CompletionHover(index)));
+            s.composer_completion_hover(index);
         })
         .on_choose(|s: &mut Desktop, id, tx| {
             let Ok(index) = id.parse() else {
                 return;
             };
             let cursor = s.draft_cursor();
-            s.dispatch(
-                Msg::Composer(ComposerMsg::ChooseCompletion { index, cursor }),
-                tx,
-            );
+            s.composer_choose_completion(index, &cursor, tx);
         });
     ui::option_list(list, row_height(kind), MAX_LIST_HEIGHT, t)
 }
@@ -289,7 +286,7 @@ fn file_row(index: usize, file: &FileSearchMatch, active: bool, t: &Theme) -> Po
     let glyph = if is_dir {
         icon(&ui::FOLDER, ICON_MD).color(t.info)
     } else {
-        icon(rune_kit::file_icon(path), ICON_MD).color(if active { t.text } else { t.muted })
+        icon(ui::file_icon(path), ICON_MD).color(if active { t.text } else { t.muted })
     };
 
     let mut body = row()
@@ -452,14 +449,7 @@ fn thinking_chip(
         .label(format!("Thinking: {label}"))
         .on_press_tx(move |s: &mut Desktop, tx| {
             let cursor = s.draft_cursor();
-            s.dispatch(
-                Msg::Composer(ComposerMsg::ChooseCompletionThinking {
-                    index: row_index,
-                    thinking,
-                    cursor,
-                }),
-                tx,
-            );
+            s.composer_choose_completion_thinking(row_index, thinking, &cursor, tx);
         })
 }
 
@@ -509,7 +499,6 @@ fn thread_mention_row(
                 },
                 |attn| {
                     let (word, variant) = match attn {
-                        Attention::Approval => ("Approval", BadgeVariant::Accent),
                         Attention::Question => ("Question", BadgeVariant::Accent),
                         Attention::Failure => ("Failed", BadgeVariant::Subtle),
                         Attention::Unread => ("Unread", BadgeVariant::Accent),

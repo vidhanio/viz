@@ -34,7 +34,6 @@ impl Workspace {
                     })
                 },
                 move |ws, _| {
-                    ws.due.notify_one();
                     ws.relist(thread);
                 },
             )
@@ -78,58 +77,15 @@ impl Workspace {
         Ok(updated)
     }
 
-    /// Wake and settle threads as their time comes, running convergent
-    /// reconciliation for blobs and orphaned directories each
-    /// cycle.
+    /// Runs convergent periodic reconciliation for blobs and orphaned
+    /// directories.
     pub(super) async fn keep_time(self: Arc<Self>) {
         loop {
             self.reconcile_periodic().await;
-            let wait = match self.pass_time().await {
-                Ok(wait) => wait,
-                Err(error) => {
-                    tracing::error!(%error, "settling and waking threads");
-                    LOOK
-                }
-            };
             tokio::select! {
                 () = self.closing.cancelled() => return,
-                () = self.due.notified() => {},
-                () = time::sleep(wait) => {},
+                () = time::sleep(LOOK) => {},
             }
         }
-    }
-
-    async fn pass_time(self: &Arc<Self>) -> Result<Duration, Error> {
-        let (wait, _) = self
-            .write_and_publish(
-                move |tx| {
-                    Box::pin(async move {
-                        let now = store::now();
-                        let mut wait = LOOK;
-                        let mut changed = Vec::new();
-                        for thread in store::standings(tx).await? {
-                            let policy = lifecycle::project_policy(thread.auto_settle);
-                            let current = &thread.lifecycle;
-                            if let Some(next) =
-                                lifecycle::on_time(current, &thread.activity, policy, now)
-                            {
-                                store::save_lifecycle(tx, thread.thread, &next).await?;
-                                changed.push(thread.thread);
-                            } else if let Some(until) = current.snoozed_until {
-                                let left = u64::try_from(until - now).unwrap_or_default();
-                                wait = wait.min(Duration::from_millis(left));
-                            }
-                        }
-                        Ok((wait, changed))
-                    })
-                },
-                |ws, (_, changed)| {
-                    for &thread in changed {
-                        ws.relist(thread);
-                    }
-                },
-            )
-            .await?;
-        Ok(wait)
     }
 }

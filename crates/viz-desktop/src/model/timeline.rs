@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use viz_client::protocol::{EntryId, FileRoot, ThreadId};
 
-use super::{Model, ToolRow, state::SessionId};
+use super::{Model, state::SessionId};
 
 /// Correlates an inline media slot or the open overlay.
 #[derive(Debug, Clone, Copy)]
@@ -230,92 +230,14 @@ impl TimelineState {
     }
 }
 
-/// Semantic category of a tool call for verbs, icons, and folded summaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolAction {
-    /// Shell command execution.
-    Command,
-    /// File read.
-    Read,
-    /// File creation / write.
-    Write,
-    /// File edit / patch.
-    Edit,
-    /// File deletion.
-    Delete,
-    /// File move / rename.
-    Move,
-    /// Search / grep / glob.
-    Search,
-    /// Web fetch.
-    Fetch,
-    /// Any other tool.
-    Other,
-}
-
-impl ToolAction {
-    /// Returns the action from the tool payload.
-    #[must_use]
-    pub const fn of(tool: &ToolRow) -> Self {
-        tool.action
-    }
-}
-
-/// Converts an unknown MCP or harness tool identifier into readable words.
-#[must_use]
-pub fn humanize_tool(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix("mcp__")
-        && let Some((server, tool)) = rest.split_once("__")
-        && !server.is_empty()
-        && !tool.is_empty()
-    {
-        let action = tool
-            .split(['_', '-', ' ', '.'])
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-            .join(" ");
-        return format!("{server} · {action}");
-    }
-    let name = name.rsplit("__").next().unwrap_or(name);
-    let mut words = name
-        .split(['_', '-', ' ', '.'])
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ");
-    if let Some(first) = words.get(..1) {
-        let upper = first.to_uppercase();
-        words.replace_range(..1, &upper);
-    }
-    words
-}
-
-/// Picks singular or plural noun form for `n`.
-#[must_use]
-pub const fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
-    if n == 1 { one } else { many }
-}
-
-/// Splits `path` into its directory prefix (with trailing slash) and filename.
-#[must_use]
-pub fn split_path(path: &str) -> (&str, &str) {
-    let trimmed = path.trim_end_matches('/');
-    trimmed
-        .rfind('/')
-        .map_or(("", trimmed), |cut| (&trimmed[..=cut], &trimmed[cut + 1..]))
-}
+pub use viz_client::present::{ToolAction, plural, split_path};
 
 /// Strips the open thread's working directory prefix from `path` when inside
 /// it.
 #[must_use]
 pub fn relative_path<'a>(model: &Model, path: &'a str) -> &'a str {
-    model
-        .thread_state()
-        .and_then(|state| path.strip_prefix(state.cwd.trim_end_matches('/')))
-        .and_then(|rest| rest.strip_prefix('/'))
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or(path)
+    let cwd = model.thread_state().map(|state| state.cwd.as_str());
+    viz_client::present::relative_path(path, cwd)
 }
 
 /// First non-empty trimmed line of `text`.

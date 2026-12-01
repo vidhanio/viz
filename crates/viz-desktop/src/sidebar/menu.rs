@@ -1,17 +1,15 @@
 //! Thread context menu (used from both sidebar cards and the top chat title)
-//! on `rune_kit::Menu`, with nested submenus (Snooze,
-//! Auto-settle behavior, Move to project, Copy).
+//! on `rune_kit::Menu`, with nested submenus (Move to project, Copy).
 
 use rune::{El, Icon};
 use rune_kit::{Menu, MenuEntry, MenuItem};
-use viz_client::protocol::{AutoSettle, Project, Shelf, ThreadId, ThreadSummary, TriageAction};
+use viz_client::protocol::{Project, Shelf, ThreadId, ThreadSummary, TriageAction};
 
 use crate::{
     app::Desktop,
-    model::{ContextMenuTarget, ContextSubmenu, ProjectFilter, SidebarEdit, SnoozePreset},
+    model::{ContextMenuTarget, ContextSubmenu, ProjectFilter, SidebarEdit},
     theme::{S16, Theme},
     ui,
-    update::{Msg, SidebarMsg},
 };
 
 /// Preferred width of the primary thread context menu (points).
@@ -23,25 +21,10 @@ fn triage(
     thread: ThreadId,
     action: TriageAction,
     undo_title: Option<&'static str>,
-    now: i64,
 ) -> MenuItem {
     MenuItem::new(label).on_select_tx(move |s: &mut Desktop, tx| {
-        s.dispatch(
-            Msg::Sidebar(SidebarMsg::Triage {
-                thread,
-                action: action.clone(),
-                undo_title,
-                now,
-            }),
-            tx,
-        );
+        s.sidebar_triage(thread, action.clone(), undo_title, tx);
     })
-}
-
-/// A row that dispatches `msg` when chosen.
-fn action(label: impl Into<String>, msg: impl Fn() -> SidebarMsg + 'static) -> MenuItem {
-    MenuItem::new(label)
-        .on_select_tx(move |s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(msg()), tx))
 }
 
 /// A row that manages the open state of `kind`'s nested `entries`.
@@ -56,13 +39,14 @@ fn submenu(
         .icon(glyph)
         .submenu(entries, open == Some(kind))
         .on_submenu(move |s: &mut Desktop, open| {
-            s.dispatch_local(Msg::Sidebar(SidebarMsg::SetSubmenu(kind, open)));
+            s.sidebar_set_submenu(kind, open);
         })
 }
 
 /// Mounts the thread context menu into `layer` when open for `key`.
 #[expect(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     clippy::many_single_char_names,
     reason = "single exhaustive thread context menu definition"
 )]
@@ -71,7 +55,8 @@ pub(super) fn thread_context_menu(
     thread: &ThreadSummary,
     target: ContextMenuTarget,
     shelf: Shelf,
-    now: i64,
+    _now: i64,
+    window_width: f32,
     t: &Theme,
     layer: &mut Vec<El>,
 ) {
@@ -126,36 +111,25 @@ pub(super) fn thread_context_menu(
 
     let mut entries = vec![
         MenuEntry::item(
-            action(new_label, move || SidebarMsg::NewThreadIn {
-                project: new_project.clone(),
-                branch: new_branch.clone(),
-            })
-            .icon(&ui::COMPOSE)
-            .disabled(m.selection.new_thread().is_some()),
+            MenuItem::new(new_label)
+                .on_select_tx(move |s: &mut Desktop, tx| {
+                    s.sidebar_new_thread_in(new_project.as_deref(), new_branch.clone(), tx);
+                })
+                .icon(&ui::COMPOSE)
+                .disabled(m.selection.new_thread().is_some()),
         ),
         MenuEntry::item(if settled {
-            triage("Reopen thread", id, TriageAction::Reopen, None, now).icon(&ui::ROTATE_CCW)
+            triage("Reopen thread", id, TriageAction::Reopen, None).icon(&ui::ROTATE_CCW)
         } else {
             triage(
                 "Settle thread",
                 id,
                 TriageAction::Settle,
                 Some("Thread settled"),
-                now,
             )
             .icon(&ui::CIRCLE_CHECK)
             .disabled(shelf == Shelf::Working)
         }),
-        MenuEntry::item(
-            submenu(
-                "Snooze",
-                &ui::CLOCK,
-                ContextSubmenu::Snooze,
-                snooze_entries(id, shelf == Shelf::Snoozed, now),
-                open,
-            )
-            .disabled(crate::model::sidebar::awaits_answer(thread)),
-        ),
         MenuEntry::Separator,
         MenuEntry::item(
             MenuItem::new("Rename thread")
@@ -163,39 +137,33 @@ pub(super) fn thread_context_menu(
                 .disabled(shelf == Shelf::Archived)
                 .on_select_tx(move |s: &mut Desktop, tx| {
                     if !s.widgets.sidebar_pane.is_open() {
-                        s.dispatch(Msg::Sidebar(SidebarMsg::TogglePane), tx);
+                        s.sidebar_toggle_pane(tx);
                     }
-                    s.dispatch(Msg::Sidebar(SidebarMsg::StartInlineRename(id)), tx);
+                    s.sidebar_start_inline_rename(id, tx);
                 }),
         ),
         MenuEntry::item(
-            action("Regenerate title", move || SidebarMsg::RetitleThread(id)).icon(&ui::REFRESH_CW),
+            MenuItem::new("Regenerate title")
+                .on_select_tx(move |s: &mut Desktop, tx| s.sidebar_retitle_thread(id, tx))
+                .icon(&ui::REFRESH_CW),
         ),
         MenuEntry::item(if unread {
-            triage("Mark read", id, TriageAction::MarkRead, None, now).icon(&ui::MAIL_OPEN)
+            triage("Mark read", id, TriageAction::MarkRead, None).icon(&ui::MAIL_OPEN)
         } else {
-            triage("Mark unread", id, TriageAction::MarkUnread, None, now).icon(&ui::MAIL)
+            triage("Mark unread", id, TriageAction::MarkUnread, None).icon(&ui::MAIL)
         }),
         MenuEntry::item(
             MenuItem::new(filter_label)
                 .icon(&ui::LIST_FILTER)
                 .on_select_tx(move |s: &mut Desktop, tx| {
                     tx.instant();
-                    s.dispatch(
-                        Msg::Sidebar(SidebarMsg::SetProjectFilter(target_filter.clone())),
-                        tx,
-                    );
+                    s.sidebar_set_project_filter(target_filter.clone(), tx);
                 }),
         ),
-        MenuEntry::item(submenu(
-            "Auto-settle behavior",
-            &ui::TIMER,
-            ContextSubmenu::AutoSettle,
-            auto_settle_entries(id, thread.lifecycle.auto_settle, now),
-            open,
-        )),
         MenuEntry::item(
-            action("Fork thread", move || SidebarMsg::ForkThread(id)).icon(&ui::GIT_FORK),
+            MenuItem::new("Fork thread")
+                .on_select_tx(move |s: &mut Desktop, tx| s.sidebar_fork_thread(id, tx))
+                .icon(&ui::GIT_FORK),
         ),
         MenuEntry::Separator,
     ];
@@ -232,45 +200,46 @@ pub(super) fn thread_context_menu(
         MenuEntry::Separator,
         MenuEntry::item(
             if archived {
-                triage("Unarchive thread", id, TriageAction::Unarchive, None, now)
+                triage("Unarchive thread", id, TriageAction::Unarchive, None)
             } else {
                 triage(
                     "Archive thread",
                     id,
                     TriageAction::Archive,
                     Some("Thread archived"),
-                    now,
                 )
             }
             .icon(&ui::ARCHIVE),
         ),
         MenuEntry::item(
-            action("Delete", move || SidebarMsg::OpenDeleteThread(id))
+            MenuItem::new("Delete")
+                .on_select_tx(move |s: &mut Desktop, tx| s.sidebar_open_delete_thread(id, tx))
                 .icon(&ui::TRASH)
                 .danger(true),
         ),
     ]);
     if let Some(worktree) = &thread.worktree {
         let shared = shares_worktree(m, id, &worktree.path);
-        let mut item = action("Delete with worktree", move || {
-            SidebarMsg::OpenEdit(SidebarEdit::DeleteWithWorktree(id))
-        })
-        .icon(&ui::TRASH)
-        .danger(true)
-        .disabled(shared);
+        let mut item = MenuItem::new("Delete with worktree")
+            .on_select_tx(move |s: &mut Desktop, tx| {
+                s.sidebar_open_edit(SidebarEdit::DeleteWithWorktree(id), Some(tx));
+            })
+            .icon(&ui::TRASH)
+            .danger(true)
+            .disabled(shared);
         if shared {
             item = item.description("Another thread uses this worktree");
         }
         entries.push(MenuEntry::item(item));
     }
 
-    let close = |s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseRowMenu));
+    let close = |s: &mut Desktop| s.sidebar_close_row_menu();
     let (x, y) = context.point;
     let mut menu = Menu::new(format!("{key}-context"))
         .label("Thread actions")
         .open(true)
         .at(x, y)
-        .min_width(root_menu_width(m.panels.viewport()[0]))
+        .min_width(root_menu_width(window_width))
         .on_close(close);
     for entry in entries {
         menu = match entry {
@@ -305,45 +274,6 @@ fn root_menu_width(viewport_width: f32) -> f32 {
     CONTEXT_MENU_WIDTH.min((viewport_width - S16).max(0.0) * 0.6)
 }
 
-fn snooze_entries(thread: ThreadId, snoozed: bool, now: i64) -> Vec<MenuEntry> {
-    let mut entries: Vec<MenuEntry> = SnoozePreset::ALL
-        .into_iter()
-        .map(|preset| {
-            MenuEntry::item(action(preset.label(), move || SidebarMsg::SnoozePreset {
-                thread,
-                preset,
-                now: crate::model::time::now_ms(),
-            }))
-        })
-        .collect();
-    if snoozed {
-        entries.push(MenuEntry::Separator);
-        entries.push(MenuEntry::item(triage(
-            "Unsnooze",
-            thread,
-            TriageAction::Wake,
-            None,
-            now,
-        )));
-    }
-    entries
-}
-
-fn auto_settle_entries(thread: ThreadId, current: AutoSettle, now: i64) -> Vec<MenuEntry> {
-    [
-        ("Default", AutoSettle::Follow),
-        ("Never auto-settle", AutoSettle::Never),
-    ]
-    .into_iter()
-    .map(|(label, mode)| {
-        MenuEntry::item(
-            triage(label, thread, TriageAction::AutoSettle { mode }, None, now)
-                .checked(current == mode),
-        )
-    })
-    .collect()
-}
-
 fn copy_entries(thread: &ThreadSummary, branch: Option<&str>) -> Vec<MenuEntry> {
     [
         ("Copy thread ID", "Thread ID", Some(thread.id.to_string())),
@@ -357,12 +287,9 @@ fn copy_entries(thread: &ThreadSummary, branch: Option<&str>) -> Vec<MenuEntry> 
     .into_iter()
     .filter_map(|(label, what, value)| {
         let value = value?;
-        Some(MenuEntry::item(action(label, move || {
-            SidebarMsg::CopyText {
-                label: what,
-                value: value.clone(),
-            }
-        })))
+        Some(MenuEntry::item(MenuItem::new(label).on_select_tx(
+            move |s: &mut Desktop, tx| s.sidebar_copy_text(what, value.clone(), tx),
+        )))
     })
     .collect()
 }
@@ -371,13 +298,10 @@ fn destination(thread: &ThreadSummary, project: Option<&Project>) -> MenuItem {
     let id = thread.id;
     let current = thread.project.as_deref() == project.map(|project| project.path.as_str());
     let project_id = project.map(|project| project.path.clone());
-    action(
-        project.map_or("No project", |project| project.name.as_str()),
-        move || SidebarMsg::MoveThreadToProject {
-            thread: id,
-            project: project_id.clone(),
-        },
-    )
-    .checked(current)
-    .disabled(current)
+    MenuItem::new(project.map_or("No project", |project| project.name.as_str()))
+        .on_select_tx(move |s: &mut Desktop, tx| {
+            s.sidebar_move_thread_to_project(id, project_id.clone(), tx);
+        })
+        .checked(current)
+        .disabled(current)
 }

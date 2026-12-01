@@ -14,6 +14,7 @@ pub mod file_preview;
 mod fold;
 mod inspector;
 mod markdown;
+mod ops;
 mod plan_card;
 mod search_card;
 mod status_line;
@@ -32,8 +33,8 @@ use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
     app::{Desktop, motion_switch},
     model::{
-        ProjectedTurn, TimelineItem, ToolBadge, TurnView, item_by_index, item_row_key, turn_items,
-        turn_specs_from,
+        ProjectedTurn, TimelineItem, ToolBadge, TurnSegment, TurnView, item_by_index, item_row_key,
+        turn_items, turn_specs_from,
     },
     motion,
     theme::{
@@ -41,7 +42,6 @@ use crate::{
         S12, S16, S24, S32, Size, Theme,
     },
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Press handler toggling timeline fold `key`, keeping `anchor` steady.
@@ -51,14 +51,7 @@ fn toggle_fold(
     anchor: Option<String>,
 ) -> impl Fn(&mut Desktop, &mut Tx) + 'static {
     move |s: &mut Desktop, tx: &mut Tx| {
-        s.dispatch(
-            Msg::Timeline(TimelineMsg::ToggleFold {
-                key: key.clone(),
-                default_open,
-                anchor: anchor.clone(),
-            }),
-            tx,
-        );
+        s.timeline_toggle_fold(&key, default_open, anchor.clone(), Some(tx));
     }
 }
 
@@ -79,16 +72,15 @@ enum RowKey {
     UserRow(String),
     ContinuedRow(String),
     Item(String),
+    Prose(String),
     LiveWorking(String),
-    LiveEarlier(String),
     WorkFold(String),
-    WorkGroupSummary(String),
+    WorkGroupHeader(String),
     WorkEntry(String),
     WorkToolInspector(String),
     WorkThoughtInspector(String),
     WorkThoughtPreview(String),
-    WorkGroupEnd(String),
-    Answer(String),
+    TurnTrailer(String),
     BareWorking,
     StatusLines,
 }
@@ -107,16 +99,16 @@ impl RowKey {
             Self::ForkedFrom => "forked-from".to_owned(),
             Self::UserRow(key) => format!("{key}-row"),
             Self::ContinuedRow(key) => format!("turn-{key}-continued"),
-            Self::Item(key) | Self::WorkEntry(key) => key.clone(),
+            Self::Item(key)
+            | Self::Prose(key)
+            | Self::WorkGroupHeader(key)
+            | Self::WorkEntry(key) => key.clone(),
             Self::LiveWorking(turn) => format!("{turn}-working"),
-            Self::LiveEarlier(turn) => format!("{turn}-live-earlier"),
             Self::WorkFold(turn) => format!("{turn}-fold"),
-            Self::WorkGroupSummary(turn) => format!("{turn}-group-summary"),
             Self::WorkToolInspector(key) => format!("{key}-inspector"),
             Self::WorkThoughtInspector(key) => format!("{key}-thought-detail"),
             Self::WorkThoughtPreview(key) => format!("{key}-live-preview"),
-            Self::WorkGroupEnd(turn) => format!("{turn}-workgroup-end"),
-            Self::Answer(turn) => format!("{turn}-answer"),
+            Self::TurnTrailer(turn) => format!("{turn}-trailer"),
             Self::BareWorking => "working-bare".to_owned(),
             Self::StatusLines => "thread-status-lines".to_owned(),
         }
@@ -207,15 +199,25 @@ enum TurnSlot {
 enum RowKind {
     ForkedFrom(ForkSource),
     Item(usize, StackPos),
+    Prose {
+        item: usize,
+        streaming: bool,
+    },
     LiveWorkingHeader(TurnSlot),
-    LiveEarlierHeader(TurnSlot),
     WorkFoldHeader(TurnSlot),
-    WorkGroupSummary(TurnSlot),
-    WorkEntry { item: usize, in_fold: bool },
+    WorkGroupHeader {
+        slot: TurnSlot,
+        segment: usize,
+        default_open: bool,
+        in_fold: bool,
+    },
+    WorkEntry {
+        item: usize,
+        in_fold: bool,
+    },
     WorkInspector(usize),
     WorkThoughtPreview(usize),
-    WorkGroupEnd(TurnSlot),
-    Answer(TurnSlot),
+    TurnTrailer(TurnSlot),
     BareWorking,
     StatusLines,
 }
@@ -349,7 +351,7 @@ impl RowIndex {
         start_offset
     }
 
-    fn build(&self, s: &Desktop, index: usize, t: &Theme) -> El {
+    fn build(&self, s: &Desktop, index: usize, t: &'static Theme) -> El {
         let transcript = s.model.transcript();
         let Some(spec) = self.get(index) else {
             return rune::el();
@@ -363,23 +365,58 @@ impl RowIndex {
                 };
                 render_item(s, item, pos, t)
             }
+            RowKind::Prose { item, streaming } => {
+                let Some(TimelineItem::Text {
+                    key, text: source, ..
+                }) = item_by_index(transcript, item)
+                else {
+                    return rune::el();
+                };
+                if streaming {
+                    lane(assistant_row::prose(s, key, source, true, t).pb(S4))
+                } else {
+                    let copied = s
+                        .model
+                        .timeline
+                        .copied_key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with(key.as_str()));
+                    let wrap_hash = wrapped_hash_for(&s.model.timeline.wrapped_code, key);
+                    let cwd = s.model.thread_state().map_or("", |st| st.cwd.as_str());
+                    rune::memo(
+                        key.as_str(),
+                        (t.k.dark, copied, wrap_hash, cwd.len(), source.len()),
+                        || lane(assistant_row::prose(s, key, source, false, t).pb(S4)),
+                    )
+                }
+            }
             RowKind::LiveWorkingHeader(slot)
-            | RowKind::LiveEarlierHeader(slot)
             | RowKind::WorkFoldHeader(slot)
-            | RowKind::WorkGroupSummary(slot)
-            | RowKind::Answer(slot) => {
+            | RowKind::TurnTrailer(slot) => {
                 let Some((projected, is_latest)) = self.turn(slot) else {
                     return rune::el();
                 };
                 let turn = projected.to_view(transcript);
                 match kind {
                     RowKind::LiveWorkingHeader(_) => fold::live_working_header(s, &turn, t),
-                    RowKind::LiveEarlierHeader(_) => fold::live_earlier_header(s, &turn, t),
                     RowKind::WorkFoldHeader(_) => fold::completed_fold_header(s, &turn, t),
-                    RowKind::WorkGroupSummary(_) => work_log::work_group_summary_row(&turn, t),
-                    RowKind::Answer(_) => render_answer(s, &turn, is_latest, t),
+                    RowKind::TurnTrailer(_) => render_turn_trailer(s, &turn, is_latest, t),
                     _ => unreachable!(),
                 }
+            }
+            RowKind::WorkGroupHeader {
+                slot,
+                segment,
+                default_open,
+                in_fold,
+            } => {
+                let Some((projected, _)) = self.turn(slot) else {
+                    return rune::el();
+                };
+                let Some(group) = projected.work_group(segment) else {
+                    return rune::el();
+                };
+                work_log::work_group_header_row(s, group, default_open, in_fold, t)
             }
             RowKind::WorkEntry { item, in_fold } => {
                 let Some((entry, streaming)) = turn_items(transcript, item, item + 1).next() else {
@@ -399,9 +436,6 @@ impl RowIndex {
                 };
                 work_log::thought_live_preview_row(entry, t)
             }
-            RowKind::WorkGroupEnd(slot) => self.turn(slot).map_or_else(rune::el, |(turn, _)| {
-                work_log::work_group_end_row(&turn.spec.key)
-            }),
             RowKind::BareWorking => lane(bare_working(t)),
             RowKind::StatusLines => status_line::timeline_status(s, t).map_or_else(
                 || lane(rune::el().key("thread-status-lines").h(0.0).a11y_hidden()),
@@ -434,13 +468,14 @@ fn push_turn_rows(
     slot: TurnSlot,
     rows: &mut Vec<RowSpec>,
 ) {
+    let m = &s.model;
     let turn = &projected.spec;
     let user_count = turn_items(transcript, turn.start, turn.end)
         .filter(|(item, _)| matches!(item, TimelineItem::User(_)))
         .count();
     let mut users = 0;
-    let mut cards = Vec::new();
 
+    // 1. Leading prompt / continuation / task-result rows.
     for (offset, (item, _)) in turn_items(transcript, turn.start, turn.end).enumerate() {
         let index = turn.start + offset;
         let pos = if matches!(item, TimelineItem::User(_)) {
@@ -454,107 +489,130 @@ fn push_turn_rows(
         } else {
             StackPos::Single
         };
-        let row = || RowSpec {
-            key: RowKey::for_item(item),
-            kind: RowKind::Item(index, pos),
-        };
-        match item {
-            TimelineItem::User(_)
-            | TimelineItem::Continued { .. }
-            | TimelineItem::TaskResult(_)
-            | TimelineItem::Compaction(_) => {
-                rows.push(row());
-            }
-            TimelineItem::Plan(_) => cards.push((false, row())),
-            TimelineItem::Media(_) => cards.push((true, row())),
-            TimelineItem::Thinking { .. }
-            | TimelineItem::Tool(_)
-            | TimelineItem::Text { .. }
-            | TimelineItem::TurnStatus { .. }
-            | TimelineItem::TurnEnd(_)
-            | TimelineItem::Notice { .. } => {}
+        if matches!(
+            item,
+            TimelineItem::User(_) | TimelineItem::Continued { .. } | TimelineItem::TaskResult(_)
+        ) {
+            rows.push(RowSpec {
+                key: RowKey::for_item(item),
+                kind: RowKind::Item(index, pos),
+            });
         }
     }
 
-    push_turn_work_rows(s, transcript, projected, slot, rows);
-    cards.sort_by_key(|(media, _)| *media);
-    rows.extend(cards.into_iter().map(|(_, row)| row));
-    rows.push(RowSpec {
-        key: RowKey::Answer(turn.key.clone()),
-        kind: RowKind::Answer(slot),
-    });
-}
-
-fn push_turn_work_rows(
-    s: &Desktop,
-    transcript: &crate::model::Transcript,
-    projected: &ProjectedTurn,
-    slot: TurnSlot,
-    rows: &mut Vec<RowSpec>,
-) {
-    let m = &s.model;
-    let turn = &projected.spec;
-    if projected.live {
+    // 2. Outer turn activity header (`Working for Xs ○ 3/5 steps` or `Worked
+    //    for 22m ∨ ○ 6/6 steps`).
+    let turn_fold_open = if projected.live {
         rows.push(RowSpec {
             key: RowKey::LiveWorking(turn.key.clone()),
             kind: RowKind::LiveWorkingHeader(slot),
         });
-        if !projected.work.is_empty() {
-            let mut active = Vec::new();
-            let mut settled = Vec::new();
-            for &(index, streaming) in &projected.work {
-                if let Some(item) = item_by_index(transcript, index) {
-                    if fold::is_live_work_item(item, streaming) {
-                        active.push((index, item, streaming));
-                    } else {
-                        settled.push((index, item, streaming));
-                    }
-                }
-            }
-            if settled.len() > 3 {
-                let fold_key = format!("{}-live-earlier", turn.key);
-                let open = m.is_fold_open(&fold_key, false);
-                rows.push(RowSpec {
-                    key: RowKey::LiveEarlier(turn.key.clone()),
-                    kind: RowKind::LiveEarlierHeader(slot),
-                });
-                if open {
-                    for (index, item, streaming) in settled {
-                        push_work_entry(s, rows, index, item, streaming, true);
-                    }
-                }
-            } else {
-                for (index, item, streaming) in settled {
-                    push_work_entry(s, rows, index, item, streaming, false);
-                }
-            }
-            for (index, item, streaming) in active {
-                push_work_entry(s, rows, index, item, streaming, false);
-            }
-        }
-    } else if !projected.work.is_empty() {
+        true
+    } else if projected.has_work() {
         let fold_key = format!("{}-fold", turn.key);
-        let open = m.is_fold_open(&fold_key, projected.interrupted);
+        let default_open = projected.interrupted || projected.work.failures > 0;
+        let open = m.is_fold_open(&fold_key, default_open);
         rows.push(RowSpec {
             key: RowKey::WorkFold(turn.key.clone()),
             kind: RowKind::WorkFoldHeader(slot),
         });
-        if open {
-            rows.push(RowSpec {
-                key: RowKey::WorkGroupSummary(turn.key.clone()),
-                kind: RowKind::WorkGroupSummary(slot),
-            });
-            for &(index, streaming) in &projected.work {
-                if let Some(item) = item_by_index(transcript, index) {
-                    push_work_entry(s, rows, index, item, streaming, true);
+        open
+    } else {
+        false
+    };
+
+    // 3. Interleaved chronological segments: work groups, assistant prose,
+    //    plans, media, compaction.
+    push_turn_segments(s, transcript, projected, slot, turn_fold_open, rows);
+
+    // 4. Turn trailer: changed files tree, non-default status dividers, error
+    //    banners, and footer.
+    let has_trailer = !projected.changed_files.is_empty()
+        || !projected.statuses.is_empty()
+        || !projected.notices.is_empty()
+        || projected.end.is_some();
+    if has_trailer {
+        rows.push(RowSpec {
+            key: RowKey::TurnTrailer(turn.key.clone()),
+            kind: RowKind::TurnTrailer(slot),
+        });
+    }
+}
+
+fn push_turn_segments(
+    s: &Desktop,
+    transcript: &crate::model::Transcript,
+    projected: &ProjectedTurn,
+    slot: TurnSlot,
+    turn_fold_open: bool,
+    rows: &mut Vec<RowSpec>,
+) {
+    let m = &s.model;
+    let single_work_group = projected.work.groups == 1;
+    for (seg_idx, segment) in projected.segments.iter().enumerate() {
+        match segment {
+            TurnSegment::Work(group) => {
+                if !projected.live && single_work_group && !turn_fold_open {
+                    continue;
+                }
+                let default_open = if projected.live {
+                    group.is_live() || single_work_group || group.items.len() <= 3
+                } else {
+                    turn_fold_open
+                };
+                let open = m.is_fold_open(&group.key, default_open);
+                let in_fold = !projected.live && single_work_group;
+                rows.push(RowSpec {
+                    key: RowKey::WorkGroupHeader(group.key.clone()),
+                    kind: RowKind::WorkGroupHeader {
+                        slot,
+                        segment: seg_idx,
+                        default_open,
+                        in_fold,
+                    },
+                });
+                if open {
+                    for &(item_index, streaming) in &group.items {
+                        if let Some(item) = item_by_index(transcript, item_index) {
+                            let entry_in_fold =
+                                !projected.live || !fold::is_live_work_item(item, streaming);
+                            push_work_entry(s, rows, item_index, item, streaming, entry_in_fold);
+                        }
+                    }
                 }
             }
-            rows.push(RowSpec {
-                key: RowKey::WorkGroupEnd(turn.key.clone()),
-                kind: RowKind::WorkGroupEnd(slot),
-            });
+            TurnSegment::Prose { item, streaming } => {
+                if let Some(entry) = item_by_index(transcript, *item) {
+                    rows.push(RowSpec {
+                        key: RowKey::Prose(entry.key().to_owned()),
+                        kind: RowKind::Prose {
+                            item: *item,
+                            streaming: *streaming,
+                        },
+                    });
+                }
+            }
+            TurnSegment::Plan(item) | TurnSegment::Media(item) | TurnSegment::Compaction(item) => {
+                if let Some(entry) = item_by_index(transcript, *item) {
+                    rows.push(RowSpec {
+                        key: RowKey::for_item(entry),
+                        kind: RowKind::Item(*item, StackPos::Single),
+                    });
+                }
+            }
         }
     }
+}
+
+fn wrapped_hash_for(wrapped: &HashSet<String>, msg_key: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for key in wrapped {
+        if key.starts_with(msg_key) {
+            key.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 fn push_work_entry(
@@ -748,10 +806,6 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
         if let Some(summary) = m.summary(selected) {
             let shelf = summary.shelf;
             std::mem::discriminant(&shelf).hash(&mut hasher);
-            summary.lifecycle.snoozed_until.hash(&mut hasher);
-            if shelf == viz_client::protocol::Shelf::Snoozed {
-                (m.clock_ms() / 60_000).hash(&mut hasher);
-            }
         }
         for task in m.tasks() {
             if task.parent == selected
@@ -770,10 +824,7 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
             if thread.parent == Some(selected)
                 && matches!(
                     thread.attention,
-                    Some(
-                        viz_client::protocol::Attention::Approval
-                            | viz_client::protocol::Attention::Question
-                    )
+                    Some(viz_client::protocol::Attention::Question)
                 )
             {
                 thread.id.hash(&mut hasher);
@@ -833,7 +884,7 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
         && s.model.transcript().before.is_some()
         && s.model.history_request().is_none();
     if paging {
-        s.dispatch_local(Msg::Timeline(TimelineMsg::LoadEarlier));
+        s.timeline_load_earlier();
     }
     let images = visible_images(s, range.clone());
     let mut seen = HashSet::new();
@@ -872,12 +923,12 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
         })
         .collect();
     if !images.is_empty() {
-        s.dispatch_local(Msg::Timeline(TimelineMsg::LoadImages(images)));
+        s.timeline_load_images(images);
     }
     if requests.is_empty() {
         paging
     } else {
-        s.dispatch_local(Msg::Timeline(TimelineMsg::HydrateEntries(requests)));
+        s.timeline_hydrate_entries(requests);
         true
     }
 }
@@ -955,7 +1006,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
             if s.model.timeline.far_from_bottom == far {
                 return false;
             }
-            s.dispatch_local(Msg::Timeline(TimelineMsg::SetFarFromBottom(far)));
+            s.timeline_set_far_from_bottom(far);
             true
         })
         .child(body)
@@ -1003,10 +1054,10 @@ fn detached_bottom(s: &mut Desktop, at_bottom: bool) -> bool {
         return false;
     }
     if has_newer && s.model.connected() && s.model.history_request().is_none() {
-        s.dispatch_local(Msg::Timeline(TimelineMsg::LoadLater));
+        s.timeline_load_later();
         true
     } else if prior == Some(false) && !has_newer {
-        s.dispatch_local(Msg::Timeline(TimelineMsg::ScrollToEnd));
+        s.timeline_scroll_to_end(None);
         true
     } else {
         false
@@ -1045,14 +1096,7 @@ fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El
             .control_size(Size::Micro.kit())
             .disabled(!s.model.connected())
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::OpenEntryPreview {
-                        key: key.clone(),
-                        entry,
-                        title: title.into(),
-                    }),
-                    tx,
-                );
+                s.timeline_open_entry_preview(key.clone(), entry, title.into(), tx);
             })
             .build(&t.k)
             .key("view-entry");
@@ -1062,41 +1106,32 @@ fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El
     }
 }
 
-fn render_answer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme) -> El {
+fn render_turn_trailer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme) -> El {
     let footer = assistant_row::turn_footer(s, turn, is_latest, t);
-    let streaming = turn.prose.iter().any(|(_, streaming)| *streaming);
-    let mut answer = col().w_full().max_w(READING_WIDTH).pb(S16);
-    if footer.is_some() || !streaming {
-        answer = answer.hover_group();
-    }
-    for (item, streaming) in &turn.prose {
-        if let TimelineItem::Text {
-            key, text: source, ..
-        } = item
-        {
-            answer = answer.child(assistant_row::prose(s, key, source, *streaming, t));
-        }
+    let mut trailer = col().w_full().max_w(READING_WIDTH).pb(S16);
+    if footer.is_some() {
+        trailer = trailer.hover_group();
     }
     if let Some(files) = changed_files::changed_files_card(s, turn, t) {
-        answer = answer.child(files);
+        trailer = trailer.child(files);
     }
     for (key, reason, words) in &turn.statuses {
         let redundant_cancel = **reason == viz_client::protocol::StopReason::Cancelled
-            && (!turn.work.is_empty() || turn.end.is_some());
+            && (turn.work.has_work() || turn.end.is_some());
         if !redundant_cancel {
-            answer = answer.child(dividers::status_divider(key, reason, words, t));
+            trailer = trailer.child(dividers::status_divider(key, reason, words, t));
         }
     }
     for (key, kind, message) in &turn.notices {
         if let Some(banner) = dividers::error_banner(s, key, *kind, message, is_latest, t) {
-            answer = answer.child(banner);
+            trailer = trailer.child(banner);
         }
     }
-    let answer = answer.children(footer);
-    if !streaming && !turn.changed_files.is_empty() {
-        motion::fold_row(answer)
+    let trailer = trailer.children(footer);
+    if turn.changed_files.is_empty() {
+        trailer
     } else {
-        answer
+        motion::fold_row(trailer)
     }
 }
 
@@ -1136,7 +1171,7 @@ fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
     .focusable(true)
     .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
     .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-        s.dispatch(Msg::Timeline(TimelineMsg::ScrollToEnd), tx);
+        s.timeline_scroll_to_end(Some(tx));
     });
     if unseen {
         pill = pill.child(ui::dot(t.accent));

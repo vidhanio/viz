@@ -8,7 +8,7 @@
 
 use rune::{Align, Color, El, Side, col, icon, row, text};
 
-use super::{FIELD, HEADER_HEIGHT, send};
+use super::{FIELD, HEADER_HEIGHT};
 use crate::{
     app::Desktop,
     model::{EffortColumn, EffortLevel, ExtraOption, PickerColumn, sentence_label},
@@ -17,7 +17,6 @@ use crate::{
         S32, S40, Theme,
     },
     ui,
-    update::{ModelPickerMsg, Msg},
 };
 
 /// Side submenu width.
@@ -179,11 +178,12 @@ fn level_row(
     }
     match (&column.model, column.option_id) {
         (Some(model), Some(option)) if column.editable => {
-            item.on_press_tx(send(ModelPickerMsg::ChooseLevel {
-                model: model.clone(),
-                option: option.to_owned(),
-                value: level.value.to_owned(),
-            }))
+            let model = model.clone();
+            let option = option.to_owned();
+            let value = level.value.to_owned();
+            item.on_press_tx(move |s: &mut Desktop, tx| {
+                s.model_picker_choose_level(&model, option.clone(), value.clone(), tx);
+            })
         }
         _ => item.disabled(true),
     }
@@ -220,10 +220,14 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Them
         .disabled(!editable);
     match extra {
         ExtraOption::Toggle { on, .. } => {
-            let toggle = send(ModelPickerMsg::SetOption {
-                option: option.id.clone(),
-                value: viz_client::protocol::OptionValue::Boolean(!on),
-            });
+            let opt_id = option.id.clone();
+            let toggle = move |s: &mut Desktop, tx: &mut rune::Tx| {
+                s.model_picker_set_option(
+                    opt_id.clone(),
+                    viz_client::protocol::OptionValue::Boolean(!on),
+                    tx,
+                );
+            };
             item.role("switch")
                 .checked(on)
                 .on_press_tx(toggle.clone())
@@ -236,26 +240,35 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Them
                         .a11y_hidden(),
                 )
         }
-        ExtraOption::Select { value, .. } => item
-            .role("button")
-            .a11y_value(value.map_or("", |choice| choice.name.as_str()))
-            .on_press_tx(send(ModelPickerMsg::OpenSubmenu(option.id.clone())))
-            .child(stack(
-                &option.name,
-                value.map_or("Choose…", |choice| choice.name.as_str()),
-                t,
-            ))
-            .child(
-                icon(&ui::CHEVRON, ICON_SMALL)
-                    .color(t.faint)
-                    .group_color(t.text)
-                    .a11y_hidden(),
-            ),
+        ExtraOption::Select { value, .. } => {
+            let opt_id = option.id.clone();
+            item.role("button")
+                .a11y_value(value.map_or("", |choice| choice.name.as_str()))
+                .on_press_tx(move |s: &mut Desktop, tx| {
+                    s.model_picker_open_submenu(opt_id.clone(), tx);
+                })
+                .child(stack(
+                    &option.name,
+                    value.map_or("Choose…", |choice| choice.name.as_str()),
+                    t,
+                ))
+                .child(
+                    icon(&ui::CHEVRON, ICON_SMALL)
+                        .color(t.faint)
+                        .group_color(t.text)
+                        .a11y_hidden(),
+                )
+        }
     }
 }
 
 /// The open select option's side submenu, anchored right of its row.
-pub(super) fn submenu(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> Option<El> {
+pub(super) fn submenu(
+    s: &Desktop,
+    column: &EffortColumn<'_>,
+    window: [f32; 2],
+    t: &Theme,
+) -> Option<El> {
     let state = &s.model.composer.model_menu;
     let open = state.submenu.as_deref()?;
     let (option, value) = column.extras.iter().find_map(|extra| match *extra {
@@ -279,14 +292,12 @@ pub(super) fn submenu(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> Opti
             .highlighted(state.submenu_cursor == index)
             .focus_ring_for(FIELD)
             .on_press_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(
-                    Msg::ModelPicker(ModelPickerMsg::SetOption {
-                        option: id.clone(),
-                        value: viz_client::protocol::OptionValue::Select(picked.clone()),
-                    }),
+                s.model_picker_set_option(
+                    id.clone(),
+                    viz_client::protocol::OptionValue::Select(picked.clone()),
                     tx,
                 );
-                s.dispatch(Msg::ModelPicker(ModelPickerMsg::CloseSubmenu), tx);
+                s.model_picker_close_submenu(tx);
             });
         if let Some(description) = &choice.description {
             entry = entry.subtitle(description);
@@ -299,7 +310,7 @@ pub(super) fn submenu(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> Opti
             &option_key(&option.id),
             (Side::Right, Align::Start),
             S4,
-            s.model.panels.viewport(),
+            window,
             items,
         )
         .paint_order(41),

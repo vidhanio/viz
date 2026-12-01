@@ -6,10 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use viz_protocol::{
-    BrowseFolders, CreateFolder, FolderCreated, FolderEntries, FolderEntry, FolderIssue,
-    InitRepository,
-};
+use viz_protocol::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 
 use super::{
     Workspace,
@@ -114,42 +111,11 @@ impl Workspace {
         Ok(response)
     }
 
-    pub(super) async fn create_folder(&self, args: CreateFolder) -> Result<FolderCreated, Error> {
-        if args.path.trim().is_empty() {
-            return Err(Error::invalid("folder path must not be empty"));
-        }
-        let path = expand_path(self.default_cwd(), Path::new(&args.path));
-        tokio::fs::create_dir(&path).await?;
-        folder_created(&store::directory(&path).await?)
-    }
-
-    pub(super) async fn init_repository(
-        &self,
-        args: InitRepository,
-    ) -> Result<FolderCreated, Error> {
-        let path =
-            store::directory(&expand_path(self.default_cwd(), Path::new(&args.path))).await?;
-        if let Ok(repo) = viz_git::Repository::discover(&path, &self.closing).await
-            && (repo.identity().checkout.as_ref() == Some(&path)
-                || repo.identity().common_dir == path)
-        {
-            return Err(Error::invalid("directory is already a Git repository"));
-        }
-        viz_git::Repository::init(&path, &self.closing).await?;
-        folder_created(&path)
-    }
-
     async fn is_git(&self, path: &Path) -> bool {
         viz_git::Repository::discover(path, &self.closing)
             .await
             .is_ok_and(|repo| repo.identity().checkout.is_some())
     }
-}
-
-fn folder_created(path: &Path) -> Result<FolderCreated, Error> {
-    Ok(FolderCreated {
-        path: store::path_text(path)?.to_owned(),
-    })
 }
 
 pub(super) fn expand_path(base: &Path, path: &Path) -> PathBuf {

@@ -10,7 +10,6 @@ use crate::{
     motion,
     theme::{HAIRLINE, ICON_MD, RADIUS_PILL, S2, S6, S32, Size, Theme},
     ui,
-    update::{ComposerMsg, Msg},
 };
 
 /// Diameter of the primary circular CTA button (`32×32pt`).
@@ -70,7 +69,7 @@ pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
         );
         if enabled {
             update = update.on_press_tx(|s: &mut Desktop, tx| {
-                s.dispatch(Msg::Composer(ComposerMsg::SendInput), tx);
+                s.composer_send_input(tx);
             });
         }
         return actions.child(update);
@@ -98,7 +97,7 @@ pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
     );
     if enabled {
         send = send.on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::SendInput), tx);
+            s.composer_send_input(tx);
         });
     }
     actions.child(send)
@@ -123,7 +122,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
             .focus_ring(HAIRLINE, S2, t.accent)
             .press_scale(motion::PRESS_SCALE)
             .on_press_tx(|s: &mut Desktop, tx| {
-                s.dispatch(Msg::Composer(ComposerMsg::AbortAt(tx.clock())), tx);
+                s.composer_abort_at(tx.clock(), tx);
             })
             .child(
                 el().size(STOP_GLYPH, STOP_GLYPH)
@@ -141,7 +140,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         .control_size(Size::Compact.kit())
         .disabled(!m.connected())
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::QueueInput), tx);
+            s.composer_queue_input(tx);
         })
         .build(&t.k)
         .key("queue");
@@ -161,7 +160,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .press_scale(motion::PRESS_SCALE)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::AbortAt(tx.clock())), tx);
+            s.composer_abort_at(tx.clock(), tx);
         })
         .child(el().size(9.0, 9.0).radius(2.0).fill(t.danger).a11y_hidden());
 
@@ -177,7 +176,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         t,
     )
     .on_press_tx(|s: &mut Desktop, tx| {
-        s.dispatch(Msg::Composer(ComposerMsg::SendInput), tx);
+        s.composer_send_input(tx);
     });
 
     actions.child(stop_btn).child(queue_btn).child(steer)
@@ -243,7 +242,7 @@ impl PillPalette {
             Some(PromptRef::File {
                 path,
                 directory: false,
-            }) => style.icon(rune_kit::file_icon(&path)),
+            }) => style.icon(ui::file_icon(&path)),
             Some(PromptRef::File {
                 directory: true, ..
             }) => style.icon(&ui::FOLDER),
@@ -255,7 +254,7 @@ impl PillPalette {
                 tinted(ui::EntityKind::Delegated).icon(glyph)
             }
             Some(PromptRef::Skill { .. }) => style.fg(p.steer).icon(&ui::SPARKLES),
-            Some(PromptRef::Attachment { name, .. }) => style.icon(rune_kit::file_icon(&name)),
+            Some(PromptRef::Attachment { name, .. }) => style.icon(ui::file_icon(&name)),
             _ => style.fg(p.text_secondary),
         }
     }

@@ -2,9 +2,9 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::protocol::{
-    AccessKind, Attention, ConfigOption, ConfigureThread, DeleteThread, ForkPoint, ForkThread,
-    HarnessStatus, MoveThread, OptionChoice, OptionKind, OptionValue, SearchHit, SetThreadAccess,
-    ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
+    Attention, ConfigOption, ConfigureThread, DeleteThread, ForkPoint, ForkThread, HarnessStatus,
+    MoveThread, OptionChoice, OptionKind, OptionValue, SearchHit, ThreadStatus, ThreadSummary,
+    Worktree, WorktreeTarget,
 };
 
 use super::{App, Choice, Effect, Job, Pick, THREADS};
@@ -243,35 +243,6 @@ impl App {
         }
     }
 
-    pub(super) fn open_access(&mut self) {
-        let (current, modes) = match &self.state {
-            Some(state) => (
-                Some(state.access.current.clone()),
-                state.access.modes.clone(),
-            ),
-            None => (
-                self.settings.access.clone(),
-                self.harness()
-                    .map(|harness| harness.access.clone())
-                    .unwrap_or_default(),
-            ),
-        };
-        if modes.is_empty() {
-            self.flash("This harness has no access modes");
-            return;
-        }
-        let items = modes
-            .into_iter()
-            .map(|mode| Item {
-                current: current.as_ref() == Some(&mode),
-                label: mode.label.clone(),
-                detail: access_detail(mode.kind).to_owned(),
-                value: Choice::Access(mode),
-            })
-            .collect();
-        self.pick = Some(Picker::new("Access", items));
-    }
-
     pub(super) fn open_harnesses(&mut self) {
         if self.harnesses.is_empty() {
             self.flash("Loading harnesses…");
@@ -315,7 +286,6 @@ impl App {
             self.settings.harness = Some(id);
             self.settings.model = None;
             self.settings.thinking = None;
-            self.settings.access = None;
             self.settings.options.clear();
             self.flash(format!("New threads use {name}"));
             return;
@@ -510,7 +480,6 @@ impl App {
                     ThreadStatus::Working => Some("working"),
                     ThreadStatus::Failed => Some("failed"),
                     ThreadStatus::Idle => thread.attention.map(|attention| match attention {
-                        Attention::Approval => "needs approval",
                         Attention::Question => "has a question",
                         Attention::Failure => "failed",
                         Attention::Unread => "unread",
@@ -572,13 +541,6 @@ impl App {
                 value,
             }) => self.set_option(id, category.as_deref(), value),
             Some(Choice::Setting(id)) => self.open_setting(&id),
-            Some(Choice::Access(mode)) => match self.thread {
-                Some(thread) => self.effects.push(Effect::Job(Job::Access(SetThreadAccess {
-                    thread,
-                    access: Some(mode),
-                }))),
-                None => self.settings.access = Some(mode),
-            },
             Some(Choice::Harness(id)) => self.choose_harness(id),
             Some(Choice::Worktree(target)) => self.choose_worktree(target),
             Some(Choice::Delete(thread)) => {
@@ -650,16 +612,6 @@ fn status_label(status: &HarnessStatus) -> String {
             |reset| format!("limit reached, {reset}"),
         ),
         HarnessStatus::Failed { message } => message.clone(),
-    }
-}
-
-const fn access_detail(kind: AccessKind) -> &'static str {
-    match kind {
-        AccessKind::Full => "Approve everything",
-        AccessKind::Auto => "The harness decides; asks about the rest",
-        AccessKind::AcceptEdits => "Approve edits; ask for the rest",
-        AccessKind::Ask => "Ask before acting",
-        AccessKind::ReadOnly => "Read and plan only",
     }
 }
 

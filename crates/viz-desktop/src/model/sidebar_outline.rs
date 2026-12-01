@@ -83,8 +83,6 @@ pub struct SidebarOutline {
     pub working: Vec<ThreadId>,
     /// Main unsettled triage queue, most recently used first.
     pub active: Vec<ThreadId>,
-    /// Snoozed threads ordered soonest wake time first.
-    pub snoozed: Vec<ThreadId>,
     /// Settled threads ordered most recently settled/updated first.
     pub settled: Vec<ThreadId>,
 }
@@ -104,7 +102,6 @@ impl SidebarOutline {
 
         let mut working: Vec<&ThreadSummary> = Vec::new();
         let mut active: Vec<&ThreadSummary> = Vec::new();
-        let mut snoozed: Vec<&ThreadSummary> = Vec::new();
         let mut settled: Vec<&ThreadSummary> = Vec::new();
 
         for thread in cache.threads() {
@@ -126,22 +123,19 @@ impl SidebarOutline {
                 Shelf::Archived => {}
                 Shelf::Working => working.push(thread),
                 Shelf::Active => active.push(thread),
-                Shelf::Snoozed => snoozed.push(thread),
                 Shelf::Settled => settled.push(thread),
             }
         }
 
         working.sort_by_key(|t| {
-            let needs_user =
-                !matches!(t.attention, Some(Attention::Approval | Attention::Question));
+            let needs_user = !matches!(t.attention, Some(Attention::Question));
             (needs_user, Reverse(t.updated_at), Reverse(t.id))
         });
         active.sort_by_key(|t| (Reverse(t.updated_at), Reverse(t.id)));
-        snoozed.sort_by_key(|t| (t.lifecycle.snoozed_until.unwrap_or(i64::MAX), Reverse(t.id)));
         settled.sort_by_key(|t| {
             let at = match t.lifecycle.standing {
-                Standing::Settled { at, .. } => at,
-                Standing::Open | Standing::Kept => t.updated_at,
+                Standing::Settled { at } => at,
+                Standing::Open => t.updated_at,
             };
             (Reverse(at), Reverse(t.id))
         });
@@ -151,7 +145,6 @@ impl SidebarOutline {
             drafts: derive_drafts(model, text, filter, &known_projects),
             working: working.into_iter().map(|t| t.id).collect(),
             active: active.into_iter().map(|t| t.id).collect(),
-            snoozed: snoozed.into_iter().map(|t| t.id).collect(),
             settled: settled.into_iter().map(|t| t.id).collect(),
         }
     }
@@ -159,10 +152,7 @@ impl SidebarOutline {
     /// Whether all primary shelves above Settled are empty.
     #[must_use]
     pub const fn primary_empty(&self) -> bool {
-        self.drafts.is_empty()
-            && self.working.is_empty()
-            && self.active.is_empty()
-            && self.snoozed.is_empty()
+        self.drafts.is_empty() && self.working.is_empty() && self.active.is_empty()
     }
 }
 
@@ -280,7 +270,6 @@ pub fn project_filter_options(model: &Model, _now: i64) -> Vec<ProjectFilterOpti
     projects.sort_by(|(a_score, a), (b_score, b)| {
         b_score
             .cmp(a_score)
-            .then_with(|| b.settings.pinned.cmp(&a.settings.pinned))
             .then_with(|| cmp_ignore_case(&a.name, &b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
@@ -332,7 +321,6 @@ pub fn sidebar_positions(
         .working
         .iter()
         .chain(&outline.active)
-        .chain(&outline.snoozed)
         .chain(&outline.settled)
         .enumerate()
     {

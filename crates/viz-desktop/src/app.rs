@@ -1,25 +1,33 @@
-//! Imperative shell wrapper around [`Model`]: owns Rune widget state, exposes
-//! effect sinks, and funnels every UI event through [`Desktop::dispatch`].
+//! Root desktop application state built around [`viz_client::SessionHandle`]:
+//! owns the client replica (`model`), Rune widget controllers (`widgets`), and
+//! direct RPC/platform helpers.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
-use rune::{ImageCache, TextEdit, Tx, image::Image};
+use rune::{AppHandle, ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
-use tokio::sync::mpsc;
+use viz_client::{LiveConnection, SessionHandle, protocol::ThreadId};
 
 use crate::{
     composer::markdown::DraftOutline,
-    effects::{self, ServerEffect},
     model::{
         DraftCursor, DraftPill, Model, PaneSwitch, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
         SIDEBAR_MIN_WIDTH,
     },
     motion::Switch,
-    update::{self, Msg, ShellMsg},
+    prefs::PrefsSaver,
 };
 
+mod selection;
+mod sync;
 mod toasts;
 
+pub use selection::{
+    DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH,
+};
 pub use toasts::ToastContent;
 
 /// Most decoded inline images [`OpenThreadMedia`] holds for the open thread.
@@ -140,10 +148,6 @@ pub struct ShellWidgets {
     /// decorations for the active theme only.
     pub last_dark: std::cell::Cell<bool>,
     pub draft_outline: DraftOutline,
-    /// Effects requiring Rune [`Tx`] deferred when dispatched from a `Tx`-less
-    /// callback (such as `detached_bottom` or `visible_rows`), flushed on the
-    /// next `Tx`-bearing dispatch or poll.
-    pub pending_tx_effects: Vec<effects::Effect>,
 }
 
 impl std::fmt::Debug for ShellWidgets {
@@ -185,32 +189,41 @@ impl Default for ShellWidgets {
             sidebar_outline: crate::model::SidebarOutline::default(),
             last_dark: std::cell::Cell::new(false),
             draft_outline: DraftOutline::default(),
-            pending_tx_effects: Vec::new(),
         }
     }
 }
 
-/// Root Rune application state: pure [`Model`] plus shell widgets and effect
-/// sinks.
+/// Root Rune application state built directly around
+/// [`viz_client::SessionHandle`].
 pub struct Desktop {
-    /// Pure domain and client state.
+    /// Client and UI state.
     pub model: Model,
     /// Rune widget controllers synced with [`Self::model`].
     pub widgets: ShellWidgets,
-    commands: mpsc::UnboundedSender<ServerEffect>,
-    prefs_saver: Option<effects::prefs::PrefsSaver>,
+    session_slot: Arc<OnceLock<SessionHandle>>,
+    ui_slot: Arc<OnceLock<AppHandle<Self>>>,
+    configure_lock: Arc<tokio::sync::Mutex<()>>,
+    prefs_saver: Option<PrefsSaver>,
+    last_selected: Option<ThreadId>,
     last_window_title: Option<&'static str>,
 }
 
 impl Desktop {
-    /// Constructs a live desktop shell sending server effects to `commands`.
+    /// Constructs a live desktop shell bound to shared session and UI handle
+    /// slots.
     #[must_use]
-    pub fn new(commands: mpsc::UnboundedSender<ServerEffect>) -> Self {
+    pub fn new(
+        session_slot: Arc<OnceLock<SessionHandle>>,
+        ui_slot: Arc<OnceLock<AppHandle<Self>>>,
+    ) -> Self {
         Self {
             model: Model::new(crate::model::time::now_ms()),
             widgets: ShellWidgets::default(),
-            commands,
+            session_slot,
+            ui_slot,
+            configure_lock: Arc::new(tokio::sync::Mutex::new(())),
             prefs_saver: None,
+            last_selected: None,
             last_window_title: None,
         }
     }
@@ -219,61 +232,140 @@ impl Desktop {
     /// and headless scenes.
     #[must_use]
     pub fn detached() -> Self {
-        Self::new(mpsc::unbounded_channel().0)
+        Self::new(Arc::new(OnceLock::new()), Arc::new(OnceLock::new()))
     }
 
-    /// Loads persisted preferences from `$XDG_STATE_HOME/viz/desktop.json` and
-    /// enables asynchronous debounced saving there.
-    pub fn restore_prefs(&mut self) {
-        let Some(path) = effects::prefs::default_path() else {
-            return;
+    /// Active [`SessionHandle`], when attached to a live server runtime.
+    #[must_use]
+    pub fn session(&self) -> Option<&SessionHandle> {
+        self.session_slot.get()
+    }
+
+    /// Rune [`AppHandle`] for posting async completions back to the UI thread.
+    #[must_use]
+    pub fn ui(&self) -> Option<AppHandle<Self>> {
+        self.ui_slot.get().cloned()
+    }
+
+    /// Serializes `thread.configure` RPCs in arrival order.
+    #[must_use]
+    pub fn configure_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.configure_lock)
+    }
+
+    /// Spawns an async RPC against the currently connected [`viz_client`]
+    /// session, automatically dropping stale replies if the session reconnects
+    /// or switches environments before completion.
+    ///
+    /// Returns `false` synchronously when offline or detached.
+    pub fn spawn_rpc<T, Fut, F>(&self, rpc: impl FnOnce(LiveConnection) -> Fut, on_done: F) -> bool
+    where
+        T: Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        F: FnOnce(&mut Self, &mut Tx, T) + Send + 'static,
+    {
+        let Some(handle) = self.session() else {
+            return false;
         };
-        let prefs = effects::prefs::load(&path);
-        self.prefs_saver = Some(effects::prefs::PrefsSaver::spawn(path));
-        self.dispatch_local(Msg::Shell(ShellMsg::ApplyPrefs(prefs)));
+        let Some(live) = handle.live() else {
+            return false;
+        };
+        let Some(rt) = handle.runtime() else {
+            return false;
+        };
+        let Some(ui) = self.ui() else {
+            return false;
+        };
+        let session_id = live.session;
+        let fut = rpc(live);
+        rt.spawn(async move {
+            let result = fut.await;
+            ui.update(move |desktop, tx| {
+                if desktop.model.connection.live.id == session_id {
+                    on_done(desktop, tx, result);
+                    desktop.finish_mutation(Some(tx), false);
+                }
+            });
+        });
+        true
     }
 
-    /// Dispatches a message through the pure reducer and executes every
-    /// returned [`crate::effects::Effect`] with access to Rune's [`Tx`].
-    pub fn dispatch(&mut self, msg: Msg, tx: &mut Tx) {
-        self.model.palette.pages.clock = tx.clock();
-        self.dispatch_inner(msg, Some(tx));
-    }
-
-    /// Dispatches a synchronous UI message from handlers that do not receive
-    /// [`Tx`].
-    pub fn dispatch_local(&mut self, msg: Msg) {
-        self.dispatch_inner(msg, None);
-    }
-
-    pub(crate) fn dispatch_inner(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
-        let before_selected = self.model.selection.selected();
-        let before_has_draft = self.model.selection.new_thread().is_some();
-        let before_filter = self.model.sidebar.project_filter.clone();
-        let skip_sidebar = is_hot_non_sidebar_msg(&msg, before_has_draft);
-        let effects = self.reduce(msg);
-        self.apply_effects(effects, tx.as_deref_mut());
-        if !self.model.panels.details_open || self.model.selection.selected() != before_selected {
-            self.widgets.subagent_hover = None;
+    /// Spawns a fire-and-forget RPC and shows a warning toast on failure or
+    /// offline.
+    pub fn spawn_rpc_toast<T, Fut>(
+        &mut self,
+        title: &'static str,
+        tx: Option<&mut Tx>,
+        rpc: impl FnOnce(LiveConnection) -> Fut,
+    ) -> bool
+    where
+        T: Send + 'static,
+        Fut: Future<Output = viz_client::Result<T>> + Send + 'static,
+    {
+        let sent = self.spawn_rpc(rpc, move |desktop, tx, res| {
+            if let Err(err) = res
+                && !matches!(err, viz_client::Error::Closed)
+            {
+                desktop.show_toast(tx, title, Some(err.to_string()), crate::ui::Tone::Warning);
+            }
+        });
+        if !sent && let Some(tx) = tx {
+            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
         }
-        if self.model.selection.selected() != before_selected
-            && let Some(id) = self.model.selection.selected()
-        {
-            effects::platform::clear_thread_notification(id);
+        sent
+    }
+
+    /// Spawns blocking local work (OS dialogs, clipboard, file open) on the
+    /// session runtime's blocking pool and runs `on_done` on the UI thread.
+    pub fn spawn_blocking<T, F, Done>(&self, work: F, on_done: Done) -> bool
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        Done: FnOnce(&mut Self, &mut Tx, T) + Send + 'static,
+    {
+        let Some(rt) = self.session().and_then(SessionHandle::runtime) else {
+            return false;
+        };
+        let Some(ui) = self.ui() else {
+            return false;
+        };
+        rt.spawn_blocking(move || {
+            let result = work();
+            ui.update(move |desktop, tx| {
+                on_done(desktop, tx, result);
+                desktop.finish_mutation(Some(tx), false);
+            });
+        });
+        true
+    }
+
+    /// Reconciles derived view caches and window title after a direct state
+    /// mutation on [`Desktop`].
+    pub fn finish_mutation(&mut self, tx: Option<&mut Tx>, skip_sidebar: bool) {
+        self.reconcile_completion_scope();
+        self.reconcile_git();
+        self.reconcile_requests();
+        let selected = self.model.selection.selected();
+        let selection_changed = selected != self.last_selected;
+        if selection_changed {
+            self.last_selected = selected;
+            self.widgets.subagent_hover = None;
+            if let Some(id) = selected {
+                crate::platform::clear_thread_notification(id);
+            }
+        }
+        if !self.model.panels.details_open {
+            self.widgets.subagent_hover = None;
         }
         self.sync_open_thread_media();
         crate::requests::sync(self);
         self.decode_draft_attachments();
         crate::timeline::sync_rows(self);
-        if !skip_sidebar
-            || self.model.selection.selected() != before_selected
-            || self.model.selection.new_thread().is_some() != before_has_draft
-            || self.model.sidebar.project_filter != before_filter
-        {
+        if !skip_sidebar || selection_changed {
             self.sync_sidebar_outline();
         }
         if let Some(tx) = tx {
-            self.flush_pending_tx_effects(tx);
+            self.model.palette.pages.clock = tx.clock();
             let title = self.model.window_title();
             if self.last_window_title != Some(title) {
                 self.last_window_title = Some(title);
@@ -282,12 +374,64 @@ impl Desktop {
         }
     }
 
+    /// Loads persisted preferences from `$XDG_STATE_HOME/viz/desktop.json` and
+    /// enables asynchronous debounced saving there.
+    pub fn restore_prefs(&mut self) {
+        let Some(path) = crate::prefs::default_path() else {
+            return;
+        };
+        let prefs = crate::prefs::load(&path);
+        self.prefs_saver = Some(PrefsSaver::spawn(path));
+        self.model.apply_prefs(&prefs);
+        self.widgets
+            .sidebar_pane
+            .set_width(self.model.panels.sidebar.width);
+        self.widgets
+            .sidebar_pane
+            .set_open(self.model.panels.sidebar.open);
+        self.finish_mutation(None, false);
+    }
+
+    /// Updates persisted sidebar open/width state after the pane resizes or
+    /// toggles.
+    pub fn sidebar_pane_changed(&mut self, open: bool, width: f32, tx: &mut Tx) {
+        let changed = self.model.panels.sidebar.open != open
+            || (self.model.panels.sidebar.width - width).abs() >= 0.5;
+        if changed {
+            self.model.panels.sidebar.open = open;
+            if !open {
+                self.model.sidebar.dismiss_overlays();
+            }
+            self.model.panels.sidebar.width = width
+                .round()
+                .clamp(self.model.panels.sidebar.min, self.model.panels.sidebar.max);
+            self.save_prefs(self.model.to_prefs());
+            self.finish_mutation(Some(tx), false);
+        }
+    }
+
     /// Window focus hook called by Rune's window lifecycle.
     pub fn set_focus(&mut self, focused: bool, tx: &mut Tx) {
+        self.model.disclosure.focused = focused;
         if focused && let Some(id) = self.model.selection.selected() {
-            effects::platform::clear_thread_notification(id);
+            crate::platform::clear_thread_notification(id);
+            if self.model.connected()
+                && self
+                    .model
+                    .summary(id)
+                    .is_some_and(|thread| thread.lifecycle.unread)
+            {
+                self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
+                    live.client
+                        .request(&viz_client::protocol::TriageThread {
+                            thread: id,
+                            action: viz_client::protocol::TriageAction::MarkRead,
+                        })
+                        .await
+                });
+            }
         }
-        self.dispatch(Msg::Shell(ShellMsg::WindowFocus(focused)), tx);
+        self.finish_mutation(Some(tx), true);
     }
 
     /// Pure cursor snapshot of the main composer [`TextEdit`].
@@ -429,10 +573,6 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn send_command(&self, command: ServerEffect) -> Option<ServerEffect> {
-        self.commands.send(command).err().map(|error| error.0)
-    }
-
     /// Returns the decoded thumbnail image handle for an image attachment, if
     /// available.
     #[must_use]
@@ -457,6 +597,111 @@ impl Desktop {
             DraftOutline::parse(&mut self.widgets.draft, self.widgets.last_dark.get());
     }
 
+    /// Saves the open draft to the server when its text, pills, or target
+    /// changed since the server last saw it, or deletes it once blank.
+    pub(crate) fn sync_open_draft(&mut self) {
+        if self.model.composer.editing_queued.is_some() || self.model.launch_sending() {
+            return;
+        }
+        let Some((id, target)) = self.model.open_draft_target() else {
+            return;
+        };
+        let previous = self.model.composer.draft_target.as_ref();
+        if !self.model.composer.draft_dirty
+            && previous.is_none_or(|(_, previous)| *previous == target)
+        {
+            return;
+        }
+        self.model.composer.draft_dirty = false;
+        let snapshot = crate::model::DraftData {
+            text: self.widgets.draft.text.clone(),
+            pills: self.widgets.draft_outline.pills.clone(),
+            ..crate::model::DraftData::default()
+        };
+        let prompt = crate::model::drafts::wire_prompt(&snapshot);
+        if crate::model::drafts::is_blank(&prompt) {
+            if self.model.composer.draft_target.take().is_some() {
+                self.write_draft(id, None);
+            }
+        } else {
+            self.model.composer.draft_target = Some((id, target.clone()));
+            self.write_draft(
+                id,
+                Some(viz_client::protocol::Draft {
+                    id,
+                    target,
+                    prompt,
+                    updated_at: crate::model::time::now_ms(),
+                }),
+            );
+        }
+    }
+
+    /// Queues a debounced draft save or delete on the server.
+    pub(crate) fn write_draft(
+        &mut self,
+        id: viz_client::protocol::DraftId,
+        draft: Option<viz_client::protocol::Draft>,
+    ) {
+        let ticket = self.model.ticket();
+        self.model.cache_mut().draft_writes.insert(
+            id,
+            crate::model::drafts::DraftWrite {
+                ticket,
+                draft: draft.clone(),
+                ack: None,
+            },
+        );
+        if self.model.connected() {
+            self.spawn_write_draft(id, ticket, draft);
+        }
+    }
+
+    pub(crate) fn spawn_write_draft(
+        &self,
+        id: viz_client::protocol::DraftId,
+        ticket: crate::model::Ticket,
+        draft: Option<viz_client::protocol::Draft>,
+    ) {
+        self.spawn_rpc(
+            move |live| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                if let Some(draft) = draft {
+                    live.client
+                        .request_revisioned(&viz_client::protocol::SaveDraft { draft })
+                        .await
+                } else {
+                    live.client
+                        .request_revisioned(&viz_client::protocol::DeleteDraft { draft: id })
+                        .await
+                }
+            },
+            move |desktop, tx, res| match res {
+                Ok(reply) => {
+                    if let Some(write) = desktop.model.cache_mut().draft_writes.get_mut(&id)
+                        && write.ticket == ticket
+                    {
+                        write.ack = Some(reply.rev);
+                        write.draft = None;
+                    }
+                }
+                Err(viz_client::Error::Closed) => {}
+                Err(error) => {
+                    let writes = &mut desktop.model.cache_mut().draft_writes;
+                    if writes.get(&id).is_some_and(|write| write.ticket == ticket) {
+                        writes.remove(&id);
+                        desktop.show_toast(
+                            tx,
+                            "Couldn’t save draft change",
+                            Some(error.to_string()),
+                            crate::ui::Tone::Danger,
+                        );
+                    }
+                }
+            },
+        );
+    }
+
     /// Re-derives the sorted sidebar triage shelves from the current model and
     /// active composer draft.
     pub(crate) fn sync_sidebar_outline(&mut self) {
@@ -472,48 +717,8 @@ impl Desktop {
             return false;
         }
         self.update_draft_outline();
-        self.dispatch_local(Msg::Composer(crate::update::ComposerMsg::DraftChanged));
+        self.composer_draft_changed(None);
         true
-    }
-
-    /// Captures a plain draft snapshot for the reducer. Edit commands apply
-    /// changes to the widget after the transition.
-    pub(crate) fn reduce(&mut self, msg: Msg) -> Vec<effects::Effect> {
-        let snapshot = msg
-            .uses_draft()
-            .then(|| crate::model::composer_state::DraftSnapshot {
-                text: self.widgets.draft.text.clone(),
-                pills: self.widgets.draft_outline.pills.clone(),
-            });
-        update::update(&mut self.model, msg, snapshot)
-    }
-}
-
-/// Skips rebuilding [`ShellWidgets::sidebar_outline`] only for high-frequency
-/// events that cannot mutate sidebar state (live token deltas, pointer hover,
-/// timeline scroll, completion polling, and clock ticks). Every other
-/// transition derives the sidebar outline unconditionally, with a post-reduce
-/// guard in [`Desktop::dispatch_inner`] catching selection, draft, or filter
-/// changes even if a hot path ever mutates them.
-fn is_hot_non_sidebar_msg(msg: &Msg, has_draft: bool) -> bool {
-    use crate::update::{ComposerMsg, ServerMsg, SidebarMsg, TimelineMsg};
-    match msg {
-        Msg::Composer(ComposerMsg::DraftChanged) => !has_draft,
-        Msg::Timeline(TimelineMsg::SetFarFromBottom(_) | TimelineMsg::TickToolClock(_))
-        | Msg::Sidebar(SidebarMsg::HoverRow(_) | SidebarMsg::HoverCard(_))
-        | Msg::Composer(
-            ComposerMsg::SetDragOver(_)
-            | ComposerMsg::PollCompletion { .. }
-            | ComposerMsg::CompletionHover(_),
-        )
-        | Msg::Server(ServerMsg::ThreadLive { .. } | ServerMsg::ThreadView { reset: false, .. }) => {
-            true
-        }
-        Msg::Session { msg: inner, .. } => matches!(
-            inner.as_ref(),
-            ServerMsg::ThreadLive { .. } | ServerMsg::ThreadView { reset: false, .. }
-        ),
-        _ => false,
     }
 }
 

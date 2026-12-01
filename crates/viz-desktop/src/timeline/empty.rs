@@ -10,7 +10,6 @@ use crate::{
     motion,
     theme::{EMPTY_TOP, EMPTY_WIDTH, S8, Size, Theme},
     ui,
-    update::{Msg, SelectionMsg},
 };
 
 /// A thread whose transcript hasn't arrived: nothing, then a quiet radar
@@ -45,7 +44,7 @@ pub fn empty_state(s: &Desktop, t: &Theme) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(Size::Default.kit())
                 .on_press_tx(|s: &mut Desktop, tx| {
-                    s.dispatch(Msg::Selection(SelectionMsg::Reconnect), tx);
+                    s.reconnect(tx);
                 })
                 .build(&t.k)
                 .key("retry");

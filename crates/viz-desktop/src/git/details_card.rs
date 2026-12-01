@@ -8,14 +8,12 @@ use viz_client::protocol::{ThreadId, ThreadStatus, ThreadSummary};
 
 use crate::{
     app::Desktop,
-    effects::git::Request,
     model::{
         AgentStanding, TimelineItem, child_link, delegated_task, first_non_empty_line, local_child,
         spawned_subagent, subagent_title, thread_title,
     },
     theme::{S12, Theme},
     ui,
-    update::{GitMsg, Msg, TimelineMsg},
 };
 
 pub const ANCHOR: &str = "thread-details-trigger";
@@ -59,8 +57,8 @@ fn workspace(s: &Desktop, t: &Theme) -> Option<El> {
     Some(section(
         "Workspace",
         [workspace
-            .on_press_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(Msg::Timeline(TimelineMsg::CopyText(path.clone())), tx);
+            .on_press_tx(move |_: &mut Desktop, tx| {
+                tx.copy(path.clone());
             })
             .build(t)],
         t,
@@ -70,22 +68,7 @@ fn workspace(s: &Desktop, t: &Theme) -> Option<El> {
 fn changed_files(s: &Desktop, t: &Theme) -> Option<El> {
     let project = s.model.project()?;
     if !project.git {
-        let path = project.path.clone();
-        return Some(section(
-            "Workspace setup",
-            [ui::list_row("initialize-git", "Initialize Git")
-                .leading_icon(&ui::GIT_BRANCH_PLUS)
-                .disabled(
-                    !s.model.connected()
-                        || s.model.busy()
-                        || s.model.git.mutation_request.is_some(),
-                )
-                .on_press_tx(move |s: &mut Desktop, tx| {
-                    super::dispatch(s, GitMsg::Request(Request::Init(path.clone())), tx);
-                })
-                .build(t)],
-            t,
-        ));
+        return None;
     }
     let changes = &s.model.git.status.as_ref()?.changes;
     let rows = changes
@@ -276,13 +259,7 @@ impl SubagentRow<'_> {
         if let Some((thread, environment)) = self.target {
             row = row.on_press_tx(move |s: &mut Desktop, tx| {
                 s.widgets.subagent_hover = None;
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::OpenThreadLink {
-                        thread,
-                        environment: environment.clone(),
-                    }),
-                    tx,
-                );
+                s.timeline_open_thread_link(thread, environment.clone(), tx);
             });
         }
         let hovered = s.widgets.subagent_hover.as_deref() == Some(self.key.as_str());

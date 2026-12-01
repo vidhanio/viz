@@ -3,14 +3,13 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use viz_protocol::{
-    AnswerRequest, BranchList, BrowseFolders, CancelClone, ConfigureThread, CreateFolder,
-    CreateProject, DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot,
-    ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession, InitRepository,
-    LaunchThread, ListBranches, ListEntries, ListHarnessSessions, ListHarnesses, ListProjects,
-    ListThreads, ListWorktrees, MoveThread, ProjectList, ProjectResult, PromoteThread, ReadClone,
-    ReadFile, ReadProject, ReadThreadState, RemoveProject, RemoveQueuedInput, RemoveWorktree,
-    ResumeThread, RetitleThread, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput,
-    SetProjectAccess, SetThreadAccess, StartClone, SteerQueuedInput, StopThread, ThreadList,
+    AnswerRequest, BranchList, BrowseFolders, ConfigureThread, CreateProject, DeleteDraft,
+    DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, ForkThread, HarnessList,
+    HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
+    ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
+    ProjectList, ProjectResult, PromoteThread, ReadFile, ReadProject, ReadThreadState,
+    RemoveProject, RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft,
+    SearchFiles, SearchHits, SearchThreads, SendInput, SteerQueuedInput, StopThread, ThreadList,
     ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
 };
 
@@ -94,11 +93,6 @@ handlers! {
             Ok(Empty {})
         }
         BrowseFolders, |workspace, args| { workspace.browse_folders(args).await }
-        CreateFolder, |workspace, args| { workspace.create_folder(args).await }
-        InitRepository, |workspace, args| { workspace.init_repository(args).await }
-        StartClone, |workspace, args| { workspace.start_clone(args).await }
-        ReadClone, sync |workspace, ReadClone { id }| { workspace.clone_status(id) }
-        CancelClone, sync |workspace, CancelClone { id }| { workspace.cancel_clone(id) }
         PromoteThread, |workspace, args| { workspace.promote_thread(args).await }
         RemoveProject, |workspace, RemoveProject { project }| {
             workspace.remove_project(&project).await?;
@@ -193,14 +187,6 @@ handlers! {
         }
         AnswerRequest, |workspace, input| {
             workspace.answer(input, viz_protocol::AnsweredBy::User).await
-        }
-        SetThreadAccess, |workspace, SetThreadAccess { thread, access }| {
-            workspace.set_thread_access(thread, access).await?;
-            Ok(Empty {})
-        }
-        SetProjectAccess, |workspace, input| {
-            workspace.set_project_access(input).await?;
-            Ok(Empty {})
         }
         ListHarnesses, |workspace, _| {
             Ok(HarnessList { harnesses: workspace.list_harnesses().await? })

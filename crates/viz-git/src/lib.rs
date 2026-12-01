@@ -4,7 +4,6 @@
 
 mod branches;
 mod changes;
-mod clone;
 mod command;
 mod files;
 mod repository;
@@ -15,7 +14,6 @@ use std::ffi::OsString;
 
 pub use branches::{Branch, Branches, Worktree, WorktreeRemoval};
 pub use changes::{ChangedFile, Changes, FileKind, LineStats};
-pub use clone::{ClonePhase, CloneProgress, clone_repository};
 pub use command::CommandFailure;
 pub use files::{FileMatch, PathKind, find_files};
 pub use repository::{Identity, Repository, fast_head_branch};

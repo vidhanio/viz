@@ -8,6 +8,61 @@ viz runs persistent ACP threads on one or more configured environments. Threads 
 
 Status: early.
 
+## Features
+
+### Harnesses
+
+- Runs any [ACP](https://agentclientprotocol.com) agent as a harness (Claude Code, Codex, Oh My Pi, or your own command). Harnesses are trusted processes that run under the server's account and own their model credentials; viz adds no sandbox of its own.
+- Several harnesses can be configured at once, with a server default, per-project defaults, and a per-thread choice. Model and thinking level come from what the harness reports, and its other options are editable per thread.
+- Import a harness's saved sessions as viz threads. They read, fork, and hand off like threads viz ran from the start, and resume the same session.
+- Switching harness on a running thread continues the conversation as a fork.
+
+### Threads
+
+- Persistent threads that keep running on the server when every client disconnects. Each has canonical history, a queue of inputs, and run records.
+- While a turn runs you can queue the next message or interrupt the turn to send it now.
+- Fork a thread at its head, through an entry's run, or before a prompt. Forks can get their own worktree.
+- Rich transcripts: streamed markdown, tool calls with structured payloads (file operations, searches, terminals with exit status), diffs, plans, and links between threads and tasks.
+- Questions from the harness arrive as requests you answer from any client. Repeated and stale answers are handled.
+- Full-text search across every thread's transcript.
+- Attachments (including images with thumbnails) and saved drafts that persist on the server.
+- Projectless threads get a private scratch folder, which can later be promoted into a project.
+- Titles come from the harness or the latest prompt, and can be regenerated or set by hand.
+
+### Triage
+
+- Each thread has a standing: open or settled. Settled threads reopen on new input or agent activity.
+- Threads can be archived or marked read or unread. Every change returns the prior state so it can be restored.
+- Unread and attention state (working, blocked on a question, done, error) is shared across clients.
+
+### Projects, checkouts, and Git
+
+- Register existing directories as projects. Projects have icons, ordering, extra directories, and archiving.
+- Per-project defaults for harness, model, options, base branch, branch prefix, and whether new threads run in the local checkout or in a fresh worktree.
+- Create, reuse, move between, and remove Git worktrees; an idle thread can move between the project checkout and a worktree while its conversation continues.
+- Live Git status and changed files with line counts, branch listing, and file search for `@` references. Any regular file can be previewed.
+
+### Delegation and peers
+
+- A thread can delegate a self-contained task to a child thread, optionally in a new worktree, and the result arrives as a new input. Tasks can be listed, waited on, cancelled, deleted, and cleared, and answers to a child's questions can be given from the parent.
+- Environments link to peers over SSH. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
+- viz serves its own tools to harnesses over MCP (the hidden `viz mcp-bridge` command): listing and reading threads, launching, forking, sending, waiting, stopping, triaging and moving threads, managing projects and worktrees, delegating tasks, and listing environments and harnesses. Threads can drive each other.
+
+### Clients
+
+- **Desktop** (Rune): sidebar of threads grouped into shelves with filters, hover cards, and context menus; a timeline with work log, diff cards, plan cards, and file previews; a composer with completions, attachments, queued inputs, and branch and model pickers; a command palette with thread, project, and message search; project settings; details docked beside the conversation; light and dark base16 themes (including custom ones); and reduced-motion support. Headless scene rendering allows visual verification.
+- **Terminal**: see below.
+- **One-shot CLI**: `viz send` pipes a prompt and stdin to a thread and prints the answer, `viz status` and `viz config` show connection details.
+- Clients keep a disposable replica rebuilt from the server, and reconnect with backoff and replay after a dropped connection or server restart.
+
+### Server and operations
+
+- One SQLite database per environment, with numbered migrations that upgrade existing databases.
+- Local clients use a private `0600` Unix socket, and remote clients tunnel over SSH. The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
+- A generated JSON Schema for the wire protocol lives in [`protocol/schema.json`](protocol/schema.json).
+- A Nix flake with a Home Manager module, plus a headless package without the desktop app.
+- Secrets in the config can be inline, read from a file, or read from the environment.
+
 ## Run
 
 ```sh
@@ -43,9 +98,9 @@ viz send "summarize"        # send, print the answer, exit
 git diff | viz send -c "review this"
 ```
 
-Type `/` for commands, `@` to reference files, and `$` to reference the harness's skills. Commands cover threads (`/new`, `/resume`, `/search`, `/fork`, `/continue`, `/settle`, `/archive`, `/delete`), subagents (`/agents`, `/parent`, `/cancel`), where and how a thread runs (`/harness`, `/model`, `/thinking`, `/access`, `/settings`, `/worktree`), and the session (`/name`, `/session`, `/diff`, `/copy`, `/hotkeys`, `/quit`); the harness's own commands follow. A running thread keeps its harness, so `/harness` continues it as a fork; `/worktree` moves an idle thread, and `viz tui -w` starts new threads in a new worktree. While a turn runs, Enter queues the next message and Alt+Enter interrupts the turn to send it now. Ctrl+G edits the prompt in `$VISUAL` or `$EDITOR`, and prompt history persists in `$XDG_STATE_HOME/viz/tui-history.jsonl`. The footer shows the checkout's branch and uncommitted line counts. Output goes to the terminal's own scrollback, with trimmed entries fetched over the content channel when small enough so tool output shows its real ending.
+Type `/` for commands, `@` to reference files, and `$` to reference the harness's skills. Commands cover threads (`/new`, `/resume`, `/search`, `/fork`, `/continue`, `/settle`, `/archive`, `/delete`), subagents (`/agents`, `/parent`, `/cancel`), where and how a thread runs (`/harness`, `/model`, `/thinking`, `/settings`, `/worktree`), and the session (`/name`, `/session`, `/diff`, `/copy`, `/hotkeys`, `/quit`); the harness's own commands follow. A running thread keeps its harness, so `/harness` continues it as a fork; `/worktree` moves an idle thread, and `viz tui -w` starts new threads in a new worktree. While a turn runs, Enter queues the next message and Alt+Enter interrupts the turn to send it now. Ctrl+G edits the prompt in `$VISUAL` or `$EDITOR`, and prompt history persists in `$XDG_STATE_HOME/viz/tui-history.jsonl`. The footer shows the checkout's branch and uncommitted line counts. Output goes to the terminal's own scrollback, with trimmed entries fetched over the content channel when small enough so tool output shows its real ending.
 
-The TUI reports its state — and active subagents as child records — with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (working, blocked on a permission or question, done, error) and OSC 9;4 progress. It also sets the title (OSC 2) and working directory (OSC 7, local servers only), marks prompts for jumping (OSC 133), copies with OSC 52, and sends OSC 9 notifications while unfocused. It uses the kitty keyboard protocol, bracketed paste, focus reports, and synchronized output where the terminal supports them.
+The TUI reports its state — and active subagents as child records — with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (working, blocked on a question, done, error) and OSC 9;4 progress. It also sets the title (OSC 2) and working directory (OSC 7, local servers only), marks prompts for jumping (OSC 133), copies with OSC 52, and sends OSC 9 notifications while unfocused. It uses the kitty keyboard protocol, bracketed paste, focus reports, and synchronized output where the terminal supports them.
 
 ## Client diagnostics
 

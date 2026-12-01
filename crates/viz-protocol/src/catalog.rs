@@ -100,8 +100,6 @@ pub struct Harness {
     /// models with their groups and each model's thinking levels, then other
     /// options such as speed.
     pub options: Vec<ConfigOption>,
-    /// The access modes a new thread can start in.
-    pub access: Vec<crate::AccessMode>,
     /// The commands and skills its latest session offered.
     pub commands: Vec<crate::SlashCommand>,
 }

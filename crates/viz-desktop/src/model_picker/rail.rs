@@ -6,14 +6,13 @@
 
 use rune::{Color, El, Icon, col, el, icon, row};
 
-use super::{FIELD, send};
+use super::FIELD;
 use crate::{
     app::Desktop,
     model::{Catalog, PickerColumn, PickerList, RailTab, status_note, status_usable},
     motion,
     theme::{HAIRLINE, MODEL_PICKER_RAIL_WIDTH, RADIUS_CONTROL, RADIUS_PILL, S2, S4, S20, Theme},
     ui,
-    update::ModelPickerMsg,
 };
 
 /// Rail button side.
@@ -156,7 +155,7 @@ fn button(
         item = item
             .hover(t.hover_wash)
             .hover_group()
-            .on_press_tx(send(ModelPickerMsg::Tab(tab)))
+            .on_press_tx(move |s: &mut Desktop, tx| s.model_picker_tab(tab.clone(), tx))
             .child(
                 icon(glyph, size)
                     .color(ink)

@@ -10,7 +10,6 @@ use crate::{
     motion,
     theme::{HAIRLINE, RADIUS_SURFACE, S2, S4, S8, S12, Size, Theme},
     ui,
-    update::{ComposerMsg, Msg},
 };
 
 /// Maximum bubble width fraction matching user message bubbles (`80%`).
@@ -66,7 +65,7 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .control_size(crate::theme::Size::Micro.kit())
                     .on_press_tx(|s: &mut Desktop, tx| {
-                        s.dispatch(Msg::Composer(ComposerMsg::ToggleQueuedExpanded), tx);
+                        s.composer_toggle_queued_expanded(tx);
                     })
                     .build(&t.k),
             ),
@@ -168,7 +167,7 @@ fn queued_actions(
         .icon(&ui::ARROW_UP)
         .disabled(!connected)
         .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::SteerQueued(run)), tx);
+            s.composer_steer_queued(run, tx);
         })
         .build(&t.k)
         .key("send-now");
@@ -180,9 +179,9 @@ fn queued_actions(
         .state(ui::toggle_state(editing, !connected))
         .on_press_tx(move |s: &mut Desktop, tx| {
             if editing {
-                s.dispatch(Msg::Composer(ComposerMsg::CancelEditQueued), tx);
+                s.composer_cancel_edit_queued(tx);
             } else {
-                s.dispatch(Msg::Composer(ComposerMsg::EditQueued(run)), tx);
+                s.composer_edit_queued(run, tx);
             }
         })
         .build(&t.k)
@@ -195,7 +194,7 @@ fn queued_actions(
         .control_size(Size::Micro.kit())
         .disabled(!connected)
         .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::RemoveQueued(run)), tx);
+            s.composer_remove_queued(run, tx);
         })
         .build(&t.k)
         .key("remove");

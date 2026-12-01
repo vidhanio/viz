@@ -58,7 +58,6 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
         let b_recent = recent_by_project.get(b.path.as_str()).copied().unwrap_or(0);
         b_score
             .cmp(a_score)
-            .then_with(|| b.settings.pinned.cmp(&a.settings.pinned))
             .then_with(|| Reverse(a_recent).cmp(&Reverse(b_recent)))
             .then_with(|| cmp_ignore_case(&a.name, &b.name))
             .then_with(|| a.path.cmp(&b.path))

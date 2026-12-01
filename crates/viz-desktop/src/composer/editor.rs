@@ -15,7 +15,6 @@ use crate::{
     motion,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SURFACE, S4, S8, S10, S14, S16, S40, S44, Theme},
     ui,
-    update::{ComposerMsg, Msg},
 };
 
 /// Maximum visible lines before vertical scrolling inside the composer input.
@@ -25,7 +24,7 @@ const DRAFT_SCROLL_KEY: &str = "composer-draft-scroll";
 
 /// Builds the flat composer card with inline chips, attachments strip,
 /// drag-over highlight, footer controls, and circular primary CTA.
-pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
+pub fn card(s: &Desktop, is_home: bool, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
     let placeholder = if !m.connected() {
         "Offline"
@@ -49,9 +48,6 @@ pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
     let attach = (m.connected()
         && (is_home || m.selection.new_thread().is_some() || m.thread_state().is_some()))
     .then(|| attachment_io::button(s, t));
-    let access_chip = (!is_home)
-        .then(|| crate::model_picker::access::thread_trigger(s, t, layer))
-        .flatten();
 
     let footer = row()
         .key("composer-toolbar")
@@ -71,8 +67,7 @@ pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
                 .center_y()
                 .min_w(0.0)
                 .shrink()
-                .child(toolbar::toolbar(s, t, layer).shrink().min_w(0.0))
-                .children(access_chip)
+                .child(toolbar::toolbar(s, window, t, layer).shrink().min_w(0.0))
                 .child(primary_actions(s, t)),
         );
 
@@ -102,7 +97,7 @@ pub fn card(s: &Desktop, is_home: bool, t: &Theme, layer: &mut Vec<El>) -> El {
     if m.can_attach_here() {
         card.on_drop_files(attachment_io::drop_files)
             .on_drop_hover(|s: &mut Desktop, over, tx| {
-                s.dispatch(Msg::Composer(ComposerMsg::SetDragOver(over)), tx);
+                s.composer_set_drag_over(over, tx);
             })
     } else {
         card
@@ -128,15 +123,9 @@ fn draft_scroll(field: El, t: &Theme) -> El {
 
 fn draft_changed(s: &mut Desktop, tx: &mut Tx) {
     s.update_draft_outline();
-    s.dispatch(Msg::Composer(ComposerMsg::DraftChanged), tx);
+    s.composer_draft_changed(Some(tx));
     let cursor = s.draft_cursor();
-    s.dispatch(
-        Msg::Composer(ComposerMsg::PollCompletion {
-            clock: tx.clock(),
-            cursor,
-        }),
-        tx,
-    );
+    s.composer_poll_completion(tx.clock(), &cursor, tx);
 }
 
 fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
@@ -164,24 +153,18 @@ fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
         .on_input_key(on_draft_key)
         .on_focus_change(draft_focus_changed)
         .on_submit(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::SendInput), tx);
+            s.composer_send_input(tx);
         })
 }
 
-/// Reports a draft focus change to the reducer as it happens, so completion
-/// opens or closes with focus without the frame poll comparing focus state.
+/// Reports a draft focus change immediately so completion opens or closes with
+/// focus without the frame poll comparing focus state.
 fn draft_focus_changed(s: &mut Desktop, focused: bool, tx: &mut Tx) {
     let cursor = crate::model::DraftCursor {
         focused,
         ..s.draft_cursor()
     };
-    s.dispatch(
-        Msg::Composer(ComposerMsg::PollCompletion {
-            clock: tx.clock(),
-            cursor,
-        }),
-        tx,
-    );
+    s.composer_poll_completion(tx.clock(), &cursor, tx);
 }
 
 fn length_warning(s: &Desktop, t: &Theme) -> Option<El> {
@@ -228,7 +211,7 @@ fn editing_queued_banner(s: &Desktop, t: &Theme) -> Option<El> {
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .control_size(crate::theme::Size::Micro.kit())
                     .on_press_tx(|s: &mut Desktop, tx| {
-                        s.dispatch(Msg::Composer(ComposerMsg::CancelEditQueued), tx);
+                        s.composer_cancel_edit_queued(tx);
                     })
                     .build(&t.k)
                     .key("cancel-edit-queued"),
@@ -251,19 +234,19 @@ fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape {
         if s.model.composer.editing_queued.is_some() {
-            s.dispatch(Msg::Composer(ComposerMsg::CancelEditQueued), tx);
+            s.composer_cancel_edit_queued(tx);
             return true;
         }
         if s.model.busy()
             && s.widgets.draft.text.is_empty()
             && s.model.composer.open_picker.is_none()
         {
-            s.dispatch(Msg::Composer(ComposerMsg::AbortAt(tx.clock())), tx);
+            s.composer_abort_at(tx.clock(), tx);
             return true;
         }
     }
     if ev.key == Key::Enter && (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.shift && s.model.busy() {
-        s.dispatch(Msg::Composer(ComposerMsg::QueueInput), tx);
+        s.composer_queue_input(tx);
         return true;
     }
     if !ev.mods.ctrl
@@ -279,11 +262,11 @@ fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && (s.widgets.draft.focus == 0 || s.widgets.draft.focus == s.widgets.draft.text.len());
         match ev.key {
             Key::Up if empty || browsing_single_line => {
-                s.dispatch(Msg::Composer(ComposerMsg::HistoryStep { up: true }), tx);
+                s.composer_history_step(true, tx);
                 return true;
             }
             Key::Down if browsing_single_line => {
-                s.dispatch(Msg::Composer(ComposerMsg::HistoryStep { up: false }), tx);
+                s.composer_history_step(false, tx);
                 return true;
             }
             _ => {}

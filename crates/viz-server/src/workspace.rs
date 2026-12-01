@@ -5,7 +5,6 @@ mod admission;
 mod attachments;
 mod blobs;
 mod checkouts;
-mod clones;
 pub(crate) mod decisions;
 mod drafts;
 mod files;
@@ -40,7 +39,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use tokio::{sync::Notify, time};
+use tokio::time;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
 
@@ -80,10 +79,7 @@ pub(crate) struct Workspace {
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
     updates: Arc<Updates>,
-    /// Asks [`Self::keep_time`] for a new look at the clock.
-    due: Notify,
     workers: Arc<Workers>,
-    clones: clones::Clones,
     reservations: Arc<git::Reservations>,
     requests: Arc<Requests>,
     /// PTYs owned by threads: the commands agents run, and later the user's
@@ -162,9 +158,7 @@ impl Workspace {
             default_harness: config.default_harness.clone(),
             harnesses: config.harnesses.clone(),
             updates: Arc::new(Updates::default()),
-            due: Notify::new(),
             workers: Arc::new(Workers::default()),
-            clones: clones::Clones::default(),
             reservations: Arc::new(git::Reservations::default()),
             requests: Arc::new(Requests::default()),
             checks: harnesses::Checks::default(),
@@ -196,12 +190,7 @@ impl Workspace {
             .await?;
         let mut projects: Vec<_> =
             futures_util::future::join_all(rows.into_iter().map(store::project_at)).await;
-        projects.sort_by_key(|project| {
-            (
-                !project.settings.pinned,
-                project.settings.order.unwrap_or(i64::MAX),
-            )
-        });
+        projects.sort_by_key(|project| project.settings.order.unwrap_or(i64::MAX));
         Ok(projects)
     }
 

@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 
 use viz_client::protocol::{
     Attention, Body, EntryData, EntryId, Exit, LiveTurn, ProjectId, Prompt, PromptRef, RunEnd,
-    SearchMatch, Segment, SettledBy, Shelf, Standing, Task, TaskId, TaskStatus, ThreadId,
-    ThreadStatus, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry, TurnTokens,
-    TurnUsage, UsageCost,
+    SearchMatch, Segment, Shelf, Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus,
+    ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry, TurnTokens, TurnUsage,
+    UsageCost,
 };
 
 use super::{
@@ -187,7 +187,7 @@ pub(super) fn working(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
-/// Settled thread with a child subagent awaiting approval so both
+/// Settled thread with a child subagent awaiting a question so both
 /// bottom-of-chat status line families (`ThreadNow` + `ThreadStatusLine`)
 /// render together.
 pub(super) fn status_line(s: &mut Desktop) {
@@ -196,10 +196,7 @@ pub(super) fn status_line(s: &mut Desktop) {
     s.model.disclosure.tool_clock = now;
     if let Some(thread) = s.model.cache_mut().summary_mut(THREAD) {
         thread.shelf = Shelf::Settled;
-        thread.lifecycle.standing = Standing::Settled {
-            at: BASE_TS,
-            by: SettledBy::User,
-        };
+        thread.lifecycle.standing = Standing::Settled { at: BASE_TS };
     }
     if let Some(mut child) = s.model.cache().summary(THREAD).cloned() {
         child.id = ThreadId::from_u128(99);
@@ -207,7 +204,7 @@ pub(super) fn status_line(s: &mut Desktop) {
         child.parent = Some(THREAD);
         child.shelf = Shelf::Working;
         child.lifecycle.standing = Standing::Open;
-        child.attention = Some(Attention::Approval);
+        child.attention = Some(Attention::Question);
         let mut threads: Vec<_> = s.model.cache().threads().cloned().collect();
         threads.push(child);
         s.model.cache_mut().set_threads(threads);
@@ -502,10 +499,17 @@ fn seed_expanded(m: &mut Model) {
             "Check where blocks are joined in `markdown.rs`. The literal `\\n\\n` hardcodes LF regardless of the source document's line ending.",
             true,
             BASE_TS,
-            BASE_TS + 900,
+            BASE_TS + 11_000,
         ),
         preview_tool_entry(read_tool),
         preview_tool_entry(search_tool),
+        timed_text(
+            "1:2",
+            "I found where `blocks.join(\"\\n\\n\")` hardcodes LF in `src/export/markdown.rs`. I'll parameterize the line ending and run `cargo check`.",
+            false,
+            BASE_TS + 11_800,
+            BASE_TS + 12_400,
+        ),
         preview_tool_entry(edit_tool),
         preview_tool_entry(cmd_tool),
         preview_tool_entry(mcp_tool),
@@ -513,8 +517,8 @@ fn seed_expanded(m: &mut Model) {
             "1:5",
             "Found the trailing-newline mismatch in `export::crlf_trailing_newline`; applying the final separator fix next.",
             false,
-            BASE_TS + 9_400,
-            BASE_TS + 10_100,
+            BASE_TS + 19_400,
+            BASE_TS + 20_100,
         ),
         run_end(
             Some(viz_client::protocol::StopReason::EndTurn),
@@ -526,6 +530,8 @@ fn seed_expanded(m: &mut Model) {
     m.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
     for key in [
         "turn-e1-0-fold",
+        "turn-e1-0-wg-0",
+        "turn-e1-0-wg-1",
         "1:0",
         "acp-1-search-1",
         "acp-1-edit-1",

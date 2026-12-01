@@ -1,7 +1,6 @@
-//! View for the keyboard command palette; all filtering, debouncing, and
-//! command execution live in [`crate::model::palette`] and
-//! [`crate::update::PaletteMsg`].
+//! View and direct actions for the keyboard command palette.
 
+mod actions;
 mod page;
 
 use rune::{El, Icon, KeyEvent, ScrollSpec, Span, Tx, col, icon, rich, row, text};
@@ -11,8 +10,7 @@ use crate::{
     app::Desktop,
     model::{PaletteChoice, PaletteCommand, PaletteRow, PaletteSearch, palette_rows, thread_title},
     theme::{ICON, PALETTE_WIDTH, S8, S16, S32, Size, Theme},
-    ui,
-    update::{Msg, NavKey, PaletteMsg},
+    ui::{self, NavKey},
 };
 
 const FIELD: &str = "palette-query";
@@ -31,8 +29,6 @@ const fn command_glyph(command: PaletteCommand) -> &'static Icon {
         PaletteCommand::NewThread => &ui::COMPOSE,
         PaletteCommand::Sidebar => &ui::SIDEBAR,
         PaletteCommand::Settle => &ui::CIRCLE_CHECK,
-        PaletteCommand::Snooze(_) => &ui::CLOCK,
-        PaletteCommand::Wake => &ui::ROTATE_CCW,
         PaletteCommand::Read => &ui::MAIL,
         PaletteCommand::Delete => &ui::TRASH,
         PaletteCommand::Stop => &ui::STOP,
@@ -47,13 +43,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx, choices: &[PaletteChoice]
     if choices.is_empty() {
         return true;
     }
-    s.dispatch(
-        Msg::Palette(PaletteMsg::Key {
-            key,
-            choices: choices.to_vec(),
-        }),
-        tx,
-    );
+    s.palette_key(key, choices, tx);
     true
 }
 
@@ -97,7 +87,7 @@ fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> E
         .highlighted(active)
         .focus_ring_for(FIELD)
         .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Palette(PaletteMsg::Choose(choice)), tx);
+            s.palette_choose(choice, tx);
         });
     if let PaletteRow::Message(hit) = result {
         item = item.subtitle_el(snippet(hit, t));
@@ -220,7 +210,7 @@ pub fn mount(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         "palette",
         "Command palette",
         PALETTE_WIDTH,
-        |s: &mut Desktop| s.dispatch_local(Msg::Palette(PaletteMsg::Close)),
+        |s: &mut Desktop| s.palette_close(None),
         [
             row().w_full().px(S8).child(field),
             ui::rule(t),
@@ -242,12 +232,6 @@ fn query_input(s: &Desktop, label: &str) -> TextInput {
         .on_edit(|s: &mut Desktop| &mut s.widgets.palette_query)
         .on_change(|s: &mut Desktop, tx| {
             let text = s.widgets.palette_query.text.clone();
-            s.dispatch(
-                Msg::Palette(PaletteMsg::QueryChanged {
-                    text,
-                    clock: tx.clock(),
-                }),
-                tx,
-            );
+            s.palette_query_changed(text, tx.clock(), tx);
         })
 }

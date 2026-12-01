@@ -1,16 +1,15 @@
 //! Expanded tool detail inspectors (command ANSI terminal output, file diffs,
 //! search matches, MCP structured I/O, and reasoning traces).
 
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, rich, row, text};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, rich, row, text};
 use rune_kit::{IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
 
 use super::{ansi::parse_ansi, diff_card::file_diffs_inspector, search_card::search_inspector};
 use crate::{
     app::Desktop,
     model::{ToolAction, ToolBadge, ToolRow, relative_path},
-    theme::{HAIRLINE, RADIUS_CONTROL, S2, S4, S6, S10, S12, S28, Size, Theme},
+    theme::{HAIRLINE, RADIUS_CONTROL, S2, S4, S6, S10, S12, S32, Size, Theme},
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Maximum command output viewport height (`max-h-80` = `320pt`).
@@ -21,7 +20,7 @@ const REASONING_MAX_H: f32 = 384.0;
 /// Returns whether `tool` has inspectable detail content.
 #[must_use]
 pub fn has_inspector(tool: &ToolRow) -> bool {
-    let action = ToolAction::of(tool);
+    let action = tool.action;
     !tool.output.trim().is_empty()
         || tool.record.diffs().next().is_some()
         || !tool.search_matches().is_empty()
@@ -33,7 +32,7 @@ pub fn has_inspector(tool: &ToolRow) -> bool {
 
 /// Renders the indented inspector panel for an expanded `tool` row.
 pub fn tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
-    let action = ToolAction::of(tool);
+    let action = tool.action;
     let content = if tool.record.diffs().next().is_some() {
         file_diffs_inspector(s, tool, t)
     } else if action == ToolAction::Command {
@@ -48,14 +47,15 @@ pub fn tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
     col()
         .key(format!("{}-inspector", tool.key))
         .w_full()
-        .pl(S28)
+        .pl(S32 + S12)
         .pt(S2)
         .pb(S6)
         .child(content)
         .children(full_output_status(s, tool, t))
 }
 
-/// Renders an expanded reasoning trace beside a `2pt` hairline rule.
+/// Renders an expanded reasoning trace indented under its `Thought for Xs ∨`
+/// header.
 pub fn thought_inspector(s: &Desktop, key: &str, body: &str, streaming: bool, t: &Theme) -> El {
     let scrolled = col()
         .key(format!("{key}-thought-scroll"))
@@ -66,18 +66,22 @@ pub fn thought_inspector(s: &Desktop, key: &str, body: &str, streaming: bool, t:
             stick_bottom: streaming,
         })
         .child(activity_markdown(
-            s, body, t.ui, t.muted, streaming, true, t,
+            s,
+            body,
+            t.ui,
+            t.text_secondary,
+            streaming,
+            true,
+            t,
         ))
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k));
     row()
         .key(format!("{key}-thought-detail"))
         .w_full()
-        .pl(S28)
+        .pl(S32 + S12)
         .pt(S2)
         .pb(S6)
-        .gap(S12)
         .items_stretch()
-        .child(el().w(S2).radius(HAIRLINE).fill(t.hairline).a11y_hidden())
         .child(scrolled.grow(1.0).shrink().min_w(0.0))
 }
 
@@ -233,13 +237,7 @@ fn cmd_header(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::CopyWithFeedback {
-                        key: copy_id.clone(),
-                        text: cmd_copy.clone(),
-                    }),
-                    tx,
-                );
+                s.timeline_copy_with_feedback(copy_id.clone(), cmd_copy.clone(), tx);
             })
             .build(&t.k)
             .key("copy-cmd"),
@@ -320,8 +318,8 @@ fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) ->
                 .help("Copy output")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::CopyText(copied.clone())), tx);
+                .on_press_tx(move |_: &mut Desktop, tx: &mut Tx| {
+                    tx.copy(copied.clone());
                 })
                 .build(&t.k)
                 .key("copy"),
@@ -413,14 +411,7 @@ fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
         .control_size(crate::theme::Size::Micro.kit())
         .disabled(!s.model.connected())
         .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::OpenEntryPreview {
-                    key: key.clone(),
-                    entry,
-                    title: title.clone(),
-                }),
-                tx,
-            );
+            s.timeline_open_entry_preview(key.clone(), entry, title.clone(), tx);
         })
         .build(&t.k)
         .key("view-full-output"),

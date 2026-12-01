@@ -186,12 +186,6 @@ ids! {
 #[serde(try_from = "String")]
 pub struct HostId(String);
 
-/// Server-assigned identifier for an asynchronous repository clone containing
-/// 1–256 non-control Unicode characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct CloneId(String);
-
 /// Canonical lowercase hexadecimal SHA-256 digest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -212,8 +206,6 @@ pub enum InvalidKey {
     IdempotencyKey,
     #[error("host id must contain 1 to 256 non-control characters")]
     HostId,
-    #[error("clone id must contain 1 to 256 non-control characters")]
-    CloneId,
 }
 
 fn valid_bounded_key(value: &str) -> bool {
@@ -243,12 +235,6 @@ impl HostId {
     }
 }
 
-impl CloneId {
-    fn is_valid(value: &str) -> bool {
-        valid_bounded_key(value)
-    }
-}
-
 impl From<Uuid> for IdempotencyKey {
     fn from(value: Uuid) -> Self {
         Self(value.to_string())
@@ -256,12 +242,6 @@ impl From<Uuid> for IdempotencyKey {
 }
 
 impl From<Uuid> for HostId {
-    fn from(value: Uuid) -> Self {
-        Self(value.to_string())
-    }
-}
-
-impl From<Uuid> for CloneId {
     fn from(value: Uuid) -> Self {
         Self(value.to_string())
     }
@@ -318,4 +298,3 @@ macro_rules! string_key {
 string_key!(BlobDigest, { "type": "string", "pattern": "^[0-9a-f]{64}$" });
 string_key!(IdempotencyKey, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });
 string_key!(HostId, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });
-string_key!(CloneId, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });

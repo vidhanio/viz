@@ -3,7 +3,7 @@
 //! expand/collapse-all, and file previews on click.
 
 use rune::{El, Tx, col, icon, row, text};
-use rune_kit::{FileNode, FileTree, TreeModel, file_icon};
+use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::{
     app::Desktop,
@@ -13,7 +13,6 @@ use crate::{
         S24, Theme,
     },
     ui::{self, Card},
-    update::{Msg, TimelineMsg},
 };
 
 /// Renders the turn-level `ChangedFilesTree` card below assistant prose when
@@ -110,13 +109,7 @@ fn changed_files_header(
             .variant(rune_kit::ButtonVariant::GhostMuted)
             .control_size(crate::theme::Size::Micro.kit())
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::ToggleChangedFolders {
-                        keys: folder_keys.clone(),
-                        expand: next_expand,
-                    }),
-                    tx,
-                );
+                s.timeline_toggle_changed_folders(folder_keys.clone(), next_expand, tx);
             })
             .build(&t.k)
             .key("toggle-all"),
@@ -165,7 +158,8 @@ fn render_branch(
         if node.dir {
             let fold_key = format!("{prefix}-dir-{}", node.path);
             let open = m.is_fold_open(&fold_key, true);
-            out.push(folder_row(node, fold_key, open, indent, t));
+            let absolute = depth == 0 && branch_is_absolute(tree, id);
+            out.push(folder_row(node, fold_key, open, absolute, indent, t));
             if open {
                 render_branch(s, tree, Some(id), depth + 1, prefix, out, t);
             }
@@ -175,15 +169,42 @@ fn render_branch(
     }
 }
 
+fn branch_is_absolute(tree: &TreeModel<FileNode<ChangedFile>>, id: &str) -> bool {
+    let mut found = false;
+    for child in tree.children(Some(id)) {
+        let Some(node) = tree.get(child) else {
+            continue;
+        };
+        if node.dir {
+            if !branch_is_absolute(tree, child) {
+                return false;
+            }
+            found = true;
+        } else if let Some(file) = &node.data {
+            if !file.path.starts_with('/') {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 fn folder_row(
     node: &FileNode<ChangedFile>,
     fold_key: String,
     open: bool,
+    absolute: bool,
     indent: f32,
     t: &Theme,
 ) -> El {
     let row_key = format!("{fold_key}-row");
     let anchor = row_key.clone();
+    let display_name = if absolute {
+        format!("/{}", node.name)
+    } else {
+        node.name.clone()
+    };
     let base = row()
         .key(row_key)
         .w_full()
@@ -195,7 +216,7 @@ fn folder_row(
         .center_y()
         .radius(RADIUS_SM);
     ui::disclosure(base, open, t)
-        .label(format!("Folder {}", node.name))
+        .label(format!("Folder {display_name}"))
         .on_press_tx(super::toggle_fold(fold_key, true, Some(anchor)))
         .child(ui::disclosure_chevron(open, ICON_SMALL, t))
         .child(
@@ -205,7 +226,7 @@ fn folder_row(
                 .a11y_hidden(),
         )
         .child(
-            text(&node.name)
+            text(display_name)
                 .font(t.mono_small)
                 .color(t.muted)
                 .group_color(t.text)
@@ -223,11 +244,11 @@ fn file_row(
     indent: f32,
     t: &Theme,
 ) -> El {
-    let open_path = node.path.clone();
+    let open_path = file.path.clone();
     row()
-        .key(format!("{prefix}-file-{}", node.path))
+        .key(format!("{prefix}-file-{}", file.path))
         .role("button")
-        .label(format!("Preview {}", node.path))
+        .label(format!("Preview {}", file.path))
         .w_full()
         .min_h(S24)
         .pl(indent + S12)
@@ -241,16 +262,10 @@ fn file_row(
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::OpenFilePreview {
-                    path: open_path.clone(),
-                    lines: None,
-                }),
-                tx,
-            );
+            s.timeline_open_file_preview(open_path.clone(), None, tx);
         })
         .child(
-            icon(file_icon(&node.name), ICON_MD)
+            icon(ui::file_icon(&node.name), ICON_MD)
                 .color(t.muted)
                 .group_color(t.text)
                 .a11y_hidden(),
@@ -263,7 +278,7 @@ fn file_row(
                 .shrink()
                 .min_w(0.0)
                 .truncate()
-                .help(&node.path),
+                .help(&file.path),
         )
         .child(ui::diff_stat(file.added, file.removed, t))
 }

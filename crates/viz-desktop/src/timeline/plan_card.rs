@@ -11,7 +11,6 @@ use crate::{
     motion,
     theme::{CARD_INSET, HAIRLINE, ICON_MD, RADIUS_CARD, S4, S6, S8, Size, Theme},
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Auto-collapse ceiling for long Markdown plans (`max-h-[26rem]` = `416pt`).
@@ -97,17 +96,11 @@ pub fn mount_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             .placement(Placement::BottomEnd)
             .min_width(164.0)
             .open(true)
-            .on_close(|s: &mut Desktop| s.dispatch_local(Msg::Timeline(TimelineMsg::ClosePlanMenu)))
+            .on_close(|s: &mut Desktop| s.timeline_close_plan_menu(None))
             .item(MenuItem::new("Copy plan").icon(&ui::COPY).on_select_tx(
                 move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::ClosePlanMenu), tx);
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::CopyWithFeedback {
-                            key: copy_id.clone(),
-                            text: copy_text.clone(),
-                        }),
-                        tx,
-                    );
+                    s.timeline_close_plan_menu(Some(tx));
+                    s.timeline_copy_with_feedback(copy_id.clone(), copy_text.clone(), tx);
                 },
             ))
             .build(&t.overlay, layer);
@@ -126,9 +119,7 @@ fn plan_menu_trigger(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
         .on_press(move |s: &mut Desktop| {
-            s.dispatch_local(Msg::Timeline(TimelineMsg::TogglePlanMenu(
-                toggle_key.clone(),
-            )));
+            s.timeline_toggle_plan_menu(toggle_key.clone());
         })
         .build(&t.k)
         .key(format!("{}-trigger", plan_menu_key(&plan.key)))
@@ -270,14 +261,7 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
                 &ui::CHEVRON_OPEN
             })
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::ToggleFold {
-                        key: toggle_key.clone(),
-                        default_open: false,
-                        anchor: Some(anchor_key.clone()),
-                    }),
-                    tx,
-                );
+                s.timeline_toggle_fold(&toggle_key, false, Some(anchor_key.clone()), Some(tx));
             })
             .build(&t.k)
             .key("toggle"),

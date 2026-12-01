@@ -2,34 +2,11 @@
 
 use serde_json::json;
 use viz_client::protocol::{
-    FormValue, HarnessRequestId, PermissionKind, PermissionOption, RequestBody, RequestState,
-    RunId, RunRequest,
+    FormValue, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest,
 };
 
 use super::{data::THREAD, fixtures};
 use crate::app::Desktop;
-
-pub fn approval(app: &mut Desktop) {
-    fixtures::seed_activity(&mut app.model);
-    add(
-        app,
-        RequestBody::Permission {
-            call: "run-1".into(),
-            title: "Check line counts".into(),
-            options: [
-                ("once", "Allow once", PermissionKind::AllowOnce),
-                ("always", "Allow always", PermissionKind::AllowAlways),
-                ("reject", "Reject once", PermissionKind::RejectOnce),
-            ]
-            .map(|(id, label, kind)| PermissionOption {
-                id: id.into(),
-                label: label.into(),
-                kind,
-            })
-            .into(),
-        },
-    );
-}
 
 pub fn question(app: &mut Desktop) {
     seed_question(app, false);

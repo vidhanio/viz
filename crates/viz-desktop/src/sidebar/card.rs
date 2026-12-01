@@ -7,13 +7,12 @@ use rune::{Color, El, Key, KeyEvent, Tx, col, icon, row, text, text_input};
 use rune_kit::{IconButtonVariant, Placement};
 use viz_client::protocol::{Attention, Shelf, ThreadStatus, ThreadSummary, TriageAction};
 
-use super::{actions, card_meta, hover_card, menu};
+use super::{INLINE_RENAME_INPUT, card_meta, hover_card, menu};
 use crate::{
     app::Desktop,
-    model::{SidebarOutline, format_wake_label, thread_title},
+    model::{SidebarOutline, thread_title},
     theme::{HAIRLINE, ICON_MD, RADIUS_SM, RADIUS_XS, S2, S4, S6, S10, Size, Theme},
     ui,
-    update::{INLINE_RENAME_INPUT, Msg, SelectionMsg, SidebarMsg},
 };
 
 /// Pointer rest delay before opening the right-anchored thread hover preview
@@ -21,20 +20,17 @@ use crate::{
 const HOVER_CARD_DELAY: Duration = Duration::from_millis(450);
 
 /// Renders one flat triage row.
-#[expect(
-    clippy::too_many_lines,
-    reason = "cohesive thread row combining identity, title, metadata, and hover actions"
-)]
 pub(super) fn thread_card(
     s: &Desktop,
     outline: &SidebarOutline,
     thread: &ThreadSummary,
     shelf: Shelf,
-    now: i64,
+    window_width: f32,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
     let m = &s.model;
+    let now = m.clock_ms();
     let id = thread.id;
     let selected = outline.open == Some(id);
     let key = format!("thread-{id}");
@@ -47,17 +43,13 @@ pub(super) fn thread_card(
         .inline_rename
         .as_ref()
         .is_some_and(|edit| edit.thread == id);
-    let show_actions = m.connected()
-        && !renaming
-        && (m.sidebar.hovered_thread == Some(id)
-            || m.sidebar.snooze_popover == Some(id)
-            || m.sidebar.hover_card == Some(id));
+    let allow_actions = m.connected() && !renaming;
 
     let menu_target = crate::model::ContextMenuTarget::SidebarThread(id);
-    menu::thread_context_menu(s, thread, menu_target, shelf, now, t, layer);
+    menu::thread_context_menu(s, thread, menu_target, shelf, now, window_width, t, layer);
 
     let title = title_row(s, thread, shelf, selected, renaming, t);
-    let status = row_status(s, thread, shelf, now, show_actions, t, layer);
+    let status = row_status(thread, shelf, now, allow_actions, t);
     let identity = row()
         .w_full()
         .gap(S6)
@@ -92,7 +84,7 @@ pub(super) fn thread_card(
         .child(identity)
         .child(row3);
 
-    if matches!(shelf, Shelf::Settled | Shelf::Snoozed) && !selected {
+    if shelf == Shelf::Settled && !selected {
         card = card.layer_opacity(0.82);
     }
     if thread.lifecycle.unread {
@@ -100,44 +92,29 @@ pub(super) fn thread_card(
     }
     if !renaming {
         card = card.on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Sidebar(SidebarMsg::HoverCard(None)), tx);
-            s.dispatch(Msg::Selection(SelectionMsg::Select(id)), tx);
+            s.sidebar_hover_card(None, Some(tx));
+            s.select_thread(id, Some(tx));
         });
     }
     if m.connected() && !renaming {
         card = card.on_secondary_press(move |s: &mut Desktop, at, _| {
-            s.dispatch_local(Msg::Sidebar(SidebarMsg::OpenRowMenuAt {
-                target: menu_target,
-                x: at.x,
-                y: at.y,
-            }));
+            s.sidebar_open_row_menu_at(menu_target, at.x, at.y);
         });
         card = card
             .hover_delays(HOVER_CARD_DELAY, Duration::ZERO)
             .on_hover_change(move |s: &mut Desktop, inside, tx| {
                 if inside {
-                    s.dispatch(Msg::Sidebar(SidebarMsg::HoverCard(Some(id))), tx);
+                    s.sidebar_hover_card(Some(id), Some(tx));
                 } else if s.model.sidebar.hover_card == Some(id) {
-                    s.dispatch(Msg::Sidebar(SidebarMsg::HoverCard(None)), tx);
+                    s.sidebar_hover_card(None, Some(tx));
                 }
             });
     }
     let hovered_preview = m.sidebar.hover_card == Some(id) && !m.sidebar.hover_blocked();
     if m.connected() && !renaming {
-        let trigger = col()
-            .key(format!("thread-wrap-{id}"))
-            .w_full()
-            .on_hover_change(move |s: &mut Desktop, inside, _| {
-                if inside {
-                    s.dispatch_local(Msg::Sidebar(SidebarMsg::HoverRow(Some(id))));
-                } else if s.model.sidebar.hovered_thread == Some(id) {
-                    s.dispatch_local(Msg::Sidebar(SidebarMsg::HoverRow(None)));
-                }
-            })
-            .child(card);
         hover_card::wrap_hover_card(
             format!("hover-card-{id}"),
-            trigger,
+            card,
             Placement::Right,
             hovered_preview,
             || hover_card::thread_preview(s, thread, now, t),
@@ -150,31 +127,50 @@ pub(super) fn thread_card(
 }
 
 fn row_status(
-    s: &Desktop,
     thread: &ThreadSummary,
     shelf: Shelf,
     now: i64,
-    show_actions: bool,
+    allow_actions: bool,
     t: &Theme,
-    layer: &mut Vec<El>,
 ) -> Option<El> {
-    if show_actions {
-        return Some(
+    let rest = resting_status(thread, shelf, now, t);
+    let actions = allow_actions
+        .then(|| hover_actions(thread, shelf, now, t))
+        .flatten();
+    match (rest, actions) {
+        (Some(rest), Some(actions)) => Some(
+            row()
+                .key("row1-slot")
+                .h(18.0)
+                .min_w(18.0)
+                .center_y()
+                .justify_end()
+                .child(rest.group_opacity(1.0, 0.0))
+                .child(
+                    row()
+                        .key("row1-actions")
+                        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                        .center_y()
+                        .group_opacity(0.0, 1.0)
+                        .child(actions),
+                ),
+        ),
+        (Some(rest), None) => Some(row().key("row1-rest").h(18.0).center_y().child(rest)),
+        (None, Some(actions)) => Some(
             row()
                 .key("row1-actions")
                 .h(18.0)
                 .center_y()
-                .child(hover_actions(s, thread, shelf, now, t, layer)),
-        );
+                .group_opacity(0.0, 1.0)
+                .child(actions),
+        ),
+        (None, None) => None,
     }
-    resting_status(thread, shelf, now, t)
-        .map(|rest| row().key("row1-rest").h(18.0).center_y().child(rest))
 }
 
 fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, t: &Theme) -> Option<El> {
     if shelf == Shelf::Working {
         let (mark, label, color) = match thread.attention {
-            Some(Attention::Approval) => (ui::dot(t.warning), "Approval".to_owned(), t.warning),
             Some(Attention::Question) => (ui::dot(t.info), "Question".to_owned(), t.info),
             _ if thread.waiting_on > 0 && thread.status != ThreadStatus::Working => (
                 icon(&ui::AGENT, 11.0).color(t.delegated).a11y_hidden(),
@@ -196,53 +192,12 @@ fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, t: &Theme) -> 
                 .child(text(label).font(t.mono_micro).color(color)),
         );
     }
-    if shelf == Shelf::Snoozed
-        && let Some(until) = thread.lifecycle.snoozed_until
-    {
-        return Some(
-            row()
-                .gap(S4)
-                .center_y()
-                .a11y_hidden()
-                .child(icon(&ui::CLOCK, 11.0).color(t.faint))
-                .child(
-                    text(format_wake_label(until, now))
-                        .font(t.mono_micro)
-                        .color(t.faint),
-                ),
-        );
-    }
     crate::model::time::relative_age(thread.updated_at, now)
         .map(|age| text(age).font(t.mono_micro).color(t.faint).a11y_hidden())
 }
 
-fn hover_actions(
-    s: &Desktop,
-    thread: &ThreadSummary,
-    shelf: Shelf,
-    now: i64,
-    t: &Theme,
-    layer: &mut Vec<El>,
-) -> El {
+fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, t: &Theme) -> Option<El> {
     let id = thread.id;
-    let awaiting = crate::model::sidebar::awaits_answer(thread);
-    let mut snooze_btn = || {
-        let trigger = rune_kit::IconButton::new(&ui::CLOCK)
-            .help(if awaiting {
-                "Answer the pending request before snoozing"
-            } else {
-                "Snooze"
-            })
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(Size::Micro.kit())
-            .disabled(awaiting)
-            .on_press_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(Msg::Sidebar(SidebarMsg::ToggleSnoozePopover(id)), tx);
-            })
-            .build(&t.k)
-            .key(format!("snooze-trigger-{id}"));
-        actions::snooze_popover(s, thread, trigger, t, layer)
-    };
     let action_btn =
         |glyph: &'static rune::Icon, label: &'static str, action: TriageAction, undo| {
             rune_kit::IconButton::new(glyph)
@@ -250,35 +205,25 @@ fn hover_actions(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .on_press_tx(move |s: &mut Desktop, tx| {
-                    s.dispatch(
-                        Msg::Sidebar(SidebarMsg::Triage {
-                            thread: id,
-                            action: action.clone(),
-                            undo_title: undo,
-                            now,
-                        }),
-                        tx,
-                    );
+                    s.sidebar_triage(id, action.clone(), undo, tx);
                 })
                 .build(&t.k)
                 .key(format!("quick-{label}-{id}"))
         };
     match shelf {
-        Shelf::Settled => action_btn(&ui::ROTATE_CCW, "Reopen", TriageAction::Reopen, None),
-        Shelf::Snoozed => action_btn(&ui::ROTATE_CCW, "Unsnooze", TriageAction::Wake, None),
-        Shelf::Working => snooze_btn(),
-        Shelf::Active | Shelf::Archived => {
-            row()
-                .gap(S2)
-                .center_y()
-                .child(snooze_btn())
-                .child(action_btn(
-                    &ui::CIRCLE_CHECK,
-                    "Settle",
-                    TriageAction::Settle,
-                    Some("Thread settled"),
-                ))
-        }
+        Shelf::Settled => Some(action_btn(
+            &ui::ROTATE_CCW,
+            "Reopen",
+            TriageAction::Reopen,
+            None,
+        )),
+        Shelf::Working => None,
+        Shelf::Active | Shelf::Archived => Some(action_btn(
+            &ui::CIRCLE_CHECK,
+            "Settle",
+            TriageAction::Settle,
+            Some("Thread settled"),
+        )),
     }
 }
 
@@ -302,21 +247,21 @@ fn title_row(
             .on_edit(|s: &mut Desktop| &mut s.widgets.inline_rename)
             .on_input_change(|s: &mut Desktop, tx: &mut Tx| {
                 let value = s.widgets.inline_rename.text.clone();
-                s.dispatch(Msg::Sidebar(SidebarMsg::InlineRenameChanged(value)), tx);
+                s.sidebar_inline_rename_changed(value, tx);
             })
             .on_submit(|s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(Msg::Sidebar(SidebarMsg::CommitInlineRename), tx);
+                s.sidebar_commit_inline_rename(tx);
             })
             .on_input_key(|s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx| {
                 if ev.key == Key::Escape {
-                    s.dispatch(Msg::Sidebar(SidebarMsg::CancelInlineRename), tx);
+                    s.sidebar_cancel_inline_rename(tx);
                     return true;
                 }
                 false
             })
             .on_focus_change(|s: &mut Desktop, focused, tx: &mut Tx| {
                 if !focused && s.model.sidebar.inline_rename.is_some() {
-                    s.dispatch(Msg::Sidebar(SidebarMsg::CommitInlineRename), tx);
+                    s.sidebar_commit_inline_rename(tx);
                 }
             });
         return row()
@@ -332,12 +277,11 @@ fn title_row(
     }
 
     let dot_color = match thread.attention {
-        Some(Attention::Approval) if shelf != Shelf::Working => Some(t.warning),
         Some(Attention::Question) if shelf != Shelf::Working => Some(t.info),
         Some(Attention::Failure) => Some(t.danger),
         Some(Attention::Unread) => Some(t.accent),
         None if thread.lifecycle.unread => Some(t.accent),
-        Some(Attention::Approval | Attention::Question) | None => None,
+        Some(Attention::Question) | None => None,
     };
     let title_ink = if selected || thread.lifecycle.unread {
         t.text_strong

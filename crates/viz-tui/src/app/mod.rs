@@ -15,13 +15,12 @@ use ratatui::text::Line;
 use viz_client::{
     core::Change,
     protocol::{
-        AccessMode, AnswerRequest, Body, CancelTask, ConfigureThread, DeleteThread, Entry,
-        EntryData, EntryId, FileRoot, FileSearchKind, FileSearchMatch, ForkThread, Forked,
-        FormValue, GitStatus, Harness, HarnessRequestId, LaunchThread, Launched, MoveThread, Moved,
-        OptionValue, Placement, Prompt, PromptRef, RequestBody, RequestState, RunRequest,
-        SearchHit, SendMode, SetThreadAccess, TaskId, ThreadChange, ThreadId, ThreadState,
-        ThreadStatus, ThreadSummary, TranscriptEntry, TriageThread, UpdateThread, UsageCost,
-        WorkspaceSnapshot, Worktree, WorktreeTarget, limits,
+        AnswerRequest, Body, CancelTask, ConfigureThread, DeleteThread, Entry, EntryData, EntryId,
+        FileRoot, FileSearchKind, FileSearchMatch, ForkThread, Forked, FormValue, GitStatus,
+        Harness, HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue,
+        Placement, Prompt, PromptRef, RequestBody, RequestState, RunRequest, SearchHit, SendMode,
+        TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TranscriptEntry,
+        TriageThread, UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget, limits,
     },
 };
 
@@ -73,7 +72,6 @@ pub struct Settings {
     pub harness: Option<String>,
     pub model: Option<String>,
     pub thinking: Option<String>,
-    pub access: Option<AccessMode>,
     pub title: Option<String>,
     /// The checkout to run in; `None` uses the workspace default.
     pub worktree: Option<WorktreeTarget>,
@@ -111,7 +109,6 @@ pub enum Job {
     Stop(ThreadId),
     Answer(AnswerRequest),
     Configure(ConfigureThread),
-    Access(SetThreadAccess),
     Retitle(UpdateThread),
     Fork(ForkThread),
     Dequeue {
@@ -184,7 +181,6 @@ pub enum Choice {
     },
     /// An option to choose a value for.
     Setting(String),
-    Access(AccessMode),
     Harness(String),
     Worktree(WorktreeTarget),
     Delete(ThreadId),
@@ -648,7 +644,8 @@ impl App {
     }
 
     fn write_entry(&mut self, entry: &Entry) {
-        let lines = render::entry(entry, self.options);
+        let cwd = self.state.as_ref().map(|state| state.cwd.as_str());
+        let lines = render::entry(entry, self.options, cwd);
         match &entry.data {
             EntryData::Prompt { .. } => {
                 self.pending_prompt = None;
@@ -742,14 +739,11 @@ impl App {
     fn program_status(&self) -> osc::Status {
         let title = self.title().map(str::to_owned);
         if let Some(request) = self.request() {
-            let (kind, message) = match &request.body {
-                RequestBody::Permission { title, .. } => (osc::Blocked::Permission, title.clone()),
-                RequestBody::Question { message, .. } => (osc::Blocked::Question, message.clone()),
-            };
+            let RequestBody::Question { message, .. } = &request.body;
             return osc::Status {
-                state: osc::State::Blocked(kind),
+                state: osc::State::Blocked(osc::Blocked::Question),
                 title,
-                message: Some(message),
+                message: Some(message.clone()),
             };
         }
         if self.working() || self.launching {
@@ -1200,7 +1194,6 @@ impl App {
                 model: self.settings.model.clone(),
                 thinking: self.settings.thinking.clone(),
             },
-            access: self.settings.access.clone(),
             options: self.settings.options.clone(),
         };
         let register = self

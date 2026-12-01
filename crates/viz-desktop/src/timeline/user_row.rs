@@ -20,7 +20,6 @@ use crate::{
         S2, S4, S8, S12, Size, Theme,
     },
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Maximum bubble width as a fraction of the reading lane (`~588pt`).
@@ -195,19 +194,21 @@ fn bubble(
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .control_size(Size::Micro.kit())
                     .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                        let msg = preview_entry.map_or_else(
-                            || TimelineMsg::ToggleFold {
-                                key: toggle_key.clone(),
-                                default_open: false,
-                                anchor: Some(anchor_key.clone()),
-                            },
-                            |entry| TimelineMsg::OpenEntryPreview {
-                                key: anchor_key.clone(),
+                        if let Some(entry) = preview_entry {
+                            s.timeline_open_entry_preview(
+                                anchor_key.clone(),
                                 entry,
-                                title: "Prompt".into(),
-                            },
-                        );
-                        s.dispatch(Msg::Timeline(msg), tx);
+                                "Prompt".into(),
+                                tx,
+                            );
+                        } else {
+                            s.timeline_toggle_fold(
+                                &toggle_key,
+                                false,
+                                Some(anchor_key.clone()),
+                                Some(tx),
+                            );
+                        }
                     })
                     .build(&t.k)
                     .key("toggle-full"),
@@ -276,7 +277,7 @@ fn user_markdown_body(
                     .clip_rounded(RADIUS_CONTROL)
                     .border(HAIRLINE, border)
                     .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                        s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(open_src.clone())), tx);
+                        s.timeline_open_url(&open_src, tx);
                     })
             });
     }
@@ -413,13 +414,7 @@ fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {
                 .control_size(Size::Small.kit())
                 .disabled(!connected)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::ForkBefore {
-                            entry,
-                            load_prompt: false,
-                        }),
-                        tx,
-                    );
+                    s.timeline_fork_before(entry, false, tx);
                 })
                 .build(&t.k)
                 .key("fork-before"),
@@ -431,13 +426,7 @@ fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {
                 .control_size(Size::Small.kit())
                 .disabled(!connected)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::ForkBefore {
-                            entry,
-                            load_prompt: true,
-                        }),
-                        tx,
-                    );
+                    s.timeline_fork_before(entry, true, tx);
                 })
                 .build(&t.k)
                 .key("edit-from-here"),
@@ -455,13 +444,7 @@ fn copy_action(user: &User, copied: bool, t: &Theme) -> Option<El> {
             "Copy message",
             copied,
             move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::CopyPrompt {
-                        key: key.clone(),
-                        entry,
-                    }),
-                    tx,
-                );
+                s.timeline_copy_prompt(key.clone(), entry, tx);
             },
             t,
         ));
@@ -476,13 +459,7 @@ fn copy_action(user: &User, copied: bool, t: &Theme) -> Option<El> {
         "Copy message",
         copied,
         move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::CopyWithFeedback {
-                    key: copy_id.clone(),
-                    text: text_copy.clone(),
-                }),
-                tx,
-            );
+            s.timeline_copy_with_feedback(copy_id.clone(), text_copy.clone(), tx);
         },
         t,
     );

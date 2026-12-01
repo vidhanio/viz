@@ -11,12 +11,6 @@ pub const PROMPT_CHAR_LIMIT: usize = 200_000;
 /// Soft character threshold showing a non-blocking length caution badge.
 pub const PROMPT_WARN_LIMIT: usize = 160_000;
 
-/// Editor content captured for a reducer transition.
-pub struct DraftSnapshot {
-    pub text: String,
-    pub pills: Vec<DraftPill>,
-}
-
 /// Kind of inline composer completion trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionKind {
@@ -213,8 +207,6 @@ pub struct QueuedEdit {
 pub enum Picker {
     /// Unified model and options popover.
     Model,
-    /// Standalone access-mode popover in the Home context strip.
-    Access,
     /// Home hero searchable project combobox.
     HomeProject,
     /// Home context strip environment selector.
@@ -295,10 +287,6 @@ pub enum PaletteCommand {
     Sidebar,
     /// Settle the selected thread, or reopen it once settled.
     Settle,
-    /// Snooze the selected thread until a preset wake time.
-    Snooze(super::SnoozePreset),
-    /// End the selected thread's snooze.
-    Wake,
     /// Mark the selected thread read, or unread once read.
     Read,
     /// Archive or unarchive the selected thread.

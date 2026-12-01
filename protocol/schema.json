@@ -1,5 +1,5 @@
 {
-  "protocol": 10,
+  "protocol": 11,
   "contentProtocol": 1,
   "methods": {
     "hello": {
@@ -1558,12 +1558,8 @@
                   }
                 ]
               },
-              "access": {
-                "description": "The access mode and the modes the harness offers.",
-                "$ref": "#/$defs/Access"
-              },
               "requests": {
-                "description": "Approvals and questions awaiting an answer, oldest first.",
+                "description": "Questions awaiting an answer, oldest first.",
                 "type": "array",
                 "items": {
                   "$ref": "#/$defs/RunRequest"
@@ -1578,7 +1574,6 @@
               "commands",
               "queue",
               "attachments",
-              "access",
               "requests"
             ]
           },
@@ -3218,122 +3213,6 @@
               "size"
             ]
           },
-          "Access": {
-            "description": "A thread's access mode, the choices, and where the mode came from.",
-            "type": "object",
-            "properties": {
-              "current": {
-                "$ref": "#/$defs/AccessMode"
-              },
-              "source": {
-                "$ref": "#/$defs/AccessSource"
-              },
-              "modes": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/AccessMode"
-                }
-              }
-            },
-            "required": [
-              "current",
-              "source",
-              "modes"
-            ]
-          },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
-            ]
-          },
-          "AccessSource": {
-            "oneOf": [
-              {
-                "description": "Nothing was chosen; viz approves requests as it always has.",
-                "type": "string",
-                "const": "default"
-              },
-              {
-                "description": "The project's default for this harness.",
-                "type": "string",
-                "const": "project"
-              },
-              {
-                "description": "Chosen for this thread.",
-                "type": "string",
-                "const": "thread"
-              }
-            ]
-          },
           "RunRequest": {
             "description": "A durable request issued by a harness while a run is under way.",
             "type": "object",
@@ -3377,34 +3256,6 @@
             "description": "What the harness asked for.",
             "oneOf": [
               {
-                "description": "Approve a tool call. `call` is the transcript's tool call id.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "permission"
-                  },
-                  "call": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": "string"
-                  },
-                  "options": {
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/$defs/PermissionOption"
-                    }
-                  }
-                },
-                "required": [
-                  "type",
-                  "call",
-                  "title",
-                  "options"
-                ]
-              },
-              {
                 "description": "Fill in a form, or decline to.",
                 "type": "object",
                 "properties": {
@@ -3425,35 +3276,6 @@
                   "schema"
                 ]
               }
-            ]
-          },
-          "PermissionOption": {
-            "description": "One answer the harness accepts for a permission request.",
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "label": {
-                "type": "string"
-              },
-              "kind": {
-                "$ref": "#/$defs/PermissionKind"
-              }
-            },
-            "required": [
-              "id",
-              "label",
-              "kind"
-            ]
-          },
-          "PermissionKind": {
-            "type": "string",
-            "enum": [
-              "allow_once",
-              "allow_always",
-              "reject_once",
-              "reject_always"
             ]
           },
           "RequestState": {
@@ -3556,23 +3378,6 @@
           "RequestAnswer": {
             "description": "A reply to a pending request.",
             "oneOf": [
-              {
-                "description": "Choose one of a permission request's options.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "permission"
-                  },
-                  "option": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "option"
-                ]
-              },
               {
                 "description": "Answer a question with values for its fields.",
                 "type": "object",
@@ -3754,10 +3559,6 @@
                   "kind": "automatic"
                 }
               },
-              "pinned": {
-                "type": "boolean",
-                "default": false
-              },
               "order": {
                 "type": [
                   "integer",
@@ -3815,17 +3616,6 @@
                   "type": "string"
                 },
                 "default": []
-              },
-              "autoSettle": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ProjectAutoSettle"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             }
           },
@@ -3900,41 +3690,6 @@
             "enum": [
               "local",
               "newWorktree"
-            ]
-          },
-          "ProjectAutoSettle": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "never"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "afterDays"
-                  },
-                  "days": {
-                    "type": "integer",
-                    "format": "uint16",
-                    "minimum": 0,
-                    "maximum": 65535
-                  }
-                },
-                "required": [
-                  "kind",
-                  "days"
-                ]
-              }
             ]
           }
         }
@@ -4503,19 +4258,6 @@
               "standing": {
                 "$ref": "#/$defs/Standing"
               },
-              "snoozedUntil": {
-                "description": "Put off until this time, in Unix milliseconds.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "autoSettle": {
-                "description": "Whether it settles by itself.",
-                "$ref": "#/$defs/AutoSettle",
-                "default": "follow"
-              },
               "archived": {
                 "type": "boolean"
               },
@@ -4534,25 +4276,11 @@
             "description": "Whether the user is done with a thread.",
             "oneOf": [
               {
-                "description": "Open, and settled by the usual rules.",
                 "type": "object",
                 "properties": {
                   "state": {
                     "type": "string",
                     "const": "open"
-                  }
-                },
-                "required": [
-                  "state"
-                ]
-              },
-              {
-                "description": "Brought back by the user or a due snooze: it does not settle by itself\nuntil it gets new input.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "kept"
                   }
                 },
                 "required": [
@@ -4571,40 +4299,12 @@
                     "description": "Unix milliseconds.",
                     "type": "integer",
                     "format": "int64"
-                  },
-                  "by": {
-                    "$ref": "#/$defs/SettledBy"
                   }
                 },
                 "required": [
                   "state",
-                  "at",
-                  "by"
+                  "at"
                 ]
-              }
-            ]
-          },
-          "SettledBy": {
-            "description": "What settled a thread.",
-            "type": "string",
-            "enum": [
-              "user",
-              "inactivity"
-            ]
-          },
-          "AutoSettle": {
-            "description": "A thread's say in automatic settlement.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "never"
-                ]
-              },
-              {
-                "description": "By the usual rules.",
-                "type": "string",
-                "const": "follow"
               }
             ]
           },
@@ -4615,7 +4315,6 @@
                 "type": "string",
                 "enum": [
                   "active",
-                  "snoozed",
                   "settled",
                   "archived"
                 ]
@@ -4630,11 +4329,6 @@
           "Attention": {
             "description": "Why a thread wants the user.",
             "oneOf": [
-              {
-                "description": "The agent awaits a permission.",
-                "type": "string",
-                "const": "approval"
-              },
               {
                 "description": "The agent awaits an answer.",
                 "type": "string",
@@ -4831,7 +4525,7 @@
         ],
         "oneOf": [
           {
-            "description": "Done with it: clears its snooze. Refused while it works.",
+            "description": "Done with it. Refused while it works.",
             "type": "object",
             "properties": {
               "action": {
@@ -4850,38 +4544,6 @@
               "action": {
                 "type": "string",
                 "const": "reopen"
-              }
-            },
-            "required": [
-              "action"
-            ]
-          },
-          {
-            "description": "Put it off.",
-            "type": "object",
-            "properties": {
-              "action": {
-                "type": "string",
-                "const": "snooze"
-              },
-              "until": {
-                "description": "Unix milliseconds, in the future.",
-                "type": "integer",
-                "format": "int64"
-              }
-            },
-            "required": [
-              "action",
-              "until"
-            ]
-          },
-          {
-            "description": "End a snooze.",
-            "type": "object",
-            "properties": {
-              "action": {
-                "type": "string",
-                "const": "wake"
               }
             },
             "required": [
@@ -4937,22 +4599,6 @@
             ]
           },
           {
-            "type": "object",
-            "properties": {
-              "action": {
-                "type": "string",
-                "const": "autoSettle"
-              },
-              "mode": {
-                "$ref": "#/$defs/AutoSettle"
-              }
-            },
-            "required": [
-              "action",
-              "mode"
-            ]
-          },
-          {
             "description": "Undo: put back a lifecycle an earlier change returned.",
             "type": "object",
             "properties": {
@@ -4976,41 +4622,12 @@
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "AutoSettle": {
-            "description": "A thread's say in automatic settlement.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "never"
-                ]
-              },
-              {
-                "description": "By the usual rules.",
-                "type": "string",
-                "const": "follow"
-              }
-            ]
-          },
           "Lifecycle": {
             "description": "A thread's place in triage. Every change returns the lifecycle before it,\nwhich [`TriageAction::Restore`] puts back.",
             "type": "object",
             "properties": {
               "standing": {
                 "$ref": "#/$defs/Standing"
-              },
-              "snoozedUntil": {
-                "description": "Put off until this time, in Unix milliseconds.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "autoSettle": {
-                "description": "Whether it settles by itself.",
-                "$ref": "#/$defs/AutoSettle",
-                "default": "follow"
               },
               "archived": {
                 "type": "boolean"
@@ -5030,25 +4647,11 @@
             "description": "Whether the user is done with a thread.",
             "oneOf": [
               {
-                "description": "Open, and settled by the usual rules.",
                 "type": "object",
                 "properties": {
                   "state": {
                     "type": "string",
                     "const": "open"
-                  }
-                },
-                "required": [
-                  "state"
-                ]
-              },
-              {
-                "description": "Brought back by the user or a due snooze: it does not settle by itself\nuntil it gets new input.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "kept"
                   }
                 },
                 "required": [
@@ -5067,25 +4670,13 @@
                     "description": "Unix milliseconds.",
                     "type": "integer",
                     "format": "int64"
-                  },
-                  "by": {
-                    "$ref": "#/$defs/SettledBy"
                   }
                 },
                 "required": [
                   "state",
-                  "at",
-                  "by"
+                  "at"
                 ]
               }
-            ]
-          },
-          "SettledBy": {
-            "description": "What settled a thread.",
-            "type": "string",
-            "enum": [
-              "user",
-              "inactivity"
             ]
           }
         }
@@ -5134,19 +4725,6 @@
               "standing": {
                 "$ref": "#/$defs/Standing"
               },
-              "snoozedUntil": {
-                "description": "Put off until this time, in Unix milliseconds.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "autoSettle": {
-                "description": "Whether it settles by itself.",
-                "$ref": "#/$defs/AutoSettle",
-                "default": "follow"
-              },
               "archived": {
                 "type": "boolean"
               },
@@ -5165,25 +4743,11 @@
             "description": "Whether the user is done with a thread.",
             "oneOf": [
               {
-                "description": "Open, and settled by the usual rules.",
                 "type": "object",
                 "properties": {
                   "state": {
                     "type": "string",
                     "const": "open"
-                  }
-                },
-                "required": [
-                  "state"
-                ]
-              },
-              {
-                "description": "Brought back by the user or a due snooze: it does not settle by itself\nuntil it gets new input.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "kept"
                   }
                 },
                 "required": [
@@ -5202,40 +4766,12 @@
                     "description": "Unix milliseconds.",
                     "type": "integer",
                     "format": "int64"
-                  },
-                  "by": {
-                    "$ref": "#/$defs/SettledBy"
                   }
                 },
                 "required": [
                   "state",
-                  "at",
-                  "by"
+                  "at"
                 ]
-              }
-            ]
-          },
-          "SettledBy": {
-            "description": "What settled a thread.",
-            "type": "string",
-            "enum": [
-              "user",
-              "inactivity"
-            ]
-          },
-          "AutoSettle": {
-            "description": "A thread's say in automatic settlement.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "never"
-                ]
-              },
-              {
-                "description": "By the usual rules.",
-                "type": "string",
-                "const": "follow"
               }
             ]
           }
@@ -5481,10 +5017,6 @@
                   "kind": "automatic"
                 }
               },
-              "pinned": {
-                "type": "boolean",
-                "default": false
-              },
               "order": {
                 "type": [
                   "integer",
@@ -5542,17 +5074,6 @@
                   "type": "string"
                 },
                 "default": []
-              },
-              "autoSettle": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ProjectAutoSettle"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             }
           },
@@ -5627,41 +5148,6 @@
             "enum": [
               "local",
               "newWorktree"
-            ]
-          },
-          "ProjectAutoSettle": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "never"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "afterDays"
-                  },
-                  "days": {
-                    "type": "integer",
-                    "format": "uint16",
-                    "minimum": 0,
-                    "maximum": 65535
-                  }
-                },
-                "required": [
-                  "kind",
-                  "days"
-                ]
-              }
             ]
           }
         }
@@ -5813,80 +5299,6 @@
               }
             ]
           },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
-            ]
-          },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",
             "anyOf": [
@@ -5944,16 +5356,6 @@
               "remoteBase": {
                 "description": "A new worktree bases on the remote-tracking ref.",
                 "type": "boolean"
-              },
-              "access": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/AccessMode"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "options": {
                 "type": "object",
@@ -6339,10 +5741,6 @@
                   "kind": "automatic"
                 }
               },
-              "pinned": {
-                "type": "boolean",
-                "default": false
-              },
               "order": {
                 "type": [
                   "integer",
@@ -6400,17 +5798,6 @@
                   "type": "string"
                 },
                 "default": []
-              },
-              "autoSettle": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ProjectAutoSettle"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             }
           },
@@ -6486,41 +5873,6 @@
               "local",
               "newWorktree"
             ]
-          },
-          "ProjectAutoSettle": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "never"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "afterDays"
-                  },
-                  "days": {
-                    "type": "integer",
-                    "format": "uint16",
-                    "minimum": 0,
-                    "maximum": 65535
-                  }
-                },
-                "required": [
-                  "kind",
-                  "days"
-                ]
-              }
-            ]
           }
         }
       }
@@ -6578,13 +5930,6 @@
                 ],
                 "default": null
               },
-              "pinned": {
-                "type": [
-                  "boolean",
-                  "null"
-                ],
-                "default": null
-              },
               "order": {
                 "$ref": "#/$defs/Nullable_int64"
               },
@@ -6637,9 +5982,6 @@
                   "type": "string"
                 },
                 "default": null
-              },
-              "autoSettle": {
-                "$ref": "#/$defs/Nullable_ProjectAutoSettle"
               }
             }
           },
@@ -6727,51 +6069,6 @@
             "enum": [
               "local",
               "newWorktree"
-            ]
-          },
-          "Nullable_ProjectAutoSettle": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/ProjectAutoSettle"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "ProjectAutoSettle": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "never"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "afterDays"
-                  },
-                  "days": {
-                    "type": "integer",
-                    "format": "uint16",
-                    "minimum": 0,
-                    "maximum": 65535
-                  }
-                },
-                "required": [
-                  "kind",
-                  "days"
-                ]
-              }
             ]
           }
         }
@@ -6932,37 +6229,6 @@
             ]
           }
         }
-      }
-    },
-    "folder.create": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CreateFolder",
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "path"
-        ]
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "FolderCreated",
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "path"
-        ]
       }
     },
     "git.watch": {
@@ -7184,454 +6450,6 @@
         "type": "object"
       }
     },
-    "git.init": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "InitRepository",
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "path"
-        ]
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "FolderCreated",
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "path"
-        ]
-      }
-    },
-    "project.clone": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "StartClone",
-        "type": "object",
-        "properties": {
-          "url": {
-            "type": "string"
-          },
-          "path": {
-            "type": "string"
-          },
-          "name": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "url",
-          "path"
-        ]
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CloneStatus",
-        "type": "object",
-        "properties": {
-          "id": {
-            "$ref": "#/$defs/CloneId"
-          },
-          "state": {
-            "$ref": "#/$defs/CloneState"
-          }
-        },
-        "required": [
-          "id",
-          "state"
-        ],
-        "$defs": {
-          "CloneId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "not": {
-              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
-            }
-          },
-          "CloneState": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "running"
-                  },
-                  "phase": {
-                    "$ref": "#/$defs/ClonePhase"
-                  },
-                  "percent": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "format": "uint8",
-                    "minimum": 0,
-                    "maximum": 255
-                  }
-                },
-                "required": [
-                  "kind",
-                  "phase"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "completed"
-                  },
-                  "project": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "project"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "failed"
-                  },
-                  "message": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "message"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "cancelled"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              }
-            ]
-          },
-          "ClonePhase": {
-            "type": "string",
-            "enum": [
-              "preparing",
-              "counting",
-              "compressing",
-              "receiving",
-              "resolving",
-              "checkingOut"
-            ]
-          }
-        }
-      }
-    },
-    "project.cloneStatus": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "ReadClone",
-        "type": "object",
-        "properties": {
-          "id": {
-            "$ref": "#/$defs/CloneId"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "$defs": {
-          "CloneId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "not": {
-              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
-            }
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CloneStatus",
-        "type": "object",
-        "properties": {
-          "id": {
-            "$ref": "#/$defs/CloneId"
-          },
-          "state": {
-            "$ref": "#/$defs/CloneState"
-          }
-        },
-        "required": [
-          "id",
-          "state"
-        ],
-        "$defs": {
-          "CloneId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "not": {
-              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
-            }
-          },
-          "CloneState": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "running"
-                  },
-                  "phase": {
-                    "$ref": "#/$defs/ClonePhase"
-                  },
-                  "percent": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "format": "uint8",
-                    "minimum": 0,
-                    "maximum": 255
-                  }
-                },
-                "required": [
-                  "kind",
-                  "phase"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "completed"
-                  },
-                  "project": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "project"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "failed"
-                  },
-                  "message": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "message"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "cancelled"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              }
-            ]
-          },
-          "ClonePhase": {
-            "type": "string",
-            "enum": [
-              "preparing",
-              "counting",
-              "compressing",
-              "receiving",
-              "resolving",
-              "checkingOut"
-            ]
-          }
-        }
-      }
-    },
-    "project.cancelClone": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CancelClone",
-        "type": "object",
-        "properties": {
-          "id": {
-            "$ref": "#/$defs/CloneId"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "$defs": {
-          "CloneId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "not": {
-              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
-            }
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CloneStatus",
-        "type": "object",
-        "properties": {
-          "id": {
-            "$ref": "#/$defs/CloneId"
-          },
-          "state": {
-            "$ref": "#/$defs/CloneState"
-          }
-        },
-        "required": [
-          "id",
-          "state"
-        ],
-        "$defs": {
-          "CloneId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "not": {
-              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
-            }
-          },
-          "CloneState": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "running"
-                  },
-                  "phase": {
-                    "$ref": "#/$defs/ClonePhase"
-                  },
-                  "percent": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "format": "uint8",
-                    "minimum": 0,
-                    "maximum": 255
-                  }
-                },
-                "required": [
-                  "kind",
-                  "phase"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "completed"
-                  },
-                  "project": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "project"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "failed"
-                  },
-                  "message": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "message"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "cancelled"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              }
-            ]
-          },
-          "ClonePhase": {
-            "type": "string",
-            "enum": [
-              "preparing",
-              "counting",
-              "compressing",
-              "receiving",
-              "resolving",
-              "checkingOut"
-            ]
-          }
-        }
-      }
-    },
     "project.remove": {
       "scopes": [
         "operator",
@@ -7727,13 +6545,6 @@
                   "$ref": "#/$defs/ConfigOption"
                 }
               },
-              "access": {
-                "description": "The access modes a new thread can start in.",
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/AccessMode"
-                }
-              },
               "commands": {
                 "description": "The commands and skills its latest session offered.",
                 "type": "array",
@@ -7749,7 +6560,6 @@
               "icon",
               "status",
               "options",
-              "access",
               "commands"
             ]
           },
@@ -8051,80 +6861,6 @@
             "required": [
               "value",
               "name"
-            ]
-          },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
             ]
           },
           "SlashCommand": {
@@ -9035,17 +7771,6 @@
               "null"
             ]
           },
-          "access": {
-            "description": "Access override applied before the first input runs.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/AccessMode"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "options": {
             "description": "Initial configuration by option id.",
             "type": "object",
@@ -9321,80 +8046,6 @@
                   "path"
                 ]
               }
-            ]
-          },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
             ]
           },
           "OptionValue": {
@@ -12018,12 +10669,8 @@
                   }
                 ]
               },
-              "access": {
-                "description": "The access mode and the modes the harness offers.",
-                "$ref": "#/$defs/Access"
-              },
               "requests": {
-                "description": "Approvals and questions awaiting an answer, oldest first.",
+                "description": "Questions awaiting an answer, oldest first.",
                 "type": "array",
                 "items": {
                   "$ref": "#/$defs/RunRequest"
@@ -12038,7 +10685,6 @@
               "commands",
               "queue",
               "attachments",
-              "access",
               "requests"
             ]
           },
@@ -12369,122 +11015,6 @@
               "entries"
             ]
           },
-          "Access": {
-            "description": "A thread's access mode, the choices, and where the mode came from.",
-            "type": "object",
-            "properties": {
-              "current": {
-                "$ref": "#/$defs/AccessMode"
-              },
-              "source": {
-                "$ref": "#/$defs/AccessSource"
-              },
-              "modes": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/AccessMode"
-                }
-              }
-            },
-            "required": [
-              "current",
-              "source",
-              "modes"
-            ]
-          },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
-            ]
-          },
-          "AccessSource": {
-            "oneOf": [
-              {
-                "description": "Nothing was chosen; viz approves requests as it always has.",
-                "type": "string",
-                "const": "default"
-              },
-              {
-                "description": "The project's default for this harness.",
-                "type": "string",
-                "const": "project"
-              },
-              {
-                "description": "Chosen for this thread.",
-                "type": "string",
-                "const": "thread"
-              }
-            ]
-          },
           "RunRequest": {
             "description": "A durable request issued by a harness while a run is under way.",
             "type": "object",
@@ -12528,34 +11058,6 @@
             "description": "What the harness asked for.",
             "oneOf": [
               {
-                "description": "Approve a tool call. `call` is the transcript's tool call id.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "permission"
-                  },
-                  "call": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": "string"
-                  },
-                  "options": {
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/$defs/PermissionOption"
-                    }
-                  }
-                },
-                "required": [
-                  "type",
-                  "call",
-                  "title",
-                  "options"
-                ]
-              },
-              {
                 "description": "Fill in a form, or decline to.",
                 "type": "object",
                 "properties": {
@@ -12576,35 +11078,6 @@
                   "schema"
                 ]
               }
-            ]
-          },
-          "PermissionOption": {
-            "description": "One answer the harness accepts for a permission request.",
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "label": {
-                "type": "string"
-              },
-              "kind": {
-                "$ref": "#/$defs/PermissionKind"
-              }
-            },
-            "required": [
-              "id",
-              "label",
-              "kind"
-            ]
-          },
-          "PermissionKind": {
-            "type": "string",
-            "enum": [
-              "allow_once",
-              "allow_always",
-              "reject_once",
-              "reject_always"
             ]
           },
           "RequestState": {
@@ -12707,23 +11180,6 @@
           "RequestAnswer": {
             "description": "A reply to a pending request.",
             "oneOf": [
-              {
-                "description": "Choose one of a permission request's options.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "permission"
-                  },
-                  "option": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "option"
-                ]
-              },
               {
                 "description": "Answer a question with values for its fields.",
                 "type": "object",
@@ -12965,10 +11421,6 @@
                   "kind": "automatic"
                 }
               },
-              "pinned": {
-                "type": "boolean",
-                "default": false
-              },
               "order": {
                 "type": [
                   "integer",
@@ -13026,17 +11478,6 @@
                   "type": "string"
                 },
                 "default": []
-              },
-              "autoSettle": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ProjectAutoSettle"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             }
           },
@@ -13111,41 +11552,6 @@
             "enum": [
               "local",
               "newWorktree"
-            ]
-          },
-          "ProjectAutoSettle": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "never"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "afterDays"
-                  },
-                  "days": {
-                    "type": "integer",
-                    "format": "uint16",
-                    "minimum": 0,
-                    "maximum": 65535
-                  }
-                },
-                "required": [
-                  "kind",
-                  "days"
-                ]
-              }
             ]
           },
           "Draft": {
@@ -13276,80 +11682,6 @@
               }
             ]
           },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
-            ]
-          },
           "DraftLaunch": {
             "description": "How a draft's new thread launches.",
             "type": "object",
@@ -13394,16 +11726,6 @@
               "remoteBase": {
                 "description": "A new worktree bases on the remote-tracking ref.",
                 "type": "boolean"
-              },
-              "access": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/AccessMode"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "options": {
                 "type": "object",
@@ -13816,19 +12138,6 @@
               "standing": {
                 "$ref": "#/$defs/Standing"
               },
-              "snoozedUntil": {
-                "description": "Put off until this time, in Unix milliseconds.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "autoSettle": {
-                "description": "Whether it settles by itself.",
-                "$ref": "#/$defs/AutoSettle",
-                "default": "follow"
-              },
               "archived": {
                 "type": "boolean"
               },
@@ -13847,25 +12156,11 @@
             "description": "Whether the user is done with a thread.",
             "oneOf": [
               {
-                "description": "Open, and settled by the usual rules.",
                 "type": "object",
                 "properties": {
                   "state": {
                     "type": "string",
                     "const": "open"
-                  }
-                },
-                "required": [
-                  "state"
-                ]
-              },
-              {
-                "description": "Brought back by the user or a due snooze: it does not settle by itself\nuntil it gets new input.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "kept"
                   }
                 },
                 "required": [
@@ -13884,40 +12179,12 @@
                     "description": "Unix milliseconds.",
                     "type": "integer",
                     "format": "int64"
-                  },
-                  "by": {
-                    "$ref": "#/$defs/SettledBy"
                   }
                 },
                 "required": [
                   "state",
-                  "at",
-                  "by"
+                  "at"
                 ]
-              }
-            ]
-          },
-          "SettledBy": {
-            "description": "What settled a thread.",
-            "type": "string",
-            "enum": [
-              "user",
-              "inactivity"
-            ]
-          },
-          "AutoSettle": {
-            "description": "A thread's say in automatic settlement.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "never"
-                ]
-              },
-              {
-                "description": "By the usual rules.",
-                "type": "string",
-                "const": "follow"
               }
             ]
           },
@@ -13928,7 +12195,6 @@
                 "type": "string",
                 "enum": [
                   "active",
-                  "snoozed",
                   "settled",
                   "archived"
                 ]
@@ -13943,11 +12209,6 @@
           "Attention": {
             "description": "Why a thread wants the user.",
             "oneOf": [
-              {
-                "description": "The agent awaits a permission.",
-                "type": "string",
-                "const": "approval"
-              },
               {
                 "description": "The agent awaits an answer.",
                 "type": "string",
@@ -15990,23 +14251,6 @@
             "description": "A reply to a pending request.",
             "oneOf": [
               {
-                "description": "Choose one of a permission request's options.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "permission"
-                  },
-                  "option": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "option"
-                ]
-              },
-              {
                 "description": "Answer a question with values for its fields.",
                 "type": "object",
                 "properties": {
@@ -16118,34 +14362,6 @@
             "description": "What the harness asked for.",
             "oneOf": [
               {
-                "description": "Approve a tool call. `call` is the transcript's tool call id.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "permission"
-                  },
-                  "call": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": "string"
-                  },
-                  "options": {
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/$defs/PermissionOption"
-                    }
-                  }
-                },
-                "required": [
-                  "type",
-                  "call",
-                  "title",
-                  "options"
-                ]
-              },
-              {
                 "description": "Fill in a form, or decline to.",
                 "type": "object",
                 "properties": {
@@ -16166,35 +14382,6 @@
                   "schema"
                 ]
               }
-            ]
-          },
-          "PermissionOption": {
-            "description": "One answer the harness accepts for a permission request.",
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "label": {
-                "type": "string"
-              },
-              "kind": {
-                "$ref": "#/$defs/PermissionKind"
-              }
-            },
-            "required": [
-              "id",
-              "label",
-              "kind"
-            ]
-          },
-          "PermissionKind": {
-            "type": "string",
-            "enum": [
-              "allow_once",
-              "allow_always",
-              "reject_once",
-              "reject_always"
             ]
           },
           "RequestState": {
@@ -16298,23 +14485,6 @@
             "description": "A reply to a pending request.",
             "oneOf": [
               {
-                "description": "Choose one of a permission request's options.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "permission"
-                  },
-                  "option": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "option"
-                ]
-              },
-              {
                 "description": "Answer a question with values for its fields.",
                 "type": "object",
                 "properties": {
@@ -16400,237 +14570,6 @@
             ]
           }
         }
-      }
-    },
-    "thread.access": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "SetThreadAccess",
-        "description": "`thread.access`: choose a thread's access mode; `None` returns it to the\nproject default.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "access": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/AccessMode"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "thread"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
-            ]
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
-      }
-    },
-    "project.access": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "SetProjectAccess",
-        "description": "`project.access`: a project's default access mode for one harness; `None`\nclears it.",
-        "type": "object",
-        "properties": {
-          "project": {
-            "type": "string"
-          },
-          "harness": {
-            "type": "string"
-          },
-          "access": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/AccessMode"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "project",
-          "harness"
-        ],
-        "$defs": {
-          "AccessMode": {
-            "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "$ref": "#/$defs/AccessKind"
-              },
-              "label": {
-                "description": "The harness's label, or viz's for its own modes.",
-                "type": "string"
-              },
-              "native": {
-                "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/NativeAccess"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "label"
-            ]
-          },
-          "AccessKind": {
-            "description": "The broad behaviour of an access mode.",
-            "oneOf": [
-              {
-                "description": "Every permission request is approved without asking.",
-                "type": "string",
-                "const": "full"
-              },
-              {
-                "description": "The harness decides most actions itself and asks about the rest.",
-                "type": "string",
-                "const": "auto"
-              },
-              {
-                "description": "File edits are approved; other actions ask.",
-                "type": "string",
-                "const": "accept_edits"
-              },
-              {
-                "description": "Actions ask before they run.",
-                "type": "string",
-                "const": "ask"
-              },
-              {
-                "description": "Read only, or planning without changes.",
-                "type": "string",
-                "const": "read_only"
-              }
-            ]
-          },
-          "NativeAccess": {
-            "description": "A harness configuration option value.",
-            "type": "object",
-            "properties": {
-              "option": {
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "option",
-              "value"
-            ]
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
       }
     },
     "queue.remove": {
@@ -17156,10 +15095,6 @@
                   "kind": "automatic"
                 }
               },
-              "pinned": {
-                "type": "boolean",
-                "default": false
-              },
               "order": {
                 "type": [
                   "integer",
@@ -17217,17 +15152,6 @@
                   "type": "string"
                 },
                 "default": []
-              },
-              "autoSettle": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ProjectAutoSettle"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "default": null
               }
             }
           },
@@ -17302,41 +15226,6 @@
             "enum": [
               "local",
               "newWorktree"
-            ]
-          },
-          "ProjectAutoSettle": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "never"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "afterDays"
-                  },
-                  "days": {
-                    "type": "integer",
-                    "format": "uint16",
-                    "minimum": 0,
-                    "maximum": 65535
-                  }
-                },
-                "required": [
-                  "kind",
-                  "days"
-                ]
-              }
             ]
           },
           "ThreadId": {
@@ -19209,12 +17098,8 @@
               }
             ]
           },
-          "access": {
-            "description": "The access mode and the modes the harness offers.",
-            "$ref": "#/$defs/Access"
-          },
           "requests": {
-            "description": "Approvals and questions awaiting an answer, oldest first.",
+            "description": "Questions awaiting an answer, oldest first.",
             "type": "array",
             "items": {
               "$ref": "#/$defs/RunRequest"
@@ -19229,7 +17114,6 @@
           "commands",
           "queue",
           "attachments",
-          "access",
           "requests"
         ]
       },
@@ -19560,122 +17444,6 @@
           "entries"
         ]
       },
-      "Access": {
-        "description": "A thread's access mode, the choices, and where the mode came from.",
-        "type": "object",
-        "properties": {
-          "current": {
-            "$ref": "#/$defs/AccessMode"
-          },
-          "source": {
-            "$ref": "#/$defs/AccessSource"
-          },
-          "modes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/AccessMode"
-            }
-          }
-        },
-        "required": [
-          "current",
-          "source",
-          "modes"
-        ]
-      },
-      "AccessMode": {
-        "description": "One access mode a thread can run in: a harness's own mode where it has\none, or viz answering permission requests itself.",
-        "type": "object",
-        "properties": {
-          "kind": {
-            "$ref": "#/$defs/AccessKind"
-          },
-          "label": {
-            "description": "The harness's label, or viz's for its own modes.",
-            "type": "string"
-          },
-          "native": {
-            "description": "The harness option value selecting this mode; `None` for a mode viz\nprovides.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/NativeAccess"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "kind",
-          "label"
-        ]
-      },
-      "AccessKind": {
-        "description": "The broad behaviour of an access mode.",
-        "oneOf": [
-          {
-            "description": "Every permission request is approved without asking.",
-            "type": "string",
-            "const": "full"
-          },
-          {
-            "description": "The harness decides most actions itself and asks about the rest.",
-            "type": "string",
-            "const": "auto"
-          },
-          {
-            "description": "File edits are approved; other actions ask.",
-            "type": "string",
-            "const": "accept_edits"
-          },
-          {
-            "description": "Actions ask before they run.",
-            "type": "string",
-            "const": "ask"
-          },
-          {
-            "description": "Read only, or planning without changes.",
-            "type": "string",
-            "const": "read_only"
-          }
-        ]
-      },
-      "NativeAccess": {
-        "description": "A harness configuration option value.",
-        "type": "object",
-        "properties": {
-          "option": {
-            "type": "string"
-          },
-          "value": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "option",
-          "value"
-        ]
-      },
-      "AccessSource": {
-        "oneOf": [
-          {
-            "description": "Nothing was chosen; viz approves requests as it always has.",
-            "type": "string",
-            "const": "default"
-          },
-          {
-            "description": "The project's default for this harness.",
-            "type": "string",
-            "const": "project"
-          },
-          {
-            "description": "Chosen for this thread.",
-            "type": "string",
-            "const": "thread"
-          }
-        ]
-      },
       "RunRequest": {
         "description": "A durable request issued by a harness while a run is under way.",
         "type": "object",
@@ -19719,34 +17487,6 @@
         "description": "What the harness asked for.",
         "oneOf": [
           {
-            "description": "Approve a tool call. `call` is the transcript's tool call id.",
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "const": "permission"
-              },
-              "call": {
-                "type": "string"
-              },
-              "title": {
-                "type": "string"
-              },
-              "options": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/PermissionOption"
-                }
-              }
-            },
-            "required": [
-              "type",
-              "call",
-              "title",
-              "options"
-            ]
-          },
-          {
             "description": "Fill in a form, or decline to.",
             "type": "object",
             "properties": {
@@ -19767,35 +17507,6 @@
               "schema"
             ]
           }
-        ]
-      },
-      "PermissionOption": {
-        "description": "One answer the harness accepts for a permission request.",
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "label": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/$defs/PermissionKind"
-          }
-        },
-        "required": [
-          "id",
-          "label",
-          "kind"
-        ]
-      },
-      "PermissionKind": {
-        "type": "string",
-        "enum": [
-          "allow_once",
-          "allow_always",
-          "reject_once",
-          "reject_always"
         ]
       },
       "RequestState": {
@@ -19898,23 +17609,6 @@
       "RequestAnswer": {
         "description": "A reply to a pending request.",
         "oneOf": [
-          {
-            "description": "Choose one of a permission request's options.",
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "const": "permission"
-              },
-              "option": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "option"
-            ]
-          },
           {
             "description": "Answer a question with values for its fields.",
             "type": "object",
@@ -20558,19 +18252,6 @@
           "standing": {
             "$ref": "#/$defs/Standing"
           },
-          "snoozedUntil": {
-            "description": "Put off until this time, in Unix milliseconds.",
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "autoSettle": {
-            "description": "Whether it settles by itself.",
-            "$ref": "#/$defs/AutoSettle",
-            "default": "follow"
-          },
           "archived": {
             "type": "boolean"
           },
@@ -20589,25 +18270,11 @@
         "description": "Whether the user is done with a thread.",
         "oneOf": [
           {
-            "description": "Open, and settled by the usual rules.",
             "type": "object",
             "properties": {
               "state": {
                 "type": "string",
                 "const": "open"
-              }
-            },
-            "required": [
-              "state"
-            ]
-          },
-          {
-            "description": "Brought back by the user or a due snooze: it does not settle by itself\nuntil it gets new input.",
-            "type": "object",
-            "properties": {
-              "state": {
-                "type": "string",
-                "const": "kept"
               }
             },
             "required": [
@@ -20626,40 +18293,12 @@
                 "description": "Unix milliseconds.",
                 "type": "integer",
                 "format": "int64"
-              },
-              "by": {
-                "$ref": "#/$defs/SettledBy"
               }
             },
             "required": [
               "state",
-              "at",
-              "by"
+              "at"
             ]
-          }
-        ]
-      },
-      "SettledBy": {
-        "description": "What settled a thread.",
-        "type": "string",
-        "enum": [
-          "user",
-          "inactivity"
-        ]
-      },
-      "AutoSettle": {
-        "description": "A thread's say in automatic settlement.",
-        "oneOf": [
-          {
-            "type": "string",
-            "enum": [
-              "never"
-            ]
-          },
-          {
-            "description": "By the usual rules.",
-            "type": "string",
-            "const": "follow"
           }
         ]
       },
@@ -20670,7 +18309,6 @@
             "type": "string",
             "enum": [
               "active",
-              "snoozed",
               "settled",
               "archived"
             ]
@@ -20685,11 +18323,6 @@
       "Attention": {
         "description": "Why a thread wants the user.",
         "oneOf": [
-          {
-            "description": "The agent awaits a permission.",
-            "type": "string",
-            "const": "approval"
-          },
           {
             "description": "The agent awaits an answer.",
             "type": "string",
@@ -20768,10 +18401,6 @@
               "kind": "automatic"
             }
           },
-          "pinned": {
-            "type": "boolean",
-            "default": false
-          },
           "order": {
             "type": [
               "integer",
@@ -20829,17 +18458,6 @@
               "type": "string"
             },
             "default": []
-          },
-          "autoSettle": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/ProjectAutoSettle"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
           }
         }
       },
@@ -20901,41 +18519,6 @@
         "enum": [
           "local",
           "newWorktree"
-        ]
-      },
-      "ProjectAutoSettle": {
-        "oneOf": [
-          {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "const": "never"
-              }
-            },
-            "required": [
-              "kind"
-            ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "const": "afterDays"
-              },
-              "days": {
-                "type": "integer",
-                "format": "uint16",
-                "minimum": 0,
-                "maximum": 65535
-              }
-            },
-            "required": [
-              "kind",
-              "days"
-            ]
-          }
         ]
       },
       "Draft": {
@@ -21105,16 +18688,6 @@
           "remoteBase": {
             "description": "A new worktree bases on the remote-tracking ref.",
             "type": "boolean"
-          },
-          "access": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/AccessMode"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "options": {
             "type": "object",

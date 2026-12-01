@@ -1,13 +1,9 @@
-//! Sidebar state and snooze presets.
+//! Sidebar state and triage helpers.
 
 use std::collections::HashSet;
 
-use viz_client::protocol::{Attention, Lifecycle, ThreadId, ThreadSummary};
+use viz_client::protocol::{Lifecycle, ThreadId};
 
-use super::time::{DAY_MS, HOUR_MS};
-
-/// Shelf key for the collapsible Snoozed section.
-pub const SHELF_SNOOZED: &str = "snoozed";
 /// Shelf key for the bottom-anchored Settled drawer.
 pub const SHELF_SETTLED: &str = "settled";
 /// Number of settled threads revealed per page in the Settled drawer.
@@ -41,10 +37,6 @@ impl ProjectFilter {
 /// Submenu expanded inside a thread card's context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextSubmenu {
-    /// Snooze duration presets (`In 1 hour`, `In 3 hours`, etc.).
-    Snooze,
-    /// Auto-settle override (`Default` vs `Never auto-settle`).
-    AutoSettle,
     /// Reassign project submenu.
     MoveToProject,
     /// Copy thread ID / branch / worktree path submenu.
@@ -60,79 +52,6 @@ pub struct InlineRename {
     pub value: String,
 }
 
-/// Snooze duration preset offered in the hover popover and context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnoozePreset {
-    /// Wake 1 hour from now.
-    OneHour,
-    /// Wake 3 hours from now.
-    ThreeHours,
-    /// Wake tomorrow at 09:00 UTC.
-    TomorrowMorning,
-    /// Wake next Monday at 09:00 UTC.
-    NextMonday,
-}
-
-impl SnoozePreset {
-    /// All presets in menu display order.
-    pub const ALL: [Self; 4] = [
-        Self::OneHour,
-        Self::ThreeHours,
-        Self::TomorrowMorning,
-        Self::NextMonday,
-    ];
-
-    /// Display label in menus and popovers.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::OneHour => "In 1 hour",
-            Self::ThreeHours => "In 3 hours",
-            Self::TomorrowMorning => "Tomorrow 9:00 AM",
-            Self::NextMonday => "Next Monday",
-        }
-    }
-
-    /// Resolves the wake timestamp in Unix milliseconds from `now_ms`, using
-    /// the user's local timezone for calendar-aligned presets.
-    #[must_use]
-    pub fn until_ms(self, now_ms: i64) -> i64 {
-        let now = now_ms.max(0);
-        match self {
-            Self::OneHour => now.saturating_add(HOUR_MS),
-            Self::ThreeHours => now.saturating_add(3 * HOUR_MS),
-            Self::TomorrowMorning => local_morning_ms(now, |zoned| zoned.date().tomorrow().ok())
-                .unwrap_or_else(|| (now.div_euclid(DAY_MS) + 1) * DAY_MS + 9 * HOUR_MS),
-            Self::NextMonday => local_morning_ms(now, |zoned| {
-                let days_ahead = 7 - i64::from(zoned.weekday().to_monday_zero_offset());
-                zoned
-                    .date()
-                    .checked_add(jiff::ToSpan::days(days_ahead))
-                    .ok()
-            })
-            .unwrap_or_else(|| {
-                let day = now.div_euclid(DAY_MS);
-                let weekday = (day + 3).rem_euclid(7);
-                let ahead = 7 - weekday;
-                (day + ahead) * DAY_MS + 9 * HOUR_MS
-            }),
-        }
-    }
-}
-
-fn local_morning_ms(
-    now_ms: i64,
-    target_date: impl FnOnce(&jiff::ZonedDateTime) -> Option<jiff::civil::Date>,
-) -> Option<i64> {
-    let tz = jiff::tz::TimeZone::system();
-    let zoned = jiff::Timestamp::from_millisecond(now_ms)
-        .ok()?
-        .to_zoned_datetime(tz.clone());
-    let date = target_date(&zoned)?;
-    let morning = date.at(9, 0, 0, 0).to_zoned_datetime(tz).ok()?;
-    Some(morning.timestamp().as_millisecond())
-}
-
 /// Undo payload attached to a 5-second triage undo toast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoTriage {
@@ -140,21 +59,4 @@ pub struct UndoTriage {
     pub thread: ThreadId,
     /// Lifecycle snapshot before the triage mutation.
     pub prior: Lifecycle,
-}
-
-/// Whether `thread` has a pending permission or question that blocks it.
-#[must_use]
-pub const fn awaits_answer(thread: &ThreadSummary) -> bool {
-    matches!(
-        thread.attention,
-        Some(Attention::Approval | Attention::Question)
-    )
-}
-
-/// Formats a compact wake time label (`in 45m`, `in 2h`, `Tomorrow`, `in 3d`)
-/// for snoozed cards.
-#[must_use]
-pub fn format_wake_label(until_ms: i64, now_ms: i64) -> String {
-    super::time::remaining_span(until_ms, now_ms)
-        .map_or_else(|| "Tomorrow".to_owned(), |span| format!("in {span}"))
 }

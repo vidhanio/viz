@@ -1,9 +1,11 @@
 //! Project workflows presented inside the command palette.
 
+mod actions;
 mod settings;
+pub use actions::page;
 use rune::{El, Icon, col, row, text};
 use rune_kit::ButtonVariant;
-use viz_client::protocol::{CloneState, EnvironmentStatus, FolderIssue, ImportSession};
+use viz_client::protocol::{EnvironmentStatus, FolderIssue, ImportSession};
 
 use crate::{
     app::Desktop,
@@ -16,7 +18,6 @@ use crate::{
     },
     theme::{S4, S8, S16, Size, Theme},
     ui,
-    update::{Msg, PaletteMsg},
 };
 
 pub struct OptionRow {
@@ -102,7 +103,7 @@ impl OptionRow {
         }
         if let Some(action) = self.action {
             item = item.on_press_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(Msg::Palette(PaletteMsg::Project(action.clone())), tx);
+                s.project_action(action.clone(), tx);
             });
         }
         let item = item.build(t).preserve_focus_on_press(true);
@@ -124,7 +125,6 @@ const fn push(view: View) -> Action {
 
 pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
     let mut options = match &page.view {
-        View::Sources => sources(),
         View::Folders(_) => folder_options(page),
         View::Projects => model
             .cache()
@@ -294,14 +294,10 @@ pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action, ButtonV
                     ("Open project", ButtonVariant::Outline)
                 }
                 Destination::Add => ("Add project", ButtonVariant::Submit),
-                Destination::Clone { .. } => ("Clone", ButtonVariant::Submit),
                 Destination::Additional(_) => ("Use folder", ButtonVariant::Submit),
-                Destination::NewProject => ("Choose location", ButtonVariant::Outline),
             };
             (label, Action::SubmitFolder, variant)
         }
-        View::NewFolder | View::NewProject(_) => ("Create", Action::Submit, ButtonVariant::Submit),
-        View::CloneUrl => ("Continue", Action::Submit, ButtonVariant::Submit),
         View::Edit { .. } => ("Save", Action::Submit, ButtonVariant::Submit),
         View::Remove(_) => ("Remove project", Action::Submit, ButtonVariant::Danger),
         _ => return None,
@@ -314,7 +310,7 @@ fn button(label: &str, variant: ButtonVariant, action: Action, disabled: bool, t
         .control_size(Size::Compact.kit())
         .disabled(disabled)
         .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Palette(PaletteMsg::Project(action.clone())), tx);
+            s.project_action(action.clone(), tx);
         })
         .build(&t.overlay)
 }
@@ -338,23 +334,17 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
                 .role("alert"),
         );
     }
-    if page.pending() && !matches!(page.data, Some(ProjectReply::Clone(_))) {
+    if page.pending() {
         body = body.child(status("Working…", t));
     }
     match (&page.view, &page.data) {
-        (View::Folders(destination), Some(ProjectReply::Folders(data))) => {
-            body = folders_context(body, destination, data, page, count, t);
-        }
-        (View::Cloning, Some(ProjectReply::Clone(clone))) => {
-            body = cloning_context(body, &clone.state, t);
+        (View::Folders(_), Some(ProjectReply::Folders(data))) => {
+            body = folders_context(body, data, page, count, t);
         }
         (View::Settings(project) | View::Icon(project), _) => {
             if let Some(project) = s.model.cache().project(project) {
                 body = body.child(settings::preview(project, t));
             }
-        }
-        (View::NewProject(parent), _) => {
-            body = body.child(status(&format!("Create in {parent}"), t));
         }
         (View::Remove(project), _) => {
             body = body.child(status(
@@ -392,18 +382,11 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
 
 fn folders_context(
     mut body: El,
-    destination: &Destination,
     data: &viz_client::protocol::FolderEntries,
     page: &ProjectPage,
     count: usize,
     t: &Theme,
 ) -> El {
-    if let Destination::Clone { name, .. } = destination {
-        body = body.child(status(
-            &format!("Clone into {}/{}", data.path.trim_end_matches('/'), name),
-            t,
-        ));
-    }
     let mut location = row().gap(S8).center_y().child(
         text(&data.path)
             .font(t.mono_small)
@@ -439,64 +422,11 @@ fn folders_context(
         page.pending(),
         t,
     ));
-    if data.issue.is_none() {
-        tools = tools.child(button(
-            "New folder",
-            ButtonVariant::Outline,
-            push(View::NewFolder),
-            page.pending(),
-            t,
-        ));
-        if !data.git && *destination == Destination::Add {
-            tools = tools.child(button(
-                "Initialize Git",
-                ButtonVariant::Outline,
-                Action::Init,
-                page.pending(),
-                t,
-            ));
-        }
-    }
     body = body.child(tools);
     if let Some(issue) = data.issue {
         body = body.child(status(issue_label(issue), t));
     } else if count == 0 {
         body = body.child(status("No matching directories", t));
-    }
-    body
-}
-
-fn cloning_context(mut body: El, state: &CloneState, t: &Theme) -> El {
-    match state {
-        CloneState::Running { phase, percent } => {
-            let phase = match phase {
-                viz_client::protocol::ClonePhase::Preparing => "Preparing",
-                viz_client::protocol::ClonePhase::Counting => "Counting objects",
-                viz_client::protocol::ClonePhase::Compressing => "Compressing objects",
-                viz_client::protocol::ClonePhase::Receiving => "Receiving objects",
-                viz_client::protocol::ClonePhase::Resolving => "Resolving deltas",
-                viz_client::protocol::ClonePhase::CheckingOut => "Checking out files",
-            };
-            let fraction = percent.map(|pct| f32::from(pct.min(100)) / 100.0);
-            body = body.child(
-                rune_kit::Progress::new(fraction)
-                    .label(phase)
-                    .show_value()
-                    .build(&t.overlay),
-            );
-            body = body.child(button(
-                "Cancel clone",
-                ButtonVariant::Outline,
-                Action::CancelClone,
-                false,
-                t,
-            ));
-        }
-        CloneState::Completed { project } => {
-            body = body.child(status(&format!("Cloned {project}"), t));
-        }
-        CloneState::Failed { message } => body = body.child(status(message, t)),
-        CloneState::Cancelled => body = body.child(status("Clone cancelled", t)),
     }
     body
 }
@@ -515,23 +445,4 @@ pub fn footer(page: &ProjectPage, t: &Theme) -> Option<El> {
         ));
     }
     None
-}
-
-fn sources() -> Vec<OptionRow> {
-    vec![
-        OptionRow::new(
-            "New project",
-            &ui::FOLDER_GIT2,
-            push(View::Folders(Destination::NewProject)),
-        )
-        .detail("Create a folder and initialize Git"),
-        OptionRow::new(
-            "Local folder",
-            &ui::FOLDER_OPEN,
-            push(View::Folders(Destination::Add)),
-        )
-        .detail("Browse folders on the connected environment"),
-        OptionRow::new("Git URL", &ui::GIT_BRANCH, push(View::CloneUrl))
-            .detail("Clone a repository from a URL"),
-    ]
 }

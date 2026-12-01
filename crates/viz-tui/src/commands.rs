@@ -10,7 +10,6 @@ pub enum Builtin {
     Search,
     Model,
     Thinking,
-    Access,
     Harness,
     Settings,
     Worktree,
@@ -82,13 +81,6 @@ pub const BUILTINS: &[Spec] = &[
         &["effort"],
         None,
         "Choose the thinking level",
-    ),
-    spec(
-        Builtin::Access,
-        "access",
-        &["mode"],
-        None,
-        "Choose what the agent may do without asking",
     ),
     spec(
         Builtin::Harness,

@@ -10,7 +10,6 @@ use crate::{
     motion,
     theme::{CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, S4, S6, S8, S12, Size, Theme},
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Delegated task outcome card delivered back into its parent thread.
@@ -127,13 +126,7 @@ fn task_result_heading(
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::OpenThreadLink {
-                            thread: child,
-                            environment: Some(environment.clone()),
-                        }),
-                        tx,
-                    );
+                    s.timeline_open_thread_link(child, Some(environment.clone()), tx);
                 })
                 .build(&t.k)
                 .key("open"),

@@ -1,0 +1,789 @@
+//! Shared client presentation copy for tools, durations, counts, and status
+//! lines.
+//!
+//! Keeps human-readable wording consistent across the TUI, desktop app, and CLI
+//! frontends without pulling UI toolkit dependencies into `viz-client`.
+
+use viz_protocol::{
+    CompactionStatus, FileOperation, Location, StopReason, ToolCall, ToolCallStatus, ToolPayload,
+};
+
+/// Maximum characters kept for a single-line tool detail summary.
+pub const TOOL_DETAIL_CHARS: usize = 96;
+
+/// Semantic category of a tool call for verbs, icons, and work-group summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolAction {
+    /// Shell command execution.
+    Command,
+    /// File read / inspection.
+    Read,
+    /// File creation / full write.
+    Write,
+    /// File edit / patch.
+    Edit,
+    /// File deletion.
+    Delete,
+    /// File move / rename.
+    Move,
+    /// Codebase or web search / grep / glob.
+    Search,
+    /// Web or URL fetch.
+    Fetch,
+    /// Any other harness or MCP tool.
+    Other,
+}
+
+impl ToolAction {
+    /// Derives the semantic action from a normalized [`ToolPayload`].
+    #[must_use]
+    pub const fn from_payload(payload: &ToolPayload) -> Self {
+        match payload {
+            ToolPayload::Execute { .. } => Self::Command,
+            ToolPayload::Read { .. } => Self::Read,
+            ToolPayload::Edit { operation, .. } => match operation {
+                FileOperation::Write => Self::Write,
+                FileOperation::Edit => Self::Edit,
+                FileOperation::Delete => Self::Delete,
+                FileOperation::Move => Self::Move,
+            },
+            ToolPayload::Search { .. } => Self::Search,
+            ToolPayload::Fetch { .. } => Self::Fetch,
+            ToolPayload::Mcp { .. } | ToolPayload::Other { .. } => Self::Other,
+        }
+    }
+
+    /// Standard verb for this action in active (`Running`, `Reading`) or
+    /// settled (`Ran`, `Read`, `Edited`) tense. Returns `None` for
+    /// [`Self::Other`].
+    #[must_use]
+    pub const fn verb(self, active: bool) -> Option<&'static str> {
+        match (self, active) {
+            (Self::Command, true) => Some("Running"),
+            (Self::Command, false) => Some("Ran"),
+            (Self::Read, true) => Some("Reading"),
+            (Self::Read, false) => Some("Read"),
+            (Self::Write, true) => Some("Writing"),
+            (Self::Write, false) => Some("Wrote"),
+            (Self::Edit, true) => Some("Editing"),
+            (Self::Edit, false) => Some("Edited"),
+            (Self::Delete, true) => Some("Deleting"),
+            (Self::Delete, false) => Some("Deleted"),
+            (Self::Move, true) => Some("Moving"),
+            (Self::Move, false) => Some("Moved"),
+            (Self::Search, true) => Some("Searching"),
+            (Self::Search, false) => Some("Searched"),
+            (Self::Fetch, true) => Some("Fetching"),
+            (Self::Fetch, false) => Some("Fetched"),
+            (Self::Other, _) => None,
+        }
+    }
+
+    /// True when the action mutates files on disk.
+    #[must_use]
+    pub const fn is_file_mutation(self) -> bool {
+        matches!(self, Self::Write | Self::Edit | Self::Delete | Self::Move)
+    }
+}
+
+/// Structured display parts for one tool call.
+///
+/// Rich clients (desktop) can style verb, filetype icon, target, and line range
+/// separately while plain clients (TUI, accessibility labels) can join them via
+/// [`Self::label`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPresentation {
+    /// Semantic tool action category.
+    pub action: ToolAction,
+    /// Leading verb or humanized tool name (e.g. `"Read"`, `"Edited"`,
+    /// `"Ran"`).
+    pub verb: String,
+    /// Primary subject after the verb (relative path, command first line,
+    /// query, URL, or detail).
+    pub target: Option<String>,
+    /// Original file path when the call operates on a file (used for filetype
+    /// icons & previews).
+    pub file_path: Option<String>,
+    /// Formatted one-based line range suffix (`"#L1-51"` or `"#L42"`).
+    pub line_range: Option<String>,
+    /// Fuller tooltip when `target` is shortened or relativized.
+    pub tooltip: Option<String>,
+    /// True when `target` represents a command or code snippet.
+    pub mono_target: bool,
+}
+
+impl ToolPresentation {
+    /// Single-line canonical label (e.g. `"Read src/main.rs #L1-51"`, `"Edited
+    /// Cargo.toml"`, `"Ran cargo test"`).
+    #[must_use]
+    pub fn label(&self) -> String {
+        let mut out = self.verb.clone();
+        if let Some(target) = &self.target
+            && !target.is_empty()
+        {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(target);
+        }
+        if let Some(range) = &self.line_range {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(range);
+        }
+        out
+    }
+}
+
+/// Builds the canonical [`ToolPresentation`] for a normalized [`ToolCall`].
+///
+/// When `cwd` is provided, file paths inside `cwd` are displayed relative to it
+/// while keeping the original path in `file_path` and `tooltip`.
+#[must_use]
+pub fn describe_tool(tool: &ToolCall, cwd: Option<&str>) -> ToolPresentation {
+    let action = ToolAction::from_payload(&tool.payload);
+    let active = matches!(
+        tool.status,
+        ToolCallStatus::Pending | ToolCallStatus::InProgress
+    );
+
+    match &tool.payload {
+        ToolPayload::Execute { command, .. } => {
+            describe_execute(tool, command.as_deref(), action, active)
+        }
+        ToolPayload::Read { targets } | ToolPayload::Edit { targets, .. } => {
+            describe_file_tool(tool, targets, cwd, action, active)
+        }
+        ToolPayload::Search { query, matches } => {
+            describe_search(tool, query.as_deref(), matches.len(), active)
+        }
+        ToolPayload::Fetch { url, .. } => describe_fetch(tool, url.as_deref(), active),
+        ToolPayload::Mcp { summary } | ToolPayload::Other { summary } => {
+            describe_other(tool, summary.as_deref(), action)
+        }
+    }
+}
+
+fn describe_execute(
+    tool: &ToolCall,
+    command: Option<&str>,
+    action: ToolAction,
+    active: bool,
+) -> ToolPresentation {
+    let raw = command
+        .or_else(|| (tool.title != tool.id).then_some(tool.title.as_str()))
+        .unwrap_or_default()
+        .trim();
+    let raw = raw.strip_prefix("$ ").unwrap_or(raw).trim();
+    let short = first_line_truncated(raw, TOOL_DETAIL_CHARS);
+    let verb = action.verb(active).unwrap_or("Ran").to_owned();
+    if short.is_empty() {
+        ToolPresentation {
+            action,
+            verb: format!("{verb} command"),
+            target: None,
+            file_path: None,
+            line_range: None,
+            tooltip: None,
+            mono_target: false,
+        }
+    } else {
+        ToolPresentation {
+            action,
+            verb,
+            target: Some(short.clone()),
+            file_path: None,
+            line_range: None,
+            tooltip: (raw != short).then(|| raw.to_owned()),
+            mono_target: true,
+        }
+    }
+}
+
+fn describe_file_tool(
+    tool: &ToolCall,
+    targets: &[viz_protocol::FileTarget],
+    cwd: Option<&str>,
+    action: ToolAction,
+    active: bool,
+) -> ToolPresentation {
+    let verb = action.verb(active).unwrap_or("Used").to_owned();
+    let primary = targets.first().or_else(|| tool.locations.first());
+    if let Some(target) = primary {
+        let rel = relative_path(&target.path, cwd);
+        let extra = targets.len().saturating_sub(1);
+        let display_target = if extra > 0 {
+            format!("{rel} (+{extra} more)")
+        } else {
+            rel.to_owned()
+        };
+        let tooltip = (rel != target.path || extra > 0).then(|| target.path.clone());
+        ToolPresentation {
+            action,
+            verb,
+            target: Some(display_target),
+            file_path: Some(target.path.clone()),
+            line_range: format_line_range(target.location),
+            tooltip,
+            mono_target: false,
+        }
+    } else {
+        let fallback = (tool.title != tool.id)
+            .then_some(tool.title.as_str())
+            .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
+            .filter(|s| !s.is_empty());
+        ToolPresentation {
+            action,
+            verb,
+            target: fallback,
+            file_path: None,
+            line_range: None,
+            tooltip: None,
+            mono_target: false,
+        }
+    }
+}
+
+fn describe_search(
+    tool: &ToolCall,
+    query: Option<&str>,
+    match_count: usize,
+    active: bool,
+) -> ToolPresentation {
+    let verb = ToolAction::Search
+        .verb(active)
+        .unwrap_or("Searched")
+        .to_owned();
+    let detail = query
+        .or_else(|| (tool.title != tool.id).then_some(tool.title.as_str()))
+        .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
+        .filter(|s| !s.is_empty());
+    let target = match (detail, match_count) {
+        (Some(q), 0) => Some(q),
+        (Some(q), n) => Some(format!("{q} ({n} {})", plural(n, "match", "matches"))),
+        (None, 0) => None,
+        (None, n) => Some(format!("{n} {}", plural(n, "match", "matches"))),
+    };
+    ToolPresentation {
+        action: ToolAction::Search,
+        verb,
+        target,
+        file_path: None,
+        line_range: None,
+        tooltip: query
+            .filter(|q| q.chars().count() > TOOL_DETAIL_CHARS)
+            .map(str::to_owned),
+        mono_target: false,
+    }
+}
+
+fn describe_fetch(tool: &ToolCall, url: Option<&str>, active: bool) -> ToolPresentation {
+    let verb = ToolAction::Fetch
+        .verb(active)
+        .unwrap_or("Fetched")
+        .to_owned();
+    let detail = url
+        .or_else(|| (tool.title != tool.id).then_some(tool.title.as_str()))
+        .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
+        .filter(|s| !s.is_empty());
+    ToolPresentation {
+        action: ToolAction::Fetch,
+        verb,
+        target: detail,
+        file_path: None,
+        line_range: None,
+        tooltip: url
+            .filter(|u| u.chars().count() > TOOL_DETAIL_CHARS)
+            .map(str::to_owned),
+        mono_target: false,
+    }
+}
+
+fn describe_other(tool: &ToolCall, summary: Option<&str>, action: ToolAction) -> ToolPresentation {
+    let raw_name = tool
+        .name
+        .as_deref()
+        .filter(|raw| !raw.is_empty())
+        .or_else(|| tool.kind.as_deref().filter(|raw| !raw.is_empty()))
+        .unwrap_or("tool");
+    let verb = if matches!(raw_name, "tool" | "other" | "") {
+        if tool.title != tool.id && !tool.title.trim().is_empty() {
+            first_line_truncated(&tool.title, TOOL_DETAIL_CHARS)
+        } else {
+            "Tool".to_owned()
+        }
+    } else {
+        humanize_tool_name(raw_name)
+    };
+    let detail = summary
+        .or_else(|| (tool.title != tool.id).then_some(tool.title.as_str()))
+        .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
+        .filter(|s| !s.is_empty() && s != &verb && s != raw_name);
+    ToolPresentation {
+        action,
+        verb,
+        target: detail,
+        file_path: None,
+        line_range: None,
+        tooltip: None,
+        mono_target: false,
+    }
+}
+
+/// Counts of work actions in a contiguous work burst for summarizing nested
+/// groups (e.g. `"Read 3 files, ran 2 commands"` or `"Edited 2 files, ran 1
+/// command"`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WorkSummaryCounts {
+    pub edits: usize,
+    pub commands: usize,
+    pub reads: usize,
+    pub searches: usize,
+    pub fetches: usize,
+    pub thoughts: usize,
+    pub other: usize,
+}
+
+impl WorkSummaryCounts {
+    /// Records one tool call action.
+    pub const fn record_tool(&mut self, action: ToolAction) {
+        match action {
+            ToolAction::Edit | ToolAction::Write | ToolAction::Delete | ToolAction::Move => {
+                self.edits += 1;
+            }
+            ToolAction::Command => self.commands += 1,
+            ToolAction::Read => self.reads += 1,
+            ToolAction::Search => self.searches += 1,
+            ToolAction::Fetch => self.fetches += 1,
+            ToolAction::Other => self.other += 1,
+        }
+    }
+
+    /// Records one reasoning block.
+    pub const fn record_thought(&mut self) {
+        self.thoughts += 1;
+    }
+
+    /// Total tool calls recorded (excluding thoughts).
+    #[must_use]
+    pub const fn total_tools(&self) -> usize {
+        self.edits + self.commands + self.reads + self.searches + self.fetches + self.other
+    }
+
+    /// Formats a concise capitalized summary line for a nested work burst.
+    #[must_use]
+    pub fn format(&self) -> String {
+        if self.total_tools() == 0 && self.thoughts > 0 {
+            return if self.thoughts == 1 {
+                "Thought through the problem".to_owned()
+            } else {
+                format!("{} reasoning steps", self.thoughts)
+            };
+        }
+
+        let mut clauses = Vec::new();
+        if self.edits > 0 {
+            clauses.push(format!(
+                "edited {} {}",
+                self.edits,
+                plural(self.edits, "file", "files")
+            ));
+        }
+        if self.reads > 0 && self.searches > 0 && (self.edits > 0 || self.commands > 0) {
+            let explored = self.reads + self.searches;
+            clauses.push(format!(
+                "explored {explored} {}",
+                plural(explored, "file", "files")
+            ));
+        } else {
+            if self.reads > 0 {
+                clauses.push(format!(
+                    "read {} {}",
+                    self.reads,
+                    plural(self.reads, "file", "files")
+                ));
+            }
+            if self.searches > 0 {
+                clauses.push(format!(
+                    "searched {} {}",
+                    self.searches,
+                    plural(self.searches, "pattern", "patterns")
+                ));
+            }
+        }
+        if self.commands > 0 {
+            clauses.push(format!(
+                "ran {} {}",
+                self.commands,
+                plural(self.commands, "command", "commands")
+            ));
+        }
+        if self.fetches > 0 {
+            clauses.push(format!(
+                "fetched {} {}",
+                self.fetches,
+                plural(self.fetches, "page", "pages")
+            ));
+        }
+        if self.other > 0 {
+            clauses.push(format!(
+                "used {} {}",
+                self.other,
+                plural(self.other, "tool", "tools")
+            ));
+        }
+
+        let mut joined = if clauses.is_empty() {
+            "worked".to_owned()
+        } else {
+            clauses.join(", ")
+        };
+        capitalize_first(&mut joined);
+        joined
+    }
+}
+
+/// Formats a one-based inclusive [`Location`] as `"#L1-51"` or `"#L42"`.
+#[must_use]
+pub fn format_line_range(location: Location) -> Option<String> {
+    let start = location.line.filter(|&line| line > 0)?;
+    Some(
+        location
+            .end_line
+            .filter(|&end| end > start)
+            .map_or_else(|| format!("#L{start}"), |end| format!("#L{start}-{end}")),
+    )
+}
+
+/// Formats elapsed or completed duration concisely (`"5s"`, `"2m 14s"`,
+/// `"22m"`, `"1h 4m"`).
+#[must_use]
+pub fn format_duration(ms: i64) -> String {
+    let secs = ms.max(0) / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    }
+}
+
+/// Formats a reasoning row header such as `"Thinking…"`, `"Thought for 11s"`,
+/// or `"Thought"`.
+#[must_use]
+pub fn format_thought_label(duration_ms: Option<i64>, streaming: bool) -> String {
+    if streaming {
+        return duration_ms.filter(|&ms| ms >= 1_000).map_or_else(
+            || "Thinking…".to_owned(),
+            |ms| format!("Thinking ({})", format_duration(ms)),
+        );
+    }
+    duration_ms.filter(|&ms| ms >= 1_000).map_or_else(
+        || "Thought".to_owned(),
+        |ms| format!("Thought for {}", format_duration(ms)),
+    )
+}
+
+/// Formats a settled turn fold header (`"Worked for 22m"`, `"Thought for 11s"`,
+/// `"You stopped after 14s"`, `"Worked · 4 steps"`).
+#[must_use]
+pub fn format_worked_label(
+    duration_ms: Option<i64>,
+    steps: usize,
+    only_thought: bool,
+    interrupted: bool,
+    continued: bool,
+) -> String {
+    let duration = duration_ms.filter(|&ms| ms >= 500).map(format_duration);
+    if interrupted {
+        return duration.map_or_else(
+            || "You stopped".to_owned(),
+            |dur| format!("You stopped after {dur}"),
+        );
+    }
+    if continued {
+        return duration.map_or_else(
+            || "Continued".to_owned(),
+            |dur| format!("Continued for {dur}"),
+        );
+    }
+    if only_thought {
+        return duration.map_or_else(|| "Thought".to_owned(), |dur| format!("Thought for {dur}"));
+    }
+    duration.map_or_else(
+        || format!("Worked · {steps} {}", plural(steps, "step", "steps")),
+        |dur| format!("Worked for {dur}"),
+    )
+}
+
+/// Formats a byte count such as `"2.4 MB"` or `"42 KB"`.
+#[must_use]
+pub fn format_bytes(size: u64) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "display only")]
+    let value = size as f64;
+    if size >= 1_000_000 {
+        format!("{:.1} MB", value / 1_000_000.0)
+    } else if size >= 1_000 {
+        format!("{:.0} KB", value / 1_000.0)
+    } else {
+        format!("{size} bytes")
+    }
+}
+
+/// Formats a token count such as `"12.3k"` or `"1.2M"`.
+#[must_use]
+pub fn format_tokens(count: u64) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "display only")]
+    let value = count as f64;
+    if count >= 1_000_000 {
+        format!("{:.1}M", value / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}k", value / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+/// Formats a compaction status banner consistently across clients.
+#[must_use]
+pub fn format_compaction_label(
+    status: CompactionStatus,
+    tokens_before: Option<u64>,
+    tokens_after: Option<u64>,
+    error: Option<&str>,
+) -> String {
+    match status {
+        CompactionStatus::InProgress => "Compacting context…".to_owned(),
+        CompactionStatus::Completed => match (tokens_before, tokens_after) {
+            (Some(before), Some(after)) => format!(
+                "Compacted context ({} → {})",
+                format_tokens(before),
+                format_tokens(after)
+            ),
+            _ => "Compacted context".to_owned(),
+        },
+        CompactionStatus::Failed => match error {
+            Some(err) if !err.is_empty() => format!("Compaction failed: {err}"),
+            _ => "Compaction failed".to_owned(),
+        },
+        CompactionStatus::Cancelled => "Compaction cancelled".to_owned(),
+    }
+}
+
+/// Canonical wording for non-default run stop reasons.
+#[must_use]
+pub const fn format_stop_reason(reason: &StopReason) -> Option<&'static str> {
+    match reason {
+        StopReason::Cancelled | StopReason::Interrupted => Some("Interrupted"),
+        StopReason::Steered => Some("Steered"),
+        StopReason::MaxTokens => Some("Stopped: output limit reached"),
+        StopReason::MaxTurnRequests => Some("Stopped: turn request limit reached"),
+        StopReason::Refusal => Some("The model refused"),
+        StopReason::Error => Some("The run failed"),
+        StopReason::EndTurn | StopReason::Other(_) => None,
+    }
+}
+
+/// Strips `cwd` from `path` when `path` lies inside `cwd`.
+#[must_use]
+pub fn relative_path<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
+    cwd.and_then(|dir| path.strip_prefix(dir.trim_end_matches('/')))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(path)
+}
+
+/// Splits `path` into its directory prefix (with trailing slash) and filename.
+#[must_use]
+pub fn split_path(path: &str) -> (&str, &str) {
+    let trimmed = path.trim_end_matches('/');
+    trimmed
+        .rfind('/')
+        .map_or(("", trimmed), |cut| (&trimmed[..=cut], &trimmed[cut + 1..]))
+}
+
+/// Converts an MCP or harness tool identifier into readable words.
+#[must_use]
+pub fn humanize_tool_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        let action = tool
+            .split(['_', '-', ' ', '.'])
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!("{server} · {action}");
+    }
+    let name = name.rsplit("__").next().unwrap_or(name);
+    let mut words = name
+        .split(['_', '-', ' ', '.'])
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    capitalize_first(&mut words);
+    words
+}
+
+/// First non-empty trimmed line of `text`, truncated to `max_chars` with an
+/// ellipsis when anything was omitted.
+#[must_use]
+pub fn first_line_truncated(text: &str, max_chars: usize) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let cut = match first.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &first[..idx]),
+        None => first.to_owned(),
+    };
+    if lines.next().is_some() && !cut.ends_with('…') {
+        format!("{cut} …")
+    } else {
+        cut
+    }
+}
+
+/// Picks singular or plural noun form for `n`.
+#[must_use]
+pub const fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
+fn capitalize_first(text: &mut String) {
+    if let Some(first) = text.chars().next() {
+        let upper: String = first.to_uppercase().collect();
+        text.replace_range(..first.len_utf8(), &upper);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{FileTarget, SearchMatch};
+
+    use super::*;
+
+    fn sample_call(payload: ToolPayload, status: ToolCallStatus) -> ToolCall {
+        let mut call = ToolCall::new("call-1".into());
+        call.payload = payload;
+        call.status = status;
+        call
+    }
+
+    #[test]
+    fn describes_read_with_relative_path_and_line_range() {
+        let call = sample_call(
+            ToolPayload::Read {
+                targets: vec![FileTarget {
+                    path: "/repo/docs/ASTRA_HANDOFF.md".into(),
+                    location: Location {
+                        line: Some(1),
+                        end_line: Some(51),
+                    },
+                }],
+            },
+            ToolCallStatus::Completed,
+        );
+        let pres = describe_tool(&call, Some("/repo"));
+        assert_eq!(pres.action, ToolAction::Read);
+        assert_eq!(pres.verb, "Read");
+        assert_eq!(pres.target.as_deref(), Some("docs/ASTRA_HANDOFF.md"));
+        assert_eq!(pres.line_range.as_deref(), Some("#L1-51"));
+        assert_eq!(pres.label(), "Read docs/ASTRA_HANDOFF.md #L1-51");
+        assert_eq!(pres.tooltip.as_deref(), Some("/repo/docs/ASTRA_HANDOFF.md"));
+    }
+
+    #[test]
+    fn describes_edit_and_active_tense() {
+        let mut call = sample_call(
+            ToolPayload::Edit {
+                operation: FileOperation::Edit,
+                targets: vec![FileTarget {
+                    path: "/repo/src/lib.rs".into(),
+                    location: Location {
+                        line: None,
+                        end_line: None,
+                    },
+                }],
+            },
+            ToolCallStatus::InProgress,
+        );
+        assert_eq!(
+            describe_tool(&call, Some("/repo")).label(),
+            "Editing src/lib.rs"
+        );
+        call.status = ToolCallStatus::Completed;
+        assert_eq!(
+            describe_tool(&call, Some("/repo")).label(),
+            "Edited src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn describes_command_and_strips_dollar_prefix() {
+        let call = sample_call(
+            ToolPayload::Execute {
+                command: Some("$ cargo test --workspace".into()),
+                timeout_ms: None,
+            },
+            ToolCallStatus::Completed,
+        );
+        let pres = describe_tool(&call, None);
+        assert_eq!(pres.verb, "Ran");
+        assert_eq!(pres.target.as_deref(), Some("cargo test --workspace"));
+        assert!(pres.mono_target);
+        assert_eq!(pres.label(), "Ran cargo test --workspace");
+    }
+
+    #[test]
+    fn describes_search_with_matches() {
+        let call = sample_call(
+            ToolPayload::Search {
+                query: Some("ToolPayload".into()),
+                matches: vec![SearchMatch::Web {
+                    url: "https://example.com".into(),
+                    snippet: "match".into(),
+                }],
+            },
+            ToolCallStatus::Completed,
+        );
+        assert_eq!(
+            describe_tool(&call, None).label(),
+            "Searched ToolPayload (1 match)"
+        );
+    }
+
+    #[test]
+    fn formats_work_summary_and_durations() {
+        let mut counts = WorkSummaryCounts::default();
+        counts.record_tool(ToolAction::Read);
+        counts.record_tool(ToolAction::Read);
+        counts.record_tool(ToolAction::Command);
+        assert_eq!(counts.format(), "Read 2 files, ran 1 command");
+
+        counts.record_tool(ToolAction::Search);
+        assert_eq!(counts.format(), "Explored 3 files, ran 1 command");
+
+        assert_eq!(format_duration(11_400), "11s");
+        assert_eq!(format_duration(22 * 60_000), "22m");
+        assert_eq!(format_duration(75_000), "1m 15s");
+        assert_eq!(format_thought_label(Some(11_000), false), "Thought for 11s");
+        assert_eq!(format_thought_label(None, true), "Thinking…");
+    }
+}

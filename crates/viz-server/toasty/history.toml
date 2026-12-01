@@ -44,3 +44,8 @@ snapshot_name = ""
 id = 27
 name = "0027_run_resume.sql"
 snapshot_name = ""
+
+[[migrations]]
+id = 28
+name = "0028_strip_features.sql"
+snapshot_name = ""

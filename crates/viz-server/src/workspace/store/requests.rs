@@ -1,12 +1,11 @@
-//! Harness requests and the access modes chosen for threads and projects.
+//! Persisted harness question requests.
 
 use toasty::{Executor, Json, Model};
 use viz_protocol::{
-    AccessMode, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId,
-    Withdrawal,
+    HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId, Withdrawal,
 };
 
-use super::{now, threads::StoredThread};
+use super::now;
 use crate::{
     error::Error,
     workspace::decisions::requests::{self, Command},
@@ -93,51 +92,6 @@ impl StoredRequest {
     }
 }
 
-#[derive(Debug, Model)]
-#[table = "project_access"]
-#[key(project, harness)]
-pub(in crate::workspace) struct StoredProjectAccess {
-    project: String,
-    harness: String,
-    #[column(type = text)]
-    access: Json<AccessMode>,
-}
-
-pub(in crate::workspace) async fn read_chosen_access(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-) -> Result<(Option<AccessMode>, Option<AccessMode>), Error> {
-    let fields = StoredThread::fields();
-    let (chosen, project, harness) =
-        StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-            .select((fields.access(), fields.project(), fields.harness()))
-            .first()
-            .exec(db)
-            .await?
-            .ok_or(Error::NoThread(thread))?;
-    Ok((
-        chosen.map(|mode| mode.0),
-        project_access(db, project, harness).await?,
-    ))
-}
-
-pub(super) async fn project_access(
-    db: &mut dyn Executor,
-    project: Option<String>,
-    harness: String,
-) -> Result<Option<AccessMode>, Error> {
-    Ok(if let Some(project) = project {
-        StoredProjectAccess::filter_by_project_and_harness(project, harness)
-            .select(StoredProjectAccess::fields().access())
-            .first()
-            .exec(db)
-            .await?
-            .map(|mode| mode.0)
-    } else {
-        None
-    })
-}
-
 /// SQLite generates `pending` from the inserted request state.
 pub(in crate::workspace) async fn insert_request(
     db: &mut dyn Executor,
@@ -199,34 +153,4 @@ pub(in crate::workspace) async fn withdraw_pending(
         }
     }
     Ok(threads)
-}
-
-pub(in crate::workspace) async fn save_thread_access(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    access: Option<AccessMode>,
-) -> Result<(), Error> {
-    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .update()
-        .access(access.map(Json))
-        .exec(db)
-        .await?;
-    Ok(())
-}
-
-pub(in crate::workspace) async fn save_project_access(
-    db: &mut dyn Executor,
-    project: &str,
-    harness: &str,
-    access: Option<AccessMode>,
-) -> Result<(), Error> {
-    if let Some(access) = access {
-        StoredProjectAccess::upsert_by_project_and_harness(project, harness)
-            .access(Json(access))
-            .exec(db)
-            .await?;
-    } else {
-        StoredProjectAccess::delete_by_project_and_harness(db, project, harness).await?;
-    }
-    Ok(())
 }

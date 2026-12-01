@@ -17,10 +17,7 @@ use crate::{
         reconcile::{StoredBlobRelease, StoredWorktreeRelease},
         runs::StoredRun,
         sessions::StoredCatalog,
-        store::{
-            SearchEntry, StoredEntry, StoredProject, StoredProjectAccess, StoredRequest,
-            StoredThread,
-        },
+        store::{SearchEntry, StoredEntry, StoredProject, StoredRequest, StoredThread},
         thread::StoredLaunch,
     },
 };
@@ -38,7 +35,6 @@ fn models() -> toasty::ModelSet {
         StoredEntry,
         StoredFollowUp,
         StoredRequest,
-        StoredProjectAccess,
         StoredHarnessStatus,
         StoredCatalog,
         StoredTaskReceipt,

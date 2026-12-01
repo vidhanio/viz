@@ -5,9 +5,7 @@
 
 use std::borrow::Cow;
 
-use viz_client::protocol::{
-    AccessKind, AccessMode, ConfigOption, OptionChoice, OptionKind, OptionValue, ThreadId,
-};
+use viz_client::protocol::{ConfigOption, OptionChoice, OptionKind, OptionValue};
 
 use super::{
     Model, ModelLevels, ModelMenuState, ModelRef, OptionRole, PickerList, PickerScope, RailTab,
@@ -263,81 +261,6 @@ pub fn context_badge<'a>(scope: &PickerScope<'a>) -> Option<&'a str> {
             .find(|choice| choice.value == *value)
             .map(|choice| choice.name.as_str()),
         _ => None,
-    }
-}
-
-/// The access modes a draft or thread can run in.
-#[derive(Debug, Clone, Copy)]
-pub struct AccessView<'a> {
-    /// The mode in effect.
-    pub current: &'a AccessMode,
-    /// Modes the harness offers.
-    pub modes: &'a [AccessMode],
-    /// The thread to apply to; `None` for a draft.
-    pub thread: Option<ThreadId>,
-}
-
-impl AccessView<'_> {
-    /// Index of the current mode in [`Self::modes`].
-    #[must_use]
-    pub fn current_index(&self) -> Option<usize> {
-        self.modes.iter().position(|mode| mode == self.current)
-    }
-}
-
-/// Access modes for the current draft, Home composer, or thread, when its
-/// harness offers any.
-#[must_use]
-pub fn access_view(model: &Model) -> Option<AccessView<'_>> {
-    if let Some(draft) = model.selection.new_thread() {
-        let harness = model.resolve_launch_harness(Some(draft))?;
-        let offered = harness.access.as_slice();
-        let current = draft
-            .access
-            .as_ref()
-            .and_then(|chosen| offered.iter().find(|mode| *mode == chosen))
-            .or_else(|| offered.iter().find(|mode| mode.kind == AccessKind::Full))
-            .or_else(|| offered.first())?;
-        return Some(AccessView {
-            current,
-            modes: offered,
-            thread: None,
-        });
-    }
-    if model.selection.selected().is_none() {
-        if !model.connected() || !model.cache().has_projects() {
-            return None;
-        }
-        let harness = model.resolve_launch_harness(None)?;
-        let offered = harness.access.as_slice();
-        let current = offered
-            .iter()
-            .find(|mode| mode.kind == AccessKind::Full)
-            .or_else(|| offered.first())?;
-        return Some(AccessView {
-            current,
-            modes: offered,
-            thread: None,
-        });
-    }
-    let thread = model.selection.selected()?;
-    let access = &model.thread_state()?.access;
-    (!access.modes.is_empty()).then_some(AccessView {
-        current: &access.current,
-        modes: &access.modes,
-        thread: Some(thread),
-    })
-}
-
-/// What an access kind lets the agent do, for the access popover.
-#[must_use]
-pub const fn access_summary(kind: AccessKind) -> &'static str {
-    match kind {
-        AccessKind::Full => "Runs commands and edits files without asking.",
-        AccessKind::Auto => "Decides most actions itself and asks about risky ones.",
-        AccessKind::AcceptEdits => "Edits files freely and asks before running commands.",
-        AccessKind::Ask => "Asks before every edit and command.",
-        AccessKind::ReadOnly => "Reads and plans without changing anything.",
     }
 }
 

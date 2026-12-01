@@ -12,7 +12,6 @@ use crate::{OptionValue, Patch};
 #[serde(default, rename_all = "camelCase")]
 pub struct ProjectSettings {
     pub icon: ProjectIcon,
-    pub pinned: bool,
     pub order: Option<i64>,
     pub archived: bool,
     pub default_harness: Option<String>,
@@ -22,7 +21,6 @@ pub struct ProjectSettings {
     pub base_branch: Option<String>,
     pub branch_prefix: Option<String>,
     pub additional_directories: Vec<String>,
-    pub auto_settle: Option<ProjectAutoSettle>,
 }
 
 /// A patch omits untouched fields. Nullable preferences use explicit set or
@@ -31,7 +29,6 @@ pub struct ProjectSettings {
 #[serde(default, rename_all = "camelCase")]
 pub struct ProjectSettingsPatch {
     pub icon: Option<ProjectIcon>,
-    pub pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub order: Patch<i64>,
     pub archived: Option<bool>,
@@ -46,8 +43,6 @@ pub struct ProjectSettingsPatch {
     #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub branch_prefix: Patch<String>,
     pub additional_directories: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Patch::is_keep")]
-    pub auto_settle: Patch<ProjectAutoSettle>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -56,13 +51,6 @@ pub enum DefaultCheckout {
     #[default]
     Local,
     NewWorktree,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum ProjectAutoSettle {
-    Never,
-    AfterDays { days: u16 },
 }
 
 /// Icon selection advertised in project summaries.

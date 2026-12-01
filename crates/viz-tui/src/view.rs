@@ -12,7 +12,6 @@ use viz_client::protocol::{RequestBody, WorktreeTarget, question_fields};
 
 use super::{
     app::{Agent, App, CompletionKind, Standing, request_choices},
-    osc,
     picker::truncate,
     render, theme,
     transcript::Tail,
@@ -90,10 +89,11 @@ fn tail(app: &App, width: u16) -> Vec<Line<'static>> {
         .outbox
         .iter()
         .map(|outgoing| Tail::Committed(&outgoing.entry));
+    let cwd = app.state.as_ref().map(|state| state.cwd.as_str());
     for row in outgoing.chain(app.transcript.tail()) {
         let rendered = match row {
-            Tail::Committed(entry) => render::entry(entry, app.options),
-            Tail::Live(entry) => render::transcript(entry, app.options),
+            Tail::Committed(entry) => render::entry(entry, app.options, cwd),
+            Tail::Live(entry) => render::transcript(entry, app.options, cwd),
         };
         if !rendered.is_empty() {
             lines.push(Line::default());
@@ -155,11 +155,7 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
     if !waiting.is_empty() {
         let hint = " · /agents";
         let (prefix, detail) = if waiting.len() == 1 {
-            let reason = match waiting[0].standing {
-                Standing::Waiting(osc::Blocked::Permission) => "needs approval",
-                _ => "has a question",
-            };
-            ("◆ ", format!("{} · {reason}", waiting[0].title))
+            ("◆ ", format!("{} · has a question", waiting[0].title))
         } else {
             let titles: Vec<&str> = waiting.iter().map(|agent| agent.title.as_str()).collect();
             (
@@ -241,37 +237,26 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
     };
     let mut lines = Vec::new();
     let choices = request_choices(request, answering.field);
-    match &request.body {
-        RequestBody::Permission { title, .. } => {
-            lines.push(Line::from(vec![
-                Span::styled("◆ ", theme::warning()),
-                Span::styled("Allow ", theme::bold()),
-                Span::styled(title.clone(), theme::bold()),
-                Span::styled("?", theme::bold()),
-            ]));
+    let RequestBody::Question { message, schema } = &request.body;
+    lines.push(Line::from(vec![
+        Span::styled("◆ ", theme::warning()),
+        Span::styled(message.clone(), theme::bold()),
+    ]));
+    let fields: Vec<_> = question_fields(schema)
+        .into_iter()
+        .filter(|field| field.kind != viz_client::protocol::FieldKind::Unsupported)
+        .collect();
+    if let Some(field) = fields.get(answering.field) {
+        let mut spans = vec![Span::styled(format!("  {}", field.title), theme::accent())];
+        if fields.len() > 1 {
+            spans.push(Span::styled(
+                format!("  ({} of {})", answering.field + 1, fields.len()),
+                theme::dim(),
+            ));
         }
-        RequestBody::Question { message, schema } => {
-            lines.push(Line::from(vec![
-                Span::styled("◆ ", theme::warning()),
-                Span::styled(message.clone(), theme::bold()),
-            ]));
-            let fields: Vec<_> = question_fields(schema)
-                .into_iter()
-                .filter(|field| field.kind != viz_client::protocol::FieldKind::Unsupported)
-                .collect();
-            if let Some(field) = fields.get(answering.field) {
-                let mut spans = vec![Span::styled(format!("  {}", field.title), theme::accent())];
-                if fields.len() > 1 {
-                    spans.push(Span::styled(
-                        format!("  ({} of {})", answering.field + 1, fields.len()),
-                        theme::dim(),
-                    ));
-                }
-                lines.push(Line::from(spans));
-                if let Some(description) = field.description {
-                    lines.push(Line::styled(format!("  {description}"), theme::dim()));
-                }
-            }
+        lines.push(Line::from(spans));
+        if let Some(description) = field.description {
+            lines.push(Line::styled(format!("  {description}"), theme::dim()));
         }
     }
     if let Some(choices) = &choices {
@@ -303,13 +288,10 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
     if let Some(error) = &answering.error {
         lines.push(Line::styled(format!("  {error}"), theme::error()));
     }
-    let hint = match (&request.body, &choices) {
-        (RequestBody::Permission { .. }, _) => "↑↓ choose · enter confirm · esc interrupt",
-        (_, Some(choices)) if choices.multiple => {
-            "↑↓ move · space toggle · enter confirm · esc decline"
-        }
-        (_, Some(_)) => "↑↓ choose · enter confirm · esc decline",
-        (_, None) => "type an answer · enter confirm · esc decline",
+    let hint = match &choices {
+        Some(choices) if choices.multiple => "↑↓ move · space toggle · enter confirm · esc decline",
+        Some(_) => "↑↓ choose · enter confirm · esc decline",
+        None => "type an answer · enter confirm · esc decline",
     };
     lines.push(Line::styled(format!("  {hint}"), theme::dim()));
     wrap::lines(&lines, width)
@@ -514,17 +496,11 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
         vec![Span::styled(notice.clone(), theme::warning())]
     } else {
         let harness = app.harness().map(|harness| harness.name.clone());
-        let access = app
-            .state
-            .as_ref()
-            .map(|state| state.access.current.label.clone())
-            .or_else(|| app.settings.access.as_ref().map(|mode| mode.label.clone()));
         let parts: Vec<String> = [
             child.then(|| "subagent (/parent)".to_owned()),
             harness,
             app.current_value("model"),
             app.current_value("thought_level"),
-            access,
         ]
         .into_iter()
         .flatten()

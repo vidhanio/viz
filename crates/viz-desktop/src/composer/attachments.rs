@@ -15,7 +15,6 @@ use crate::{
         S12, S16, S28, Size, Theme,
     },
     ui,
-    update::{ComposerMsg, Msg},
 };
 
 /// Side length of a Row A media attachment thumbnail tile (`64×64pt`).
@@ -112,7 +111,7 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         .transition(motion::chip_enter())
         .on_press_tx(move |s: &mut Desktop, tx| {
             s.widgets.image_zoom.reset();
-            s.dispatch(Msg::Composer(ComposerMsg::OpenLightbox(Some(index))), tx);
+            s.composer_open_lightbox(Some(index), Some(tx));
         })
         .child(preview);
 
@@ -131,7 +130,7 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .group_opacity(0.0, 1.0)
         .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::RemoveAttachment(index)), tx);
+            s.composer_remove_attachment(index, tx);
         })
         .child(icon(&ui::CLOSE, 11.0).color(t.text_strong).a11y_hidden());
 
@@ -149,7 +148,7 @@ fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
         .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::InsertAttachmentRef(index)), tx);
+            s.composer_insert_attachment_ref(index, tx);
         })
         .build(&t.k)
         .key("insert-reference")
@@ -158,7 +157,7 @@ fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
 fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
     let bytes = attachment.bytes.len();
     let size_label = (bytes > 0).then(|| compact_bytes(bytes as u64));
-    let glyph = rune_kit::file_icon(&attachment.name);
+    let glyph = ui::file_icon(&attachment.name);
 
     let mut item = row()
         .key(format!("attachment-file-{}", attachment.id))
@@ -200,7 +199,7 @@ fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
             .on_press_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(Msg::Composer(ComposerMsg::RemoveAttachment(index)), tx);
+                s.composer_remove_attachment(index, tx);
             })
             .build(&t.k)
             .key("remove"),
@@ -209,7 +208,7 @@ fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
 
 /// Mounts the full-size `rune_kit::Preview` lightbox overlay when an image
 /// attachment thumbnail is open.
-pub fn lightbox(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
+pub fn lightbox(s: &Desktop, window: [f32; 2], reduced: bool, t: &Theme, layer: &mut Vec<El>) {
     let Some(index) = s.model.composer.lightbox else {
         return;
     };
@@ -243,7 +242,6 @@ pub fn lightbox(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
                 )
             },
         );
-    let window = [s.model.panels.window_width, s.model.panels.window_height];
     ui::image_lightbox(
         "lightbox-scrim",
         window,
@@ -251,7 +249,7 @@ pub fn lightbox(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
         picture,
         &s.widgets.image_zoom,
         |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::OpenLightbox(None)), tx);
+            s.composer_open_lightbox(None, Some(tx));
         },
         None,
         reduced,
@@ -277,22 +275,18 @@ fn image_decode_error(s: &Desktop, index: usize) -> Option<String> {
 /// bottom-right so it never overlaps the bottom-left insert button or top-right
 /// close badge.
 fn retry_thumbnail(index: usize, message: &str, t: &Theme) -> El {
-    row()
-        .key("retry")
-        .role("button")
+    rune_kit::IconButton::new(&ui::ROTATE_CW)
         .label("Retry attachment")
         .help(format!("Retry ({message})"))
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(Size::Micro.kit())
+        .on_press(move |s: &mut Desktop| {
+            crate::attachments::retry_draft_image(s, index);
+        })
+        .build(&t.k)
+        .key("retry")
         .pin(None, None, Some(S4), Some(S4))
-        .size(MEDIA_CLOSE, MEDIA_CLOSE)
-        .center()
         .radius(RADIUS_PILL)
         .fill(t.surface_raised)
         .border(HAIRLINE, t.danger)
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            crate::attachments::retry_draft_image(s, index);
-            tx.wake_after(std::time::Duration::from_millis(32));
-        })
-        .child(icon(&ui::ROTATE_CW, 11.0).color(t.danger).a11y_hidden())
 }

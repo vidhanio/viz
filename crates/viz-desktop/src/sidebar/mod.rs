@@ -11,26 +11,31 @@ mod footer;
 mod hover_card;
 pub use hover_card::{thread_preview, wrap_hover_card};
 mod menu;
+mod ops;
+pub use ops::{INLINE_RENAME_INPUT, PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST};
 mod shelves;
 
-use rune::{Color, El, TextStyle, col, icon, row, text};
-use rune_kit::IconButtonVariant;
+use rune::{El, TextStyle, col, row, text};
+use rune_kit::{ButtonVariant, IconButtonVariant};
 
 use crate::{
     app::Desktop,
     model::{ProjectFilter, chord::Chord},
-    motion,
     theme::{
-        HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT,
-        Theme,
+        HAIRLINE, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, Theme,
     },
     ui::{self, ScrollMode},
-    update::{Msg, PaletteMsg, SidebarMsg},
 };
 
 /// Builds the unified triage workspace sidebar and mounts its overlays into
 /// `layer`.
-pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>) -> El {
+pub fn sidebar(
+    s: &Desktop,
+    titlebar_inset: f32,
+    window_width: f32,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
     let now = s.model.clock_ms();
     let outline = &s.widgets.sidebar_outline;
 
@@ -40,10 +45,10 @@ pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>)
     let body = ui::scroll_viewport(
         "sidebar-scroll",
         ScrollMode::Top,
-        shelves::primary_shelves(s, outline, now, t, layer).pb(crate::theme::S12),
+        shelves::primary_shelves(s, outline, window_width, t, layer).pb(crate::theme::S12),
         t,
     );
-    let settled = shelves::settled_drawer(s, outline, now, t, layer);
+    let settled = shelves::settled_drawer(s, outline, window_width, t, layer);
     let bottom = footer::footer(s, t, layer);
 
     let mut root = col()
@@ -61,14 +66,23 @@ pub fn sidebar(s: &Desktop, titlebar_inset: f32, t: &Theme, layer: &mut Vec<El>)
 
 /// Mounts sidebar confirmation, rename dialogs, and header-triggered thread
 /// context menus independently of whether the sidebar is visible.
-pub fn overlays(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
+pub fn overlays(s: &Desktop, window_width: f32, t: &Theme, layer: &mut Vec<El>) {
     if let Some(context) = &s.model.sidebar.menu
         && let crate::model::ContextMenuTarget::HeaderThread(id) = context.target
         && let Some(thread) = s.model.summary(id)
     {
         let now = s.model.clock_ms();
         let shelf = thread.shelf;
-        menu::thread_context_menu(s, thread, context.target, shelf, now, t, layer);
+        menu::thread_context_menu(
+            s,
+            thread,
+            context.target,
+            shelf,
+            now,
+            window_width,
+            t,
+            layer,
+        );
     }
     actions::dialog(s, t, layer);
 }
@@ -83,7 +97,7 @@ pub fn new_thread_button(s: &Desktop, size: Size, t: &Theme) -> El {
         .control_size(size.kit())
         .shortcut(Chord::NewThread.label())
         .disabled(!m.connected() || m.selection.new_thread().is_some())
-        .on_press_tx(|s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(SidebarMsg::NewThread), tx))
+        .on_press_tx(|s: &mut Desktop, tx| s.sidebar_new_thread(tx))
         .build(&t.k)
         .key("new-thread")
 }
@@ -131,7 +145,9 @@ fn utility_bar(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .disabled(!m.connected())
-        .on_press_tx(|s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(SidebarMsg::OpenAddProject), tx))
+        .on_press_tx(|s: &mut Desktop, tx| {
+            s.project_pick_folder(crate::model::projects::Destination::Add, tx);
+        })
         .build(&t.k)
         .key("add-project");
 
@@ -154,46 +170,20 @@ fn utility_bar(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) -> El {
 }
 
 fn search_trigger(t: &Theme) -> El {
-    ui::with_tooltip(
-        row()
-            .key("sidebar-search-trigger")
-            .role("button")
-            .label("Search")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .h(Size::Compact.height())
-            .px(S8)
-            .gap(S8)
-            .center_y()
-            .radius(RADIUS_CONTROL)
-            .fill(Color::TRANSPARENT)
-            .hover_group()
-            .hover(t.hover_wash)
-            .press(t.pressed_wash)
-            .press_scale(motion::PRESS_SCALE)
-            .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(|s: &mut Desktop, tx| {
-                s.dispatch(Msg::Palette(PaletteMsg::Toggle), tx);
-            })
-            .child(
-                icon(&ui::SEARCH, ICON_MD)
-                    .color(t.icon_muted)
-                    .group_color(t.text)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("Search")
-                    .font(t.panel_row)
-                    .color(t.muted)
-                    .group_color(t.text)
-                    .truncate()
-                    .a11y_hidden(),
-            ),
-        "Search",
-        Some(&Chord::Palette.label()),
-    )
+    let button = rune_kit::Button::new("Search")
+        .icon(&ui::SEARCH)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(Size::Compact.kit())
+        .on_press_tx(|s: &mut Desktop, tx| {
+            s.palette_toggle(tx);
+        })
+        .build(&t.k)
+        .key("sidebar-search-trigger")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .justify_start();
+    ui::with_tooltip(button, "Search", Some(&Chord::Palette.label()))
 }
 
 fn filter_trigger(s: &Desktop, t: &Theme) -> El {
@@ -211,43 +201,25 @@ fn filter_trigger(s: &Desktop, t: &Theme) -> El {
             format!("Filtered: {name}")
         }
     };
-    row()
-        .key(filter::FILTER_TRIGGER_KEY)
-        .role("button")
-        .label(&filter_tip)
-        .help(&filter_tip)
-        .expanded(m.sidebar.filter_open)
-        .size(Size::Compact.height(), Size::Compact.height())
-        .center()
-        .radius(Size::Compact.radius())
-        .fill(if filter_active {
-            t.accent.alpha(0.15)
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_group()
-        .hover(if filter_active {
-            t.accent.alpha(0.20)
-        } else {
-            t.hover_wash
-        })
-        .press(t.pressed_wash)
-        .press_scale(motion::PRESS_SCALE)
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+    let button = rune_kit::IconButton::new(&ui::LIST_FILTER)
+        .label(filter_tip.clone())
+        .help(filter_tip)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(Size::Compact.kit())
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Sidebar(SidebarMsg::ToggleProjectFilter), tx);
+            s.sidebar_toggle_project_filter(tx);
         })
-        .child(
-            icon(&ui::LIST_FILTER, 15.0)
-                .color(if filter_active {
-                    t.accent_text
-                } else {
-                    t.icon_muted
-                })
-                .group_color(if filter_active { t.accent_text } else { t.text })
-                .a11y_hidden(),
-        )
+        .build(&t.k)
+        .key(filter::FILTER_TRIGGER_KEY)
+        .expanded(m.sidebar.filter_open);
+    if filter_active {
+        button
+            .fill(ui::toggle_tint(t.accent, t))
+            .hover(t.accent.alpha(0.20))
+            .color(t.accent_text)
+    } else {
+        button
+    }
 }
 
 fn active_filter_chip(s: &Desktop, t: &Theme) -> Option<El> {
@@ -281,10 +253,7 @@ fn active_filter_chip(s: &Desktop, t: &Theme) -> Option<El> {
                     .control_size(Size::Tiny.kit())
                     .on_press_tx(|s: &mut Desktop, tx| {
                         tx.instant();
-                        s.dispatch(
-                            Msg::Sidebar(SidebarMsg::SetProjectFilter(ProjectFilter::All)),
-                            tx,
-                        );
+                        s.sidebar_set_project_filter(ProjectFilter::All, tx);
                     })
                     .build(&t.k)
                     .key("clear-project-filter"),

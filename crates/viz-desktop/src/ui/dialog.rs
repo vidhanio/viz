@@ -54,10 +54,7 @@ fn modal<S: 'static>(
     .transition(motion::dialog())
     .modal(true, close);
     layer.push(
-        el().key(format!("{key}-scrim"))
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
+        rune_kit::scrim(format!("{key}-scrim"), |_: &mut S| {})
             .fill(t.scrim)
             .transition(motion::scrim())
             .a11y_hidden(),

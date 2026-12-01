@@ -30,7 +30,6 @@ impl App {
             }
             Builtin::Model => self.open_models(),
             Builtin::Thinking => self.open_thinking(),
-            Builtin::Access => self.open_access(),
             Builtin::Harness => self.open_harnesses(),
             Builtin::Settings => self.open_settings(),
             Builtin::Worktree => self.open_worktrees(),
@@ -250,7 +249,6 @@ impl App {
                         .unwrap_or_else(|| worktree.path.clone()),
                 ));
             }
-            rows.push(("access", state.access.current.label.clone()));
             if let Some(usage) = state.usage {
                 rows.push((
                     "context",

@@ -10,8 +10,7 @@ use crate::{
         step_index,
     },
     theme::{S2, S4, Theme},
-    ui,
-    update::{GitMsg, NavKey},
+    ui::{self, NavKey},
 };
 
 pub(super) fn mount(s: &Desktop, anchor: &str, t: &'static Theme, overlays: &mut Vec<El>) {
@@ -42,10 +41,11 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
         .on_edit(|s: &mut Desktop| &mut s.widgets.git_query)
         .on_key(on_key)
         .on_change(|s: &mut Desktop, tx| {
-            super::dispatch(s, GitMsg::Search(s.widgets.git_query.text.clone()), tx);
+            let query = s.widgets.git_query.text.clone();
+            s.git_search(query, tx);
         })
         .build(&t.k)
-        .key(crate::update::GIT_BRANCH_SEARCH);
+        .key(super::GIT_BRANCH_SEARCH);
     let mut shell = ui::combobox_shell("git-branch-scroll")
         .width(CARD_WIDTH)
         .search(search);
@@ -67,7 +67,7 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
     shell = shell.footer(
         rune_kit::Switch::new(git.remote_base)
             .label("Start from remote")
-            .on_toggle_tx(|s: &mut Desktop, tx| super::dispatch(s, GitMsg::RemoteBase, tx))
+            .on_toggle_tx(|s: &mut Desktop, tx| s.git_toggle_remote_base(tx))
             .build(&t.k),
     );
     shell
@@ -120,24 +120,20 @@ fn branch_list(count: usize, version: u64, busy: bool, t: &'static Theme) -> El 
                     {
                         return false;
                     }
-                    s.dispatch_local(crate::update::Msg::Git(GitMsg::MoreBranches));
+                    s.git_more_branches(None);
                     true
                 }),
         )
 }
 
-fn choice_msg(action: &BranchChoiceAction) -> GitMsg {
+fn apply_choice(s: &mut Desktop, action: &BranchChoiceAction, tx: &mut rune::Tx) {
     match action {
         BranchChoiceAction::Choose {
             name,
             upstream,
             create,
-        } => GitMsg::ChooseBranch {
-            name: name.clone(),
-            upstream: upstream.clone(),
-            create: *create,
-        },
-        BranchChoiceAction::MoreBranches => GitMsg::MoreBranches,
+        } => s.git_choose_branch(name.clone(), upstream.as_deref(), *create, tx),
+        BranchChoiceAction::MoreBranches => s.git_more_branches(Some(tx)),
     }
 }
 
@@ -154,13 +150,13 @@ fn branch_row(s: &Desktop, choice: &BranchChoice, t: &Theme) -> El {
         .highlighted(highlighted)
         .selected(choice.tag == "current")
         .disabled(disabled)
-        .focus_ring_for(crate::update::GIT_BRANCH_SEARCH);
+        .focus_ring_for(super::GIT_BRANCH_SEARCH);
     if choice.key == "create-git-branch" {
         row = row.leading_icon(&ui::GIT_BRANCH_PLUS);
     }
-    let msg = choice_msg(&choice.action);
+    let action = choice.action.clone();
     row.on_press_tx(move |s: &mut Desktop, tx| {
-        super::dispatch(s, msg.clone(), tx);
+        apply_choice(s, &action, tx);
     })
     .build(t)
 }
@@ -171,7 +167,7 @@ fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         return false;
     };
     if key == NavKey::Escape {
-        super::dispatch(s, GitMsg::Popup(None), tx);
+        s.git_set_popup(None, Some(tx));
         tx.focus("draft", false);
         return true;
     }
@@ -201,8 +197,7 @@ fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
             let Some(choice) = git.branch_choice(pos) else {
                 return false;
             };
-            let msg = choice_msg(&choice.action);
-            super::dispatch(s, msg, tx);
+            apply_choice(s, &choice.action, tx);
             return true;
         }
         _ => return false,
@@ -210,7 +205,7 @@ fn on_key(s: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     let Some(key) = git.branch_choice_key(pos) else {
         return false;
     };
-    super::dispatch(s, GitMsg::HighlightBranch(key.clone()), tx);
+    s.git_highlight_branch(key.clone(), tx);
     tx.scroll_into_view(key);
     true
 }

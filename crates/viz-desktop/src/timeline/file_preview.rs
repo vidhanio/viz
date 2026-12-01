@@ -3,12 +3,11 @@
 //! lightbox for images), plus `file://` link parsing.
 
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, rich, row, text};
-use rune_kit::{IconButtonVariant, ScrollBar, ScrollBarStyle, file_icon};
+use rune_kit::{IconButtonVariant, ScrollBar, ScrollBarStyle};
 
 use crate::{
     app::Desktop,
     attachments::compact_bytes,
-    effects::Effect,
     model::{FilePreview, FilePreviewBody, PreviewLines, relative_path, split_path},
     motion,
     theme::{
@@ -16,7 +15,6 @@ use crate::{
         Size, Theme,
     },
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Key of the code preview's vertical scroll viewport.
@@ -104,43 +102,35 @@ fn split_colon_lines(path: &str) -> Option<(&str, (usize, usize))> {
 }
 
 /// Mounts the file or image preview modal into `layer` when open.
-pub fn modal(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
+pub fn modal(s: &Desktop, window: [f32; 2], reduced: bool, t: &'static Theme, layer: &mut Vec<El>) {
     let Some(preview) = &s.model.timeline.file_preview else {
         return;
     };
     if matches!(preview.body, FilePreviewBody::Image { .. }) {
-        mount_image_lightbox(s, preview, reduced, t, layer);
+        mount_image_lightbox(s, preview, window, reduced, t, layer);
         return;
     }
 
-    let window_w = s.model.panels.window_width.max(360.0);
-    let window_h = s.model.panels.window_height.max(320.0);
+    let window_w = window[0].max(360.0);
+    let window_h = window[1].max(320.0);
     let card_w = (window_w - 64.0).clamp(320.0, MODAL_MAX_W);
     let card_h = (window_h - 80.0).clamp(240.0, MODAL_MAX_H);
 
     layer.push(
-        el().key("file-preview-scrim")
-            .role("none")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(t.scrim)
-            .transition(motion::scrim())
-            .on_press_tx(|s: &mut Desktop, tx| {
-                s.dispatch(Msg::Timeline(TimelineMsg::CloseFilePreview), tx);
-            }),
+        rune_kit::scrim_tx("file-preview-scrim", |s: &mut Desktop, tx| {
+            s.timeline_close_file_preview(Some(tx));
+        })
+        .fill(t.scrim)
+        .transition(motion::scrim()),
     );
 
     let body_max_h = (card_h - 48.0).max(160.0);
     let body = match &preview.body {
         FilePreviewBody::Loading => loading_body(t),
-        FilePreviewBody::Text { lines, .. } => {
-            code_body(preview, lines, body_max_h, Theme::get(t.k.dark))
+        FilePreviewBody::Text { lines, .. } => code_body(preview, lines, body_max_h, t),
+        FilePreviewBody::EntryText { chunks, .. } => {
+            entry_body(preview.request, chunks.len(), body_max_h, t)
         }
-        FilePreviewBody::EntryText { chunks, .. } => entry_body(
-            preview.request,
-            chunks.len(),
-            body_max_h,
-            Theme::get(t.k.dark),
-        ),
         FilePreviewBody::Binary { mime, size } => binary_body(&preview.path, mime, *size, t),
         FilePreviewBody::Error(message) => error_body(message, t),
         FilePreviewBody::Image { .. } => unreachable!(),
@@ -161,7 +151,7 @@ pub fn modal(s: &Desktop, reduced: bool, t: &Theme, layer: &mut Vec<El>) {
     .child(ui::rule(t))
     .child(body)
     .modal(true, |s: &mut Desktop| {
-        s.dispatch_local(Msg::Timeline(TimelineMsg::CloseFilePreview));
+        s.timeline_close_file_preview(None);
     });
 
     let centered = col()
@@ -218,6 +208,7 @@ fn entry_body(request: crate::model::Ticket, count: usize, max_h: f32, t: &'stat
 fn mount_image_lightbox(
     s: &Desktop,
     preview: &FilePreview,
+    window: [f32; 2],
     reduced: bool,
     t: &Theme,
     layer: &mut Vec<El>,
@@ -253,7 +244,6 @@ fn mount_image_lightbox(
                 )
             },
         );
-    let window = [s.model.panels.window_width, s.model.panels.window_height];
     let action_overlay = file_action(s, preview, t).map(|button| {
         ui::overlay_surface(
             row().pin(None, Some(S16), Some(S16), None).padding(S4),
@@ -269,7 +259,7 @@ fn mount_image_lightbox(
         picture,
         &s.widgets.image_zoom,
         |s: &mut Desktop, tx| {
-            s.dispatch(Msg::Timeline(TimelineMsg::CloseFilePreview), tx);
+            s.timeline_close_file_preview(Some(tx));
         },
         action_overlay,
         reduced,
@@ -299,7 +289,11 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
         .gap(S8)
         .center_y()
         .fill(t.surface)
-        .child(icon(file_icon(name), ICON_MD).color(t.muted).a11y_hidden())
+        .child(
+            icon(ui::file_icon(name), ICON_MD)
+                .color(t.muted)
+                .a11y_hidden(),
+        )
         .child(
             row()
                 .grow(1.0)
@@ -378,13 +372,7 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
                 } else {
                     copy_path.clone()
                 };
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::CopyWithFeedback {
-                        key: copy_key.clone(),
-                        text: source,
-                    }),
-                    tx,
-                );
+                s.timeline_copy_with_feedback(copy_key.clone(), source, tx);
             })
             .build(&t.k)
             .key("copy-path"),
@@ -398,7 +386,7 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
             .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(Msg::Timeline(TimelineMsg::CloseFilePreview), tx);
+                s.timeline_close_file_preview(Some(tx));
             })
             .build(&t.k)
             .key("close-preview"),
@@ -429,12 +417,11 @@ fn file_action(s: &Desktop, preview: &FilePreview, t: &Theme) -> Option<El> {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                let msg = if local {
-                    TimelineMsg::OpenLocalFile(request)
+                if local {
+                    s.timeline_open_local_file(request, tx);
                 } else {
-                    TimelineMsg::DownloadFile(request)
-                };
-                s.dispatch(Msg::Timeline(msg), tx);
+                    s.timeline_download_file(request, tx);
+                }
             })
             .build(&t.k)
             .key("preview-file-action"),
@@ -445,11 +432,8 @@ const LINE_HEIGHT: f32 = 20.0;
 
 /// Reveals a 0-based line inside the preview viewport by its stable virtual
 /// row key so wrapped lines above it do not throw off the jump offset.
-pub fn scroll_to_line(index: usize) -> Effect {
-    Effect::ScrollCenterInstant {
-        list: PREVIEW_SCROLL_KEY,
-        item: format!("preview-line-{}", index + 1),
-    }
+pub fn scroll_to_line_tx(index: usize, tx: &mut Tx) {
+    tx.scroll_center_in_instant(PREVIEW_SCROLL_KEY, format!("preview-line-{}", index + 1));
 }
 
 fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'static Theme) -> El {
@@ -475,10 +459,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
                 && let FilePreviewBody::Text { lines, .. } = &preview.body
                 && (lines.pending || lines.next_start(&rows).is_some())
             {
-                s.dispatch_local(Msg::Timeline(TimelineMsg::FilePreviewVisible {
-                    request,
-                    rows,
-                }));
+                s.timeline_file_preview_visible(request, rows);
             }
             false
         });
@@ -573,7 +554,7 @@ fn binary_body(path: &str, mime: &str, size: u64, t: &Theme) -> El {
         .center()
         .gap(S8)
         .child(
-            icon(file_icon(path), ICON + S8)
+            icon(ui::file_icon(path), ICON + S8)
                 .color(t.muted)
                 .a11y_hidden(),
         )

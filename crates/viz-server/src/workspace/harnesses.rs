@@ -21,7 +21,6 @@ use crate::{
     acp,
     error::Error,
     wire::{ConfigOption, Harness},
-    workspace::decisions::requests,
 };
 
 /// How long a check stands, in milliseconds: a working harness is checked
@@ -95,7 +94,6 @@ impl Workspace {
                 id: name,
                 status,
                 checked_at,
-                access: requests::access_modes(&options),
                 options,
                 commands,
             });

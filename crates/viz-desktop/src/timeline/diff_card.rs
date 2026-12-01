@@ -13,7 +13,6 @@ use crate::{
     model::{TimelineItem, ToolRow, relative_path, split_path},
     theme::{CARD_INSET, HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S10, Size, Theme},
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Maximum inline diff lines drawn inside a tool inspector card.
@@ -127,7 +126,7 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
         .center_y()
         .fill(t.surface_recessed)
         .child(
-            icon(rune_kit::file_icon(name), ICON_MD)
+            icon(ui::file_icon(name), ICON_MD)
                 .color(t.muted)
                 .a11y_hidden(),
         )
@@ -162,13 +161,7 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                 .control_size(crate::theme::Size::Micro.kit())
                 .icon(&ui::FILE)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::OpenFilePreview {
-                            path: open_path.clone(),
-                            lines: None,
-                        }),
-                        tx,
-                    );
+                    s.timeline_open_file_preview(open_path.clone(), None, tx);
                 })
                 .build(&t.k)
                 .key("open-file"),
@@ -186,7 +179,7 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                         .and_then(|files| files.get(index))
                         .filter(|file| file.new_path.as_deref() == Some(diff_path.as_str()))
                     {
-                        s.dispatch(Msg::Timeline(TimelineMsg::CopyText(file.patch())), tx);
+                        tx.copy(file.patch());
                         return;
                     }
                     let transcript = s.model.transcript();
@@ -202,10 +195,7 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                         })
                         .filter(|diff| diff.path == diff_path);
                     if let Some(diff) = diff {
-                        s.dispatch(
-                            Msg::Timeline(TimelineMsg::CopyText(projected_diff(diff).patch())),
-                            tx,
-                        );
+                        tx.copy(projected_diff(diff).patch());
                     }
                 })
                 .build(&t.k)

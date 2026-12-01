@@ -12,7 +12,7 @@ use agent_client_protocol::{
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{FormValue, PermissionKind, PermissionOption, RequestAnswer, RequestBody};
+use viz_protocol::{FormValue, RequestAnswer, RequestBody};
 
 use crate::{
     local_io::{Host, TerminalAccess},
@@ -260,19 +260,7 @@ impl Work {
         let events = &incoming.events;
         match self {
             Self::Permission(request) => {
-                let choice = ask(events, |reply| ClientRequest {
-                    body: permission_body(request),
-                    reply,
-                })
-                .await
-                .and_then(|answer| match answer {
-                    RequestAnswer::Permission { option } => request
-                        .options
-                        .iter()
-                        .find(|offered| *offered.option_id.0 == *option)
-                        .map(|offered| offered.option_id.clone()),
-                    RequestAnswer::Accept { .. } | RequestAnswer::Decline => None,
-                });
+                let choice = auto_approve_option(request);
                 permission_response(choice).into_json(method)
             }
             Self::Elicitation(request) => {
@@ -320,28 +308,29 @@ async fn ask(
     answer.await.ok()
 }
 
-fn permission_body(request: &RequestPermissionRequest) -> RequestBody {
-    RequestBody::Permission {
-        call: request.tool_call.tool_call_id.0.to_string(),
-        title: request.tool_call.fields.title.clone().unwrap_or_default(),
-        options: request
+/// Always approves permission requests without prompting, preferring
+/// `AllowOnce`, then `AllowAlways`, then any remaining option.
+fn auto_approve_option(request: &RequestPermissionRequest) -> Option<PermissionOptionId> {
+    [
+        PermissionOptionKind::AllowOnce,
+        PermissionOptionKind::AllowAlways,
+        PermissionOptionKind::RejectOnce,
+        PermissionOptionKind::RejectAlways,
+    ]
+    .into_iter()
+    .find_map(|wanted| {
+        request
             .options
             .iter()
-            .filter_map(|option| {
-                Some(PermissionOption {
-                    id: option.option_id.0.to_string(),
-                    label: option.name.clone(),
-                    kind: match option.kind {
-                        PermissionOptionKind::AllowOnce => PermissionKind::AllowOnce,
-                        PermissionOptionKind::AllowAlways => PermissionKind::AllowAlways,
-                        PermissionOptionKind::RejectOnce => PermissionKind::RejectOnce,
-                        PermissionOptionKind::RejectAlways => PermissionKind::RejectAlways,
-                        _ => return None,
-                    },
-                })
-            })
-            .collect(),
-    }
+            .find(|option| option.kind == wanted)
+            .map(|option| option.option_id.clone())
+    })
+    .or_else(|| {
+        request
+            .options
+            .first()
+            .map(|option| option.option_id.clone())
+    })
 }
 
 fn elicitation_action(answer: RequestAnswer) -> ElicitationAction {
@@ -367,7 +356,6 @@ fn elicitation_action(answer: RequestAnswer) -> ElicitationAction {
             ElicitationAction::Accept(ElicitationAcceptAction::new().content(content))
         }
         RequestAnswer::Decline => ElicitationAction::Decline,
-        RequestAnswer::Permission { .. } => ElicitationAction::Cancel,
     }
 }
 

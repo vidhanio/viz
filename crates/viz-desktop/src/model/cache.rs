@@ -154,11 +154,6 @@ impl EnvState {
             .or_else(|| self.projects.get(path))
     }
 
-    /// Mutable lookup for a project by path (used by optimistic updates).
-    pub fn project_mut(&mut self, path: &str) -> Option<&mut Project> {
-        self.projects.get_mut(path)
-    }
-
     /// Projects in display order.
     pub fn projects(&self) -> impl Iterator<Item = &Project> {
         self.project_order

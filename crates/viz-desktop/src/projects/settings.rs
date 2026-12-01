@@ -1,10 +1,7 @@
 //! Settings and icon choices backed by project patches.
 
 use rune::{El, Icon, row, text};
-use viz_client::protocol::{
-    DefaultCheckout, Patch as FieldPatch, Project, ProjectAutoSettle, ProjectIcon,
-    ProjectSettingsPatch as Patch,
-};
+use viz_client::protocol::{DefaultCheckout, Project, ProjectIcon, ProjectSettingsPatch as Patch};
 
 use super::{OptionRow, push};
 use crate::{
@@ -129,7 +126,7 @@ fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
         OptionRow::new(
             "Add additional directory",
             &ui::FOLDER_PLUS,
-            push(View::Folders(Destination::Additional(id.clone()))),
+            Action::PickFolder(Destination::Additional(id.clone())),
         )
         .section("Checkout & Directories"),
     );
@@ -157,72 +154,7 @@ fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
 fn lifecycle_options(project: &Project, rows: &mut Vec<OptionRow>) {
     let id = &project.path;
     let s = &project.settings;
-    let days = match s.auto_settle {
-        Some(ProjectAutoSettle::AfterDays { days }) => days.to_string(),
-        _ => String::new(),
-    };
     rows.extend([
-        OptionRow::new(
-            "Auto-settle · Default",
-            &ui::ARCHIVE,
-            save(
-                id,
-                Patch {
-                    auto_settle: FieldPatch::Clear,
-                    ..Patch::default()
-                },
-            ),
-        )
-        .section("Lifecycle")
-        .badges(if s.auto_settle.is_none() {
-            vec!["Selected"]
-        } else {
-            Vec::new()
-        }),
-        OptionRow::new(
-            "Auto-settle · After days",
-            &ui::ARCHIVE,
-            edit(id, Field::Settle, days.clone()),
-        )
-        .section("Lifecycle")
-        .detail(if days.is_empty() {
-            "Set a delay".into()
-        } else {
-            format!("After {days} days")
-        }),
-        OptionRow::new(
-            "Auto-settle · Never",
-            &ui::ARCHIVE,
-            save(
-                id,
-                Patch {
-                    auto_settle: FieldPatch::Set(ProjectAutoSettle::Never),
-                    ..Patch::default()
-                },
-            ),
-        )
-        .section("Lifecycle")
-        .badges(if s.auto_settle == Some(ProjectAutoSettle::Never) {
-            vec!["Selected"]
-        } else {
-            Vec::new()
-        }),
-        OptionRow::new(
-            if s.pinned {
-                "Unpin project"
-            } else {
-                "Pin project"
-            },
-            &ui::PIN,
-            save(
-                id,
-                Patch {
-                    pinned: Some(!s.pinned),
-                    ..Patch::default()
-                },
-            ),
-        )
-        .section("Lifecycle"),
         OptionRow::new(
             if s.archived {
                 "Unarchive project"

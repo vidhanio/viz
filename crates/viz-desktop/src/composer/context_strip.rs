@@ -1,5 +1,5 @@
 //! Home screen bottom Context Strip: environment selector, Git worktree mode
-//! selector, branch / base-ref selector, and right Access Mode trigger.
+//! selector, and branch / base-ref selector.
 
 use rune::{Color, El, Icon, icon, row, text};
 use rune_kit::{Menu, MenuItem, Placement};
@@ -12,7 +12,6 @@ use crate::{
     motion,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SM, S4, S6, S8, S24, S28, Theme},
     ui,
-    update::{ComposerMsg, Msg, SelectionMsg},
 };
 
 const ENV_POPOVER_WIDTH: f32 = 224.0;
@@ -39,8 +38,6 @@ pub fn home_strip(s: &Desktop, compact_width: f32, t: &Theme, layer: &mut Vec<El
             ));
     }
 
-    let right = crate::model_picker::access::access_trigger(s, t, layer);
-
     row()
         .key("home-context-strip")
         .w_full()
@@ -50,8 +47,6 @@ pub fn home_strip(s: &Desktop, compact_width: f32, t: &Theme, layer: &mut Vec<El
         .gap(S4)
         .center_y()
         .child(left)
-        .child(rune::spacer())
-        .children(right)
 }
 
 fn should_show_env(s: &Desktop) -> bool {
@@ -156,7 +151,7 @@ fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> E
         t,
     )
     .on_press(|s: &mut Desktop| {
-        s.dispatch_local(Msg::Composer(ComposerMsg::TogglePicker(Picker::HomeEnv)));
+        s.composer_toggle_picker(Picker::HomeEnv, None);
     });
     let items = m.connection.environments.iter().map(|env| {
         let offline = env.status == EnvironmentStatus::Unreachable;
@@ -176,14 +171,8 @@ fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> E
             .checked(current == env.id)
             .disabled(offline)
             .on_select_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(Msg::Composer(ComposerMsg::ClosePicker), tx);
-                s.dispatch(
-                    Msg::Selection(SelectionMsg::OpenInEnvironment {
-                        environment: target.clone(),
-                        thread: None,
-                    }),
-                    tx,
-                );
+                s.composer_close_picker(Some(tx));
+                s.open_in_environment(target.clone(), None, Some(tx));
             });
         if offline {
             item = item.badge("Offline");
@@ -233,13 +222,7 @@ fn worktree_mode_selector(
         t,
     )
     .on_press_tx(move |s: &mut Desktop, tx| {
-        s.dispatch(
-            Msg::Composer(ComposerMsg::ToggleCheckoutPicker {
-                picker: Picker::DraftCheckout,
-                project: path.clone(),
-            }),
-            tx,
-        );
+        s.composer_toggle_checkout_picker(Picker::DraftCheckout, path.clone(), tx);
     });
     ui::menu_items(
         Menu::new("draft-checkout"),
@@ -312,14 +295,11 @@ fn mode_item(
         .icon(glyph)
         .checked(selected)
         .on_select_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(
-                Msg::Selection(SelectionMsg::ChooseDraftWorktree(target.clone())),
-                tx,
-            );
+            s.choose_draft_worktree(target.clone(), tx);
         })
 }
 
 /// Closes whichever context strip popover is open.
 pub(super) fn close_picker(s: &mut Desktop) {
-    s.dispatch_local(Msg::Composer(ComposerMsg::ClosePicker));
+    s.composer_close_picker(None);
 }

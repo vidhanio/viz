@@ -8,7 +8,7 @@ use viz_client::protocol::{ThreadStatus, ThreadSummary};
 
 use crate::{
     app::Desktop,
-    model::{format_wake_label, thread_title},
+    model::thread_title,
     theme::{ICON_MD, S4, S6, S8, S12, Theme},
     ui,
 };
@@ -39,7 +39,7 @@ pub fn wrap_hover_card(
 }
 
 /// Shared title, standing, and metadata body for a hovered thread card.
-pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, now: i64, t: &Theme) -> El {
+pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, _now: i64, t: &Theme) -> El {
     let project = thread
         .project
         .as_deref()
@@ -72,12 +72,11 @@ pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, now: i64, t: &Theme) 
         .gap(S8)
         .child(header)
         .child(ui::rule(t))
-        .child(hover_metadata(s, now, thread, project, t))
+        .child(hover_metadata(s, thread, project, t))
 }
 
 fn hover_metadata(
     s: &Desktop,
-    now: i64,
     thread: &ThreadSummary,
     project: Option<&viz_client::protocol::Project>,
     t: &Theme,
@@ -146,14 +145,6 @@ fn hover_metadata(
             format!("{} delegated tasks running", thread.waiting_on)
         };
         meta = meta.child(meta_row(&ui::AGENT, t.delegated, &label, t));
-    }
-    if let Some(until) = thread
-        .lifecycle
-        .snoozed_until
-        .filter(|&until| now == 0 || until > now)
-    {
-        let label = format!("Snoozed · wakes {}", format_wake_label(until, now));
-        meta = meta.child(meta_row(&ui::CLOCK, t.faint, &label, t));
     }
     meta
 }

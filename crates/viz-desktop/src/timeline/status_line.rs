@@ -1,6 +1,6 @@
 //! Compact bottom-of-chat status lines mirroring T3 Code's `ThreadNow` and
 //! `ThreadStatusLine` family: subagent attention, running delegated tasks,
-//! connection status, and snoozed / settled / archived lifecycle controls.
+//! connection status, and settled / archived lifecycle controls.
 
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
@@ -13,7 +13,6 @@ use crate::{
     model::{Status, time},
     theme::{ICON_MD, ICON_SMALL, S4, S6, S16, S20, Size, Theme},
     ui,
-    update::{Msg, SidebarMsg, TimelineMsg},
 };
 
 /// Fast pure check matching [`timeline_status`] without building any elements.
@@ -25,12 +24,9 @@ pub fn has_timeline_status(m: &crate::model::Model) -> bool {
     if !matches!(m.connection.status, Status::Connected { .. }) {
         return true;
     }
-    if m.summary(selected).is_some_and(|summary| {
-        matches!(
-            summary.shelf,
-            Shelf::Snoozed | Shelf::Settled | Shelf::Archived
-        )
-    }) {
+    if m.summary(selected)
+        .is_some_and(|summary| matches!(summary.shelf, Shelf::Settled | Shelf::Archived))
+    {
         return true;
     }
     if m.tasks().iter().any(|task| {
@@ -40,11 +36,7 @@ pub fn has_timeline_status(m: &crate::model::Model) -> bool {
     }
     crate::model::requests::pending(m).next().is_none()
         && m.cache().threads().any(|thread| {
-            thread.parent == Some(selected)
-                && matches!(
-                    thread.attention,
-                    Some(Attention::Approval | Attention::Question)
-                )
+            thread.parent == Some(selected) && matches!(thread.attention, Some(Attention::Question))
         })
 }
 
@@ -93,16 +85,10 @@ fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
         .cache()
         .threads()
         .filter(|thread| {
-            thread.parent == Some(selected)
-                && matches!(
-                    thread.attention,
-                    Some(Attention::Approval | Attention::Question)
-                )
+            thread.parent == Some(selected) && matches!(thread.attention, Some(Attention::Question))
         })
         .collect();
     let first = *waiting.first()?;
-    let approval = first.attention == Some(Attention::Approval);
-    let glyph = if approval { &ui::SHIELD } else { &ui::THREAD };
     let title = if waiting.len() == 1 {
         "Subagent waiting".to_owned()
     } else {
@@ -115,29 +101,18 @@ fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
         .collect::<Vec<_>>()
         .join(", ");
     let target = first.id;
-    let action_label = if approval {
-        "Open approval"
-    } else {
-        "Open question"
-    };
     Some(status_line(
         "status-subagent-attention",
         Some("alert"),
-        icon_box(icon(glyph, ICON_MD).color(t.info)),
+        icon_box(icon(&ui::THREAD, ICON_MD).color(t.info)),
         title,
         (!description.is_empty()).then_some(description),
         vec![inline_action(
             "open-subagent-attention",
-            action_label,
+            "Open question",
             false,
             move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::OpenThreadLink {
-                        thread: target,
-                        environment: None,
-                    }),
-                    tx,
-                );
+                s.timeline_open_thread_link(target, None, tx);
             },
             t,
         )],
@@ -180,13 +155,7 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
                 "Open",
                 false,
                 move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::OpenThreadLink {
-                            thread: child,
-                            environment: env.clone(),
-                        }),
-                        tx,
-                    );
+                    s.timeline_open_thread_link(child, env.clone(), tx);
                 },
                 t,
             ));
@@ -198,7 +167,7 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
                 "Stop",
                 !m.connected(),
                 move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::CancelTask(task_id)), tx);
+                    s.timeline_cancel_task(task_id, tx);
                 },
                 t,
             ));
@@ -254,32 +223,6 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
     let disabled = !m.connected();
 
     match summary.shelf {
-        Shelf::Snoozed => {
-            let label = summary
-                .lifecycle
-                .snoozed_until
-                .filter(|&until| until > now)
-                .map_or_else(
-                    || "Snoozed".to_owned(),
-                    |until| format_snoozed_label(until, now),
-                );
-            Some(status_line(
-                "status-lifecycle-snoozed",
-                None,
-                icon_box(icon(&ui::CLOCK, ICON_MD).color(t.muted)),
-                label,
-                None,
-                vec![triage_action(
-                    "wake-thread",
-                    "Wake now",
-                    thread,
-                    TriageAction::Wake,
-                    disabled,
-                    t,
-                )],
-                t,
-            ))
-        }
         Shelf::Settled => {
             let label = match summary.lifecycle.standing {
                 Standing::Settled { at, .. } if at > 0 && now > 0 => {
@@ -337,15 +280,7 @@ fn triage_action(
         label,
         disabled,
         move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Sidebar(SidebarMsg::Triage {
-                    thread,
-                    action: action.clone(),
-                    undo_title: None,
-                    now: time::now_ms(),
-                }),
-                tx,
-            );
+            s.sidebar_triage(thread, action.clone(), None, tx);
         },
         t,
     )
@@ -414,11 +349,4 @@ fn inline_action(
         .on_press_tx(on_press)
         .build(&t.k)
         .key(key)
-}
-
-fn format_snoozed_label(until_ms: i64, now_ms: i64) -> String {
-    time::remaining_span(until_ms, now_ms).map_or_else(
-        || "Snoozed until tomorrow".to_owned(),
-        |span| format!("Snoozed, {span} left"),
-    )
 }

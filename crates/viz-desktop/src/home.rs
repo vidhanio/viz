@@ -9,8 +9,8 @@
 //! - **State C (Zero projects configured)**: `"What should we work on?"`, `"Add
 //!   a project, or start without one."`, primary `"Add project"` + outline
 //!   `"Start without a project"`.
-//! - **Bottom Context Strip**: Environment, Git worktree mode, Branch/Base-ref,
-//!   and Access Mode selectors directly beneath the composer card.
+//! - **Bottom Context Strip**: Environment, Git worktree mode, and
+//!   Branch/Base-ref selectors directly beneath the composer card.
 
 mod project_picker;
 
@@ -28,7 +28,6 @@ use crate::{
         S10, S16, S20, S24, Size, Theme,
     },
     ui,
-    update::{ComposerMsg, Msg, SelectionMsg, SidebarMsg},
 };
 
 /// Element key for the hero project selector trigger.
@@ -47,7 +46,7 @@ pub const fn is_active(m: &Model) -> bool {
 
 /// Renders the centered Home / Draft Hero surface and mounts its project
 /// picker / context strip overlays into `layer`.
-pub fn view(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
+pub fn view(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
     if m.selection.new_thread().is_none() && !m.cache().has_projects() {
         return zero_projects_hero(t);
@@ -58,12 +57,12 @@ pub fn view(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     } else {
         0.0
     };
-    let main_width = (m.panels.window_width - sidebar_w).max(320.0);
+    let main_width = (window[0] - sidebar_w).max(320.0);
     let lane_width = CHAT_LANE_PADDING_X
         .mul_add(-2.0, main_width)
         .clamp(240.0, CHAT_CONTENT_MAX_WIDTH);
     let narrow = main_width < NARROW_WIDTH;
-    let short_viewport = m.panels.window_height <= SHORT_VIEWPORT_HEIGHT;
+    let short_viewport = window[1] <= SHORT_VIEWPORT_HEIGHT;
 
     let hero_exit = Transition::offset(0.0, -motion::TRAVEL_SMALL)
         .combined(Transition::opacity())
@@ -76,7 +75,7 @@ pub fn view(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     .key("home-hero-heading")
     .transition(hero_exit);
 
-    let dock = composer::home_composer(s, lane_width, t, layer);
+    let dock = composer::home_composer(s, lane_width, window, t, layer);
 
     let content = col()
         .key("home-column")
@@ -129,7 +128,7 @@ fn state_a_hero(s: &Desktop, narrow: bool, t: &Theme, layer: &mut Vec<El>) -> El
         .radius(RADIUS_SM)
         .px(S4)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::ToggleHomeProjectPicker), tx);
+            s.toggle_home_project_picker(tx);
         })
         .child(
             col()
@@ -204,7 +203,7 @@ fn state_b_hero(
         .radius(RADIUS_SM)
         .px(S4)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Selection(SelectionMsg::StartWithoutProject), tx);
+            s.start_without_project(tx);
         })
         .child(
             col()
@@ -244,7 +243,7 @@ fn state_b_inline_heading(project: &Project, open: bool, t: &Theme) -> El {
         .radius(RADIUS_SM)
         .px(S4)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::ToggleHomeProjectPicker), tx);
+            s.toggle_home_project_picker(tx);
         })
         .child(
             col()
@@ -298,7 +297,7 @@ fn state_b_stacked_heading(
         .px(S6)
         .py(S2)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::ToggleHomeProjectPicker), tx);
+            s.toggle_home_project_picker(tx);
         })
         .child(
             col()
@@ -345,12 +344,7 @@ fn zero_projects_hero(t: &Theme) -> El {
         .control_size(Size::Default.kit())
         .icon(&ui::PLUS)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(
-                Msg::Palette(crate::update::PaletteMsg::OpenProject(
-                    crate::model::projects::ProjectView::Sources,
-                )),
-                tx,
-            );
+            s.project_pick_folder(crate::model::projects::Destination::Add, tx);
         })
         .build(&t.k)
         .key("hero-add-project");
@@ -360,13 +354,7 @@ fn zero_projects_hero(t: &Theme) -> El {
         .control_size(Size::Default.kit())
         .icon(&ui::MESSAGE_SQUARE_DASHED)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(
-                Msg::Sidebar(SidebarMsg::NewThreadIn {
-                    project: None,
-                    branch: None,
-                }),
-                tx,
-            );
+            s.sidebar_new_thread_in(None, None, tx);
         })
         .build(&t.k)
         .key("hero-without-project");

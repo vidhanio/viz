@@ -1,19 +1,18 @@
 //! Searchable Home hero Project Picker combobox popover (`288px` flat
-//! `combobox_shell` with pinned projects, hover/pinned pin toggles, remote
-//! environment badge, `"No project"`, and `"Add project"` footer).
+//! `combobox_shell` with remote environment badge, `"No project"`, and
+//! `"Add project"` footer).
 
 use std::rc::Rc;
 
-use rune::{El, KeyEvent, Tx, icon, row, text};
+use rune::{El, KeyEvent, Tx, icon, row};
 use rune_kit::{Placement, PopupItem, PopupList};
 
 use super::PROJECT_TRIGGER_KEY;
 use crate::{
-    app::Desktop,
+    app::{Desktop, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH},
     model::{HomeProjectOption, home_project_options},
-    theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S4, S6, S8, Theme},
+    theme::{ICON_MD, S4, S6, Theme},
     ui,
-    update::{ComposerMsg, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH, Msg, SelectionMsg},
 };
 
 /// Width of the Home hero Project Picker combobox popup (`w-72` = `288pt`).
@@ -43,10 +42,7 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .on_edit(|s: &mut Desktop| &mut s.widgets.home_project_query)
         .on_change(|s: &mut Desktop, tx| {
             let query = s.widgets.home_project_query.text.clone();
-            s.dispatch(
-                Msg::Composer(ComposerMsg::HomeProjectQueryChanged(query)),
-                tx,
-            );
+            s.home_project_query_changed(query, tx);
         })
         .on_key(on_project_key)
         .build(&t.k)
@@ -80,16 +76,13 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .items(items)
         .active(Some(active_idx))
         .on_active(|s: &mut Desktop, index| {
-            s.dispatch_local(Msg::Composer(ComposerMsg::HomeProjectHover(index)));
+            s.home_project_hover(index);
         })
         .on_choose(move |s: &mut Desktop, id, tx| {
             let Some(path) = id.parse::<usize>().ok().and_then(|i| paths.get(i)) else {
                 return;
             };
-            s.dispatch(
-                Msg::Selection(SelectionMsg::ChooseDraftProject(path.clone())),
-                tx,
-            );
+            s.choose_draft_project(path.as_deref(), tx);
         });
 
     let shell = ui::combobox_shell(HOME_PROJECT_LIST)
@@ -111,44 +104,15 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     );
 }
 
-/// The footer row that opens project sources to add a project.
+/// The footer row that opens the folder picker to add a project.
 fn add_project_row(t: &Theme) -> El {
-    row()
-        .key("home-project-add")
-        .role("button")
-        .label("Add project")
-        .w_full()
-        .h(28.0)
-        .px(S8)
-        .gap(S8)
-        .center_y()
-        .radius(RADIUS_SM)
-        .hover_group()
-        .hover(t.selected)
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+    ui::list_row("home-project-add", "Add project")
+        .leading_icon(&ui::FOLDER_PLUS)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.dispatch(Msg::Composer(ComposerMsg::CloseHomeProjectPicker), tx);
-            s.dispatch(
-                Msg::Palette(crate::update::PaletteMsg::OpenProject(
-                    crate::model::projects::ProjectView::Sources,
-                )),
-                tx,
-            );
+            s.close_home_project_picker(Some(tx));
+            s.project_pick_folder(crate::model::projects::Destination::Add, tx);
         })
-        .child(
-            icon(&ui::FOLDER_PLUS, ICON_MD)
-                .color(t.muted)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
-        .child(
-            text("Add project")
-                .font(t.panel_row)
-                .color(t.muted)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
+        .build(t)
 }
 
 fn picker_item(
@@ -173,9 +137,6 @@ fn picker_item(
         }
         HomeProjectOption::Project(project) => {
             let selected = current_path == Some(project.path.as_str());
-            let pinned = project.settings.pinned;
-            let pin_path = project.path.clone();
-
             let mut trailing = row().gap(S4).center_y();
             if let Some(env) = remote_env {
                 trailing = trailing.child(
@@ -185,41 +146,7 @@ fn picker_item(
                         .a11y_hidden(),
                 );
             }
-            // The highlighted row is the hovered one, so its pin shows then.
-            let pin_btn = row()
-                .key(format!("pin-{}", project.path))
-                .role("button")
-                .label(if pinned {
-                    format!("Unpin {}", project.name)
-                } else {
-                    format!("Pin {}", project.name)
-                })
-                .help(if pinned {
-                    "Unpin project"
-                } else {
-                    "Pin project"
-                })
-                .size(20.0, 20.0)
-                .center()
-                .radius(RADIUS_SM)
-                .hover(t.hover_wash)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .opacity(if pinned || highlighted { 1.0 } else { 0.0 })
-                .on_press_tx(move |s: &mut Desktop, tx| {
-                    s.dispatch(
-                        Msg::Composer(ComposerMsg::ToggleProjectPin(pin_path.clone())),
-                        tx,
-                    );
-                })
-                .child(
-                    icon(&ui::PIN, ICON_SMALL)
-                        .color(if pinned { t.accent_text } else { t.faint })
-                        .a11y_hidden(),
-                );
-            trailing = trailing
-                .child(pin_btn)
-                .child(ui::option_trailing(None, selected, t));
+            trailing = trailing.child(ui::option_trailing(None, selected, t));
 
             PopupItem::new(index.to_string(), &project.name)
                 .leading(ui::project_mark(Some(project), 16.0, t))
@@ -230,7 +157,7 @@ fn picker_item(
 }
 
 fn close_project_picker(s: &mut Desktop) {
-    s.dispatch_local(Msg::Composer(ComposerMsg::CloseHomeProjectPicker));
+    s.close_home_project_picker(None);
 }
 
 fn on_project_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -238,6 +165,6 @@ fn on_project_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = ui::nav_key(ev, preedit, tx) else {
         return false;
     };
-    s.dispatch(Msg::Composer(ComposerMsg::HomeProjectKey(key)), tx);
+    s.home_project_key(key, tx);
     true
 }

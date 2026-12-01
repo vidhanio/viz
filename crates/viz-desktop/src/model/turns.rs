@@ -1,11 +1,74 @@
-//! Pure turn grouping and changed-files aggregation for T3-style timeline
-//! rendering.
+//! Pure chronological turn grouping and changed-files aggregation for
+//! interleaved timeline rendering with nested work bursts.
 
 use std::collections::BTreeMap;
 
-use viz_client::protocol::CompactionStatus;
+use viz_client::{present::WorkSummaryCounts, protocol::CompactionStatus};
 
 use super::{ErrorKind, Model, RunSummaryRow, TimelineItem, ToolBadge, Transcript, relative_path};
+
+/// One contiguous burst of reasoning and tool calls inside a turn.
+#[derive(Debug, Clone)]
+pub struct WorkGroup {
+    /// Stable fold key for this group (`"{turn_key}-wg-{seq}"`).
+    pub key: String,
+    /// Work item indices `(item_index, streaming)` in chronological order.
+    pub items: Vec<(usize, bool)>,
+    /// Concise summary (e.g. `"Read 3 files, ran 2 commands"`).
+    pub summary: String,
+    /// Latest known timestamp in this group (Unix ms).
+    pub ended_at: Option<i64>,
+    /// Number of failed tool calls in this group.
+    pub failures: usize,
+    /// Whether this group has any actively streaming or running item.
+    pub has_live: bool,
+}
+
+impl WorkGroup {
+    /// Returns true if any item in this group is still running or streaming.
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        self.has_live
+    }
+}
+
+/// One chronological segment within a turn's assistant activity.
+#[derive(Debug, Clone)]
+pub enum TurnSegment {
+    /// Contiguous burst of thoughts and/or tool calls.
+    Work(WorkGroup),
+    /// One assistant prose message (`item`, `streaming`).
+    Prose { item: usize, streaming: bool },
+    /// Proposed or active plan card (`item`).
+    Plan(usize),
+    /// Standalone media attachment card (`item`).
+    Media(usize),
+    /// Context compaction notice (`item`).
+    Compaction(usize),
+}
+
+/// Aggregated work-step counters across all work bursts in a turn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WorkStats {
+    /// Number of contiguous work bursts in the turn.
+    pub groups: usize,
+    /// Total work steps (tools + thoughts) across all bursts.
+    pub total_steps: usize,
+    /// Settled (non-streaming, non-running) work steps across all bursts.
+    pub settled_steps: usize,
+    /// Failed tool calls across all bursts.
+    pub failures: usize,
+    /// True when every work item in this turn is a thought.
+    pub only_thought: bool,
+}
+
+impl WorkStats {
+    /// True when this turn contains at least one work burst.
+    #[must_use]
+    pub const fn has_work(self) -> bool {
+        self.groups > 0
+    }
+}
 
 /// One projected conversation turn ready for the timeline renderer.
 #[derive(Debug)]
@@ -14,12 +77,10 @@ pub struct TurnView<'a> {
     pub key: String,
     /// True when the turn began via `Continued` rather than a user prompt.
     pub continued: bool,
-    /// Intermediate work-log entries (reasoning, tools, subagent messages).
-    pub work: Vec<(&'a TimelineItem, bool)>,
+    /// Aggregated work-step counters across all work bursts.
+    pub work: WorkStats,
     /// Whether compaction is currently in progress in this turn.
     pub compaction: Option<CompactionStatus>,
-    /// Assistant prose blocks (item, streaming flag).
-    pub prose: Vec<(&'a TimelineItem, bool)>,
     /// Non-default stop-reason dividers inside this turn.
     pub statuses: Vec<(&'a str, &'a viz_client::protocol::StopReason, &'a str)>,
     /// Inline error banners produced by this turn.
@@ -91,20 +152,21 @@ pub struct TurnSpec {
 }
 
 /// Owned turn projection computed once when a turn is indexed so rendering
-/// multiple rows of the same turn (working header, earlier header, work fold,
-/// summary, answer) never re-scans the turn or re-aggregates changed files.
+/// multiple rows of the same turn never re-scans items or recomputes diff
+/// stats.
 #[derive(Debug, Clone)]
 pub struct ProjectedTurn {
     /// Turn boundary in the displayed item stream.
     pub spec: TurnSpec,
     /// True when the turn began via `Continued` rather than a user prompt.
     pub continued: bool,
-    /// Item indices belonging to the work log `(index, streaming)`.
-    pub work: Vec<(usize, bool)>,
+    /// Chronological assistant segments (work bursts, prose, plans, media,
+    /// compaction).
+    pub segments: Vec<TurnSegment>,
+    /// Aggregated work-step counters across all work bursts.
+    pub work: WorkStats,
     /// Whether compaction is active or completed in this turn.
     pub compaction: Option<CompactionStatus>,
-    /// Item indices belonging to assistant prose `(index, streaming)`.
-    pub prose: Vec<(usize, bool)>,
     /// Item indices of non-default stop-reason dividers.
     pub statuses: Vec<usize>,
     /// Item indices of inline error banners.
@@ -124,15 +186,17 @@ pub struct ProjectedTurn {
 }
 
 impl ProjectedTurn {
-    /// Projects one turn in a single pass, including aggregated file stats and
-    /// live/interrupted flags.
+    /// Projects one turn in a single chronological pass, grouping contiguous
+    /// work items into [`WorkGroup`]s while keeping prose, plans, media, and
+    /// compaction interleaved in arrival order.
     #[must_use]
     pub fn build(model: &Model, transcript: &Transcript, spec: TurnSpec, last: bool) -> Self {
-        let mut acc = TurnAccumulator::default();
+        let mut acc = TurnAccumulator::new(&spec.key);
         for (offset, (item, streaming)) in turn_items(transcript, spec.start, spec.end).enumerate()
         {
             acc.push(model, spec.start + offset, item, streaming);
         }
+        acc.finish_work_group();
 
         let live = last
             && !model.detached()
@@ -147,21 +211,51 @@ impl ProjectedTurn {
                 removed,
             })
             .collect();
+        let TurnAccumulator {
+            continued,
+            segments,
+            mut work,
+            compaction,
+            statuses,
+            notices,
+            end,
+            interrupted,
+            started_at,
+            ended_at,
+            ..
+        } = acc;
+        work.only_thought = work.total_steps > 0 && work.only_thought;
 
         Self {
             spec,
-            continued: acc.continued,
-            work: acc.work,
-            compaction: acc.compaction,
-            prose: acc.prose,
-            statuses: acc.statuses,
-            notices: acc.notices,
-            end: acc.end,
+            continued,
+            segments,
+            work,
+            compaction,
+            statuses,
+            notices,
+            end,
             changed_files,
             live,
-            interrupted: acc.interrupted,
-            started_at: acc.started_at,
-            ended_at: acc.ended_at,
+            interrupted,
+            started_at,
+            ended_at,
+        }
+    }
+
+    /// True when this turn has any work burst (thoughts or tool calls).
+    #[must_use]
+    pub const fn has_work(&self) -> bool {
+        self.work.has_work()
+    }
+
+    /// Returns the work group at segment index `segment_idx`, if it is a
+    /// [`TurnSegment::Work`].
+    #[must_use]
+    pub fn work_group(&self, segment_idx: usize) -> Option<&WorkGroup> {
+        match self.segments.get(segment_idx)? {
+            TurnSegment::Work(group) => Some(group),
+            _ => None,
         }
     }
 
@@ -173,17 +267,8 @@ impl ProjectedTurn {
         TurnView {
             key: self.spec.key.clone(),
             continued: self.continued,
-            work: self
-                .work
-                .iter()
-                .filter_map(|&(idx, streaming)| Some((item_at(idx)?, streaming)))
-                .collect(),
+            work: self.work,
             compaction: self.compaction,
-            prose: self
-                .prose
-                .iter()
-                .filter_map(|&(idx, streaming)| Some((item_at(idx)?, streaming)))
-                .collect(),
             statuses: self
                 .statuses
                 .iter()
@@ -218,12 +303,35 @@ impl ProjectedTurn {
     }
 }
 
-#[derive(Default)]
-struct TurnAccumulator {
+struct OpenWorkGroup {
+    items: Vec<(usize, bool)>,
+    counts: WorkSummaryCounts,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
+    failures: usize,
+    has_live: bool,
+}
+
+impl OpenWorkGroup {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            counts: WorkSummaryCounts::default(),
+            started_at: None,
+            ended_at: None,
+            failures: 0,
+            has_live: false,
+        }
+    }
+}
+
+struct TurnAccumulator<'a> {
+    turn_key: &'a str,
     continued: bool,
-    work: Vec<(usize, bool)>,
+    segments: Vec<TurnSegment>,
+    open_work: Option<OpenWorkGroup>,
+    work: WorkStats,
     compaction: Option<CompactionStatus>,
-    prose: Vec<(usize, bool)>,
     statuses: Vec<usize>,
     notices: Vec<usize>,
     end: Option<usize>,
@@ -234,7 +342,91 @@ struct TurnAccumulator {
     has_live_activity: bool,
 }
 
-impl TurnAccumulator {
+impl<'a> TurnAccumulator<'a> {
+    const fn new(turn_key: &'a str) -> Self {
+        Self {
+            turn_key,
+            continued: false,
+            segments: Vec::new(),
+            open_work: None,
+            work: WorkStats {
+                groups: 0,
+                total_steps: 0,
+                settled_steps: 0,
+                failures: 0,
+                only_thought: true,
+            },
+            compaction: None,
+            statuses: Vec::new(),
+            notices: Vec::new(),
+            end: None,
+            files: BTreeMap::new(),
+            started_at: None,
+            ended_at: None,
+            interrupted: false,
+            has_live_activity: false,
+        }
+    }
+
+    fn finish_work_group(&mut self) {
+        let Some(open) = self.open_work.take() else {
+            return;
+        };
+        if open.items.is_empty() {
+            return;
+        }
+        let seq = self.work.groups;
+        self.work.groups += 1;
+        let summary = open.counts.format();
+        self.segments.push(TurnSegment::Work(WorkGroup {
+            key: format!("{}-wg-{seq}", self.turn_key),
+            items: open.items,
+            summary,
+            ended_at: open.ended_at,
+            failures: open.failures,
+            has_live: open.has_live,
+        }));
+    }
+
+    fn push_tool(&mut self, model: &Model, index: usize, tool: &super::ToolRow, streaming: bool) {
+        if tool.record.review.is_some() && tool.status != ToolBadge::Failed {
+            return;
+        }
+        record_span_opt(
+            &mut self.started_at,
+            &mut self.ended_at,
+            tool.record.started_at,
+            tool.record.ended_at,
+        );
+        let live_item = streaming || matches!(tool.status, ToolBadge::Pending | ToolBadge::Running);
+        self.has_live_activity |= live_item;
+        for diff in tool.record.diffs() {
+            let rel = relative_path(model, &diff.path).to_owned();
+            let entry = self.files.entry(rel).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(diff.added);
+            entry.1 = entry.1.saturating_add(diff.removed);
+        }
+        let group = self.open_work.get_or_insert_with(OpenWorkGroup::new);
+        record_span_opt(
+            &mut group.started_at,
+            &mut group.ended_at,
+            tool.record.started_at,
+            tool.record.ended_at,
+        );
+        group.counts.record_tool(tool.action);
+        if tool.status == ToolBadge::Failed {
+            group.failures += 1;
+            self.work.failures += 1;
+        }
+        group.has_live |= live_item;
+        group.items.push((index, streaming));
+        self.work.only_thought = false;
+        self.work.total_steps += 1;
+        if !live_item {
+            self.work.settled_steps += 1;
+        }
+    }
+
     fn push(&mut self, model: &Model, index: usize, item: &TimelineItem, streaming: bool) {
         match item {
             TimelineItem::Continued { .. } => self.continued = true,
@@ -243,6 +435,7 @@ impl TurnAccumulator {
                 ended_at,
                 ..
             } => {
+                self.finish_work_group();
                 record_span_opt(
                     &mut self.started_at,
                     &mut self.ended_at,
@@ -250,9 +443,13 @@ impl TurnAccumulator {
                     *ended_at,
                 );
                 self.has_live_activity |= streaming;
-                self.prose.push((index, streaming));
+                self.segments.push(TurnSegment::Prose {
+                    item: index,
+                    streaming,
+                });
             }
             TimelineItem::Thinking {
+                text,
                 started_at,
                 ended_at,
                 ..
@@ -264,38 +461,42 @@ impl TurnAccumulator {
                     *ended_at,
                 );
                 self.has_live_activity |= streaming;
-                self.work.push((index, streaming));
-            }
-            TimelineItem::Tool(tool) => {
-                if tool.record.review.is_some() && tool.status != ToolBadge::Failed {
-                    return;
-                }
+                let group = self.open_work.get_or_insert_with(OpenWorkGroup::new);
                 record_span_opt(
-                    &mut self.started_at,
-                    &mut self.ended_at,
-                    tool.record.started_at,
-                    tool.record.ended_at,
+                    &mut group.started_at,
+                    &mut group.ended_at,
+                    *started_at,
+                    *ended_at,
                 );
-                self.has_live_activity |=
-                    streaming || matches!(tool.status, ToolBadge::Pending | ToolBadge::Running);
-                for diff in tool.record.diffs() {
-                    let rel = relative_path(model, &diff.path).to_owned();
-                    let entry = self.files.entry(rel).or_insert((0, 0));
-                    entry.0 = entry.0.saturating_add(diff.added);
-                    entry.1 = entry.1.saturating_add(diff.removed);
+                if !text.trim().is_empty() {
+                    group.counts.record_thought();
                 }
-                self.work.push((index, streaming));
+                group.has_live |= streaming;
+                group.items.push((index, streaming));
+                self.work.total_steps += 1;
+                if !streaming {
+                    self.work.settled_steps += 1;
+                }
             }
+            TimelineItem::Tool(tool) => self.push_tool(model, index, tool, streaming),
             TimelineItem::Plan(plan) => {
+                self.finish_work_group();
                 record_span_opt(&mut self.started_at, &mut self.ended_at, plan.at, plan.at);
+                self.segments.push(TurnSegment::Plan(index));
+            }
+            TimelineItem::Media(_) => {
+                self.finish_work_group();
+                self.segments.push(TurnSegment::Media(index));
             }
             TimelineItem::Compaction(notice) => {
+                self.finish_work_group();
                 let s = (notice.started_at > 0).then_some(notice.started_at);
                 let e = (notice.ended_at > 0).then_some(notice.ended_at);
                 record_span_opt(&mut self.started_at, &mut self.ended_at, s, e);
                 if self.compaction != Some(CompactionStatus::InProgress) {
                     self.compaction = Some(notice.status);
                 }
+                self.segments.push(TurnSegment::Compaction(index));
             }
             TimelineItem::TurnStatus { stop_reason, .. } => {
                 if *stop_reason == viz_client::protocol::StopReason::Cancelled {
@@ -318,7 +519,7 @@ impl TurnAccumulator {
                 }
                 self.end = Some(index);
             }
-            TimelineItem::User(_) | TimelineItem::TaskResult(_) | TimelineItem::Media(_) => {}
+            TimelineItem::User(_) | TimelineItem::TaskResult(_) => {}
         }
     }
 }
@@ -428,12 +629,6 @@ pub fn item_row_key(item: &TimelineItem) -> String {
     }
 }
 
-/// Stable virtual-row key for a turn's assistant answer row.
-#[must_use]
-pub fn answer_key(turn: &TurnSpec) -> String {
-    format!("{}-answer", turn.key)
-}
-
 /// Search or URI jump destination and disclosures required to reveal it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageTarget {
@@ -449,9 +644,33 @@ pub fn message_row(
 ) -> Option<MessageTarget> {
     let key = transcript.message_row(entry)?;
     turn_specs(transcript).into_iter().find_map(|turn| {
-        turn_items(transcript, turn.start, turn.end).find_map(|(item, _)| {
+        let mut group_seq = 0usize;
+        let mut inside_group = false;
+        for (item, _) in turn_items(transcript, turn.start, turn.end) {
+            let is_work = matches!(item, TimelineItem::Thinking { .. })
+                || matches!(
+                    item,
+                    TimelineItem::Tool(tool)
+                        if tool.record.review.is_none() || tool.status == ToolBadge::Failed
+                );
+            if is_work {
+                if !inside_group {
+                    inside_group = true;
+                }
+            } else if inside_group
+                && matches!(
+                    item,
+                    TimelineItem::Text { .. }
+                        | TimelineItem::Plan(_)
+                        | TimelineItem::Media(_)
+                        | TimelineItem::Compaction(_)
+                )
+            {
+                inside_group = false;
+                group_seq += 1;
+            }
             if key != item.key() && key.strip_suffix("-row") != Some(item.key()) {
-                return None;
+                continue;
             }
             let mut folds = [None, None, None];
             let selector = match item {
@@ -460,10 +679,10 @@ pub fn message_row(
                     folds[0] = Some(format!("{key}-summary"));
                     key.to_owned()
                 }
-                TimelineItem::Text { .. } => format!("{}/{key}", answer_key(&turn)),
+                TimelineItem::Text { .. } => key.to_owned(),
                 TimelineItem::Thinking { .. } | TimelineItem::Tool(_) => {
                     folds[0] = Some(format!("{}-fold", turn.key));
-                    folds[1] = Some(format!("{}-live-earlier", turn.key));
+                    folds[1] = Some(format!("{}-wg-{group_seq}", turn.key));
                     if matches!(item, TimelineItem::Thinking { .. }) {
                         folds[2] = Some(key.to_owned());
                     }
@@ -471,7 +690,8 @@ pub fn message_row(
                 }
                 _ => return None,
             };
-            Some(MessageTarget { selector, folds })
-        })
+            return Some(MessageTarget { selector, folds });
+        }
+        None
     })
 }

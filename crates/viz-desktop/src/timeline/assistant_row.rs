@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use rune::{Color, El, TextStyle, Tx, col, icon, row, text};
-use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle, file_icon};
+use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle};
 
 use super::user_row::copy_morph_button;
 use crate::{
@@ -16,7 +16,6 @@ use crate::{
         S12, Size, Theme,
     },
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Height of the code block header bar (`30pt`).
@@ -25,12 +24,11 @@ const CODE_HEADER_HEIGHT: f32 = 30.0;
 /// Renders an assistant Markdown prose block directly on the canvas (no
 /// bubble), with T3's borderless horizontal-rule tables and framed code-block
 /// headers.
-pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &Theme) -> El {
+pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &'static Theme) -> El {
     let wrapped_set: HashSet<String> = s.model.timeline.wrapped_code.clone();
     let copied_key = s.model.timeline.copied_key.clone();
     let msg_key = key.to_owned();
     let msg_key_wrap = msg_key.clone();
-    let t_frame = Theme::get(t.k.dark);
 
     let style = assistant_markdown_style(t);
     let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
@@ -47,9 +45,7 @@ pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &Theme) -
         t,
     )
     .code_wrap(move |index, _| wrapped_set.contains(&format!("{msg_key_wrap}-code-{index}")))
-    .code_frame(move |card, frame| {
-        code_frame_card(card, frame, &msg_key, copied_key.as_deref(), t_frame)
-    })
+    .code_frame(move |card, frame| code_frame_card(card, frame, &msg_key, copied_key.as_deref(), t))
     .build(&t.k)
     .key(key.to_owned())
     .w_full()
@@ -99,13 +95,7 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
             "Copy response",
             copied,
             move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::CopyWithFeedback {
-                        key: copy_key.clone(),
-                        text: answer_copy.clone(),
-                    }),
-                    tx,
-                );
+                s.timeline_copy_with_feedback(copy_key.clone(), answer_copy.clone(), tx);
             },
             t,
         ));
@@ -119,7 +109,7 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
                 .control_size(Size::Small.kit())
                 .disabled(!connected)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::ForkThrough(entry)), tx);
+                    s.timeline_fork_through(entry, tx);
                 })
                 .build(&t.k)
                 .key("fork-through"),
@@ -134,10 +124,7 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::ReplyTo(reply_source.clone())),
-                        tx,
-                    );
+                    s.timeline_reply_to(&reply_source, tx);
                 })
                 .build(&t.k)
                 .key("reply"),
@@ -280,7 +267,7 @@ fn code_frame_card(
                 .control_size(Size::Micro.kit())
                 .expanded(frame.wrapped)
                 .on_press(move |s: &mut Desktop| {
-                    s.dispatch_local(Msg::Timeline(TimelineMsg::ToggleCodeWrap(wrap_key.clone())));
+                    s.timeline_toggle_code_wrap(wrap_key.clone());
                 })
                 .build(&t.k)
                 .key("wrap"),
@@ -291,13 +278,7 @@ fn code_frame_card(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::CopyWithFeedback {
-                            key: copy_id.clone(),
-                            text: code_source.clone(),
-                        }),
-                        tx,
-                    );
+                    s.timeline_copy_with_feedback(copy_id.clone(), code_source.clone(), tx);
                 })
                 .build(&t.k)
                 .key("copy"),
@@ -315,9 +296,5 @@ fn code_frame_card(
 }
 
 fn language_icon(language: Option<&str>) -> &'static rune::Icon {
-    match language.map(str::to_ascii_lowercase).as_deref() {
-        Some("sh" | "bash" | "zsh" | "fish" | "shell" | "console" | "terminal") => &ui::TERMINAL,
-        Some(lang) => file_icon(&format!("file.{lang}")),
-        None => &ui::FILE_READ,
-    }
+    ui::language_icon(language)
 }

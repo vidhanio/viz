@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Renders draft status and the model trigger.
-pub(super) fn toolbar(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
+pub(super) fn toolbar(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
     let bar = row()
         .key("settings")
@@ -25,5 +25,5 @@ pub(super) fn toolbar(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     } else {
         bar
     };
-    bar.children(model_picker::trigger_button(s, t, layer))
+    bar.children(model_picker::trigger_button(s, window, t, layer))
 }

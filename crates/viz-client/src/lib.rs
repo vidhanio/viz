@@ -11,7 +11,9 @@ pub mod core;
 pub mod driver;
 mod endpoint;
 mod error;
+pub mod present;
 mod reconnect;
+pub mod session;
 pub use viz_protocol as protocol;
 
 pub use crate::{
@@ -21,6 +23,7 @@ pub use crate::{
     endpoint::{Endpoint, ResolveEndpointError},
     error::{Error, Result},
     reconnect::Reconnect,
+    session::{LiveConnection, SessionEvent, SessionHandle},
 };
 
 mod ssh;

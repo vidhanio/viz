@@ -1,12 +1,11 @@
-//! Approvals and questions from harnesses, and thread access modes.
+//! Questions from harnesses during a run.
 //!
-//! Every session forwards its requests, tagged with its thread, to one task
-//! that holds the workspace. Under the thread's access mode a request is
-//! either answered at once or recorded as pending and held until a client or
-//! the delegating agent answers it, or until it is withdrawn: by the run
-//! stopping, steering or ending, by the harness, or by a restart. A pending
-//! request's waiter lives in memory only; the restart withdrawal settles the
-//! records left behind.
+//! Every session forwards its elicitation requests, tagged with its thread, to
+//! one task that holds the workspace. Each request is recorded as pending and
+//! held until a client or the delegating agent answers it, or until it is
+//! withdrawn: by the run stopping, steering or ending, by the harness, or by a
+//! restart. A pending request's waiter lives in memory only; the restart
+//! withdrawal settles the records left behind.
 
 use std::{
     collections::HashMap,
@@ -17,22 +16,19 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot};
 use viz_acp::{ClientEvents, ClientRequest, TerminalAccess};
 use viz_protocol::{
-    AccessMode, AnswerRequest, AnsweredBy, HarnessRequestId, OptionValue, RequestAnswer,
-    RequestBody, RequestState, RunId, RunRequest, RunStatus, SetProjectAccess, ThreadId,
-    Withdrawal,
+    AnswerRequest, AnsweredBy, HarnessRequestId, RequestAnswer, RequestBody, RequestState, RunId,
+    RunRequest, RunStatus, ThreadId, Withdrawal,
 };
 
 use super::{
-    Workspace, runs,
-    sessions::StoredCatalog,
-    sql,
+    Workspace, runs, sql,
     store::{self, StoredRequest, StoredThread},
 };
 use crate::{
     error::Error,
     workspace::decisions::{
         lifecycle,
-        requests::{self, Admission, Asker, Command},
+        requests::{self, Asker, Command},
     },
 };
 
@@ -58,7 +54,6 @@ impl Requests {
 }
 
 enum Admitted {
-    Answer(RequestAnswer),
     Wait(HarnessRequestId, oneshot::Receiver<RequestAnswer>),
     Refuse,
 }
@@ -70,8 +65,8 @@ enum Waited {
 }
 
 impl Workspace {
-    /// The client services a thread's session uses: every request comes to
-    /// this workspace, which applies the thread's access mode.
+    /// The client services a thread's session uses: every elicitation request
+    /// comes to this workspace.
     pub(super) fn client_events(self: &Arc<Self>, thread: ThreadId) -> ClientEvents {
         let (sender, mut receiver) = mpsc::channel(32);
         let workspace = Arc::downgrade(self);
@@ -108,10 +103,6 @@ impl Workspace {
             }
         };
         let (id, answer) = match admitted {
-            Admitted::Answer(answer) => {
-                let _ = reply.send(answer);
-                return;
-            }
             Admitted::Refuse => return,
             Admitted::Wait(id, answer) => (id, answer),
         };
@@ -134,8 +125,8 @@ impl Workspace {
         }
     }
 
-    /// Answers at once under full access; otherwise records the request for
-    /// the thread's active run. Requests outside a run are refused.
+    /// Records the request for the thread's active run. Requests outside a run
+    /// are refused.
     async fn admit(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -157,15 +148,6 @@ impl Workspace {
                     || runs::status(&mut db, thread, run).await? != Some(RunStatus::Running)
                 {
                     return Ok(Admitted::Refuse);
-                }
-                let binding = StoredThread::require(&mut db, thread)
-                    .await?
-                    .into_binding()?;
-                let (chosen, project) = store::read_chosen_access(&mut db, thread).await?;
-                let access =
-                    requests::access(&binding.session.options, chosen.as_ref(), project.as_ref());
-                if let Admission::Answer(answer) = requests::admit(access.current.kind, &body) {
-                    return Ok(Admitted::Answer(answer));
                 }
                 let watched = updates.is_watched(thread);
                 let request = sql::orm_transaction(&mut db, async |tx| {
@@ -303,76 +285,5 @@ impl Workspace {
                 Ok(())
             })
             .await
-    }
-
-    /// Chooses the thread's access mode, switching the harness's own mode
-    /// when the chosen one has one.
-    pub(crate) async fn set_thread_access(
-        self: &Arc<Self>,
-        thread: ThreadId,
-        mode: Option<AccessMode>,
-    ) -> Result<(), Error> {
-        let (mode, target) = self
-            .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    let options = StoredThread::require(tx, thread)
-                        .await?
-                        .into_binding()?
-                        .session
-                        .options;
-                    let mode = mode
-                        .map(|mode| requests::choose(&options, &mode))
-                        .transpose()?;
-                    let (_, project) = store::read_chosen_access(tx, thread).await?;
-                    let target = mode.clone().or(project);
-                    Ok((mode, target))
-                })
-            })
-            .await?;
-        if let Some(native) = target.and_then(|target| target.native) {
-            self.configure(thread, native.option, OptionValue::Select(native.value))
-                .await?;
-        }
-        self.write_and_publish(
-            move |tx| Box::pin(async move { store::save_thread_access(tx, thread, mode).await }),
-            move |ws, ()| ws.relist(thread),
-        )
-        .await
-    }
-
-    /// Sets a project's default access mode for one harness. A harness mode
-    /// must be one the harness has reported.
-    pub(crate) async fn set_project_access(
-        self: &Arc<Self>,
-        input: SetProjectAccess,
-    ) -> Result<(), Error> {
-        let SetProjectAccess {
-            project,
-            harness,
-            access,
-        } = input;
-        let (_, config) = self.harness(Some(&harness))?;
-        let config = config.clone();
-        let project_for_emit = project.clone();
-        self.write_and_publish(
-            move |tx| {
-                Box::pin(async move {
-                    store::StoredProject::require(tx, &project).await?;
-                    let access = match access {
-                        Some(mode) => {
-                            let options = StoredCatalog::load(tx, &harness)
-                                .await?
-                                .map_or_else(Vec::new, |catalog| catalog.options(&config, None));
-                            Some(requests::choose(&options, &mode)?)
-                        }
-                        None => None,
-                    };
-                    store::save_project_access(tx, &project, &harness, access).await
-                })
-            },
-            move |ws, ()| ws.project_changed(project_for_emit),
-        )
-        .await
     }
 }

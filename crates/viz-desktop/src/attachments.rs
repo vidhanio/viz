@@ -8,59 +8,40 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
-    effects::AttachmentSource,
     model::{DraftAttachment, DraftPill},
+    platform::AttachmentSource,
     theme::{Size, Theme},
     ui,
-    update::{ComposerMsg, Msg},
 };
 
-/// Dispatches a file-picker attachment request.
+/// Opens the OS file picker for attachments.
 pub fn choose(s: &mut Desktop, tx: &mut Tx) {
-    s.dispatch(
-        Msg::Composer(ComposerMsg::StartAttachments(AttachmentSource::Picker)),
-        tx,
-    );
+    s.composer_start_attachments(AttachmentSource::Picker, tx);
 }
 
-/// Dispatches attachments for paths dropped onto the composer card.
+/// Loads attachments for paths dropped onto the composer card.
 pub fn drop_files(s: &mut Desktop, paths: &[PathBuf], tx: &mut Tx) {
     if !paths.is_empty() {
-        s.dispatch(
-            Msg::Composer(ComposerMsg::StartAttachments(AttachmentSource::Files(
-                paths.to_vec(),
-            ))),
-            tx,
-        );
+        s.composer_start_attachments(AttachmentSource::Files(paths.to_vec()), tx);
     }
 }
 
-/// Intercepts pasted files or clipboard images and converts them into pure
-/// attachment messages.
+/// Intercepts pasted files or clipboard images and attaches them to the active
+/// draft.
 pub fn paste(s: &mut Desktop, clip: &ClipboardContent, tx: &mut Tx) -> bool {
     let can_attach = s.model.can_attach_here();
     if !clip.files().is_empty() {
         if !can_attach {
             return false;
         }
-        s.dispatch(
-            Msg::Composer(ComposerMsg::StartAttachments(AttachmentSource::Files(
-                clip.files().to_vec(),
-            ))),
-            tx,
-        );
+        s.composer_start_attachments(AttachmentSource::Files(clip.files().to_vec()), tx);
         return true;
     }
     if let Some(image) = clip.image() {
         if !can_attach {
             return false;
         }
-        s.dispatch(
-            Msg::Composer(ComposerMsg::StartAttachments(
-                AttachmentSource::ClipboardPng(image.png().to_vec()),
-            )),
-            tx,
-        );
+        s.composer_start_attachments(AttachmentSource::ClipboardPng(image.png().to_vec()), tx);
         return true;
     }
     false

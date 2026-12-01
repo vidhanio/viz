@@ -104,10 +104,6 @@ pub struct ModelMenuState {
     pub expanded: BTreeSet<String>,
     /// Model value whose thinking levels are being fetched.
     pub loading_levels: Option<(super::Ticket, String)>,
-    /// Whether the footer's access-mode popover is open.
-    pub access_open: bool,
-    /// Access mode hovered or focused in the access popover.
-    pub access_preview: Option<usize>,
 }
 
 /// What the picker edits: a draft or an open thread, its harness and options.

@@ -1,14 +1,12 @@
 //! View stack and server results for project workflows.
 
 use viz_client::protocol::{
-    CloneStatus, FolderEntries, HarnessSessions, Project, ProjectSettingsPatch, ThreadId,
+    FolderEntries, HarnessSessions, Project, ProjectSettingsPatch, ThreadId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destination {
     Add,
-    NewProject,
-    Clone { url: String, name: String },
     Additional(String),
 }
 
@@ -20,7 +18,6 @@ pub enum Field {
     Options,
     Base,
     Prefix,
-    Settle,
     Emoji,
 }
 
@@ -33,7 +30,6 @@ impl Field {
             Self::Options => "Default options (JSON)",
             Self::Base => "Default base branch",
             Self::Prefix => "Branch prefix",
-            Self::Settle => "Auto-settle after days",
             Self::Emoji => "Emoji",
         }
     }
@@ -41,12 +37,7 @@ impl Field {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectView {
-    Sources,
     Folders(Destination),
-    NewFolder,
-    NewProject(String),
-    CloneUrl,
-    Cloning,
     Projects,
     Settings(String),
     Edit {
@@ -70,15 +61,8 @@ pub enum ProjectView {
 impl ProjectView {
     pub const fn title(&self) -> &'static str {
         match self {
-            Self::Sources => "Add project",
-            Self::Folders(Destination::Clone { .. }) => "Choose clone destination",
             Self::Folders(Destination::Additional(_)) => "Choose additional directory",
-            Self::Folders(Destination::NewProject) => "Choose project location",
-            Self::Folders(Destination::Add) => "Browse folders",
-            Self::NewFolder => "New folder",
-            Self::NewProject(_) => "New project",
-            Self::CloneUrl => "Clone from Git URL",
-            Self::Cloning => "Clone progress",
+            Self::Folders(Destination::Add) => "Choose project folder",
             Self::Projects => "Projects",
             Self::Settings(_) => "Project settings",
             Self::Edit { field, .. } => field.label(),
@@ -94,9 +78,6 @@ impl ProjectView {
     pub const fn placeholder(&self) -> &'static str {
         match self {
             Self::Folders(_) => "Server directory path",
-            Self::NewFolder => "Folder name",
-            Self::NewProject(_) => "Project name",
-            Self::CloneUrl => "https://example.com/owner/repo.git",
             Self::Edit { field, .. } => field.label(),
             _ => "Filter…",
         }
@@ -107,8 +88,6 @@ impl ProjectView {
 pub enum ProjectReply {
     Folders(FolderEntries),
     Sessions(HarnessSessions),
-    Clone(CloneStatus),
-    Directory(String),
     Added(Project),
     Updated(Project),
     Removed,
@@ -121,7 +100,6 @@ pub enum PagePhase {
     #[default]
     Idle,
     Debouncing(f64),
-    Polling(f64),
     Request {
         ticket: super::Ticket,
         write: bool,
@@ -176,33 +154,14 @@ pub struct ProjectPages {
 #[derive(Debug, Clone)]
 pub enum ProjectAction {
     Push(ProjectView, String),
+    PickFolder(Destination),
     Browse(String),
     SubmitFolder,
-    Init,
     Hidden,
     Submit,
     Save(String, Box<ProjectSettingsPatch>),
     Import(viz_client::protocol::ImportSession),
     Open(ThreadId),
-    CancelClone,
     MoreSessions,
     Switch(String),
-}
-
-pub fn clone_destination(url: String) -> Option<ProjectAction> {
-    let name = url
-        .trim_end_matches('/')
-        .rsplit(['/', ':'])
-        .next()?
-        .trim_end_matches(".git");
-    if name.is_empty() || matches!(name, "." | "..") || name.contains(['\\', '?', '#']) {
-        return None;
-    }
-    Some(ProjectAction::Push(
-        ProjectView::Folders(Destination::Clone {
-            name: name.to_owned(),
-            url,
-        }),
-        String::new(),
-    ))
 }

@@ -1,8 +1,7 @@
 //! Preview project palette routes with representative server results.
 
 use viz_client::protocol::{
-    ClonePhase, CloneState, CloneStatus, FolderEntries, FolderEntry, FolderIssue, HarnessSession,
-    HarnessSessions, ThreadId,
+    FolderEntries, FolderEntry, FolderIssue, HarnessSession, HarnessSessions, ThreadId,
 };
 
 use crate::{
@@ -19,10 +18,6 @@ fn preview(s: &mut Desktop, view: ProjectView, query: &str, data: Option<Project
     page.data = data;
     s.model.palette.pages.stack.push(page);
     s.sync_widgets_from_model();
-}
-
-pub(super) fn sources(s: &mut Desktop) {
-    preview(s, ProjectView::Sources, "", None);
 }
 
 pub(super) fn folders(s: &mut Desktop) {
@@ -52,31 +47,6 @@ pub(super) fn folders(s: &mut Desktop) {
             completion: None,
             issue: None,
             entries: entries.into(),
-        })),
-    );
-}
-
-pub(super) fn new_folder(s: &mut Desktop) {
-    folders(s);
-    s.model
-        .palette
-        .pages
-        .stack
-        .push(ProjectPage::new(ProjectView::NewFolder, "prototype".into()));
-    s.sync_widgets_from_model();
-}
-
-pub(super) fn cloning(s: &mut Desktop) {
-    preview(
-        s,
-        ProjectView::Cloning,
-        "",
-        Some(ProjectReply::Clone(CloneStatus {
-            id: "preview".parse().expect("valid preview clone id"),
-            state: CloneState::Running {
-                phase: ClonePhase::Receiving,
-                percent: Some(64),
-            },
         })),
     );
 }

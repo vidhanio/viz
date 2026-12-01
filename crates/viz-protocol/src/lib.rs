@@ -49,10 +49,7 @@ pub use content::{
 };
 pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftTarget, SaveDraft};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
-pub use folders::{
-    BrowseFolders, CancelClone, ClonePhase, CloneState, CloneStatus, CreateFolder, FolderCreated,
-    FolderEntries, FolderEntry, FolderIssue, InitRepository, ReadClone, StartClone,
-};
+pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 pub use fork::{ForkPoint, ForkSource, ForkThread, Forked};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField, question_fields};
 pub use git::{
@@ -66,21 +63,18 @@ pub use history::{
     TurnTokens, TurnUsage, UpdateQueuedInput, UsageCost,
 };
 pub use ids::{
-    BlobDigest, CloneId, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
+    BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
     InvalidKey, ProjectId, RunId, TaskId, ThreadId,
 };
 pub use interactions::{
-    Access, AccessKind, AccessMode, AccessSource, AnswerRequest, AnsweredBy, FormValue,
-    NativeAccess, PermissionKind, PermissionOption, RequestAnswer, RequestBody, RequestState,
-    RunRequest, SetProjectAccess, SetThreadAccess, Withdrawal,
+    AnswerRequest, AnsweredBy, FormValue, RequestAnswer, RequestBody, RequestState, RunRequest,
+    Withdrawal,
 };
 pub use lifecycle::{
-    Attention, AutoSettle, Lifecycle, RetitleThread, SettledBy, Shelf, Standing, ThreadUpdated,
-    TriageAction, TriageThread, Triaged,
+    Attention, Lifecycle, RetitleThread, Shelf, Standing, ThreadUpdated, TriageAction,
+    TriageThread, Triaged,
 };
-pub use project_settings::{
-    DefaultCheckout, ProjectAutoSettle, ProjectIcon, ProjectSettings, ProjectSettingsPatch,
-};
+pub use project_settings::{DefaultCheckout, ProjectIcon, ProjectSettings, ProjectSettingsPatch};
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
     BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread, Empty, FileBody,
@@ -112,7 +106,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The range implemented by this build.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {
@@ -318,13 +312,8 @@ macro_rules! with_methods {
             workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
             workspace $crate::UpdateProject => "project.update", Empty, OP_PEER, revisioned;
             workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;
-            workspace $crate::CreateFolder => "folder.create", FolderCreated, OP;
             checkout $crate::WatchGit => "git.watch", GitSnapshot, OP;
             checkout $crate::UnwatchGit => "git.unwatch", Empty, OP;
-            workspace $crate::InitRepository => "git.init", FolderCreated, OP;
-            workspace $crate::StartClone => "project.clone", CloneStatus, OP;
-            workspace $crate::ReadClone => "project.cloneStatus", CloneStatus, OP;
-            workspace $crate::CancelClone => "project.cancelClone", CloneStatus, OP;
             workspace $crate::RemoveProject => "project.remove", Empty, OP_PEER;
             workspace $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
             workspace $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;
@@ -342,8 +331,6 @@ macro_rules! with_methods {
             workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
             workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;
             workspace $crate::AnswerRequest => "thread.answer", RunRequest, OP_AGENT;
-            workspace $crate::SetThreadAccess => "thread.access", Empty, OP;
-            workspace $crate::SetProjectAccess => "project.access", Empty, OP;
             workspace $crate::RemoveQueuedInput => "queue.remove", Empty, OP;
             workspace $crate::ListBranches => "project.branches", BranchList, OP_PEER;
             workspace $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER;

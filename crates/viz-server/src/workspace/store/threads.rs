@@ -1,7 +1,7 @@
 //! Thread bindings, persisted session metadata, and projected summaries.
 
 use serde::{Deserialize, Serialize};
-use toasty::{Embed, Executor, Json, Model};
+use toasty::{Executor, Model};
 use viz_protocol::{ForkSource, ThreadUpdated};
 
 use super::{super::git::Reservations, from_json, json, lifecycle, now};
@@ -108,20 +108,6 @@ pub(in crate::workspace) async fn save_metadata(
     Ok(())
 }
 
-#[derive(Debug, Embed)]
-#[column(type = text)]
-pub(in crate::workspace) enum SettlementReason {
-    User,
-    Inactivity,
-}
-
-#[derive(Debug, Embed)]
-#[column(type = text)]
-pub(in crate::workspace) enum AutomaticSettlement {
-    Follow,
-    Never,
-}
-
 #[derive(Debug, Model)]
 #[table = "threads"]
 #[expect(
@@ -147,15 +133,9 @@ pub(in crate::workspace) struct StoredThread {
     pub(in crate::workspace) thinking: Option<String>,
     pub(in crate::workspace) setup_failed: bool,
     settled_at: Option<i64>,
-    settled_by: Option<SettlementReason>,
-    kept: bool,
-    snoozed_until: Option<i64>,
-    auto_settle: AutomaticSettlement,
     pub(super) last_input_at: Option<i64>,
     forked_from: Option<Vec<u8>>,
     forked_at: Option<Vec<u8>>,
-    #[column(type = text)]
-    access: Option<Json<viz_protocol::AccessMode>>,
 }
 
 impl StoredThread {
@@ -171,25 +151,13 @@ impl StoredThread {
     }
 
     pub(super) const fn lifecycle(&self) -> viz_protocol::Lifecycle {
-        use viz_protocol::{AutoSettle, Lifecycle, SettledBy, Standing};
-        let standing = match (self.settled_at, self.settled_by.as_ref()) {
-            (Some(at), Some(reason)) => Standing::Settled {
-                at,
-                by: match reason {
-                    SettlementReason::User => SettledBy::User,
-                    SettlementReason::Inactivity => SettledBy::Inactivity,
-                },
-            },
-            _ if self.kept => Standing::Kept,
-            _ => Standing::Open,
+        use viz_protocol::{Lifecycle, Standing};
+        let standing = match self.settled_at {
+            Some(at) => Standing::Settled { at },
+            None => Standing::Open,
         };
         Lifecycle {
             standing,
-            snoozed_until: self.snoozed_until,
-            auto_settle: match self.auto_settle {
-                AutomaticSettlement::Follow => AutoSettle::Follow,
-                AutomaticSettlement::Never => AutoSettle::Never,
-            },
             archived: self.archived,
             unread: self.unread,
         }
@@ -200,34 +168,19 @@ impl StoredThread {
         db: &mut dyn Executor,
         change: impl FnOnce(&viz_protocol::Lifecycle) -> viz_protocol::Lifecycle,
     ) -> Result<(), Error> {
-        use viz_protocol::{AutoSettle, SettledBy, Standing};
+        use viz_protocol::Standing;
         let current = self.lifecycle();
         let next = change(&current);
         let update = self.update().updated_at(now());
         let update = if next == current {
             update
         } else {
-            let (settled_at, settled_by, kept) = match next.standing {
-                Standing::Open => (None, None, false),
-                Standing::Kept => (None, None, true),
-                Standing::Settled { at, by } => (
-                    Some(at),
-                    Some(match by {
-                        SettledBy::User => SettlementReason::User,
-                        SettledBy::Inactivity => SettlementReason::Inactivity,
-                    }),
-                    false,
-                ),
+            let settled_at = match next.standing {
+                Standing::Open => None,
+                Standing::Settled { at } => Some(at),
             };
             update
                 .settled_at(settled_at)
-                .settled_by(settled_by)
-                .kept(kept)
-                .snoozed_until(next.snoozed_until)
-                .auto_settle(match next.auto_settle {
-                    AutoSettle::Follow => AutomaticSettlement::Follow,
-                    AutoSettle::Never => AutomaticSettlement::Never,
-                })
                 .archived(next.archived)
                 .unread(next.unread)
         };
@@ -316,8 +269,6 @@ pub(in crate::workspace) async fn create_thread_record(
         .archived(false)
         .unread(false)
         .setup_failed(false)
-        .kept(false)
-        .auto_settle(AutomaticSettlement::Follow)
         .exec(db)
         .await?;
     Ok(id)
@@ -345,7 +296,6 @@ pub(in crate::workspace) async fn thread_rows(
         query = query.filter(fields.project().eq(Some(project.to_owned())));
     }
     let mut activities = lifecycle::activities(db, None, archived, project).await?;
-    let now = now();
     query
         .exec(db)
         .await?
@@ -355,7 +305,7 @@ pub(in crate::workspace) async fn thread_rows(
             let activity = activities
                 .remove(&id)
                 .ok_or_else(|| Error::corrupt("missing thread activity"))?;
-            record.into_summary(id, activity, now)
+            record.into_summary(id, activity)
         })
         .collect()
 }
@@ -375,7 +325,6 @@ pub(in crate::workspace) async fn thread_row(
     Ok(Some(record.into_summary(
         thread,
         lifecycle::activity(db, thread).await?,
-        now(),
     )?))
 }
 
@@ -388,7 +337,6 @@ impl StoredThread {
         self,
         id: ThreadId,
         activity: lifecycle::StoredActivity,
-        now: i64,
     ) -> Result<ThreadRecord, Error> {
         let lifecycle = self.lifecycle();
         let (activity, status) = activity.into_activity(&self);
@@ -418,7 +366,7 @@ impl StoredThread {
                 harness_name: String::new(),
                 harness: self.harness,
                 status,
-                shelf: triage::shelf(&lifecycle, &activity, now),
+                shelf: triage::shelf(&lifecycle, &activity),
                 attention: triage::attention(&lifecycle, &activity),
                 waiting_on: activity.waiting_on,
                 last_input_at: activity.last_input_at,
@@ -448,14 +396,6 @@ pub(in crate::workspace) async fn state_row(
     let record = StoredThread::require(db, thread).await?;
     let session: SavedSession = from_json(&record.session)?;
     let (queue, status) = super::super::runs::read_queue(db, thread, record.setup_failed).await?;
-    let chosen = record.access.map(|mode| mode.0);
-    let project =
-        super::requests::project_access(db, record.project.clone(), record.harness.clone()).await?;
-    let access = crate::workspace::decisions::requests::access(
-        &session.options,
-        chosen.as_ref(),
-        project.as_ref(),
-    );
     let requests = super::requests::StoredRequest::pending(db, thread).await?;
     Ok((
         ThreadState {
@@ -472,7 +412,6 @@ pub(in crate::workspace) async fn state_row(
             usage: session.usage,
             queue,
             live: None,
-            access,
             requests,
         },
         record.worktree,

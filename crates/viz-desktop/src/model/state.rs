@@ -5,8 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use viz_client::protocol::{
-    AccessMode, DraftId, EntryId, Environment, Harness, OptionValue, Project, ThreadId,
-    WorktreeTarget,
+    DraftId, EntryId, Environment, Harness, OptionValue, Project, ThreadId, WorktreeTarget,
 };
 
 use super::{
@@ -232,8 +231,6 @@ pub struct NewThread {
     pub harness: Option<String>,
     /// Initial ACP config option overrides.
     pub options: BTreeMap<String, OptionValue>,
-    /// Access mode chosen before launch; `None` is the harness default.
-    pub access: Option<AccessMode>,
 }
 
 impl NewThread {
@@ -247,7 +244,6 @@ impl NewThread {
             remote_base: false,
             harness: None,
             options: BTreeMap::new(),
-            access: None,
         }
     }
 
@@ -336,23 +332,13 @@ pub struct PaneLayout {
 }
 
 /// Visibility and sizing of the sidebar and details panes, plus the
-/// current window dimensions.
+/// Layout geometry for the shell's collapsible panels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PanelsState {
     /// Leading workspace sidebar slot.
     pub sidebar: PaneLayout,
     /// Whether the header thread-details popover is currently open.
     pub details_open: bool,
-    /// Last drawn window width in points, used for responsive layout choices.
-    pub window_width: f32,
-    pub window_height: f32,
-}
-
-impl PanelsState {
-    /// Current window dimensions in points.
-    pub const fn viewport(&self) -> [f32; 2] {
-        [self.window_width, self.window_height]
-    }
 }
 
 impl Default for PanelsState {
@@ -365,8 +351,6 @@ impl Default for PanelsState {
                 max: SIDEBAR_MAX_WIDTH,
             },
             details_open: false,
-            window_width: WINDOW_SIZE.0,
-            window_height: WINDOW_SIZE.1,
         }
     }
 }
@@ -455,13 +439,9 @@ pub struct SidebarState {
     pub collapsed_shelves: BTreeSet<String>,
     /// Maximum number of settled threads currently shown in the Settled shelf.
     pub settled_limit: usize,
-    /// Thread currently under the pointer for immediate hover quick actions.
-    pub hovered_thread: Option<ThreadId>,
     /// Thread currently displaying the delayed right-anchored hover preview
     /// card.
     pub hover_card: Option<ThreadId>,
-    /// Thread whose hover quick-action snooze preset popover is open.
-    pub snooze_popover: Option<ThreadId>,
     /// Active inline title rename state on a thread card.
     pub inline_rename: Option<InlineRename>,
     /// Whether the footer environment switcher menu is open.
@@ -483,9 +463,7 @@ impl Default for SidebarState {
             filter_active: 0,
             collapsed_shelves: default_collapsed_shelves(),
             settled_limit: SETTLED_PAGE_SIZE,
-            hovered_thread: None,
             hover_card: None,
-            snooze_popover: None,
             inline_rename: None,
             env_menu: false,
             info_menu: false,
@@ -506,10 +484,7 @@ impl SidebarState {
     /// attention, so thread hover previews stay closed.
     #[must_use]
     pub const fn hover_blocked(&self) -> bool {
-        self.menu.is_some()
-            || self.snooze_popover.is_some()
-            || self.filter_open
-            || self.inline_rename.is_some()
+        self.menu.is_some() || self.filter_open || self.inline_rename.is_some()
     }
 
     /// Closes all sidebar popovers, hover cards, inline edits, and modal
@@ -518,9 +493,7 @@ impl SidebarState {
         self.filter_open = false;
         self.filter_query.clear();
         self.filter_active = 0;
-        self.hovered_thread = None;
         self.hover_card = None;
-        self.snooze_popover = None;
         self.inline_rename = None;
         self.env_menu = false;
         self.info_menu = false;

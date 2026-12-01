@@ -10,16 +10,16 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
-use super::sidebar::{SHELF_SETTLED, SHELF_SNOOZED};
+use super::sidebar::SHELF_SETTLED;
 
 /// Current schema version written to `desktop.json`.
 pub const PREFS_VERSION: u32 = 1;
 
 /// Default collapsed shelves on a fresh workspace (Working starts open;
-/// Snoozed and Settled start collapsed).
+/// Settled starts collapsed).
 #[must_use]
 pub fn default_collapsed_shelves() -> BTreeSet<String> {
-    BTreeSet::from([SHELF_SNOOZED.to_owned(), SHELF_SETTLED.to_owned()])
+    BTreeSet::from([SHELF_SETTLED.to_owned()])
 }
 
 /// Persisted window dimensions in points.

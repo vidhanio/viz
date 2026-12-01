@@ -11,7 +11,6 @@ use crate::{
     model::{ToolRow, plural, relative_path},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S8, S10, Theme},
     ui::{self},
-    update::{Msg, TimelineMsg},
 };
 
 /// Maximum search match list height (`240pt`).
@@ -83,7 +82,7 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
                 .location
                 .line
                 .map_or_else(|| rel.to_owned(), |line| format!("{rel}:{line}"));
-            (display, snippet, rune_kit::file_icon(path), false)
+            (display, snippet, ui::file_icon(path), false)
         }
     };
     let mut r = row()
@@ -122,7 +121,7 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(url.clone())), tx);
+                s.timeline_open_url(&url, tx);
             });
     } else if let SearchMatch::File { target, .. } = hit {
         let path = target.path.clone();
@@ -134,13 +133,7 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::OpenFilePreview {
-                        path: path.clone(),
-                        lines,
-                    }),
-                    tx,
-                );
+                s.timeline_open_file_preview(path.clone(), lines, tx);
             });
     }
     r

@@ -1,17 +1,16 @@
-//! Live Working header and Completed Turn Fold (`"Worked for 5s >"`), driven
-//! by zero-bounce critically-damped springs from [`crate::motion`].
+//! Live Working header and Completed Turn Fold (`"Worked for 22m ∨  ○ 6/6
+//! steps"`), matching the stacked nested step-counter timeline pattern.
 
 use rune::{El, col, el, row, text};
+use rune_kit::ProgressCircle;
+use viz_client::present::{format_worked_label, plural};
 
 use super::lane;
 use crate::{
     app::Desktop,
-    model::{
-        TimelineItem, ToolBadge, TurnView, format_clock_hm, format_turn_duration,
-        work_group_summary,
-    },
+    model::{TimelineItem, ToolBadge, TurnView, format_clock_hm, format_turn_duration},
     motion,
-    theme::{ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, Theme},
+    theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S12, Theme, fraction},
     ui,
 };
 
@@ -24,8 +23,30 @@ pub const fn is_live_work_item(item: &TimelineItem, streaming: bool) -> bool {
         )
 }
 
-/// Renders the live Working header as a direct row of the timeline's flat
-/// growth stack.
+/// Compact circular progress indicator + `done/total steps` counter shown
+/// beside the turn fold header.
+fn step_counter(settled: usize, total: usize, t: &Theme) -> Option<El> {
+    if total == 0 {
+        return None;
+    }
+    let progress = fraction(settled as u64, total as u64);
+    let label = format!("{settled}/{total} {}", plural(total, "step", "steps"));
+    Some(
+        row()
+            .gap(S4)
+            .center_y()
+            .child(
+                ProgressCircle::new(progress)
+                    .size(ICON_SMALL)
+                    .label(label.clone())
+                    .build(&t.k),
+            )
+            .child(text(label).font(t.small).color(t.muted)),
+    )
+}
+
+/// Renders the live Working header (`"● Working for 14s   ○ 3/5 steps"`) as a
+/// direct row of the timeline's flat growth stack.
 pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let now = s.model.disclosure.tool_clock;
     let compacting = turn.compaction == Some(viz_client::protocol::CompactionStatus::InProgress);
@@ -63,85 +84,53 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
         },
     );
 
-    let header_row = row()
+    let mut header_row = row()
         .key(format!("{}-working-head", turn.key))
         .role("status")
         .label(if compacting { "Compacting" } else { "Working" })
         .w_full()
         .px(S4)
         .pt(S4)
-        .pb(S8)
-        .gap(S6)
+        .pb(S4)
+        .gap(S8)
         .center_y()
         .radius(RADIUS_SM)
-        .child(ui::radar(ICON_SMALL, t.accent, t))
-        .child(label_el);
+        .child(
+            row()
+                .gap(S6)
+                .center_y()
+                .child(ui::radar(ICON_SMALL, t.accent, t))
+                .child(label_el),
+        );
+
+    if let Some(counter) = step_counter(turn.work.settled_steps, turn.work.total_steps, t) {
+        header_row = header_row.child(counter);
+    }
 
     lane(
         col()
             .key(format!("{}-working", turn.key))
             .w_full()
-            .pb(S6)
-            .child(header_row)
-            .child(ui::rule(t).key("working-rule")),
+            .pb(S2)
+            .child(header_row),
     )
 }
 
-/// Renders the collapsible earlier-steps disclosure trigger for a live turn as
-/// a direct row of the timeline's flat growth stack.
-pub fn live_earlier_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
-    let fold_key = format!("{}-live-earlier", turn.key);
-    let open = s.model.is_fold_open(&fold_key, false);
-    let settled: Vec<(&TimelineItem, bool)> = turn
-        .work
-        .iter()
-        .copied()
-        .filter(|&(item, streaming)| !is_live_work_item(item, streaming))
-        .collect();
-    let summary = work_group_summary(&settled);
-    let header_key = format!("{fold_key}-head");
-    let toggle_key = fold_key.clone();
-    let anchor = header_key.clone();
-    let base = row()
-        .key(header_key)
-        .w_full()
-        .min_h(crate::theme::S24)
-        .px(S4)
-        .py(S2)
-        .gap(S6)
-        .center_y()
-        .radius(RADIUS_SM);
-    let trigger = ui::disclosure(base, open, t)
-        .label(summary.clone())
-        .on_press_tx(super::toggle_fold(toggle_key, false, Some(anchor)))
-        .child(
-            text(summary)
-                .font(t.small)
-                .color(t.muted)
-                .group_color(t.text)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(ui::disclosure_chevron(open, ICON_SMALL, t));
-
-    lane(col().key(fold_key).w_full().pb(S2).child(trigger))
-}
-
-/// Renders the hairline-underlined Completed Turn Fold (`"Worked for 5s >"`)
-/// header as a direct row of the timeline's flat growth stack.
+/// Renders the Completed Turn Fold (`"Worked for 22m ∨   ○ 6/6 steps"`) header
+/// as a direct row of the timeline's flat growth stack.
 pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let m = &s.model;
     let fold_key = turn.fold_key();
-    let default_open = turn.interrupted;
+    let default_open = turn.interrupted || turn.work.failures > 0;
     let open = m.is_fold_open(&fold_key, default_open);
 
-    let label = fold_label(turn);
-    let failures = turn
-        .work
-        .iter()
-        .filter(|(item, _)| matches!(item, TimelineItem::Tool(tool) if tool.status == ToolBadge::Failed))
-        .count();
+    let label = format_worked_label(
+        turn.duration_ms(),
+        turn.work.total_steps,
+        turn.work.only_thought,
+        turn.interrupted,
+        turn.continued,
+    );
     let clock = turn.ended_at.and_then(format_clock_hm);
 
     let header_key = format!("{fold_key}-header");
@@ -152,9 +141,9 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
         .key(header_key)
         .w_full()
         .px(S4)
-        .pt(S4)
-        .pb(S8)
-        .gap(S6)
+        .pt(S6)
+        .pb(S4)
+        .gap(S12)
         .center_y()
         .radius(RADIUS_SM);
     let mut header = ui::disclosure(base, open, t)
@@ -162,19 +151,31 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
         .label(label.clone())
         .on_press_tx(super::toggle_fold(toggle_key, default_open, Some(anchor)))
         .child(
-            text(label)
-                .font(t.ui)
-                .color(t.muted)
-                .group_color(t.text)
-                .truncate()
-                .shrink(),
-        )
-        .child(ui::disclosure_chevron(open, ICON_MD, t))
-        .child(el().grow(1.0).min_w(0.0).a11y_hidden());
+            row()
+                .gap(S4)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text(label)
+                        .font(t.ui)
+                        .color(t.muted)
+                        .group_color(t.text)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(ui::disclosure_chevron(open, ICON_SMALL, t)),
+        );
 
-    if failures > 0 {
+    if let Some(counter) = step_counter(turn.work.settled_steps, turn.work.total_steps, t) {
+        header = header.child(counter);
+    }
+
+    header = header.child(el().grow(1.0).min_w(0.0).a11y_hidden());
+
+    if turn.work.failures > 0 {
         header = header.child(
-            text(format!("{failures} failed"))
+            text(format!("{} failed", turn.work.failures))
                 .font(t.micro)
                 .color(t.danger),
         );
@@ -188,48 +189,5 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
         );
     }
 
-    lane(
-        col()
-            .key(fold_key)
-            .w_full()
-            .pb(S6)
-            .child(header)
-            .child(ui::rule(t).key("fold-rule")),
-    )
-}
-
-fn fold_label(turn: &TurnView<'_>) -> String {
-    let only_thought = turn
-        .work
-        .iter()
-        .all(|(item, _)| matches!(item, TimelineItem::Thinking { .. }));
-    let duration = turn
-        .duration_ms()
-        .filter(|&ms| ms >= 500)
-        .map(format_turn_duration);
-    if turn.interrupted {
-        return duration.map_or_else(
-            || "You stopped".to_owned(),
-            |dur| format!("You stopped after {dur}"),
-        );
-    }
-    if turn.continued {
-        return duration.map_or_else(
-            || "Continued".to_owned(),
-            |dur| format!("Continued for {dur}"),
-        );
-    }
-    if only_thought {
-        return duration.map_or_else(|| "Thought".to_owned(), |dur| format!("Thought for {dur}"));
-    }
-    duration.map_or_else(
-        || {
-            let count = turn.work.len();
-            format!(
-                "Worked · {count} {}",
-                crate::model::plural(count, "step", "steps")
-            )
-        },
-        |dur| format!("Worked for {dur}"),
-    )
+    lane(col().key(fold_key).w_full().pb(S2).child(header))
 }

@@ -174,10 +174,6 @@ async fn bounded_stdout(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>, Error> 
     Ok(kept)
 }
 
-pub fn clone_failure(status: ExitStatus, message: &str) -> Error {
-    command_error("clone", status, message, message)
-}
-
 fn command_error(
     operation: &'static str,
     status: ExitStatus,

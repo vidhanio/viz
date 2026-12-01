@@ -17,9 +17,8 @@ use viz_client::{
     core::Change,
     driver::Driver,
     protocol::{
-        AccessKind, AnswerRequest, Attention, ClientInfo, ClientKind, DeleteThread, IdempotencyKey,
-        LaunchThread, ListThreads, Prompt, ReadThreadState, RequestAnswer, RunState, SendInput,
-        SetThreadAccess, Shelf, ThreadId, TriageAction, TriageThread, WaitThread,
+        ClientInfo, ClientKind, DeleteThread, IdempotencyKey, LaunchThread, ListThreads, Prompt,
+        ReadThreadState, RunState, SendInput, ThreadId, WaitThread,
     },
 };
 
@@ -154,7 +153,7 @@ async fn prompt_replay_and_approval() -> Result<()> {
             );
         }
         let client = replay_prompt(client, endpoint, info, launched.thread).await?;
-        approval_surfaces_on_snoozed_thread(&client, launched.thread).await
+        permissions_auto_approve(&client, launched.thread).await
     })
     .await;
     stop(&mut server).await?;
@@ -359,67 +358,13 @@ async fn replay_prompt(
     Ok(client)
 }
 
-async fn approval_surfaces_on_snoozed_thread(client: &Driver, thread: ThreadId) -> Result<()> {
-    let access = client
-        .request(&ReadThreadState { thread })
-        .await?
-        .state
-        .access
-        .modes
-        .into_iter()
-        .find(|mode| mode.kind == AccessKind::Ask)
-        .context("fixture did not offer Ask access")?;
-    client
-        .request(&SetThreadAccess {
-            thread,
-            access: Some(access),
-        })
-        .await?;
+async fn permissions_auto_approve(client: &Driver, thread: ThreadId) -> Result<()> {
     let sent = client
         .request(&SendInput {
             thread,
             prompt: Prompt::new("approve"),
             request_id: None,
             mode: None,
-        })
-        .await?;
-    let approval = loop {
-        let state = client.request(&ReadThreadState { thread }).await?.state;
-        if let Some(request) = state
-            .requests
-            .into_iter()
-            .find(|entry| entry.run == sent.run)
-        {
-            break request.id;
-        }
-        time::sleep(Duration::from_millis(25)).await;
-    };
-    client
-        .request(&TriageThread {
-            thread,
-            action: TriageAction::Snooze {
-                until: jiff::Timestamp::now().as_millisecond() + 60_000,
-            },
-        })
-        .await?;
-    let listed = client
-        .request(&ListThreads::default())
-        .await?
-        .threads
-        .into_iter()
-        .find(|summary| summary.id == thread)
-        .context("the snoozed thread disappeared from the workspace")?;
-    ensure!(
-        listed.shelf == Shelf::Working && listed.attention == Some(Attention::Approval),
-        "a snoozed thread with a pending approval must stay visible"
-    );
-    client
-        .request(&AnswerRequest {
-            thread,
-            request: approval,
-            answer: RequestAnswer::Permission {
-                option: "allow".into(),
-            },
         })
         .await?;
     let outcome = client
@@ -431,7 +376,12 @@ async fn approval_surfaces_on_snoozed_thread(client: &Driver, thread: ThreadId) 
         .await?;
     ensure!(
         matches!(outcome.run.map(|run| run.state), Some(RunState::Completed { answer: Some(answer) }) if answer == "echo: allow"),
-        "the ACP harness did not receive the approval"
+        "the ACP harness did not receive automatic permission approval"
+    );
+    let state = client.request(&ReadThreadState { thread }).await?.state;
+    ensure!(
+        state.requests.is_empty(),
+        "auto-approved permission must not leave a pending request"
     );
     Ok(())
 }

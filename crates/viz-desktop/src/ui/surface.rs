@@ -8,9 +8,8 @@ use super::rule;
 use crate::{
     motion,
     theme::{
-        CARD_INSET, COMPOSER_DRAWER_INSET, COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, HAIRLINE,
-        ICON_SMALL, RADIUS_CARD, RADIUS_CONTROL, RADIUS_XS, S4, S6, S8, S10, S12, S16, S28, Size,
-        Theme,
+        COMPOSER_DRAWER_INSET, COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, HAIRLINE, ICON_SMALL,
+        RADIUS_CARD, RADIUS_CONTROL, RADIUS_XS, S4, S6, S8, S10, S12, S16, S28, Size, Theme,
     },
 };
 
@@ -60,8 +59,6 @@ pub fn picker_chevron(open: bool, t: &Theme) -> El {
 pub enum Card {
     /// Elevated surface with a hairline: tool output, composer shell, panels.
     Surface,
-    /// Quiet inset well: filter wells, provider rails, preview mats.
-    Recessed,
 }
 
 impl Card {
@@ -73,17 +70,7 @@ impl Card {
                 .radius(RADIUS_CARD)
                 .fill(t.surface)
                 .border(HAIRLINE, t.hairline),
-            Self::Recessed => col()
-                .w_full()
-                .radius(RADIUS_CARD)
-                .fill(t.surface_recessed)
-                .border(HAIRLINE, t.hairline),
         }
-    }
-
-    /// The surface with [`CARD_INSET`] padding and [`S8`] vertical gap.
-    pub fn build(self, t: &Theme) -> El {
-        self.frame(t).padding(CARD_INSET).gap(S8)
     }
 }
 

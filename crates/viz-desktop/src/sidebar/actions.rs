@@ -1,16 +1,9 @@
-//! Sidebar delete confirmation dialogs and hover quick-action snooze popover.
+//! Sidebar delete confirmation dialogs.
 
 use rune::El;
-use rune_kit::{ButtonVariant, Menu, MenuItem, Placement};
-use viz_client::protocol::ThreadSummary;
+use rune_kit::ButtonVariant;
 
-use crate::{
-    app::Desktop,
-    model::{SidebarEdit, SnoozePreset},
-    theme::Theme,
-    ui::{self, DialogForm},
-    update::{Msg, SidebarMsg},
-};
+use crate::{app::Desktop, model::SidebarEdit, theme::Theme, ui::DialogForm};
 
 /// Mounts the active delete confirmation dialog independently of
 /// whether the sidebar is open.
@@ -49,45 +42,9 @@ pub(super) fn dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         },
     };
     form.build(
-        |s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseEdit)),
-        |s, tx| s.dispatch(Msg::Sidebar(SidebarMsg::SubmitEdit), tx),
+        |s: &mut Desktop| s.sidebar_close_edit(),
+        Desktop::sidebar_submit_edit,
         t,
         layer,
     );
-}
-
-/// Mounts the hover quick-action snooze preset popover anchored to `trigger`
-/// when open for `thread`.
-pub(super) fn snooze_popover(
-    s: &Desktop,
-    thread: &ThreadSummary,
-    trigger: El,
-    t: &Theme,
-    layer: &mut Vec<El>,
-) -> El {
-    let id = thread.id;
-    let open = s.model.connected() && s.model.sidebar.snooze_popover == Some(id);
-    let mut menu = Menu::new(format!("snooze-{id}"))
-        .trigger(trigger)
-        .placement(Placement::BottomEnd)
-        .min_width(172.0)
-        .open(open)
-        .on_close(|s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseSnoozePopover)));
-    if open {
-        for preset in SnoozePreset::ALL {
-            menu = menu.item(MenuItem::new(preset.label()).icon(&ui::CLOCK).on_select_tx(
-                move |s: &mut Desktop, tx| {
-                    s.dispatch(
-                        Msg::Sidebar(SidebarMsg::SnoozePreset {
-                            thread: id,
-                            preset,
-                            now: crate::model::time::now_ms(),
-                        }),
-                        tx,
-                    );
-                },
-            ));
-        }
-    }
-    menu.build(&t.overlay, layer)
 }

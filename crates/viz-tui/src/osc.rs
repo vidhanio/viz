@@ -20,7 +20,6 @@ const MESSAGE_LIMIT: usize = 2048;
 /// Why a blocked program waits on the user, per OSC 7501.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
-    Permission,
     Question,
 }
 
@@ -74,7 +73,6 @@ fn record(id: Option<&str>, status: &Status) -> String {
         State::Idle => ("idle", None),
         State::Working => ("working", None),
         State::Done => ("done", None),
-        State::Blocked(Blocked::Permission) => ("blocked", Some("permission")),
         State::Blocked(Blocked::Question) => ("blocked", Some("question")),
         State::Error => ("error", None),
     };
@@ -193,13 +191,13 @@ mod tests {
     #[test]
     fn program_status_encodes_text_fields() {
         let report = program_status(&Status {
-            state: State::Blocked(Blocked::Permission),
+            state: State::Blocked(Blocked::Question),
             title: Some("Fix tests".into()),
             message: Some("Run\ncargo test".into()),
         });
         assert_eq!(
             report,
-            "\x1b]7501;state=blocked:app=viz:kind=permission:title=Rml4IHRlc3Rz:msg=UnVuIGNhcmdvIHRlc3Q=\x1b\\"
+            "\x1b]7501;state=blocked:app=viz:kind=question:title=Rml4IHRlc3Rz:msg=UnVuIGNhcmdvIHRlc3Q=\x1b\\"
         );
     }
 

@@ -13,12 +13,7 @@ use crate::{
     model::requests::question,
     theme::{ICON_SMALL, S4, S8, S12, Size, Theme},
     ui,
-    update::{Msg, requests::RequestMsg},
 };
-
-fn dispatch(app: &mut Desktop, message: RequestMsg, tx: &mut Tx) {
-    app.dispatch(Msg::Requests(message), tx);
-}
 
 pub fn sync(app: &mut Desktop) {
     let current = question(&app.model).map(|request| {
@@ -35,9 +30,7 @@ pub fn sync(app: &mut Desktop) {
     }
     app.widgets.request_step = current;
     let value = current.and_then(|(id, step)| {
-        let RequestBody::Question { schema, .. } = &question(&app.model)?.body else {
-            return None;
-        };
+        let RequestBody::Question { schema, .. } = &question(&app.model)?.body;
         let name = question_fields(schema).get(step)?.name;
         let form = app.model.requests.forms.get(&id)?;
         if let Some(raw) = form.raw_inputs.get(name) {
@@ -57,9 +50,7 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
     if kind == FieldKind::Choices {
         let mut values = question(&app.model)
             .and_then(|request| {
-                let RequestBody::Question { schema, .. } = &request.body else {
-                    return None;
-                };
+                let RequestBody::Question { schema, .. } = &request.body;
                 let form = app.model.requests.forms.get(&id)?;
                 let name = question_fields(schema).get(form.step)?.name;
                 match form.fields.get(name)? {
@@ -73,18 +64,14 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
         } else {
             values.push(value.to_owned());
         }
-        dispatch(
-            app,
-            RequestMsg::Choose(id, FormValue::Choices(values), false),
-            tx,
-        );
+        app.request_choose(id, FormValue::Choices(values), false, tx);
     } else {
         let selection = if kind == FieldKind::Boolean {
             FormValue::Boolean(value == "true")
         } else {
             FormValue::Text(value.to_owned())
         };
-        dispatch(app, RequestMsg::Choose(id, selection, true), tx);
+        app.request_choose(id, selection, true, tx);
     }
 }
 
@@ -120,36 +107,7 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
             return false;
         }
     }
-    let Some((id, options)) = crate::model::requests::pending(&app.model)
-        .find(|request| matches!(request.body, RequestBody::Permission { .. }))
-        .filter(|request| !app.model.requests.sending.contains(&request.id))
-        .and_then(|request| match &request.body {
-            RequestBody::Permission { options, .. } => Some((
-                request.id,
-                options
-                    .iter()
-                    .map(|option| option.id.clone())
-                    .collect::<Vec<_>>(),
-            )),
-            RequestBody::Question { .. } => None,
-        })
-    else {
-        return false;
-    };
-    on_digit(
-        app,
-        event,
-        tx,
-        Digits::Alt,
-        options.into_iter(),
-        |app, option, tx| {
-            dispatch(
-                app,
-                RequestMsg::Answer(id, RequestAnswer::Permission { option }),
-                tx,
-            );
-        },
-    )
+    false
 }
 
 fn prose(source: &str, t: &Theme) -> El {
@@ -204,11 +162,11 @@ fn editor(
             .on_edit(|app: &mut Desktop| &mut app.widgets.request_edit)
             .on_change(move |app: &mut Desktop, tx| {
                 let value = app.widgets.request_edit.text.clone();
-                dispatch(app, RequestMsg::Typed(id, value), tx);
+                app.request_typed(id, value, tx);
             })
             .on_submit(move |app: &mut Desktop, tx| {
                 let value = app.widgets.request_edit.text.clone();
-                dispatch(app, RequestMsg::Next(id, value), tx);
+                app.request_next(id, value, tx);
             })
             .build(&t.k);
         return rune_kit::Field::new()
@@ -276,9 +234,7 @@ fn editor(
 
 pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
     let request = question(&app.model)?;
-    let RequestBody::Question { message, schema } = &request.body else {
-        return None;
-    };
+    let RequestBody::Question { message, schema } = &request.body;
     let id = request.id;
     let form = app.model.requests.forms.get(&id);
     let step = form.map_or(0, |form| form.step);
@@ -321,7 +277,7 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
             })
             .variant(IconButtonVariant::Ghost)
             .control_size(Size::Compact.kit())
-            .on_press_tx(move |app: &mut Desktop, tx| dispatch(app, RequestMsg::Collapse(id), tx))
+            .on_press_tx(move |app: &mut Desktop, tx| app.toggle_request_collapse(id, tx))
             .build(&t.k),
         );
     let mut content = col().gap(S8).w_full().padding(S12).child(prose(message, t));
@@ -370,14 +326,14 @@ fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &T
             disabled,
             t,
             move |app, tx| {
-                dispatch(app, RequestMsg::Answer(id, RequestAnswer::Decline), tx);
+                app.answer_request(id, RequestAnswer::Decline, Some(tx));
             },
         ))
         .child(rune::el().grow(1.0))
         .children((step > 0).then(|| {
             action("Back", ButtonVariant::Ghost, disabled, t, move |app, tx| {
                 let text = app.widgets.request_edit.text.clone();
-                dispatch(app, RequestMsg::Back(id, text), tx);
+                app.request_back(id, text, tx);
             })
         }))
         .child(action(
@@ -387,7 +343,7 @@ fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &T
             t,
             move |app, tx| {
                 let text = app.widgets.request_edit.text.clone();
-                dispatch(app, RequestMsg::Next(id, text), tx);
+                app.request_next(id, text, tx);
             },
         ))
 }

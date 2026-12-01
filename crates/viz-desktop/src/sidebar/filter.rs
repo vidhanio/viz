@@ -9,12 +9,12 @@ use std::rc::Rc;
 use rune::{El, KeyEvent, Tx, icon};
 use rune_kit::{Placement, PopupItem, PopupList};
 
+use super::{PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST};
 use crate::{
     app::Desktop,
     model::{ProjectFilter, ProjectFilterOption, project_filter_options},
     theme::{ICON_MD, S6, Theme},
-    ui,
-    update::{Msg, NavKey, PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST, SidebarMsg},
+    ui::{self, NavKey},
 };
 
 /// Element key of the Row 2 filter trigger button used as the combobox anchor.
@@ -44,10 +44,7 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
             .on_edit(|s: &mut Desktop| &mut s.widgets.project_filter_query)
             .on_change(|s: &mut Desktop, tx: &mut Tx| {
                 let query = s.widgets.project_filter_query.text.clone();
-                s.dispatch(
-                    Msg::Sidebar(SidebarMsg::ProjectFilterQueryChanged(query)),
-                    tx,
-                );
+                s.sidebar_project_filter_query(query, tx);
             })
             .on_key(move |s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx| {
                 on_filter_key(s, ev, now, tx)
@@ -59,10 +56,7 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
                 .clear_button()
                 .on_action(|s: &mut Desktop, tx: &mut Tx| {
                     s.widgets.project_filter_query.clear();
-                    s.dispatch(
-                        Msg::Sidebar(SidebarMsg::ProjectFilterQueryChanged(String::new())),
-                        tx,
-                    );
+                    s.sidebar_project_filter_query(String::new(), tx);
                 })
         }
     }
@@ -81,17 +75,14 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
         .items(items)
         .active(Some(active_idx))
         .on_active(|s: &mut Desktop, index| {
-            s.dispatch_local(Msg::Sidebar(SidebarMsg::ProjectFilterHover(index)));
+            s.sidebar_project_filter_hover(index);
         })
         .on_choose(move |s: &mut Desktop, id, tx| {
             let Some(filter) = id.parse::<usize>().ok().and_then(|i| filters.get(i)) else {
                 return;
             };
             tx.instant();
-            s.dispatch(
-                Msg::Sidebar(SidebarMsg::SetProjectFilter(filter.clone())),
-                tx,
-            );
+            s.sidebar_set_project_filter(filter.clone(), tx);
         });
 
     let shell = ui::combobox_shell(PROJECT_FILTER_LIST)
@@ -114,7 +105,7 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
 }
 
 fn close(s: &mut Desktop) {
-    s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseProjectFilter));
+    s.sidebar_close_project_filter(None);
 }
 
 fn on_filter_key(s: &mut Desktop, ev: &KeyEvent, now: i64, tx: &mut Tx) -> bool {
@@ -125,7 +116,7 @@ fn on_filter_key(s: &mut Desktop, ev: &KeyEvent, now: i64, tx: &mut Tx) -> bool 
     if key == NavKey::Enter {
         tx.instant();
     }
-    s.dispatch(Msg::Sidebar(SidebarMsg::ProjectFilterKey { key, now }), tx);
+    s.sidebar_project_filter_key(key, now, tx);
     true
 }
 

@@ -4,10 +4,10 @@
 //! CTA + dashed queued deck.
 
 use viz_client::protocol::{
-    Access, AccessKind, AccessMode, AccessSource, CommandSource, ConfigOption, DependentChoice,
-    DependentOption, Environment, EnvironmentStatus, FileSearchKind, FileSearchMatch, Harness,
-    HarnessStatus, OptionChoice, OptionKind, OptionValue, Project, ProjectSettings, QueuedInput,
-    RunId, SlashCommand, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, WorktreeTarget,
+    CommandSource, ConfigOption, DependentChoice, DependentOption, Environment, EnvironmentStatus,
+    FileSearchKind, FileSearchMatch, Harness, HarnessStatus, OptionChoice, OptionKind, OptionValue,
+    Project, ProjectSettings, QueuedInput, RunId, SlashCommand, Task, TaskId, TaskStatus, ThreadId,
+    ThreadStatus, WorktreeTarget,
 };
 
 use super::{
@@ -37,31 +37,6 @@ const SAMPLE_PNG: &[u8] = &[
     0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-fn preview_access_modes() -> Vec<AccessMode> {
-    vec![
-        AccessMode {
-            kind: AccessKind::Ask,
-            label: "Supervised".into(),
-            native: None,
-        },
-        AccessMode {
-            kind: AccessKind::AcceptEdits,
-            label: "Auto-accept edits".into(),
-            native: None,
-        },
-        AccessMode {
-            kind: AccessKind::Full,
-            label: "Full access".into(),
-            native: None,
-        },
-        AccessMode {
-            kind: AccessKind::ReadOnly,
-            label: "Plan / Read-only".into(),
-            native: None,
-        },
-    ]
-}
-
 fn seed_home_harnesses(s: &mut Desktop) {
     s.model.cache_mut().harnesses = vec![Harness {
         id: "claude".into(),
@@ -71,7 +46,6 @@ fn seed_home_harnesses(s: &mut Desktop) {
         status: HarnessStatus::Ready,
         checked_at: None,
         options: options(),
-        access: preview_access_modes(),
         commands: vec![
             SlashCommand {
                 name: "review".into(),
@@ -89,8 +63,7 @@ fn seed_home_harnesses(s: &mut Desktop) {
     }];
 }
 
-/// Home State A: No project selected, centered hero + composer + `"Full
-/// access"`.
+/// Home State A: No project selected, centered hero + composer.
 pub(super) fn home_no_project(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     seed_home_harnesses(s);
@@ -103,9 +76,6 @@ pub(super) fn home_no_project(s: &mut Desktop) {
 /// Home State A with the searchable `288px` Project Picker combobox open.
 pub(super) fn home_project_menu(s: &mut Desktop) {
     home_no_project(s);
-    if let Some(project) = s.model.cache_mut().project_mut("/work/workbench") {
-        project.settings.pinned = true;
-    }
     s.model.cache_mut().push_project(Project {
         id: viz_client::protocol::ProjectId::from_u128(3),
         settings: ProjectSettings::default(),
@@ -328,21 +298,12 @@ pub(super) fn composer_dollar(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
-/// Active running thread with Steer/Queue/Stop CTA, non-default Access Mode
-/// chip, and right-aligned dashed `QueuedRunsControl` stack.
+/// Active running thread with Steer/Queue/Stop CTA and right-aligned dashed
+/// `QueuedRunsControl` stack.
 pub(super) fn composer_queued(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
         state.status = ThreadStatus::Working;
-        state.access = Access {
-            current: AccessMode {
-                kind: AccessKind::AcceptEdits,
-                label: "Auto-accept edits".into(),
-                native: None,
-            },
-            source: AccessSource::Thread,
-            modes: preview_access_modes(),
-        };
         state.queue = vec![
             QueuedInput {
                 run: RunId::from_u128(501),
@@ -446,7 +407,6 @@ pub(super) fn composer_caret(s: &mut Desktop) {
                     ("claude-haiku-4-5", "Claude Haiku 4.5", &[], ""),
                 ],
             )],
-            access: preview_access_modes(),
             commands: Vec::new(),
         },
         Harness {
@@ -468,7 +428,6 @@ pub(super) fn composer_caret(s: &mut Desktop) {
                     ("gpt-5.4-mini", "GPT-5.4 Mini", &["low", "medium"], "medium"),
                 ],
             )],
-            access: preview_access_modes(),
             commands: Vec::new(),
         },
     ];

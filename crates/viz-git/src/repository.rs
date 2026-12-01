@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use git2::{ErrorCode, RepositoryOpenFlags};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, blocking, check, command::run};
+use crate::{Error, blocking};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -41,22 +41,6 @@ impl Repository {
                 _ => Error::Git(error),
             })?;
             Self::from_git(&repo)
-        })
-        .await
-    }
-
-    /// Initialize a repository using Git's configured initial branch.
-    ///
-    /// # Errors
-    /// Returns an error if the directory cannot be created or Git
-    /// initialization fails.
-    pub async fn init(path: &Path, cancel: &CancellationToken) -> Result<Self, Error> {
-        check(cancel)?;
-        tokio::fs::create_dir_all(path).await?;
-        run(path, "init", std::iter::empty::<&str>(), cancel).await?;
-        let path = path.to_owned();
-        blocking(cancel, move |_| {
-            Self::from_git(&git2::Repository::open(path)?)
         })
         .await
     }

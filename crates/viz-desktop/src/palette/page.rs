@@ -9,7 +9,6 @@ use crate::{
     projects,
     theme::{PALETTE_WIDTH, S8, S16, Size, Theme},
     ui,
-    update::{Msg, PaletteMsg},
 };
 
 pub(super) fn mount(
@@ -65,7 +64,7 @@ pub(super) fn mount(
         _ => None,
     };
     let is_folder = matches!(page.view, ProjectView::Folders(_));
-    let no_input = matches!(page.view, ProjectView::Remove(_) | ProjectView::Cloning);
+    let no_input = matches!(page.view, ProjectView::Remove(_));
     let field = project_input(
         s,
         page.view.placeholder(),
@@ -107,7 +106,7 @@ pub(super) fn mount(
         "palette",
         "Command palette",
         PALETTE_WIDTH,
-        |s: &mut Desktop| s.dispatch_local(Msg::Palette(PaletteMsg::Close)),
+        |s: &mut Desktop| s.palette_close(None),
         [col().child_exit(switch.view_exit(TRAVEL_TITLE)).child(
             view.key(format!("palette-view-{}", pages.revision))
                 .transition(switch.view_enter(TRAVEL_TITLE)),
@@ -145,14 +144,9 @@ fn project_input(s: &Desktop, placeholder: &str, input: ProjectInput, t: &Theme)
             }
             let allow_backspace_pop = !matches!(
                 s.model.palette.pages.stack.last().map(|page| &page.view),
-                Some(
-                    crate::model::projects::ProjectView::Edit { .. }
-                        | crate::model::projects::ProjectView::NewFolder
-                        | crate::model::projects::ProjectView::NewProject { .. }
-                        | crate::model::projects::ProjectView::CloneUrl
-                )
+                Some(crate::model::projects::ProjectView::Edit { .. })
             );
-            let action = match ev.key {
+            match ev.key {
                 Key::Backspace
                     if allow_backspace_pop
                         && s.widgets.palette_query.text.is_empty()
@@ -162,26 +156,32 @@ fn project_input(s: &Desktop, placeholder: &str, input: ProjectInput, t: &Theme)
                         && !ev.mods.alt
                         && !ev.mods.shift =>
                 {
-                    Some(PaletteMsg::Back)
+                    s.project_back(tx);
+                    true
                 }
                 Key::Enter if !tx.key_repeat() => {
                     let highlighted = (!ev.mods.ctrl && !ev.mods.cmd)
                         .then(|| choices.iter().find(|(i, _)| Some(*i) == active))
                         .flatten();
-                    highlighted
+                    let next = highlighted
                         .map(|(_, action)| action.clone())
                         .or_else(|| submit.clone())
-                        .or_else(|| choices.first().map(|(_, action)| action.clone()))
-                        .map(PaletteMsg::Project)
+                        .or_else(|| choices.first().map(|(_, action)| action.clone()));
+                    next.is_some_and(|action| {
+                        s.project_action(action, tx);
+                        true
+                    })
                 }
                 Key::Tab if is_folder && !ev.mods.shift => {
                     let folder = choices
                         .iter()
                         .find(|(i, _)| Some(*i) == active)
-                        .map(|(_, action)| action.clone());
-                    folder
-                        .or_else(|| completion.clone().map(ProjectAction::Browse))
-                        .map(PaletteMsg::Project)
+                        .map(|(_, action)| action.clone())
+                        .or_else(|| completion.clone().map(ProjectAction::Browse));
+                    folder.is_some_and(|action| {
+                        s.project_action(action, tx);
+                        true
+                    })
                 }
                 Key::Up | Key::Down if !choices.is_empty() => {
                     let n = choices.len();
@@ -191,14 +191,11 @@ fn project_input(s: &Desktop, placeholder: &str, input: ProjectInput, t: &Theme)
                     let next = index.map_or(if down { 0 } else { n - 1 }, |i| {
                         if down { (i + 1) % n } else { (i + n - 1) % n }
                     });
-                    Some(PaletteMsg::Highlight(choices[next].0))
+                    s.project_highlight(choices[next].0, tx);
+                    true
                 }
-                _ => None,
-            };
-            action.is_some_and(|action| {
-                s.dispatch(Msg::Palette(action), tx);
-                true
-            })
+                _ => false,
+            }
         })
         .build(&t.overlay)
         .key(FIELD)
@@ -276,7 +273,7 @@ fn header(title: &str, t: &Theme) -> El {
         .help("Back")
         .variant(rune_kit::IconButtonVariant::Ghost)
         .control_size(Size::Compact.kit())
-        .on_press_tx(|s: &mut Desktop, tx| s.dispatch(Msg::Palette(PaletteMsg::Back), tx))
+        .on_press_tx(|s: &mut Desktop, tx| s.project_back(tx))
         .build(&t.overlay);
     row()
         .px(S8)

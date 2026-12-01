@@ -15,7 +15,6 @@ use crate::{
         Size, Theme,
     },
     ui::{self, Tone},
-    update::{Msg, TimelineMsg},
 };
 
 /// Horizontal-rule centered divider for a context compaction event (`before →
@@ -246,13 +245,7 @@ pub fn forked_from_divider(s: &Desktop, source: ForkSource, t: &Theme) -> El {
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::OpenThreadLink {
-                    thread: target,
-                    environment: None,
-                }),
-                tx,
-            );
+            s.timeline_open_thread_link(target, None, tx);
         })
         .child(
             icon(&ui::GIT_FORK, ICON_SMALL)
@@ -331,7 +324,6 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
 
     if let (Some(thread), Some(blob)) = (s.model.selection.selected(), &media.blob) {
         let id = blob.id.clone();
-        let mime = blob.mime.clone();
         let preview_name = name.to_owned();
         card = card.child(
             rune_kit::Button::new("Preview")
@@ -339,13 +331,10 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
                 .control_size(crate::theme::Size::Micro.kit())
                 .icon(&ui::EYE)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(
-                        Msg::Timeline(TimelineMsg::OpenAttachmentPreview {
-                            thread,
-                            id: id.clone(),
-                            name: preview_name.clone(),
-                            mime: mime.clone(),
-                        }),
+                    s.timeline_open_attachment_preview(
+                        thread,
+                        id.clone(),
+                        preview_name.clone(),
                         tx,
                     );
                 })
@@ -361,7 +350,7 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
                 .control_size(crate::theme::Size::Micro.kit())
                 .icon(&ui::EXTERNAL_LINK)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::OpenUrl(url.clone())), tx);
+                    s.timeline_open_url(&url, tx);
                 })
                 .build(&t.k)
                 .key("open"),
@@ -399,7 +388,7 @@ pub fn error_banner(
                 .control_size(Size::Micro.kit())
                 .icon(&ui::ROTATE_CCW)
                 .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-                    s.dispatch(Msg::Timeline(TimelineMsg::Resume), tx);
+                    s.timeline_resume(tx);
                 })
                 .build(&t.k)
                 .key("continue"),
@@ -411,10 +400,7 @@ pub fn error_banner(
             .variant(rune_kit::IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::DismissError(dismiss_key.clone())),
-                    tx,
-                );
+                s.timeline_dismiss_error(dismiss_key.clone(), tx);
             })
             .build(&t.k)
             .key("dismiss"),

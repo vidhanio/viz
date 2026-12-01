@@ -62,8 +62,8 @@ pub use self::{
         picker_scope, status_note, status_usable,
     },
     model_options::{
-        EffortColumn, EffortLevel, ExtraNav, ExtraOption, PickerNav, access_summary, access_view,
-        context_badge, effort_column, picker_nav, speed,
+        EffortColumn, EffortLevel, ExtraNav, ExtraOption, PickerNav, context_badge, effort_column,
+        picker_nav, speed,
     },
     palette::{PaletteRow, palette_rows},
     picker::{
@@ -72,8 +72,7 @@ pub use self::{
     },
     prefs::Prefs,
     sidebar::{
-        ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED,
-        SHELF_SNOOZED, SnoozePreset, UndoTriage, format_wake_label,
+        ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED, UndoTriage,
     },
     sidebar_outline::{
         DraftPreview, ProjectFilterOption, SidebarOutline, nth_visible_thread,
@@ -90,16 +89,16 @@ pub use self::{
     },
     timeline::{
         EntryAction, FilePreview, FilePreviewBody, PreviewFile, PreviewLines, TimelineState,
-        ToolAction, first_non_empty_line, humanize_tool, plural, relative_path, split_path,
+        ToolAction, first_non_empty_line, plural, relative_path, split_path,
     },
     transcript::{
         CompactionRow, ErrorKind, MediaRow, PlanRow, RunSummaryRow, TaskResultRow, TimelineItem,
         ToolBadge, ToolRow, Transcript, User,
     },
-    turn_format::{format_clock_hm, format_cost, format_turn_duration, work_group_summary},
+    turn_format::{format_clock_hm, format_cost, format_turn_duration},
     turns::{
-        ChangedFile, MessageTarget, ProjectedTurn, TurnView, item_by_index, item_row_key,
-        message_row, turn_items, turn_specs_from,
+        ChangedFile, MessageTarget, ProjectedTurn, TurnSegment, TurnView, WorkGroup, item_by_index,
+        item_row_key, message_row, turn_items, turn_specs_from,
     },
 };
 

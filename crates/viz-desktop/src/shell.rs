@@ -15,7 +15,6 @@ use crate::{
     motion,
     theme::{HAIRLINE, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, Theme},
     ui,
-    update::{Msg, SidebarMsg},
 };
 
 /// The sidebar toggle's tooltip chord; the toggle borrows it for `'static`.
@@ -101,20 +100,7 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
         .build(&t.shell);
     overlays.extend(toasts(s, t));
     popup_menu(s, t, &mut overlays);
-    rune_kit::root(split, overlays)
-        .hover_motion_within(motion::INSTANT, motion::HOVER_OUT)
-        .on_layout_tx(window_resized)
-}
-
-/// Syncs viewport-dependent surfaces with the root's current layout.
-pub fn window_resized(s: &mut Desktop, [_, _, width, height]: [f32; 4], tx: &mut rune::Tx) {
-    let panels = &s.model.panels;
-    if (panels.window_width - width).abs() >= 1.0 || (panels.window_height - height).abs() >= 1.0 {
-        s.dispatch(
-            crate::update::Msg::Shell(crate::update::ShellMsg::WindowResized(width, height)),
-            tx,
-        );
-    }
+    rune_kit::root(split, overlays).hover_motion_within(motion::INSTANT, motion::HOVER_OUT)
 }
 
 /// Holds a context menu Rune can't show natively, replacing any still open.
@@ -159,7 +145,7 @@ fn toasts(s: &Desktop, t: &Theme) -> Option<El> {
             if let Some(undo) = entry.options.undo.clone() {
                 card = card.action(&t.overlay, "Undo", true, move |s: &mut Desktop, tx| {
                     s.dismiss_toast(id, tx);
-                    s.dispatch(Msg::Sidebar(SidebarMsg::UndoTriage(undo.clone())), tx);
+                    s.sidebar_undo_triage(undo.clone(), tx);
                 });
             }
             region.toast(card.build(&t.overlay))
@@ -173,5 +159,8 @@ fn toasts(s: &Desktop, t: &Theme) -> Option<El> {
     } else {
         region
     };
-    Some(region.on_hover_change(|s: &mut Desktop, inside, tx| s.toast_hover(inside, tx)))
+    Some(region.on_hover_change(|s: &mut Desktop, inside, tx| {
+        s.toast_hover(inside, tx);
+        tx.live_only();
+    }))
 }

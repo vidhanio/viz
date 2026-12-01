@@ -1,8 +1,8 @@
 //! Pure project editing and launch preferences.
 
 use viz_protocol::{
-    DefaultCheckout, LaunchThread, Patch, ProjectAutoSettle, ProjectIcon, ProjectSettings,
-    ProjectSettingsPatch, WorktreeTarget,
+    DefaultCheckout, LaunchThread, Patch, ProjectIcon, ProjectSettings, ProjectSettingsPatch,
+    WorktreeTarget,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -11,8 +11,6 @@ pub(crate) enum Rejection {
     EmptyName,
     #[error("invalid project icon")]
     Icon,
-    #[error("auto-settle days must be positive")]
-    SettleDays,
     #[error("invalid branch prefix")]
     BranchPrefix,
 }
@@ -26,12 +24,6 @@ pub(crate) fn edit(
     mut settings: ProjectSettings,
     patch: ProjectSettingsPatch,
 ) -> Result<ProjectSettings, Rejection> {
-    if matches!(
-        patch.auto_settle,
-        Patch::Set(ProjectAutoSettle::AfterDays { days: 0 })
-    ) {
-        return Err(Rejection::SettleDays);
-    }
     if let Patch::Set(prefix) = &patch.branch_prefix
         && (prefix.is_empty()
             || !prefix
@@ -56,7 +48,6 @@ pub(crate) fn edit(
             }
         };
     }
-    settings.pinned = patch.pinned.unwrap_or(settings.pinned);
     settings.archived = patch.archived.unwrap_or(settings.archived);
     settings.default_checkout = patch.default_checkout.unwrap_or(settings.default_checkout);
     if let Some(options) = patch.default_options {
@@ -70,7 +61,6 @@ pub(crate) fn edit(
     settings.default_model = patch.default_model.apply(settings.default_model.take());
     settings.base_branch = patch.base_branch.apply(settings.base_branch.take());
     settings.branch_prefix = patch.branch_prefix.apply(settings.branch_prefix.take());
-    settings.auto_settle = patch.auto_settle.apply(settings.auto_settle.take());
     Ok(settings)
 }
 

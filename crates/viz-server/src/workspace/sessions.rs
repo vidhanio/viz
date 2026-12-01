@@ -134,7 +134,6 @@ impl Workspace {
             let desired = running
                 .restore(&session.desired, session.selection.as_ref())
                 .await?;
-            let desired = self.apply_access(thread, &running, desired).await?;
             let updates = running.watch();
             self.persist_configured_session(thread, &harness, &running, &desired)
                 .await?;
@@ -212,42 +211,6 @@ impl Workspace {
                 .collect();
         }
         Ok(setup)
-    }
-
-    /// Switches a newly opened session to the thread's or project's chosen
-    /// harness mode. An explicit override must apply before the turn starts.
-    async fn apply_access(
-        &self,
-        thread: ThreadId,
-        session: &Session,
-        desired: Desired,
-    ) -> Result<Desired, Error> {
-        let (chosen, project) = self
-            .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move { store::read_chosen_access(tx, thread).await })
-            })
-            .await?;
-        let required = chosen.is_some();
-        let Some(native) = chosen.or(project).and_then(|mode| mode.native) else {
-            return Ok(desired);
-        };
-        let value = OptionValue::Select(native.value);
-        let current = session.snapshot().options;
-        if current
-            .iter()
-            .any(|option| option.id == native.option && option.value == value)
-        {
-            return Ok(desired);
-        }
-        match session.configure(&native.option, value, &desired).await {
-            Ok(desired) => Ok(desired),
-            Err(error) if required || !session.is_alive() => Err(error.into()),
-            Err(error) => {
-                tracing::warn!(%thread, %error, "applying the chosen access mode");
-                Ok(desired)
-            }
-        }
     }
 
     pub(super) async fn configure_session(

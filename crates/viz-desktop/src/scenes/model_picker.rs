@@ -1,11 +1,11 @@
-//! Preview scenes for the unified model picker and access-mode popovers:
-//! Claude thread, Codex draft with speed and extra options, a multi-provider
-//! harness with folds, Favorites (populated and empty), cross-harness search,
-//! an open option submenu, the access popover, and unusable harnesses.
+//! Preview scenes for the unified model picker popover: Claude thread, Codex
+//! draft with speed and extra options, a multi-provider harness with folds,
+//! Favorites (populated and empty), cross-harness search, an open option
+//! submenu, and unusable harnesses.
 
 use viz_client::protocol::{
-    AccessKind, AccessMode, ConfigOption, DependentChoice, DependentOption, Harness, HarnessStatus,
-    NativeAccess, OptionChoice, OptionKind, OptionValue,
+    ConfigOption, DependentChoice, DependentOption, Harness, HarnessStatus, OptionChoice,
+    OptionKind, OptionValue,
 };
 
 use super::{
@@ -76,17 +76,6 @@ fn toggle(id: &str, name: &str, on: bool) -> ConfigOption {
         kind: OptionKind::Boolean,
         value: OptionValue::Boolean(on),
         choices: Vec::new(),
-    }
-}
-
-fn mode(kind: AccessKind, label: &str, native: Option<&str>) -> AccessMode {
-    AccessMode {
-        kind,
-        label: label.into(),
-        native: native.map(|value| NativeAccess {
-            option: "mode".into(),
-            value: value.into(),
-        }),
     }
 }
 
@@ -219,33 +208,13 @@ fn harness(id: &str, name: &str, default: bool, options: Vec<ConfigOption>) -> H
         status: HarnessStatus::Ready,
         checked_at: None,
         options,
-        access: Vec::new(),
         commands: Vec::new(),
     }
 }
 
-fn claude_access() -> Vec<AccessMode> {
-    vec![
-        mode(AccessKind::Ask, "Default", Some("default")),
-        mode(AccessKind::AcceptEdits, "Accept edits", Some("acceptEdits")),
-        mode(AccessKind::ReadOnly, "Plan mode", Some("plan")),
-        mode(
-            AccessKind::Full,
-            "Bypass permissions",
-            Some("bypassPermissions"),
-        ),
-    ]
-}
-
 fn harnesses() -> Vec<Harness> {
-    let mut claude = harness("claude", "Claude Code", true, claude_options());
-    claude.access = claude_access();
-    let mut codex = harness("codex", "Codex", false, codex_options());
-    codex.access = vec![
-        mode(AccessKind::ReadOnly, "Read only", Some("read-only")),
-        mode(AccessKind::Auto, "Auto", Some("auto")),
-        mode(AccessKind::Full, "Full access", Some("full-access")),
-    ];
+    let claude = harness("claude", "Claude Code", true, claude_options());
+    let codex = harness("codex", "Codex", false, codex_options());
     let mut agy = harness("agy", "Google Antigravity", false, Vec::new());
     agy.status = HarnessStatus::SignedOut {
         message: "Run `agy login` on the server.".into(),
@@ -270,12 +239,6 @@ fn on_thread(s: &mut Desktop) {
     s.model.cache_mut().harnesses = harnesses();
     if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
         state.options = claude_options();
-        state.access.modes = claude_access();
-        state.access.current = mode(
-            AccessKind::Full,
-            "Bypass permissions",
-            Some("bypassPermissions"),
-        );
     }
     open(s);
 }
@@ -367,13 +330,6 @@ pub(super) fn submenu(s: &mut Desktop) {
     menu.option_cursor = 5;
     menu.submenu = Some("summary".into());
     menu.submenu_cursor = 1;
-    finish(s);
-}
-
-pub(super) fn access(s: &mut Desktop) {
-    on_thread(s);
-    s.model.composer.model_menu.access_open = true;
-    s.model.composer.model_menu.access_preview = Some(1);
     finish(s);
 }
 

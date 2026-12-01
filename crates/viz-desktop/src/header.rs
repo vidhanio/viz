@@ -11,7 +11,6 @@ use crate::{
     sidebar,
     theme::{HAIRLINE, ICON_SMALL, READING_INSET, S2, S8, Size, TOOLBAR_PAD, Theme},
     ui,
-    update::{Msg, SidebarMsg, TimelineMsg},
 };
 
 /// The widest the parent's title gets in a subagent's breadcrumb.
@@ -73,34 +72,22 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
     }
     if m.selection.selected().is_some() {
         toolbar = toolbar.trailing(
-            header_button(
-                &ui::SQUARE_MENU,
-                "Thread Details",
-                m.panels.details_open,
-                crate::update::GitMsg::ToggleDetails,
-                t,
-            )
-            .key(git::details_card::ANCHOR),
+            rune_kit::IconButton::new(&ui::SQUARE_MENU)
+                .help("Thread Details")
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .control_size(Size::Small.kit())
+                .expanded(m.panels.details_open)
+                .on_press_tx(|s: &mut Desktop, tx| s.git_toggle_details(tx))
+                .build(&t.k)
+                .a11y_value(if m.panels.details_open {
+                    "Open"
+                } else {
+                    "Closed"
+                })
+                .key(git::details_card::ANCHOR),
         );
     }
     toolbar
-}
-
-fn header_button(
-    glyph: &'static rune::Icon,
-    label: &str,
-    selected: bool,
-    msg: crate::update::GitMsg,
-    t: &Theme,
-) -> El {
-    rune_kit::IconButton::new(glyph)
-        .help(label)
-        .variant(rune_kit::IconButtonVariant::Ghost)
-        .control_size(Size::Small.kit())
-        .expanded(selected)
-        .on_press_tx(move |s: &mut Desktop, tx| git::dispatch(s, msg.clone(), tx))
-        .build(&t.k)
-        .a11y_value(if selected { "Open" } else { "Closed" })
 }
 
 fn project_mark(project: &viz_client::protocol::Project, t: &Theme) -> El {
@@ -151,11 +138,11 @@ fn title(s: &Desktop, t: &Theme) -> El {
     let with_menu = |el: El| {
         if m.connected() {
             el.on_secondary_press(move |s: &mut Desktop, at, _| {
-                s.dispatch_local(Msg::Sidebar(SidebarMsg::OpenRowMenuAt {
-                    target: crate::model::ContextMenuTarget::HeaderThread(id),
-                    x: at.x,
-                    y: at.y,
-                }));
+                s.sidebar_open_row_menu_at(
+                    crate::model::ContextMenuTarget::HeaderThread(id),
+                    at.x,
+                    at.y,
+                );
             })
         } else {
             el
@@ -211,13 +198,7 @@ fn breadcrumb(s: &Desktop, parent: ThreadId, environment: Option<&str>, t: &Them
         .focusable(true)
         .focus_ring(HAIRLINE, S2, t.accent)
         .on_press_tx(move |s: &mut Desktop, tx| {
-            s.dispatch(
-                Msg::Timeline(TimelineMsg::OpenThreadLink {
-                    thread: parent,
-                    environment: target.clone(),
-                }),
-                tx,
-            );
+            s.timeline_open_thread_link(parent, target.clone(), tx);
         })
         .children(mark)
         .child(

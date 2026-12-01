@@ -85,8 +85,6 @@ lucide! {
     SIDEBAR = PanelLeft;
     /// Open thread details popover.
     SQUARE_MENU = SquareMenu;
-    /// Pin thread.
-    PIN = Pin;
     /// Archive / settle thread.
     ARCHIVE = Archive;
     /// Delete item.
@@ -115,8 +113,6 @@ lucide! {
     LIST_FILTER = ListFilter;
     /// Lock / restricted permissions.
     LOCK = Lock;
-    /// Unlocked / open permissions.
-    UNLOCK = LockOpen;
     /// Reveal value.
     EYE = Eye;
     /// Hide value.
@@ -127,14 +123,10 @@ lucide! {
     TERMINAL = Terminal;
     /// Generic file.
     FILE = File;
-    /// File read operation.
-    FILE_READ = FileText;
-    /// Generic tool call.
+    /// Generic tool / project glyph.
     WRENCH = Wrench;
     /// Elapsed timer.
     TIMER = Timer;
-    /// Snooze / timestamp clock.
-    CLOCK = Clock;
     /// Rename / edit title.
     PENCIL = Pencil;
     /// Refresh / resync.
@@ -153,10 +145,8 @@ lucide! {
     ROTATE_CCW = RotateCcw;
     /// Compact / minimize view.
     MINIMIZE2 = Minimize2;
-    /// Permissions shield.
+    /// Project icon shield option.
     SHIELD = Shield;
-    /// Supervised / verified shield.
-    SHIELD_CHECK = ShieldCheck;
     /// Skill / model highlight sparkles.
     SPARKLES = Sparkles;
     /// Favourite model star.

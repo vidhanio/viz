@@ -9,11 +9,10 @@ use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
 use super::context_strip::{close_picker, strip_pill};
 use crate::{
-    app::Desktop,
+    app::{DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, Desktop},
     model::{NewThread, Picker, draft_branch_options, worktree_label},
     theme::{S6, Theme},
     ui,
-    update::{ComposerMsg, DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, Msg, SelectionMsg},
 };
 
 const BRANCH_POPOVER_WIDTH: f32 = 280.0;
@@ -72,10 +71,7 @@ pub(super) fn selector(
         t,
     )
     .on_press_tx(move |s: &mut Desktop, tx| {
-        s.dispatch(
-            Msg::Composer(ComposerMsg::ToggleDraftBranchPicker(path.clone())),
-            tx,
-        );
+        s.toggle_draft_branch_picker(path.clone(), tx);
     });
     if open {
         popover(
@@ -124,10 +120,7 @@ fn popover(
         .on_edit(|s: &mut Desktop| &mut s.widgets.draft_branch_query)
         .on_change(|s: &mut Desktop, tx| {
             let query = s.widgets.draft_branch_query.text.clone();
-            s.dispatch(
-                Msg::Composer(ComposerMsg::DraftBranchQueryChanged(query)),
-                tx,
-            );
+            s.draft_branch_query_changed(query, tx);
         })
         .on_key(on_branch_key)
         .build(&t.k)
@@ -146,20 +139,14 @@ fn popover(
         .items(items)
         .active(Some(active_idx))
         .on_active(|s: &mut Desktop, index| {
-            s.dispatch_local(Msg::Composer(ComposerMsg::DraftBranchHover(index)));
+            s.draft_branch_hover(index);
         })
         .on_choose(move |s: &mut Desktop, id, tx| {
             let Some((name, upstream)) = id.parse::<usize>().ok().and_then(|i| choices.get(i))
             else {
                 return;
             };
-            s.dispatch(
-                Msg::Selection(SelectionMsg::ChooseDraftBranch {
-                    name: name.clone(),
-                    upstream: upstream.clone(),
-                }),
-                tx,
-            );
+            s.choose_draft_branch(name.clone(), upstream.as_deref(), tx);
         });
     let (empty_text, loading) = match s.model.cache().checkouts.get(&project.path) {
         None | Some(crate::model::AsyncSlot::Idle | crate::model::AsyncSlot::Loading(_)) => {
@@ -181,7 +168,7 @@ fn popover(
             rune_kit::Switch::new(remote_base)
                 .label("Start from remote")
                 .on_toggle_tx(|s: &mut Desktop, tx| {
-                    s.dispatch(Msg::Selection(SelectionMsg::ToggleDraftRemoteBase), tx);
+                    s.toggle_draft_remote_base(tx);
                 })
                 .build(&t.k),
         );
@@ -231,6 +218,6 @@ fn on_branch_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = ui::nav_key(ev, preedit, tx) else {
         return false;
     };
-    s.dispatch(Msg::Composer(ComposerMsg::DraftBranchKey(key)), tx);
+    s.draft_branch_key(key, tx);
     true
 }

@@ -26,7 +26,6 @@ pub(super) fn new_agent(s: &mut Desktop) {
             icon: viz_client::protocol::HarnessIcon::Omp,
             status: viz_client::protocol::HarnessStatus::Ready,
             checked_at: None,
-            access: Vec::new(),
             commands: Vec::new(),
             id: "omp".into(),
             name: "Oh My Pi".into(),
@@ -37,7 +36,6 @@ pub(super) fn new_agent(s: &mut Desktop) {
             icon: viz_client::protocol::HarnessIcon::Codex,
             status: viz_client::protocol::HarnessStatus::Ready,
             checked_at: None,
-            access: Vec::new(),
             commands: Vec::new(),
             id: "codex".into(),
             name: "Codex".into(),
@@ -48,7 +46,6 @@ pub(super) fn new_agent(s: &mut Desktop) {
             icon: viz_client::protocol::HarnessIcon::Gemini,
             status: viz_client::protocol::HarnessStatus::Ready,
             checked_at: None,
-            access: Vec::new(),
             commands: Vec::new(),
             id: "agy".into(),
             name: "Google Antigravity".into(),
@@ -82,9 +79,9 @@ pub(super) fn context_menu_edge(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
         ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
-        s.model.panels.window_width - 12.0,
-        s.model.panels.window_height - 12.0,
-        Some(ContextSubmenu::Snooze),
+        crate::model::WINDOW_SIZE.0 - 12.0,
+        crate::model::WINDOW_SIZE.1 - 12.0,
+        Some(ContextSubmenu::Copy),
     ));
     s.sync_widgets_from_model();
 }

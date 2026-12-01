@@ -6,7 +6,7 @@
 use rune::TextEdit;
 use viz_client::protocol::{
     Attention, Harness, HarnessStatus, Lifecycle, Project, ProjectIcon, ProjectId, ProjectSettings,
-    SettledBy, Shelf, Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary,
+    Shelf, Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary,
     ThreadWorktree, WorktreeTarget,
 };
 
@@ -18,18 +18,17 @@ use crate::{
     app::Desktop,
     model::{
         ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, Model, NewThread,
-        ProjectFilter, SHELF_SETTLED, SHELF_SNOOZED, UndoTriage,
+        ProjectFilter, SHELF_SETTLED, UndoTriage,
         time::{HOUR_MS, MINUTE_MS},
     },
 };
 
-/// Populated unified triage sidebar showing Drafts, Working, Active,
-/// Snoozed, and an expanded bottom-anchored Settled drawer with pagination.
+/// Populated unified triage sidebar showing Drafts, Working, Active, and an
+/// expanded bottom-anchored Settled drawer with pagination.
 pub(super) fn triage(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
     s.model.cache_mut().retain_threads(|t| {
-        [40, 38, 34, 29].map(ThreadId::from_u128).contains(&t.id)
-            || t.id >= ThreadId::from_u128(100)
+        [40, 38, 34].map(ThreadId::from_u128).contains(&t.id) || t.id >= ThreadId::from_u128(100)
     });
     let mut draft = NewThread::new(s.model.cache().project("/work/workbench"));
     draft.worktree = Some(WorktreeTarget::New {
@@ -38,7 +37,6 @@ pub(super) fn triage(s: &mut Desktop) {
     });
     s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
     s.model.composer.draft.text = "Polish sidebar triage hover transitions".into();
-    s.model.sidebar.collapsed_shelves.remove(SHELF_SNOOZED);
     s.model.sidebar.collapsed_shelves.remove(SHELF_SETTLED);
     s.model.sidebar.settled_limit = 2;
     s.sync_widgets_from_model();
@@ -61,14 +59,14 @@ pub(super) fn hover(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
-/// Full 4-group thread context menu with the Snooze submenu expanded.
+/// Full thread context menu with the Move-to-project submenu expanded.
 pub(super) fn context(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
         ContextMenuTarget::SidebarThread(ThreadId::from_u128(32)),
         132.0,
         248.0,
-        Some(ContextSubmenu::Snooze),
+        Some(ContextSubmenu::MoveToProject),
     ));
     s.sync_widgets_from_model();
 }
@@ -117,7 +115,6 @@ fn seed_triage_workspace(m: &mut Model) {
             "/work/workbench",
             30,
             Some("main"),
-            true,
             ProjectIcon::Lucide {
                 name: "folder-code".into(),
                 color: "purple".into(),
@@ -128,7 +125,6 @@ fn seed_triage_workspace(m: &mut Model) {
             "/work/rune-ui",
             20,
             Some("main"),
-            true,
             ProjectIcon::Lucide {
                 name: "cpu".into(),
                 color: "green".into(),
@@ -139,7 +135,6 @@ fn seed_triage_workspace(m: &mut Model) {
             "/work/field-notes",
             10,
             Some("drafts"),
-            false,
             ProjectIcon::Emoji {
                 emoji: "⚡".into()
             },
@@ -149,27 +144,23 @@ fn seed_triage_workspace(m: &mut Model) {
             "/work/release-scripts",
             5,
             None,
-            false,
             ProjectIcon::Automatic,
         ),
     ]
     .into_iter()
     .enumerate()
-    .map(
-        |(index, (name, path, days, branch, pinned, icon))| Project {
-            id: ProjectId::from_u128(index as u128 + 1),
-            name: name.into(),
-            path: path.into(),
-            created_at: now - days * 24 * HOUR_MS,
-            git: branch.is_some(),
-            branch: branch.map(str::to_owned),
-            settings: ProjectSettings {
-                pinned,
-                icon,
-                ..ProjectSettings::default()
-            },
+    .map(|(index, (name, path, days, branch, icon))| Project {
+        id: ProjectId::from_u128(index as u128 + 1),
+        name: name.into(),
+        path: path.into(),
+        created_at: now - days * 24 * HOUR_MS,
+        git: branch.is_some(),
+        branch: branch.map(str::to_owned),
+        settings: ProjectSettings {
+            icon,
+            ..ProjectSettings::default()
         },
-    )
+    })
     .collect();
 
     let mut threads = vec![
@@ -209,10 +200,9 @@ fn seed_triage_workspace(m: &mut Model) {
             thinking: Some("high".into()),
             status: ThreadStatus::Working,
             shelf: Shelf::Working,
-            attention: Some(Attention::Approval),
             ..base_thread(
                 38,
-                "Approve migration 0014 schema",
+                "Apply migration 0014 schema",
                 Some("/work/workbench"),
                 "claude",
                 now - 2 * MINUTE_MS,
@@ -313,34 +303,6 @@ fn seed_triage_workspace(m: &mut Model) {
             )
         },
         base_thread(31, "Draft release notes", None, "claude", now - 5 * HOUR_MS),
-        ThreadSummary {
-            lifecycle: Lifecycle {
-                snoozed_until: Some(now + 45 * MINUTE_MS),
-                ..Lifecycle::default()
-            },
-            shelf: Shelf::Snoozed,
-            ..base_thread(
-                29,
-                "Revisit Tailscale cert renewal",
-                Some("/work/release-scripts"),
-                "codex",
-                now - 3 * HOUR_MS,
-            )
-        },
-        ThreadSummary {
-            lifecycle: Lifecycle {
-                snoozed_until: Some(now + 26 * HOUR_MS),
-                ..Lifecycle::default()
-            },
-            shelf: Shelf::Snoozed,
-            ..base_thread(
-                28,
-                "Check macOS traffic light offset",
-                Some("/work/rune-ui"),
-                "claude",
-                now - 9 * HOUR_MS,
-            )
-        },
     ];
 
     for idx in 0..18_u64 {
@@ -350,10 +312,7 @@ fn seed_triage_workspace(m: &mut Model) {
         } else {
             (Some("/work/rune-ui"), "codex")
         };
-        let standing = Standing::Settled {
-            at: settled_at,
-            by: SettledBy::User,
-        };
+        let standing = Standing::Settled { at: settled_at };
         threads.push(ThreadSummary {
             lifecycle: Lifecycle {
                 standing,
@@ -382,7 +341,6 @@ fn seed_triage_workspace(m: &mut Model) {
         default: true,
         options: Vec::new(),
         commands: Vec::new(),
-        access: Vec::new(),
     }];
     cache.tasks = vec![
         sample_task(41, 32, 41, TaskStatus::Running, "Compare markdown exports"),

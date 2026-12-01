@@ -11,6 +11,7 @@ mod dialog;
 mod feedback;
 
 mod entity;
+mod file_icons;
 mod icons;
 mod options;
 mod project_icon;
@@ -25,17 +26,18 @@ pub use self::{
     dialog::{DialogForm, sheet},
     entity::{EntityInk, EntityKind, EntityPalette},
     feedback::{empty, list_status, skeleton_rows},
+    file_icons::{file_icon, language_icon},
     icons::{
         AGENT, ARCHIVE, ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT, ARROW_UP, BOT, BRAIN, CHECK, CHEVRON,
         CHEVRON_OPEN, CHEVRON_UP, CHEVRONS_UP_DOWN, CIRCLE_ALERT, CIRCLE_CHECK, CIRCLE_DASHED,
-        CIRCLE_STOP, CLOCK, CLOSE, COMPOSE, COPY, CORNER_UP_RIGHT, CPU, DOWNLOAD, EXTERNAL_LINK,
-        EYE, FILE, FILE_READ, FLAME, FOLDER, FOLDER_CODE, FOLDER_GIT2, FOLDER_OPEN, FOLDER_PLUS,
-        FOLDER_TREE, GIT_BRANCH, GIT_BRANCH_PLUS, GIT_FORK, GLOBE, INBOX, INFO, LAPTOP, LINK,
-        LIST_FILTER, LIST_PLUS, MAIL, MAIL_OPEN, MESSAGE_SQUARE_DASHED, MINIMIZE2, MINUS, MONITOR,
-        MORE, PAPERCLIP, PENCIL, PIN, PLUS, REDO2, REFRESH_CW, REPLY, ROTATE_CCW, ROTATE_CW,
-        SEARCH, SERVER, SETTINGS, SHIELD, SHIELD_CHECK, SIDEBAR, SPARKLES, SQUARE_MENU, STAR,
-        STAR_FILLED, STOP, TERMINAL, TEXT_WRAP, THREAD, TIMER, TRASH, TRIANGLE_ALERT, UNLOCK,
-        WRENCH, ZAP, harness_icon, harness_mark, kit_glyphs, swap_kit_icon,
+        CIRCLE_STOP, CLOSE, COMPOSE, COPY, CORNER_UP_RIGHT, CPU, DOWNLOAD, EXTERNAL_LINK, EYE,
+        FILE, FLAME, FOLDER, FOLDER_CODE, FOLDER_GIT2, FOLDER_OPEN, FOLDER_PLUS, FOLDER_TREE,
+        GIT_BRANCH, GIT_BRANCH_PLUS, GIT_FORK, GLOBE, INBOX, INFO, LAPTOP, LINK, LIST_FILTER,
+        LIST_PLUS, MAIL, MAIL_OPEN, MESSAGE_SQUARE_DASHED, MINIMIZE2, MINUS, MONITOR, MORE,
+        PAPERCLIP, PENCIL, PLUS, REDO2, REFRESH_CW, REPLY, ROTATE_CCW, ROTATE_CW, SEARCH, SERVER,
+        SETTINGS, SIDEBAR, SPARKLES, SQUARE_MENU, STAR, STAR_FILLED, STOP, TERMINAL, TEXT_WRAP,
+        THREAD, TIMER, TRASH, TRIANGLE_ALERT, WRENCH, ZAP, harness_icon, harness_mark, kit_glyphs,
+        swap_kit_icon,
     },
     options::{option_key, option_list, option_title, option_trailing},
     project_icon::{project_icon, project_mark},
@@ -50,8 +52,26 @@ pub use self::{
 use crate::{
     model::chord::Chord,
     theme::{HAIRLINE, ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme},
-    update::NavKey,
 };
+
+/// Keyboard navigation key for popovers, comboboxes, and completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    /// Move highlight up.
+    Up,
+    /// Move highlight down.
+    Down,
+    /// Step selection left (e.g., model thinking levels).
+    Left,
+    /// Step selection right (e.g., model thinking levels).
+    Right,
+    /// Activate highlighted choice.
+    Enter,
+    /// Complete highlighted choice.
+    Tab,
+    /// Dismiss active menu or completion.
+    Escape,
+}
 
 /// Keycaps for `chord` in an overlay surface.
 pub fn keybind(chord: Chord, t: &Theme) -> El {

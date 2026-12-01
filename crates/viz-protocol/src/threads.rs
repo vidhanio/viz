@@ -99,9 +99,6 @@ pub struct LaunchThread {
     pub request_id: Option<crate::IdempotencyKey>,
     #[serde(flatten)]
     pub placement: Placement,
-    /// Access override applied before the first input runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub access: Option<crate::AccessMode>,
     /// Initial configuration by option id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub options: std::collections::BTreeMap<String, OptionValue>,
@@ -263,8 +260,6 @@ pub struct ThreadState {
     pub live: Option<LiveTurn>,
     /// The ACP runner's last context usage report, if any.
     pub usage: Option<ContextUsage>,
-    /// The access mode and the modes the harness offers.
-    pub access: crate::Access,
-    /// Approvals and questions awaiting an answer, oldest first.
+    /// Questions awaiting an answer, oldest first.
     pub requests: Vec<crate::RunRequest>,
 }

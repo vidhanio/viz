@@ -10,7 +10,7 @@ use viz_client::{
     Driver, Endpoint,
     protocol::{
         ClientInfo, ClientKind, CreateProject, LaunchThread, ListProjects, ListThreads, Placement,
-        Prompt, ReadThreadState, RequestBody, RunId, RunState, SendInput, ThreadId, WaitThread,
+        Prompt, ReadThreadState, RunId, RunState, SendInput, ThreadId, WaitThread,
     },
 };
 use viz_tui::placement;
@@ -154,17 +154,13 @@ async fn wait(client: &Driver, thread: ThreadId, run: RunId) -> anyhow::Result<(
                 .iter()
                 .find(|request| request.run == run || queued)
             {
-                let action = match &request.body {
-                    RequestBody::Permission { .. } => "approval",
-                    RequestBody::Question { .. } => "an answer",
-                };
                 if request.run != run {
                     bail!(
-                        "run {run} is queued behind run {}, which is waiting for {action}. Run `viz --thread {thread}` to respond",
+                        "run {run} is queued behind run {}, which is waiting for an answer. Run `viz --thread {thread}` to respond",
                         request.run
                     );
                 }
-                bail!("run {run} is waiting for {action}. Run `viz --thread {thread}` to respond");
+                bail!("run {run} is waiting for an answer. Run `viz --thread {thread}` to respond");
             }
             continue;
         }

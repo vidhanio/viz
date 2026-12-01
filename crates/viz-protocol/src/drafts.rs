@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{AccessMode, DraftId, OptionValue, Placement, Prompt, ThreadId};
+use crate::{DraftId, OptionValue, Placement, Prompt, ThreadId};
 
 /// An unsent prompt: in an existing thread's composer, or for a thread not yet
 /// launched.
@@ -40,8 +40,6 @@ pub struct DraftLaunch {
     /// A new worktree bases on the remote-tracking ref.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_base: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<AccessMode>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, OptionValue>,
 }

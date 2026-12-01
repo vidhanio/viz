@@ -5,9 +5,12 @@ use ratatui::{
     text::{Line, Span},
 };
 use similar::{ChangeTag, TextDiff};
-use viz_client::protocol::{
-    Body, CompactionStatus, Entry, EntryData, PlanContent, PlanStatus, RunEnd, StopReason,
-    ToolCall, ToolCallStatus, ToolDiff, ToolPayload, TranscriptEntry,
+use viz_client::{
+    present::{self, describe_tool},
+    protocol::{
+        Body, Entry, EntryData, PlanContent, PlanStatus, RunEnd, StopReason, ToolCall,
+        ToolCallStatus, ToolDiff, ToolPayload, TranscriptEntry,
+    },
 };
 
 use super::{markdown, theme};
@@ -27,15 +30,15 @@ const PREVIEW_LINES: usize = 6;
 const EXPANDED_LINES: usize = 200;
 
 /// A committed entry; empty when it has nothing to show.
-pub fn entry(entry: &Entry, options: Options) -> Vec<Line<'static>> {
-    let mut lines = body(entry, options);
+pub fn entry(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'static>> {
+    let mut lines = body(entry, options, cwd);
     if let Some(size) = entry.full
         && !lines.is_empty()
     {
         lines.push(Line::styled(
             format!(
                 "  … shortened by the server; the full entry is {}",
-                bytes(size)
+                present::format_bytes(size)
             ),
             theme::dim(),
         ));
@@ -43,10 +46,10 @@ pub fn entry(entry: &Entry, options: Options) -> Vec<Line<'static>> {
     lines
 }
 
-fn body(entry: &Entry, options: Options) -> Vec<Line<'static>> {
+fn body(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'static>> {
     match &entry.data {
         EntryData::Prompt { prompt } => prompt_lines(&prompt.display_text()),
-        EntryData::Transcript(transcript) => self::transcript(transcript, options),
+        EntryData::Transcript(transcript) => self::transcript(transcript, options, cwd),
         EntryData::ToolUpdate { .. } => Vec::new(),
         EntryData::Run(end) => run_end(end),
         EntryData::Continued => vec![Line::styled("↻ continued on its own", theme::dim())],
@@ -76,7 +79,11 @@ pub fn prompt_lines(text: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-pub fn transcript(entry: &TranscriptEntry, options: Options) -> Vec<Line<'static>> {
+pub fn transcript(
+    entry: &TranscriptEntry,
+    options: Options,
+    cwd: Option<&str>,
+) -> Vec<Line<'static>> {
     match &entry.body {
         Body::Text(segment) => markdown::render(&segment.text, Style::new()),
         Body::Thought(segment) => thought(&segment.text, options.thinking),
@@ -88,29 +95,15 @@ pub fn transcript(entry: &TranscriptEntry, options: Options) -> Vec<Line<'static
             ),
             theme::dim(),
         )],
-        Body::Tool(tool) => self::tool(tool, options.tools),
+        Body::Tool(tool) => self::tool(tool, options.tools, cwd),
         Body::Plan(plan) => plan_lines(&plan.content),
         Body::Compaction(compaction) => {
-            let label = match compaction.status {
-                CompactionStatus::InProgress => "Compacting context…".to_owned(),
-                CompactionStatus::Completed => {
-                    match (compaction.tokens_before, compaction.tokens_after) {
-                        (Some(before), Some(after)) => {
-                            format!("Compacted context ({} → {})", tokens(before), tokens(after))
-                        }
-                        _ => "Compacted context".to_owned(),
-                    }
-                }
-                CompactionStatus::Failed => format!(
-                    "Compaction failed{}",
-                    compaction
-                        .error
-                        .as_deref()
-                        .map(|error| format!(": {error}"))
-                        .unwrap_or_default()
-                ),
-                CompactionStatus::Cancelled => "Compaction cancelled".to_owned(),
-            };
+            let label = present::format_compaction_label(
+                compaction.status,
+                compaction.tokens_before,
+                compaction.tokens_after,
+                compaction.error.as_deref(),
+            );
             vec![Line::styled(format!("⟳ {label}"), theme::dim())]
         }
     }
@@ -148,14 +141,14 @@ fn thought(text: &str, expanded: bool) -> Vec<Line<'static>> {
     ])]
 }
 
-fn tool(tool: &ToolCall, expanded: bool) -> Vec<Line<'static>> {
+fn tool(tool: &ToolCall, expanded: bool, cwd: Option<&str>) -> Vec<Line<'static>> {
     let (bullet, style) = match tool.status {
         ToolCallStatus::Pending | ToolCallStatus::InProgress => ("○ ", theme::warning()),
         ToolCallStatus::Completed => ("● ", theme::success()),
         ToolCallStatus::Failed => ("● ", theme::error()),
     };
     let mut header = vec![Span::styled(bullet, style)];
-    header.extend(tool_header(tool));
+    header.extend(tool_header(tool, cwd));
     let mut lines = vec![Line::from(header)];
     let limit = if expanded {
         EXPANDED_LINES
@@ -193,36 +186,20 @@ fn tool(tool: &ToolCall, expanded: bool) -> Vec<Line<'static>> {
     lines
 }
 
-/// The tool's title, with the command or paths it acts on.
-fn tool_header(tool: &ToolCall) -> Vec<Span<'static>> {
-    let title = Span::styled(tool.title.clone(), theme::bold());
-    match &tool.payload {
-        ToolPayload::Execute {
-            command: Some(command),
-            ..
-        } if tool.title.trim() != command.trim() => vec![
-            Span::styled("$ ", theme::dim()),
-            Span::styled(first_line(command), theme::bold()),
-        ],
-        ToolPayload::Search {
-            matches,
-            query: Some(_),
-        } if !matches.is_empty() => vec![
-            title,
-            Span::styled(format!("  {} matches", matches.len()), theme::dim()),
-        ],
-        _ => vec![title],
+/// The tool's canonical header, styled with verb, target, and optional line
+/// range.
+fn tool_header(tool: &ToolCall, cwd: Option<&str>) -> Vec<Span<'static>> {
+    let pres = describe_tool(tool, cwd);
+    let mut spans = vec![Span::styled(pres.verb, theme::bold())];
+    if let Some(target) = pres.target {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(target, theme::bold()));
     }
-}
-
-fn first_line(text: &str) -> String {
-    let mut lines = text.trim().lines();
-    let first = lines.next().unwrap_or_default().to_owned();
-    if lines.next().is_some() {
-        format!("{first} …")
-    } else {
-        first
+    if let Some(range) = pres.line_range {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(range, theme::dim()));
     }
+    spans
 }
 
 /// The last `limit` lines of `output`, indented under the tool.
@@ -323,26 +300,21 @@ fn run_end(end: &RunEnd) -> Vec<Line<'static>> {
     if let Some(error) = &end.error {
         return vec![Line::styled(format!("✗ {error}"), theme::error())];
     }
-    match &end.stop_reason {
-        Some(StopReason::Cancelled | StopReason::Interrupted) => {
-            vec![Line::styled("Interrupted", theme::dim())]
+    let Some(reason) = &end.stop_reason else {
+        return Vec::new();
+    };
+    let Some(label) = present::format_stop_reason(reason) else {
+        return Vec::new();
+    };
+    match reason {
+        StopReason::Cancelled | StopReason::Interrupted | StopReason::Steered => {
+            vec![Line::styled(label, theme::dim())]
         }
-        Some(StopReason::Steered) => vec![Line::styled("Steered", theme::dim())],
-        Some(StopReason::MaxTokens) => {
-            vec![Line::styled(
-                "Stopped: output limit reached",
-                theme::warning(),
-            )]
+        StopReason::MaxTokens | StopReason::MaxTurnRequests | StopReason::Refusal => {
+            vec![Line::styled(label, theme::warning())]
         }
-        Some(StopReason::MaxTurnRequests) => {
-            vec![Line::styled(
-                "Stopped: turn request limit reached",
-                theme::warning(),
-            )]
-        }
-        Some(StopReason::Refusal) => vec![Line::styled("The model refused", theme::warning())],
-        Some(StopReason::Error) => vec![Line::styled("✗ The run failed", theme::error())],
-        Some(StopReason::EndTurn | StopReason::Other(_)) | None => Vec::new(),
+        StopReason::Error => vec![Line::styled(format!("✗ {label}"), theme::error())],
+        StopReason::EndTurn | StopReason::Other(_) => Vec::new(),
     }
 }
 
@@ -356,28 +328,7 @@ fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// A byte size such as `2.4 MB`.
-fn bytes(size: u64) -> String {
-    #[expect(clippy::cast_precision_loss, reason = "display only")]
-    let value = size as f64;
-    if size >= 1_000_000 {
-        format!("{:.1} MB", value / 1_000_000.0)
-    } else if size >= 1_000 {
-        format!("{:.0} KB", value / 1_000.0)
-    } else {
-        format!("{size} bytes")
-    }
-}
-
 /// A token count such as `12.3k`.
 pub fn tokens(count: u64) -> String {
-    #[expect(clippy::cast_precision_loss, reason = "display only")]
-    let value = count as f64;
-    if count >= 1_000_000 {
-        format!("{:.1}M", value / 1_000_000.0)
-    } else if count >= 1_000 {
-        format!("{:.1}k", value / 1_000.0)
-    } else {
-        count.to_string()
-    }
+    present::format_tokens(count)
 }

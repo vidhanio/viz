@@ -45,19 +45,3 @@ pub fn relative_ago(at_ms: i64, now_ms: i64) -> String {
         Some(age) => format!("{age} ago"),
     }
 }
-
-/// Upper bound of the "tomorrow" window for [`remaining_span`].
-const TWO_DAYS_MS: i64 = 2 * DAY_MS;
-
-/// Compact time left until `until_ms` (`45m`, `2h`, `3d`), or `None` when it
-/// lands tomorrow (between one and two days out).
-#[must_use]
-pub fn remaining_span(until_ms: i64, now_ms: i64) -> Option<String> {
-    let remaining = until_ms.saturating_sub(now_ms).max(0);
-    match remaining {
-        0..HOUR_MS => Some(format!("{}m", (remaining / MINUTE_MS).max(1))),
-        HOUR_MS..DAY_MS => Some(format!("{}h", (remaining + HOUR_MS / 2) / HOUR_MS)),
-        DAY_MS..TWO_DAYS_MS => None,
-        _ => Some(format!("{}d", (remaining + DAY_MS / 2) / DAY_MS)),
-    }
-}

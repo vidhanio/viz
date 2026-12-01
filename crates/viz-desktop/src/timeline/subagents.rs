@@ -8,7 +8,6 @@ use crate::{
     model::{SubagentCall, ToolRow, delegated_task, local_child, subagent_title},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S24, Theme},
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Compact `24pt` work-log row for non-spawn subagent interactions (message,
@@ -83,13 +82,7 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall,
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::OpenThreadLink {
-                        thread: child,
-                        environment: environment.clone(),
-                    }),
-                    tx,
-                );
+                s.timeline_open_thread_link(child, environment.clone(), tx);
             })
             .child(
                 icon(&ui::CHEVRON, ICON_SMALL)

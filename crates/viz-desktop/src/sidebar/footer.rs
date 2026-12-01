@@ -11,7 +11,6 @@ use crate::{
     model::{Status, chord::Chord},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S12, Size, Theme},
     ui,
-    update::{Msg, SelectionMsg, SidebarMsg},
 };
 
 const INFO_TRIGGER_KEY: &str = "sidebar-info-trigger";
@@ -47,7 +46,7 @@ pub(super) fn footer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
                 .on_press_tx(|s: &mut Desktop, tx| {
-                    s.dispatch(Msg::Selection(SelectionMsg::Reconnect), tx);
+                    s.reconnect(tx);
                 })
                 .build(&t.k)
                 .key("retry"),
@@ -95,7 +94,7 @@ fn single_env_status(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .press(t.pressed_wash)
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press(|s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::ToggleEnvMenu)))
+        .on_press(|s: &mut Desktop| s.sidebar_toggle_env_menu())
         .child(ui::dot(dot_color))
         .child(
             icon(machine, ICON_SMALL + 1.0)
@@ -115,7 +114,7 @@ fn single_env_status(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .placement(Placement::TopStart)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseEnvMenu)))
+        .on_close(|s: &mut Desktop| s.sidebar_close_env_menu())
         .trigger(trigger);
     if open {
         let mut item = MenuItem::new(current)
@@ -128,8 +127,8 @@ fn single_env_status(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
                 MenuItem::new("Reconnect")
                     .icon(&ui::REFRESH_CW)
                     .on_select_tx(|s: &mut Desktop, tx| {
-                        s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseEnvMenu));
-                        s.dispatch(Msg::Selection(SelectionMsg::Reconnect), tx);
+                        s.sidebar_close_env_menu();
+                        s.reconnect(tx);
                     }),
             );
         }
@@ -199,7 +198,7 @@ fn environment_switcher(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .gap(S6)
         .center_y()
         .radius(RADIUS_CONTROL)
-        .on_press(|s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::ToggleEnvMenu)))
+        .on_press(|s: &mut Desktop| s.sidebar_toggle_env_menu())
         .child(ui::dot(color))
         .child(
             icon(machine, ICON_SMALL + 1.0)
@@ -228,7 +227,7 @@ fn environment_switcher(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .placement(Placement::TopStart)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseEnvMenu)))
+        .on_close(|s: &mut Desktop| s.sidebar_close_env_menu())
         .trigger(trigger);
     if open {
         menu = ui::menu_items(menu, environment_items(s, t));
@@ -252,13 +251,7 @@ fn environment_items<'a>(s: &'a Desktop, t: &'a Theme) -> impl Iterator<Item = M
             .checked(selected)
             .disabled(offline)
             .on_select_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(
-                    Msg::Selection(SelectionMsg::OpenInEnvironment {
-                        environment: id.clone(),
-                        thread: None,
-                    }),
-                    tx,
-                );
+                s.open_in_environment(id.clone(), None, Some(tx));
             });
         if let Some(url) = &env.url {
             item = item.description(url);
@@ -279,14 +272,14 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .expanded(open)
-        .on_press_tx(|s: &mut Desktop, tx| s.dispatch(Msg::Sidebar(SidebarMsg::ToggleInfoMenu), tx))
+        .on_press_tx(|s: &mut Desktop, tx| s.sidebar_toggle_info_menu(tx))
         .build(&t.k)
         .key(INFO_TRIGGER_KEY);
 
     if !open {
         return trigger;
     }
-    let close = |s: &mut Desktop| s.dispatch_local(Msg::Sidebar(SidebarMsg::CloseInfoMenu));
+    let close = |s: &mut Desktop| s.sidebar_close_info_menu();
     let shortcuts = [
         ("Command palette", Chord::Palette),
         ("Toggle sidebar", Chord::Sidebar),

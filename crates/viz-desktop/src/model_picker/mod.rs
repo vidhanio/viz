@@ -1,27 +1,27 @@
 //! Unified model picker: one docked popover above the composer that picks the
-//! harness, model, reasoning effort, extra ACP options, speed and access mode.
+//! harness, model, reasoning effort, extra ACP options, and speed.
 //!
 //! Layout is a `44pt` harness rail ([`rail`]), a `316pt` searchable model
 //! list ([`models`]), a `192pt` effort-and-options column naming the model it
-//! configures ([`options`]), and a `44pt` footer with the speed tier and the
-//! access-mode trigger ([`access`]). The surface is flat `surface_raised`
-//! (borderless in dark mode, `hairline` in light) with no shadow.
+//! configures ([`options`]), and an optional `44pt` footer for the speed tier.
+//! The surface is flat `surface_raised` (borderless in dark mode, `hairline`
+//! in light) with no shadow.
 //!
 //! Keyboard focus never leaves the search field: the model's
 //! [`PickerColumn`] decides where arrows, Enter, Tab and type-ahead go, and
 //! rows in other columns draw their ring with `focus_ring_for` the field.
 //! State and derivations live in [`crate::model::model_menu`] and
-//! [`crate::model::model_options`]; transitions in
-//! [`crate::update::ModelPickerMsg`].
+//! [`crate::model::model_options`]; transitions live in [`actions`].
 //!
-//! [`trigger_button`] (composer footer) and [`access::access_trigger`] (Home
-//! context strip) are the public entry points.
+//! [`trigger_button`] (composer footer) is the public entry point.
 
-pub mod access;
+mod actions;
 mod models;
 mod options;
 mod rail;
 
+pub use actions::refresh_harnesses;
+use actions::{MODEL_FIELD as FIELD, MODEL_LIST, PickerKey};
 use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
 use rune_kit::{Placement, scrim};
 
@@ -36,13 +36,10 @@ use crate::{
         MODEL_PICKER_RAIL_WIDTH, RADIUS_XS, S4, S8, S12, S16, Theme,
     },
     ui,
-    update::{ModelPickerMsg, Msg, PickerKey},
 };
 
 /// Element key of the trigger the popover anchors to.
 pub const TRIGGER: &str = "model-trigger";
-/// Search field key that list and option rows ring for.
-const FIELD: &str = crate::update::model_picker::MODEL_FIELD;
 /// Model list column width.
 const MODELS_WIDTH: f32 = 316.0;
 /// Footer bar height.
@@ -52,13 +49,8 @@ const HEADER_HEIGHT: f32 = 33.0;
 /// Widest model name in the trigger.
 const TRIGGER_NAME_MAX: f32 = 224.0;
 
-/// A press handler dispatching `msg`.
-fn send(msg: ModelPickerMsg) -> impl Fn(&mut Desktop, &mut Tx) + Clone + 'static {
-    move |s: &mut Desktop, tx: &mut Tx| s.dispatch(Msg::ModelPicker(msg.clone()), tx)
-}
-
 fn close(s: &mut Desktop) {
-    s.dispatch_local(Msg::ModelPicker(ModelPickerMsg::Close));
+    s.model_picker_close(None);
 }
 
 /// Whether the model picker is open.
@@ -75,14 +67,14 @@ pub fn shortcut(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if picker_scope(&s.model).is_none() {
         return false;
     }
-    s.dispatch(Msg::ModelPicker(ModelPickerMsg::Toggle), tx);
+    s.model_picker_toggle(Some(tx));
     true
 }
 
 /// The composer footer's model trigger: harness mark, model short name,
 /// effort suffix, fast bolt and context badge. Mounts the popover into `layer`
 /// while open.
-pub fn trigger_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
+pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let scope = picker_scope(&s.model)?;
     let picker = scope.picker();
     let open = is_open(s);
@@ -97,7 +89,7 @@ pub fn trigger_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El>
         .label("Model")
         .a11y_value(label)
         .shrink()
-        .on_press_tx(send(ModelPickerMsg::Toggle))
+        .on_press_tx(|s: &mut Desktop, tx| s.model_picker_toggle(Some(tx)))
         .child(
             icon(ui::harness_icon(scope.harness), ICON_SMALL + S4)
                 .color(t.text)
@@ -142,19 +134,19 @@ pub fn trigger_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> Option<El>
     }
     let trigger = ui::with_tooltip(trigger, "Model", Some(&Chord::ModelPicker.label()));
     if open {
-        popover(s, t, layer);
+        popover(s, window, t, layer);
     }
     Some(trigger)
 }
 
-fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
+fn popover(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) {
     let Some(list) = picker_list(&s.model) else {
         return;
     };
     let state = &s.model.composer.model_menu;
     let column = effort_column(&list, state);
-    let width = (MODEL_PICKER_RAIL_WIDTH + MODELS_WIDTH + MODEL_PICKER_OPTIONS_WIDTH)
-        .min(s.model.panels.window_width - S16);
+    let width =
+        (MODEL_PICKER_RAIL_WIDTH + MODELS_WIDTH + MODEL_PICKER_OPTIONS_WIDTH).min(window[0] - S16);
     let mut body = row()
         .key("model-picker-body")
         .w_full()
@@ -167,31 +159,33 @@ fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .child(models::column(s, &list, t))
         .child(divider(t))
         .child(options::column(s, &column, t));
-    let footer = row()
-        .key("model-picker-footer")
-        .w_full()
-        .h(FOOTER_HEIGHT)
-        .px(S12)
-        .gap(S8)
-        .center_y()
-        .children(speed(&list.scope).map(|speed| {
-            rune_kit::SegmentedControl::new(&["Standard", "Fast"], Some(usize::from(speed.is_fast)))
-                .fit()
-                .label("Speed")
-                .on_pick(|s: &mut Desktop, index, tx| {
-                    s.dispatch(Msg::ModelPicker(ModelPickerMsg::SetFast(index == 1)), tx);
-                })
-                .build(&t.k)
-        }))
-        .child(rune::spacer())
-        .children(access::footer_trigger(s, t));
-    let content = col()
+    let mut content = col()
         .w_full()
         .role("dialog")
         .label("Model picker")
-        .child(body)
-        .child(ui::rule(t))
-        .child(footer);
+        .child(body);
+    if let Some(speed) = speed(&list.scope) {
+        let footer = row()
+            .key("model-picker-footer")
+            .w_full()
+            .h(FOOTER_HEIGHT)
+            .px(S12)
+            .gap(S8)
+            .center_y()
+            .child(
+                rune_kit::SegmentedControl::new(
+                    &["Standard", "Fast"],
+                    Some(usize::from(speed.is_fast)),
+                )
+                .fit()
+                .label("Speed")
+                .on_pick(|s: &mut Desktop, index, tx| {
+                    s.model_picker_set_fast(index == 1, tx);
+                })
+                .build(&t.k),
+            );
+        content = content.child(ui::rule(t)).child(footer);
+    }
     let frame = ui::popover_frame("model-picker", width, t)
         .child(content)
         .modal(true, close)
@@ -204,11 +198,8 @@ fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         Placement::TopStart,
         S8,
     ));
-    if let Some(submenu) = options::submenu(s, &column, t) {
+    if let Some(submenu) = options::submenu(s, &column, window, t) {
         layer.push(submenu);
-    }
-    if state.access_open {
-        layer.extend(access::popover(s, access::FOOTER_TRIGGER, t));
     }
 }
 
@@ -264,7 +255,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = picked else {
         return !typing && matches!(ev.key, Key::Backspace | Key::Delete);
     };
-    s.dispatch(Msg::ModelPicker(ModelPickerMsg::Key(key)), tx);
+    s.model_picker_key(key, tx);
     true
 }
 

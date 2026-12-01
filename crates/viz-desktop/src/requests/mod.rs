@@ -1,17 +1,13 @@
-//! Pending permissions and questions alongside the composer.
+//! Pending questions alongside the composer.
 
-mod approval;
+mod actions;
 mod question;
 
 pub use question::{on_draft_key, sync};
 
 /// Shows pending requests alongside the composer, independent of scrollback.
 pub fn dock(app: &crate::app::Desktop, theme: &crate::theme::Theme) -> Option<rune::El> {
-    let question = question::drawer(app, theme);
-    let mut approvals = approval::approval_rows(app, theme).peekable();
-    if question.is_none() && approvals.peek().is_none() {
-        return None;
-    }
+    let question = question::drawer(app, theme)?;
     Some(
         rune::col()
             .key("request-dock")
@@ -19,8 +15,7 @@ pub fn dock(app: &crate::app::Desktop, theme: &crate::theme::Theme) -> Option<ru
             .gap(crate::theme::S8)
             .max_h(260.0)
             .scroll(rune::ScrollSpec::default())
-            .children(question)
-            .children(approvals),
+            .child(question),
     )
 }
 use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent, Tx};

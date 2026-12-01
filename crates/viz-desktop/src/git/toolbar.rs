@@ -10,7 +10,6 @@ use crate::{
     model::{Picker, worktree_label},
     theme::{ICON_SMALL, Size, Theme},
     ui,
-    update::{ComposerMsg, Msg, SelectionMsg},
 };
 
 /// Element key prefix for the toolbar's checkout menu.
@@ -70,7 +69,7 @@ pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El>
         .placement(Placement::Bottom)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|s: &mut Desktop| s.dispatch_local(Msg::Composer(ComposerMsg::ClosePicker)))
+        .on_close(|s: &mut Desktop| s.composer_close_picker(None))
         .trigger(trigger);
     if open {
         menu = move_items(menu, s, id, project, worktree.map(|w| w.path.as_str()));
@@ -99,13 +98,7 @@ fn move_items(
         item.checked(here)
             .disabled(here || busy)
             .on_select_tx(move |s: &mut Desktop, tx| {
-                s.dispatch(
-                    Msg::Selection(SelectionMsg::MoveThread {
-                        thread: id,
-                        worktree: target.clone(),
-                    }),
-                    tx,
-                );
+                s.move_thread(id, target.clone(), tx);
             })
     };
     menu = menu.group_label(if busy {
@@ -126,7 +119,7 @@ fn move_items(
                 .icon(&ui::GIT_BRANCH_PLUS)
                 .disabled(busy)
                 .on_select_tx(|s: &mut Desktop, tx| {
-                    super::dispatch(s, crate::update::GitMsg::NewWorktree, tx);
+                    s.git_new_worktree(tx);
                 }),
         );
     if let Some(checkouts) = s.model.checkouts(&project.path) {
@@ -149,13 +142,7 @@ fn move_items(
 fn toggle(picker: Picker, project: &str) -> impl Fn(&mut Desktop, &mut Tx) + 'static {
     let project = project.to_owned();
     move |s: &mut Desktop, tx| {
-        s.dispatch(
-            Msg::Composer(ComposerMsg::ToggleCheckoutPicker {
-                picker,
-                project: project.clone(),
-            }),
-            tx,
-        );
+        s.composer_toggle_checkout_picker(picker, project.clone(), tx);
     }
 }
 

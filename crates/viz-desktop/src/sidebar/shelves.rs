@@ -1,4 +1,4 @@
-//! Unified triage shelf stack (Drafts, Working, Active, Snoozed) and the
+//! Unified triage shelf stack (Drafts, Working, Active) and the
 //! bottom-anchored Settled drawer.
 
 use rune::{El, Icon, ScrollFade, ScrollSpec, col, icon, row, text};
@@ -8,22 +8,21 @@ use viz_client::protocol::Shelf;
 use super::{card, draft};
 use crate::{
     app::Desktop,
-    model::{SHELF_SETTLED, SHELF_SNOOZED, SidebarOutline},
+    model::{SHELF_SETTLED, SidebarOutline},
     motion,
     theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S10, S12, Theme},
     ui,
-    update::{Msg, SidebarMsg},
 };
 
 /// Maximum height of the expanded bottom-anchored Settled drawer (points).
 const SETTLED_MAX_HEIGHT: f32 = 120.0;
 
-/// Primary scrollable shelves: Drafts, Working, Active, and Snoozed. Working
+/// Primary scrollable shelves: Drafts, Working, and Active. Working
 /// threads sit on top, set off from the rest by a divider rather than a header.
 pub(super) fn primary_shelves(
     s: &Desktop,
     outline: &SidebarOutline,
-    now: i64,
+    window_width: f32,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
@@ -47,7 +46,15 @@ pub(super) fn primary_shelves(
 
     let mut card = |id, shelf| {
         m.summary(id).map(|thread| {
-            motion::fold_row(card::thread_card(s, outline, thread, shelf, now, t, layer))
+            motion::fold_row(card::thread_card(
+                s,
+                outline,
+                thread,
+                shelf,
+                window_width,
+                t,
+                layer,
+            ))
         })
     };
     stack = stack.children(
@@ -69,31 +76,6 @@ pub(super) fn primary_shelves(
         stack = stack.child(draft::empty_primary_state(s, t));
     }
 
-    if !outline.snoozed.is_empty() {
-        let open = m.sidebar.is_shelf_open(SHELF_SNOOZED);
-        if !outline.working.is_empty() || !outline.active.is_empty() {
-            stack = stack.child(shelf_divider("snoozed-divider", t));
-        }
-        stack = stack.child(collapsible_shelf_header(
-            "shelf-snoozed-header",
-            SHELF_SNOOZED,
-            Some(&ui::CLOCK),
-            "Snoozed",
-            outline.snoozed.len(),
-            open,
-            28.0,
-            t,
-        ));
-        if open {
-            stack = stack.children(
-                outline
-                    .snoozed
-                    .iter()
-                    .filter_map(|&id| card(id, Shelf::Snoozed)),
-            );
-        }
-    }
-
     stack
 }
 
@@ -101,7 +83,7 @@ pub(super) fn primary_shelves(
 pub(super) fn settled_drawer(
     s: &Desktop,
     outline: &SidebarOutline,
-    now: i64,
+    window_width: f32,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
@@ -138,7 +120,7 @@ pub(super) fn settled_drawer(
         } else {
             inner = inner.children(outline.settled[..visible].iter().filter_map(|&id| {
                 m.summary(id).map(|thread| {
-                    card::thread_card(s, outline, thread, Shelf::Settled, now, t, layer)
+                    card::thread_card(s, outline, thread, Shelf::Settled, window_width, t, layer)
                 })
             }));
             if remaining > 0 {
@@ -153,7 +135,7 @@ pub(super) fn settled_drawer(
                                 .variant(rune_kit::ButtonVariant::GhostMuted)
                                 .control_size(crate::theme::Size::Micro.kit())
                                 .on_press(|s: &mut Desktop| {
-                                    s.dispatch_local(Msg::Sidebar(SidebarMsg::LoadMoreSettled));
+                                    s.sidebar_load_more_settled();
                                 })
                                 .build(&t.k),
                         ),
@@ -220,7 +202,7 @@ fn collapsible_shelf_header(
         .press(t.pressed_wash)
         .on_press_tx(move |s: &mut Desktop, tx| {
             motion::toggle_anchored(header_key, tx);
-            s.dispatch(Msg::Sidebar(SidebarMsg::ToggleShelf(shelf_key)), tx);
+            s.sidebar_toggle_shelf(shelf_key, tx);
         });
     if let Some(glyph) = leading {
         header = header.child(icon(glyph, 13.0).color(t.faint).a11y_hidden());

@@ -1,21 +1,20 @@
-//! Grouped `WorkLog` summary header and compact `24pt` `WorkLogRow` entries
-//! with Lucide icons, bounded scroll, and expandable
-//! inspectors.
+//! Nested work-group summary headers and indented work-log rows (`Ran ...`,
+//! `Thought for 11s`, `Read [Material icon] FILE.md #L1-51`, `Edited ...`)
+//! driven by [`viz_client::present`].
 
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::ProgressCircle;
+use viz_client::present::{ToolAction, describe_tool, format_thought_label};
 
 use super::{file_preview, inspector, lane, subagents};
 use crate::{
     app::Desktop,
     model::{
-        SubagentCall, TimelineItem, ToolAction, ToolBadge, ToolRow, TurnView, first_non_empty_line,
-        format_clock_hm, humanize_tool, relative_path, subagent_call, work_group_summary,
+        SubagentCall, TimelineItem, ToolBadge, ToolRow, WorkGroup, format_clock_hm, subagent_call,
     },
     motion,
-    theme::{self, HAIRLINE, ICON, ICON_SMALL, RADIUS_SM, S2, S4, S6, S24, Theme},
+    theme::{self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S16, S24, S32, Theme},
     ui,
-    update::{Msg, TimelineMsg},
 };
 
 /// Expanded detail row paired beneath a work-log entry header in the flat
@@ -56,47 +55,80 @@ pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option
     }
 }
 
-/// Renders the work group summary header as a direct fold-gliding row of the
-/// timeline's flat growth stack.
-pub fn work_group_summary_row(turn: &TurnView<'_>, t: &Theme) -> El {
-    let summary = work_group_summary(&turn.work);
-    let clock = turn.ended_at.and_then(format_clock_hm);
-    let mut header = row()
-        .key(format!("{}-group-summary", turn.key))
+/// Renders one collapsible work-group header (`"Explored files, ran commands
+/// ∨"`), nested under the turn header.
+pub fn work_group_header_row(
+    s: &Desktop,
+    group: &WorkGroup,
+    default_open: bool,
+    in_fold: bool,
+    t: &Theme,
+) -> El {
+    let open = s.model.is_fold_open(&group.key, default_open);
+    let header_key = format!("{}-head", group.key);
+    let toggle_key = group.key.clone();
+    let anchor = header_key.clone();
+    let clock = group.ended_at.and_then(format_clock_hm);
+
+    let base = row()
+        .key(header_key)
         .w_full()
         .min_h(S24)
-        .px(S4)
-        .pt(S6)
-        .pb(S4)
+        .pl(S16)
+        .pr(S4)
+        .py(S2)
         .gap(S6)
         .center_y()
-        .child(icon_slot(icon(&ui::WRENCH, ICON).color(t.faint)))
+        .radius(RADIUS_SM);
+    let mut trigger = ui::disclosure(base, open, t)
+        .hover(rune::Color::TRANSPARENT)
+        .label(group.summary.clone())
+        .on_press_tx(super::toggle_fold(toggle_key, default_open, Some(anchor)))
         .child(
-            text(summary)
-                .font(t.ui)
-                .color(t.text_secondary)
-                .grow(1.0)
+            row()
+                .gap(S4)
+                .center_y()
                 .shrink()
                 .min_w(0.0)
-                .truncate(),
+                .child(
+                    text(group.summary.clone())
+                        .font(t.ui)
+                        .color(t.muted)
+                        .group_color(t.text)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(ui::disclosure_chevron(open, ICON_SMALL, t)),
+        )
+        .child(rune::spacer());
+
+    if group.failures > 0 {
+        trigger = trigger.child(
+            text(format!("{} failed", group.failures))
+                .font(t.micro)
+                .color(t.danger),
         );
-    if let Some(clock) = clock {
-        header = header.child(text(clock).font(t.micro).color(t.faint));
     }
-    motion::fold_row(lane(header))
+    if let Some(clock) = clock {
+        trigger = trigger.child(
+            text(clock)
+                .font(t.micro)
+                .color(t.faint)
+                .group_opacity(0.0, 1.0),
+        );
+    }
+
+    let row_el = lane(col().key(group.key.clone()).w_full().pb(S2).child(trigger));
+    if in_fold {
+        motion::fold_row(row_el)
+    } else {
+        row_el
+    }
 }
 
-/// Renders the trailing spacer row at the end of an expanded work group.
-pub fn work_group_end_row(turn_key: &str) -> El {
-    motion::fold_row(lane(
-        el().key(format!("{turn_key}-workgroup-end"))
-            .h(S4)
-            .a11y_hidden(),
-    ))
-}
-
-/// Renders one `WorkLogRow` header as a direct row of the timeline's flat
-/// growth stack.
+/// Renders one indented `WorkLogRow` header as a direct row of the timeline's
+/// flat growth stack.
 pub fn entry_header_row(
     s: &Desktop,
     item: &TimelineItem,
@@ -108,19 +140,33 @@ pub fn entry_header_row(
         TimelineItem::Thinking {
             key,
             text: body,
+            started_at,
             ended_at,
             ..
         } => {
             let trimmed = body.trim();
             let expandable = !trimmed.is_empty();
             let open = expandable && s.model.is_fold_open(key, false);
+            let duration_ms = match (*started_at, *ended_at) {
+                (Some(start), Some(end)) if end >= start => Some(end - start),
+                (Some(start), None) if streaming => {
+                    Some(s.model.disclosure.tool_clock.saturating_sub(start).max(0))
+                }
+                _ => None,
+            };
             lane(
                 col()
                     .key(key.to_owned())
                     .w_full()
                     .pb(S2)
                     .child(thinking_header(
-                        key, trimmed, *ended_at, streaming, expandable, open, t,
+                        key,
+                        duration_ms,
+                        *ended_at,
+                        streaming,
+                        expandable,
+                        open,
+                        t,
                     )),
             )
         }
@@ -129,11 +175,11 @@ pub fn entry_header_row(
                 col()
                     .key(tool.key.clone())
                     .w_full()
+                    .pl(S32)
                     .pb(S2)
                     .child(subagents::subagent_interaction_row(s, tool, call, t)),
             ),
             _ => {
-                let action = ToolAction::of(tool);
                 let expandable = inspector::has_inspector(tool);
                 let open = expandable && s.model.is_fold_open(&tool.key, false);
                 lane(
@@ -141,7 +187,7 @@ pub fn entry_header_row(
                         .key(tool.key.clone())
                         .w_full()
                         .pb(S2)
-                        .child(tool_header(s, tool, action, expandable, open, t)),
+                        .child(tool_header(s, tool, expandable, open, t)),
                 )
             }
         },
@@ -184,47 +230,41 @@ pub fn thought_live_preview_row(item: &TimelineItem, t: &Theme) -> El {
         col()
             .key(format!("{key}-live-preview"))
             .w_full()
-            .pl(crate::theme::S28)
+            .pl(S32 + S12_INDENT)
             .pb(S4)
             .child(inspector::thought_preview(body.trim(), t)),
     )
 }
 
+const S12_INDENT: f32 = 12.0;
+
 fn thinking_header(
     key: &str,
-    trimmed: &str,
+    duration_ms: Option<i64>,
     ended_at: Option<i64>,
     streaming: bool,
     expandable: bool,
     open: bool,
     t: &Theme,
 ) -> El {
-    let preview = first_non_empty_line(trimmed)
-        .map(inspector::strip_thought_markup)
-        .filter(|line| !line.is_empty());
-    let label_text = if streaming && !open && expandable {
-        "Thinking".to_owned()
-    } else if streaming {
-        preview.unwrap_or_else(|| "Thinking…".to_owned())
-    } else {
-        preview.unwrap_or_else(|| "Reasoning hidden".to_owned())
-    };
+    let label_text = format_thought_label(duration_ms, streaming);
     let header_key = format!("{key}-row");
-    let lead = row()
+    let mut lead = row()
         .gap(S6)
         .center_y()
         .shrink()
         .min_w(0.0)
-        .child(icon_slot(
-            icon(&ui::BRAIN, ICON)
+        .child(
+            icon(&ui::BRAIN, ICON_MD)
                 .color(if streaming { t.muted } else { t.faint })
-                .group_color(t.text),
-        ))
+                .group_color(t.text)
+                .a11y_hidden(),
+        )
         .child(
             text(label_text.clone())
                 .font(t.ui)
-                .color(if expandable {
-                    t.text_secondary
+                .color(if expandable || streaming {
+                    t.muted
                 } else {
                     t.faint
                 })
@@ -233,12 +273,16 @@ fn thinking_header(
                 .min_w(0.0)
                 .truncate(),
         );
+    if expandable {
+        lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, t));
+    }
 
     let mut head = row()
         .key(header_key.clone())
         .w_full()
         .min_h(S24)
-        .px(S4)
+        .pl(S32)
+        .pr(S4)
         .py(S2)
         .gap(S6)
         .center_y()
@@ -255,69 +299,128 @@ fn thinking_header(
         );
     }
     if expandable {
-        head = make_foldable(head, key.to_owned(), header_key, label_text, open, t);
+        head = ui::disclosure(head, open, t)
+            .hover(rune::Color::TRANSPARENT)
+            .label(label_text)
+            .on_press_tx(super::toggle_fold(key.to_owned(), false, Some(header_key)));
     }
     head
 }
 
-fn tool_header(
-    s: &Desktop,
+fn action_icon(action: ToolAction, is_viz_tool: bool) -> &'static Icon {
+    if is_viz_tool {
+        return &ui::BOT;
+    }
+    match action {
+        ToolAction::Read => &ui::EYE,
+        ToolAction::Edit | ToolAction::Write | ToolAction::Move => &ui::COMPOSE,
+        ToolAction::Delete => &ui::TRASH,
+        ToolAction::Command => &ui::TERMINAL,
+        ToolAction::Search => &ui::SEARCH,
+        ToolAction::Fetch => &ui::GLOBE,
+        ToolAction::Other => &ui::WRENCH,
+    }
+}
+
+fn tool_lead(
     tool: &ToolRow,
-    action: ToolAction,
-    expandable: bool,
-    open: bool,
+    pres: &viz_client::present::ToolPresentation,
+    full_label: &str,
+    diff_totals: Option<(u32, u32)>,
+    disclosure: Option<bool>,
     t: &Theme,
 ) -> El {
-    let running = matches!(tool.status, ToolBadge::Running);
-    let (label, tooltip) = tool_display_label(s, tool, action);
-    let diff_totals = (tool.record.diffs().next().is_some()).then(|| {
-        tool.record.diffs().fold((0_u32, 0_u32), |(a, d), diff| {
-            (a.saturating_add(diff.added), d.saturating_add(diff.removed))
-        })
-    });
-    let icon_color = if tool.status == ToolBadge::Failed {
+    let failed = tool.status == ToolBadge::Failed;
+    let running = tool.status == ToolBadge::Running;
+    let icon_color = if failed {
         t.danger
     } else if running {
         t.muted
     } else {
         t.faint
     };
-    let header_key = format!("{}-row", tool.key);
-    let mut label_el = text(label.clone())
-        .font(if action == ToolAction::Command {
-            t.mono_small
-        } else {
-            t.ui
-        })
-        .color(t.text_secondary)
-        .group_color(t.text)
-        .shrink()
-        .min_w(0.0)
-        .truncate();
-    label_el = match tooltip {
-        Some(tip) => label_el.help(tip),
-        None => label_el.help_when_truncated(label.clone()),
-    };
-    let lead = row()
+    let mut lead = row()
         .gap(S6)
         .center_y()
         .shrink()
         .min_w(0.0)
-        .child(icon_slot(
-            icon(tool_icon(tool, action), ICON)
+        .child(
+            icon(action_icon(pres.action, tool.record.viz.is_some()), ICON_MD)
                 .color(icon_color)
-                .group_color(if tool.status == ToolBadge::Failed {
-                    t.danger
-                } else {
-                    t.text
-                }),
-        ))
-        .child(label_el);
+                .group_color(if failed { t.danger } else { t.text })
+                .a11y_hidden(),
+        )
+        .child(
+            text(pres.verb.clone())
+                .font(t.ui)
+                .color(if failed { t.danger } else { t.muted })
+                .group_color(if failed { t.danger } else { t.text }),
+        );
+
+    if let Some(file_path) = &pres.file_path {
+        lead = lead.child(
+            icon(ui::file_icon(file_path), ICON_MD)
+                .color(t.muted)
+                .a11y_hidden(),
+        );
+    }
+
+    if let Some(target_text) = &pres.target {
+        let mut target_el = text(target_text.clone())
+            .font(if pres.mono_target { t.mono_small } else { t.ui })
+            .color(if pres.file_path.is_some() {
+                t.text_secondary
+            } else {
+                t.muted
+            })
+            .group_color(t.text)
+            .shrink()
+            .min_w(0.0)
+            .truncate();
+        target_el = match &pres.tooltip {
+            Some(tip) => target_el.help(tip.clone()),
+            None => target_el.help_when_truncated(full_label.to_owned()),
+        };
+        lead = lead.child(target_el);
+    }
+
+    if let Some(range) = &pres.line_range {
+        lead = lead.child(text(range.clone()).font(t.small).color(t.faint));
+    }
+    if let Some((add, del)) = diff_totals {
+        lead = lead.child(ui::diff_stat(add, del, t));
+    }
+    if let Some(open) = disclosure {
+        lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, t));
+    }
+    lead
+}
+
+fn tool_header(s: &Desktop, tool: &ToolRow, expandable: bool, open: bool, t: &Theme) -> El {
+    let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
+    let pres = describe_tool(&tool.record, cwd);
+    let full_label = pres.label();
+    let diff_totals = (tool.record.diffs().next().is_some()).then(|| {
+        tool.record.diffs().fold((0_u32, 0_u32), |(a, d), diff| {
+            (a.saturating_add(diff.added), d.saturating_add(diff.removed))
+        })
+    });
+    let header_key = format!("{}-row", tool.key);
+    let lead = tool_lead(
+        tool,
+        &pres,
+        &full_label,
+        diff_totals,
+        expandable.then_some(open),
+        t,
+    );
+
     let mut head = row()
         .key(header_key.clone())
         .w_full()
         .min_h(S24)
-        .px(S4)
+        .pl(S32)
+        .pr(S4)
         .py(S2)
         .gap(S6)
         .center_y()
@@ -325,9 +428,6 @@ fn tool_header(
         .child(lead)
         .child(rune::spacer());
 
-    if let Some((add, del)) = diff_totals {
-        head = head.child(ui::diff_stat(add, del, t));
-    }
     if let Some(status_el) = tool_status_meta(tool, s.model.disclosure.tool_clock, t) {
         head = head.child(status_el);
     }
@@ -345,114 +445,35 @@ fn tool_header(
         );
     }
     if expandable {
-        head = make_foldable(head, tool.key.clone(), header_key, label, open, t);
+        head = ui::disclosure(head, open, t)
+            .hover(rune::Color::TRANSPARENT)
+            .label(full_label)
+            .on_press_tx(super::toggle_fold(
+                tool.key.clone(),
+                false,
+                Some(header_key),
+            ));
     } else if let Some(target) = &tool.target {
         let preview_path = target.path.clone();
         let preview_lines = file_preview::line_range(target.location);
         head = head
             .role("button")
-            .label(format!("Preview {label}"))
+            .label(format!("Preview {full_label}"))
             .hover(t.hover_wash)
             .hover_group()
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.dispatch(
-                    Msg::Timeline(TimelineMsg::OpenFilePreview {
-                        path: preview_path.clone(),
-                        lines: preview_lines,
-                    }),
-                    tx,
-                );
+                s.timeline_open_file_preview(preview_path.clone(), preview_lines, tx);
             })
             .child(file_preview::row_preview_cue(t));
     }
     head
 }
 
-fn make_foldable(
-    head: El,
-    toggle_key: String,
-    anchor: String,
-    label: String,
-    open: bool,
-    t: &Theme,
-) -> El {
-    ui::disclosure(head, open, t)
-        .label(label)
-        .on_press_tx(super::toggle_fold(toggle_key, false, Some(anchor)))
-        .child(ui::disclosure_chevron(open, ICON_SMALL, t))
-}
-
-/// Fixed `24×24pt` centered leading icon slot for work-log rows.
+/// Fixed `24×24pt` centered leading icon slot for subagent rows.
 pub fn icon_slot(glyph: El) -> El {
     el().size(S24, S24).center().a11y_hidden().child(glyph)
-}
-
-/// Maps a tool call to its stroke-2 Lucide activity glyph.
-pub fn tool_icon(tool: &ToolRow, action: ToolAction) -> &'static Icon {
-    if tool.record.viz.is_some() {
-        return &ui::BOT;
-    }
-    match action {
-        ToolAction::Read => &ui::EYE,
-        ToolAction::Edit | ToolAction::Write | ToolAction::Move => &ui::COMPOSE,
-        ToolAction::Delete => &ui::TRASH,
-        ToolAction::Command => &ui::TERMINAL,
-        ToolAction::Search => &ui::SEARCH,
-        ToolAction::Fetch => &ui::GLOBE,
-        ToolAction::Other => &ui::WRENCH,
-    }
-}
-
-fn tool_display_label(s: &Desktop, tool: &ToolRow, action: ToolAction) -> (String, Option<String>) {
-    let detail = tool.summary.trim();
-    if action == ToolAction::Command {
-        let cmd = detail.strip_prefix("$ ").unwrap_or(detail);
-        let tip = tool
-            .input
-            .as_deref()
-            .filter(|full| *full != cmd)
-            .map(str::to_owned);
-        let label = if cmd.is_empty() {
-            "Ran command".to_owned()
-        } else {
-            cmd.to_owned()
-        };
-        return (label, tip);
-    }
-    if let Some(target) = &tool.target {
-        let path = &target.path;
-        let rel = relative_path(&s.model, path);
-        let label = match action {
-            ToolAction::Read => format!("Read {rel}"),
-            ToolAction::Delete => format!("Deleted {rel}"),
-            _ => rel.to_owned(),
-        };
-        return (label, Some(path.clone()));
-    }
-    if action == ToolAction::Search && !detail.is_empty() {
-        return (format!("Searched for {detail}"), None);
-    }
-    if action == ToolAction::Fetch && !detail.is_empty() {
-        return (format!("Fetched {detail}"), None);
-    }
-    let name = tool
-        .record
-        .name
-        .as_deref()
-        .filter(|raw| !raw.is_empty())
-        .unwrap_or(&tool.name);
-    let human = if matches!(name, "tool" | "other" | "") {
-        tool.record.title.clone()
-    } else {
-        humanize_tool(name)
-    };
-    if detail.is_empty() || detail == human || detail == name {
-        (human, None)
-    } else {
-        (format!("{human} {detail}"), None)
-    }
 }
 
 /// Trailing live spinner, timeout ring, or failure status tag on a tool row.

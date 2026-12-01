@@ -6,8 +6,7 @@ use rune::{Key, KeyEvent, Tx};
 use crate::{
     app::Desktop,
     model::{CompletionKind, completion_count, completion_token_at, matching_models},
-    ui,
-    update::{ComposerMsg, Msg, NavKey},
+    ui::{self, NavKey},
 };
 
 /// Handles `Up`/`Down`, `Left`/`Right` (for `^` thinking chips),
@@ -59,9 +58,6 @@ pub(super) fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = key else {
         return false;
     };
-    s.dispatch(
-        Msg::Composer(ComposerMsg::CompletionKey { key, cursor }),
-        tx,
-    );
+    s.composer_completion_key(key, &cursor, tx);
     true
 }
