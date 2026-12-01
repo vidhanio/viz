@@ -1,0 +1,273 @@
+//! `viz`: the server, the desktop app, the terminal client, and one-shot
+//! commands, behind one binary.
+
+mod oneshot;
+
+use std::{
+    io::{self, IsTerminal as _, Read as _},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use anyhow::{Context as _, bail};
+use clap::{Args, Parser, Subcommand};
+use viz_client::{Endpoint, protocol::ThreadId};
+use viz_config::Component;
+
+#[derive(Debug, Parser)]
+#[command(version, about, propagate_version = true)]
+struct Cli {
+    /// Use this config file instead of `$VIZ_CONFIG` or the default location.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Open the terminal coding agent (the default).
+    Tui(TuiArgs),
+    /// Send a prompt, print the answer, and exit. Piped stdin is prepended to
+    /// the prompt.
+    Send(SendArgs),
+    /// Run the server in the foreground, or its SSH bridge and schema tools.
+    Server {
+        #[command(subcommand)]
+        command: Option<ServerCommand>,
+    },
+    /// Open the desktop app. Other arguments go to Rune's tooling, such as
+    /// `--snap out.png --scene <name>`.
+    #[cfg(feature = "desktop")]
+    Desktop {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Print the config file location and the effective server connection.
+    Config,
+    /// Connect to the server and print its `hello`.
+    Status,
+    /// Serve viz's tools to a harness over stdio MCP.
+    #[command(hide = true)]
+    McpBridge,
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerCommand {
+    /// Start the server (the default).
+    Serve,
+    /// Bridge stdin and stdout to the server's Unix socket, for SSH clients
+    /// and peers.
+    Stdio,
+    /// Write JSON Schema for the shared wire types.
+    Schema {
+        /// Write to this file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
+/// Which thread to talk to, and how to start a new one.
+#[derive(Debug, Default, Args)]
+struct ThreadArgs {
+    /// Continue the most recent thread in this directory's project.
+    #[arg(short = 'c', long = "continue", conflicts_with = "thread")]
+    resume_latest: bool,
+
+    /// Open this thread (`thr_…`).
+    #[arg(long)]
+    thread: Option<ThreadId>,
+
+    /// Run new threads in this registered project (path, name, or id), or
+    /// register this directory. Defaults to the project containing the
+    /// current directory.
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Harness for new threads.
+    #[arg(long)]
+    harness: Option<String>,
+
+    /// Model for new threads.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Thinking level for new threads.
+    #[arg(long)]
+    thinking: Option<String>,
+}
+
+impl ThreadArgs {
+    /// Splits into new-thread settings, the thread to open, and whether to
+    /// continue the latest one.
+    fn split(self) -> (viz_tui::Settings, Option<ThreadId>, bool) {
+        let settings = viz_tui::Settings {
+            project: self.project,
+            harness: self.harness,
+            model: self.model,
+            thinking: self.thinking,
+            ..viz_tui::Settings::default()
+        };
+        (settings, self.thread, self.resume_latest)
+    }
+}
+
+#[derive(Debug, Default, Args)]
+struct TuiArgs {
+    #[command(flatten)]
+    thread: ThreadArgs,
+
+    /// Choose a thread to continue.
+    #[arg(short, long, conflicts_with_all = ["thread", "resume_latest"])]
+    resume: bool,
+
+    /// The first prompt.
+    prompt: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct SendArgs {
+    #[command(flatten)]
+    thread: ThreadArgs,
+
+    /// The prompt.
+    prompt: Vec<String>,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let config = cli.config.as_deref();
+    match cli
+        .command
+        .unwrap_or_else(|| Command::Tui(TuiArgs::default()))
+    {
+        Command::Tui(args) => tui(config, args),
+        Command::Send(args) => {
+            logging("viz_client=warn");
+            send(config, args)
+        }
+        Command::Server { command } => match command.unwrap_or(ServerCommand::Serve) {
+            ServerCommand::Serve => {
+                logging("viz_server=info");
+                viz_server::serve(config)
+            }
+            ServerCommand::Stdio => viz_server::stdio(config),
+            ServerCommand::Schema { output } => {
+                let schema = viz_server::schema()?;
+                if let Some(output) = output {
+                    std::fs::write(&output, schema)
+                        .with_context(|| format!("writing {}", output.display()))
+                } else {
+                    print!("{schema}");
+                    Ok(())
+                }
+            }
+        },
+        #[cfg(feature = "desktop")]
+        Command::Desktop { args } => {
+            logging("viz_desktop=warn,viz_client=warn");
+            viz_desktop::run(config, args);
+            Ok(())
+        }
+        Command::Config => oneshot::print_config(config, &endpoint(config)?),
+        Command::Status => {
+            logging("viz_client=warn");
+            let endpoint = endpoint(config)?;
+            client_runtime()?.block_on(oneshot::status(&endpoint))
+        }
+        Command::McpBridge => viz_server::mcp_bridge(),
+    }
+}
+
+fn tui(config: Option<&Path>, args: TuiArgs) -> anyhow::Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("the TUI needs a terminal; use `viz send` to send a prompt from a script");
+    }
+    // The TUI owns the screen; diagnostics would corrupt it unless redirected.
+    if !io::stderr().is_terminal() {
+        logging("viz_client=warn");
+    }
+    let prompt = args.prompt.join(" ");
+    let (settings, thread, resume_latest) = args.thread.split();
+    let start = viz_tui::Start {
+        endpoint: endpoint(config)?,
+        settings,
+        thread,
+        resume_latest,
+        pick: args.resume,
+        prompt: (!prompt.trim().is_empty()).then_some(prompt),
+        cwd: std::env::current_dir().context("reading the current directory")?,
+    };
+    client_runtime()?.block_on(viz_tui::run(start))
+}
+
+fn send(config: Option<&Path>, args: SendArgs) -> anyhow::Result<()> {
+    let mut text = String::new();
+    if !io::stdin().is_terminal() {
+        io::stdin()
+            .read_to_string(&mut text)
+            .context("reading stdin")?;
+    }
+    let prompt = args.prompt.join(" ");
+    if !prompt.trim().is_empty() {
+        if !text.trim().is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&prompt);
+    }
+    if text.trim().is_empty() {
+        bail!("nothing to send");
+    }
+    let endpoint = endpoint(config)?;
+    let (settings, thread, resume_latest) = args.thread.split();
+    let target = oneshot::Target {
+        settings,
+        thread,
+        resume_latest,
+        cwd: std::env::current_dir().context("reading the current directory")?,
+    };
+    client_runtime()?.block_on(oneshot::send(&endpoint, target, text))
+}
+
+/// The server connection from the shared `[client]` table.
+fn endpoint(config: Option<&Path>) -> anyhow::Result<Endpoint> {
+    let client = Component::Cli.client(config)?;
+    Ok(Endpoint::from_connection(&client.server)?)
+}
+
+/// A single-threaded runtime for clients, which wait on one connection.
+fn client_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting Tokio")
+}
+
+/// Writes diagnostics to stderr, filtered by `RUST_LOG` or `default`.
+fn logging(default: &str) {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| default.into()),
+        )
+        .with_writer(io::stderr)
+        .init();
+}

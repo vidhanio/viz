@@ -46,7 +46,10 @@ in
       type = types.package;
       default = vizPackages.viz;
       defaultText = lib.literalExpression "viz.packages.\${system}.viz";
-      description = "The `viz` command-line client.";
+      description = ''
+        The `viz` package, which runs the server, desktop app, and terminal client. Use
+        `viz.packages.''${system}.headless` on machines without a display.
+      '';
     };
 
     settings = mkOption {
@@ -68,8 +71,8 @@ in
       '';
       description = ''
         Configuration written to {file}`$XDG_CONFIG_HOME/viz/config.toml`, shared by
-        every viz program: `[server]`, `[client]` and `[desktop]` tables, each read only
-        by its own program. See `config.example.toml` for keys and defaults.
+        every viz command: `[server]`, `[client]` and `[desktop]` tables, each read only
+        by the part of viz that uses it. See `config.example.toml` for keys and defaults.
         Reference secrets by file or environment variable so the values stay out of
         the Nix store.
       '';
@@ -104,20 +107,14 @@ in
         type = types.bool;
         default = true;
         description = ''
-          Run `viz-server.service` as a systemd user service with `StateDirectory=viz`.
-          Changes to the generated settings trigger a restart.
+          Run `viz server` as the `viz-server.service` systemd user service with
+          `StateDirectory=viz`. Changes to the generated settings trigger a restart.
         '';
-      };
-      package = mkOption {
-        type = types.package;
-        default = vizPackages.server;
-        defaultText = lib.literalExpression "viz.packages.\${system}.server";
-        description = "The viz-server package.";
       };
     };
 
     desktop = {
-      enable = mkEnableOption "the viz desktop app";
+      enable = mkEnableOption "a launcher entry for the viz desktop app (`viz desktop`)";
       stylix.enable = mkOption {
         type = types.bool;
         default = config.stylix.enable or false;
@@ -128,21 +125,19 @@ in
           for that appearance takes precedence.
         '';
       };
-      package = mkOption {
-        type = types.package;
-        default = vizPackages.desktop;
-        defaultText = lib.literalExpression "viz.packages.\${system}.desktop";
-        description = "The viz-desktop package.";
-      };
     };
   };
 
   config = mkIf cfg.enable {
-    home.packages = [
-      cfg.package
-    ]
-    ++ lib.optional cfg.server.enable cfg.server.package
-    ++ lib.optional cfg.desktop.enable cfg.desktop.package;
+    home.packages = [ cfg.package ];
+
+    xdg.desktopEntries.viz = mkIf cfg.desktop.enable {
+      name = "viz";
+      genericName = "ACP workspace";
+      exec = "${lib.getExe cfg.package} desktop";
+      terminal = false;
+      categories = [ "Development" ];
+    };
 
     xdg.configFile = {
       "viz/config.toml" = mkIf (!cfg.mutableSettings && settings != { }) {
@@ -197,7 +192,7 @@ in
         X-Restart-Triggers = [ settingsSource ];
       };
       Service = {
-        ExecStart = lib.getExe cfg.server.package;
+        ExecStart = "${lib.getExe cfg.package} server";
         Restart = "on-failure";
         RestartSec = 5;
         Type = "notify";

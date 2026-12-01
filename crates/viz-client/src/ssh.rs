@@ -36,7 +36,7 @@ pub struct SshProcess {
 impl SshStream {
     pub fn spawn(destination: &str, executable: Option<&str>) -> Result<(Self, Arc<SshProcess>)> {
         let executable =
-            shlex::try_quote(executable.unwrap_or("viz-server")).map_err(|error| Error::Ssh {
+            shlex::try_quote(executable.unwrap_or("viz")).map_err(|error| Error::Ssh {
                 message: format!("invalid remote executable: {error}"),
                 permanent: true,
             })?;
@@ -69,7 +69,7 @@ impl SshStream {
             }
         }
         let mut child = command
-            .args(["--", destination, &format!("{executable} stdio")])
+            .args(["--", destination, &format!("{executable} server stdio")])
             .env("LC_ALL", "C")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

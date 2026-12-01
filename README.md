@@ -4,6 +4,7 @@ viz runs persistent ACP threads on one or more configured environments. Threads 
 
 - Server: Rust, Tokio, and SQLite via Toasty. Server and Rust clients share their Serde wire types.
 - Clients: Rust (desktop app on [Rune](https://github.com/anomalyco/rune); terminal client on [Ratatui](https://ratatui.rs) and crossterm).
+- One binary, `viz`: `viz server`, `viz desktop`, `viz tui` (the default), and one-shot commands.
 
 Status: early.
 
@@ -13,33 +14,33 @@ Status: early.
 mkdir -p ~/.config/viz
 cp config.example.toml ~/.config/viz/config.toml
 # Enable the ACP harness you want in config.toml.
-nix run .#server
+nix run .#viz -- server
 # In another terminal, open the desktop app:
-nix run .#desktop
+nix run .#viz -- desktop
 # Or work from a terminal in a project directory:
 nix run .#viz
 ```
 
-One file configures everything: see [`config.example.toml`](config.example.toml). The server reads `[server]`; the desktop and CLI read the shared `[client]`, and the desktop also reads `[desktop]`; override the path with `VIZ_SERVER_CONFIG`, `VIZ_DESKTOP_CONFIG`, or `VIZ_CLI_CONFIG`.
+One file configures everything: see [`config.example.toml`](config.example.toml). `viz server` reads `[server]`; every client reads the shared `[client]`, and `viz desktop` also reads `[desktop]`. Override the path with `--config` or `VIZ_CONFIG`.
 
-Clients default to a private Unix socket. To connect across hosts, configure an OpenSSH destination. Link peer environments in both directions in their server configs.
+Clients default to a private Unix socket. To connect across hosts, configure an OpenSSH destination; the remote runs `viz server stdio`. Link peer environments in both directions in their server configs.
 
 The server runs in the foreground, supports `Type=notify`, and shuts down on SIGTERM. A systemd socket activation unit can pass in one Unix listener with mode `0600`. Otherwise, the server binds and secures its socket itself. Configuration changes take effect on restart.
 
-With Home Manager, import `inputs.viz.homeModules.default`. Set `programs.viz.enable = true` and translate the example into `programs.viz.settings`. See [`nix/home-module.nix`](nix/home-module.nix) for the module's options and examples.
+With Home Manager, import `inputs.viz.homeModules.default`. On a headless machine, use the `headless` package, which leaves out the desktop app. Set `programs.viz.enable = true` and translate the example into `programs.viz.settings`. See [`nix/home-module.nix`](nix/home-module.nix) for the module's options and examples.
 
 ## Terminal client
 
-`viz` in a terminal opens a coding-agent TUI on one thread at a time. New threads run in the registered project containing the current directory; on a local server, an unregistered directory (or its enclosing Git checkout) is registered on the first prompt. The thread keeps running on the server when you leave.
+`viz` (or `viz tui`) in a terminal opens a coding-agent TUI on one thread at a time. New threads run in the registered project containing the current directory; on a local server, an unregistered directory (or its enclosing Git checkout) is registered on the first prompt. The thread keeps running on the server when you leave.
 
 ```sh
-viz                     # new thread here
-viz "fix the build"     # new thread with a first prompt
-viz -c                  # continue the most recent thread here
-viz -r                  # choose a thread
-viz --thread thr_…      # open a thread
-viz -p "summarize"      # print mode: send, print the answer, exit
-git diff | viz -p "review this"
+viz                         # new thread here
+viz tui "fix the build"     # new thread with a first prompt
+viz tui -c                  # continue the most recent thread here
+viz tui -r                  # choose a thread
+viz tui --thread thr_…      # open a thread
+viz send "summarize"        # send, print the answer, exit
+git diff | viz send -c "review this"
 ```
 
 Type `/` for commands (`/new`, `/resume`, `/model`, `/thinking`, `/access`, `/name`, `/session`, `/fork`, `/copy`, `/hotkeys`, `/quit`, and the harness's own) and `@` to reference files. While a turn runs, Enter queues the next message and Alt+Enter interrupts the turn to send it now. Output goes to the terminal's own scrollback.
@@ -53,5 +54,5 @@ enable connection diagnostics without changing command output:
 
 ```sh
 RUST_LOG=viz_client=debug nix run .#viz -- status
-RUST_LOG=viz_desktop=debug,viz_client=debug nix run .#desktop
+RUST_LOG=viz_desktop=debug,viz_client=debug nix run .#viz -- desktop
 ```

@@ -40,7 +40,7 @@ const THREADS: &str = "Threads";
 /// How long the first Ctrl+C waits for a second one.
 const QUIT_WINDOW: Duration = Duration::from_secs(1);
 /// File matches offered for an `@` mention.
-pub(super) const FILE_LIMIT: u16 = 12;
+pub const FILE_LIMIT: u16 = 12;
 
 /// Where the TUI runs and what it may assume about the server.
 #[derive(Debug, Clone)]

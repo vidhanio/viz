@@ -13,6 +13,7 @@ use viz_client::protocol::{Project, ThreadId, ThreadSummary};
 /// local coding agent. The home and root directories are never registered;
 /// threads started there get the server's private scratch folder. A remote
 /// server's paths are unrelated to `cwd`, so only an explicit project applies.
+#[must_use]
 pub fn resolve(
     projects: &[Project],
     cwd: &Path,
@@ -53,6 +54,7 @@ pub fn resolve(
 }
 
 /// The most recently updated top-level thread in `project`.
+#[must_use]
 pub fn latest(threads: &[ThreadSummary], project: Option<&str>) -> Option<ThreadId> {
     threads
         .iter()

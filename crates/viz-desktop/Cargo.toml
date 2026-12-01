@@ -11,7 +11,6 @@ publish.workspace = true
 anstyle-parse.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
-clap = { workspace = true, features = ["derive"] }
 fontique.workspace = true
 jiff.workspace = true
 lucide-static-svg.workspace = true
@@ -29,7 +28,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 viz-client.workspace = true

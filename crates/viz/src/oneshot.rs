@@ -1,4 +1,4 @@
-//! One-shot commands: configuration, status, and print mode.
+//! One-shot commands: configuration, status, and sending a prompt.
 
 use std::{
     io::{self, Write as _},
@@ -13,45 +13,38 @@ use viz_client::{
         Prompt, ReadThreadState, RequestBody, RunId, RunState, SendInput, ThreadId, WaitThread,
     },
 };
-use viz_config::Component;
-
-use crate::placement;
+use viz_tui::placement;
 
 /// The CLI's client name.
 const NAME: &str = "cli";
 
 pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Result<()> {
-    print_path("server", &Component::Server.path(None)?)?;
-    print_path("desktop", &Component::Desktop.path(None)?)?;
-    print_path("cli", &Component::Cli.path(explicit)?)?;
-    writeln!(io::stdout().lock(), "\n[client.server]")?;
+    let path = viz_config::config_path(explicit)?;
+    let exists = path
+        .try_exists()
+        .with_context(|| format!("checking {}", path.display()))?;
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "config: {} ({})",
+        path.display(),
+        if exists { "exists" } else { "missing" }
+    )?;
+    writeln!(out, "\n[client.server]")?;
     match endpoint {
-        Endpoint::Unix { path } => writeln!(io::stdout().lock(), "socket: {}", path.display())?,
+        Endpoint::Unix { path } => writeln!(out, "socket: {}", path.display())?,
         Endpoint::Ssh {
             destination,
             command,
         } => {
-            writeln!(io::stdout().lock(), "ssh: {destination}")?;
+            writeln!(out, "ssh: {destination}")?;
             writeln!(
-                io::stdout().lock(),
-                "command: {}",
-                command.as_deref().unwrap_or("viz-server")
+                out,
+                "command: {} server stdio",
+                command.as_deref().unwrap_or("viz")
             )?;
         }
     }
-    Ok(())
-}
-
-fn print_path(component: &str, path: &Path) -> anyhow::Result<()> {
-    let exists = path
-        .try_exists()
-        .with_context(|| format!("checking {}", path.display()))?;
-    writeln!(
-        io::stdout().lock(),
-        "{component}: {} ({})",
-        path.display(),
-        if exists { "exists" } else { "missing" }
-    )?;
     Ok(())
 }
 
@@ -60,7 +53,7 @@ pub async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
     let hello = driver.hello();
     writeln!(
         io::stdout().lock(),
-        "{endpoint}: viz-server {} (protocol {}), environment {}",
+        "{endpoint}: viz {} (protocol {}), environment {}",
         hello.version,
         hello.protocol.context("missing negotiated protocol")?,
         hello.environment
@@ -70,7 +63,7 @@ pub async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
 
 /// Sends `text` to a thread, launching one for this directory when none is
 /// given, and prints the answer.
-pub async fn print(endpoint: &Endpoint, target: Target, text: String) -> anyhow::Result<()> {
+pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::Result<()> {
     let client = Driver::connect(endpoint, info(), None).await?;
     let same_host = client.same_host();
     let projects = client.request(&ListProjects {}).await?.projects;
@@ -135,12 +128,12 @@ pub async fn print(endpoint: &Endpoint, target: Target, text: String) -> anyhow:
     wait(&client, thread, run).await
 }
 
-/// Which thread `print` talks to.
+/// Which thread [`send`] talks to.
 #[derive(Debug)]
 pub struct Target {
     pub thread: Option<ThreadId>,
     pub resume_latest: bool,
-    pub settings: crate::tui::Settings,
+    pub settings: viz_tui::Settings,
     pub cwd: std::path::PathBuf,
 }
 

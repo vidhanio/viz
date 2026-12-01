@@ -12,11 +12,15 @@ use tokio::{
     process::{Child, Command},
     time,
 };
-use viz_client::{ContentClient, Endpoint, Reconnect, core::Change, driver::Driver};
-use viz_protocol::{
-    AccessKind, AnswerRequest, Attention, ClientInfo, ClientKind, DeleteThread, IdempotencyKey,
-    LaunchThread, ListThreads, Prompt, ReadThreadState, RequestAnswer, RunState, SendInput,
-    SetThreadAccess, Shelf, ThreadId, TriageAction, TriageThread, WaitThread,
+use viz_client::{
+    ContentClient, Endpoint, Reconnect,
+    core::Change,
+    driver::Driver,
+    protocol::{
+        AccessKind, AnswerRequest, Attention, ClientInfo, ClientKind, DeleteThread, IdempotencyKey,
+        LaunchThread, ListThreads, Prompt, ReadThreadState, RequestAnswer, RunState, SendInput,
+        SetThreadAccess, Shelf, ThreadId, TriageAction, TriageThread, WaitThread,
+    },
 };
 
 /// An isolated viz daemon whose state survives restarts within one test.
@@ -57,7 +61,8 @@ impl Daemon {
     }
 
     fn spawn(&self) -> Result<Child> {
-        Command::new(env!("CARGO_BIN_EXE_viz-server"))
+        Command::new(env!("CARGO_BIN_EXE_viz"))
+            .arg("server")
             .arg("--config")
             .arg(&self.config)
             .env_clear()

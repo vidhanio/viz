@@ -95,9 +95,12 @@ uuid = "1"
 viz-acp = { path = "crates/viz-acp" }
 viz-client = { path = "crates/viz-client" }
 viz-config = { path = "crates/viz-config" }
+viz-desktop = { path = "crates/viz-desktop" }
 viz-fs = { path = "crates/viz-fs" }
 viz-git = { path = "crates/viz-git" }
 viz-protocol = { path = "crates/viz-protocol" }
+viz-server = { path = "crates/viz-server" }
+viz-tui = { path = "crates/viz-tui" }
 
 rune = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 rune-kit = { git = "https://github.com/anomalyco/rune", branch = "dev" }

@@ -16,7 +16,6 @@ anyhow.workspace = true
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 bytes.workspace = true
-clap = { workspace = true, features = ["derive"] }
 futures-util = { workspace = true, features = ["sink"] }
 image.workspace = true
 listenfd.workspace = true
@@ -45,7 +44,6 @@ tokio = { workspace = true, features = [
 tokio-tungstenite.workspace = true
 tokio-util = { workspace = true, features = ["compat", "rt"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["v4"] }
 viz-acp.workspace = true
 viz-fs.workspace = true
@@ -55,6 +53,3 @@ viz-config.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

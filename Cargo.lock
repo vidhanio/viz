@@ -6708,6 +6708,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "viz"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "jiff 1.0.2",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+ "viz-client",
+ "viz-config",
+ "viz-desktop",
+ "viz-server",
+ "viz-tui",
+]
+
+[[package]]
 name = "viz-acp"
 version = "0.1.0"
 dependencies = [
@@ -6728,32 +6747,6 @@ dependencies = [
  "uuid",
  "viz-config",
  "viz-protocol",
-]
-
-[[package]]
-name = "viz-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "clap",
- "crossterm",
- "futures-util",
- "jiff 1.0.2",
- "nucleo-matcher",
- "percent-encoding",
- "pulldown-cmark",
- "ratatui",
- "rustix 1.1.6",
- "serde_json",
- "similar",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "unicode-segmentation",
- "unicode-width",
- "viz-client",
- "viz-config",
 ]
 
 [[package]]
@@ -6797,7 +6790,6 @@ dependencies = [
  "anstyle-parse",
  "anyhow",
  "bytes",
- "clap",
  "fontique",
  "jiff 1.0.2",
  "lucide-static-svg",
@@ -6815,7 +6807,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
  "viz-client",
@@ -6876,7 +6867,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
- "clap",
  "futures-util",
  "hex",
  "image",
@@ -6890,7 +6880,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror 2.0.21",
  "toasty",
  "toasty-driver-sqlite",
@@ -6898,7 +6887,6 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "viz-acp",
  "viz-client",
@@ -6906,6 +6894,28 @@ dependencies = [
  "viz-fs",
  "viz-git",
  "viz-protocol",
+]
+
+[[package]]
+name = "viz-tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "crossterm",
+ "futures-util",
+ "jiff 1.0.2",
+ "nucleo-matcher",
+ "percent-encoding",
+ "pulldown-cmark",
+ "ratatui",
+ "rustix 1.1.6",
+ "similar",
+ "tokio",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width",
+ "viz-client",
 ]
 
 [[package]]

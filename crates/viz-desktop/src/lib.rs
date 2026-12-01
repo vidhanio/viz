@@ -1,6 +1,6 @@
 //! viz desktop app: threads in a sidebar, the selected one's timeline,
-//! and a composer, in viz's own theme (`theme`) through `rune-kit`. `cargo
-//! run -p viz-desktop` opens the window; `-- --snap out.png --scene <name>`
+//! and a composer, in viz's own theme (`theme`) through `rune-kit`. `viz
+//! desktop` opens the window; `viz desktop --snap out.png --scene <name>`
 //! renders a scene headless.
 //!
 //! Architecture: functional core (`model/`, `update/`) with edge effects
@@ -40,9 +40,8 @@ mod timeline;
 mod ui;
 mod update;
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::Path, time::Duration};
 
-use clap::Parser;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col, el, row};
 use tokio::sync::mpsc;
 use viz_client::Endpoint;
@@ -341,43 +340,11 @@ fn poll_palette(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     should_step
 }
 
-#[derive(Parser)]
-#[command(disable_help_flag = true)]
-struct Args {
-    /// Use this config file instead of `$VIZ_DESKTOP_CONFIG` or the default
-    /// location.
-    #[arg(long)]
-    config: Option<PathBuf>,
-}
-
-/// Strip viz-specific flags before Rune handles its own tooling arguments.
-fn args() -> (Option<PathBuf>, Vec<String>) {
-    let mut input = std::env::args();
-    let mut viz: Vec<_> = input.next().into_iter().collect();
-    let mut rune = Vec::new();
-    while let Some(arg) = input.next() {
-        if arg == "--config" {
-            viz.push(arg);
-            viz.extend(input.next());
-        } else if arg.starts_with("--config=") {
-            viz.push(arg);
-        } else {
-            rune.push(arg);
-        }
-    }
-    let args = Args::parse_from(viz);
-    (args.config, rune)
-}
-
-fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "viz_desktop=warn,viz_client=warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-    let (file, rune_args) = args();
+/// Opens the desktop app and runs it until its window closes.
+///
+/// `config` overrides the config file location. `args` are Rune's tooling
+/// flags, such as `--snap out.png --scene <name>` for a headless render.
+pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
     let tooling = rune::tooling::Args::parse_from(rune_args.clone());
     let headless = tooling.headless();
     let preview = headless && tooling.scene.is_some();
@@ -390,7 +357,7 @@ fn main() {
         let _ = theme::install(&DesktopConfig::default().theme, scene_theme.as_deref());
         (None, Err(String::new()))
     } else {
-        match Component::Desktop.load_client::<DesktopConfig>(file.as_deref()) {
+        match Component::Desktop.load_client::<DesktopConfig>(config) {
             Ok((client, config)) => {
                 let endpoint = Endpoint::from_connection(&client.server).map_err(|e| e.to_string());
                 (

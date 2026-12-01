@@ -13,7 +13,8 @@ pub struct Connection {
     pub socket: Option<PathBuf>,
     /// OpenSSH destination or host alias.
     pub ssh: Option<String>,
-    /// Remote server executable, defaulting to `viz-server`.
+    /// Remote `viz` executable, defaulting to `viz` on the remote `PATH`. The
+    /// connection runs `<command> server stdio`.
     pub command: Option<String>,
 }
 

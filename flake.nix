@@ -117,11 +117,11 @@
             };
           };
           headlessArgs = commonArgs // {
-            cargoExtraArgs = "--locked --package viz-server --package viz-cli";
+            cargoExtraArgs = "--locked --package viz --no-default-features";
           };
           desktopArgs = commonArgs // {
             buildInputs = linkedLibs ++ [ pkgs.dbus ];
-            cargoExtraArgs = "--locked --package viz-desktop";
+            cargoExtraArgs = "--locked --package viz";
           };
           workspaceArgs = desktopArgs // {
             cargoExtraArgs = "--locked --workspace";
@@ -130,27 +130,36 @@
           desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });
           workspaceArtifacts = craneLib.buildDepsOnly (workspaceArgs // { doCheck = false; });
 
-          pathWrapper = name: bins: {
-            nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
-            postFixup = ''
-              wrapProgram $out/bin/${name} --prefix PATH : ${lib.makeBinPath bins}
-            '';
-          };
-
-          crate =
-            args: cargoArtifacts: name: extra:
+          # The server runs harnesses and SSH peers, so both builds find ssh and
+          # git on PATH.
+          serverBins = [
+            pkgs.openssh
+            pkgs.git
+          ];
+          viz =
+            args: cargoArtifacts: pname: wrapArgs:
             craneLib.buildPackage (
               args
               // {
-                inherit cargoArtifacts;
-                pname = name;
-                meta.mainProgram = name;
-                cargoExtraArgs = "--locked --package ${name}";
+                inherit cargoArtifacts pname;
+                meta.mainProgram = "viz";
                 doCheck = false;
+                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+                postFixup = ''
+                  wrapProgram $out/bin/viz ${
+                    lib.escapeShellArgs (
+                      [
+                        "--prefix"
+                        "PATH"
+                        ":"
+                        (lib.makeBinPath serverBins)
+                      ]
+                      ++ wrapArgs
+                    )
+                  }
+                '';
               }
-              // extra
             );
-          headless = crate headlessArgs headlessArtifacts;
 
         in
         {
@@ -160,30 +169,18 @@
           };
 
           packages = {
-            server = headless "viz-server" (
-              pathWrapper "viz-server" [
-                pkgs.openssh
-                pkgs.git
-              ]
-            );
-            viz = headless "viz-cli" (pathWrapper "viz" [ pkgs.openssh ] // { meta.mainProgram = "viz"; });
-            desktop = crate desktopArgs desktopArtifacts "viz-desktop" {
-              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
-              postFixup = ''
-                wrapProgram $out/bin/viz-desktop \
-                  --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath desktopRuntimeLibs} \
-                  --suffix PATH : ${lib.makeBinPath desktopRuntimeBins}
-              '';
-            };
-            default = pkgs.symlinkJoin {
-              name = "viz";
-              meta.mainProgram = "viz";
-              paths = with self'.packages; [
-                viz
-                server
-                desktop
-              ];
-            };
+            viz = viz desktopArgs desktopArtifacts "viz" [
+              "--prefix"
+              "LD_LIBRARY_PATH"
+              ":"
+              (lib.makeLibraryPath desktopRuntimeLibs)
+              "--suffix"
+              "PATH"
+              ":"
+              (lib.makeBinPath desktopRuntimeBins)
+            ];
+            headless = viz headlessArgs headlessArtifacts "viz-headless" [ ];
+            default = self'.packages.viz;
           };
 
           checks = {

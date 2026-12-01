@@ -16,7 +16,7 @@ pub use secrecy::{ExposeSecret, SecretString};
 pub use crate::{
     connection::{Client, Connection},
     error::{Error, Result},
-    file::Component,
+    file::{CONFIG_ENV, Component, config_path},
     paths::{MAX_UNIX_SOCKET_PATH, Paths, default_socket, runtime_dir, validate_socket_path},
     secret::{MAX_SECRET_BYTES, ResolveSecretError, Secret},
 };

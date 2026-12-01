@@ -37,7 +37,7 @@ pub fn empty_state(s: &Desktop, t: &Theme) -> El {
     match &m.connection.status {
         Status::Error(message) | Status::Incompatible(message) => {
             let detail = if message.trim().is_empty() {
-                "Start viz-server to reconnect."
+                "Start `viz server` to reconnect."
             } else {
                 message.as_str()
             };

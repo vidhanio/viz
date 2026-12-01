@@ -1,4 +1,5 @@
-//! The interactive terminal client: one thread at a time, rendered inline.
+//! viz's terminal client: a coding agent on one thread at a time, rendered
+//! inline. The `viz` binary runs it as `viz tui`.
 //!
 //! [`app`] holds the state and decides what to do, [`view`] lays out the live
 //! region, and [`terminal`] writes frames. This module connects them to the
@@ -11,6 +12,7 @@ mod editor;
 mod markdown;
 mod osc;
 mod picker;
+pub mod placement;
 mod render;
 mod terminal;
 mod theme;
@@ -63,7 +65,7 @@ pub struct Start {
     pub cwd: PathBuf,
 }
 
-pub fn client_info() -> ClientInfo {
+fn client_info() -> ClientInfo {
     ClientInfo {
         kind: ClientKind::App,
         name: "tui".to_owned(),
@@ -81,7 +83,7 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
     let restored = driver.restore_watches(start.thread).await?;
     let same_host = driver.same_host();
     let mut settings = start.settings;
-    let (project, register) = crate::placement::resolve(
+    let (project, register) = placement::resolve(
         &restored.workspace.state.projects,
         &start.cwd,
         settings.project.as_deref(),
@@ -93,7 +95,7 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
         start
             .resume_latest
             .then(|| {
-                crate::placement::latest(
+                placement::latest(
                     &restored.workspace.state.threads,
                     settings.project.as_deref(),
                 )

@@ -4,9 +4,10 @@ viz is a single-user workspace for running ACP harnesses, reviewing work across 
 
 ## Architecture
 
+- **Binary.** `viz` is the only executable. It parses flags, loads logging, and calls `viz-server`, `viz-desktop`, and `viz-tui`, which are libraries; it also holds the one-shot client commands (`viz config`, `viz status`, `viz send`).
 - **Server** owns durable workspace state and business rules, including threads, runs, tasks, projects, saved drafts, attachments, lifecycle, and canonical history. It validates commands, commits changes, and publishes authoritative results and updates.
 - **Client library** owns server communication through one implementation for local and SSH connections, control and content channels, requests, reconnect, subscriptions, and recovery. It defines the pure read model for subscribers. A client keeps one disposable replica and rebuilds it from the server.
-- **CLI and desktop** translate user intent into client library calls and present the results. They own transient interaction state such as selection, focus, edits in progress, and display preferences. Server policy and connection mechanics belong in their respective layers.
+- **TUI and desktop** translate user intent into client library calls and present the results. They own transient interaction state such as selection, focus, edits in progress, and display preferences. Server policy and connection mechanics belong in their respective layers.
 - **Protocol** defines shared wire types. Update the server, client, consumers, and generated schema together when changing the contract.
 
 ## Development
