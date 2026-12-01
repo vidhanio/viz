@@ -40,23 +40,67 @@ pub fn full(s: &mut Desktop) {
         branch: Some(head),
         changes: GitChanges {
             stats: GitLineStats {
-                added: 7,
-                removed: 2,
+                added: 48,
+                removed: 14,
             },
             incomplete: false,
-            files: vec![GitChangesFile {
-                old_path: Some("src/export.rs".into()),
-                new_path: Some("src/export/report.rs".into()),
-                kind: GitFileKind::Renamed,
-                incomplete: false,
-                stats: Some(GitLineStats {
-                    added: 7,
-                    removed: 2,
-                }),
-            }],
+            staged: vec![
+                GitChangesFile {
+                    old_path: Some("src/export.rs".into()),
+                    new_path: Some("src/export/report.rs".into()),
+                    kind: GitFileKind::Renamed,
+                    incomplete: false,
+                    stats: Some(GitLineStats {
+                        added: 12,
+                        removed: 4,
+                    }),
+                },
+                GitChangesFile {
+                    old_path: None,
+                    new_path: Some("src/export/mod.rs".into()),
+                    kind: GitFileKind::Added,
+                    incomplete: false,
+                    stats: Some(GitLineStats {
+                        added: 18,
+                        removed: 0,
+                    }),
+                },
+            ],
+            unstaged: vec![
+                GitChangesFile {
+                    old_path: Some("src/export/report.rs".into()),
+                    new_path: Some("src/export/report.rs".into()),
+                    kind: GitFileKind::Modified,
+                    incomplete: false,
+                    stats: Some(GitLineStats {
+                        added: 6,
+                        removed: 2,
+                    }),
+                },
+                GitChangesFile {
+                    old_path: Some("src/legacy.rs".into()),
+                    new_path: None,
+                    kind: GitFileKind::Deleted,
+                    incomplete: false,
+                    stats: Some(GitLineStats {
+                        added: 0,
+                        removed: 8,
+                    }),
+                },
+                GitChangesFile {
+                    old_path: None,
+                    new_path: Some("docs/export-notes.md".into()),
+                    kind: GitFileKind::Untracked,
+                    incomplete: false,
+                    stats: Some(GitLineStats {
+                        added: 12,
+                        removed: 0,
+                    }),
+                },
+            ],
         },
     });
-    s.model.panels.details_open = true;
+    s.model.panels.inspector.open = true;
     s.sync_widgets_from_model();
 }
 

@@ -50,7 +50,22 @@ pub struct GitLineStats {
 pub struct GitChanges {
     pub stats: GitLineStats,
     pub incomplete: bool,
-    pub files: Vec<GitChangesFile>,
+    pub staged: Vec<GitChangesFile>,
+    pub unstaged: Vec<GitChangesFile>,
+}
+
+impl GitChanges {
+    /// Returns whether neither staged nor unstaged changes are present.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.staged.is_empty() && self.unstaged.is_empty()
+    }
+
+    /// Total number of change entries across staged and unstaged lists.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.staged.len() + self.unstaged.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -28,6 +28,7 @@ const fn command_glyph(command: PaletteCommand) -> &'static Icon {
         PaletteCommand::Scratch => &ui::MESSAGE_SQUARE_DASHED,
         PaletteCommand::NewThread => &ui::COMPOSE,
         PaletteCommand::Sidebar => &ui::SIDEBAR,
+        PaletteCommand::Inspector => &ui::PANEL_RIGHT,
         PaletteCommand::Settle => &ui::CIRCLE_CHECK,
         PaletteCommand::Read => &ui::MAIL,
         PaletteCommand::Delete => &ui::TRASH,

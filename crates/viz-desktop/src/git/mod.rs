@@ -2,7 +2,6 @@
 
 mod actions;
 mod branch_picker;
-pub mod details_card;
 pub mod toolbar;
 
 pub use actions::GIT_BRANCH_SEARCH;

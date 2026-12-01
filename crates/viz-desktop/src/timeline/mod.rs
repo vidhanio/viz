@@ -1,12 +1,11 @@
 //! Turn-grouped chat timeline: right-aligned user bubbles, canvas assistant
 //! prose with horizontal-rule Markdown tables and framed code blocks, live
 //! Working header and Completed Turn Fold, grouped `WorkLog` with tool
-//! inspectors, `ChangedFilesTree`, subagent cards, `ProposedPlanCard`, system
+//! inspectors, subagent cards, `ProposedPlanCard`, system
 //! dividers, and a floating jump-to-latest button.
 
 pub mod ansi;
 mod assistant_row;
-mod changed_files;
 mod diff_card;
 mod dividers;
 mod empty;
@@ -525,12 +524,9 @@ fn push_turn_rows(
     //    plans, media, compaction.
     push_turn_segments(s, transcript, projected, slot, turn_fold_open, rows);
 
-    // 4. Turn trailer: changed files tree, non-default status dividers, error
-    //    banners, and footer.
-    let has_trailer = !projected.changed_files.is_empty()
-        || !projected.statuses.is_empty()
-        || !projected.notices.is_empty()
-        || projected.end.is_some();
+    // 4. Turn trailer: non-default status dividers, error banners, and footer.
+    let has_trailer =
+        !projected.statuses.is_empty() || !projected.notices.is_empty() || projected.end.is_some();
     if has_trailer {
         rows.push(RowSpec {
             key: RowKey::TurnTrailer(turn.key.clone()),
@@ -1112,9 +1108,6 @@ fn render_turn_trailer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Th
     if footer.is_some() {
         trailer = trailer.hover_group();
     }
-    if let Some(files) = changed_files::changed_files_card(s, turn, t) {
-        trailer = trailer.child(files);
-    }
     for (key, reason, words) in &turn.statuses {
         let redundant_cancel = **reason == viz_client::protocol::StopReason::Cancelled
             && (turn.work.has_work() || turn.end.is_some());
@@ -1127,12 +1120,7 @@ fn render_turn_trailer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Th
             trailer = trailer.child(banner);
         }
     }
-    let trailer = trailer.children(footer);
-    if turn.changed_files.is_empty() {
-        trailer
-    } else {
-        motion::fold_row(trailer)
-    }
+    trailer.children(footer)
 }
 
 fn bare_working(t: &Theme) -> El {

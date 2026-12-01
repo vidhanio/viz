@@ -1,11 +1,9 @@
-//! Pure chronological turn grouping and changed-files aggregation for
-//! interleaved timeline rendering with nested work bursts.
-
-use std::collections::BTreeMap;
+//! Pure chronological turn grouping for interleaved timeline rendering with
+//! nested work bursts.
 
 use viz_client::{present::WorkSummaryCounts, protocol::CompactionStatus};
 
-use super::{ErrorKind, Model, RunSummaryRow, TimelineItem, ToolBadge, Transcript, relative_path};
+use super::{ErrorKind, Model, RunSummaryRow, TimelineItem, ToolBadge, Transcript};
 
 /// One contiguous burst of reasoning and tool calls inside a turn.
 #[derive(Debug, Clone)]
@@ -87,8 +85,6 @@ pub struct TurnView<'a> {
     pub notices: Vec<(&'a str, ErrorKind, &'a str)>,
     /// Settled turn boundary carrying answer text, stop reason, and usage.
     pub end: Option<&'a RunSummaryRow>,
-    /// Files modified by tool calls in this turn, aggregated with line stats.
-    pub changed_files: Vec<ChangedFile>,
     /// Whether this turn was interrupted/cancelled by the user.
     pub interrupted: bool,
     /// Earliest known timestamp in Unix ms for elapsed/duration labels.
@@ -119,28 +115,6 @@ impl TurnView<'_> {
         self.started_at
             .map(|start| now_ms.saturating_sub(start).max(0))
     }
-
-    /// Total additions and deletions across all changed files in this turn.
-    #[must_use]
-    pub fn total_diff_stats(&self) -> (u32, u32) {
-        self.changed_files.iter().fold((0, 0), |(add, del), file| {
-            (
-                add.saturating_add(file.added),
-                del.saturating_add(file.removed),
-            )
-        })
-    }
-}
-
-/// One aggregated file change in a turn's `ChangedFilesTree` card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedFile {
-    /// Path relative to the thread's working directory.
-    pub path: String,
-    /// Total lines added across edits to this file in the turn.
-    pub added: u32,
-    /// Total lines removed across edits to this file in the turn.
-    pub removed: u32,
 }
 
 /// An index into the displayed committed and live item stream.
@@ -152,8 +126,7 @@ pub struct TurnSpec {
 }
 
 /// Owned turn projection computed once when a turn is indexed so rendering
-/// multiple rows of the same turn never re-scans items or recomputes diff
-/// stats.
+/// multiple rows of the same turn never re-scans items.
 #[derive(Debug, Clone)]
 pub struct ProjectedTurn {
     /// Turn boundary in the displayed item stream.
@@ -173,8 +146,6 @@ pub struct ProjectedTurn {
     pub notices: Vec<usize>,
     /// Item index of the settled run boundary, if any.
     pub end: Option<usize>,
-    /// Aggregated file changes across tool calls in this turn.
-    pub changed_files: Vec<ChangedFile>,
     /// Whether this turn is currently running live.
     pub live: bool,
     /// Whether this turn was interrupted/cancelled by the user.
@@ -194,7 +165,7 @@ impl ProjectedTurn {
         let mut acc = TurnAccumulator::new(&spec.key);
         for (offset, (item, streaming)) in turn_items(transcript, spec.start, spec.end).enumerate()
         {
-            acc.push(model, spec.start + offset, item, streaming);
+            acc.push(spec.start + offset, item, streaming);
         }
         acc.finish_work_group();
 
@@ -202,15 +173,6 @@ impl ProjectedTurn {
             && !model.detached()
             && acc.end.is_none()
             && (model.busy() || acc.has_live_activity);
-        let changed_files = acc
-            .files
-            .into_iter()
-            .map(|(path, (added, removed))| ChangedFile {
-                path,
-                added,
-                removed,
-            })
-            .collect();
         let TurnAccumulator {
             continued,
             segments,
@@ -235,7 +197,6 @@ impl ProjectedTurn {
             statuses,
             notices,
             end,
-            changed_files,
             live,
             interrupted,
             started_at,
@@ -260,7 +221,7 @@ impl ProjectedTurn {
     }
 
     /// Borrows a [`TurnView`] directly from this pre-projected turn without
-    /// re-scanning items or recomputing diff stats.
+    /// re-scanning items.
     #[must_use]
     pub fn to_view<'a>(&'a self, transcript: &'a Transcript) -> TurnView<'a> {
         let item_at = |index: usize| item_by_index(transcript, index);
@@ -295,7 +256,6 @@ impl ProjectedTurn {
                 TimelineItem::TurnEnd(run_end) => Some(run_end),
                 _ => None,
             }),
-            changed_files: self.changed_files.clone(),
             interrupted: self.interrupted,
             started_at: self.started_at,
             ended_at: self.ended_at,
@@ -335,7 +295,6 @@ struct TurnAccumulator<'a> {
     statuses: Vec<usize>,
     notices: Vec<usize>,
     end: Option<usize>,
-    files: BTreeMap<String, (u32, u32)>,
     started_at: Option<i64>,
     ended_at: Option<i64>,
     interrupted: bool,
@@ -360,7 +319,6 @@ impl<'a> TurnAccumulator<'a> {
             statuses: Vec::new(),
             notices: Vec::new(),
             end: None,
-            files: BTreeMap::new(),
             started_at: None,
             ended_at: None,
             interrupted: false,
@@ -388,7 +346,7 @@ impl<'a> TurnAccumulator<'a> {
         }));
     }
 
-    fn push_tool(&mut self, model: &Model, index: usize, tool: &super::ToolRow, streaming: bool) {
+    fn push_tool(&mut self, index: usize, tool: &super::ToolRow, streaming: bool) {
         if tool.record.review.is_some() && tool.status != ToolBadge::Failed {
             return;
         }
@@ -400,12 +358,6 @@ impl<'a> TurnAccumulator<'a> {
         );
         let live_item = streaming || matches!(tool.status, ToolBadge::Pending | ToolBadge::Running);
         self.has_live_activity |= live_item;
-        for diff in tool.record.diffs() {
-            let rel = relative_path(model, &diff.path).to_owned();
-            let entry = self.files.entry(rel).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(diff.added);
-            entry.1 = entry.1.saturating_add(diff.removed);
-        }
         let group = self.open_work.get_or_insert_with(OpenWorkGroup::new);
         record_span_opt(
             &mut group.started_at,
@@ -427,7 +379,7 @@ impl<'a> TurnAccumulator<'a> {
         }
     }
 
-    fn push(&mut self, model: &Model, index: usize, item: &TimelineItem, streaming: bool) {
+    fn push(&mut self, index: usize, item: &TimelineItem, streaming: bool) {
         match item {
             TimelineItem::Continued { .. } => self.continued = true,
             TimelineItem::Text {
@@ -478,7 +430,7 @@ impl<'a> TurnAccumulator<'a> {
                     self.work.settled_steps += 1;
                 }
             }
-            TimelineItem::Tool(tool) => self.push_tool(model, index, tool, streaming),
+            TimelineItem::Tool(tool) => self.push_tool(index, tool, streaming),
             TimelineItem::Plan(plan) => {
                 self.finish_work_group();
                 record_span_opt(&mut self.started_at, &mut self.ended_at, plan.at, plan.at);

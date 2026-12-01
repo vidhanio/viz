@@ -1,5 +1,5 @@
 {
-  "protocol": 11,
+  "protocol": 12,
   "contentProtocol": 1,
   "methods": {
     "hello": {
@@ -6332,7 +6332,13 @@
               "incomplete": {
                 "type": "boolean"
               },
-              "files": {
+              "staged": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/GitChangesFile"
+                }
+              },
+              "unstaged": {
                 "type": "array",
                 "items": {
                   "$ref": "#/$defs/GitChangesFile"
@@ -6342,7 +6348,8 @@
             "required": [
               "stats",
               "incomplete",
-              "files"
+              "staged",
+              "unstaged"
             ]
           },
           "GitLineStats": {
@@ -17818,7 +17825,13 @@
           "incomplete": {
             "type": "boolean"
           },
-          "files": {
+          "staged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/GitChangesFile"
+            }
+          },
+          "unstaged": {
             "type": "array",
             "items": {
               "$ref": "#/$defs/GitChangesFile"
@@ -17828,7 +17841,8 @@
         "required": [
           "stats",
           "incomplete",
-          "files"
+          "staged",
+          "unstaged"
         ]
       },
       "GitLineStats": {

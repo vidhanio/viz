@@ -453,7 +453,7 @@ fn location(app: &App) -> Vec<Span<'static>> {
         .git
         .as_ref()
         .map(|git| &git.changes)
-        .filter(|changes| !changes.files.is_empty())
+        .filter(|changes| !changes.is_empty())
     {
         left.push(Span::styled(
             format!(" +{}", changes.stats.added),

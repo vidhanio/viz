@@ -7,9 +7,10 @@ use viz_client::protocol::ThreadId;
 use crate::{
     app::{Desktop, motion_switch},
     git,
+    model::chord::Chord,
     motion::{Switch, TITLE_ENTER_DELAY, TRAVEL_TITLE},
     sidebar,
-    theme::{HAIRLINE, ICON_SMALL, READING_INSET, S2, S8, Size, TOOLBAR_PAD, Theme},
+    theme::{HAIRLINE, ICON_SMALL, RADIUS_SM, READING_INSET, S2, S6, S8, Size, TOOLBAR_PAD, Theme},
     ui,
 };
 
@@ -68,23 +69,40 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
     if let Some(status) = &m.git.status
         && (status.changes.stats.added > 0 || status.changes.stats.removed > 0)
     {
-        toolbar = toolbar.trailing(git::stat(status.changes.stats, t));
+        toolbar = toolbar.trailing(
+            row()
+                .key("git-stat-trigger")
+                .role("button")
+                .label("Show changes in inspector")
+                .help("Show changes in inspector")
+                .h(Size::Small.height())
+                .px(S6)
+                .center_y()
+                .radius(RADIUS_SM)
+                .hover(t.hover_wash)
+                .press(t.pressed_wash)
+                .focusable(true)
+                .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+                .on_press_tx(|s: &mut Desktop, tx| s.inspector_open_pane(tx))
+                .child(git::stat(status.changes.stats, t)),
+        );
     }
     if m.selection.selected().is_some() {
         toolbar = toolbar.trailing(
-            rune_kit::IconButton::new(&ui::SQUARE_MENU)
-                .help("Thread Details")
-                .variant(rune_kit::IconButtonVariant::Ghost)
+            rune_kit::IconButton::new(&ui::PANEL_RIGHT)
+                .help("Toggle inspector")
+                .shortcut(Chord::Inspector.label())
+                .variant(rune_kit::IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .expanded(m.panels.details_open)
-                .on_press_tx(|s: &mut Desktop, tx| s.git_toggle_details(tx))
+                .expanded(m.panels.inspector.open)
+                .on_press_tx(|s: &mut Desktop, tx| s.inspector_toggle_pane(tx))
                 .build(&t.k)
-                .a11y_value(if m.panels.details_open {
+                .a11y_value(if m.panels.inspector.open {
                     "Open"
                 } else {
                     "Closed"
                 })
-                .key(git::details_card::ANCHOR),
+                .key(crate::inspector::ANCHOR),
         );
     }
     toolbar

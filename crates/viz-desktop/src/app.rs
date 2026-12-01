@@ -14,8 +14,8 @@ use viz_client::{LiveConnection, SessionHandle, protocol::ThreadId};
 use crate::{
     composer::markdown::DraftOutline,
     model::{
-        DraftCursor, DraftPill, Model, PaneSwitch, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
-        SIDEBAR_MIN_WIDTH,
+        DraftCursor, DraftPill, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH,
+        Model, PaneSwitch, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
     },
     motion::Switch,
     prefs::PrefsSaver,
@@ -122,6 +122,8 @@ pub struct ShellWidgets {
     pub image_zoom: ImageZoom,
     /// Resizable, collapsible sidebar pane state.
     pub sidebar_pane: PaneState,
+    /// Resizable, collapsible right-hand inspector pane state.
+    pub inspector_pane: PaneState,
     /// Coalesced toast stack with hover and hidden-window timer pause.
     pub toasts: ToastStack<ToastContent>,
     /// Toasts whose close button was pressed, dismissed on the next poll
@@ -178,6 +180,9 @@ impl Default for ShellWidgets {
             image_zoom: ImageZoom::new(),
             sidebar_pane: PaneState::new(SIDEBAR_DEFAULT_WIDTH)
                 .range(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            inspector_pane: PaneState::new(INSPECTOR_DEFAULT_WIDTH)
+                .range(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH)
+                .collapsed(),
             toasts: ToastStack::default(),
             closed_toasts: Vec::new(),
             popup_menu: None,
@@ -354,7 +359,7 @@ impl Desktop {
                 crate::platform::clear_thread_notification(id);
             }
         }
-        if !self.model.panels.details_open {
+        if !self.model.panels.inspector.open {
             self.widgets.subagent_hover = None;
         }
         self.sync_open_thread_media();
@@ -389,6 +394,12 @@ impl Desktop {
         self.widgets
             .sidebar_pane
             .set_open(self.model.panels.sidebar.open);
+        self.widgets
+            .inspector_pane
+            .set_width(self.model.panels.inspector.width);
+        self.widgets
+            .inspector_pane
+            .set_open(self.model.panels.inspector.open);
         self.finish_mutation(None, false);
     }
 
@@ -407,6 +418,79 @@ impl Desktop {
                 .clamp(self.model.panels.sidebar.min, self.model.panels.sidebar.max);
             self.save_prefs(self.model.to_prefs());
             self.finish_mutation(Some(tx), false);
+        }
+    }
+
+    /// Updates persisted inspector open/width state after the pane resizes or
+    /// toggles.
+    pub fn inspector_pane_changed(&mut self, open: bool, width: f32, tx: &mut Tx) {
+        let changed = self.model.panels.inspector.open != open
+            || (self.model.panels.inspector.width - width).abs() >= 0.5;
+        if changed {
+            self.model.panels.inspector.open = open;
+            if !open {
+                self.widgets.subagent_hover = None;
+            }
+            self.model.panels.inspector.width = width.round().clamp(
+                self.model.panels.inspector.min,
+                self.model.panels.inspector.max,
+            );
+            self.save_prefs(self.model.to_prefs());
+            self.finish_mutation(Some(tx), true);
+        }
+    }
+
+    /// Toggles the right-hand inspector pane open or closed.
+    pub fn inspector_toggle_pane(&mut self, tx: &mut Tx) {
+        if self.model.selection.selected().is_none() {
+            return;
+        }
+        let open = !self.model.panels.inspector.open;
+        self.model.panels.inspector.open = open;
+        self.model.git.popup = None;
+        self.widgets.inspector_pane.set_open(open);
+        if !open {
+            self.widgets.subagent_hover = None;
+        }
+        self.save_prefs(self.model.to_prefs());
+        self.finish_mutation(Some(tx), true);
+    }
+
+    /// Opens the right-hand inspector pane if it is currently closed.
+    pub fn inspector_open_pane(&mut self, tx: &mut Tx) {
+        if self.model.selection.selected().is_none() {
+            return;
+        }
+        if !self.model.panels.inspector.open {
+            self.model.panels.inspector.open = true;
+            self.model.git.popup = None;
+            self.widgets.inspector_pane.set_open(true);
+            self.save_prefs(self.model.to_prefs());
+            self.finish_mutation(Some(tx), true);
+        }
+    }
+
+    /// Opens a local workspace directory in the OS file manager on the
+    /// blocking pool.
+    pub fn inspector_open_local_dir(&mut self, path: String, tx: &mut Tx) {
+        if !self.model.connection.live.local_host {
+            return;
+        }
+        let started = self.spawn_blocking(
+            move || crate::platform::open_local_dir(std::path::Path::new(&path)),
+            |desktop, tx, res| {
+                if let Err(error) = res {
+                    desktop.show_toast(
+                        tx,
+                        "Couldn’t open folder",
+                        Some(error),
+                        crate::ui::Tone::Warning,
+                    );
+                }
+            },
+        );
+        if !started {
+            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
         }
     }
 
@@ -498,6 +582,12 @@ impl Desktop {
         self.widgets
             .sidebar_pane
             .set_open(self.model.panels.sidebar.open);
+        self.widgets
+            .inspector_pane
+            .set_width(self.model.panels.inspector.width);
+        self.widgets
+            .inspector_pane
+            .set_open(self.model.panels.inspector.open);
         crate::timeline::sync_rows(self);
         self.sync_sidebar_outline();
     }

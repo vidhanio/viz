@@ -61,12 +61,6 @@ impl Desktop {
         }
     }
 
-    pub fn git_toggle_details(&mut self, tx: &mut Tx) {
-        self.model.panels.details_open = !self.model.panels.details_open;
-        self.model.git.popup = None;
-        self.finish_mutation(Some(tx), true);
-    }
-
     pub fn git_set_popup(&mut self, popup: Option<Popup>, tx: Option<&mut Tx>) {
         if popup.is_some() {
             self.model.composer.open_picker = None;

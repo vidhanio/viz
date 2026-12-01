@@ -79,9 +79,10 @@ pub use self::{
         project_filter_options, sidebar_positions,
     },
     state::{
-        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, NewThread, PaneSwitch,
-        PanelsState, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState,
-        SessionId, SidebarEdit, SidebarState, Status, WINDOW_SIZE,
+        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, INSPECTOR_DEFAULT_WIDTH,
+        INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, NewThread, PaneSwitch, PanelsState,
+        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState, SessionId,
+        SidebarEdit, SidebarState, Status, WINDOW_SIZE,
     },
     subagents::{
         AgentStanding, SubagentCall, child_link, delegated_task, local_child, spawned_subagent,
@@ -97,7 +98,7 @@ pub use self::{
     },
     turn_format::{format_clock_hm, format_cost, format_turn_duration},
     turns::{
-        ChangedFile, MessageTarget, ProjectedTurn, TurnSegment, TurnView, WorkGroup, item_by_index,
+        MessageTarget, ProjectedTurn, TurnSegment, TurnView, WorkGroup, item_by_index,
         item_row_key, message_row, turn_items, turn_specs_from,
     },
 };
@@ -598,6 +599,14 @@ impl Model {
         if let Some(open) = prefs.sidebar_open {
             self.panels.sidebar.open = open;
         }
+        if let Some(width) = prefs.inspector_width {
+            self.panels.inspector.width = width
+                .round()
+                .clamp(self.panels.inspector.min, self.panels.inspector.max);
+        }
+        if let Some(open) = prefs.inspector_open {
+            self.panels.inspector.open = open;
+        }
         self.composer
             .favorite_models
             .clone_from(&prefs.favorite_models);
@@ -610,6 +619,8 @@ impl Model {
             version: prefs::PREFS_VERSION,
             sidebar_width: Some(self.panels.sidebar.width),
             sidebar_open: Some(self.panels.sidebar.open),
+            inspector_width: Some(self.panels.inspector.width),
+            inspector_open: Some(self.panels.inspector.open),
             collapsed_shelves: self.sidebar.collapsed_shelves.clone(),
             favorite_models: self.composer.favorite_models.clone(),
             window: None,

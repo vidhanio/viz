@@ -22,6 +22,12 @@ pub const SIDEBAR_DEFAULT_WIDTH: f32 = 264.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 /// Maximum resizable sidebar width in points.
 pub const SIDEBAR_MAX_WIDTH: f32 = 440.0;
+/// Default right-hand inspector pane width in points.
+pub const INSPECTOR_DEFAULT_WIDTH: f32 = 300.0;
+/// Minimum resizable inspector width in points.
+pub const INSPECTOR_MIN_WIDTH: f32 = 240.0;
+/// Maximum resizable inspector width in points.
+pub const INSPECTOR_MAX_WIDTH: f32 = 480.0;
 pub use viz_client::core::{SessionId, Status, ThreadWatch, WatchPhase};
 
 /// Direction the main pane and toolbar title move when switching threads.
@@ -331,14 +337,13 @@ pub struct PaneLayout {
     pub max: f32,
 }
 
-/// Visibility and sizing of the sidebar and details panes, plus the
-/// Layout geometry for the shell's collapsible panels.
+/// Layout geometry for the shell's collapsible side panes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PanelsState {
     /// Leading workspace sidebar slot.
     pub sidebar: PaneLayout,
-    /// Whether the header thread-details popover is currently open.
-    pub details_open: bool,
+    /// Trailing thread inspector and Git changes pane.
+    pub inspector: PaneLayout,
 }
 
 impl Default for PanelsState {
@@ -350,7 +355,12 @@ impl Default for PanelsState {
                 min: SIDEBAR_MIN_WIDTH,
                 max: SIDEBAR_MAX_WIDTH,
             },
-            details_open: false,
+            inspector: PaneLayout {
+                open: false,
+                width: INSPECTOR_DEFAULT_WIDTH,
+                min: INSPECTOR_MIN_WIDTH,
+                max: INSPECTOR_MAX_WIDTH,
+            },
         }
     }
 }

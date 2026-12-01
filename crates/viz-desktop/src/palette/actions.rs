@@ -238,6 +238,7 @@ impl Desktop {
             PaletteCommand::NewThread => self.sidebar_new_thread(tx),
             PaletteCommand::Scratch => self.sidebar_new_thread_in(None, None, tx),
             PaletteCommand::Sidebar => self.sidebar_toggle_pane(tx),
+            PaletteCommand::Inspector => self.inspector_toggle_pane(tx),
             PaletteCommand::Settle => {
                 if let Some((id, shelf, _)) = thread {
                     let (action, undo_title) = if shelf == Shelf::Settled {

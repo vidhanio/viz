@@ -29,17 +29,20 @@ pub struct ShellSlots {
     pub toolbar: Toolbar,
     /// Primary thread or home content (timeline + composer).
     pub main: El,
+    /// Optional trailing thread inspector & Git changes pane.
+    pub inspector: Option<El>,
     /// Popovers, menus, dialogs, palette, and sheets rendered above the shell.
     pub overlays: Vec<El>,
 }
 
 /// Composes `slots` into the root window element with pane motion, titlebar
-/// insets, drag guards, resize accent hairline, and floating toasts.
+/// insets, drag guards, resize accent hairlines, and floating toasts.
 pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool, t: &Theme) -> El {
     let ShellSlots {
         sidebar,
         toolbar,
         main,
+        inspector,
         mut overlays,
     } = slots;
     let main = motion::stable_content(
@@ -70,7 +73,7 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
                 .a11y_hidden(),
         );
     }
-    let split = SplitView::new(main)
+    let mut split = SplitView::new(main)
         .sidebar(
             &s.widgets.sidebar_pane,
             |s: &mut Desktop| &mut s.widgets.sidebar_pane,
@@ -96,8 +99,24 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
                 .reduced_motion_fade(0.12),
         )
         .pane_motion(motion::pane_motion())
-        .reduced_motion(reduced)
-        .build(&t.shell);
+        .reduced_motion(reduced);
+    if let Some(mut inspector) = inspector {
+        if s.widgets.inspector_pane.is_resizing() {
+            inspector = inspector.child(
+                el().key("inspector-resize-accent")
+                    .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                    .w(HAIRLINE)
+                    .fill(t.accent)
+                    .a11y_hidden(),
+            );
+        }
+        split = split.inspector(
+            &s.widgets.inspector_pane,
+            |s: &mut Desktop| &mut s.widgets.inspector_pane,
+            inspector,
+        );
+    }
+    let split = split.build(&t.shell);
     overlays.extend(toasts(s, t));
     popup_menu(s, t, &mut overlays);
     rune_kit::root(split, overlays).hover_motion_within(motion::INSTANT, motion::HOVER_OUT)

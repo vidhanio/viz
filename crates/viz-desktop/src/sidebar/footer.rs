@@ -283,6 +283,7 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     let shortcuts = [
         ("Command palette", Chord::Palette),
         ("Toggle sidebar", Chord::Sidebar),
+        ("Toggle inspector", Chord::Inspector),
         ("New thread", Chord::NewThread),
         ("Jump to thread", Chord::JumpToThread),
         ("Rename thread", Chord::Rename),

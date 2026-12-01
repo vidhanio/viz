@@ -171,6 +171,16 @@ pub fn open_local_file(path: &Path) -> Result<(), String> {
     open_with_system(&resolved)
 }
 
+/// Checks that `path` points to a directory before opening it in the system
+/// file manager.
+pub fn open_local_dir(path: &Path) -> Result<(), String> {
+    let resolved = path.canonicalize().map_err(|error| error.to_string())?;
+    if !resolved.is_dir() {
+        return Err("Path is not a directory.".into());
+    }
+    open_with_system(&resolved)
+}
+
 #[cfg(unix)]
 fn open_with_system(path: &Path) -> Result<(), String> {
     let program = if cfg!(target_os = "macos") {

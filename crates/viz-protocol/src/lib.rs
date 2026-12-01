@@ -106,7 +106,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The range implemented by this build.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {

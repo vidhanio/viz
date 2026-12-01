@@ -26,6 +26,7 @@ mod config;
 mod git;
 mod header;
 mod home;
+mod inspector;
 mod model;
 mod model_picker;
 mod motion;
@@ -47,7 +48,7 @@ use std::{
     time::Duration,
 };
 
-use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col, el, row};
+use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
 use viz_client::{
     Endpoint, SessionHandle,
     protocol::{ClientInfo, ClientKind},
@@ -74,58 +75,26 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     s.widgets.last_dark.set(t.k.dark);
     cx.help_look(t.help_look());
     let mut overlays = Vec::new();
-    let main = if home::is_active(&s.model) {
-        col()
+    let (main, inspector) = if home::is_active(&s.model) {
+        (
+            col()
+                .key("main")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .child(home::view(s, window, t, &mut overlays)),
+            None,
+        )
+    } else {
+        let conversation = col()
             .key("main")
             .w_full()
             .h_full()
             .min_h(0.0)
-            .child(home::view(s, window, t, &mut overlays))
-    } else {
-        let details = git::details_card::pane(s, t, &mut overlays);
-        let sidebar_width = if s.widgets.sidebar_pane.is_open() {
-            s.widgets.sidebar_pane.width()
-        } else {
-            0.0
-        };
-        let content_width = window_width - sidebar_width;
-        match details {
-            Some(details) if content_width < 720.0 => col()
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .child(
-                    ui::list_row("back-to-conversation", "Back to conversation")
-                        .leading_icon(&ui::ARROW_LEFT)
-                        .on_press_tx(|s: &mut Desktop, tx| {
-                            s.git_toggle_details(tx);
-                        })
-                        .build(t),
-                )
-                .child(ui::rule(t))
-                .child(details.w_full().grow(1.0).shrink())
-                .children(composer::composer(s, window, t, &mut overlays)),
-            details => {
-                let conversation = col()
-                    .key("main")
-                    .w_full()
-                    .h_full()
-                    .min_h(0.0)
-                    .child(timeline::timeline(s, t, &mut overlays))
-                    .children(composer::composer(s, window, t, &mut overlays));
-                if let Some(details) = details {
-                    row()
-                        .w_full()
-                        .h_full()
-                        .min_h(0.0)
-                        .child(conversation.min_w(0.0).grow(1.0).shrink())
-                        .child(el().w(1.0).h_full().fill(t.hairline).a11y_hidden())
-                        .child(details.w(280.0))
-                } else {
-                    conversation
-                }
-            }
-        }
+            .child(timeline::timeline(s, t, &mut overlays))
+            .children(composer::composer(s, window, t, &mut overlays));
+        let inspector = inspector::pane(s, t, &mut overlays);
+        (conversation, inspector)
     };
     let sidebar = sidebar::sidebar(s, cx.titlebar_inset(), window_width, t, &mut overlays);
     let toolbar = header::toolbar(s, t, &mut overlays);
@@ -137,6 +106,7 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         sidebar,
         toolbar,
         main,
+        inspector,
         overlays,
     };
     shell::build(s, slots, cx.titlebar_inset(), reduced, t)
@@ -170,6 +140,11 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('n') && ev.mods.alt && !ev.mods.shift && s.model.connected() {
         s.start_without_project(tx);
+        return true;
+    }
+    if ev.is_command('b') && ev.mods.alt && !ev.mods.shift && s.model.selection.selected().is_some()
+    {
+        s.inspector_toggle_pane(tx);
         return true;
     }
     if ev.mods.shift || ev.mods.alt {
@@ -226,7 +201,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
-    let pane_changed = sync_sidebar_pane(s, tx);
+    let pane_changed = sync_sidebar_pane(s, tx) | sync_inspector_pane(s, tx);
     let zoom = s.widgets.image_zoom.poll(clock, tx);
     let draft_marks_changed = s.refresh_draft_marks()
         || (!s
@@ -292,6 +267,20 @@ fn sync_sidebar_pane(s: &mut Desktop, tx: &mut Tx) -> bool {
         s.model.panels.sidebar.open != open || (s.model.panels.sidebar.width - width).abs() >= 0.5;
     if changed {
         s.sidebar_pane_changed(open, width, tx);
+    }
+    changed
+}
+
+fn sync_inspector_pane(s: &mut Desktop, tx: &mut Tx) -> bool {
+    if s.widgets.inspector_pane.is_resizing() {
+        return false;
+    }
+    let open = s.widgets.inspector_pane.is_open();
+    let width = s.widgets.inspector_pane.width();
+    let changed = s.model.panels.inspector.open != open
+        || (s.model.panels.inspector.width - width).abs() >= 0.5;
+    if changed {
+        s.inspector_pane_changed(open, width, tx);
     }
     changed
 }

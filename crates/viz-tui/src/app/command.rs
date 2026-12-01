@@ -132,41 +132,48 @@ impl App {
             return;
         };
         let changes = &git.changes;
-        if changes.files.is_empty() {
+        if changes.is_empty() {
             self.flash("No changes");
             return;
         }
+        let total = changes.len();
         let mut lines = vec![
             Line::default(),
             Line::from(vec![
                 Span::styled(
-                    format!(
-                        "{} changed file{}",
-                        changes.files.len(),
-                        if changes.files.len() == 1 { "" } else { "s" }
-                    ),
+                    format!("{total} changed file{}", if total == 1 { "" } else { "s" }),
                     theme::bold(),
                 ),
                 Span::styled(format!("  +{}", changes.stats.added), theme::added()),
                 Span::styled(format!(" -{}", changes.stats.removed), theme::removed()),
             ]),
         ];
-        for file in &changes.files {
-            let path = match (&file.old_path, &file.new_path) {
-                (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
-                (_, Some(path)) | (Some(path), None) => path.clone(),
-                (None, None) => continue,
-            };
-            let (mark, style) = file_mark(file.kind);
-            let mut spans = vec![Span::styled(format!("  {mark} "), style), Span::raw(path)];
-            if let Some(stats) = file.stats {
-                spans.push(Span::styled(format!("  +{}", stats.added), theme::added()));
-                spans.push(Span::styled(
-                    format!(" -{}", stats.removed),
-                    theme::removed(),
-                ));
+        let groups = [("Staged", &changes.staged), ("Unstaged", &changes.unstaged)];
+        for (heading, files) in groups {
+            if files.is_empty() {
+                continue;
             }
-            lines.push(Line::from(spans));
+            lines.push(Line::styled(
+                format!("  {heading} ({})", files.len()),
+                theme::dim(),
+            ));
+            for file in files {
+                let path = match (&file.old_path, &file.new_path) {
+                    (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
+                    (_, Some(path)) | (Some(path), None) => path.clone(),
+                    (None, None) => continue,
+                };
+                let (mark, style) = file_mark(file.kind);
+                let mut spans = vec![Span::styled(format!("    {mark} "), style), Span::raw(path)];
+                if let Some(stats) = file.stats {
+                    spans.push(Span::styled(format!("  +{}", stats.added), theme::added()));
+                    spans.push(Span::styled(
+                        format!(" -{}", stats.removed),
+                        theme::removed(),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
         }
         if changes.incomplete {
             lines.push(Line::styled(

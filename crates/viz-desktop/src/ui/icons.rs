@@ -83,8 +83,8 @@ lucide! {
     STOP = Square;
     /// Toggle left sidebar.
     SIDEBAR = PanelLeft;
-    /// Open thread details popover.
-    SQUARE_MENU = SquareMenu;
+    /// Toggle right-hand inspector pane.
+    PANEL_RIGHT = PanelRight;
     /// Archive / settle thread.
     ARCHIVE = Archive;
     /// Delete item.

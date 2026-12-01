@@ -11,6 +11,8 @@ pub enum Chord {
     Palette,
     /// Toggle the sidebar.
     Sidebar,
+    /// Toggle the right-hand inspector pane.
+    Inspector,
     /// Start a new thread.
     NewThread,
     /// Start a new thread without a project.
@@ -34,6 +36,7 @@ impl Chord {
         match self {
             Self::Palette => "mod+k",
             Self::Sidebar => "mod+b",
+            Self::Inspector => "mod+alt+b",
             Self::NewThread => "mod+n",
             Self::NewThreadWithoutProject => "mod+alt+n",
             Self::Stop => "mod+.",

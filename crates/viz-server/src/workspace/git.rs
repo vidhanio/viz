@@ -188,30 +188,31 @@ fn wire_changes(diff: viz_git::Changes) -> GitChanges {
     GitChanges {
         stats: line_stats(diff.stats),
         incomplete: diff.incomplete,
-        files: diff
-            .files
-            .into_iter()
-            .map(|file| GitChangesFile {
-                old_path: file
-                    .old_path
-                    .map(|path| path.to_string_lossy().into_owned()),
-                new_path: file
-                    .new_path
-                    .map(|path| path.to_string_lossy().into_owned()),
-                kind: match file.kind {
-                    viz_git::FileKind::Added => GitFileKind::Added,
-                    viz_git::FileKind::Deleted => GitFileKind::Deleted,
-                    viz_git::FileKind::Modified => GitFileKind::Modified,
-                    viz_git::FileKind::Renamed => GitFileKind::Renamed,
-                    viz_git::FileKind::Copied => GitFileKind::Copied,
-                    viz_git::FileKind::TypeChanged => GitFileKind::TypeChanged,
-                    viz_git::FileKind::Conflicted => GitFileKind::Conflicted,
-                    viz_git::FileKind::Untracked => GitFileKind::Untracked,
-                    viz_git::FileKind::Other => GitFileKind::Other,
-                },
-                incomplete: file.incomplete,
-                stats: file.stats.map(line_stats),
-            })
-            .collect(),
+        staged: diff.staged.into_iter().map(wire_file).collect(),
+        unstaged: diff.unstaged.into_iter().map(wire_file).collect(),
+    }
+}
+
+fn wire_file(file: viz_git::ChangedFile) -> GitChangesFile {
+    GitChangesFile {
+        old_path: file
+            .old_path
+            .map(|path| path.to_string_lossy().into_owned()),
+        new_path: file
+            .new_path
+            .map(|path| path.to_string_lossy().into_owned()),
+        kind: match file.kind {
+            viz_git::FileKind::Added => GitFileKind::Added,
+            viz_git::FileKind::Deleted => GitFileKind::Deleted,
+            viz_git::FileKind::Modified => GitFileKind::Modified,
+            viz_git::FileKind::Renamed => GitFileKind::Renamed,
+            viz_git::FileKind::Copied => GitFileKind::Copied,
+            viz_git::FileKind::TypeChanged => GitFileKind::TypeChanged,
+            viz_git::FileKind::Conflicted => GitFileKind::Conflicted,
+            viz_git::FileKind::Untracked => GitFileKind::Untracked,
+            viz_git::FileKind::Other => GitFileKind::Other,
+        },
+        incomplete: file.incomplete,
+        stats: file.stats.map(line_stats),
     }
 }

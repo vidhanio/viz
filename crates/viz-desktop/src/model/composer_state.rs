@@ -285,6 +285,8 @@ pub enum PaletteCommand {
     Scratch,
     /// Show or hide the sidebar.
     Sidebar,
+    /// Show or hide the right-hand inspector pane.
+    Inspector,
     /// Settle the selected thread, or reopen it once settled.
     Settle,
     /// Mark the selected thread read, or unread once read.

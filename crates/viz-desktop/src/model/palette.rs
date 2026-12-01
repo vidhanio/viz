@@ -10,7 +10,7 @@ const RECENT_LIMIT: usize = 12;
 const CHAT_LIMIT: usize = 24;
 
 /// All local commands in palette display order.
-pub const PALETTE_COMMANDS: [PaletteCommand; 14] = [
+pub const PALETTE_COMMANDS: [PaletteCommand; 15] = [
     PaletteCommand::NewThread,
     PaletteCommand::AddProject,
     PaletteCommand::Projects,
@@ -20,6 +20,7 @@ pub const PALETTE_COMMANDS: [PaletteCommand; 14] = [
     PaletteCommand::Environments,
     PaletteCommand::Scratch,
     PaletteCommand::Sidebar,
+    PaletteCommand::Inspector,
     PaletteCommand::Settle,
     PaletteCommand::Read,
     PaletteCommand::Archive,
@@ -42,6 +43,7 @@ impl PaletteCommand {
             Self::Environments => "Switch environment",
             Self::Scratch => "New thread without a project",
             Self::Sidebar => "Toggle sidebar",
+            Self::Inspector => "Toggle inspector",
             Self::Settle if thread.is_some_and(|thread| thread.shelf == Shelf::Settled) => {
                 "Reopen thread"
             }
@@ -66,6 +68,7 @@ impl PaletteCommand {
         match self {
             Self::NewThread => Some(Chord::NewThread),
             Self::Sidebar => Some(Chord::Sidebar),
+            Self::Inspector => Some(Chord::Inspector),
             Self::Stop => Some(Chord::Stop),
             Self::Scratch => Some(Chord::NewThreadWithoutProject),
             _ => None,
@@ -78,6 +81,9 @@ impl PaletteCommand {
         if self == Self::Sidebar {
             return true;
         }
+        if self == Self::Inspector {
+            return model.selection.selected().is_some();
+        }
         if !model.connected() {
             return false;
         }
@@ -85,7 +91,7 @@ impl PaletteCommand {
         let open = thread.filter(|_| model.selection.new_thread().is_none());
         match self {
             Self::NewThread => model.selection.new_thread().is_none(),
-            Self::AddProject | Self::Sidebar | Self::Scratch => true,
+            Self::AddProject | Self::Sidebar | Self::Inspector | Self::Scratch => true,
             Self::Settings => model.project().is_some(),
             Self::Projects => model.cache().has_projects(),
             Self::Import => !model.harnesses().is_empty(),

@@ -40,6 +40,10 @@ pub struct Prefs {
     pub sidebar_width: Option<f32>,
     /// Whether the sidebar is open.
     pub sidebar_open: Option<bool>,
+    /// Saved right-hand inspector width in points.
+    pub inspector_width: Option<f32>,
+    /// Whether the right-hand inspector is open.
+    pub inspector_open: Option<bool>,
     /// Shelf names collapsed in the sidebar triage view.
     pub collapsed_shelves: BTreeSet<String>,
     /// User-starred model identifiers (`harness/model` or model id).
@@ -54,6 +58,8 @@ impl Default for Prefs {
             version: PREFS_VERSION,
             sidebar_width: None,
             sidebar_open: None,
+            inspector_width: None,
+            inspector_open: None,
             collapsed_shelves: default_collapsed_shelves(),
             favorite_models: Vec::new(),
             window: None,
@@ -77,6 +83,8 @@ impl Prefs {
             .unwrap_or(PREFS_VERSION);
         let sidebar_width = positive_f32(&root, "sidebarWidth");
         let sidebar_open = root.get("sidebarOpen").and_then(Value::as_bool);
+        let inspector_width = positive_f32(&root, "inspectorWidth");
+        let inspector_open = root.get("inspectorOpen").and_then(Value::as_bool);
         let collapsed_shelves = root
             .get("collapsedShelves")
             .and_then(Value::as_array)
@@ -93,6 +101,8 @@ impl Prefs {
             version,
             sidebar_width,
             sidebar_open,
+            inspector_width,
+            inspector_open,
             collapsed_shelves,
             favorite_models,
             window,
@@ -110,6 +120,12 @@ impl Prefs {
         }
         if let Some(open) = self.sidebar_open {
             root.insert("sidebarOpen".into(), json!(open));
+        }
+        if let Some(width) = self.inspector_width.filter(|w| w.is_finite() && *w > 0.0) {
+            root.insert("inspectorWidth".into(), json!(width));
+        }
+        if let Some(open) = self.inspector_open {
+            root.insert("inspectorOpen".into(), json!(open));
         }
         let collapsed_shelves: Vec<&str> =
             self.collapsed_shelves.iter().map(String::as_str).collect();
