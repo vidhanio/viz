@@ -1,91 +1,26 @@
-//! `viz`: inspect configuration and talk to the server from a terminal.
+//! One-shot commands: configuration, status, and print mode.
 
 use std::{
     io::{self, Write as _},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use anyhow::{Context as _, bail};
-use clap::{Parser, Subcommand};
 use viz_client::{
     Driver, Endpoint,
     protocol::{
-        ClientInfo, ClientKind, ReadThreadState, RequestBody, RunState, SendInput, ThreadId,
-        WaitThread,
+        ClientInfo, ClientKind, CreateProject, LaunchThread, ListProjects, ListThreads, Placement,
+        Prompt, ReadThreadState, RequestBody, RunId, RunState, SendInput, ThreadId, WaitThread,
     },
 };
 use viz_config::Component;
 
+use crate::placement;
+
 /// The CLI's client name.
 const NAME: &str = "cli";
 
-#[derive(Debug, Parser)]
-#[command(version, about)]
-struct Cli {
-    /// Use this config file instead of `$VIZ_CLI_CONFIG` or the default
-    /// location.
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Print config file locations and the effective server connection.
-    Config,
-    /// Connect to the server and print its `hello`.
-    Status,
-    /// Send a message to a thread and print its reply.
-    Send {
-        /// Target thread id (`thr_…`).
-        #[arg(long)]
-        thread: ThreadId,
-        /// The message.
-        text: Vec<String>,
-    },
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
-    match run().await {
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-async fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "viz_client=warn".into()),
-        )
-        .with_writer(io::stderr)
-        .init();
-    let command = cli.command;
-    if let Command::Send { text, .. } = &command
-        && text.iter().all(|part| part.trim().is_empty())
-    {
-        bail!("nothing to send");
-    }
-    let client = Component::Cli.client(cli.config.as_deref())?;
-    let endpoint = Endpoint::from_connection(&client.server)?;
-    match command {
-        Command::Config => print_config(cli.config.as_deref(), &endpoint),
-        Command::Status => status(&endpoint).await,
-        Command::Send { thread, text } => send(&endpoint, thread, text.join(" ")).await,
-    }
-}
-
-fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Result<()> {
+pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Result<()> {
     print_path("server", &Component::Server.path(None)?)?;
     print_path("desktop", &Component::Desktop.path(None)?)?;
     print_path("cli", &Component::Cli.path(explicit)?)?;
@@ -120,7 +55,7 @@ fn print_path(component: &str, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
+pub async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
     let driver = Driver::connect(endpoint, info(), None).await?;
     let hello = driver.hello();
     writeln!(
@@ -133,17 +68,83 @@ async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn send(endpoint: &Endpoint, thread: ThreadId, text: String) -> anyhow::Result<()> {
+/// Sends `text` to a thread, launching one for this directory when none is
+/// given, and prints the answer.
+pub async fn print(endpoint: &Endpoint, target: Target, text: String) -> anyhow::Result<()> {
     let client = Driver::connect(endpoint, info(), None).await?;
-    let run = client
-        .request(&SendInput {
-            thread,
-            prompt: viz_client::protocol::Prompt::new(text),
-            request_id: None,
-            mode: None,
-        })
-        .await?
-        .run;
+    let same_host = client.same_host();
+    let projects = client.request(&ListProjects {}).await?.projects;
+    let (project, register) = placement::resolve(
+        &projects,
+        &target.cwd,
+        target.settings.project.as_deref(),
+        same_host,
+    );
+    let thread = match target.thread {
+        Some(thread) => Some(thread),
+        None if target.resume_latest => {
+            let threads = client.request(&ListThreads::default()).await?.threads;
+            Some(
+                placement::latest(&threads, project.as_deref())
+                    .context("no earlier thread here")?,
+            )
+        }
+        None => None,
+    };
+    let (thread, run) = if let Some(thread) = thread {
+        let run = client
+            .request(&SendInput {
+                thread,
+                prompt: Prompt::new(text),
+                request_id: None,
+                mode: None,
+            })
+            .await?
+            .run;
+        (thread, run)
+    } else {
+        let project = match (project, register) {
+            (Some(path), true) => Some(
+                client
+                    .request(&CreateProject { path, name: None })
+                    .await?
+                    .project
+                    .path,
+            ),
+            (project, _) => project,
+        };
+        let launched = client
+            .request(&LaunchThread {
+                title: target.settings.title,
+                prompt: Some(Prompt::new(text)),
+                placement: Placement {
+                    project,
+                    worktree: None,
+                    harness: target.settings.harness,
+                    model: target.settings.model,
+                    thinking: target.settings.thinking,
+                },
+                ..LaunchThread::default()
+            })
+            .await?;
+        (
+            launched.thread,
+            launched.run.context("the thread started without a run")?,
+        )
+    };
+    wait(&client, thread, run).await
+}
+
+/// Which thread `print` talks to.
+#[derive(Debug)]
+pub struct Target {
+    pub thread: Option<ThreadId>,
+    pub resume_latest: bool,
+    pub settings: crate::tui::Settings,
+    pub cwd: std::path::PathBuf,
+}
+
+async fn wait(client: &Driver, thread: ThreadId, run: RunId) -> anyhow::Result<()> {
     loop {
         let result = client
             .request(&WaitThread {
@@ -166,11 +167,11 @@ async fn send(endpoint: &Endpoint, thread: ThreadId, text: String) -> anyhow::Re
                 };
                 if request.run != run {
                     bail!(
-                        "run {run} is queued behind run {}, which is waiting for {action}. Open thread {thread} to respond",
+                        "run {run} is queued behind run {}, which is waiting for {action}. Run `viz --thread {thread}` to respond",
                         request.run
                     );
                 }
-                bail!("run {run} is waiting for {action}. Open thread {thread} to respond");
+                bail!("run {run} is waiting for {action}. Run `viz --thread {thread}` to respond");
             }
             continue;
         }

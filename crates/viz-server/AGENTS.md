@@ -12,7 +12,7 @@ Follow the root `AGENTS.md` first.
 
   ```sh
   cargo run -p viz-server
-  cargo run -p viz -- status
+  cargo run -p viz-cli -- status
   ```
 
   To verify a change, give the run its own temporary state directory, config, and socket. Kill only processes you started.

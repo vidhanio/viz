@@ -117,7 +117,7 @@
             };
           };
           headlessArgs = commonArgs // {
-            cargoExtraArgs = "--locked --package viz-server --package viz";
+            cargoExtraArgs = "--locked --package viz-server --package viz-cli";
           };
           desktopArgs = commonArgs // {
             buildInputs = linkedLibs ++ [ pkgs.dbus ];
@@ -166,7 +166,7 @@
                 pkgs.git
               ]
             );
-            viz = headless "viz" (pathWrapper "viz" [ pkgs.openssh ]);
+            viz = headless "viz-cli" (pathWrapper "viz" [ pkgs.openssh ] // { meta.mainProgram = "viz"; });
             desktop = crate desktopArgs desktopArtifacts "viz-desktop" {
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
               postFixup = ''

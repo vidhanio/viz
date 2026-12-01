@@ -1,0 +1,397 @@
+//! The interactive terminal client: one thread at a time, rendered inline.
+//!
+//! [`app`] holds the state and decides what to do, [`view`] lays out the live
+//! region, and [`terminal`] writes frames. This module connects them to the
+//! client library: it executes effects as requests, feeds server changes back,
+//! and reconnects after the connection drops.
+
+mod app;
+mod commands;
+mod editor;
+mod markdown;
+mod osc;
+mod picker;
+mod render;
+mod terminal;
+mod theme;
+mod transcript;
+mod view;
+mod wrap;
+
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use crossterm::event::{Event, EventStream};
+use futures_util::StreamExt as _;
+use ratatui::text::Line;
+use tokio::sync::mpsc;
+use viz_client::{
+    Client, Driver, Endpoint, Error, Reconnect,
+    core::Change,
+    driver::{Incoming, RestoredWatches},
+    protocol::{
+        ClientInfo, ClientKind, CreateProject, ListHarnesses, RemoveQueuedInput, SearchFiles,
+        StopThread, ThreadId,
+    },
+};
+
+pub use self::app::Settings;
+use self::{
+    app::{App, Context, Effect, Job, Outcome},
+    terminal::{Frame, Terminal},
+};
+
+/// Frames are drawn at most this often while output streams.
+const FRAME: Duration = Duration::from_millis(16);
+/// Spinner cadence.
+const TICK: Duration = Duration::from_millis(80);
+
+/// What to open on start.
+#[derive(Debug)]
+pub struct Start {
+    pub endpoint: Endpoint,
+    pub settings: Settings,
+    pub thread: Option<ThreadId>,
+    /// Open the most recent thread in this directory's project.
+    pub resume_latest: bool,
+    /// Open the thread picker.
+    pub pick: bool,
+    /// Send this as the first prompt.
+    pub prompt: Option<String>,
+    pub cwd: PathBuf,
+}
+
+pub fn client_info() -> ClientInfo {
+    ClientInfo {
+        kind: ClientKind::App,
+        name: "tui".to_owned(),
+    }
+}
+
+/// Connects, then runs the TUI until the user quits.
+///
+/// # Errors
+///
+/// Returns an error if the first connection fails or the terminal cannot be
+/// driven.
+pub async fn run(start: Start) -> anyhow::Result<()> {
+    let mut driver = Driver::connect(&start.endpoint, client_info(), None).await?;
+    let restored = driver.restore_watches(start.thread).await?;
+    let same_host = driver.same_host();
+    let mut settings = start.settings;
+    let (project, register) = crate::placement::resolve(
+        &restored.workspace.state.projects,
+        &start.cwd,
+        settings.project.as_deref(),
+        same_host,
+    );
+    settings.project = project;
+    settings.register = register;
+    let thread = start.thread.or_else(|| {
+        start
+            .resume_latest
+            .then(|| {
+                crate::placement::latest(
+                    &restored.workspace.state.threads,
+                    settings.project.as_deref(),
+                )
+            })
+            .flatten()
+    });
+    let context = Context {
+        same_host,
+        hostname: rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned(),
+        environment: driver.hello().environment.clone(),
+        cwd: start.cwd,
+    };
+    let mut app = App::new(context, settings);
+    app.on_change(Change::WorkspaceSnapshot(restored.workspace));
+    if start.resume_latest && thread.is_none() {
+        app.say(Line::styled(
+            "No earlier thread here; starting a new one",
+            theme::dim(),
+        ));
+    }
+    app.open(thread, start.pick);
+    if let Some((thread, state)) = restored.thread {
+        app.on_change(Change::ThreadSnapshot { thread, state });
+    }
+    if let Some(prompt) = start.prompt {
+        app.submit_text(&prompt);
+    }
+
+    let mut terminal = Terminal::enter()?;
+    let result = Session {
+        app: &mut app,
+        terminal: &mut terminal,
+        driver: Some(driver),
+        reconnect: Reconnect::new(start.endpoint, client_info()),
+    }
+    .run()
+    .await;
+    terminal.leave(&app.farewell())?;
+    result
+}
+
+struct Session<'a> {
+    app: &'a mut App,
+    terminal: &'a mut Terminal,
+    driver: Option<Driver>,
+    reconnect: Reconnect,
+}
+
+impl Session<'_> {
+    async fn run(mut self) -> anyhow::Result<()> {
+        let (outcomes_tx, mut outcomes) = mpsc::unbounded_channel();
+        let mut events = EventStream::new();
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty = true;
+        let mut drawn = Instant::now()
+            .checked_sub(FRAME)
+            .unwrap_or_else(Instant::now);
+        loop {
+            for effect in self.app.take_effects() {
+                if self.effect(effect, &outcomes_tx).await {
+                    return Ok(());
+                }
+                dirty = true;
+            }
+            if dirty && drawn.elapsed() >= FRAME {
+                self.draw()?;
+                drawn = Instant::now();
+                dirty = false;
+            }
+            let offline = self.driver.is_none();
+            let animating = self.app.animating();
+            tokio::select! {
+                event = events.next() => match event {
+                    Some(Ok(event)) => self.event(event),
+                    Some(Err(error)) => return Err(error.into()),
+                    None => return Ok(()),
+                },
+                incoming = recv(self.driver.as_mut()) => self.incoming(incoming).await,
+                Some(outcome) = outcomes.recv() => self.app.on_outcome(outcome),
+                _ = tick.tick(), if animating => self.app.frame = self.app.frame.wrapping_add(1),
+                () = tokio::time::sleep(FRAME.saturating_sub(drawn.elapsed())), if dirty => {}
+                () = self.reconnect.wait(), if offline => self.reconnect().await,
+            }
+            dirty = true;
+        }
+    }
+
+    fn draw(&mut self) -> std::io::Result<()> {
+        let (region, cursor) =
+            view::region(self.app, self.terminal.width(), self.terminal.height());
+        let frame = Frame {
+            history: std::mem::take(&mut self.app.history),
+            control: self.app.reports(),
+            region,
+            cursor,
+        };
+        self.terminal.draw(frame)
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) => self.app.key(key),
+            Event::Paste(text) => self.app.paste(&text),
+            Event::FocusGained => self.app.focused = true,
+            Event::FocusLost => self.app.focused = false,
+            Event::Resize(width, height) => self.terminal.resize(width, height),
+            Event::Mouse(_) => {}
+        }
+    }
+
+    /// Executes one effect; returns whether to quit.
+    async fn effect(&mut self, effect: Effect, outcomes: &mpsc::UnboundedSender<Outcome>) -> bool {
+        match effect {
+            Effect::Quit => return true,
+            Effect::Watch(thread) => {
+                if let Some(driver) = &mut self.driver {
+                    match driver.watch_thread(thread).await {
+                        Ok(Some(change)) => self.app.on_change(change),
+                        Ok(None) => {}
+                        Err(error) => self.failed("open the thread", &error),
+                    }
+                }
+            }
+            Effect::Unwatch => {
+                if let Some(driver) = &mut self.driver
+                    && let Err(error) = driver.unwatch_thread().await
+                {
+                    self.failed("release the thread", &error);
+                }
+            }
+            Effect::Job(job) => match &self.driver {
+                Some(driver) => {
+                    let client = driver.requests();
+                    let outcomes = outcomes.clone();
+                    tokio::spawn(async move {
+                        let _ = outcomes.send(execute(client, job).await);
+                    });
+                }
+                None => self.app.on_outcome(Outcome::Failed {
+                    action: job_action(&job),
+                    error: "not connected".to_owned(),
+                }),
+            },
+        }
+        false
+    }
+
+    fn failed(&mut self, action: &'static str, error: &Error) {
+        if matches!(error, Error::Closed) {
+            self.lost(error);
+        } else {
+            self.app.on_outcome(Outcome::Failed {
+                action,
+                error: error.to_string(),
+            });
+        }
+    }
+
+    async fn incoming(&mut self, incoming: Option<Incoming>) {
+        let Some(driver) = &mut self.driver else {
+            return;
+        };
+        let Some(incoming) = incoming else {
+            self.lost(&Error::Closed);
+            return;
+        };
+        match driver.accept(incoming).await {
+            Ok(Some(change)) => self.app.on_change(change),
+            Ok(None) => {}
+            Err(error) => self.lost(&error),
+        }
+    }
+
+    fn lost(&mut self, error: &Error) {
+        tracing::debug!(%error, "connection lost");
+        self.driver = None;
+        self.reconnect.lost(error);
+        self.app.set_offline(Some(error.to_string()));
+    }
+
+    async fn reconnect(&mut self) {
+        let mut driver = match self.reconnect.connect().await {
+            Ok((driver, _content)) => driver,
+            Err(error) => {
+                self.reconnect.failed(&error);
+                self.app.set_offline(Some(error.to_string()));
+                return;
+            }
+        };
+        match driver.restore_watches(self.app.thread).await {
+            Ok(RestoredWatches { workspace, thread }) => {
+                self.app.set_offline(None);
+                self.app.on_change(Change::WorkspaceSnapshot(workspace));
+                if let Some((thread, state)) = thread {
+                    self.app.on_change(Change::ThreadSnapshot { thread, state });
+                }
+                self.driver = Some(driver);
+            }
+            Err(error) => {
+                self.reconnect.failed(&error);
+                self.app.set_offline(Some(error.to_string()));
+            }
+        }
+    }
+}
+
+/// Pulls the next notification, or waits forever while offline.
+async fn recv(driver: Option<&mut Driver>) -> Option<Incoming> {
+    match driver {
+        Some(driver) => driver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+const fn job_action(job: &Job) -> &'static str {
+    match job {
+        Job::Launch { .. } => "launch",
+        Job::Send { .. } => "send",
+        Job::Stop(_) => "interrupt",
+        Job::Answer(_) => "answer",
+        Job::Configure(_) => "change the setting",
+        Job::Access(_) => "change access",
+        Job::Retitle(_) => "rename",
+        Job::Fork(_) => "fork",
+        Job::Dequeue { .. } => "edit the queue",
+        Job::Harnesses => "list harnesses",
+        Job::Files { .. } => "search files",
+    }
+}
+
+async fn execute(client: Client, job: Job) -> Outcome {
+    let action = job_action(&job);
+    let result = match job {
+        Job::Launch {
+            mut launch,
+            register,
+        } => {
+            async {
+                if let Some(path) = register {
+                    let project = client.request(&CreateProject { path, name: None }).await?;
+                    launch.placement.project = Some(project.project.path);
+                }
+                client.request(&*launch).await.map(Outcome::Launched)
+            }
+            .await
+        }
+        Job::Send {
+            thread,
+            prompt,
+            mode,
+        } => client
+            .request(&viz_client::protocol::SendInput {
+                thread,
+                mode,
+                prompt,
+                request_id: None,
+            })
+            .await
+            .map(|_| Outcome::Done),
+        Job::Stop(thread) => client
+            .request(&StopThread { thread, run: None })
+            .await
+            .map(|_| Outcome::Done),
+        Job::Answer(answer) => client.request(&answer).await.map(|_| Outcome::Done),
+        Job::Configure(configure) => client.request(&configure).await.map(|_| Outcome::Done),
+        Job::Access(access) => client.request(&access).await.map(|_| Outcome::Done),
+        Job::Retitle(update) => client.request(&update).await.map(|_| Outcome::Done),
+        Job::Fork(fork) => client.request(&fork).await.map(Outcome::Forked),
+        Job::Dequeue { thread, run } => client
+            .request(&RemoveQueuedInput { thread, run })
+            .await
+            .map(|_| Outcome::Done),
+        Job::Harnesses => client
+            .request(&ListHarnesses {})
+            .await
+            .map(|list| Outcome::Harnesses(list.harnesses)),
+        Job::Files {
+            root,
+            query,
+            generation,
+        } => client
+            .request(&SearchFiles {
+                root,
+                query,
+                limit: Some(app::FILE_LIMIT),
+            })
+            .await
+            .map(|list| Outcome::Files {
+                generation,
+                files: list.files,
+            }),
+    };
+    result.unwrap_or_else(|error| Outcome::Failed {
+        action,
+        error: error.to_string(),
+    })
+}

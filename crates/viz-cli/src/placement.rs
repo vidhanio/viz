@@ -1,0 +1,72 @@
+//! Where a new thread runs, from the directory viz was started in.
+
+use std::path::{Path, PathBuf};
+
+use viz_client::protocol::{Project, ThreadId, ThreadSummary};
+
+/// Chooses the project for new threads and whether it must be registered.
+///
+/// An explicit project is matched by path, name, or id. Otherwise, when the
+/// server shares this machine, the innermost registered project containing
+/// `cwd` is used; failing that, the enclosing Git checkout (or `cwd` itself)
+/// is registered on the first launch, so `cd repo && viz` works like any
+/// local coding agent. The home and root directories are never registered;
+/// threads started there get the server's private scratch folder. A remote
+/// server's paths are unrelated to `cwd`, so only an explicit project applies.
+pub fn resolve(
+    projects: &[Project],
+    cwd: &Path,
+    explicit: Option<&str>,
+    same_host: bool,
+) -> (Option<String>, bool) {
+    if let Some(explicit) = explicit {
+        if let Some(project) = projects.iter().find(|project| {
+            project.path == explicit
+                || project.name == explicit
+                || project.id.to_string() == explicit
+        }) {
+            return (Some(project.path.clone()), false);
+        }
+        let path = same_host
+            .then(|| std::fs::canonicalize(explicit).ok())
+            .flatten()
+            .map_or_else(|| explicit.to_owned(), |path| path.display().to_string());
+        return (Some(path), true);
+    }
+    if !same_host {
+        return (None, false);
+    }
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if let Some(project) = projects
+        .iter()
+        .filter(|project| cwd.starts_with(&project.path))
+        .max_by_key(|project| project.path.len())
+    {
+        return (Some(project.path.clone()), false);
+    }
+    let root = git_root(&cwd).unwrap_or(cwd);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if root.parent().is_none() || home.is_some_and(|home| home == root) {
+        return (None, false);
+    }
+    (Some(root.display().to_string()), true)
+}
+
+/// The most recently updated top-level thread in `project`.
+pub fn latest(threads: &[ThreadSummary], project: Option<&str>) -> Option<ThreadId> {
+    threads
+        .iter()
+        .filter(|thread| {
+            thread.parent.is_none()
+                && !thread.lifecycle.archived
+                && thread.project.as_deref() == project
+        })
+        .max_by_key(|thread| thread.updated_at)
+        .map(|thread| thread.id)
+}
+
+fn git_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}

@@ -21,6 +21,7 @@ base64 = "0.23"
 bytes = "1"
 cap-std = "4"
 clap = "4"
+crossterm = "0.29"
 fontique = { version = "0.12", default-features = false, features = [
   "std",
   "system",
@@ -56,6 +57,7 @@ process-wrap = { version = "11", default-features = false, features = [
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false }
+ratatui = { version = "0.30", default-features = false }
 rmcp = "3.11"
 rfd = { version = "0.18", default-features = false }
 toasty = { git = "https://github.com/tokio-rs/toasty", branch = "main", default-features = false, features = [
@@ -86,6 +88,8 @@ toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 url = "2"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 uuid = "1"
 
 viz-acp = { path = "crates/viz-acp" }
