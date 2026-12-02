@@ -422,7 +422,7 @@ pub(super) fn composer_amp(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     let now = super::timeline::BASE_TS + 3_600_000;
     s.model.disclosure.tool_clock = now;
-    s.model.cache_mut().tasks = vec![
+    s.model.cache_mut().workspace.set_tasks(vec![
         Task {
             id: TaskId::from_u128(0x0195_a8c0_6b1e_7c42_9a3d_5f0e_8b7c_1d2a),
             parent: THREAD,
@@ -447,7 +447,7 @@ pub(super) fn composer_amp(s: &mut Desktop) {
             result: Some("Built 2 tarballs cleanly.".into()),
             error: None,
         },
-    ];
+    ]);
     s.model.composer.draft.text = "Continue from &".into();
     s.model.composer.draft_focused = true;
     s.model.composer.completion.preview_threads("", 0);

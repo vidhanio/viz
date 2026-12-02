@@ -227,7 +227,7 @@ pub(super) fn entities(s: &mut Desktop) {
     let entry_id = EntryId::from_u128(0x0195_a8c0_7777_7c42_9a3d_5f0e_8b7c_1d2c);
     let project_id = ProjectId::from_u128(1);
 
-    s.model.cache_mut().tasks = vec![Task {
+    s.model.cache_mut().workspace.set_tasks(vec![Task {
         id: task_id,
         parent: THREAD,
         environment: "local".into(),
@@ -238,7 +238,7 @@ pub(super) fn entities(s: &mut Desktop) {
         reachable: true,
         result: Some("All fixtures passed.".into()),
         error: None,
-    }];
+    }]);
 
     let assistant_prose = format!(
         "I reviewed the prior context in viz://thread/{other_thread} and the specific entry at viz://thread/{other_thread}#{entry_id}.\n\n\

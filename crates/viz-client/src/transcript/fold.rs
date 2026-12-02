@@ -3,39 +3,54 @@
 
 use std::collections::{HashMap, HashSet};
 
-use viz_client::protocol::{
-    Body, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, RunEnd, Segment, ToolCall,
-    TranscriptEntry,
+use viz_protocol::{
+    Body, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, RunEnd, Segment, StopReason,
+    ToolCall, TranscriptEntry,
 };
 
 use super::{
-    tool_row::project_tool,
-    transcript::{
-        CompactionRow, ErrorKind, LeadingPrefix, LiveEntryMeta, MediaRow, PlanRow, RunSummaryRow,
-        TaskResultRow, TimelineItem, ToolBadge, Transcript, User,
-    },
+    CompactionRow, ErrorKind, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow,
+    RunSummaryRow, TaskResultRow, TimelineItem, ToolBadge, Transcript, User, tool::project_tool,
 };
-
-/// A `ToolUpdate` held for a tool entry outside the loaded window:
-/// `(update entry, record, full bytes)`.
-type OrphanUpdate = (EntryId, ToolCall, Option<u64>);
+use crate::present;
 
 impl Transcript {
     /// Increments [`Self::committed_full_rev`] after a reset, prepend, or
     /// in-place mutation of committed history.
-    pub(super) const fn bump_committed_full_rev(&mut self) {
+    pub const fn bump_committed_full_rev(&mut self) {
         self.committed_full_rev = self.committed_full_rev.wrapping_add(1);
     }
 
     /// Increments [`Self::committed_append_rev`] after appending committed
     /// entries strictly to the tail.
-    pub(super) const fn bump_committed_append_rev(&mut self) {
+    pub const fn bump_committed_append_rev(&mut self) {
         self.committed_append_rev = self.committed_append_rev.wrapping_add(1);
     }
 
     /// Increments [`Self::live_rev`] after mutating the live ACP tail.
-    pub(super) const fn bump_live_rev(&mut self) {
+    pub const fn bump_live_rev(&mut self) {
         self.live_rev = self.live_rev.wrapping_add(1);
+    }
+
+    fn alloc_item_rev(&mut self) -> u64 {
+        let rev = self.next_item_rev;
+        self.next_item_rev = rev.wrapping_add(1).max(1);
+        rev
+    }
+
+    fn push_item(&mut self, item: TimelineItem) -> usize {
+        let rev = self.alloc_item_rev();
+        let index = self.items.len();
+        self.items.push(item);
+        self.item_revs.push(rev);
+        index
+    }
+
+    fn touch_item(&mut self, index: usize) {
+        let rev = self.alloc_item_rev();
+        if let Some(slot) = self.item_revs.get_mut(index) {
+            *slot = rev;
+        }
     }
 
     /// Applies an incremental [`LiveDelta`] directly to [`Self::acp_partial`],
@@ -160,8 +175,8 @@ impl Transcript {
 
     /// Enforces the invariant that only `acp_partial[0]` may carry a merged
     /// committed prefix, and only while `items.last()` is a matching committed
-    /// text/thought segment; strips stale prefixes whenever another entry
-    /// commits or sorts ahead of it.
+    /// text/thought segment of the same message; strips stale prefixes whenever
+    /// another entry commits or sorts ahead of it.
     fn refresh_leading_live_text_prefix(&mut self) {
         for (item, meta) in self
             .acp_partial
@@ -176,13 +191,13 @@ impl Transcript {
         else {
             return;
         };
-        let thinking = match first_item {
-            TimelineItem::Text { .. } => false,
-            TimelineItem::Thinking { .. } => true,
+        let (thinking, live_message) = match first_item {
+            TimelineItem::Text { message, .. } => (false, message.as_str()),
+            TimelineItem::Thinking { message, .. } => (true, message.as_str()),
             _ => return,
         };
         let Some((committed_key, committed_text, committed_started)) =
-            preceding_committed_text(&self.items, self.acp_start, thinking)
+            preceding_committed_text(&self.items, self.acp_start, thinking, live_message)
         else {
             strip_committed_prefix(first_item, first_meta);
             return;
@@ -399,14 +414,18 @@ impl Transcript {
         transcript
     }
 
-    /// Appends committed server entries to the transcript in order, reconciling
-    /// the live ACP tail without dropping unaffected live entries.
+    /// Appends committed server entries to the transcript in order, skipping
+    /// any entry ids already folded and reconciling the live ACP tail without
+    /// dropping unaffected live entries.
     pub fn append<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) {
         let mut any = false;
         let mut mutated_existing = false;
         for entry in entries {
+            if !self.seen_entries.insert(entry.id) {
+                continue;
+            }
             any = true;
-            mutated_existing |= self.entry(entry);
+            mutated_existing |= self.fold_entry(entry);
         }
         if any {
             self.reconcile_live_after_commit();
@@ -438,38 +457,7 @@ impl Transcript {
             return;
         }
         let newer_orphans = std::mem::take(&mut self.orphan_updates);
-
-        let mut prefix = if self.leading_raw.is_empty() {
-            Self::from_entries(page.entries.iter(), page.before)
-        } else {
-            let removed_items = self.leading_item_count.min(self.items.len());
-            self.items.drain(..removed_items);
-            self.run_start = self.run_start.saturating_sub(removed_items);
-            self.acp_start = self.acp_start.saturating_sub(removed_items);
-            if let Some((_, plan_idx)) = &mut self.plan {
-                if *plan_idx < removed_items {
-                    self.plan = None;
-                } else {
-                    *plan_idx -= removed_items;
-                }
-            }
-            for raw in &self.leading_raw {
-                self.message_rows.remove(&raw.id);
-                self.entry_indices.remove(&raw.id);
-            }
-            self.entry_indices.retain(|_, idx| {
-                if *idx < removed_items {
-                    false
-                } else {
-                    *idx -= removed_items;
-                    true
-                }
-            });
-            Self::from_entries(
-                page.entries.iter().chain(self.leading_raw.iter()),
-                page.before,
-            )
-        };
+        let mut prefix = self.build_prepend_prefix(page);
 
         if self.items.is_empty() {
             prefix.acp_partial = std::mem::take(&mut self.acp_partial);
@@ -488,6 +476,7 @@ impl Transcript {
             .then(|| prefix.run_start.min(prefix.acp_start));
 
         let shift = prefix.items.len();
+        self.next_item_rev = self.next_item_rev.max(prefix.next_item_rev);
         self.run_start = self.run_start.saturating_add(shift);
         self.acp_start = self.acp_start.saturating_add(shift);
         if let Some((_, plan_idx)) = &mut self.plan {
@@ -496,6 +485,7 @@ impl Transcript {
         for idx in self.entry_indices.values_mut() {
             *idx = idx.saturating_add(shift);
         }
+        self.seen_entries.extend(prefix.seen_entries);
         self.entry_indices.extend(prefix.entry_indices);
         self.message_rows.extend(prefix.message_rows);
         self.leading_raw = prefix.leading_raw;
@@ -511,18 +501,84 @@ impl Transcript {
         let mut combined = prefix.items;
         combined.append(&mut self.items);
         self.items = combined;
+        let mut combined_revs = prefix.item_revs;
+        combined_revs.append(&mut self.item_revs);
+        self.item_revs = combined_revs;
+
         self.orphan_updates = prefix.orphan_updates;
         self.adopt_orphans(newer_orphans);
         if let Some(run_start) = prefix_run {
-            for item in &mut self.items[run_start.min(shift)..shift] {
-                if let TimelineItem::Tool(tool) = item
+            let end = shift.min(self.items.len());
+            for idx in run_start.min(end)..end {
+                if let TimelineItem::Tool(tool) = &mut self.items[idx]
                     && matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
                 {
                     tool.status = ToolBadge::Abandoned;
+                    self.touch_item(idx);
                 }
             }
         }
         self.bump_committed_full_rev();
+    }
+
+    fn build_prepend_prefix(&mut self, page: &EntryPage) -> Self {
+        if self.leading_raw.is_empty() {
+            let unseen: Vec<&Entry> = page
+                .entries
+                .iter()
+                .filter(|entry| !self.seen_entries.contains(&entry.id))
+                .collect();
+            return Self::from_entries_with_rev(unseen, page.before, self.next_item_rev);
+        }
+        let removed_items = self.leading_item_count.min(self.items.len());
+        self.items.drain(..removed_items);
+        self.item_revs.drain(..removed_items);
+        self.run_start = self.run_start.saturating_sub(removed_items);
+        self.acp_start = self.acp_start.saturating_sub(removed_items);
+        if let Some((_, plan_idx)) = &mut self.plan {
+            if *plan_idx < removed_items {
+                self.plan = None;
+            } else {
+                *plan_idx -= removed_items;
+            }
+        }
+        for raw in &self.leading_raw {
+            self.seen_entries.remove(&raw.id);
+            self.message_rows.remove(&raw.id);
+            self.entry_indices.remove(&raw.id);
+        }
+        self.entry_indices.retain(|_, idx| {
+            if *idx < removed_items {
+                false
+            } else {
+                *idx -= removed_items;
+                true
+            }
+        });
+        let unseen_page = page
+            .entries
+            .iter()
+            .filter(|entry| !self.seen_entries.contains(&entry.id));
+        Self::from_entries_with_rev(
+            unseen_page.chain(self.leading_raw.iter()),
+            page.before,
+            self.next_item_rev,
+        )
+    }
+
+    fn from_entries_with_rev<'a>(
+        entries: impl IntoIterator<Item = &'a Entry>,
+        before: Option<EntryId>,
+        next_item_rev: u64,
+    ) -> Self {
+        let mut transcript = Self {
+            committed_full_rev: 1,
+            next_item_rev,
+            before,
+            ..Self::default()
+        };
+        transcript.append(entries);
+        transcript
     }
 
     /// Applies `newer` orphaned `ToolUpdate`s whose targets are now loaded
@@ -544,19 +600,22 @@ impl Transcript {
     /// Only an item that still names `id` as its partial entry is replaced.
     /// [`Self::entry_indices`] maps every entry merged into an item (each
     /// plan revision, each `ToolUpdate`), so a slow reply for a superseded
-    /// revision otherwise overwrote the newer state with the older payload.
-    pub fn apply_loaded_entry(&mut self, id: EntryId, data: EntryData) {
+    /// revision cannot overwrite the newer state with an older payload.
+    /// Returns `true` when an item was updated.
+    pub fn apply_loaded_entry(&mut self, id: EntryId, data: EntryData) -> bool {
         if let Some(raw) = self.leading_raw.iter_mut().find(|raw| raw.id == id) {
             raw.data = data.clone();
             raw.full = None;
         }
+        let Some(&index) = self.entry_indices.get(&id) else {
+            return false;
+        };
         let Some(item) = self
-            .entry_indices
-            .get(&id)
-            .and_then(|&index| self.items.get_mut(index))
+            .items
+            .get_mut(index)
             .filter(|item| item.partial_entry().is_some_and(|(entry, _)| entry == id))
         else {
-            return;
+            return false;
         };
         let changed = match (item, data) {
             (
@@ -567,7 +626,12 @@ impl Transcript {
                 })
                 | EntryData::ToolUpdate { record, .. },
             ) => {
+                let was_abandoned = tool.status == ToolBadge::Abandoned;
                 let mut parsed = project_tool(None, &record, true);
+                if was_abandoned && matches!(parsed.status, ToolBadge::Pending | ToolBadge::Running)
+                {
+                    parsed.status = ToolBadge::Abandoned;
+                }
                 parsed.key.clone_from(&tool.key);
                 parsed.entry = Some(id);
                 parsed.full = None;
@@ -609,15 +673,17 @@ impl Transcript {
             _ => false,
         };
         if changed {
+            self.touch_item(index);
             self.bump_committed_full_rev();
         }
+        changed
     }
 
     /// Folds one committed entry into [`Self::items`], returning `true` if an
     /// earlier committed item was mutated in place (`ToolUpdate`,
     /// plan/compaction merge) rather than purely appended.
-    fn entry(&mut self, entry: &Entry) -> bool {
-        let is_turn_start = viz_client::protocol::starts_turn(&entry.data);
+    fn fold_entry(&mut self, entry: &Entry) -> bool {
+        let is_turn_start = viz_protocol::starts_turn(&entry.data);
         let record_leading = match self.leading_prefix {
             LeadingPrefix::Empty | LeadingPrefix::MidTurn if is_turn_start => {
                 self.leading_prefix = LeadingPrefix::TurnSeen;
@@ -637,20 +703,20 @@ impl Transcript {
                 let steered = self.acp_turn.is_some() && !self.ended_run;
                 if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
                     self.message_rows.insert(*id, format!("e{id}-0-row"));
-                    self.entry_indices.insert(*id, self.items.len());
-                    self.items.push(TimelineItem::User(User {
+                    let index = self.push_item(TimelineItem::User(User {
                         key: format!("e{id}-0"),
                         entry_id: Some(*id),
                         full: *full,
                         prompt: prompt.clone(),
                         steered,
                     }));
+                    self.entry_indices.insert(*id, index);
                 }
                 self.start(*id, steered);
                 false
             }
             EntryData::Continued | EntryData::Resumed => {
-                self.items.push(TimelineItem::Continued {
+                self.push_item(TimelineItem::Continued {
                     key: format!("e{id}"),
                     resumed: matches!(data, EntryData::Resumed),
                 });
@@ -659,15 +725,14 @@ impl Transcript {
             }
             EntryData::TaskResult { task, text } => {
                 self.message_rows.insert(*id, format!("e{id}"));
-                self.entry_indices.insert(*id, self.items.len());
-                self.items
-                    .push(TimelineItem::TaskResult(TaskResultRow::parse(
-                        format!("e{id}"),
-                        Some(*id),
-                        *full,
-                        *task,
-                        text,
-                    )));
+                let index = self.push_item(TimelineItem::TaskResult(TaskResultRow::parse(
+                    format!("e{id}"),
+                    Some(*id),
+                    *full,
+                    *task,
+                    text,
+                )));
+                self.entry_indices.insert(*id, index);
                 self.start(*id, false);
                 false
             }
@@ -708,8 +773,8 @@ impl Transcript {
                 tool.full = full;
                 self.committed_turn_tools.insert(record.id.clone());
                 self.message_rows.insert(id, tool.key.clone());
-                self.entry_indices.insert(id, self.items.len());
-                self.items.push(TimelineItem::Tool(Box::new(tool)));
+                let index = self.push_item(TimelineItem::Tool(Box::new(tool)));
+                self.entry_indices.insert(id, index);
                 false
             }
             Body::Plan(plan) => {
@@ -718,17 +783,18 @@ impl Transcript {
                     && *prev_id == plan.id
                     && let Some(TimelineItem::Plan(existing)) = self.items.get_mut(*index)
                 {
+                    let index = *index;
                     existing.entry_id = Some(id);
                     existing.full = full;
                     existing.data.at = projected.at.or(existing.at);
                     existing.data.content = projected.data.content;
-                    self.entry_indices.insert(id, *index);
+                    self.entry_indices.insert(id, index);
+                    self.touch_item(index);
                     true
                 } else {
-                    let index = self.items.len();
+                    let index = self.push_item(TimelineItem::Plan(projected));
                     self.plan = Some((plan.id.clone(), index));
                     self.entry_indices.insert(id, index);
-                    self.items.push(TimelineItem::Plan(projected));
                     false
                 }
             }
@@ -751,18 +817,19 @@ impl Transcript {
                         existing.data.ended_at = projected.data.ended_at;
                         self.message_rows.insert(id, existing.key.clone());
                         self.entry_indices.insert(id, index);
+                        self.touch_item(index);
                     }
                     true
                 } else {
-                    let index = self.items.len();
-                    self.message_rows.insert(id, projected.key.clone());
+                    let key = projected.key.clone();
+                    let index = self.push_item(TimelineItem::Compaction(projected));
+                    self.message_rows.insert(id, key);
                     self.entry_indices.insert(id, index);
-                    self.items.push(TimelineItem::Compaction(projected));
                     false
                 }
             }
             Body::Media(m) => {
-                self.items.push(TimelineItem::Media(MediaRow::from_wire(
+                self.push_item(TimelineItem::Media(MediaRow::from_wire(
                     format!("e{id}"),
                     Some(id),
                     full,
@@ -779,12 +846,15 @@ impl Transcript {
         let mut ended_at: Option<i64> = None;
         let run_start = self.run_start.min(self.acp_start).min(self.items.len());
         let acp_start = self.acp_start.min(self.items.len());
+        let mut abandoned = Vec::new();
         for (offset, item) in self.items[run_start..].iter_mut().enumerate() {
-            let in_final_segment = run_start + offset >= acp_start;
+            let idx = run_start + offset;
+            let in_final_segment = idx >= acp_start;
             match item {
                 TimelineItem::Tool(tool) => {
                     if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
                         tool.status = ToolBadge::Abandoned;
+                        abandoned.push(idx);
                     }
                     if in_final_segment {
                         started_at = min_opt(started_at, tool.record.started_at);
@@ -819,35 +889,29 @@ impl Transcript {
                 _ => {}
             }
         }
+        for idx in abandoned {
+            self.touch_item(idx);
+        }
         self.acp_turn = None;
         self.ended_run = true;
         self.committed_turn_tools.clear();
         self.plan = None;
         if let Some(text) = &end.error {
-            self.items.push(TimelineItem::Notice {
+            self.push_item(TimelineItem::Notice {
                 key: format!("e{id}"),
                 kind: ErrorKind::classify(text),
                 text: text.clone(),
             });
-        } else if let Some(reason) = end.stop_reason.as_ref().filter(|reason| {
-            !matches!(
-                reason,
-                viz_client::protocol::StopReason::EndTurn
-                    | viz_client::protocol::StopReason::Steered
-            )
-        }) {
-            let text = match reason {
-                viz_client::protocol::StopReason::Cancelled => "Run interrupted".to_owned(),
-                viz_client::protocol::StopReason::MaxTokens => "Reached the token limit".to_owned(),
-                viz_client::protocol::StopReason::MaxTurnRequests => {
-                    "Reached the request limit for this run".to_owned()
-                }
-                viz_client::protocol::StopReason::Refusal => {
-                    "The agent declined to continue".to_owned()
-                }
-                other => format!("Run ended: {}", other.as_str().replace('_', " ")),
-            };
-            self.items.push(TimelineItem::TurnStatus {
+        } else if let Some(reason) = end
+            .stop_reason
+            .as_ref()
+            .filter(|reason| !matches!(reason, StopReason::EndTurn | StopReason::Steered))
+        {
+            let text = present::format_stop_reason(reason).map_or_else(
+                || format!("Run ended: {}", reason.as_str().replace('_', " ")),
+                str::to_owned,
+            );
+            self.push_item(TimelineItem::TurnStatus {
                 key: format!("e{id}"),
                 stop_reason: reason.clone(),
                 text,
@@ -859,7 +923,7 @@ impl Transcript {
             prose_parts.join("\n\n")
         };
         if !answer.is_empty() || end.usage.is_some() || end.stop_reason.is_some() {
-            self.items.push(TimelineItem::TurnEnd(RunSummaryRow {
+            self.push_item(TimelineItem::TurnEnd(RunSummaryRow {
                 key: format!("e{id}-end"),
                 answer,
                 end: end.clone(),
@@ -888,6 +952,7 @@ impl Transcript {
             updated.full = full;
             **tool = updated;
             self.entry_indices.insert(payload_id, index);
+            self.touch_item(index);
         }
     }
 
@@ -906,10 +971,12 @@ impl Transcript {
     fn commit_text(&mut self, key: &str, segment: &Segment, thinking: bool) {
         self.acp_text_index = text_index(key);
         if self.items.len() > self.acp_start {
-            match (thinking, self.items.last_mut()) {
+            let last_idx = self.items.len() - 1;
+            let merged = match (thinking, self.items.get_mut(last_idx)) {
                 (
                     true,
                     Some(TimelineItem::Thinking {
+                        message: prev_msg,
                         text: prev,
                         started_at: ps,
                         ended_at: pe,
@@ -919,26 +986,38 @@ impl Transcript {
                 | (
                     false,
                     Some(TimelineItem::Text {
+                        message: prev_msg,
                         text: prev,
                         started_at: ps,
                         ended_at: pe,
                         ..
                     }),
-                ) => {
+                ) if same_message(prev_msg, &segment.message) => {
+                    if prev_msg.is_empty() && !segment.message.is_empty() {
+                        prev_msg.clone_from(&segment.message);
+                    }
                     prev.push_str(&segment.text);
                     *ps = min_opt(*ps, segment.started_at);
                     *pe = max_opt(*pe, segment.ended_at);
-                    return;
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if merged {
+                self.touch_item(last_idx);
+                return;
             }
         }
-        self.items.push(TimelineItem::from_segment(
+        self.push_item(TimelineItem::from_segment(
             key.to_owned(),
             segment.clone(),
             thinking,
         ));
     }
+}
+
+fn same_message(a: &str, b: &str) -> bool {
+    a == b || a.is_empty() || b.is_empty()
 }
 
 fn strip_committed_prefix(item: &mut TimelineItem, meta: &mut LiveEntryMeta) {
@@ -953,17 +1032,19 @@ fn strip_committed_prefix(item: &mut TimelineItem, meta: &mut LiveEntryMeta) {
     meta.committed_prefix_len = 0;
 }
 
-fn preceding_committed_text(
-    items: &[TimelineItem],
+fn preceding_committed_text<'a>(
+    items: &'a [TimelineItem],
     acp_start: usize,
     thinking: bool,
-) -> Option<(&str, &str, Option<i64>)> {
+    live_message: &str,
+) -> Option<(&'a str, &'a str, Option<i64>)> {
     let settled = items.last().filter(|_| items.len() > acp_start)?;
     match (thinking, settled) {
         (
             false,
             TimelineItem::Text {
                 key,
+                message,
                 text,
                 started_at,
                 ..
@@ -973,11 +1054,14 @@ fn preceding_committed_text(
             true,
             TimelineItem::Thinking {
                 key,
+                message,
                 text,
                 started_at,
                 ..
             },
-        ) => Some((key.as_str(), text.as_str(), *started_at)),
+        ) if same_message(message, live_message) => {
+            Some((key.as_str(), text.as_str(), *started_at))
+        }
         _ => None,
     }
 }
@@ -998,4 +1082,284 @@ fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 
 fn text_index(key: &str) -> Option<usize> {
     key.rsplit_once(':')?.1.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{
+        Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Prompt, ToolCallStatus, ToolPayload,
+    };
+
+    use super::*;
+
+    fn id(n: u128) -> EntryId {
+        EntryId::from_u128(n)
+    }
+
+    fn entry(n: u128, data: EntryData) -> Entry {
+        Entry {
+            id: id(n),
+            full: None,
+            data,
+        }
+    }
+
+    fn text_chunk(key: &str, order: u64, message: &str, text: &str) -> TranscriptEntry {
+        TranscriptEntry {
+            key: key.into(),
+            order,
+            body: Body::Text(Segment {
+                text: text.into(),
+                message: message.into(),
+                started_at: None,
+                ended_at: None,
+            }),
+        }
+    }
+
+    fn tool(
+        key: &str,
+        order: u64,
+        call_id: &str,
+        status: ToolCallStatus,
+        output: Option<&str>,
+    ) -> TranscriptEntry {
+        TranscriptEntry {
+            key: key.into(),
+            order,
+            body: Body::Tool(Box::new(ToolCall {
+                payload: ToolPayload::Other { summary: None },
+                id: call_id.into(),
+                title: "tool".into(),
+                name: None,
+                kind: None,
+                status,
+                locations: Vec::new(),
+                arguments: None,
+                display_output: output.map(str::to_owned),
+                task_id: None,
+                raw_input: None,
+                raw_output: None,
+                content: Vec::new(),
+                terminals: Vec::new(),
+                parent: None,
+                started_at: None,
+                ended_at: None,
+                exit: None,
+                viz: None,
+                review: None,
+                meta: None,
+            })),
+        }
+    }
+
+    #[test]
+    fn coalesces_split_message_segments_across_committed_and_live_tail() {
+        let mut transcript = Transcript::default();
+        let p = entry(
+            1,
+            EntryData::Prompt {
+                prompt: Prompt::new("show table"),
+            },
+        );
+        let turn = id(1).to_string();
+        let c1 = entry(
+            2,
+            EntryData::Transcript(text_chunk(
+                &format!("{turn}:0"),
+                0,
+                &format!("{turn}:0"),
+                "| A | B |\n| - | - |\n| 1 | b",
+            )),
+        );
+        transcript.append([&p, &c1]);
+        assert_eq!(transcript.items.len(), 2);
+        let rev_after_first = transcript.item_rev(1);
+
+        // Live streaming second chunk continues the same message seamlessly.
+        transcript.apply_live_delta(LiveDelta {
+            turn: Some(turn.clone()),
+            upsert: vec![text_chunk(
+                &format!("{turn}:1"),
+                1,
+                &format!("{turn}:0"),
+                "efore end |",
+            )],
+            append: Vec::new(),
+            remove: Vec::new(),
+        });
+        assert_eq!(
+            transcript.displayed_history().len(),
+            1,
+            "committed prefix should fold into leading live item"
+        );
+        assert_eq!(transcript.acp_partial.len(), 1);
+        let TimelineItem::Text { text, .. } = &transcript.acp_partial[0] else {
+            panic!("expected live text");
+        };
+        assert_eq!(text, "| A | B |\n| - | - |\n| 1 | before end |");
+
+        // Once the second chunk commits, both merge into one committed item and
+        // the live preview disappears.
+        let c2 = entry(
+            3,
+            EntryData::Transcript(text_chunk(
+                &format!("{turn}:1"),
+                1,
+                &format!("{turn}:0"),
+                "efore end |",
+            )),
+        );
+        transcript.append([&c2]);
+        assert!(transcript.acp_partial.is_empty());
+        assert_eq!(transcript.items.len(), 2);
+        assert!(
+            transcript.item_rev(1) > rev_after_first,
+            "per-item rev must advance when a segment coalesces"
+        );
+        let TimelineItem::Text { text, .. } = &transcript.items[1] else {
+            panic!("expected committed text");
+        };
+        assert_eq!(text, "| A | B |\n| - | - |\n| 1 | before end |");
+    }
+
+    #[test]
+    fn coalesces_split_message_across_prepended_page_boundary() {
+        let newer = EntryPage {
+            entries: vec![entry(
+                2,
+                EntryData::Transcript(text_chunk("t:1", 1, "t:0", "efore")),
+            )],
+            before: Some(id(2)),
+            after: None,
+        };
+        let mut transcript = Transcript::from_entries(&newer.entries, newer.before);
+
+        let older = EntryPage {
+            entries: vec![entry(
+                1,
+                EntryData::Transcript(text_chunk("t:0", 0, "t:0", "b")),
+            )],
+            before: None,
+            after: None,
+        };
+        transcript.prepend(&older);
+        assert_eq!(transcript.items.len(), 1);
+        let TimelineItem::Text { text, .. } = &transcript.items[0] else {
+            panic!("expected coalesced text");
+        };
+        assert_eq!(text, "before");
+    }
+
+    #[test]
+    fn replays_orphaned_tool_updates_when_older_page_loads() {
+        let mut update = entry(
+            3,
+            EntryData::ToolUpdate {
+                entry: id(1),
+                record: match tool("t:0", 0, "call-1", ToolCallStatus::Completed, Some("done")).body
+                {
+                    Body::Tool(call) => call,
+                    _ => unreachable!(),
+                },
+            },
+        );
+        update.full = Some(2_000);
+        let mut transcript = Transcript::from_entries([&update], Some(id(3)));
+
+        transcript.prepend(&EntryPage {
+            entries: vec![entry(
+                1,
+                EntryData::Transcript(tool(
+                    "t:0",
+                    0,
+                    "call-1",
+                    ToolCallStatus::InProgress,
+                    Some("running"),
+                )),
+            )],
+            before: None,
+            after: None,
+        });
+        let TimelineItem::Tool(tool_row) = &transcript.items[0] else {
+            panic!("expected tool");
+        };
+        assert_eq!(tool_row.status, ToolBadge::Done);
+        assert_eq!(tool_row.output, "done");
+        assert_eq!(transcript.items[0].partial_entry(), Some((id(3), 2_000)));
+    }
+
+    #[test]
+    fn deduplicates_plan_revisions_and_ignores_stale_hydration() {
+        let make_plan = |entry_n: u64, label: &str, full: Option<u64>| Entry {
+            id: id(u128::from(entry_n)),
+            full,
+            data: EntryData::Transcript(TranscriptEntry {
+                key: format!("t:{entry_n}"),
+                order: entry_n,
+                body: Body::Plan(Plan {
+                    id: Some("main".into()),
+                    at: None,
+                    content: PlanContent::Items {
+                        entries: vec![PlanEntry {
+                            content: label.into(),
+                            priority: PlanPriority::Medium,
+                            status: PlanStatus::InProgress,
+                        }],
+                    },
+                }),
+            }),
+        };
+        let mut transcript = Transcript::default();
+        let rev1 = make_plan(1, "v1", Some(1_000));
+        let rev2 = make_plan(2, "v2", Some(2_000));
+        transcript.append([&rev1, &rev2]);
+        assert_eq!(transcript.items.len(), 1);
+        assert_eq!(transcript.items[0].partial_entry(), Some((id(2), 2_000)));
+
+        // Stale hydration for rev1 must be ignored.
+        assert!(!transcript.apply_loaded_entry(id(1), rev1.data.clone()));
+        // Hydration for current rev2 succeeds and clears `full`.
+        assert!(transcript.apply_loaded_entry(id(2), rev2.data.clone()));
+        assert_eq!(transcript.items[0].partial_entry(), None);
+    }
+
+    #[test]
+    fn append_is_idempotent_and_preserves_hydrated_entries() {
+        let mut trimmed = entry(
+            1,
+            EntryData::Transcript(tool(
+                "t:0",
+                0,
+                "c1",
+                ToolCallStatus::Completed,
+                Some("prefix"),
+            )),
+        );
+        trimmed.full = Some(2_000);
+        let mut transcript = Transcript::default();
+        transcript.append([&trimmed]);
+        assert!(transcript.apply_loaded_entry(
+            id(1),
+            EntryData::Transcript(tool(
+                "t:0",
+                0,
+                "c1",
+                ToolCallStatus::Completed,
+                Some("full output"),
+            )),
+        ));
+
+        let second = entry(
+            2,
+            EntryData::Transcript(text_chunk("t:1", 1, "t:1", "next")),
+        );
+        transcript.append([&trimmed, &second]);
+        assert_eq!(transcript.items.len(), 2);
+        let TimelineItem::Tool(t) = &transcript.items[0] else {
+            panic!("expected tool");
+        };
+        assert_eq!(t.output, "full output");
+        assert_eq!(t.full, None);
+    }
 }

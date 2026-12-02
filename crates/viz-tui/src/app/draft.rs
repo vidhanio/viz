@@ -137,11 +137,7 @@ impl App {
         let saved = self
             .workspace
             .as_ref()
-            .and_then(|workspace| {
-                workspace.drafts.iter().find(|draft| {
-                    matches!(draft.target, DraftTarget::Thread { thread: target } if target == thread)
-                })
-            })
+            .and_then(|workspace| workspace.draft(thread_draft(thread)))
             .map(|draft| draft.prompt.display_text())
             .unwrap_or_default();
         self.draft = DraftSync {
@@ -165,8 +161,7 @@ impl App {
         let project = self.settings.project.as_deref();
         let existing = self.workspace.as_ref().and_then(|workspace| {
             workspace
-                .drafts
-                .iter()
+                .drafts()
                 .filter(|draft| match &draft.target {
                     DraftTarget::Launch(launch) => launch.placement.project.as_deref() == project,
                     DraftTarget::Thread { .. } => false,
@@ -224,17 +219,20 @@ mod tests {
             },
             Settings::default(),
         );
-        app.workspace = Some(WorkspaceSnapshot {
-            projects: Vec::new(),
-            threads: Vec::new(),
-            tasks: Vec::new(),
-            drafts: vec![Draft {
-                id: thread_draft(thread),
-                target: DraftTarget::Thread { thread },
-                prompt: Prompt::new(text),
-                updated_at: 0,
-            }],
-        });
+        app.workspace = Some(viz_client::workspace::WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                threads: Vec::new(),
+                tasks: Vec::new(),
+                drafts: vec![Draft {
+                    id: thread_draft(thread),
+                    target: DraftTarget::Thread { thread },
+                    prompt: Prompt::new(text),
+                    updated_at: 0,
+                }],
+            },
+        ));
         app.thread = Some(thread);
         app.take_effects();
         app
@@ -279,27 +277,30 @@ mod tests {
             },
         );
         let id = DraftId::new();
-        app.workspace = Some(WorkspaceSnapshot {
-            projects: Vec::new(),
-            threads: Vec::new(),
-            tasks: Vec::new(),
-            drafts: vec![Draft {
-                id,
-                target: DraftTarget::Launch(Box::new(DraftLaunch {
-                    placement: Placement {
-                        project: Some("/tmp/repo".into()),
-                        worktree: None,
-                        harness: None,
-                        model: None,
-                        thinking: None,
-                    },
-                    remote_base: false,
-                    options: std::collections::BTreeMap::new(),
-                })),
-                prompt: Prompt::new("before launch"),
-                updated_at: 100,
-            }],
-        });
+        app.workspace = Some(viz_client::workspace::WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                threads: Vec::new(),
+                tasks: Vec::new(),
+                drafts: vec![Draft {
+                    id,
+                    target: DraftTarget::Launch(Box::new(DraftLaunch {
+                        placement: Placement {
+                            project: Some("/tmp/repo".into()),
+                            worktree: None,
+                            harness: None,
+                            model: None,
+                            thinking: None,
+                        },
+                        remote_base: false,
+                        options: std::collections::BTreeMap::new(),
+                    })),
+                    prompt: Prompt::new("before launch"),
+                    updated_at: 100,
+                }],
+            },
+        ));
         app.take_effects();
         app.load_launch_draft();
         assert_eq!(app.editor.text(), "before launch");

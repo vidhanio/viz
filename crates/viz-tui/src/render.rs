@@ -7,10 +7,8 @@ use ratatui::{
 use similar::{ChangeTag, TextDiff};
 use viz_client::{
     present::{self, describe_tool},
-    protocol::{
-        Body, Entry, EntryData, PlanContent, PlanStatus, RunEnd, StopReason, ToolCall,
-        ToolCallStatus, ToolDiff, ToolPayload, TranscriptEntry,
-    },
+    protocol::{PlanContent, PlanStatus, StopReason, ToolCall, ToolDiff, ToolPayload},
+    transcript::{TimelineItem, ToolBadge},
 };
 
 use super::{markdown, theme};
@@ -29,10 +27,15 @@ const PREVIEW_LINES: usize = 6;
 /// Output lines shown for a tool when expanded.
 const EXPANDED_LINES: usize = 200;
 
-/// A committed entry; empty when it has nothing to show.
-pub fn entry(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'static>> {
-    let mut lines = body(entry, options, cwd);
-    if let Some(size) = entry.full
+/// One folded transcript item; empty when it has nothing to show.
+pub fn item(
+    item: &TimelineItem,
+    options: Options,
+    cwd: Option<&str>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let mut lines = body(item, options, cwd, width);
+    if let Some((_, size)) = item.partial_entry()
         && !lines.is_empty()
     {
         lines.push(Line::styled(
@@ -46,28 +49,78 @@ pub fn entry(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'st
     lines
 }
 
-fn body(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'static>> {
-    match &entry.data {
-        EntryData::Prompt { prompt } => {
-            let attachments: Vec<(String, String)> = prompt
+fn body(
+    item: &TimelineItem,
+    options: Options,
+    cwd: Option<&str>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    match item {
+        TimelineItem::User(user) => {
+            let attachments: Vec<(String, String)> = user
+                .prompt
                 .attachments()
                 .map(|att| (att.name, att.mime))
                 .collect();
-            prompt_lines_with_attachments(&prompt.display_text(), &attachments)
+            prompt_lines_with_attachments(&user.prompt.display_text(), &attachments)
         }
-        EntryData::Transcript(transcript) => self::transcript(transcript, options, cwd),
-        EntryData::ToolUpdate { .. } => Vec::new(),
-        EntryData::Run(end) => run_end(end),
-        EntryData::Continued => vec![Line::styled("↻ continued on its own", theme::dim())],
-        EntryData::Resumed => vec![Line::styled("↻ resumed", theme::dim())],
-        EntryData::TaskResult { task, text } => {
+        TimelineItem::Text { text, .. } => markdown::render(text, Style::new(), width),
+        TimelineItem::Thinking { text, .. } => thought(text, options.thinking, width),
+        TimelineItem::Tool(tool_row) => tool(&tool_row.record, tool_row.status, options.tools, cwd),
+        TimelineItem::Plan(plan) => plan_lines(&plan.content, width),
+        TimelineItem::Compaction(compaction) => {
+            let label = present::format_compaction_label(
+                compaction.status,
+                compaction.tokens_before,
+                compaction.tokens_after,
+                compaction.error.as_deref(),
+            );
+            vec![Line::styled(format!("⟳ {label}"), theme::dim())]
+        }
+        TimelineItem::Media(media) => {
+            let detail = media.blob.as_ref().map_or_else(String::new, |blob| {
+                format!(" · {} · {}", blob.mime, present::format_bytes(blob.size))
+            });
+            vec![Line::styled(
+                format!("[{}{detail}]", kind_label(media.block.kind)),
+                theme::dim(),
+            )]
+        }
+        TimelineItem::Continued { resumed, .. } => {
+            let label = if *resumed {
+                "↻ resumed"
+            } else {
+                "↻ continued on its own"
+            };
+            vec![Line::styled(label, theme::dim())]
+        }
+        TimelineItem::TaskResult(result) => {
             let mut lines = vec![Line::from(vec![
                 Span::styled("◆ ", theme::accent()),
-                Span::styled(format!("Result of {}", task.short()), theme::bold()),
+                Span::styled(format!("Result of {}", result.task.short()), theme::bold()),
             ])];
-            lines.extend(indent(markdown::render(text, Style::new())));
+            lines.extend(indent(markdown::render(
+                &result.raw,
+                Style::new(),
+                width.saturating_sub(2).max(1),
+            )));
             lines
         }
+        TimelineItem::Notice { text, .. } => {
+            vec![Line::styled(format!("✗ {text}"), theme::error())]
+        }
+        TimelineItem::TurnStatus {
+            stop_reason, text, ..
+        } => {
+            let style = match stop_reason {
+                StopReason::Cancelled | StopReason::Interrupted | StopReason::Steered => {
+                    theme::dim()
+                }
+                _ => theme::warning(),
+            };
+            vec![Line::styled(text.clone(), style)]
+        }
+        TimelineItem::TurnEnd(_) => Vec::new(),
     }
 }
 
@@ -125,37 +178,6 @@ fn panel(lines: Vec<Line<'static>>, background: Color) -> Vec<Line<'static>> {
         .collect()
 }
 
-pub fn transcript(
-    entry: &TranscriptEntry,
-    options: Options,
-    cwd: Option<&str>,
-) -> Vec<Line<'static>> {
-    match &entry.body {
-        Body::Text(segment) => markdown::render(&segment.text, Style::new()),
-        Body::Thought(segment) => thought(&segment.text, options.thinking),
-        Body::Media(media) => {
-            let detail = media.blob.as_ref().map_or_else(String::new, |blob| {
-                format!(" · {} · {}", blob.mime, present::format_bytes(blob.size))
-            });
-            vec![Line::styled(
-                format!("[{}{detail}]", kind_label(media.block.kind)),
-                theme::dim(),
-            )]
-        }
-        Body::Tool(tool) => self::tool(tool, options.tools, cwd),
-        Body::Plan(plan) => plan_lines(&plan.content),
-        Body::Compaction(compaction) => {
-            let label = present::format_compaction_label(
-                compaction.status,
-                compaction.tokens_before,
-                compaction.tokens_after,
-                compaction.error.as_deref(),
-            );
-            vec![Line::styled(format!("⟳ {label}"), theme::dim())]
-        }
-    }
-}
-
 const fn kind_label(kind: viz_client::protocol::ContentKind) -> &'static str {
     use viz_client::protocol::ContentKind;
     match kind {
@@ -166,13 +188,13 @@ const fn kind_label(kind: viz_client::protocol::ContentKind) -> &'static str {
     }
 }
 
-fn thought(text: &str, expanded: bool) -> Vec<Line<'static>> {
+fn thought(text: &str, expanded: bool, width: u16) -> Vec<Line<'static>> {
     let text = text.trim();
     if text.is_empty() {
         return Vec::new();
     }
     if expanded {
-        return markdown::render(text, theme::thinking())
+        return markdown::render(text, theme::thinking(), width)
             .into_iter()
             .map(|line| line.patch_style(theme::thinking()))
             .collect();
@@ -190,31 +212,37 @@ fn thought(text: &str, expanded: bool) -> Vec<Line<'static>> {
 
 /// A tool call: on a panel tinted by its status where the terminal allows,
 /// else marked with a colored bullet.
-fn tool(tool: &ToolCall, expanded: bool, cwd: Option<&str>) -> Vec<Line<'static>> {
+fn tool(
+    tool: &ToolCall,
+    status: ToolBadge,
+    expanded: bool,
+    cwd: Option<&str>,
+) -> Vec<Line<'static>> {
     let Some(blocks) = theme::tinted() else {
-        let (bullet, style) = match tool.status {
-            ToolCallStatus::Pending | ToolCallStatus::InProgress => ("○ ", theme::warning()),
-            ToolCallStatus::Completed => ("● ", theme::success()),
-            ToolCallStatus::Failed => ("● ", theme::error()),
+        let (bullet, style) = match status {
+            ToolBadge::Pending | ToolBadge::Running => ("○ ", theme::warning()),
+            ToolBadge::Done => ("● ", theme::success()),
+            ToolBadge::Failed => ("● ", theme::error()),
+            ToolBadge::Abandoned => ("○ ", theme::dim()),
         };
         let mut header = vec![Span::styled(bullet, style)];
         header.extend(tool_header(tool, cwd));
         let mut lines = vec![Line::from(header)];
-        lines.extend(tool_body(tool, expanded));
+        lines.extend(tool_body(tool, status, expanded));
         return lines;
     };
-    let background = match tool.status {
-        ToolCallStatus::Pending | ToolCallStatus::InProgress => blocks.pending,
-        ToolCallStatus::Completed => blocks.success,
-        ToolCallStatus::Failed => blocks.error,
+    let background = match status {
+        ToolBadge::Pending | ToolBadge::Running | ToolBadge::Abandoned => blocks.pending,
+        ToolBadge::Done => blocks.success,
+        ToolBadge::Failed => blocks.error,
     };
     let mut lines = vec![Line::from(tool_header(tool, cwd))];
-    lines.extend(tool_body(tool, expanded));
+    lines.extend(tool_body(tool, status, expanded));
     panel(lines, background)
 }
 
 /// A tool's diffs or output, and a failing exit code.
-fn tool_body(tool: &ToolCall, expanded: bool) -> Vec<Line<'static>> {
+fn tool_body(tool: &ToolCall, status: ToolBadge, expanded: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let limit = if expanded {
         EXPANDED_LINES
@@ -233,12 +261,12 @@ fn tool_body(tool: &ToolCall, expanded: bool) -> Vec<Line<'static>> {
         return lines;
     }
     let output = match &tool.payload {
-        ToolPayload::Read { .. } if !expanded && tool.status != ToolCallStatus::Failed => None,
+        ToolPayload::Read { .. } if !expanded && status != ToolBadge::Failed => None,
         _ => tool.full_output_text(),
     };
     if let Some(output) = output {
         let output = tool.trim_output(&output);
-        let output_style = if tool.status == ToolCallStatus::Failed {
+        let output_style = if status == ToolBadge::Failed {
             theme::error()
         } else {
             theme::dim()
@@ -369,7 +397,7 @@ pub fn patch(text: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn plan_lines(content: &PlanContent) -> Vec<Line<'static>> {
+fn plan_lines(content: &PlanContent, width: u16) -> Vec<Line<'static>> {
     match content {
         PlanContent::Items { entries } => {
             let mut lines = vec![Line::styled("Plan", theme::bold())];
@@ -388,31 +416,13 @@ fn plan_lines(content: &PlanContent) -> Vec<Line<'static>> {
         }
         PlanContent::Markdown { text, .. } => {
             let mut lines = vec![Line::styled("Plan", theme::bold())];
-            lines.extend(indent(markdown::render(text, Style::new())));
+            lines.extend(indent(markdown::render(
+                text,
+                Style::new(),
+                width.saturating_sub(2).max(1),
+            )));
             lines
         }
-    }
-}
-
-fn run_end(end: &RunEnd) -> Vec<Line<'static>> {
-    if let Some(error) = &end.error {
-        return vec![Line::styled(format!("✗ {error}"), theme::error())];
-    }
-    let Some(reason) = &end.stop_reason else {
-        return Vec::new();
-    };
-    let Some(label) = present::format_stop_reason(reason) else {
-        return Vec::new();
-    };
-    match reason {
-        StopReason::Cancelled | StopReason::Interrupted | StopReason::Steered => {
-            vec![Line::styled(label, theme::dim())]
-        }
-        StopReason::MaxTokens | StopReason::MaxTurnRequests | StopReason::Refusal => {
-            vec![Line::styled(label, theme::warning())]
-        }
-        StopReason::Error => vec![Line::styled(format!("✗ {label}"), theme::error())],
-        StopReason::EndTurn | StopReason::Other(_) => Vec::new(),
     }
 }
 

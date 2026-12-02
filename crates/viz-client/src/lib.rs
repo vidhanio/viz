@@ -6,14 +6,20 @@
 //! with an existing event loop can execute commands on their own schedule.
 
 mod client;
+pub mod completion;
 mod content;
 pub mod core;
 pub mod driver;
 mod endpoint;
 mod error;
+pub mod filter;
+pub mod links;
+pub mod options;
 pub mod present;
 mod reconnect;
 pub mod session;
+pub mod transcript;
+pub mod workspace;
 pub use viz_protocol as protocol;
 
 pub use crate::{

@@ -4,10 +4,8 @@
 
 use std::ops::Range;
 
-use viz_client::protocol::{
-    Attention, FileSearchKind, FileSearchMatch, PromptRef, Shelf, SlashCommand, TaskId, TaskStatus,
-    ThreadId, ThreadStatus,
-};
+pub use viz_client::completion::{ModelEntry, SkillEntry, ThreadMentionEntry, ThreadMentionKind};
+use viz_client::protocol::{FileSearchKind, FileSearchMatch, PromptRef, SlashCommand};
 
 pub use super::completion_match::{
     matching_commands, matching_files, matching_models, matching_models_counted, matching_skills,
@@ -37,173 +35,6 @@ pub struct SlashEntry {
     pub hint: Option<String>,
     /// Built-in desktop action, if not forwarded directly to the harness.
     pub builtin: Option<BuiltinCommand>,
-    /// Ranking score (higher is better).
-    pub score: u32,
-}
-
-/// One selectable reasoning / thinking level offered by a model in `^`
-/// completion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelThinkingChoice {
-    /// Wire value carried in [`PromptRef::Model::thinking`].
-    pub value: String,
-    /// Short display label (e.g., `Low`, `Medium`, `High`, `Xhigh`).
-    pub label: String,
-}
-
-/// One selectable harness + model item in the `^` completion panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelEntry {
-    /// Owning harness identifier (e.g., `claude`, `codex`).
-    pub harness_id: String,
-    /// Human-readable harness name (e.g., `Claude Code`, `Codex`).
-    pub harness_name: String,
-    /// Wire model value.
-    pub model_value: String,
-    /// Clean display name for the model.
-    pub model_label: String,
-    /// Optional sub-provider group heading.
-    pub group: Option<String>,
-    /// Available thinking levels for this model, if any.
-    pub thinking_levels: Vec<ModelThinkingChoice>,
-    /// Thinking-level index matched by an explicit `:level` query suffix.
-    pub matched_thinking: Option<usize>,
-    /// Whether this model is currently active in the open thread or draft.
-    pub is_current: bool,
-    /// Ranking score (higher is better).
-    pub score: u32,
-}
-
-impl ModelEntry {
-    /// Resolves the effective thinking-level index given an explicit UI
-    /// override from
-    /// [`super::composer_state::CompletionState::thinking_index`].
-    #[must_use]
-    pub fn effective_thinking(&self, override_index: Option<usize>) -> Option<usize> {
-        let len = self.thinking_levels.len();
-        if len == 0 {
-            return None;
-        }
-        override_index
-            .or(self.matched_thinking)
-            .filter(|&index| index < len)
-    }
-
-    /// Formats the accepted `^` pill choice using `thinking_choice`.
-    #[must_use]
-    pub fn to_choice(&self, thinking_choice: Option<&ModelThinkingChoice>) -> CompletionChoice {
-        let label = thinking_choice.map_or_else(
-            || format!("^{}", self.model_label),
-            |level| format!("^{} · {}", self.model_label, level.label),
-        );
-        CompletionChoice::Pill {
-            target: PromptRef::Model {
-                harness: Some(self.harness_id.clone()),
-                model: self.model_value.clone(),
-                thinking: thinking_choice.map(|level| level.value.clone()),
-            },
-            label,
-        }
-    }
-}
-
-/// Target metadata for one `&` thread or delegated task completion row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThreadMentionKind {
-    /// Conversation thread in the active environment.
-    Thread {
-        /// Thread identifier.
-        id: ThreadId,
-        /// Triage shelf (`Working`, `Inbox`, `Snoozed`, `Settled`).
-        shelf: Shelf,
-        /// Live execution status.
-        status: ThreadStatus,
-        /// Pending attention marker, if any.
-        attention: Option<Attention>,
-        /// Harness running this thread.
-        harness_id: String,
-        /// Optional project display name.
-        project: Option<String>,
-        /// Last updated Unix timestamp (ms).
-        updated_at: i64,
-    },
-    /// Delegated task tracked by the active environment.
-    Task {
-        /// Delegated task identifier.
-        id: TaskId,
-        /// Current task lifecycle status.
-        status: TaskStatus,
-        /// Environment where the task runs.
-        environment: String,
-        /// Child thread opened for the task, if any.
-        thread: Option<ThreadId>,
-        /// Last updated Unix timestamp (ms).
-        updated_at: i64,
-    },
-}
-
-/// One selectable thread or delegated task item in the `&` completion panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadMentionEntry {
-    /// Primary display title.
-    pub title: String,
-    /// Compact prefixed identifier (e.g., `thr_0195a8c0` or `tsk_0195a8c0`).
-    pub short_id: String,
-    /// Kind-specific metadata and identifiers.
-    pub kind: ThreadMentionKind,
-    /// Ranking score (higher is better).
-    pub score: u32,
-}
-
-impl ThreadMentionEntry {
-    /// Last updated Unix timestamp (ms) used as a recency tie-breaker.
-    #[must_use]
-    pub const fn updated_at(&self) -> i64 {
-        match &self.kind {
-            ThreadMentionKind::Thread { updated_at, .. }
-            | ThreadMentionKind::Task { updated_at, .. } => *updated_at,
-        }
-    }
-}
-
-/// Source badge displayed on `$` skill rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkillOrigin {
-    /// Repository skill.
-    Repo,
-    /// Project skill.
-    Project,
-    /// Personal / user skill.
-    Personal,
-    /// System skill.
-    System,
-    /// ACP provider / harness skill.
-    Provider,
-}
-
-impl SkillOrigin {
-    /// Short badge text rendered on the trailing edge of a `$` skill row.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Repo => "Repo",
-            Self::Project => "Project",
-            Self::Personal => "Personal",
-            Self::System => "System",
-            Self::Provider => "Provider",
-        }
-    }
-}
-
-/// One selectable item in the `$` skill completion panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillEntry {
-    /// Skill name without `$`.
-    pub name: String,
-    /// Single-line description.
-    pub description: String,
-    /// Source badge label.
-    pub origin: SkillOrigin,
     /// Ranking score (higher is better).
     pub score: u32,
 }
@@ -373,12 +204,14 @@ pub fn completion_choice_at(
             let thinking = entry
                 .effective_thinking(override_index)
                 .and_then(|level| entry.thinking_levels.get(level));
-            Some(entry.to_choice(thinking))
+            let (target, label) = entry.prompt_ref(thinking);
+            Some(CompletionChoice::Pill { target, label })
         }
         CompletionKind::Thread => {
             let list = matching_threads_and_tasks(model, &token.query);
             let entry = list.get(index)?;
-            Some(thread_mention_to_choice(entry))
+            let (target, label) = entry.prompt_ref();
+            Some(CompletionChoice::Pill { target, label })
         }
         CompletionKind::Skill => {
             let list = matching_skills(model, &token.query);
@@ -408,7 +241,8 @@ pub fn completion_model_choice(
     let list = matching_models(model, &token.query);
     let entry = list.get(index)?;
     let thinking = thinking_index.and_then(|level| entry.thinking_levels.get(level));
-    Some(entry.to_choice(thinking))
+    let (target, label) = entry.prompt_ref(thinking);
+    Some(CompletionChoice::Pill { target, label })
 }
 
 fn file_to_choice(file: &FileSearchMatch) -> CompletionChoice {
@@ -424,16 +258,5 @@ fn file_to_choice(file: &FileSearchMatch) -> CompletionChoice {
             directory: file.kind == FileSearchKind::Directory,
         },
         label: format!("@{short}"),
-    }
-}
-
-fn thread_mention_to_choice(entry: &ThreadMentionEntry) -> CompletionChoice {
-    let target = match &entry.kind {
-        ThreadMentionKind::Thread { id, .. } => PromptRef::Thread { thread: *id },
-        ThreadMentionKind::Task { id, .. } => PromptRef::Task { task: *id },
-    };
-    CompletionChoice::Pill {
-        target,
-        label: format!("&{}", entry.title),
     }
 }

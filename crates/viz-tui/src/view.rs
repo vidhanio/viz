@@ -439,13 +439,7 @@ fn location(app: &App) -> Vec<Span<'static>> {
                 .as_ref()
                 .and_then(|state| state.project.clone())
                 .or_else(|| app.settings.project.clone())?;
-            app.workspace
-                .as_ref()?
-                .projects
-                .iter()
-                .find(|candidate| candidate.path == project)?
-                .branch
-                .clone()
+            app.workspace.as_ref()?.project(&project)?.branch.clone()
         });
     let mut left = vec![Span::styled(directory, theme::dim())];
     if let Some(branch) = branch {

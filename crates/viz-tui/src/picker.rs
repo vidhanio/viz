@@ -1,10 +1,7 @@
 //! A filterable list for choosing a thread, model, or setting.
 
-use nucleo_matcher::{
-    Config, Matcher, Utf32Str,
-    pattern::{CaseMatching, Normalization, Pattern},
-};
 use ratatui::text::{Line, Span};
+use viz_client::filter::FuzzyRanker;
 
 use super::theme;
 
@@ -119,21 +116,17 @@ impl<T> Picker<T> {
     }
 
     fn filter(&mut self) {
-        if self.query.trim().is_empty() {
+        let ranker = FuzzyRanker::new(&self.query, false);
+        if ranker.is_empty() {
             self.matches = (0..self.items.len()).collect();
         } else {
-            let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
-            let mut matcher = Matcher::new(Config::DEFAULT);
-            let mut buffer = Vec::new();
             let mut scored: Vec<(usize, u32)> = self
                 .items
                 .iter()
                 .enumerate()
                 .filter_map(|(index, item)| {
                     let haystack = format!("{} {}", item.label, item.detail);
-                    pattern
-                        .score(Utf32Str::new(&haystack, &mut buffer), &mut matcher)
-                        .map(|score| (index, score))
+                    ranker.score(&haystack).map(|score| (index, score))
                 })
                 .collect();
             scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));

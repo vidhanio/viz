@@ -613,14 +613,10 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             .map(|diff| Outcome::Diff { thread, diff }),
         Job::History { thread, before } => load_history(&client, thread, before).await,
         // A failed fetch is reported in the outcome, leaving the entry trimmed.
-        Job::Hydrate {
+        Job::Hydrate { thread, entry } => Ok(Outcome::Hydrated {
             thread,
             entry,
-            payload,
-        } => Ok(Outcome::Hydrated {
-            thread,
-            entry,
-            data: hydrate(content, thread, payload).await,
+            data: hydrate(content, thread, entry).await,
         }),
         Job::Resume(thread) => done(&client, &ResumeThread { thread }).await,
         Job::Triage(triage) => done(&client, &triage).await,

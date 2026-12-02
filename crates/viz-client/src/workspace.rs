@@ -1,0 +1,379 @@
+//! Pure indexed replica of a server environment's workspace (`projects`,
+//! `threads`, `drafts`, and `tasks`) with optional optimistic client edits.
+
+use std::collections::BTreeMap;
+
+use viz_protocol::{
+    Draft, DraftId, Project, Task, TaskId, ThreadId, ThreadSummary, WorkspaceChange,
+    WorkspaceSnapshot,
+};
+
+use crate::core::Overlay;
+
+/// Indexed client replica of one environment's `workspace.watch` state.
+///
+/// Projects and threads keep O(log n) lookup maps alongside display-order
+/// vectors, drafts are indexed by [`DraftId`], tasks keep newest-first order,
+/// and optimistic edits in [`Self::edits`] overlay server values until the
+/// server revision catches up.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceReplica {
+    /// Latest applied server workspace revision (`0` before first snapshot).
+    pub rev: u64,
+    projects: BTreeMap<String, Project>,
+    project_order: Vec<String>,
+    threads: BTreeMap<ThreadId, ThreadSummary>,
+    thread_order: Vec<ThreadId>,
+    drafts: BTreeMap<DraftId, Draft>,
+    tasks: Vec<Task>,
+    /// Optimistic client-side edits layered over server state until the server
+    /// revision catches up.
+    pub edits: Overlay,
+}
+
+impl WorkspaceReplica {
+    /// Builds a replica from a full [`WorkspaceSnapshot`] at revision `rev`.
+    #[must_use]
+    pub fn from_snapshot(rev: u64, snapshot: WorkspaceSnapshot) -> Self {
+        let mut replica = Self::default();
+        replica.apply_snapshot(rev, snapshot);
+        replica
+    }
+
+    /// Replaces server-owned collections from `snapshot` and advances
+    /// [`Self::edits`] to `rev`.
+    pub fn apply_snapshot(&mut self, rev: u64, snapshot: WorkspaceSnapshot) {
+        self.rev = rev;
+        self.edits.advance(rev);
+        self.set_projects(snapshot.projects);
+        self.set_threads(snapshot.threads);
+        self.set_drafts(snapshot.drafts);
+        self.tasks = snapshot.tasks;
+    }
+
+    /// Advances the applied revision and expires reconciled optimistic edits.
+    pub fn advance_rev(&mut self, rev: u64) {
+        self.rev = rev;
+        self.edits.advance(rev);
+    }
+
+    /// Applies one incremental [`WorkspaceChange`] delta.
+    pub fn apply_change(&mut self, change: WorkspaceChange) {
+        match change {
+            WorkspaceChange::ThreadUpsert { thread } => self.upsert_thread(*thread),
+            WorkspaceChange::ThreadRemoved { thread } => {
+                self.remove_thread(thread);
+            }
+            WorkspaceChange::ProjectUpsert { project } => self.upsert_project(*project),
+            WorkspaceChange::ProjectRemoved { project } => {
+                self.remove_project(&project);
+            }
+            WorkspaceChange::DraftUpsert { draft } => self.upsert_draft(*draft),
+            WorkspaceChange::DraftRemoved { draft } => {
+                self.remove_draft(draft);
+            }
+            WorkspaceChange::TaskUpsert { task } => self.upsert_task(*task),
+            WorkspaceChange::TaskRemoved { task } => self.remove_task(task),
+            WorkspaceChange::Resync => {}
+        }
+    }
+
+    /// Clears all server-synchronized collections and optimistic edits.
+    pub fn clear(&mut self) {
+        self.rev = 0;
+        self.edits.clear();
+        self.projects.clear();
+        self.project_order.clear();
+        self.threads.clear();
+        self.thread_order.clear();
+        self.drafts.clear();
+        self.tasks.clear();
+    }
+
+    // ----- Projects ----------------------------------------------------
+
+    /// Replaces cached projects while preserving caller order.
+    pub fn set_projects(&mut self, projects: Vec<Project>) {
+        self.projects.clear();
+        self.project_order.clear();
+        self.project_order.reserve(projects.len());
+        for project in projects {
+            let path = project.path.clone();
+            if self.projects.insert(path.clone(), project).is_none() {
+                self.project_order.push(path);
+            }
+        }
+    }
+
+    /// Appends a project at the end of display order (e.g. scene fixtures).
+    pub fn push_project(&mut self, project: Project) {
+        let path = project.path.clone();
+        if self.projects.insert(path.clone(), project).is_none() {
+            self.project_order.push(path);
+        }
+    }
+
+    /// Inserts or replaces a project and keeps display order sorted by
+    /// `(name, path)`.
+    pub fn upsert_project(&mut self, project: Project) {
+        let path = project.path.clone();
+        if self.projects.insert(path.clone(), project).is_none() {
+            self.project_order.push(path);
+        }
+        self.project_order.sort_unstable_by(|a, b| {
+            let pa = self.projects.get(a);
+            let pb = self.projects.get(b);
+            match (pa, pb) {
+                (Some(pa), Some(pb)) => pa.name.cmp(&pb.name).then_with(|| pa.path.cmp(&pb.path)),
+                _ => a.cmp(b),
+            }
+        });
+    }
+
+    /// Removes a project and returns its prior position and value for rollback.
+    pub fn remove_project(&mut self, path: &str) -> Option<(usize, Project)> {
+        let project = self.projects.remove(path)?;
+        let index = self
+            .project_order
+            .iter()
+            .position(|known| known == path)
+            .unwrap_or_default();
+        if index < self.project_order.len() && self.project_order[index] == path {
+            self.project_order.remove(index);
+        }
+        Some((index, project))
+    }
+
+    /// Removes all cached projects.
+    pub fn clear_projects(&mut self) {
+        self.projects.clear();
+        self.project_order.clear();
+    }
+
+    /// Looks up a project by its absolute path, preferring pending optimistic
+    /// edits.
+    #[must_use]
+    pub fn project(&self, path: &str) -> Option<&Project> {
+        self.edits
+            .projects
+            .get(path)
+            .map(|edit| &edit.value)
+            .or_else(|| self.projects.get(path))
+    }
+
+    /// Projects in display order.
+    pub fn projects(&self) -> impl Iterator<Item = &Project> {
+        self.project_order
+            .iter()
+            .filter_map(|path| self.project(path))
+    }
+
+    /// Whether any projects are cached.
+    #[must_use]
+    pub fn has_projects(&self) -> bool {
+        !self.projects.is_empty()
+    }
+
+    // ----- Threads -----------------------------------------------------
+
+    /// Replaces cached thread summaries while preserving caller order.
+    pub fn set_threads(&mut self, threads: Vec<ThreadSummary>) {
+        self.threads.clear();
+        self.thread_order.clear();
+        self.thread_order.reserve(threads.len());
+        for thread in threads {
+            let id = thread.id;
+            if self.threads.insert(id, thread).is_none() {
+                self.thread_order.push(id);
+            }
+        }
+    }
+
+    /// Inserts or updates a single thread summary in place (newest first on
+    /// insert).
+    pub fn upsert_thread(&mut self, thread: ThreadSummary) {
+        let id = thread.id;
+        if self.threads.insert(id, thread).is_none() {
+            self.thread_order.insert(0, id);
+        }
+    }
+
+    /// Removes one thread summary by id.
+    pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
+        let removed = self.threads.remove(&id)?;
+        self.thread_order.retain(|known| *known != id);
+        Some(removed)
+    }
+
+    /// Retains only thread summaries matching `predicate`.
+    pub fn retain_threads(&mut self, mut predicate: impl FnMut(&ThreadSummary) -> bool) {
+        self.threads.retain(|_, thread| predicate(thread));
+        self.thread_order.retain(|id| self.threads.contains_key(id));
+    }
+
+    /// Clears all cached thread summaries.
+    pub fn clear_threads(&mut self) {
+        self.threads.clear();
+        self.thread_order.clear();
+    }
+
+    /// Looks up a thread summary by id, preferring pending optimistic edits.
+    #[must_use]
+    pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
+        self.edits
+            .threads
+            .get(&id)
+            .map(|edit| &edit.value)
+            .or_else(|| self.threads.get(&id))
+    }
+
+    /// Mutable lookup for a stored thread summary by id.
+    pub fn summary_mut(&mut self, id: ThreadId) -> Option<&mut ThreadSummary> {
+        self.threads.get_mut(&id)
+    }
+
+    /// Thread summaries in display order.
+    pub fn threads(&self) -> impl Iterator<Item = &ThreadSummary> {
+        self.thread_order.iter().filter_map(|id| self.summary(*id))
+    }
+
+    /// Number of cached threads.
+    #[must_use]
+    pub fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    // ----- Drafts ------------------------------------------------------
+
+    /// Replaces cached server drafts.
+    pub fn set_drafts(&mut self, drafts: Vec<Draft>) {
+        self.drafts.clear();
+        for draft in drafts {
+            self.drafts.insert(draft.id, draft);
+        }
+    }
+
+    /// Inserts or updates one draft.
+    pub fn upsert_draft(&mut self, draft: Draft) {
+        self.drafts.insert(draft.id, draft);
+    }
+
+    /// Removes one draft by id.
+    pub fn remove_draft(&mut self, id: DraftId) -> Option<Draft> {
+        self.drafts.remove(&id)
+    }
+
+    /// Looks up one draft by id.
+    #[must_use]
+    pub fn draft(&self, id: DraftId) -> Option<&Draft> {
+        self.drafts.get(&id)
+    }
+
+    /// Iterates cached server drafts.
+    pub fn drafts(&self) -> impl Iterator<Item = &Draft> {
+        self.drafts.values()
+    }
+
+    // ----- Tasks -------------------------------------------------------
+
+    /// Replaces cached delegated tasks.
+    pub fn set_tasks(&mut self, tasks: Vec<Task>) {
+        self.tasks = tasks;
+    }
+
+    /// Inserts or updates one delegated task (newest first on insert).
+    pub fn upsert_task(&mut self, task: Task) {
+        if let Some(existing) = self.tasks.iter_mut().find(|item| item.id == task.id) {
+            *existing = task;
+        } else {
+            self.tasks.insert(0, task);
+        }
+    }
+
+    /// Removes a delegated task by id.
+    pub fn remove_task(&mut self, id: TaskId) {
+        self.tasks.retain(|task| task.id != id);
+    }
+
+    /// Cached delegated tasks.
+    #[must_use]
+    pub fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+
+    /// Mutable access to cached delegated tasks.
+    pub const fn tasks_mut(&mut self) -> &mut Vec<Task> {
+        &mut self.tasks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{Lifecycle, ProjectId, ProjectSettings, Shelf, ThreadStatus};
+
+    use super::*;
+
+    fn project(path: &str, name: &str) -> Project {
+        Project {
+            id: ProjectId::new(),
+            settings: ProjectSettings::default(),
+            path: path.into(),
+            name: name.into(),
+            created_at: 0,
+            git: true,
+            branch: None,
+        }
+    }
+
+    fn thread(id: u128, title: &str) -> ThreadSummary {
+        ThreadSummary {
+            id: ThreadId::from_u128(id),
+            title: title.into(),
+            harness: "claude".into(),
+            harness_name: "Claude".into(),
+            model: None,
+            thinking: None,
+            project: None,
+            worktree: None,
+            parent: None,
+            parent_environment: None,
+            status: ThreadStatus::Idle,
+            shelf: Shelf::Active,
+            attention: None,
+            waiting_on: 0,
+            lifecycle: Lifecycle::default(),
+            last_input_at: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn applies_snapshot_and_incremental_changes() {
+        let mut replica = WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: vec![project("/b", "Beta")],
+                drafts: Vec::new(),
+                threads: vec![thread(1, "First")],
+                tasks: Vec::new(),
+            },
+        );
+        replica.apply_change(WorkspaceChange::ProjectUpsert {
+            project: Box::new(project("/a", "Alpha")),
+        });
+        let names: Vec<&str> = replica.projects().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Alpha", "Beta"]);
+
+        replica.apply_change(WorkspaceChange::ThreadUpsert {
+            thread: Box::new(thread(2, "Second")),
+        });
+        let titles: Vec<&str> = replica.threads().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Second", "First"]);
+
+        replica.apply_change(WorkspaceChange::ThreadRemoved {
+            thread: ThreadId::from_u128(1),
+        });
+        assert_eq!(replica.thread_count(), 1);
+        assert!(replica.summary(ThreadId::from_u128(1)).is_none());
+    }
+}

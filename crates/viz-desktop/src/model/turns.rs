@@ -52,8 +52,6 @@ pub struct WorkStats {
     pub groups: usize,
     /// Total work steps (tools + thoughts) across all bursts.
     pub total_steps: usize,
-    /// Settled (non-streaming, non-running) work steps across all bursts.
-    pub settled_steps: usize,
     /// Failed tool calls across all bursts.
     pub failures: usize,
     /// True when every work item in this turn is a thought.
@@ -311,7 +309,6 @@ impl<'a> TurnAccumulator<'a> {
             work: WorkStats {
                 groups: 0,
                 total_steps: 0,
-                settled_steps: 0,
                 failures: 0,
                 only_thought: true,
             },
@@ -374,9 +371,6 @@ impl<'a> TurnAccumulator<'a> {
         group.items.push((index, streaming));
         self.work.only_thought = false;
         self.work.total_steps += 1;
-        if !live_item {
-            self.work.settled_steps += 1;
-        }
     }
 
     fn push(&mut self, index: usize, item: &TimelineItem, streaming: bool) {
@@ -426,9 +420,6 @@ impl<'a> TurnAccumulator<'a> {
                 group.has_live |= streaming;
                 group.items.push((index, streaming));
                 self.work.total_steps += 1;
-                if !streaming {
-                    self.work.settled_steps += 1;
-                }
             }
             TimelineItem::Tool(tool) => self.push_tool(index, tool, streaming),
             TimelineItem::Plan(plan) => {

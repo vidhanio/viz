@@ -1,24 +1,31 @@
-//! Pure transcript data model: user prompts, assistant prose/reasoning,
-//! rich tool records, plans, compactions, media, and run ends.
+//! Pure transcript read model shared by viz clients: user prompts,
+//! coalesced assistant prose and reasoning, rich tool records, deduplicated
+//! plans and compactions, media, and run ends.
+
+mod fold;
+mod tool;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use viz_client::protocol::{
-    Compaction, Entry, EntryId, Media, Plan, RunEnd, Segment, TaskId, ToolCall,
+use viz_protocol::{
+    Compaction, Entry, EntryId, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch, Segment,
+    StopReason, TaskId, ToolCall, ToolPayload,
 };
+
+use crate::present::ToolAction;
 
 static NEXT_TRANSCRIPT_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn next_transcript_id() -> u64 {
+fn next_transcript_id() -> u64 {
     NEXT_TRANSCRIPT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Metadata paired 1:1 with each live item in [`Transcript::acp_partial`] so
-/// streaming [`viz_client::protocol::LiveDelta`] patches update only the
-/// changed entry in place without rebuilding the live tail.
+/// streaming [`viz_protocol::LiveDelta`] patches update only the changed entry
+/// in place without rebuilding the live tail.
 #[derive(Debug, Clone)]
 pub(super) struct LiveEntryMeta {
     pub(super) wire_key: String,
@@ -40,7 +47,19 @@ pub(super) enum LeadingPrefix {
     TurnSeen,
 }
 
-/// A thread's transcript window and live uncommitted ACP tail.
+/// A `ToolUpdate` held for a tool entry outside the loaded window:
+/// `(update entry, record, full bytes)`.
+pub(super) type OrphanUpdate = (EntryId, ToolCall, Option<u64>);
+
+/// A thread's folded transcript window and reconciled live uncommitted ACP
+/// tail.
+///
+/// Adjacent `Body::Text` and `Body::Thought` segments belonging to the same
+/// streamed message are coalesced without a separator (both among committed
+/// entries and across the committed/live boundary), `ToolUpdate`s are folded in
+/// place (or buffered as orphans until their older page loads), repeated `Plan`
+/// and `Compaction` revisions update in place, and older pages splice cleanly
+/// across mid-turn boundaries.
 #[derive(Debug, Clone)]
 pub struct Transcript {
     /// Unique monotonic identity for this transcript instance, ensuring
@@ -57,15 +76,22 @@ pub struct Transcript {
     pub live_rev: u64,
     /// Committed timeline items in transcript order.
     pub items: Vec<TimelineItem>,
+    /// Per-item monotonic revision aligned 1:1 with [`Self::items`], bumped
+    /// whenever that slot is created or mutated in place.
+    pub(super) item_revs: Vec<u64>,
+    /// Next per-item revision number to assign.
+    pub(super) next_item_rev: u64,
     /// Exclusive cursor for the next page of older entries.
     pub before: Option<EntryId>,
+    /// Committed entry ids already folded into this transcript, making
+    /// reconnect resync baselines idempotent without discarding hydrated data.
+    pub(super) seen_entries: HashSet<EntryId>,
     pub(super) message_rows: BTreeMap<EntryId, String>,
     /// O(1) index from committed [`EntryId`] to its slot in [`Self::items`],
     /// eliminating linear scans on `ToolUpdate` and content-plane hydration.
     pub(super) entry_indices: HashMap<EntryId, usize>,
     /// Tool call ids already committed in the active turn (`acp_start..`),
-    /// giving O(1) deduplication in `reconcile_live_after_commit` and
-    /// `upsert_live_entry` instead of an O(T²) scan.
+    /// giving O(1) deduplication when reconciling live entries.
     pub(super) committed_turn_tools: HashSet<String>,
     pub(super) plan: Option<(Option<String>, usize)>,
     pub(super) ended_run: bool,
@@ -95,12 +121,7 @@ pub struct Transcript {
     pub(super) leading_prefix: LeadingPrefix,
     /// Latest `ToolUpdate` per target tool entry that is not loaded yet,
     /// as `(update entry, record, full bytes)`.
-    ///
-    /// An update committed on a newer page than its tool was dropped, so
-    /// after scrolling up the tool loaded with its first (often running)
-    /// state and spun forever. [`Self::prepend`] replays these once the
-    /// target arrives. Bounded by the `ToolUpdate`s in loaded pages.
-    pub(super) orphan_updates: HashMap<EntryId, (EntryId, ToolCall, Option<u64>)>,
+    pub(super) orphan_updates: HashMap<EntryId, OrphanUpdate>,
 }
 
 impl Default for Transcript {
@@ -111,7 +132,10 @@ impl Default for Transcript {
             committed_append_rev: 0,
             live_rev: 0,
             items: Vec::new(),
+            item_revs: Vec::new(),
+            next_item_rev: 1,
             before: None,
+            seen_entries: HashSet::new(),
             message_rows: BTreeMap::new(),
             entry_indices: HashMap::new(),
             committed_turn_tools: HashSet::new(),
@@ -129,6 +153,69 @@ impl Default for Transcript {
             leading_prefix: LeadingPrefix::Empty,
             orphan_updates: HashMap::new(),
         }
+    }
+}
+
+impl Transcript {
+    /// Finds the displayed transcript row key for a committed search result.
+    #[must_use]
+    pub fn message_row(&self, entry: EntryId) -> Option<&str> {
+        self.message_rows.get(&entry).map(String::as_str)
+    }
+
+    /// Monotonic revision of the committed item at `index`, bumped on creation
+    /// and every in-place mutation (coalesced segment, `ToolUpdate`, `Plan` or
+    /// `Compaction` revision, hydration, or abandonment).
+    #[must_use]
+    pub fn item_rev(&self, index: usize) -> u64 {
+        self.item_revs.get(index).copied().unwrap_or(0)
+    }
+
+    /// Whether `entry` has already been folded into this transcript.
+    #[must_use]
+    pub fn has_entry(&self, entry: EntryId) -> bool {
+        self.seen_entries.contains(&entry)
+    }
+
+    /// The newest unsettled tool call's title in the active turn, for status
+    /// indicators.
+    #[must_use]
+    pub fn running_tool(&self) -> Option<&str> {
+        for item in self.acp_partial.iter().rev() {
+            if let TimelineItem::Tool(tool) = item
+                && matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
+            {
+                return Some(tool.record.title.as_str());
+            }
+        }
+        for item in self.items.iter().rev() {
+            match item {
+                TimelineItem::TurnEnd(_) => break,
+                TimelineItem::Tool(tool)
+                    if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) =>
+                {
+                    return Some(tool.record.title.as_str());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The latest assistant prose or settled run answer in the transcript.
+    #[must_use]
+    pub fn last_answer(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|item| match item {
+            TimelineItem::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+            TimelineItem::TurnEnd(run) if !run.answer.is_empty() => Some(run.answer.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Iterates `(entry_id, full_bytes)` for every committed item whose wire
+    /// projection was trimmed and can be hydrated over the content plane.
+    pub fn partial_entries(&self) -> impl Iterator<Item = (EntryId, u64)> + '_ {
+        self.items.iter().filter_map(TimelineItem::partial_entry)
     }
 }
 
@@ -179,7 +266,7 @@ impl ErrorKind {
     }
 }
 
-/// One timeline row.
+/// One folded transcript row.
 #[derive(Debug, Clone)]
 pub enum TimelineItem {
     /// Something the user wrote.
@@ -188,6 +275,8 @@ pub enum TimelineItem {
     Text {
         /// Stable element key.
         key: String,
+        /// Key of the first segment in this streamed message, for coalescing.
+        message: String,
         /// The Markdown source.
         text: String,
         /// Unix ms of first chunk, when reported.
@@ -195,10 +284,12 @@ pub enum TimelineItem {
         /// Unix ms of last chunk, when reported.
         ended_at: Option<i64>,
     },
-    /// The assistant's reasoning, collapsed inside the turn fold.
+    /// The assistant's reasoning.
     Thinking {
         /// Stable element key.
         key: String,
+        /// Key of the first segment in this streamed message, for coalescing.
+        message: String,
         /// The reasoning text (empty when redacted).
         text: String,
         /// Unix ms of first chunk, when reported.
@@ -227,7 +318,7 @@ pub enum TimelineItem {
         /// Stable element key.
         key: String,
         /// Typed wire stop reason.
-        stop_reason: viz_client::protocol::StopReason,
+        stop_reason: StopReason,
         /// Human-readable stop reason.
         text: String,
     },
@@ -301,6 +392,26 @@ impl TimelineItem {
             | Self::TurnEnd(_) => None,
         }
     }
+
+    pub(super) fn from_segment(key: String, segment: Segment, thinking: bool) -> Self {
+        if thinking {
+            Self::Thinking {
+                key,
+                message: segment.message,
+                text: segment.text,
+                started_at: segment.started_at,
+                ended_at: segment.ended_at,
+            }
+        } else {
+            Self::Text {
+                key,
+                message: segment.message,
+                text: segment.text,
+                started_at: segment.started_at,
+                ended_at: segment.ended_at,
+            }
+        }
+    }
 }
 
 /// Something the user wrote.
@@ -313,7 +424,7 @@ pub struct User {
     /// Stored byte size when the wire prompt was trimmed; cleared once
     /// hydrated over the content plane.
     pub full: Option<u64>,
-    pub prompt: viz_client::protocol::Prompt,
+    pub prompt: Prompt,
     /// Whether this prompt arrived while a prior run was active (steer).
     pub steered: bool,
 }
@@ -386,6 +497,8 @@ pub struct TaskResultRow {
     pub status: String,
     /// The task's result or error.
     pub detail: String,
+    /// Raw delivery text as sent by the server.
+    pub raw: String,
 }
 
 impl TaskResultRow {
@@ -411,6 +524,7 @@ impl TaskResultRow {
             title: title.to_owned(),
             status: status.to_owned(),
             detail: detail.trim().to_owned(),
+            raw: text.to_owned(),
         }
     }
 }
@@ -430,7 +544,7 @@ pub enum ToolBadge {
     Abandoned,
 }
 
-/// A rich tool call row projected from wire [`viz_client::protocol::ToolCall`].
+/// A rich tool call row projected from wire [`ToolCall`].
 #[derive(Debug, Clone)]
 pub struct ToolRow {
     /// Stable element key.
@@ -442,9 +556,9 @@ pub struct ToolRow {
     /// Normalized category/tool name.
     pub name: String,
     /// Semantic action derived from the wire payload.
-    pub action: super::ToolAction,
+    pub action: ToolAction,
     /// Primary file target for titles and previews.
-    pub target: Option<viz_client::protocol::FileTarget>,
+    pub target: Option<FileTarget>,
     /// One-line summary of the arguments.
     pub summary: String,
     /// Recognized shell command text, never a serialized arguments object.
@@ -469,36 +583,9 @@ pub struct ToolRow {
     pub full: Option<u64>,
 }
 
-impl TimelineItem {
-    pub(super) fn from_segment(key: String, segment: Segment, thinking: bool) -> Self {
-        if thinking {
-            Self::Thinking {
-                key,
-                text: segment.text,
-                started_at: segment.started_at,
-                ended_at: segment.ended_at,
-            }
-        } else {
-            Self::Text {
-                key,
-                text: segment.text,
-                started_at: segment.started_at,
-                ended_at: segment.ended_at,
-            }
-        }
-    }
-}
-
-impl Transcript {
-    /// Finds the displayed transcript row for a committed search result.
-    pub fn message_row(&self, entry: EntryId) -> Option<&str> {
-        self.message_rows.get(&entry).map(String::as_str)
-    }
-}
-
 impl ToolRow {
-    pub fn search_matches(&self) -> &[viz_client::protocol::SearchMatch] {
-        use viz_client::protocol::ToolPayload;
+    #[must_use]
+    pub fn search_matches(&self) -> &[SearchMatch] {
         match &self.record.payload {
             ToolPayload::Search { matches, .. } | ToolPayload::Fetch { matches, .. } => matches,
             _ => &[],

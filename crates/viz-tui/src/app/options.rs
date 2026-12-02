@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
+    options::{OptionRole, category_role, model_name, option_role},
     present,
     protocol::{
         Attention, ConfigOption, ConfigureThread, DeleteThread, DependentChoice, DependentOption,
@@ -18,8 +19,6 @@ use viz_client::{
 use super::{App, Choice, Effect, Job, Pick, THREADS};
 use crate::picker::{Item, Picker, truncate};
 
-/// Option categories with their own commands, left out of `/settings`.
-const DEDICATED: &[&str] = &["model", "thought_level", "mode"];
 /// Title of the unified harness/model picker so `Tab` can cycle harness filter.
 const HARNESS_MODELS: &str = "Harness & Model";
 
@@ -56,14 +55,15 @@ impl App {
     /// The live option of a category, or the catalog's for a new thread with
     /// the choices made so far.
     pub fn option(&self, category: &str) -> Option<ConfigOption> {
+        let wanted = category_role(Some(category));
+        let matches = |option: &ConfigOption| {
+            option.category.as_deref() == Some(category)
+                || (wanted != OptionRole::Other && option_role(option) == wanted)
+        };
         if let Some(state) = &self.state {
-            return state
-                .options
-                .iter()
-                .find(|option| option.category.as_deref() == Some(category))
-                .cloned();
+            return state.options.iter().find(|opt| matches(opt)).cloned();
         }
-        if category == "thought_level"
+        if wanted == OptionRole::Thinking
             && let Some(dependent) = self.model_choice().and_then(|choice| choice.thinking)
         {
             return Some(ConfigOption {
@@ -90,14 +90,11 @@ impl App {
                     .collect(),
             });
         }
-        let mut option = self
-            .options()
-            .into_iter()
-            .find(|option| option.category.as_deref() == Some(category))?;
-        let chosen = match category {
-            "model" => self.settings.model.clone(),
-            "thought_level" => self.settings.thinking.clone(),
-            _ => None,
+        let mut option = self.options().into_iter().find(matches)?;
+        let chosen = match wanted {
+            OptionRole::Model => self.settings.model.clone(),
+            OptionRole::Thinking => self.settings.thinking.clone(),
+            OptionRole::Hidden | OptionRole::Other => None,
         };
         if let Some(chosen) = chosen {
             option.value = OptionValue::Select(chosen);
@@ -132,7 +129,7 @@ impl App {
         let option = harness
             .options
             .iter()
-            .find(|option| option.category.as_deref() == Some("model"))?;
+            .find(|option| option_role(option) == OptionRole::Model)?;
         let value = self
             .settings
             .model
@@ -166,13 +163,13 @@ impl App {
                 })));
             return;
         }
-        match (category, value) {
-            (Some("model"), OptionValue::Select(value)) => {
+        match (category_role(category), value) {
+            (OptionRole::Model, OptionValue::Select(value)) => {
                 self.settings.model = Some(value);
                 self.settings.thinking = None;
                 self.maybe_fetch_harness_options();
             }
-            (Some("thought_level"), OptionValue::Select(value)) => {
+            (OptionRole::Thinking, OptionValue::Select(value)) => {
                 self.settings.thinking = Some(value);
             }
             (_, value) => {
@@ -197,7 +194,7 @@ impl App {
         let Some(model_opt) = harness
             .options
             .iter()
-            .find(|opt| opt.category.as_deref() == Some("model"))
+            .find(|opt| option_role(opt) == OptionRole::Model)
         else {
             return;
         };
@@ -227,7 +224,7 @@ impl App {
         };
         if let Some(thinking_opt) = options
             .iter()
-            .find(|opt| opt.category.as_deref() == Some("thought_level"))
+            .find(|opt| option_role(opt) == OptionRole::Thinking)
         {
             let thinking = DependentOption {
                 id: thinking_opt.id.clone(),
@@ -247,7 +244,7 @@ impl App {
             if let Some(model_opt) = harness
                 .options
                 .iter_mut()
-                .find(|opt| opt.category.as_deref() == Some("model"))
+                .find(|opt| option_role(opt) == OptionRole::Model)
                 && let Some(choice) = model_opt
                     .choices
                     .iter_mut()
@@ -259,8 +256,8 @@ impl App {
         // Merge any non-model/non-thinking options returned for the harness.
         for returned in options {
             if matches!(
-                returned.category.as_deref(),
-                Some("model" | "thought_level")
+                option_role(&returned),
+                OptionRole::Model | OptionRole::Thinking
             ) {
                 continue;
             }
@@ -360,14 +357,15 @@ impl App {
             let model_opt = harness
                 .options
                 .iter()
-                .find(|opt| opt.category.as_deref() == Some("model") && has_choices(opt));
+                .find(|opt| option_role(opt) == OptionRole::Model && has_choices(opt));
             if let Some(model_opt) = model_opt {
                 for choice in &model_opt.choices {
                     let is_current = own && current_model.as_deref() == Some(choice.value.as_str());
+                    let display = model_name(choice);
                     let label = if tab == 0 {
-                        format!("{} · {}", harness.name, choice.name)
+                        format!("{} · {display}", harness.name)
                     } else {
-                        choice.name.clone()
+                        display.to_owned()
                     };
                     let detail = [
                         choice.group.clone(),
@@ -457,12 +455,7 @@ impl App {
         let items: Vec<Item<Choice>> = self
             .options()
             .into_iter()
-            .filter(|option| {
-                option
-                    .category
-                    .as_deref()
-                    .is_none_or(|category| !DEDICATED.contains(&category))
-            })
+            .filter(|option| option_role(option) == OptionRole::Other)
             .map(|option| Item {
                 detail: [Some(value_name(&option)), option.description.clone()]
                     .into_iter()
@@ -961,12 +954,7 @@ impl App {
                 label: self
                     .workspace
                     .as_ref()
-                    .and_then(|workspace| {
-                        workspace
-                            .threads
-                            .iter()
-                            .find(|thread| thread.id == hit.thread)
-                    })
+                    .and_then(|workspace| workspace.summary(hit.thread))
                     .map_or_else(|| hit.thread.short(), |thread| thread.title.clone()),
                 detail: truncate(hit.snippet.trim(), 120),
                 preview: None,
@@ -1045,8 +1033,7 @@ impl App {
         };
         let here_project = self.settings.project.as_deref();
         let mut threads: Vec<&ThreadSummary> = workspace
-            .threads
-            .iter()
+            .threads()
             .filter(|thread| {
                 if thread.parent.is_some() {
                     return false;
@@ -1097,10 +1084,9 @@ impl App {
         });
 
         let now = jiff::Timestamp::now().as_millisecond();
-        let projects = &workspace.projects;
         threads
             .into_iter()
-            .map(|thread| resume_item(thread, projects, view, now, self.thread))
+            .map(|thread| resume_item(thread, workspace, view, now, self.thread))
             .collect()
     }
 
@@ -1257,15 +1243,14 @@ impl App {
 
 fn resume_item(
     thread: &ThreadSummary,
-    projects: &[viz_client::protocol::Project],
+    workspace: &viz_client::workspace::WorkspaceReplica,
     view: ResumeView,
     now: i64,
     current_thread: Option<viz_client::protocol::ThreadId>,
 ) -> Item<Choice> {
     let project_name = thread.project.as_deref().map(|path| {
-        projects
-            .iter()
-            .find(|project| project.path == path)
+        workspace
+            .project(path)
             .map_or(path, |project| project.name.as_str())
     });
     let (glyph, status_text) = thread_badge(thread);

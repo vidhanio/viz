@@ -43,7 +43,7 @@ impl Desktop {
                         .is_none_or(|active| active == env)
                     {
                         desktop.model.connection.environment.get_or_insert(env);
-                        desktop.model.cache_mut().tasks = tasks;
+                        desktop.model.cache_mut().workspace.set_tasks(tasks);
                     }
                 }
                 Err(viz_client::Error::Closed) => {}

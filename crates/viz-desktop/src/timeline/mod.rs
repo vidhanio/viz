@@ -476,8 +476,7 @@ fn push_turn_rows(
         }
     }
 
-    // 2. Outer turn activity header (`Working for Xs ○ 3/5 steps` or `Worked
-    //    for 22m ∨ ○ 6/6 steps`).
+    // 2. Outer turn activity header (`Working for Xs` or `Worked for 22m ∨`).
     let turn_fold_open = if projected.live {
         rows.push(RowSpec {
             key: RowKey::LiveWorking(turn.key.clone()),

@@ -22,8 +22,9 @@ use viz_client::{
         LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptRef,
         RemoveWorktree, RequestBody, RequestState, RunRequest, SaveDraft, SearchHit, TaskId,
         ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
-        UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget, limits,
+        UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
+    workspace::WorkspaceReplica,
 };
 
 mod agents;
@@ -164,8 +165,6 @@ pub enum Job {
     Hydrate {
         thread: ThreadId,
         entry: EntryId,
-        /// The stored row holding the content.
-        payload: EntryId,
     },
 }
 
@@ -298,7 +297,7 @@ pub struct Answering {
 pub struct App {
     pub ctx: Context,
     pub settings: Settings,
-    pub workspace: Option<WorkspaceSnapshot>,
+    pub workspace: Option<WorkspaceReplica>,
     pub harnesses: Vec<Harness>,
     pub environments: Vec<Environment>,
     pub thread: Option<ThreadId>,
@@ -422,11 +421,7 @@ impl App {
 
     pub fn summary(&self) -> Option<&ThreadSummary> {
         let thread = self.thread?;
-        self.workspace
-            .as_ref()?
-            .threads
-            .iter()
-            .find(|summary| summary.id == thread)
+        self.workspace.as_ref()?.summary(thread)
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -476,7 +471,10 @@ impl App {
     pub fn on_change(&mut self, change: Change) {
         match change {
             Change::WorkspaceSnapshot(snapshot) => {
-                self.workspace = Some(snapshot.state);
+                self.workspace = Some(WorkspaceReplica::from_snapshot(
+                    snapshot.seq,
+                    snapshot.state,
+                ));
                 if self.thread.is_none() {
                     self.load_launch_draft();
                 }
@@ -484,10 +482,11 @@ impl App {
                     self.open_threads();
                 }
             }
-            Change::Workspace { changes, .. } => {
+            Change::Workspace { seq, changes } => {
                 if let Some(workspace) = &mut self.workspace {
+                    workspace.advance_rev(seq);
                     for change in changes {
-                        workspace.apply(change);
+                        workspace.apply_change(change);
                     }
                 }
             }
@@ -495,7 +494,7 @@ impl App {
                 let state = *state;
                 let ingested = self
                     .transcript
-                    .baseline(state.page, state.state.live.clone());
+                    .baseline(state.page, state.state.live.as_ref());
                 self.set_state(state.state);
                 self.apply_ingested(ingested);
                 self.load_draft(thread);
@@ -744,7 +743,6 @@ impl App {
                 self.effects.push(Effect::Job(Job::Hydrate {
                     thread,
                     entry: request.entry,
-                    payload: request.payload,
                 }));
             }
         }
@@ -1546,7 +1544,7 @@ mod tests {
         );
         assert!(app.take_effects().iter().any(|effect| matches!(
             effect,
-            Effect::Job(Job::Hydrate { entry, payload, .. }) if *entry == trimmed && *payload == trimmed
+            Effect::Job(Job::Hydrate { entry, .. }) if *entry == trimmed
         )));
 
         let full = EntryData::Transcript(finished_tool("t:0", "first lines\nthe real ending"));
@@ -1768,17 +1766,20 @@ mod tests {
                 last_input_at: None,
                 updated_at: i64::try_from(id).unwrap_or(0),
             };
-        app.workspace = Some(WorkspaceSnapshot {
-            projects: Vec::new(),
-            threads: vec![
-                make(1, "Here", "/repo/a", Shelf::Active, false),
-                make(2, "Other", "/repo/b", Shelf::Active, false),
-                make(3, "Finished", "/repo/a", Shelf::Settled, false),
-                make(4, "Old", "/repo/a", Shelf::Settled, true),
-            ],
-            tasks: Vec::new(),
-            drafts: Vec::new(),
-        });
+        app.workspace = Some(WorkspaceReplica::from_snapshot(
+            1,
+            viz_client::protocol::WorkspaceSnapshot {
+                projects: Vec::new(),
+                threads: vec![
+                    make(1, "Here", "/repo/a", Shelf::Active, false),
+                    make(2, "Other", "/repo/b", Shelf::Active, false),
+                    make(3, "Finished", "/repo/a", Shelf::Settled, false),
+                    make(4, "Old", "/repo/a", Shelf::Settled, true),
+                ],
+                tasks: Vec::new(),
+                drafts: Vec::new(),
+            },
+        ));
         app.open_threads();
         let tab0 = app
             .pick

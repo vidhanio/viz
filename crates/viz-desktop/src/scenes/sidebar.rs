@@ -342,10 +342,10 @@ fn seed_triage_workspace(m: &mut Model) {
         options: Vec::new(),
         commands: Vec::new(),
     }];
-    cache.tasks = vec![
+    cache.workspace.set_tasks(vec![
         sample_task(41, 32, 41, TaskStatus::Running, "Compare markdown exports"),
         sample_task(42, 32, 42, TaskStatus::Completed, "Review CRLF edge cases"),
-    ];
+    ]);
 
     select_preview(m, ThreadId::from_u128(32));
     let open = m.cache_mut().open_thread_mut(ThreadId::from_u128(32));

@@ -272,7 +272,7 @@ impl Desktop {
                 preview.body =
                     crate::model::timeline::FilePreviewBody::Error("Server disconnected".into());
             }
-            self.model.cache_mut().edits.clear();
+            self.model.cache_mut().workspace.edits.clear();
             self.model.composer.model_menu.loading_levels = None;
             self.model.connection.reset_session(SessionId(0));
             self.model.selection.watch = WatchPhase::Closed;
@@ -360,11 +360,10 @@ impl Desktop {
                 None
             });
         let cache = self.model.cache_mut();
-        cache.rev = rev;
-        cache.edits.advance(rev);
+        cache.workspace.advance_rev(rev);
         cache.set_projects(projects);
         cache.set_threads(threads);
-        cache.tasks = tasks;
+        cache.workspace.set_tasks(tasks);
         if self.model.connected()
             && self.model.selection.new_thread().is_none()
             && self
@@ -410,14 +409,24 @@ impl Desktop {
                     }
                     self.model.cache_mut().remove_thread(thread);
                     self.model.cache_mut().drafts.remove(&thread);
-                    self.model.cache_mut().edits.threads.remove(&thread);
+                    self.model
+                        .cache_mut()
+                        .workspace
+                        .edits
+                        .threads
+                        .remove(&thread);
                 }
                 WorkspaceChange::ProjectUpsert { project } => {
                     self.model.cache_mut().upsert_project(*project);
                 }
                 WorkspaceChange::ProjectRemoved { project } => {
                     self.model.cache_mut().remove_project(&project);
-                    self.model.cache_mut().edits.projects.remove(&project);
+                    self.model
+                        .cache_mut()
+                        .workspace
+                        .edits
+                        .projects
+                        .remove(&project);
                 }
                 WorkspaceChange::DraftUpsert { draft } => self.model.upsert_draft(*draft, rev),
                 WorkspaceChange::DraftRemoved { draft } => self.model.remove_draft(draft, rev),
@@ -431,8 +440,8 @@ impl Desktop {
             }
         }
         let cache = self.model.cache_mut();
-        cache.rev = cache.rev.max(rev);
-        cache.edits.advance(rev);
+        cache.workspace.rev = cache.workspace.rev.max(rev);
+        cache.workspace.edits.advance(rev);
         if selected_removed
             && self.model.connected()
             && self.model.selection.new_thread().is_none()

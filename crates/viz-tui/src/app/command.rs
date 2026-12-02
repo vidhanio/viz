@@ -227,9 +227,7 @@ impl App {
             let label = if local {
                 self.workspace
                     .as_ref()
-                    .and_then(|workspace| {
-                        workspace.threads.iter().find(|thread| thread.id == parent)
-                    })
+                    .and_then(|workspace| workspace.summary(parent))
                     .map_or_else(|| parent.short(), |thread| thread.title.clone())
             } else {
                 format!(

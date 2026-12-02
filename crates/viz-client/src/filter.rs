@@ -1,6 +1,7 @@
-//! The one search ranker every list uses (palette, pickers, sidebar filter,
-//! project settings, model picker, and composer completions), so the same
-//! query matches and orders results the same way everywhere.
+//! Shared `nucleo-matcher` fuzzy ranker and case-insensitive comparator.
+//!
+//! Used across pickers, palettes, sidebar filters, and composer completions so
+//! the same query matches and orders results identically in every client.
 
 use std::{cell::RefCell, cmp::Ordering};
 
@@ -40,6 +41,7 @@ pub fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
 ///
 /// An empty query matches everything with score `0` and never touches the
 /// matcher's scratch buffers.
+#[derive(Debug)]
 pub struct FuzzyRanker {
     active: bool,
     match_paths: bool,

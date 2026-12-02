@@ -10,10 +10,10 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
-use percent_encoding::percent_decode_str;
 use tokio::process::Command;
 use viz_client::{
     core::{DraftAttachment, RefId},
+    links::parse_file_uri,
     protocol::limits,
 };
 
@@ -161,15 +161,6 @@ pub fn parse_pasted_paths(text: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
         }
     }
     None
-}
-
-fn parse_file_uri(raw: &str) -> Option<PathBuf> {
-    let rest = raw.strip_prefix("file://")?;
-    let path_part = rest
-        .strip_prefix("localhost")
-        .or_else(|| rest.starts_with('/').then_some(rest))?;
-    let decoded = percent_decode_str(path_part).decode_utf8().ok()?;
-    Some(PathBuf::from(decoded.as_ref()))
 }
 
 fn detect_mime(path: &Path, bytes: &[u8]) -> String {

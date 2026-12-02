@@ -8,7 +8,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 /// Prefixes that continuation rows hang under.
-const MARKERS: &[&str] = &["• ", "◦ ", "▪ ", "› ", "│ ", "- ", "☐ ", "☑ ", "◐ ", "∴ "];
+const MARKERS: &[&str] = &[
+    "• ", "◦ ", "▪ ", "› ", "│ ", "> ", "- ", "☐ ", "☑ ", "◐ ", "∴ ",
+];
 
 /// Wraps every line to `width` columns.
 pub fn lines(lines: &[Line<'_>], width: u16) -> Vec<Line<'static>> {

@@ -1,18 +1,18 @@
-//! The current thread's full transcript, local notes, and live tail.
+//! The current thread's full transcript, TUI-local notes, and live tail.
 //!
-//! Unlike an append-only scrollback model, the whole transcript stays in
-//! memory so display toggles (`ctrl+o`, `ctrl+t`), terminal resizes, late
-//! tool updates, and asynchronous hydration can re-render earlier entries in
-//! place. Each committed item caches its wrapped, ANSI-encoded rows keyed by
-//! render parameters so streaming and spinner ticks avoid re-rendering old
-//! entries.
+//! Protocol folding (4 KiB text/thought coalescing, live-prefix merging,
+//! `ToolUpdate` + orphan adoption, `Plan` and `Compaction` deduplication,
+//! anchored pagination, and hydration) is owned by
+//! [`viz_client::transcript::Transcript`]. This module layers TUI-local notes
+//! (`/diff`, `/session`, banners), eager history buffering, OSC 133 marks, and
+//! per-item wrapped ANSI row caches on top.
 
 use std::collections::{HashMap, HashSet};
 
 use ratatui::text::Line;
-use viz_client::protocol::{
-    Body, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, TranscriptEntry, UsageCost,
-    limits,
+use viz_client::{
+    protocol::{Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, UsageCost, limits},
+    transcript::{TimelineItem, Transcript as ClientTranscript},
 };
 
 use super::{
@@ -25,9 +25,6 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HydrateRequest {
     pub entry: EntryId,
-    /// The stored row holding the latest content (either `entry` or its latest
-    /// `ToolUpdate`).
-    pub payload: EntryId,
 }
 
 /// Side effects discovered while ingesting committed entries.
@@ -64,7 +61,8 @@ struct EntryCacheKey {
 }
 
 #[derive(Debug)]
-struct EntryCache {
+struct ItemCache {
+    rev: u64,
     key: EntryCacheKey,
     rows: Vec<RenderedRow>,
 }
@@ -75,43 +73,28 @@ struct NoteCache {
     rows: Vec<RenderedRow>,
 }
 
+/// A TUI-local note anchored immediately after the committed item keyed by
+/// `after_key`, or before all committed items when `None` (e.g. startup
+/// banner).
 #[derive(Debug)]
-struct StoredEntry {
-    entry: Entry,
-    /// The latest stored row holding `entry`'s content.
-    payload: EntryId,
-    /// The payload already requested for auto-hydration, to avoid duplicate
-    /// fetches across reconnect resyncs.
-    hydrated_payload: Option<EntryId>,
-    cache: Option<EntryCache>,
-}
-
-#[derive(Debug)]
-struct StoredNote {
+struct AnchoredNote {
+    after_key: Option<String>,
     lines: Vec<Line<'static>>,
     cache: Option<NoteCache>,
 }
 
-#[derive(Debug)]
-enum Item {
-    Entry(Box<StoredEntry>),
-    Note(StoredNote),
-}
-
-/// The full document above the live chrome: committed entries, TUI-local notes,
-/// and the running turn's live tail.
+/// The full document above the live chrome: folded committed items, TUI-local
+/// notes, and the running turn's live tail.
 #[derive(Debug, Default)]
 pub struct Transcript {
-    items: Vec<Item>,
-    /// Index of each committed entry in [`Self::items`], by [`EntryId`].
-    index: HashMap<EntryId, usize>,
-    /// Keys of committed transcript entries, to hide their live previews.
-    committed: HashSet<String>,
-    live: Option<LiveTurn>,
+    core: ClientTranscript,
+    notes: Vec<AnchoredNote>,
+    caches: HashMap<String, ItemCache>,
+    requested_hydrates: HashSet<EntryId>,
     history: History,
-    /// Older pages fetched so far, oldest first. They join [`Self::items`]
-    /// together once the oldest arrives, so the terminal redraws its
-    /// scrollback once rather than per page.
+    /// Older pages fetched so far, oldest first. They splice once the oldest
+    /// arrives so the terminal redraws its scrollback once rather than per
+    /// page.
     older: Vec<Entry>,
 }
 
@@ -121,22 +104,27 @@ impl Transcript {
         *self = Self::default();
     }
 
-    /// Appends a TUI-local block (notice, `/diff`, `/session`, banner, etc.).
+    /// Appends a TUI-local block (notice, `/diff`, `/session`, banner, etc.),
+    /// anchored after the latest committed item currently in the transcript.
     pub fn push_note(&mut self, lines: Vec<Line<'static>>) {
         if lines.is_empty() {
             return;
         }
-        self.items
-            .push(Item::Note(StoredNote { lines, cache: None }));
+        let after_key = self.core.items.last().map(|item| item.key().to_owned());
+        self.notes.push(AnchoredNote {
+            after_key,
+            lines,
+            cache: None,
+        });
     }
 
     /// Accepts a watch baseline (initial snapshot or resync after reconnect),
     /// merging new entries and tool updates without discarding hydrated
     /// payloads or interleaved TUI-local notes. The first baseline, or one
     /// arriving while older history was loading, asks for the page before it.
-    pub fn baseline(&mut self, page: EntryPage, live: Option<LiveTurn>) -> Ingested {
-        self.live = live;
+    pub fn baseline(&mut self, page: EntryPage, live: Option<&LiveTurn>) -> Ingested {
         let mut ingested = self.append(page.entries);
+        self.core.sync_acp(live);
         match self.history {
             History::Unknown => {
                 self.history = page.before.map_or(History::Complete, History::Loading);
@@ -149,18 +137,15 @@ impl Transcript {
     }
 
     /// Accepts the page before `cursor`, asking for the next older one until
-    /// the thread's start, then places all of it before the first entry.
-    /// Pages fold tool updates into their entries, so none are skipped.
+    /// the thread's start, then splices all of it before the loaded window in
+    /// one step.
     pub fn older(&mut self, cursor: EntryId, page: EntryPage) -> Ingested {
         let mut ingested = Ingested::default();
         if self.history != History::Loading(cursor) {
             return ingested;
         }
         let mut entries = page.entries;
-        entries.retain(|entry| {
-            !matches!(entry.data, EntryData::ToolUpdate { .. })
-                && !self.index.contains_key(&entry.id)
-        });
+        entries.retain(|entry| !self.core.has_entry(entry.id));
         entries.append(&mut self.older);
         self.older = entries;
         if let Some(before) = page.before {
@@ -169,185 +154,80 @@ impl Transcript {
             return ingested;
         }
         self.history = History::Complete;
-        let mut admitted = Ingested::default();
-        let older: Vec<Item> = std::mem::take(&mut self.older)
-            .into_iter()
-            .map(|entry| Item::Entry(Box::new(self.admit(entry, &mut admitted))))
-            .collect();
-        ingested.hydrate = admitted.hydrate;
-        let at = self
-            .items
-            .iter()
-            .position(|item| matches!(item, Item::Entry(_)))
-            .unwrap_or(self.items.len());
-        self.items.splice(at..at, older);
-        self.index = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, item)| match item {
-                Item::Entry(stored) => Some((stored.entry.id, idx)),
-                Item::Note(_) => None,
-            })
-            .collect();
+        let combined = EntryPage {
+            entries: std::mem::take(&mut self.older),
+            before: None,
+            after: None,
+        };
+        self.core.prepend(&combined);
+        self.collect_auto_hydrates(&mut ingested);
         ingested
     }
 
-    /// Accepts newly committed entries and applies `ToolUpdate`s in place.
+    /// Accepts newly committed entries and folds them into the canonical
+    /// transcript.
     pub fn append(&mut self, entries: impl IntoIterator<Item = Entry>) -> Ingested {
         let mut ingested = Ingested::default();
-        for entry in entries {
-            if let EntryData::ToolUpdate {
-                entry: target,
-                record,
-            } = &entry.data
-            {
-                if let Some(&idx) = self.index.get(target)
-                    && let Item::Entry(stored) = &mut self.items[idx]
-                {
-                    if stored.payload == entry.id {
-                        continue;
-                    }
-                    if let EntryData::Transcript(TranscriptEntry {
-                        body: Body::Tool(tool),
-                        ..
-                    }) = &mut stored.entry.data
-                    {
-                        (**tool).clone_from(record);
-                        stored.entry.full = entry.full;
-                        stored.payload = entry.id;
-                        stored.cache = None;
-                        if needs_auto_hydrate(entry.full)
-                            && stored.hydrated_payload != Some(entry.id)
-                        {
-                            stored.hydrated_payload = Some(entry.id);
-                            ingested.hydrate.push(HydrateRequest {
-                                entry: *target,
-                                payload: entry.id,
-                            });
-                        }
+        let batch: Vec<Entry> = entries
+            .into_iter()
+            .filter(|entry| !self.core.has_entry(entry.id))
+            .collect();
+        for entry in &batch {
+            match &entry.data {
+                EntryData::Prompt { .. } => ingested.prompt_committed = true,
+                EntryData::Run(end) => {
+                    if let Some(cost) = end.usage.as_ref().and_then(|usage| usage.cost.clone()) {
+                        ingested.cost = Some(cost);
                     }
                 }
-                continue;
+                _ => {}
             }
-
-            if self.index.contains_key(&entry.id) {
-                continue;
+        }
+        if !batch.is_empty() {
+            let had_answer = batch.iter().any(|entry| {
+                matches!(
+                    &entry.data,
+                    EntryData::Run(end) if end.answer.is_some()
+                ) || matches!(
+                    &entry.data,
+                    EntryData::Transcript(t) if matches!(t.body, viz_client::protocol::Body::Text(_))
+                )
+            });
+            self.core.append(batch.iter());
+            if had_answer {
+                ingested.last_answer = self.core.last_answer().map(str::to_owned);
             }
-
-            let id = entry.id;
-            let stored = self.admit(entry, &mut ingested);
-            self.index.insert(id, self.items.len());
-            self.items.push(Item::Entry(Box::new(stored)));
+            self.collect_auto_hydrates(&mut ingested);
         }
         ingested
     }
 
-    /// Notes what a new entry means for the app and wraps it for storage.
-    fn admit(&mut self, entry: Entry, ingested: &mut Ingested) -> StoredEntry {
-        match &entry.data {
-            EntryData::Prompt { .. } => ingested.prompt_committed = true,
-            EntryData::Run(end) => {
-                if let Some(answer) = &end.answer {
-                    ingested.last_answer = Some(answer.clone());
-                }
-                if let Some(cost) = end.usage.as_ref().and_then(|usage| usage.cost.clone()) {
-                    ingested.cost = Some(cost);
-                }
+    fn collect_auto_hydrates(&mut self, ingested: &mut Ingested) {
+        for (entry_id, size) in self.core.partial_entries() {
+            if needs_auto_hydrate(Some(size)) && self.requested_hydrates.insert(entry_id) {
+                ingested.hydrate.push(HydrateRequest { entry: entry_id });
             }
-            EntryData::Transcript(transcript) => {
-                self.committed.insert(transcript.key.clone());
-                if let Body::Text(segment) = &transcript.body {
-                    ingested.last_answer = Some(segment.text.clone());
-                }
-            }
-            _ => {}
-        }
-        let hydrated_payload = needs_auto_hydrate(entry.full).then(|| {
-            ingested.hydrate.push(HydrateRequest {
-                entry: entry.id,
-                payload: entry.id,
-            });
-            entry.id
-        });
-        StoredEntry {
-            payload: entry.id,
-            entry,
-            hydrated_payload,
-            cache: None,
         }
     }
 
     /// Replaces a stored entry with its hydrated full content in place,
     /// returning any newly complete answer text.
     pub fn hydrate(&mut self, entry_id: EntryId, data: EntryData) -> Option<String> {
-        let &idx = self.index.get(&entry_id)?;
-        let Item::Entry(stored) = &mut self.items[idx] else {
-            return None;
-        };
-        let complete = match (data, &mut stored.entry.data) {
-            (
-                EntryData::ToolUpdate { record, .. },
-                EntryData::Transcript(TranscriptEntry {
-                    body: Body::Tool(tool),
-                    ..
-                }),
-            ) => {
-                *tool = record;
-                true
-            }
-            (EntryData::ToolUpdate { .. }, _) => false,
-            (data, current) => {
-                *current = data;
-                true
-            }
-        };
-        if complete {
-            stored.entry.full = None;
-            stored.cache = None;
-        }
-        match &stored.entry.data {
-            EntryData::Transcript(TranscriptEntry {
-                body: Body::Text(segment),
-                ..
-            }) => Some(segment.text.clone()),
-            EntryData::Run(end) => end.answer.clone(),
-            _ => None,
+        if self.core.apply_loaded_entry(entry_id, data) {
+            self.core.last_answer().map(str::to_owned)
+        } else {
+            None
         }
     }
 
     /// Accepts a change to the live tail.
     pub fn live(&mut self, delta: LiveDelta) {
-        delta.apply(&mut self.live);
+        self.core.apply_live_delta(delta);
     }
 
     /// The newest unsettled tool call in the current turn, for status text.
     pub fn running_tool(&self) -> Option<&str> {
-        let mut live: Vec<&TranscriptEntry> = self
-            .live
-            .iter()
-            .flat_map(|live| &live.entries)
-            .filter(|entry| !self.committed.contains(&entry.key))
-            .collect();
-        live.sort_by_key(|entry| entry.order);
-        if let Some(title) = live.into_iter().rev().find_map(unsettled_tool_title) {
-            return Some(title);
-        }
-        for item in self.items.iter().rev() {
-            let Item::Entry(stored) = item else {
-                continue;
-            };
-            match &stored.entry.data {
-                EntryData::Run(_) => break,
-                EntryData::Transcript(entry) => {
-                    if let Some(title) = unsettled_tool_title(entry) {
-                        return Some(title);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        self.core.running_tool()
     }
 
     /// Renders all stored items (plus optional `pending_prompt` and live tail)
@@ -363,80 +243,85 @@ impl Transcript {
         include_live: bool,
     ) -> Vec<RenderedRow> {
         let mut out = Vec::new();
-        let key = EntryCacheKey {
+        let cache_key = EntryCacheKey {
             width,
             options,
             cwd_generation,
         };
-        for item in &mut self.items {
-            match item {
-                Item::Note(note) => {
-                    let cached = note
-                        .cache
-                        .as_ref()
-                        .is_some_and(|cache| cache.width == width);
-                    if !cached {
-                        let wrapped = wrap::lines(&note.lines, width);
-                        note.cache = Some(NoteCache {
-                            width,
-                            rows: encode_rows(&wrapped, width),
-                        });
+
+        // Notes anchored before any committed item (e.g. startup banner).
+        render_notes(&mut self.notes, None, width, &mut out);
+
+        let history_len = if include_live {
+            self.core.displayed_history().len()
+        } else {
+            self.core.items.len()
+        };
+
+        for index in 0..history_len {
+            let item = &self.core.items[index];
+            let item_key = item.key().to_owned();
+            let item_rev = self.core.item_rev(index);
+            let cached = self
+                .caches
+                .get(&item_key)
+                .is_some_and(|cache| cache.rev == item_rev && cache.key == cache_key);
+            if !cached {
+                let lines = render::item(item, options, cwd, width);
+                let wrapped = wrap::lines(&lines, width);
+                let mut rows = encode_rows(&wrapped, width);
+                match item {
+                    TimelineItem::User(_) => {
+                        if let Some(first) = rows.first_mut() {
+                            first.marks.prompt_start = true;
+                        }
+                        if let Some(last) = rows.last_mut() {
+                            last.marks.output_start = true;
+                        }
                     }
-                    if let Some(cache) = &note.cache {
-                        push_block(&mut out, &cache.rows);
+                    TimelineItem::Notice { .. } | TimelineItem::TurnStatus { .. } => {
+                        if let Some(last) = rows.last_mut() {
+                            last.marks.turn_end = true;
+                        }
                     }
+                    _ => {}
                 }
-                Item::Entry(stored) => {
-                    let cached = stored.cache.as_ref().is_some_and(|cache| cache.key == key);
-                    if !cached {
-                        let lines = render::entry(&stored.entry, options, cwd);
-                        let wrapped = wrap::lines(&lines, width);
-                        let mut rows = encode_rows(&wrapped, width);
-                        match &stored.entry.data {
-                            EntryData::Prompt { .. } => {
-                                if let Some(first) = rows.first_mut() {
-                                    first.marks.prompt_start = true;
-                                }
-                                if let Some(last) = rows.last_mut() {
-                                    last.marks.output_start = true;
-                                }
-                            }
-                            EntryData::Run(_) => {
-                                if let Some(last) = rows.last_mut() {
-                                    last.marks.turn_end = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                        stored.cache = Some(EntryCache { key, rows });
+                self.caches.insert(
+                    item_key.clone(),
+                    ItemCache {
+                        rev: item_rev,
+                        key: cache_key,
+                        rows,
+                    },
+                );
+            }
+            if let Some(cache) = self.caches.get(&item_key) {
+                if cache.rows.is_empty() && matches!(item, TimelineItem::TurnEnd(_)) {
+                    if let Some(last) = out.last_mut() {
+                        last.marks.turn_end = true;
                     }
-                    if let Some(cache) = &stored.cache {
-                        if cache.rows.is_empty() && matches!(stored.entry.data, EntryData::Run(_)) {
-                            if let Some(last) = out.last_mut() {
-                                last.marks.turn_end = true;
-                            }
-                        } else {
-                            push_block(&mut out, &cache.rows);
-                        }
-                    }
+                } else {
+                    push_block(&mut out, &cache.rows);
                 }
             }
+            render_notes(&mut self.notes, Some(&item_key), width, &mut out);
         }
+
+        // If a trailing committed item was folded into the live tail, flush any
+        // notes anchored to it right before the live tail renders.
+        if include_live && history_len < self.core.items.len() {
+            let hidden_key = self.core.items[history_len].key().to_owned();
+            render_notes(&mut self.notes, Some(&hidden_key), width, &mut out);
+        }
+
         if include_live {
             if let Some(prompt) = pending_prompt {
                 let wrapped = wrap::lines(&render::prompt_lines(prompt), width);
                 let rows = encode_rows(&wrapped, width);
                 push_block(&mut out, &rows);
             }
-            let mut live: Vec<&TranscriptEntry> = self
-                .live
-                .iter()
-                .flat_map(|live| &live.entries)
-                .filter(|entry| !self.committed.contains(&entry.key))
-                .collect();
-            live.sort_by_key(|entry| entry.order);
-            for entry in live {
-                let rendered = render::transcript(entry, options, cwd);
+            for item in &self.core.acp_partial {
+                let rendered = render::item(item, options, cwd, width);
                 let wrapped = wrap::lines(&rendered, width);
                 let rows = encode_rows(&wrapped, width);
                 push_block(&mut out, &rows);
@@ -445,25 +330,55 @@ impl Transcript {
         out
     }
 
-    /// Plain-text rendering of stored entries and notes, for unit tests.
+    /// Plain-text rendering of stored items and notes, for unit tests.
     #[cfg(test)]
     pub fn plain_text(&self, options: render::Options, cwd: Option<&str>) -> String {
         let mut lines: Vec<String> = Vec::new();
-        for item in &self.items {
-            match item {
-                Item::Note(note) => {
-                    lines.extend(note.lines.iter().map(ToString::to_string));
-                }
-                Item::Entry(stored) => {
-                    lines.extend(
-                        render::entry(&stored.entry, options, cwd)
-                            .iter()
-                            .map(ToString::to_string),
-                    );
-                }
+        for note in self.notes.iter().filter(|n| n.after_key.is_none()) {
+            lines.extend(note.lines.iter().map(ToString::to_string));
+        }
+        for item in &self.core.items {
+            lines.extend(
+                render::item(item, options, cwd, 80)
+                    .iter()
+                    .map(ToString::to_string),
+            );
+            for note in self
+                .notes
+                .iter()
+                .filter(|n| n.after_key.as_deref() == Some(item.key()))
+            {
+                lines.extend(note.lines.iter().map(ToString::to_string));
             }
         }
         lines.join("\n")
+    }
+}
+
+fn render_notes(
+    notes: &mut [AnchoredNote],
+    anchor: Option<&str>,
+    width: u16,
+    out: &mut Vec<RenderedRow>,
+) {
+    for note in notes {
+        if note.after_key.as_deref() != anchor {
+            continue;
+        }
+        let cached = note
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.width == width);
+        if !cached {
+            let wrapped = wrap::lines(&note.lines, width);
+            note.cache = Some(NoteCache {
+                width,
+                rows: encode_rows(&wrapped, width),
+            });
+        }
+        if let Some(cache) = &note.cache {
+            push_block(out, &cache.rows);
+        }
     }
 }
 
@@ -481,17 +396,10 @@ fn needs_auto_hydrate(full: Option<u64>) -> bool {
     full.is_some_and(|size| size <= limits::AUTO_HYDRATE_ENTRY_BYTES)
 }
 
-fn unsettled_tool_title(entry: &TranscriptEntry) -> Option<&str> {
-    match &entry.body {
-        Body::Tool(tool) if !tool.status.is_settled() => Some(tool.title.as_str()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use viz_client::protocol::{
-        Prompt, RunEnd, Segment, ToolCall, ToolCallStatus, ToolPayload, TranscriptEntry,
+        Body, Prompt, RunEnd, Segment, ToolCall, ToolCallStatus, ToolPayload, TranscriptEntry,
     };
 
     use super::*;
@@ -509,12 +417,16 @@ mod tests {
     }
 
     fn text(key: &str, order: u64, text: &str) -> TranscriptEntry {
+        text_in_message(key, order, key, text)
+    }
+
+    fn text_in_message(key: &str, order: u64, message: &str, text: &str) -> TranscriptEntry {
         TranscriptEntry {
             key: key.into(),
             order,
             body: Body::Text(Segment {
                 text: text.into(),
-                message: key.into(),
+                message: message.into(),
                 started_at: None,
                 ended_at: None,
             }),
@@ -598,13 +510,7 @@ mod tests {
         );
         update.full = Some(2_000);
         let ingested = transcript.append([update]);
-        assert_eq!(
-            ingested.hydrate,
-            [HydrateRequest {
-                entry: id(2),
-                payload: id(4),
-            }]
-        );
+        assert_eq!(ingested.hydrate, [HydrateRequest { entry: id(4) }]);
         assert_eq!(transcript.running_tool(), None);
         let rendered = transcript.plain_text(default_options(), None);
         assert!(rendered.contains("done"));
@@ -745,6 +651,54 @@ mod tests {
             committed_rows.len(),
             1,
             "committed entry must hide its live preview"
+        );
+    }
+
+    #[test]
+    fn split_table_segments_render_as_one_unbroken_table() {
+        let mut transcript = Transcript::default();
+        let prompt_id = id(1);
+        let turn = prompt_id.to_string();
+        transcript.append([
+            entry(
+                1,
+                EntryData::Prompt {
+                    prompt: Prompt::new("table"),
+                },
+            ),
+            entry(
+                2,
+                EntryData::Transcript(text_in_message(
+                    &format!("{turn}:0"),
+                    0,
+                    &format!("{turn}:0"),
+                    "| Col A | Col B |\n| --- | --- |\n| row 1 | b",
+                )),
+            ),
+            entry(
+                3,
+                EntryData::Transcript(text_in_message(
+                    &format!("{turn}:1"),
+                    1,
+                    &format!("{turn}:0"),
+                    "efore |\n| row 2 | after |\n",
+                )),
+            ),
+        ]);
+        let rendered = transcript.plain_text(default_options(), None);
+        assert!(rendered.contains("before"), "word split healed: {rendered}");
+        assert!(
+            rendered.contains("row 2"),
+            "second row stays inside table: {rendered}"
+        );
+        assert!(
+            !rendered.contains("| row 2 |"),
+            "must not fall back to raw pipe prose: {rendered}"
+        );
+        assert_eq!(
+            rendered.matches('└').count(),
+            1,
+            "table closes once: {rendered}"
         );
     }
 }

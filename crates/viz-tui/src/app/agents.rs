@@ -84,15 +84,10 @@ impl App {
         let here = |environment: Option<&str>| {
             environment.is_none_or(|environment| environment == self.ctx.environment)
         };
-        let summary = |thread: ThreadId| {
-            workspace
-                .threads
-                .iter()
-                .find(|summary| summary.id == thread)
-        };
+        let summary = |thread: ThreadId| workspace.summary(thread);
         let mut covered = HashSet::new();
         let mut agents: Vec<Agent> = workspace
-            .tasks
+            .tasks()
             .iter()
             .filter(|task| task.parent == id)
             .map(|task| {
@@ -117,8 +112,7 @@ impl App {
             .collect();
         agents.extend(
             workspace
-                .threads
-                .iter()
+                .threads()
                 .filter(|child| {
                     child.parent == Some(id)
                         && here(child.parent_environment.as_deref())
@@ -224,7 +218,7 @@ impl App {
             .as_ref()
             .and_then(|workspace| {
                 workspace
-                    .tasks
+                    .tasks()
                     .iter()
                     .find(|candidate| candidate.id == task)
             })
@@ -428,12 +422,15 @@ mod tests {
             },
             Settings::default(),
         );
-        app.workspace = Some(WorkspaceSnapshot {
-            projects: Vec::new(),
-            threads,
-            tasks,
-            drafts: Vec::new(),
-        });
+        app.workspace = Some(viz_client::workspace::WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                threads,
+                tasks,
+                drafts: Vec::new(),
+            },
+        ));
         app.take_effects();
         app
     }
@@ -586,7 +583,7 @@ mod tests {
         assert_eq!(app.reports(), Vec::<String>::new());
 
         // Completion emits done once.
-        app.workspace.as_mut().expect("workspace").tasks[0].status = TaskStatus::Completed;
+        app.workspace.as_mut().expect("workspace").tasks_mut()[0].status = TaskStatus::Completed;
         let finished = app.reports();
         assert!(
             finished

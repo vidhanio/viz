@@ -216,24 +216,26 @@ pub(super) fn seed_subagents(m: &mut Model) {
     seed_workspace(m);
     let cache = m.cache_mut();
     cache.set_threads(list());
-    cache.tasks = [
-        (20_u64, "Compare exports", TaskStatus::Running),
-        (21, "Review line endings", TaskStatus::Completed),
-    ]
-    .map(|(id, title, status)| Task {
-        id: TaskId::from_u128(u128::from(id)),
-        parent: THREAD,
-        environment: "local".into(),
-        thread: Some(ThreadId::from_u128(u128::from(id))),
-        run: None,
-        status,
-        reachable: true,
-        title: title.into(),
-        result: (status == TaskStatus::Completed)
-            .then(|| "CRLF survives the join; only the final newline was missing.".into()),
-        error: None,
-    })
-    .into();
+    cache.workspace.set_tasks(
+        [
+            (20_u64, "Compare exports", TaskStatus::Running),
+            (21, "Review line endings", TaskStatus::Completed),
+        ]
+        .map(|(id, title, status)| Task {
+            id: TaskId::from_u128(u128::from(id)),
+            parent: THREAD,
+            environment: "local".into(),
+            thread: Some(ThreadId::from_u128(u128::from(id))),
+            run: None,
+            status,
+            reachable: true,
+            title: title.into(),
+            result: (status == TaskStatus::Completed)
+                .then(|| "CRLF survives the join; only the final newline was missing.".into()),
+            error: None,
+        })
+        .into(),
+    );
     let open = cache.open_thread_mut(THREAD);
     open.transcript = preview_thread([
         prompt("Compare the export against the old CLI, and review line endings."),
@@ -272,7 +274,7 @@ pub(super) fn seed_subagents(m: &mut Model) {
 pub(super) fn seed_thread_details_subagents(m: &mut Model) {
     seed_subagents(m);
     let cache = m.cache_mut();
-    cache.tasks.push(Task {
+    cache.workspace.tasks_mut().push(Task {
         id: TaskId::from_u128(22),
         parent: THREAD,
         environment: "build-box".into(),
@@ -284,7 +286,7 @@ pub(super) fn seed_thread_details_subagents(m: &mut Model) {
         result: Some("Release binary built cleanly.".into()),
         error: None,
     });
-    cache.tasks.push(Task {
+    cache.workspace.tasks_mut().push(Task {
         id: TaskId::from_u128(23),
         parent: THREAD,
         environment: "local".into(),

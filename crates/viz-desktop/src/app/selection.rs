@@ -482,7 +482,7 @@ impl Desktop {
         self.model.selection.watch = WatchPhase::Closed;
         self.model.selection.back.clear();
         self.model.selection.forward.clear();
-        self.model.cache_mut().edits.clear();
+        self.model.cache_mut().workspace.edits.clear();
         self.model.cache_mut().clear_server_data();
         self.model.timeline.file_preview = None;
         self.model.sidebar.dismiss_overlays();
@@ -559,6 +559,7 @@ impl Desktop {
         let ticket = self.model.ticket();
         self.model
             .cache_mut()
+            .workspace
             .edits
             .threads
             .insert(thread, viz_client::core::PendingEdit::new(ticket, summary));
@@ -576,14 +577,14 @@ impl Desktop {
             move |desktop, tx, res| match res {
                 Ok(reply) => {
                     if let Some(op_id) = op_id {
-                        let cache = desktop.model.cache_mut();
-                        cache.edits.acknowledge(op_id, reply.rev, cache.rev);
+                        let ws = &mut desktop.model.cache_mut().workspace;
+                        ws.edits.acknowledge(op_id, reply.rev, ws.rev);
                     }
                 }
                 Err(viz_client::Error::Closed) => {}
                 Err(err) => {
                     if let Some(op_id) = op_id {
-                        desktop.model.cache_mut().edits.finish(op_id);
+                        desktop.model.cache_mut().workspace.edits.finish(op_id);
                     }
                     desktop.show_toast(
                         tx,
@@ -596,7 +597,7 @@ impl Desktop {
         );
         if !sent {
             if let Some(op_id) = op_id {
-                self.model.cache_mut().edits.finish(op_id);
+                self.model.cache_mut().workspace.edits.finish(op_id);
             }
             self.show_toast(
                 tx,

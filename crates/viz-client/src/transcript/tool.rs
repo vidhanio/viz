@@ -1,11 +1,9 @@
-//! Projects normalized tool records into timeline rows.
+//! Projects normalized wire tool records into [`ToolRow`]s.
 
-use viz_client::{
-    present::{TOOL_DETAIL_CHARS, ToolAction, first_line_truncated},
-    protocol::{ToolCall, ToolCallStatus, ToolPayload},
-};
+use viz_protocol::{ToolCall, ToolCallStatus, ToolPayload};
 
-use super::transcript::{ToolBadge, ToolRow};
+use super::{ToolBadge, ToolRow};
+use crate::present::{TOOL_DETAIL_CHARS, ToolAction, first_line_truncated};
 
 /// Projects a normalized call into a timeline row.
 pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> ToolRow {

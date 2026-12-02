@@ -1,16 +1,15 @@
-//! Live Working header and Completed Turn Fold (`"Worked for 22m ∨  ○ 6/6
-//! steps"`), matching the stacked nested step-counter timeline pattern.
+//! Live Working header (`"● Working for 14s"`) and Completed Turn Fold
+//! (`"Worked for 22m ∨"`).
 
 use rune::{El, col, el, row, text};
-use rune_kit::ProgressCircle;
-use viz_client::present::{format_worked_label, plural};
+use viz_client::present::format_worked_label;
 
 use super::lane;
 use crate::{
     app::Desktop,
     model::{TimelineItem, ToolBadge, TurnView, format_clock_hm, format_turn_duration},
     motion,
-    theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S12, Theme, fraction},
+    theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S12, Theme},
     ui,
 };
 
@@ -23,30 +22,8 @@ pub const fn is_live_work_item(item: &TimelineItem, streaming: bool) -> bool {
         )
 }
 
-/// Compact circular progress indicator + `done/total steps` counter shown
-/// beside the turn fold header.
-fn step_counter(settled: usize, total: usize, t: &Theme) -> Option<El> {
-    if total == 0 {
-        return None;
-    }
-    let progress = fraction(settled as u64, total as u64);
-    let label = format!("{settled}/{total} {}", plural(total, "step", "steps"));
-    Some(
-        row()
-            .gap(S4)
-            .center_y()
-            .child(
-                ProgressCircle::new(progress)
-                    .size(ICON_SMALL)
-                    .label(label.clone())
-                    .build(&t.k),
-            )
-            .child(text(label).font(t.small).color(t.muted)),
-    )
-}
-
-/// Renders the live Working header (`"● Working for 14s   ○ 3/5 steps"`) as a
-/// direct row of the timeline's flat growth stack.
+/// Renders the live Working header (`"● Working for 14s"`) as a direct row of
+/// the timeline's flat growth stack.
 pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let now = s.model.disclosure.tool_clock;
     let compacting = turn.compaction == Some(viz_client::protocol::CompactionStatus::InProgress);
@@ -84,7 +61,7 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
         },
     );
 
-    let mut header_row = row()
+    let header_row = row()
         .key(format!("{}-working-head", turn.key))
         .role("status")
         .label(if compacting { "Compacting" } else { "Working" })
@@ -103,10 +80,6 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
                 .child(label_el),
         );
 
-    if let Some(counter) = step_counter(turn.work.settled_steps, turn.work.total_steps, t) {
-        header_row = header_row.child(counter);
-    }
-
     lane(
         col()
             .key(format!("{}-working", turn.key))
@@ -116,8 +89,8 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     )
 }
 
-/// Renders the Completed Turn Fold (`"Worked for 22m ∨   ○ 6/6 steps"`) header
-/// as a direct row of the timeline's flat growth stack.
+/// Renders the Completed Turn Fold (`"Worked for 22m ∨"`) header as a direct
+/// row of the timeline's flat growth stack.
 pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     let m = &s.model;
     let fold_key = turn.fold_key();
@@ -165,13 +138,8 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
                         .shrink(),
                 )
                 .child(ui::disclosure_chevron(open, ICON_SMALL, t)),
-        );
-
-    if let Some(counter) = step_counter(turn.work.settled_steps, turn.work.total_steps, t) {
-        header = header.child(counter);
-    }
-
-    header = header.child(el().grow(1.0).min_w(0.0).a11y_hidden());
+        )
+        .child(el().grow(1.0).min_w(0.0).a11y_hidden());
 
     if turn.work.failures > 0 {
         header = header.child(

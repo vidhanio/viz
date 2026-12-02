@@ -33,7 +33,7 @@ fn seed_cards(m: &mut Model) {
     let threads = list();
     let cache = m.cache_mut();
     cache.set_threads(threads);
-    cache.tasks = cards_tasks();
+    cache.workspace.set_tasks(cards_tasks());
     cache.open_thread_mut(THREAD).transcript = preview_thread(cards_entries(), None);
 
     m.set_fold(Some(THREAD), "turn-e1-0-subagents".into(), true);

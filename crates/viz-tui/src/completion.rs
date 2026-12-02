@@ -1,19 +1,22 @@
 //! Unified inline completion for `/command`, `@file`, `$skill`,
 //! `^model[:thinking]`, and `&thread`/`&task` mentions.
+//!
+//! Fuzzy ranking and model/thread/task scoring live in
+//! [`viz_client::completion`]; this module formats suggestions for the TUI
+//! popup and encodes accepted mentions into wire [`Prompt`]s.
 
 use std::ops::Range;
 
-use nucleo_matcher::{
-    Config, Matcher, Utf32Str,
-    pattern::{CaseMatching, Normalization, Pattern},
-};
+pub use viz_client::completion::ModelThinkingChoice as ThinkingChoice;
 use viz_client::{
+    completion::{HarnessModels, ThreadMentionKind, rank_models, rank_threads_and_tasks},
     core::DraftAttachment,
+    options::{OptionRole, option_role},
     protocol::{
-        ConfigOption, FileSearchKind, FileSearchMatch, Harness, OptionKind, OptionValue, Prompt,
-        PromptAttachment, PromptRef, SlashCommand, TaskStatus, ThreadId, ThreadStatus,
-        WorkspaceSnapshot,
+        ConfigOption, FileSearchKind, FileSearchMatch, Harness, OptionValue, Prompt,
+        PromptAttachment, PromptRef, SlashCommand, ThreadId,
     },
+    workspace::WorkspaceReplica,
 };
 
 use crate::{
@@ -80,13 +83,6 @@ impl Completion {
             .and_then(|pos| pos.checked_sub(1));
         true
     }
-}
-
-/// One selectable reasoning/thinking level for a `^model` suggestion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThinkingChoice {
-    pub value: String,
-    pub label: String,
 }
 
 /// What accepting a suggestion produces.
@@ -221,349 +217,101 @@ pub fn match_models(
     active_options: &[ConfigOption],
     active_model: Option<&str>,
 ) -> Vec<Suggestion> {
-    let trimmed = query.trim();
-    let (model_query, thinking_query) = match trimmed.rsplit_once(':') {
-        Some((model_part, thinking_part)) => (model_part.trim(), Some(thinking_part.trim())),
-        None => (trimmed, None),
-    };
-    let ranker = Ranker::new(model_query);
-    let thinking_ranker = thinking_query
-        .filter(|query| !query.is_empty())
-        .map(Ranker::new);
-
-    let mut scored: Vec<(u32, bool, Suggestion)> = Vec::new();
-    for harness in harnesses {
+    let sources = harnesses.iter().map(|harness| {
         let own = active_harness == Some(harness.id.as_str());
         let options = if own && !active_options.is_empty() {
             active_options
         } else {
             harness.options.as_slice()
         };
-        collect_harness_models(
-            harness,
+        HarnessModels {
+            id: &harness.id,
+            name: &harness.name,
             options,
             own,
-            active_model,
-            &ranker,
-            thinking_query.is_some(),
-            thinking_ranker.as_ref(),
-            &mut scored,
-        );
-    }
-
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.label.cmp(&b.2.label))
+        }
     });
-    scored.truncate(MAX_MODELS);
-    scored
+    let active = active_harness.zip(active_model);
+    let (entries, _) = rank_models(sources, active, query, MAX_MODELS);
+    entries
         .into_iter()
-        .map(|(_, _, suggestion)| suggestion)
-        .collect()
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single pass scoring one harness's models"
-)]
-fn collect_harness_models(
-    harness: &Harness,
-    options: &[ConfigOption],
-    own: bool,
-    active_model: Option<&str>,
-    ranker: &Ranker,
-    has_thinking_query: bool,
-    thinking_ranker: Option<&Ranker>,
-    out: &mut Vec<(u32, bool, Suggestion)>,
-) {
-    let Some(model_opt) = options
-        .iter()
-        .find(|opt| opt.category.as_deref() == Some("model") && opt.kind == OptionKind::Select)
-    else {
-        return;
-    };
-    let shared_thinking: Vec<ThinkingChoice> = options
-        .iter()
-        .find(|opt| {
-            opt.category.as_deref() == Some("thought_level") && opt.kind == OptionKind::Select
-        })
-        .map(|opt| {
-            opt.choices
-                .iter()
-                .map(|choice| ThinkingChoice {
-                    value: choice.value.clone(),
-                    label: choice.name.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for choice in &model_opt.choices {
-        let levels: Vec<ThinkingChoice> = choice.thinking.as_ref().map_or_else(
-            || shared_thinking.clone(),
-            |thinking| {
-                thinking
-                    .choices
-                    .iter()
-                    .map(|level| ThinkingChoice {
-                        value: level.value.clone(),
-                        label: level.name.clone(),
-                    })
-                    .collect()
-            },
-        );
-        let is_current = own && active_model == Some(choice.value.as_str());
-        let base_score = if ranker.is_empty() {
-            100 + u32::from(own) * 30 + u32::from(is_current) * 20
-        } else {
-            let Some(score) = [
-                ranker.score(&choice.name).map(|s| s.saturating_add(24)),
-                ranker.score(&choice.value).map(|s| s.saturating_add(18)),
-                ranker
-                    .score(&format!("{}/{}", harness.id, choice.name))
-                    .map(|s| s.saturating_add(12)),
-                ranker
-                    .score(&format!("{}/{}", harness.id, choice.value))
-                    .map(|s| s.saturating_add(10)),
-                ranker.score(&format!("{} {}", harness.name, choice.name)),
+        .map(|entry| {
+            let detail = [
+                Some(entry.harness_name),
+                entry.group,
+                entry.is_current.then(|| "current".to_owned()),
             ]
             .into_iter()
             .flatten()
-            .max() else {
-                continue;
-            };
-            score + u32::from(own) * 6
-        };
-
-        let matched_thinking = if has_thinking_query {
-            match match_thinking_level(&levels, thinking_ranker) {
-                Some(idx) => Some(idx),
-                None => continue,
-            }
-        } else {
-            None
-        };
-
-        let detail = [
-            Some(harness.name.clone()),
-            choice.group.clone(),
-            is_current.then(|| "current".to_owned()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-
-        out.push((
-            base_score,
-            is_current,
+            .collect::<Vec<_>>()
+            .join(" · ");
             Suggestion {
-                label: choice.name.clone(),
+                label: entry.model_label.clone(),
                 detail,
                 insert: String::new(),
                 action: Action::Model {
-                    harness_id: harness.id.clone(),
-                    model_value: choice.value.clone(),
-                    model_label: choice.name.clone(),
+                    harness_id: entry.harness_id,
+                    model_value: entry.model_value,
+                    model_label: entry.model_label,
                 },
-                thinking_levels: levels,
-                matched_thinking,
-            },
-        ));
-    }
-}
-
-fn match_thinking_level(levels: &[ThinkingChoice], ranker: Option<&Ranker>) -> Option<usize> {
-    if levels.is_empty() {
-        return None;
-    }
-    let Some(ranker) = ranker else {
-        return Some(0);
-    };
-    levels
-        .iter()
-        .enumerate()
-        .filter_map(|(index, level)| {
-            let score = ranker
-                .score(&level.label)
-                .into_iter()
-                .chain(ranker.score(&level.value))
-                .max()?;
-            Some((index, score))
+                thinking_levels: entry.thinking_levels,
+                matched_thinking: entry.matched_thinking,
+            }
         })
-        .max_by_key(|&(_, score)| score)
-        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Builds `&` thread and delegated-task suggestions from the workspace replica.
 pub fn match_threads_and_tasks(
     query: &str,
-    workspace: Option<&WorkspaceSnapshot>,
+    workspace: Option<&WorkspaceReplica>,
     current_thread: Option<ThreadId>,
 ) -> Vec<Suggestion> {
     let Some(workspace) = workspace else {
         return Vec::new();
     };
-    let ranker = Ranker::new(query.trim());
-    let mut scored: Vec<(u32, i64, Suggestion)> = Vec::new();
-
-    for thread in &workspace.threads {
-        if let Some(entry) = score_thread(thread, workspace, current_thread, &ranker) {
-            scored.push(entry);
-        }
-    }
-    for task in &workspace.tasks {
-        if let Some(entry) = score_task(task, workspace, &ranker) {
-            scored.push(entry);
-        }
-    }
-
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.label.cmp(&b.2.label))
-    });
-    if ranker.is_empty() {
-        scored.truncate(MAX_THREADS);
-    }
-    scored
+    rank_threads_and_tasks(workspace, current_thread, query, MAX_THREADS)
         .into_iter()
-        .map(|(_, _, suggestion)| suggestion)
+        .map(|entry| {
+            let (target, _) = entry.prompt_ref();
+            let detail = match &entry.kind {
+                ThreadMentionKind::Thread {
+                    id,
+                    project,
+                    harness_id,
+                    ..
+                } => {
+                    let harness_name = workspace
+                        .summary(*id)
+                        .map_or(harness_id.as_str(), |t| t.harness_name.as_str());
+                    [
+                        project.clone(),
+                        Some(harness_name.to_owned()),
+                        Some(entry.short_id),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+                }
+                ThreadMentionKind::Task { environment, .. } => {
+                    format!("task · {environment} · {}", entry.short_id)
+                }
+            };
+            Suggestion {
+                label: entry.title.clone(),
+                detail,
+                insert: format!("&{} ", entry.title),
+                action: Action::Mention {
+                    target,
+                    text: entry.title,
+                    directory: false,
+                },
+                thinking_levels: Vec::new(),
+                matched_thinking: None,
+            }
+        })
         .collect()
-}
-
-fn score_thread(
-    thread: &viz_client::protocol::ThreadSummary,
-    workspace: &WorkspaceSnapshot,
-    current_thread: Option<ThreadId>,
-    ranker: &Ranker,
-) -> Option<(u32, i64, Suggestion)> {
-    if thread.lifecycle.archived {
-        return None;
-    }
-    if ranker.is_empty() && Some(thread.id) == current_thread {
-        return None;
-    }
-    let title = if thread.title.trim().is_empty() {
-        thread.id.short()
-    } else {
-        thread.title.trim().to_owned()
-    };
-    let short_id = thread.id.short();
-    let full_id = thread.id.to_string();
-    let project = thread.project.as_deref().map(|path| {
-        workspace
-            .projects
-            .iter()
-            .find(|project| project.path == path)
-            .map_or(path, |project| project.name.as_str())
-    });
-    let score = if ranker.is_empty() {
-        100 + u32::from(thread.status == ThreadStatus::Working) * 20
-            + u32::from(thread.attention.is_some()) * 15
-    } else {
-        [
-            ranker.score(&title).map(|s| s.saturating_add(24)),
-            ranker
-                .score(&short_id)
-                .into_iter()
-                .chain(ranker.score(&full_id))
-                .max()
-                .map(|s| s.saturating_add(16)),
-            project
-                .and_then(|name| ranker.score(name))
-                .map(|s| s.saturating_add(4)),
-            project.and_then(|name| ranker.score(&format!("{title} {name}"))),
-        ]
-        .into_iter()
-        .flatten()
-        .max()?
-    };
-    let detail = [
-        project.map(str::to_owned),
-        Some(thread.harness_name.clone()),
-        Some(short_id),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
-    Some((
-        score,
-        thread.updated_at,
-        Suggestion {
-            label: title.clone(),
-            detail,
-            insert: format!("&{title} "),
-            action: Action::Mention {
-                target: PromptRef::Thread { thread: thread.id },
-                text: title,
-                directory: false,
-            },
-            thinking_levels: Vec::new(),
-            matched_thinking: None,
-        },
-    ))
-}
-
-fn score_task(
-    task: &viz_client::protocol::Task,
-    workspace: &WorkspaceSnapshot,
-    ranker: &Ranker,
-) -> Option<(u32, i64, Suggestion)> {
-    let title = if task.title.trim().is_empty() {
-        "Delegated task".to_owned()
-    } else {
-        task.title.trim().to_owned()
-    };
-    let short_id = task.id.short();
-    let full_id = task.id.to_string();
-    let score = if ranker.is_empty() {
-        let boost = match task.status {
-            TaskStatus::Running => 25,
-            TaskStatus::Queued => 15,
-            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => 0,
-        };
-        100 + boost
-    } else {
-        [
-            ranker.score(&title).map(|s| s.saturating_add(24)),
-            ranker
-                .score(&short_id)
-                .into_iter()
-                .chain(ranker.score(&full_id))
-                .max()
-                .map(|s| s.saturating_add(16)),
-            ranker
-                .score(&format!("{title} {}", task.environment))
-                .map(|s| s.saturating_add(4)),
-        ]
-        .into_iter()
-        .flatten()
-        .max()?
-    };
-    let updated_at = task
-        .thread
-        .and_then(|id| workspace.threads.iter().find(|t| t.id == id))
-        .map_or(0, |summary| summary.updated_at);
-    let detail = format!("task · {} · {short_id}", task.environment);
-    Some((
-        score,
-        updated_at,
-        Suggestion {
-            label: title.clone(),
-            detail,
-            insert: format!("&{title} "),
-            action: Action::Mention {
-                target: PromptRef::Task { task: task.id },
-                text: title,
-                directory: false,
-            },
-            thinking_levels: Vec::new(),
-            matched_thinking: None,
-        },
-    ))
 }
 
 /// Encodes `text` into a wire [`Prompt`], turning completed `@file`, `$skill`,
@@ -621,7 +369,7 @@ pub fn active_model_value<'a>(
     override_model.or_else(|| {
         options
             .iter()
-            .find(|opt| opt.category.as_deref() == Some("model"))
+            .find(|opt| option_role(opt) == OptionRole::Model)
             .and_then(|opt| match &opt.value {
                 OptionValue::Select(value) => Some(value.as_str()),
                 OptionValue::Boolean(_) => None,
@@ -629,36 +377,11 @@ pub fn active_model_value<'a>(
     })
 }
 
-struct Ranker {
-    pattern: Pattern,
-    empty: bool,
-}
-
-impl Ranker {
-    fn new(query: &str) -> Self {
-        Self {
-            pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
-            empty: query.is_empty(),
-        }
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.empty
-    }
-
-    fn score(&self, haystack: &str) -> Option<u32> {
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut buffer = Vec::new();
-        self.pattern
-            .score(Utf32Str::new(haystack, &mut buffer), &mut matcher)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use viz_client::protocol::{
         DependentChoice, DependentOption, HarnessIcon, HarnessStatus, Lifecycle, OptionChoice,
-        Shelf, Task, ThreadSummary,
+        OptionKind, Shelf, Task, TaskStatus, ThreadStatus, ThreadSummary, WorkspaceSnapshot,
     };
 
     use super::*;
@@ -790,62 +513,65 @@ mod tests {
         let t1 = ThreadId::from_u128(1);
         let t2 = ThreadId::from_u128(2);
         let task_id = viz_client::protocol::TaskId::from_u128(9);
-        let workspace = WorkspaceSnapshot {
-            projects: Vec::new(),
-            threads: vec![
-                ThreadSummary {
-                    id: t1,
-                    title: "Current".into(),
-                    harness: "claude".into(),
-                    harness_name: "Claude".into(),
-                    model: None,
-                    thinking: None,
-                    project: None,
-                    worktree: None,
-                    parent: None,
-                    parent_environment: None,
-                    status: ThreadStatus::Idle,
-                    shelf: Shelf::Active,
-                    attention: None,
-                    waiting_on: 0,
-                    lifecycle: Lifecycle::default(),
-                    last_input_at: None,
-                    updated_at: 10,
-                },
-                ThreadSummary {
-                    id: t2,
-                    title: "Fix auth".into(),
-                    harness: "claude".into(),
-                    harness_name: "Claude".into(),
-                    model: None,
-                    thinking: None,
-                    project: None,
-                    worktree: None,
-                    parent: None,
-                    parent_environment: None,
-                    status: ThreadStatus::Working,
-                    shelf: Shelf::Working,
-                    attention: None,
-                    waiting_on: 0,
-                    lifecycle: Lifecycle::default(),
-                    last_input_at: None,
-                    updated_at: 20,
-                },
-            ],
-            tasks: vec![Task {
-                id: task_id,
-                parent: t1,
-                title: "Audit auth".into(),
-                environment: "local".into(),
-                thread: Some(t2),
-                run: None,
-                status: TaskStatus::Running,
-                reachable: true,
-                result: None,
-                error: None,
-            }],
-            drafts: Vec::new(),
-        };
+        let workspace = WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                threads: vec![
+                    ThreadSummary {
+                        id: t1,
+                        title: "Current".into(),
+                        harness: "claude".into(),
+                        harness_name: "Claude".into(),
+                        model: None,
+                        thinking: None,
+                        project: None,
+                        worktree: None,
+                        parent: None,
+                        parent_environment: None,
+                        status: ThreadStatus::Idle,
+                        shelf: Shelf::Active,
+                        attention: None,
+                        waiting_on: 0,
+                        lifecycle: Lifecycle::default(),
+                        last_input_at: None,
+                        updated_at: 10,
+                    },
+                    ThreadSummary {
+                        id: t2,
+                        title: "Fix auth".into(),
+                        harness: "claude".into(),
+                        harness_name: "Claude".into(),
+                        model: None,
+                        thinking: None,
+                        project: None,
+                        worktree: None,
+                        parent: None,
+                        parent_environment: None,
+                        status: ThreadStatus::Working,
+                        shelf: Shelf::Working,
+                        attention: None,
+                        waiting_on: 0,
+                        lifecycle: Lifecycle::default(),
+                        last_input_at: None,
+                        updated_at: 20,
+                    },
+                ],
+                tasks: vec![Task {
+                    id: task_id,
+                    parent: t1,
+                    title: "Audit auth".into(),
+                    environment: "local".into(),
+                    thread: Some(t2),
+                    run: None,
+                    status: TaskStatus::Running,
+                    reachable: true,
+                    result: None,
+                    error: None,
+                }],
+                drafts: Vec::new(),
+            },
+        );
         let empty = match_threads_and_tasks("", Some(&workspace), Some(t1));
         assert_eq!(empty.len(), 2, "current thread excluded on empty query");
         let filtered = match_threads_and_tasks("auth", Some(&workspace), Some(t1));

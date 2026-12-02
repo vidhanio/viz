@@ -1,11 +1,15 @@
-//! Per-environment state: normalised server workspace data plus client-owned
-//! per-environment drafts, folds, and prompt history.
+//! Per-environment state: [`viz_client::workspace::WorkspaceReplica`] plus
+//! desktop-owned per-environment drafts, folds, open transcript, and prompt
+//! history.
 
 use std::collections::{BTreeMap, HashMap};
 
-use viz_client::protocol::{
-    EntryAnchor, EntryId, GitBranch, Harness, Project, Task, ThreadId, ThreadState, ThreadSummary,
-    Worktree,
+use viz_client::{
+    protocol::{
+        EntryAnchor, EntryId, GitBranch, Harness, Project, Task, TaskId, ThreadId, ThreadState,
+        ThreadSummary, Worktree,
+    },
+    workspace::WorkspaceReplica,
 };
 
 use super::{AsyncSlot, composer_state::DraftData, transcript::Transcript};
@@ -63,21 +67,15 @@ pub(super) const MAX_HISTORY_PER_THREAD: usize = 50;
 /// Consolidated server-synchronized and client-local state for one environment.
 #[derive(Debug, Clone, Default)]
 pub struct EnvState {
-    /// Latest applied server workspace revision (`0` before first snapshot).
-    pub rev: u64,
-    projects: BTreeMap<String, Project>,
-    project_order: Vec<String>,
-    pub edits: viz_client::core::Overlay,
-    threads: BTreeMap<ThreadId, ThreadSummary>,
-    thread_order: Vec<ThreadId>,
+    /// Indexed server workspace replica (`projects`, `threads`, `tasks`,
+    /// `drafts`, and optimistic `edits`).
+    pub workspace: WorkspaceReplica,
     /// Active open transcript and live state (at most one thread at a time).
     open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
     pub checkouts: BTreeMap<String, AsyncSlot<Checkouts>>,
     /// Configured ACP harnesses advertised by this environment.
     pub harnesses: Vec<Harness>,
-    /// Delegated tasks tracked in this environment.
-    pub tasks: Vec<Task>,
     /// Waiting composer drafts keyed by thread id.
     pub drafts: BTreeMap<ThreadId, DraftData>,
     pub draft_writes: HashMap<viz_client::protocol::DraftId, super::drafts::DraftWrite>,
@@ -94,126 +92,69 @@ impl EnvState {
     /// while preserving drafts (until the server's list replaces them), fold
     /// overrides, and prompt history.
     pub fn clear_server_data(&mut self) {
-        self.rev = 0;
-        self.edits.clear();
-        self.projects.clear();
-        self.project_order.clear();
-        self.threads.clear();
-        self.thread_order.clear();
+        self.workspace.clear();
         self.open_thread = None;
         self.checkouts.clear();
         self.harnesses.clear();
-        self.tasks.clear();
     }
 
     /// Replaces the cached projects while preserving caller order.
     pub fn set_projects(&mut self, projects: Vec<Project>) {
-        self.projects.clear();
-        self.project_order.clear();
-        self.project_order.reserve(projects.len());
-        for project in projects {
-            let path = project.path.clone();
-            if self.projects.insert(path.clone(), project).is_none() {
-                self.project_order.push(path);
-            }
-        }
+        self.workspace.set_projects(projects);
     }
 
     /// Appends a project at the end of the display order (for scene fixtures).
     pub fn push_project(&mut self, project: Project) {
-        let path = project.path.clone();
-        if self.projects.insert(path.clone(), project).is_none() {
-            self.project_order.push(path);
-        }
+        self.workspace.push_project(project);
     }
 
     /// Removes a project and returns its prior position and value for rollback.
     pub fn remove_project(&mut self, path: &str) -> Option<(usize, Project)> {
-        let project = self.projects.remove(path)?;
-        let index = self
-            .project_order
-            .iter()
-            .position(|known| known == path)
-            .unwrap_or_default();
-        if index < self.project_order.len() && self.project_order[index] == path {
-            self.project_order.remove(index);
-        }
-        Some((index, project))
+        self.workspace.remove_project(path)
     }
 
     /// Looks up a project by its absolute path.
     #[must_use]
     pub fn project(&self, path: &str) -> Option<&Project> {
-        self.edits
-            .projects
-            .get(path)
-            .map(|edit| &edit.value)
-            .or_else(|| self.projects.get(path))
+        self.workspace.project(path)
     }
 
     /// Projects in display order.
     pub fn projects(&self) -> impl Iterator<Item = &Project> {
-        self.project_order
-            .iter()
-            .filter_map(|path| self.project(path))
+        self.workspace.projects()
     }
 
     /// Whether any projects are cached.
     #[must_use]
     pub fn has_projects(&self) -> bool {
-        !self.projects.is_empty()
+        self.workspace.has_projects()
     }
 
     /// Removes all cached projects.
     pub fn clear_projects(&mut self) {
-        self.projects.clear();
-        self.project_order.clear();
+        self.workspace.clear_projects();
     }
 
     /// Replaces the cached thread summaries while preserving caller order.
     pub fn set_threads(&mut self, threads: Vec<ThreadSummary>) {
-        self.threads.clear();
-        self.thread_order.clear();
-        self.thread_order.reserve(threads.len());
-        for thread in threads {
-            let id = thread.id;
-            if self.threads.insert(id, thread).is_none() {
-                self.thread_order.push(id);
-            }
-        }
+        self.workspace.set_threads(threads);
     }
 
     /// Inserts or replaces a project and keeps display order sorted by
     /// `(name, path)`.
     pub fn upsert_project(&mut self, project: Project) {
-        let path = project.path.clone();
-        let inserted = self.projects.insert(path.clone(), project).is_none();
-        if inserted {
-            self.project_order.push(path);
-        }
-        self.project_order.sort_unstable_by(|a, b| {
-            let pa = self.projects.get(a);
-            let pb = self.projects.get(b);
-            match (pa, pb) {
-                (Some(pa), Some(pb)) => pa.name.cmp(&pb.name).then_with(|| pa.path.cmp(&pb.path)),
-                _ => a.cmp(b),
-            }
-        });
+        self.workspace.upsert_project(project);
     }
 
     /// Inserts or updates a single thread summary in place without rebuilding
     /// the whole workspace snapshot.
     pub fn upsert_thread(&mut self, thread: ThreadSummary) {
-        let id = thread.id;
-        if self.threads.insert(id, thread).is_none() {
-            self.thread_order.insert(0, id);
-        }
+        self.workspace.upsert_thread(thread);
     }
 
-    /// Removes one thread summary and any cached open transcript for it.
+    /// Removes one thread summary and any desktop-local state for it.
     pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
-        let removed = self.threads.remove(&id)?;
-        self.thread_order.retain(|known| *known != id);
+        let removed = self.workspace.remove_thread(id)?;
         self.folds.remove(&id);
         self.prompt_history.remove(&id);
         self.drafts.remove(&id);
@@ -258,54 +199,44 @@ impl EnvState {
 
     /// Inserts or updates a single delegated task (newest first on insert).
     pub fn upsert_task(&mut self, task: Task) {
-        if let Some(existing) = self.tasks.iter_mut().find(|item| item.id == task.id) {
-            *existing = task;
-        } else {
-            self.tasks.insert(0, task);
-        }
+        self.workspace.upsert_task(task);
     }
 
     /// Removes a delegated task by id.
-    pub fn remove_task(&mut self, id: viz_client::protocol::TaskId) {
-        self.tasks.retain(|task| task.id != id);
+    pub fn remove_task(&mut self, id: TaskId) {
+        self.workspace.remove_task(id);
     }
 
     /// Retains only thread summaries matching `predicate`.
-    pub fn retain_threads(&mut self, mut predicate: impl FnMut(&ThreadSummary) -> bool) {
-        self.threads.retain(|_, thread| predicate(thread));
-        self.thread_order.retain(|id| self.threads.contains_key(id));
+    pub fn retain_threads(&mut self, predicate: impl FnMut(&ThreadSummary) -> bool) {
+        self.workspace.retain_threads(predicate);
     }
 
     /// Clears all cached thread summaries.
     pub fn clear_threads(&mut self) {
-        self.threads.clear();
-        self.thread_order.clear();
+        self.workspace.clear_threads();
     }
 
     /// Looks up a thread summary by id.
     #[must_use]
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
-        self.edits
-            .threads
-            .get(&id)
-            .map(|edit| &edit.value)
-            .or_else(|| self.threads.get(&id))
+        self.workspace.summary(id)
     }
 
     /// Mutable lookup for a thread summary by id.
     pub fn summary_mut(&mut self, id: ThreadId) -> Option<&mut ThreadSummary> {
-        self.threads.get_mut(&id)
+        self.workspace.summary_mut(id)
     }
 
     /// Thread summaries in display order.
     pub fn threads(&self) -> impl Iterator<Item = &ThreadSummary> {
-        self.thread_order.iter().filter_map(|id| self.summary(*id))
+        self.workspace.threads()
     }
 
     /// Number of cached threads.
     #[must_use]
     pub fn thread_count(&self) -> usize {
-        self.threads.len()
+        self.workspace.thread_count()
     }
 
     /// Clears any cached open transcript.

@@ -10,7 +10,7 @@ pub mod completion;
 mod completion_match;
 pub mod composer_state;
 pub mod drafts;
-pub mod filter;
+pub use viz_client::filter;
 pub mod git;
 pub mod home;
 pub mod model_list;
@@ -29,9 +29,7 @@ pub use viz_client::core::{AsyncSlot, Ticket};
 pub mod subagents;
 pub mod time;
 pub mod timeline;
-mod tool_row;
-pub mod transcript;
-mod transcript_fold;
+pub use viz_client::transcript;
 pub mod turn_format;
 pub mod turns;
 
@@ -297,7 +295,7 @@ impl Model {
     /// Delegated tasks in the active environment.
     #[must_use]
     pub fn tasks(&self) -> &[Task] {
-        &self.cache().tasks
+        self.cache().workspace.tasks()
     }
 
     /// Harnesses advertised by the active environment.
