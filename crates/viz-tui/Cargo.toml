@@ -10,14 +10,17 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+bytes.workspace = true
 crossterm = { workspace = true, features = ["event-stream", "bracketed-paste"] }
 futures-util.workspace = true
+infer.workspace = true
 jiff.workspace = true
+mime_guess.workspace = true
 nucleo-matcher.workspace = true
 percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 ratatui = { workspace = true, features = ["std", "crossterm_0_29"] }
-rustix = { workspace = true, features = ["system"] }
+rustix = { workspace = true, features = ["system", "event"] }
 serde_json.workspace = true
 shlex.workspace = true
 similar.workspace = true

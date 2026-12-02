@@ -7,7 +7,9 @@
 //! changes back, and reconnects after the connection drops.
 
 mod app;
+mod attachments;
 mod commands;
+mod completion;
 mod editor;
 mod history;
 mod markdown;
@@ -33,12 +35,13 @@ use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
     Client, ContentClient, Driver, Endpoint, Error, Reconnect,
-    core::Change,
+    core::{Change, DraftAttachment},
     driver::{Incoming, RestoredWatches},
     protocol::{
-        ClientInfo, ClientKind, CreateProject, EntryAnchor, EntryData, EntryId, ListEntries,
-        ListHarnesses, ListWorktrees, Method, ReadGitDiff, ResumeThread, SearchFiles,
-        SearchThreads, StopThread, ThreadId, limits,
+        ClientInfo, ClientKind, CreateProject, EntryAnchor, EntryData, EntryId, GitFailure,
+        HarnessOptions, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
+        ListHarnesses, ListWorktrees, Method, Prompt, PromptRef, ReadGitDiff, ResumeThread,
+        SearchFiles, SearchThreads, StopThread, ThreadId, limits,
     },
 };
 
@@ -192,6 +195,19 @@ impl Session<'_> {
                     }
                     continue;
                 }
+                if matches!(effect, Effect::PasteClipboard) {
+                    // Drop the event stream briefly so OSC 5522 can read any
+                    // terminal clipboard response cleanly if local clipboard
+                    // isn't available.
+                    drop(events);
+                    let remaining = self.app.remaining_attachment_bytes();
+                    let same_host = self.app.ctx.same_host;
+                    let content = attachments::read_clipboard(remaining, same_host).await;
+                    events = EventStream::new();
+                    self.app.on_clipboard(content);
+                    self.app.track_draft();
+                    continue;
+                }
                 if self.effect(effect, &outcomes_tx).await {
                     return Ok(());
                 }
@@ -272,7 +288,8 @@ impl Session<'_> {
             }
             Effect::Remember(text) => history::append(&text),
             // Handled by the run loop, which owns the input stream.
-            Effect::Edit(_) => {}
+            Effect::Edit(_) | Effect::PasteClipboard => {}
+            Effect::SwitchEnvironment(environment) => self.switch_environment(environment).await,
             Effect::Job(job) => match &self.driver {
                 Some(driver) => {
                     let client = driver.requests();
@@ -399,6 +416,15 @@ impl Session<'_> {
         self.app.set_offline(Some(error.to_string()));
     }
 
+    async fn switch_environment(&mut self, environment: String) {
+        self.driver = None;
+        self.content = None;
+        self.reconnect.select_environment(environment.clone());
+        self.app
+            .reset_for_environment(&environment, false, None, false);
+        self.reconnect().await;
+    }
+
     async fn reconnect(&mut self) {
         let (mut driver, content) = match self.reconnect.connect().await {
             Ok(connection) => connection,
@@ -408,9 +434,23 @@ impl Session<'_> {
                 return;
             }
         };
+        let same_host = driver.same_host();
+        let environment = driver.hello().environment.clone();
         match driver.restore_watches(self.app.thread).await {
             Ok(RestoredWatches { workspace, thread }) => {
                 self.app.set_offline(None);
+                self.app.ctx.environment = environment;
+                self.app.ctx.same_host = same_host;
+                if self.app.thread.is_none() && self.app.settings.project.is_none() {
+                    let (project, register) = placement::resolve(
+                        &workspace.state.projects,
+                        &self.app.ctx.cwd,
+                        None,
+                        same_host,
+                    );
+                    self.app.settings.project = project;
+                    self.app.settings.register = register;
+                }
                 self.app.on_change(Change::WorkspaceSnapshot(workspace));
                 let restored = thread.as_ref().map(|(thread, _)| *thread);
                 if let Some((thread, state)) = thread {
@@ -450,12 +490,18 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Configure(_) => "change the setting",
         Job::Retitle(_) => "rename",
         Job::Harnesses => "list harnesses",
+        Job::HarnessOptions { .. } => "load model options",
+        Job::Environments => "list environments",
         Job::Files { .. } => "search files",
         Job::Resume(_) => "continue",
         Job::Triage(_) => "update the thread",
         Job::Delete(_) => "delete the thread",
         Job::Move(_) => "move the thread",
         Job::Worktrees { .. } => "list worktrees",
+        Job::Branches { .. } => "list branches",
+        Job::RemoveWorktree(_) => "remove the worktree",
+        Job::HarnessSessions { .. } => "list saved sessions",
+        Job::ImportSession(_) => "import the session",
         Job::Search(_) => "search",
         Job::CancelTask(_) => "cancel the task",
         Job::Diff(_) => "read the diff",
@@ -464,6 +510,35 @@ const fn job_action(job: &Job) -> &'static str {
         Job::History { .. } => "load earlier history",
         Job::Hydrate { .. } => "fetch the full entry",
     }
+}
+
+/// Uploads pending attachments on the content channel and replaces their local
+/// placeholder ids in `prompt.refs` with the server's content digests.
+async fn stage_attachments(
+    content: Option<&ContentClient>,
+    attachments: &[DraftAttachment],
+    prompt: Option<&mut Prompt>,
+) -> Result<(), Error> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let Some(prompt) = prompt else {
+        return Ok(());
+    };
+    let content = content.ok_or(Error::Closed)?;
+    for att in attachments {
+        let info = content.stage_blob(&att.name, &att.mime, &att.bytes).await?;
+        let placeholder = att.id.to_string();
+        let digest = info.reference.blob.to_string();
+        for reference in &mut prompt.refs {
+            if let PromptRef::Attachment { id, .. } = reference
+                && *id == placeholder
+            {
+                id.clone_from(&digest);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The outcome of a job that could not run. A failed fetch still reports back,
@@ -503,26 +578,15 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
     let action = job_action(&job);
     let result = match job {
         Job::Launch {
-            mut launch,
+            launch,
             register,
-        } => {
-            async {
-                if let Some(path) = register {
-                    let project = client.request(&CreateProject { path, name: None }).await?;
-                    launch.placement.project = Some(project.project.path);
-                }
-                client.request(&*launch).await.map(Outcome::Launched)
-            }
-            .await
-        }
-        Job::Send { thread, prompt } => {
-            let send = viz_client::protocol::SendInput {
-                thread,
-                prompt,
-                request_id: None,
-            };
-            done(&client, &send).await
-        }
+            attachments,
+        } => launch_job(&client, content.as_ref(), *launch, register, &attachments).await,
+        Job::Send {
+            thread,
+            prompt,
+            attachments,
+        } => send_job(&client, content.as_ref(), thread, prompt, &attachments).await,
         Job::Stop(thread) => done(&client, &StopThread { thread, run: None }).await,
         Job::Answer(answer) => done(&client, &answer).await,
         Job::Configure(configure) => done(&client, &configure).await,
@@ -531,39 +595,23 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             .request(&ListHarnesses {})
             .await
             .map(|list| Outcome::Harnesses(list.harnesses)),
+        Job::HarnessOptions { harness, model } => harness_options(&client, harness, model).await,
+        Job::Environments => client
+            .request(&ListEnvironments {})
+            .await
+            .map(|list| Outcome::Environments(list.environments)),
         Job::Files {
             root,
             query,
             generation,
-        } => client
-            .request(&SearchFiles {
-                root,
-                query,
-                limit: Some(app::FILE_LIMIT),
-            })
-            .await
-            .map(|list| Outcome::Files {
-                generation,
-                files: list.files,
-            }),
+        } => search_files(&client, root, query, generation).await,
         Job::SaveDraft(save) => done(&client, save.as_ref()).await,
         Job::DeleteDraft(delete) => done(&client, &delete).await,
         Job::Diff(thread) => client
             .request(&ReadGitDiff { thread })
             .await
             .map(|diff| Outcome::Diff { thread, diff }),
-        Job::History { thread, before } => client
-            .request(&ListEntries {
-                thread,
-                anchor: EntryAnchor::Before { entry: before },
-                limit: Some(limits::MAX_PAGE_LIMIT),
-            })
-            .await
-            .map(|page| Outcome::History {
-                thread,
-                before,
-                page,
-            }),
+        Job::History { thread, before } => load_history(&client, thread, before).await,
         // A failed fetch is reported in the outcome, leaving the entry trimmed.
         Job::Hydrate {
             thread,
@@ -582,22 +630,182 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             .request(&ListWorktrees { project })
             .await
             .map(|list| Outcome::Worktrees(list.worktrees)),
-        Job::Search(query) => client
-            .request(&SearchThreads {
-                query: query.clone(),
-                limit: Some(SEARCH_LIMIT),
-            })
-            .await
-            .map(|found| Outcome::Search {
-                query,
-                hits: found.hits,
-            }),
+        Job::Branches { project } => list_all_branches(&client, project).await,
+        Job::RemoveWorktree(remove) => remove_worktree(&client, remove).await,
+        Job::HarnessSessions {
+            harness,
+            project,
+            cursor,
+        } => harness_sessions(&client, harness, project, cursor).await,
+        Job::ImportSession(import) => client.request(&import).await.map(Outcome::Imported),
+        Job::Search(query) => search_threads(&client, query).await,
         Job::CancelTask(cancel) => done(&client, &cancel).await,
     };
     result.unwrap_or_else(|error| Outcome::Failed {
         action,
         error: error.to_string(),
     })
+}
+
+async fn harness_options(
+    client: &Client,
+    harness: String,
+    model: String,
+) -> Result<Outcome, Error> {
+    client
+        .request(&HarnessOptions {
+            harness: harness.clone(),
+            model: model.clone(),
+        })
+        .await
+        .map(|res| Outcome::HarnessOptions {
+            harness,
+            model,
+            options: res.options,
+        })
+}
+
+async fn search_files(
+    client: &Client,
+    root: viz_client::protocol::FileRoot,
+    query: String,
+    generation: u64,
+) -> Result<Outcome, Error> {
+    client
+        .request(&SearchFiles {
+            root,
+            query,
+            limit: Some(app::FILE_LIMIT),
+        })
+        .await
+        .map(|list| Outcome::Files {
+            generation,
+            files: list.files,
+        })
+}
+
+async fn load_history(
+    client: &Client,
+    thread: ThreadId,
+    before: EntryId,
+) -> Result<Outcome, Error> {
+    client
+        .request(&ListEntries {
+            thread,
+            anchor: EntryAnchor::Before { entry: before },
+            limit: Some(limits::MAX_PAGE_LIMIT),
+        })
+        .await
+        .map(|page| Outcome::History {
+            thread,
+            before,
+            page,
+        })
+}
+
+async fn harness_sessions(
+    client: &Client,
+    harness: String,
+    project: Option<String>,
+    cursor: Option<String>,
+) -> Result<Outcome, Error> {
+    let append = cursor.is_some();
+    client
+        .request(&ListHarnessSessions {
+            harness: harness.clone(),
+            project,
+            cursor,
+        })
+        .await
+        .map(|res| Outcome::HarnessSessions {
+            harness,
+            supported: res.supported,
+            sessions: res.sessions,
+            next: res.next,
+            append,
+        })
+}
+
+async fn search_threads(client: &Client, query: String) -> Result<Outcome, Error> {
+    client
+        .request(&SearchThreads {
+            query: query.clone(),
+            limit: Some(SEARCH_LIMIT),
+        })
+        .await
+        .map(|found| Outcome::Search {
+            query,
+            hits: found.hits,
+        })
+}
+
+async fn launch_job(
+    client: &Client,
+    content: Option<&ContentClient>,
+    mut launch: viz_client::protocol::LaunchThread,
+    register: Option<String>,
+    attachments: &[DraftAttachment],
+) -> Result<Outcome, Error> {
+    stage_attachments(content, attachments, launch.prompt.as_mut()).await?;
+    if let Some(path) = register {
+        let project = client.request(&CreateProject { path, name: None }).await?;
+        launch.placement.project = Some(project.project.path);
+    }
+    client.request(&launch).await.map(Outcome::Launched)
+}
+
+async fn send_job(
+    client: &Client,
+    content: Option<&ContentClient>,
+    thread: ThreadId,
+    mut prompt: Prompt,
+    attachments: &[DraftAttachment],
+) -> Result<Outcome, Error> {
+    stage_attachments(content, attachments, Some(&mut prompt)).await?;
+    let send = viz_client::protocol::SendInput {
+        thread,
+        prompt,
+        request_id: None,
+    };
+    done(client, &send).await
+}
+
+async fn list_all_branches(client: &Client, project: String) -> Result<Outcome, Error> {
+    let mut branches = Vec::new();
+    let mut default = None;
+    let mut offset = Some(0);
+    while let Some(next_offset) = offset {
+        let page = client
+            .request(&ListBranches {
+                project: project.clone(),
+                query: None,
+                offset: Some(next_offset),
+                limit: Some(200),
+            })
+            .await?;
+        if default.is_none() {
+            default = page.default;
+        }
+        branches.extend(page.branches);
+        offset = page.next;
+    }
+    Ok(Outcome::Branches { branches, default })
+}
+
+async fn remove_worktree(
+    client: &Client,
+    remove: viz_client::protocol::RemoveWorktree,
+) -> Result<Outcome, Error> {
+    let path = remove.path.clone();
+    let force = remove.force;
+    match client.request(&remove).await {
+        Ok(_) => Ok(Outcome::WorktreeRemoved { path }),
+        Err(Error::Rpc {
+            git_failure: Some(GitFailure::Dirty),
+            ..
+        }) if !force => Ok(Outcome::WorktreeDirty { path }),
+        Err(error) => Err(error),
+    }
 }
 
 /// Sends a request whose response the app does not need.

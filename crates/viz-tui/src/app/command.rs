@@ -17,6 +17,7 @@ impl App {
         match command {
             Builtin::New => self.start_new("── new thread ──"),
             Builtin::Resume => self.open_threads(),
+            Builtin::Import => self.open_import(args),
             Builtin::Search => {
                 if args.is_empty() {
                     self.flash("Usage: /search <text>");
@@ -26,9 +27,12 @@ impl App {
             }
             Builtin::Model => self.open_models(),
             Builtin::Thinking => self.open_thinking(),
-            Builtin::Harness => self.open_harnesses(),
             Builtin::Settings => self.open_settings(),
             Builtin::Worktree => self.open_worktrees(),
+            Builtin::Branch => self.open_branches(),
+            Builtin::Attach => self.attach_command(args),
+            Builtin::Detach => self.open_detach(),
+            Builtin::Env => self.open_environments(),
             Builtin::Name => self.rename(args),
             Builtin::Session => self.describe(),
             Builtin::Diff => self.diff(),
@@ -86,9 +90,11 @@ impl App {
         self.git = None;
         self.last_answer = None;
         self.settings.title = None;
+        self.attachments.clear();
         self.transcript.reset();
         self.reset_screen = true;
         self.say(Line::styled(label.to_owned(), theme::dim()));
+        self.load_launch_draft();
     }
 
     fn triage(&mut self, action: TriageAction, done: &str) {

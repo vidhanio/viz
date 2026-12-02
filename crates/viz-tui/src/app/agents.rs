@@ -178,6 +178,7 @@ impl App {
                 Item {
                     label: agent.title,
                     detail,
+                    preview: None,
                     current: false,
                     value,
                 }
@@ -196,6 +197,7 @@ impl App {
                 Some(Item {
                     detail: agent.standing.label().to_owned(),
                     label: agent.title,
+                    preview: None,
                     current: false,
                     value: Choice::CancelTask(agent.task?),
                 })

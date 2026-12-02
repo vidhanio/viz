@@ -13,14 +13,16 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use viz_client::{
-    core::Change,
+    core::{Change, DraftAttachment},
+    present,
     protocol::{
-        AnswerRequest, CancelTask, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
-        EntryPage, FileRoot, FileSearchKind, FileSearchMatch, FormValue, GitDiff, GitStatus,
-        Harness, HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue,
-        Placement, Prompt, PromptRef, RequestBody, RequestState, RunRequest, SaveDraft, SearchHit,
-        TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
-        UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget,
+        AnswerRequest, CancelTask, ConfigOption, ConfigureThread, DeleteDraft, DeleteThread,
+        EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch, FormValue,
+        GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession,
+        LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptRef,
+        RemoveWorktree, RequestBody, RequestState, RunRequest, SaveDraft, SearchHit, TaskId,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
+        UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget, limits,
     },
 };
 
@@ -30,13 +32,16 @@ mod draft;
 mod options;
 mod requests;
 
+use self::options::{ImportBrowser, ResumeView};
 pub use self::{
     agents::{Agent, Standing},
     requests::request_choices,
 };
 use super::{
-    commands::{self, Candidate},
-    editor::Editor,
+    attachments::{self, ClipboardContent},
+    commands,
+    completion::{self, Action, Completion, Mention},
+    editor::{Editor, Trigger},
     osc,
     picker::Picker,
     render, theme,
@@ -89,26 +94,39 @@ pub enum Effect {
     Remember(String),
     /// Edit this text in the user's editor, suspending the TUI.
     Edit(String),
+    /// Read an image, file list, or text from the clipboard (local or OSC
+    /// 5522).
+    PasteClipboard,
+    /// Switch the live connection to another environment.
+    SwitchEnvironment(String),
     Quit,
 }
 
 /// A request the run loop sends on the app's behalf.
 #[derive(Debug)]
 pub enum Job {
-    /// Registers `register` as a project if set, then launches.
+    /// Registers `register` as a project if set, stages `attachments`, then
+    /// launches.
     Launch {
         launch: Box<LaunchThread>,
         register: Option<String>,
+        attachments: Vec<DraftAttachment>,
     },
     Send {
         thread: ThreadId,
         prompt: Prompt,
+        attachments: Vec<DraftAttachment>,
     },
     Stop(ThreadId),
     Answer(AnswerRequest),
     Configure(ConfigureThread),
     Retitle(UpdateThread),
     Harnesses,
+    HarnessOptions {
+        harness: String,
+        model: String,
+    },
+    Environments,
     Files {
         root: FileRoot,
         query: String,
@@ -121,6 +139,16 @@ pub enum Job {
     Worktrees {
         project: String,
     },
+    Branches {
+        project: String,
+    },
+    RemoveWorktree(RemoveWorktree),
+    HarnessSessions {
+        harness: String,
+        project: Option<String>,
+        cursor: Option<String>,
+    },
+    ImportSession(ImportSession),
     Search(String),
     CancelTask(CancelTask),
     /// Fetches the checkout's patches for `/diff`.
@@ -145,7 +173,14 @@ pub enum Job {
 #[derive(Debug)]
 pub enum Outcome {
     Launched(Launched),
+    Imported(Launched),
     Harnesses(Vec<Harness>),
+    HarnessOptions {
+        harness: String,
+        model: String,
+        options: Vec<ConfigOption>,
+    },
+    Environments(Vec<Environment>),
     Files {
         generation: u64,
         files: Vec<FileSearchMatch>,
@@ -166,6 +201,23 @@ pub enum Outcome {
         diff: GitDiff,
     },
     Worktrees(Vec<Worktree>),
+    Branches {
+        branches: Vec<GitBranch>,
+        default: Option<String>,
+    },
+    WorktreeRemoved {
+        path: String,
+    },
+    WorktreeDirty {
+        path: String,
+    },
+    HarnessSessions {
+        harness: String,
+        supported: bool,
+        sessions: Vec<HarnessSession>,
+        next: Option<String>,
+        append: bool,
+    },
     Search {
         query: String,
         hits: Vec<SearchHit>,
@@ -192,46 +244,41 @@ pub enum Choice {
     },
     /// An option to choose a value for.
     Setting(String),
-    Harness(String),
+    /// A harness and optional model for new threads.
+    HarnessModel {
+        harness: String,
+        model: Option<String>,
+        model_name: Option<String>,
+    },
     Worktree(WorktreeTarget),
+    PickBranch {
+        project: String,
+    },
+    PickRemoveWorktree(Vec<Worktree>),
+    RemoveWorktree {
+        path: String,
+        force: bool,
+    },
+    ImportHarness(String),
+    ImportSession {
+        harness: String,
+        session: String,
+        project: Option<String>,
+        title: Option<String>,
+        existing: Option<ThreadId>,
+    },
+    MoreSessions {
+        harness: String,
+        project: Option<String>,
+        cursor: String,
+    },
+    Environment(String),
+    /// Removes one attachment by index, or all when `None`.
+    Detach(Option<usize>),
     Delete(ThreadId),
     Task(TaskId),
     CancelTask(TaskId),
     Cancel,
-}
-
-/// Suggestions under the editor.
-#[derive(Debug)]
-pub struct Completion {
-    pub kind: CompletionKind,
-    pub items: Vec<Suggestion>,
-    pub selected: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompletionKind {
-    Command,
-    File { range: std::ops::Range<usize> },
-    Skill { range: std::ops::Range<usize> },
-}
-
-#[derive(Debug, Clone)]
-pub struct Suggestion {
-    pub label: String,
-    pub detail: String,
-    /// Text inserted in place of the token.
-    pub insert: String,
-    pub directory: bool,
-    pub command: Option<Candidate>,
-}
-
-/// A completed reference in the prompt: the text after its sigil and what it
-/// points to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Mention {
-    sigil: char,
-    text: String,
-    target: PromptRef,
 }
 
 /// Progress through answering the first pending request.
@@ -253,6 +300,7 @@ pub struct App {
     pub settings: Settings,
     pub workspace: Option<WorkspaceSnapshot>,
     pub harnesses: Vec<Harness>,
+    pub environments: Vec<Environment>,
     pub thread: Option<ThreadId>,
     pub state: Option<ThreadState>,
     pub transcript: Transcript,
@@ -261,9 +309,17 @@ pub struct App {
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
     pub options: render::Options,
-    /// Completed `@file` and `$skill` references, turned into prompt
-    /// references on submit.
+    /// Completed `@file`, `$skill`, `^model`, and `&thread`/`&task` references,
+    /// turned into prompt references on submit.
     mentions: Vec<Mention>,
+    /// Files or images queued to upload and attach to the next prompt.
+    pub attachments: Vec<DraftAttachment>,
+    /// Active filter tab in `/resume`.
+    resume_view: ResumeView,
+    /// Active harness filter tab in the unified Harness & Model picker.
+    model_tab: usize,
+    /// Paginated session import state.
+    import: ImportBrowser,
     /// The watched checkout's status.
     pub git: Option<GitStatus>,
     files_generation: u64,
@@ -306,6 +362,7 @@ impl App {
             settings,
             workspace: None,
             harnesses: Vec::new(),
+            environments: Vec::new(),
             thread: None,
             state: None,
             transcript: Transcript::default(),
@@ -318,13 +375,17 @@ impl App {
                 tools: false,
             },
             mentions: Vec::new(),
+            attachments: Vec::new(),
+            resume_view: ResumeView::Project,
+            model_tab: 0,
+            import: ImportBrowser::default(),
             git: None,
             files_generation: 0,
             cwd_generation: 0,
             reset_screen: false,
             draft: draft::DraftSync::default(),
             control: Vec::new(),
-            effects: vec![Effect::Job(Job::Harnesses)],
+            effects: vec![Effect::Job(Job::Harnesses), Effect::Job(Job::Environments)],
             launching: false,
             pending_prompt: None,
             quit_armed: None,
@@ -416,6 +477,9 @@ impl App {
         match change {
             Change::WorkspaceSnapshot(snapshot) => {
                 self.workspace = Some(snapshot.state);
+                if self.thread.is_none() {
+                    self.load_launch_draft();
+                }
                 if self.pick.as_ref().is_some_and(|pick| pick.title == THREADS) {
                     self.open_threads();
                 }
@@ -450,14 +514,63 @@ impl App {
         }
     }
 
+    /// Resets session state after switching to a different environment.
+    pub fn reset_for_environment(
+        &mut self,
+        environment: &str,
+        same_host: bool,
+        project: Option<String>,
+        register: bool,
+    ) {
+        environment.clone_into(&mut self.ctx.environment);
+        self.ctx.same_host = same_host;
+        self.settings.project = project;
+        self.settings.register = register;
+        self.settings.harness = None;
+        self.settings.model = None;
+        self.settings.thinking = None;
+        self.settings.worktree = None;
+        self.settings.title = None;
+        self.settings.options.clear();
+        self.thread = None;
+        self.state = None;
+        self.workspace = None;
+        self.harnesses.clear();
+        self.answering = None;
+        self.pick = None;
+        self.completion = None;
+        self.mentions.clear();
+        self.attachments.clear();
+        self.git = None;
+        self.unseen = None;
+        self.run_started = None;
+        self.cost = None;
+        self.last_answer = None;
+        self.pending_prompt = None;
+        self.launching = false;
+        self.transcript.reset();
+        self.reset_screen = true;
+        self.say(Line::styled(
+            format!("── environment: {environment} ──"),
+            theme::dim(),
+        ));
+        self.effects.push(Effect::Job(Job::Harnesses));
+        self.effects.push(Effect::Job(Job::Environments));
+    }
+
     pub fn on_outcome(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Launched(launched) => {
                 self.launching = false;
                 self.settings.register = false;
+                self.clear_launch_draft();
                 self.thread = Some(launched.thread);
                 self.state = None;
                 self.effects.push(Effect::Watch(launched.thread));
+            }
+            Outcome::Imported(launched) => {
+                self.switch_to(launched.thread, None);
+                self.flash("Imported session");
             }
             Outcome::History {
                 thread,
@@ -474,69 +587,91 @@ impl App {
                     self.show_patches(&diff);
                 }
             }
-            Outcome::Harnesses(harnesses) => self.harnesses = harnesses,
+            Outcome::Harnesses(harnesses) => {
+                self.harnesses = harnesses;
+                self.maybe_fetch_harness_options();
+            }
+            Outcome::HarnessOptions {
+                harness,
+                model,
+                options,
+            } => self.apply_harness_options(&harness, &model, options),
+            Outcome::Environments(environments) => self.on_environments(environments),
             Outcome::Files { generation, files } => {
                 if generation == self.files_generation
-                    && let Some((range, _)) = self.editor.token('@')
+                    && let Some(token) = self.editor.completion_token()
+                    && token.trigger == Trigger::File
                 {
-                    let items: Vec<Suggestion> = files
-                        .into_iter()
-                        .map(|file| {
-                            let directory = file.kind == FileSearchKind::Directory;
-                            let path = if directory {
-                                format!("{}/", file.path.trim_end_matches('/'))
-                            } else {
-                                file.path
-                            };
-                            Suggestion {
-                                label: path.clone(),
-                                detail: String::new(),
-                                insert: format!("@{path} "),
-                                directory,
-                                command: None,
-                            }
-                        })
-                        .collect();
-                    self.completion = (!items.is_empty()).then_some(Completion {
-                        kind: CompletionKind::File { range },
-                        items,
-                        selected: 0,
-                    });
+                    let items = completion::match_files(files);
+                    self.completion = Completion::new(Trigger::File, token.range, items);
                 }
             }
-            Outcome::Moved(moved) => {
-                let place = moved
-                    .worktree
-                    .and_then(|worktree| worktree.branch)
-                    .map_or_else(
-                        || "the project checkout".to_owned(),
-                        |branch| format!("⎇ {branch}"),
-                    );
-                self.say(Line::styled(format!("Moved to {place}"), theme::dim()));
-            }
+            Outcome::Moved(moved) => self.on_moved(moved),
             Outcome::Hydrated {
                 thread,
                 entry,
                 data,
             } => self.hydrated(thread, entry, data),
-            Outcome::Worktrees(worktrees) => self.pick_worktree(&worktrees),
-            Outcome::Search { query, hits } => self.pick_search(&query, hits),
-            Outcome::Done => {}
-            Outcome::Failed { action, error } => {
-                if action == "launch" {
-                    self.launching = false;
-                    if let Some(prompt) = self.pending_prompt.take()
-                        && self.editor.is_empty()
-                    {
-                        self.editor.set_text(prompt);
-                    }
-                }
+            Outcome::Worktrees(worktrees) => self.pick_worktree(worktrees),
+            Outcome::Branches { branches, default } => {
+                self.pick_branches(branches, default.as_deref());
+            }
+            Outcome::WorktreeRemoved { path } => {
                 self.say(Line::styled(
-                    format!("✗ Couldn’t {action}: {error}"),
-                    theme::error(),
+                    format!("Removed worktree {path}"),
+                    theme::dim(),
                 ));
             }
+            Outcome::WorktreeDirty { path } => self.confirm_force_remove_worktree(path),
+            Outcome::HarnessSessions {
+                harness,
+                supported,
+                sessions,
+                next,
+                append,
+            } => self.show_import_sessions(&harness, supported, sessions, next, append),
+            Outcome::Search { query, hits } => self.pick_search(&query, hits),
+            Outcome::Done => {}
+            Outcome::Failed { action, error } => self.on_failed(action, &error),
         }
+    }
+
+    fn on_environments(&mut self, environments: Vec<Environment>) {
+        let open = self.environments.is_empty()
+            && self
+                .notice
+                .as_ref()
+                .is_some_and(|(msg, _)| msg == "Loading environments…");
+        self.environments = environments;
+        if open {
+            self.open_environments();
+        }
+    }
+
+    fn on_moved(&mut self, moved: Moved) {
+        let place = moved
+            .worktree
+            .and_then(|worktree| worktree.branch)
+            .map_or_else(
+                || "the project checkout".to_owned(),
+                |branch| format!("⎇ {branch}"),
+            );
+        self.say(Line::styled(format!("Moved to {place}"), theme::dim()));
+    }
+
+    fn on_failed(&mut self, action: &'static str, error: &str) {
+        if action == "launch" {
+            self.launching = false;
+            if let Some(prompt) = self.pending_prompt.take()
+                && self.editor.is_empty()
+            {
+                self.editor.set_text(prompt);
+            }
+        }
+        self.say(Line::styled(
+            format!("✗ Couldn’t {action}: {error}"),
+            theme::error(),
+        ));
     }
 
     pub fn set_offline(&mut self, reason: Option<String>) {
@@ -741,12 +876,85 @@ impl App {
         out
     }
 
+    // ----- Attachments & Clipboard --------------------------------------
+
+    /// Remaining attachment byte budget for the current prompt.
+    pub fn remaining_attachment_bytes(&self) -> usize {
+        let used: usize = self.attachments.iter().map(|att| att.bytes.len()).sum();
+        limits::ATTACHMENT_TOTAL_BYTES.saturating_sub(used)
+    }
+
+    pub(super) fn attach_command(&mut self, args: &str) {
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            self.flash("Usage: /attach <path> (or press ctrl+v / drop files)");
+            return;
+        }
+        let words = shlex::split(trimmed).unwrap_or_else(|| vec![trimmed.to_owned()]);
+        let paths: Vec<PathBuf> = words
+            .iter()
+            .map(|word| attachments::resolve_path(word, &self.ctx.cwd))
+            .collect();
+        self.attach_files(&paths);
+    }
+
+    fn attach_files(&mut self, paths: &[PathBuf]) {
+        let (loaded, errors) = attachments::load_files(paths, self.remaining_attachment_bytes());
+        self.add_attachments(loaded, errors);
+    }
+
+    fn add_attachments(&mut self, loaded: Vec<DraftAttachment>, errors: Vec<String>) {
+        let images_unsupported = self
+            .state
+            .as_ref()
+            .is_some_and(|state| !state.attachments.images);
+        let mut added = Vec::new();
+        for att in loaded {
+            if images_unsupported && att.mime.starts_with("image/") {
+                self.flash(format!(
+                    "{}: this harness does not accept image attachments",
+                    att.name
+                ));
+                continue;
+            }
+            added.push(format!(
+                "{} ({})",
+                att.name,
+                present::format_bytes(att.bytes.len() as u64)
+            ));
+            self.attachments.push(att);
+        }
+        if !added.is_empty() {
+            self.flash(format!("Attached {}", added.join(", ")));
+        }
+        for error in errors {
+            self.say(Line::styled(format!("✗ {error}"), theme::error()));
+        }
+    }
+
+    /// Handles the result of a `Ctrl+V` clipboard read (local or OSC 5522).
+    pub fn on_clipboard(&mut self, content: ClipboardContent) {
+        match content {
+            ClipboardContent::Attachments(loaded) => self.add_attachments(loaded, Vec::new()),
+            ClipboardContent::Text(text) => {
+                self.editor.paste(&text);
+                self.refresh_completion();
+            }
+            ClipboardContent::Empty => self.flash("Nothing to paste from clipboard"),
+            ClipboardContent::Error(err) => self.flash(err),
+        }
+    }
+
     // ----- Keys ---------------------------------------------------------
 
     pub fn paste(&mut self, text: &str) {
         if let Some(pick) = &mut self.pick {
             let query = format!("{}{}", pick.query(), text.replace(['\n', '\r'], " "));
             pick.set_query(query);
+            return;
+        }
+        if let Some(paths) = attachments::parse_pasted_paths(text, &self.ctx.cwd) {
+            self.attach_files(&paths);
             return;
         }
         self.editor.paste(text);
@@ -782,9 +990,10 @@ impl App {
         if self.pick.take().is_some() {
             return;
         }
-        if !self.editor.is_empty() {
+        if !self.editor.is_empty() || !self.attachments.is_empty() {
             self.editor.clear();
             self.mentions.clear();
+            self.attachments.clear();
             self.completion = None;
             return;
         }
@@ -824,6 +1033,10 @@ impl App {
                 self.completion = None;
                 self.effects
                     .push(Effect::Edit(self.editor.text().to_owned()));
+                return;
+            }
+            KeyCode::Char('v') if ctrl => {
+                self.effects.push(Effect::PasteClipboard);
                 return;
             }
             KeyCode::BackTab => self.cycle_thinking(),
@@ -897,14 +1110,17 @@ impl App {
             return false;
         };
         match key.code {
-            KeyCode::Up => {
-                completion.selected = completion
-                    .selected
-                    .checked_sub(1)
-                    .unwrap_or_else(|| completion.items.len().saturating_sub(1));
+            KeyCode::Up => completion.up(),
+            KeyCode::Down => completion.down(),
+            KeyCode::Left if completion.trigger == Trigger::Model => {
+                if !completion.cycle_thinking(-1) {
+                    return false;
+                }
             }
-            KeyCode::Down => {
-                completion.selected = (completion.selected + 1) % completion.items.len().max(1);
+            KeyCode::Right if completion.trigger == Trigger::Model => {
+                if !completion.cycle_thinking(1) {
+                    return false;
+                }
             }
             KeyCode::Esc => self.completion = None,
             KeyCode::Tab => self.accept_completion(false),
@@ -921,42 +1137,57 @@ impl App {
         let Some(item) = completion.items.get(completion.selected).cloned() else {
             return;
         };
-        match completion.kind {
-            CompletionKind::Command => {
-                let takes_args = item.command.as_ref().is_some_and(Candidate::takes_args);
-                if submit && !takes_args {
+        let range = completion.range;
+        let sigil = completion.trigger.sigil();
+        let effective_thinking = item.effective_thinking(completion.thinking);
+        let thinking_levels = item.thinking_levels;
+        match item.action {
+            Action::Command(candidate) => {
+                if submit && !candidate.takes_args() {
                     self.editor.set_text(format!("/{}", item.label));
                     self.submit();
                 } else {
                     self.editor.set_text(format!("/{} ", item.label));
                 }
             }
-            CompletionKind::File { range } => {
-                let path = item.label.trim_end_matches('/').to_owned();
+            Action::Mention {
+                target,
+                text,
+                directory,
+            } => {
                 self.remember_mention(Mention {
-                    sigil: '@',
-                    text: path.clone(),
-                    target: PromptRef::File {
-                        path,
-                        directory: item.directory,
-                    },
+                    sigil,
+                    text,
+                    target,
                 });
                 self.editor.replace(range, &item.insert);
-                if item.directory {
+                if directory {
                     // Keep completing inside the directory.
                     self.editor.backspace();
                     self.refresh_completion();
                 }
             }
-            CompletionKind::Skill { range } => {
+            Action::Model {
+                harness_id,
+                model_value,
+                model_label,
+            } => {
+                let thinking = effective_thinking.and_then(|idx| thinking_levels.get(idx));
+                let text = thinking.map_or_else(
+                    || model_label.clone(),
+                    |level| format!("{model_label} · {}", level.label),
+                );
+                let target = PromptRef::Model {
+                    harness: Some(harness_id),
+                    model: model_value,
+                    thinking: thinking.map(|level| level.value.clone()),
+                };
                 self.remember_mention(Mention {
-                    sigil: '$',
-                    text: item.label.clone(),
-                    target: PromptRef::Skill {
-                        name: item.label.clone(),
-                    },
+                    sigil: '^',
+                    text: text.clone(),
+                    target,
                 });
-                self.editor.replace(range, &item.insert);
+                self.editor.replace(range, &format!("^{text} "));
             }
         }
     }
@@ -976,62 +1207,67 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Unified completion refresh for `/`, `@`, `$`, `^`, and `&`.
     fn refresh_completion(&mut self) {
-        if let Some(query) = self.editor.command_query() {
-            let items: Vec<Suggestion> = commands::complete(query, self.commands())
-                .into_iter()
-                .map(|candidate| Suggestion {
-                    label: candidate.name.clone(),
-                    detail: candidate.description.clone(),
-                    insert: String::new(),
-                    directory: false,
-                    command: Some(candidate),
-                })
-                .collect();
-            let selected = self
-                .completion
-                .as_ref()
-                .filter(|completion| completion.kind == CompletionKind::Command)
-                .map_or(0, |completion| {
-                    completion.selected.min(items.len().saturating_sub(1))
+        let Some(token) = self.editor.completion_token() else {
+            self.completion = None;
+            return;
+        };
+        let trigger = token.trigger;
+        let range = token.range;
+        let query = token.query.to_owned();
+        match trigger {
+            Trigger::Command => {
+                let items = completion::match_commands(&query, self.commands());
+                let prev_selected = self
+                    .completion
+                    .as_ref()
+                    .filter(|c| c.trigger == Trigger::Command)
+                    .map_or(0, |c| c.selected);
+                self.completion = Completion::new(Trigger::Command, range, items).map(|mut c| {
+                    c.selected = prev_selected.min(c.items.len().saturating_sub(1));
+                    c
                 });
-            self.completion = (!items.is_empty()).then_some(Completion {
-                kind: CompletionKind::Command,
-                items,
-                selected,
-            });
-            return;
+            }
+            Trigger::Skill => {
+                let items = completion::match_skills(&query, self.commands());
+                self.completion = Completion::new(Trigger::Skill, range, items);
+            }
+            Trigger::Model => {
+                let active_harness = self.harness().map(|h| h.id.as_str());
+                let active_options = self.options();
+                let active_model =
+                    completion::active_model_value(&active_options, self.settings.model.as_deref());
+                let items = completion::match_models(
+                    &query,
+                    &self.harnesses,
+                    active_harness,
+                    &active_options,
+                    active_model,
+                );
+                self.completion = Completion::new(Trigger::Model, range, items);
+            }
+            Trigger::Thread => {
+                let items = completion::match_threads_and_tasks(
+                    &query,
+                    self.workspace.as_ref(),
+                    self.thread,
+                );
+                self.completion = Completion::new(Trigger::Thread, range, items);
+            }
+            Trigger::File => {
+                if let Some(root) = self.file_root() {
+                    self.files_generation += 1;
+                    self.effects.push(Effect::Job(Job::Files {
+                        root,
+                        query,
+                        generation: self.files_generation,
+                    }));
+                } else {
+                    self.completion = None;
+                }
+            }
         }
-        if let Some((range, query)) = self.editor.token('$') {
-            let items: Vec<Suggestion> = commands::skills(query, self.commands())
-                .into_iter()
-                .map(|skill| Suggestion {
-                    label: skill.name.clone(),
-                    detail: skill.description.clone(),
-                    insert: format!("${} ", skill.name),
-                    directory: false,
-                    command: None,
-                })
-                .collect();
-            self.completion = (!items.is_empty()).then_some(Completion {
-                kind: CompletionKind::Skill { range },
-                items,
-                selected: 0,
-            });
-            return;
-        }
-        if let Some((_, query)) = self.editor.token('@')
-            && let Some(root) = self.file_root()
-        {
-            self.files_generation += 1;
-            self.effects.push(Effect::Job(Job::Files {
-                root,
-                query: query.to_owned(),
-                generation: self.files_generation,
-            }));
-            return;
-        }
-        self.completion = None;
     }
 
     fn file_root(&self) -> Option<FileRoot> {
@@ -1060,10 +1296,12 @@ impl App {
 
     /// Sends the prompt; a running turn stops for it.
     fn submit(&mut self) {
-        if self.editor.text().trim().is_empty() {
+        if self.editor.text().trim().is_empty() && self.attachments.is_empty() {
             return;
         }
-        if let Some((command, args)) = commands::parse(self.editor.text().trim()) {
+        if self.attachments.is_empty()
+            && let Some((command, args)) = commands::parse(self.editor.text().trim())
+        {
             let args = args.to_owned();
             let text = self.editor.submit();
             self.effects.push(Effect::Remember(text));
@@ -1076,61 +1314,42 @@ impl App {
             return;
         }
         let text = self.editor.submit();
-        self.effects.push(Effect::Remember(text.clone()));
+        if !text.trim().is_empty() {
+            self.effects.push(Effect::Remember(text.clone()));
+        }
         self.completion = None;
-        let prompt = self.prompt(&text);
+        let attachments = std::mem::take(&mut self.attachments);
+        let prompt = self.prompt(&text, &attachments);
+        let pending_display = if text.trim().is_empty() && !attachments.is_empty() {
+            attachments
+                .iter()
+                .map(|att| format!("📎 {}", att.name))
+                .collect::<Vec<_>>()
+                .join("  ")
+        } else {
+            text
+        };
         if let Some(thread) = self.thread {
-            self.pending_prompt = Some(text);
-            self.effects.push(Effect::Job(Job::Send { thread, prompt }));
+            self.pending_prompt = Some(pending_display);
+            self.effects.push(Effect::Job(Job::Send {
+                thread,
+                prompt,
+                attachments,
+            }));
             self.flush_draft();
         } else {
-            self.launch(prompt, text);
+            self.launch(prompt, pending_display, attachments);
         }
     }
 
-    /// Builds a prompt, turning completed `@file` and `$skill` mentions into
-    /// references. A mention matches only where it is followed by whitespace,
-    /// the end, or (for a directory) a slash; the longest match wins.
-    fn prompt(&mut self, text: &str) -> Prompt {
+    /// Builds a prompt, turning completed `@file`, `$skill`, `^model`, and
+    /// `&thread`/`&task` mentions into references and attaching pending files.
+    fn prompt(&mut self, text: &str, attachments: &[DraftAttachment]) -> Prompt {
         let mentions = std::mem::take(&mut self.mentions);
-        let mut prompt = Prompt::new(String::new());
-        let mut out = String::new();
-        let mut rest = text;
-        while let Some(at) = rest.find(['@', '$']) {
-            let sigil = rest[at..].chars().next().unwrap_or('@');
-            let after = &rest[at + 1..];
-            out.push_str(&rest[..at]);
-            let found = mentions
-                .iter()
-                .filter(|mention| {
-                    mention.sigil == sigil
-                        && after.starts_with(mention.text.as_str())
-                        && after[mention.text.len()..]
-                            .chars()
-                            .next()
-                            .is_none_or(|ch| ch.is_whitespace() || (sigil == '@' && ch == '/'))
-                })
-                .max_by_key(|mention| mention.text.len());
-            if let Some(mention) = found {
-                let label = if sigil == '$' {
-                    format!("${}", mention.text)
-                } else {
-                    mention.text.clone()
-                };
-                out.push_str(&prompt.reference(&label, mention.target.clone()));
-                let slash = sigil == '@' && after[mention.text.len()..].starts_with('/');
-                rest = &after[mention.text.len() + usize::from(slash)..];
-            } else {
-                out.push(sigil);
-                rest = after;
-            }
-        }
-        out.push_str(rest);
-        prompt.text = out;
-        prompt
+        completion::encode_prompt(text, &mentions, attachments)
     }
 
-    fn launch(&mut self, prompt: Prompt, text: String) {
+    fn launch(&mut self, prompt: Prompt, text: String, attachments: Vec<DraftAttachment>) {
         let launch = LaunchThread {
             title: self.settings.title.clone(),
             prompt: Some(prompt),
@@ -1154,6 +1373,7 @@ impl App {
         self.effects.push(Effect::Job(Job::Launch {
             launch: Box::new(launch),
             register,
+            attachments,
         }));
     }
 
@@ -1217,7 +1437,7 @@ mod tests {
                 directory: false,
             },
         });
-        let prompt = app.prompt("fix @src/main.rs and @other");
+        let prompt = app.prompt("fix @src/main.rs and @other", &[]);
         assert_eq!(prompt.text, "fix [src\\/main\\.rs](ref:0) and @other");
         assert_eq!(
             prompt.refs,
@@ -1238,7 +1458,7 @@ mod tests {
                 name: "review".into(),
             },
         });
-        let prompt = app.prompt("$review this, costs $5");
+        let prompt = app.prompt("$review this, costs $5", &[]);
         assert_eq!(prompt.text, "[\\$review](ref:0) this, costs $5");
         assert_eq!(
             prompt.refs,
@@ -1256,7 +1476,10 @@ mod tests {
         app.editor.insert("hello");
         app.submit();
         let effects = app.take_effects();
-        let Some(Effect::Job(Job::Launch { launch, register })) = effects.last() else {
+        let Some(Effect::Job(Job::Launch {
+            launch, register, ..
+        })) = effects.last()
+        else {
             panic!("expected a launch, got {effects:?}");
         };
         assert_eq!(register.as_deref(), Some("/tmp/project"));
@@ -1439,5 +1662,200 @@ mod tests {
         assert!(app.take_effects().is_empty());
         app.key(ctrl_c);
         assert!(matches!(app.take_effects().as_slice(), [Effect::Quit]));
+    }
+
+    #[test]
+    fn merged_harness_model_picker_fetches_and_merges_pre_launch_options() {
+        use viz_client::protocol::{HarnessIcon, HarnessStatus, OptionChoice, OptionKind};
+
+        let mut app = app();
+        app.harnesses = vec![Harness {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            icon: HarnessIcon::Claude,
+            default: true,
+            status: HarnessStatus::Ready,
+            checked_at: None,
+            options: vec![ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                description: None,
+                category: Some("model".into()),
+                kind: OptionKind::Select,
+                value: OptionValue::Select("sonnet".into()),
+                choices: vec![
+                    OptionChoice {
+                        value: "sonnet".into(),
+                        name: "Sonnet".into(),
+                        description: None,
+                        group: None,
+                        thinking: None,
+                    },
+                    OptionChoice {
+                        value: "opus".into(),
+                        name: "Opus".into(),
+                        description: None,
+                        group: None,
+                        thinking: None,
+                    },
+                ],
+            }],
+            commands: Vec::new(),
+        }];
+        app.take_effects();
+        app.submit_text("/model");
+        let pick = app.pick.as_mut().expect("unified picker open");
+        pick.set_query("opus".into());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.settings.harness.as_deref(), Some("claude"));
+        assert_eq!(app.settings.model.as_deref(), Some("opus"));
+        assert!(app.take_effects().iter().any(|eff| matches!(
+            eff,
+            Effect::Job(Job::HarnessOptions { harness, model })
+                if harness == "claude" && model == "opus"
+        )));
+
+        // Merging returned pre-launch thinking options makes
+        // `option("thought_level")` available.
+        app.on_outcome(Outcome::HarnessOptions {
+            harness: "claude".into(),
+            model: "opus".into(),
+            options: vec![ConfigOption {
+                id: "effort".into(),
+                name: "Effort".into(),
+                description: None,
+                category: Some("thought_level".into()),
+                kind: OptionKind::Select,
+                value: OptionValue::Select("high".into()),
+                choices: vec![OptionChoice {
+                    value: "high".into(),
+                    name: "High".into(),
+                    description: None,
+                    group: None,
+                    thinking: None,
+                }],
+            }],
+        });
+        assert_eq!(app.current_value("thought_level").as_deref(), Some("High"));
+    }
+
+    #[test]
+    fn resume_picker_switches_tabs_between_project_active_done_and_archived() {
+        use viz_client::protocol::{Lifecycle, Shelf};
+
+        let mut app = app();
+        app.settings.project = Some("/repo/a".into());
+        let make =
+            |id: u128, title: &str, project: &str, shelf: Shelf, archived: bool| ThreadSummary {
+                id: ThreadId::from_u128(id),
+                title: title.into(),
+                harness: "claude".into(),
+                harness_name: "Claude".into(),
+                model: Some("Opus".into()),
+                thinking: None,
+                project: Some(project.into()),
+                worktree: None,
+                parent: None,
+                parent_environment: None,
+                status: ThreadStatus::Idle,
+                shelf,
+                attention: None,
+                waiting_on: 0,
+                lifecycle: Lifecycle {
+                    archived,
+                    ..Lifecycle::default()
+                },
+                last_input_at: None,
+                updated_at: i64::try_from(id).unwrap_or(0),
+            };
+        app.workspace = Some(WorkspaceSnapshot {
+            projects: Vec::new(),
+            threads: vec![
+                make(1, "Here", "/repo/a", Shelf::Active, false),
+                make(2, "Other", "/repo/b", Shelf::Active, false),
+                make(3, "Finished", "/repo/a", Shelf::Settled, false),
+                make(4, "Old", "/repo/a", Shelf::Settled, true),
+            ],
+            tasks: Vec::new(),
+            drafts: Vec::new(),
+        });
+        app.open_threads();
+        let tab0 = app
+            .pick
+            .as_ref()
+            .expect("resume open")
+            .selected()
+            .expect("item")
+            .label
+            .clone();
+        assert!(tab0.contains("Here") || tab0.contains("Finished"));
+
+        // Tab -> Active -> Done -> Archived
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // Active
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // Done
+        let done_label = app
+            .pick
+            .as_ref()
+            .expect("done")
+            .selected()
+            .expect("item")
+            .label
+            .clone();
+        assert!(done_label.contains("Finished"), "got {done_label}");
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // Archived
+        let archived_label = app
+            .pick
+            .as_ref()
+            .expect("archived")
+            .selected()
+            .expect("item")
+            .label
+            .clone();
+        assert!(archived_label.contains("Old"), "got {archived_label}");
+    }
+
+    #[test]
+    fn dirty_worktree_removal_offers_force_confirmation() {
+        let mut app = app();
+        app.take_effects();
+        app.on_outcome(Outcome::WorktreeDirty {
+            path: "/tmp/wt".into(),
+        });
+        let pick = app.pick.as_mut().expect("force confirm picker");
+        pick.down();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.take_effects().iter().any(|eff| matches!(
+            eff,
+            Effect::Job(Job::RemoveWorktree(RemoveWorktree { path, force: true }))
+                if path == "/tmp/wt"
+        )));
+    }
+
+    #[test]
+    fn env_picker_emits_switch_environment_effect() {
+        use viz_client::protocol::EnvironmentStatus;
+
+        let mut app = app();
+        app.environments = vec![
+            Environment {
+                id: "test".into(),
+                status: EnvironmentStatus::Local,
+                url: None,
+            },
+            Environment {
+                id: "remote-box".into(),
+                status: EnvironmentStatus::Reachable,
+                url: None,
+            },
+        ];
+        app.take_effects();
+        app.submit_text("/env");
+        let pick = app.pick.as_mut().expect("env picker");
+        pick.set_query("remote".into());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.take_effects().iter().any(|eff| matches!(
+            eff,
+            Effect::SwitchEnvironment(env) if env == "remote-box"
+        )));
     }
 }

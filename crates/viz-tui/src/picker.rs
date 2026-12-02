@@ -16,6 +16,8 @@ pub struct Item<T> {
     pub label: String,
     /// Secondary text after the label.
     pub detail: String,
+    /// Optional fuller line shown below the list when this row is highlighted.
+    pub preview: Option<String>,
     /// Marks the current value.
     pub current: bool,
     pub value: T,
@@ -24,6 +26,9 @@ pub struct Item<T> {
 #[derive(Debug)]
 pub struct Picker<T> {
     pub title: String,
+    /// Optional tab bar labels (e.g., `/resume` views) with active tab index.
+    pub tabs: Vec<String>,
+    pub active_tab: usize,
     items: Vec<Item<T>>,
     query: String,
     /// Indices into `items` that match the query, best first.
@@ -36,6 +41,8 @@ impl<T> Picker<T> {
         let selected = items.iter().position(|item| item.current).unwrap_or(0);
         let mut picker = Self {
             title: title.into(),
+            tabs: Vec::new(),
+            active_tab: 0,
             matches: (0..items.len()).collect(),
             items,
             query: String::new(),
@@ -43,6 +50,18 @@ impl<T> Picker<T> {
         };
         picker.selected = picker.selected.min(picker.matches.len().saturating_sub(1));
         picker
+    }
+
+    pub fn with_tabs(mut self, tabs: Vec<String>, active_tab: usize) -> Self {
+        self.tabs = tabs;
+        self.active_tab = active_tab;
+        self
+    }
+
+    /// Replaces the item list while keeping the current query and tabs.
+    pub fn replace_items(&mut self, items: Vec<Item<T>>) {
+        self.items = items;
+        self.filter();
     }
 
     pub fn query(&self) -> &str {
@@ -123,12 +142,29 @@ impl<T> Picker<T> {
         self.selected = 0;
     }
 
-    /// The title, query, and visible rows.
+    /// The title, optional tabs, query, visible rows, and highlighted preview.
     pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::from(vec![
-            Span::styled(self.title.clone(), theme::bold()),
-            Span::styled("  ↑↓ choose · enter select · esc cancel", theme::dim()),
-        ])];
+        let hint = if self.tabs.is_empty() {
+            "  ↑↓ choose · enter select · esc cancel"
+        } else {
+            "  tab view · ↑↓ choose · enter select · esc cancel"
+        };
+        let mut header = vec![Span::styled(self.title.clone(), theme::bold())];
+        if !self.tabs.is_empty() {
+            header.push(Span::raw("  "));
+            for (index, tab) in self.tabs.iter().enumerate() {
+                if index > 0 {
+                    header.push(Span::styled(" · ", theme::dim()));
+                }
+                if index == self.active_tab {
+                    header.push(Span::styled(format!("[{tab}]"), theme::accent()));
+                } else {
+                    header.push(Span::styled(tab.clone(), theme::dim()));
+                }
+            }
+        }
+        header.push(Span::styled(hint, theme::dim()));
+        let mut lines = vec![Line::from(header)];
         lines.push(Line::from(vec![
             Span::styled("› ", theme::accent()),
             Span::raw(self.query.clone()),
@@ -174,6 +210,18 @@ impl<T> Picker<T> {
                 theme::dim(),
             ));
         }
+        if let Some(preview) = self
+            .matches
+            .get(self.selected)
+            .and_then(|&index| self.items[index].preview.as_deref())
+            .filter(|preview| !preview.is_empty())
+        {
+            let room = usize::from(width).saturating_sub(2);
+            lines.push(Line::styled(
+                format!("  {}", truncate(preview, room)),
+                theme::dim(),
+            ));
+        }
         lines
     }
 
@@ -215,6 +263,7 @@ mod tests {
         Item {
             label: label.into(),
             detail: String::new(),
+            preview: None,
             current: false,
             value: (),
         }

@@ -8,10 +8,14 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr as _;
-use viz_client::protocol::{RequestBody, WorktreeTarget, question_fields};
+use viz_client::{
+    present,
+    protocol::{RequestBody, WorktreeTarget, question_fields},
+};
 
 use super::{
-    app::{Agent, App, CompletionKind, Standing, request_choices},
+    app::{Agent, App, Standing, request_choices},
+    editor::Trigger,
     picker::truncate,
     render,
     terminal::{RenderedRow, encode_rows},
@@ -55,6 +59,7 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
                     request_choices(request, answering.field).is_none()
                 });
         let thinking = app.current_value("thought_level");
+        bottom.extend(attachments_strip(app, width));
         bottom.push(rule(width, theme::thinking_level(thinking.as_deref())));
         let (lines, (row, column)) = editor(app, width);
         if typing {
@@ -256,12 +261,14 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     let text_width = width.saturating_sub(2).max(1);
     app.editor_width = text_width;
     if app.editor.is_empty() {
-        let placeholder = if app.thread.is_none() {
-            "Ask anything · / for commands · @ for files"
+        let placeholder = if !app.attachments.is_empty() {
+            "Add a message or press enter to send attachments"
+        } else if app.thread.is_none() {
+            "Ask anything · / commands · @ files · $ skills · ^ models · & threads"
         } else if app.working() {
             "Steer · enter interrupts the turn to send"
         } else {
-            "Reply · / for commands · @ for files"
+            "Reply · / commands · @ files · $ skills · ^ models · & threads"
         };
         return (
             vec![Line::from(vec![
@@ -294,6 +301,30 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     )
 }
 
+fn attachments_strip(app: &App, width: u16) -> Vec<Line<'static>> {
+    if app.attachments.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<String> = app
+        .attachments
+        .iter()
+        .map(|att| {
+            format!(
+                "📎 {} ({})",
+                att.name,
+                present::format_bytes(att.bytes.len() as u64)
+            )
+        })
+        .collect();
+    let hint = " · /detach";
+    let room = usize::from(width).saturating_sub(hint.width() + 2);
+    vec![Line::from(vec![
+        Span::raw("  "),
+        Span::styled(truncate(&items.join("  "), room), theme::accent()),
+        Span::styled(hint, theme::dim()),
+    ])]
+}
+
 fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(completion) = &app.completion else {
         return Vec::new();
@@ -302,6 +333,7 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
         .selected
         .saturating_sub(SUGGESTIONS - 1)
         .min(completion.items.len().saturating_sub(SUGGESTIONS));
+    let prefix = completion.trigger.sigil();
     let label_width = completion
         .items
         .iter()
@@ -310,7 +342,7 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
         .unwrap_or(0)
         .min(32)
         + 2;
-    completion
+    let mut lines: Vec<Line<'static>> = completion
         .items
         .iter()
         .enumerate()
@@ -318,21 +350,29 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
         .take(SUGGESTIONS)
         .map(|(index, item)| {
             let selected = index == completion.selected;
-            let prefix = match completion.kind {
-                CompletionKind::Command => "/",
-                CompletionKind::File { .. } => "@",
-                CompletionKind::Skill { .. } => "$",
+            let effective_thinking = if selected {
+                item.effective_thinking(completion.thinking)
+            } else {
+                item.matched_thinking
             };
-            let label = format!("{prefix}{}", item.label);
+            let thinking_suffix = effective_thinking
+                .and_then(|idx| item.thinking_levels.get(idx))
+                .map(|level| format!(" · {}", level.label))
+                .unwrap_or_default();
+            let label = format!("{prefix}{}{thinking_suffix}", item.label);
             let pad = (label_width + 1).saturating_sub(label.width());
-            let room = usize::from(width).saturating_sub(label_width + 4);
+            let room = usize::from(width).saturating_sub(label.width() + pad + 2);
             let mut detail = item.detail.clone();
-            if let Some(hint) = item
-                .command
-                .as_ref()
-                .and_then(|command| command.hint.clone())
-            {
+            if let Some(hint) = item.command_hint() {
                 detail = format!("{hint} · {detail}");
+            }
+            if selected && completion.trigger == Trigger::Model && !item.thinking_levels.is_empty()
+            {
+                if detail.is_empty() {
+                    "←→ thinking".clone_into(&mut detail);
+                } else {
+                    detail = format!("{detail} · ←→ thinking");
+                }
             }
             Line::from(vec![
                 Span::styled(if selected { "› " } else { "  " }, theme::accent()),
@@ -348,7 +388,14 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
                 Span::styled(truncate(&detail, room), theme::dim()),
             ])
         })
-        .collect()
+        .collect();
+    if completion.items.len() > SUGGESTIONS {
+        lines.push(Line::styled(
+            format!("  {}/{}", completion.selected + 1, completion.items.len()),
+            theme::dim(),
+        ));
+    }
+    lines
 }
 
 /// Where the thread runs: its directory, branch, and uncommitted changes.
@@ -451,8 +498,11 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
         vec![Span::styled(notice.clone(), theme::warning())]
     } else {
         let harness = app.harness().map(|harness| harness.name.clone());
+        let env = (app.environments.len() > 1 || !app.ctx.same_host)
+            .then(|| format!("@{}", app.ctx.environment));
         let parts: Vec<String> = [
             child.then(|| "subagent (/parent)".to_owned()),
+            env,
             harness,
             app.current_value("model"),
             app.current_value("thought_level"),

@@ -48,7 +48,13 @@ pub fn entry(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'st
 
 fn body(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'static>> {
     match &entry.data {
-        EntryData::Prompt { prompt } => prompt_lines(&prompt.display_text()),
+        EntryData::Prompt { prompt } => {
+            let attachments: Vec<(String, String)> = prompt
+                .attachments()
+                .map(|att| (att.name, att.mime))
+                .collect();
+            prompt_lines_with_attachments(&prompt.display_text(), &attachments)
+        }
         EntryData::Transcript(transcript) => self::transcript(transcript, options, cwd),
         EntryData::ToolUpdate { .. } => Vec::new(),
         EntryData::Run(end) => run_end(end),
@@ -68,7 +74,14 @@ fn body(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'static>
 /// A user prompt, marked so it stands out in scrollback: a tinted panel where
 /// the terminal allows.
 pub fn prompt_lines(text: &str) -> Vec<Line<'static>> {
-    let lines = text
+    prompt_lines_with_attachments(text, &[])
+}
+
+fn prompt_lines_with_attachments(
+    text: &str,
+    attachments: &[(String, String)],
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = text
         .trim_end()
         .split('\n')
         .enumerate()
@@ -79,6 +92,19 @@ pub fn prompt_lines(text: &str) -> Vec<Line<'static>> {
             ])
         })
         .collect();
+    if !attachments.is_empty() {
+        let mut spans = vec![Span::raw("  ")];
+        for (index, (name, mime)) in attachments.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled("  ", theme::dim()));
+            }
+            spans.push(Span::styled(format!("📎 {name}"), theme::accent()));
+            if !mime.is_empty() {
+                spans.push(Span::styled(format!(" ({mime})"), theme::dim()));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
     match theme::tinted() {
         Some(blocks) => panel(lines, blocks.user),
         None => lines,
@@ -107,14 +133,15 @@ pub fn transcript(
     match &entry.body {
         Body::Text(segment) => markdown::render(&segment.text, Style::new()),
         Body::Thought(segment) => thought(&segment.text, options.thinking),
-        Body::Media(media) => vec![Line::styled(
-            format!(
-                "[{} {}]",
-                kind_label(media.block.kind),
-                media.blob.as_ref().map_or("", |blob| blob.mime.as_str())
-            ),
-            theme::dim(),
-        )],
+        Body::Media(media) => {
+            let detail = media.blob.as_ref().map_or_else(String::new, |blob| {
+                format!(" · {} · {}", blob.mime, present::format_bytes(blob.size))
+            });
+            vec![Line::styled(
+                format!("[{}{detail}]", kind_label(media.block.kind)),
+                theme::dim(),
+            )]
+        }
         Body::Tool(tool) => self::tool(tool, options.tools, cwd),
         Body::Plan(plan) => plan_lines(&plan.content),
         Body::Compaction(compaction) => {

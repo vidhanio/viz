@@ -28,6 +28,41 @@ pub struct Editor {
     pastes: Vec<String>,
 }
 
+/// Which completion sigil starts the token at the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// Leading `/command`.
+    Command,
+    /// `@file` mention.
+    File,
+    /// `$skill` mention.
+    Skill,
+    /// `^model[:thinking]` mention.
+    Model,
+    /// `&thread` or `&task` mention.
+    Thread,
+}
+
+impl Trigger {
+    pub const fn sigil(self) -> char {
+        match self {
+            Self::Command => '/',
+            Self::File => '@',
+            Self::Skill => '$',
+            Self::Model => '^',
+            Self::Thread => '&',
+        }
+    }
+}
+
+/// Active completion token at the editor cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token<'a> {
+    pub trigger: Trigger,
+    pub range: Range<usize>,
+    pub query: &'a str,
+}
+
 /// The editor wrapped to a width.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -252,27 +287,40 @@ impl Editor {
         self.goal = None;
     }
 
-    /// The text after a leading `/` while the cursor is still in the command
-    /// name.
-    pub fn command_query(&self) -> Option<&str> {
-        let name = self.text.strip_prefix('/')?;
-        let end = name.find(char::is_whitespace).unwrap_or(name.len());
-        (self.cursor >= 1 && self.cursor <= end + 1).then(|| &name[..end])
-    }
-
-    /// The token the cursor is in when it starts with `sigil` (`@` for files,
-    /// `$` for skills): its byte range and the text after the sigil.
-    pub fn token(&self, sigil: char) -> Option<(Range<usize>, &str)> {
+    /// The active `/`, `@`, `$`, `^`, or `&` completion token at the cursor.
+    ///
+    /// Suppresses filesystem paths (`/usr/bin`), quoted `@"` tokens, and
+    /// currency amounts (`$100`, `$€`) so literal text isn't hijacked.
+    pub fn completion_token(&self) -> Option<Token<'_>> {
         let before = &self.text[..self.cursor];
         let start = before.rfind(char::is_whitespace).map_or(0, |at| {
             at + before[at..].chars().next().map_or(1, char::len_utf8)
         });
-        let token = &before[start..];
-        let query = token.strip_prefix(sigil)?;
         let end = self.text[self.cursor..]
             .find(char::is_whitespace)
             .map_or(self.text.len(), |at| self.cursor + at);
-        Some((start..end, query))
+        let word = &self.text[start..end];
+        let mut chars = word.chars();
+        let sigil = chars.next()?;
+        if self.cursor < start + sigil.len_utf8() {
+            return None;
+        }
+        let query = chars.as_str();
+        let trigger = match sigil {
+            '/' if start == 0 && !query.contains('/') => Trigger::Command,
+            '@' if !word.starts_with("@\"") => Trigger::File,
+            '$' if !query.starts_with(|ch: char| ch.is_numeric() || is_currency_symbol(ch)) => {
+                Trigger::Skill
+            }
+            '^' => Trigger::Model,
+            '&' => Trigger::Thread,
+            _ => return None,
+        };
+        Some(Token {
+            trigger,
+            range: start..end,
+            query,
+        })
     }
 
     /// Wraps the text to `width` display columns.
@@ -384,6 +432,34 @@ const fn is_separator(ch: char) -> bool {
     )
 }
 
+/// Unicode general category `Sc` (currency symbols), so `$€` or `$£` doesn't
+/// trigger skill completion.
+const fn is_currency_symbol(ch: char) -> bool {
+    matches!(
+        ch,
+        '$' | '\u{a2}'..='\u{a5}'
+            | '\u{58f}'
+            | '\u{60b}'
+            | '\u{7fe}'..='\u{7ff}'
+            | '\u{9f2}'..='\u{9f3}'
+            | '\u{9fb}'
+            | '\u{af1}'
+            | '\u{bf9}'
+            | '\u{e3f}'
+            | '\u{17db}'
+            | '\u{20a0}'..='\u{20c0}'
+            | '\u{a838}'
+            | '\u{fdfc}'
+            | '\u{fe69}'
+            | '\u{ff04}'
+            | '\u{ffe0}'..='\u{ffe1}'
+            | '\u{ffe5}'..='\u{ffe6}'
+            | '\u{11fdd}'..='\u{11fe0}'
+            | '\u{1e2ff}'
+            | '\u{1ecb0}'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,12 +533,50 @@ mod tests {
 
     #[test]
     fn queries_follow_the_cursor() {
-        let editor = editor("/mod");
-        assert_eq!(editor.command_query(), Some("mod"));
-        let editor = self::editor("/model x");
-        assert_eq!(editor.command_query(), None);
-        let editor = self::editor("look at @src/ma");
-        assert_eq!(editor.token('@'), Some((8..15, "src/ma")));
-        assert_eq!(editor.token('$'), None);
+        assert_eq!(
+            editor("/mod").completion_token(),
+            Some(Token {
+                trigger: Trigger::Command,
+                range: 0..4,
+                query: "mod",
+            })
+        );
+        assert_eq!(editor("/model x").completion_token(), None);
+        assert_eq!(editor("/usr/bin").completion_token(), None);
+        assert_eq!(
+            editor("look at @src/ma").completion_token(),
+            Some(Token {
+                trigger: Trigger::File,
+                range: 8..15,
+                query: "src/ma",
+            })
+        );
+        assert_eq!(editor("@\"quoted\"").completion_token(), None);
+        assert_eq!(
+            editor("run $rev").completion_token(),
+            Some(Token {
+                trigger: Trigger::Skill,
+                range: 4..8,
+                query: "rev",
+            })
+        );
+        assert_eq!(editor("costs $100").completion_token(), None);
+        assert_eq!(editor("costs $€").completion_token(), None);
+        assert_eq!(
+            editor("ask ^opus:high").completion_token(),
+            Some(Token {
+                trigger: Trigger::Model,
+                range: 4..14,
+                query: "opus:high",
+            })
+        );
+        assert_eq!(
+            editor("see &fix").completion_token(),
+            Some(Token {
+                trigger: Trigger::Thread,
+                range: 4..8,
+                query: "fix",
+            })
+        );
     }
 }

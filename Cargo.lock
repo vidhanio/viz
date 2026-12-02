@@ -7869,9 +7869,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "bytes",
  "crossterm",
  "futures-util",
+ "infer",
  "jiff 1.0.2",
+ "mime_guess",
  "nucleo-matcher",
  "percent-encoding",
  "pulldown-cmark",
