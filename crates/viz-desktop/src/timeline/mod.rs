@@ -1132,12 +1132,14 @@ fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
     .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
         s.timeline_scroll_to_end(Some(tx));
     });
+    // Keyed so the arrow and label hold still as the unseen dot comes and goes.
     if unseen {
-        pill = pill.child(ui::dot(t.accent));
+        pill = pill.child(ui::dot(t.accent).key("unseen"));
     }
     pill = pill
         .child(
             icon(&ui::ARROW_DOWN, ICON_SMALL)
+                .key("arrow")
                 .color(t.text_secondary)
                 .a11y_hidden(),
         )
@@ -1147,6 +1149,7 @@ fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
             } else {
                 "Jump to latest"
             })
+            .key("label")
             .font(t.small_medium)
             .color(t.text),
         );

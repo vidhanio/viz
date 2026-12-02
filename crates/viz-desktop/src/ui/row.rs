@@ -276,14 +276,30 @@ impl ListRow {
                 }
             })
         });
+        // The check comes and goes with selection; keys keep the trailing
+        // slot after it from taking over its identity.
         item = item.children(leading.map(El::a11y_hidden)).child(labels);
         if let Some(detail) = self.detail {
-            item = item.child(text(detail).font(t.mono_micro).color(t.faint).a11y_hidden());
+            item = item.child(
+                text(detail)
+                    .key("detail")
+                    .font(t.mono_micro)
+                    .color(t.faint)
+                    .a11y_hidden(),
+            );
         }
         if self.selected {
-            item = item.child(icon(&CHECK, ICON_SMALL).color(t.accent_text).a11y_hidden());
+            item = item.child(
+                icon(&CHECK, ICON_SMALL)
+                    .key("check")
+                    .color(t.accent_text)
+                    .a11y_hidden(),
+            );
         }
-        if let Some(trailing) = self.trailing {
+        if let Some(mut trailing) = self.trailing {
+            if trailing.key_ref().is_none() {
+                trailing.set_key("trailing");
+            }
             item = item.child(trailing);
         }
         if self.disabled {

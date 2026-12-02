@@ -106,6 +106,7 @@ pub fn work_group_header_row(
     if group.failures > 0 {
         trigger = trigger.child(
             text(format!("{} failed", group.failures))
+                .key("failures")
                 .font(t.micro)
                 .color(t.danger),
         );
@@ -113,6 +114,7 @@ pub fn work_group_header_row(
     if let Some(clock) = clock {
         trigger = trigger.child(
             text(clock)
+                .key("clock")
                 .font(t.micro)
                 .color(t.faint)
                 .group_opacity(0.0, 1.0),
@@ -360,13 +362,17 @@ fn tool_lead(
     if let Some(file_path) = &pres.file_path {
         lead = lead.child(
             icon(ui::file_icon(file_path), ICON_MD)
+                .key("file-icon")
                 .color(t.muted)
                 .a11y_hidden(),
         );
     }
 
+    // A live tool's target, range, and stats arrive as it runs; keys keep
+    // each piece from taking over a neighbour's identity as they appear.
     if let Some(target_text) = &pres.target {
         let mut target_el = text(target_text.clone())
+            .key("target")
             .font(if pres.mono_target { t.mono_small } else { t.ui })
             .color(if pres.file_path.is_some() {
                 t.text_secondary
@@ -385,7 +391,12 @@ fn tool_lead(
     }
 
     if let Some(range) = &pres.line_range {
-        lead = lead.child(text(range.clone()).font(t.small).color(t.faint));
+        lead = lead.child(
+            text(range.clone())
+                .key("range")
+                .font(t.small)
+                .color(t.faint),
+        );
     }
     if let Some((add, del)) = diff_totals {
         lead = lead.child(ui::diff_stat(add, del, t));
@@ -439,6 +450,7 @@ fn tool_header(s: &Desktop, tool: &ToolRow, expandable: bool, open: bool, t: &Th
     {
         head = head.child(
             text(clock)
+                .key("clock")
                 .font(t.micro)
                 .color(t.faint)
                 .group_opacity(0.0, 1.0),
@@ -477,8 +489,11 @@ pub fn icon_slot(glyph: El) -> El {
 }
 
 /// Trailing live spinner, timeout ring, or failure status tag on a tool row.
+///
+/// Keyed by state so a spinner swaps for a failure tag instead of morphing
+/// into it, and so siblings after it keep their identity when it clears.
 pub fn tool_status_meta(tool: &ToolRow, now: i64, t: &Theme) -> Option<El> {
-    match tool.status {
+    let status = match tool.status {
         ToolBadge::Running if tool.timeout_ms.is_some() => tool.timeout_ms.map(|limit| {
             let label = format!("Timeout: {}", theme::duration(limit));
             tool.record.started_at.map_or_else(
@@ -508,5 +523,6 @@ pub fn tool_status_meta(tool: &ToolRow, now: i64, t: &Theme) -> Option<El> {
             Some(text(msg).font(t.micro).color(t.danger))
         }
         ToolBadge::Done => None,
-    }
+    };
+    status.map(|status| status.key(format!("status-{:?}", tool.status)))
 }

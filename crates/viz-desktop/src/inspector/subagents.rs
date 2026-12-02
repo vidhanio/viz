@@ -279,13 +279,15 @@ impl SubagentRow<'_> {
             .child
             .map_or(&ui::BOT, |child| ui::harness_icon(&child.harness));
 
+        // Keyed so the status word keeps its identity as the dot or spinner
+        // in front of it comes and goes.
         let mut status = row().gap(S4).center_y();
         if waiting_question {
-            status = status.child(ui::dot(t.info));
+            status = status.child(ui::dot(t.info).key("question"));
         } else if self.standing == AgentStanding::Working {
-            status = status.child(ui::spinner(t));
+            status = status.child(ui::spinner(t).key("working"));
         }
-        status = status.child(text(status_word).font(t.micro).color(ink));
+        status = status.child(text(status_word).key("word").font(t.micro).color(ink));
 
         if let Some(task_id) = self.cancel_task
             && s.model.connected()

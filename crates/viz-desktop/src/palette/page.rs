@@ -83,18 +83,22 @@ pub(super) fn mount(
         .pb(S8)
         .child(header(page.view.title(), t))
         .child(ui::rule(t));
+    // Sections come and go as the query and reply change; keys keep the ones
+    // that stay from taking over a neighbour's identity.
     if !no_input {
-        view = view.child(row().px(S8).child(field));
+        view = view.child(row().key("field").px(S8).child(field));
     }
-    view = view.child(projects::context(s, page, count, t));
+    view = view.child(projects::context(s, page, count, t).key("context"));
     if count > 0 {
         view = view.child(list);
     }
     if let Some(footer) = projects::footer(page, t) {
-        view = view.child(row().px(S16).child(footer));
+        view = view.child(row().key("footer").px(S16).child(footer));
     }
     if !no_input {
-        view = view.child(ui::rule(t)).child(legend(is_folder, t));
+        view = view
+            .child(ui::rule(t).key("legend-rule"))
+            .child(legend(is_folder, t).key("legend"));
     }
     let pages = &s.model.palette.pages;
     let switch = if pages.backwards {

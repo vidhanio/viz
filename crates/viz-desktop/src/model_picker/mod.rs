@@ -110,8 +110,11 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
         .as_ref()
         .and_then(crate::model::ModelPicker::level_selection)
     {
+        // The level, fast mark, and context badge come and go independently;
+        // keys keep each one's identity.
         trigger = trigger.child(
             text(level)
+                .key("level")
                 .font(t.ui)
                 .color(t.muted)
                 .group_color(t.text)
@@ -119,11 +122,17 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
         );
     }
     if speed(&scope).is_some_and(|speed| speed.is_fast) {
-        trigger = trigger.child(icon(&ui::ZAP, ICON_SMALL).color(t.warning).a11y_hidden());
+        trigger = trigger.child(
+            icon(&ui::ZAP, ICON_SMALL)
+                .key("fast")
+                .color(t.warning)
+                .a11y_hidden(),
+        );
     }
     if let Some(badge) = context_badge(&scope) {
         trigger = trigger.child(
             text(badge)
+                .key("context")
                 .font(t.mono_micro)
                 .color(t.muted)
                 .px(S4)

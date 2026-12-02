@@ -144,6 +144,7 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
     if turn.work.failures > 0 {
         header = header.child(
             text(format!("{} failed", turn.work.failures))
+                .key("failures")
                 .font(t.micro)
                 .color(t.danger),
         );
@@ -151,6 +152,7 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
     if let Some(clock) = clock {
         header = header.child(
             text(clock)
+                .key("clock")
                 .font(t.micro)
                 .color(t.faint)
                 .group_opacity(0.0, 1.0),

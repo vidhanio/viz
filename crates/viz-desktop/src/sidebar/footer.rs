@@ -219,6 +219,7 @@ fn environment_switcher(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .children(note.map(|note| text(note).font(t.micro).color(t.faint).a11y_hidden()))
         .child(
             icon(&ui::CHEVRONS_UP_DOWN, ICON_SMALL)
+                .key("chevron")
                 .color(if open { t.text } else { t.faint })
                 .group_color(t.text)
                 .a11y_hidden(),

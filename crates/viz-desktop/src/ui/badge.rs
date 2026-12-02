@@ -47,14 +47,18 @@ impl Tone {
 
 /// Static tabular `+added -removed` diff stat pair (`mono_small`, `success` /
 /// `danger`).
+///
+/// Keyed, along with each half, so a stat that appears beside other
+/// unkeyed children, or a half that comes or goes, keeps its identity.
 pub fn diff_stat(added: u32, removed: u32, t: &Theme) -> El {
-    let mut stat = row().gap(S6).center_y();
+    let mut stat = row().key("diff-stat").gap(S6).center_y();
     if added == 0 && removed == 0 {
-        return stat.child(text("+0").font(t.mono_small).color(t.faint));
+        return stat.child(text("+0").key("added").font(t.mono_small).color(t.faint));
     }
     if added > 0 {
         stat = stat.child(
             text(format!("+{added}"))
+                .key("added")
                 .font(t.mono_small)
                 .color(t.success),
         );
@@ -62,6 +66,7 @@ pub fn diff_stat(added: u32, removed: u32, t: &Theme) -> El {
     if removed > 0 {
         stat = stat.child(
             text(format!("-{removed}"))
+                .key("removed")
                 .font(t.mono_small)
                 .color(t.danger),
         );

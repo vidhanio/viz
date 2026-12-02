@@ -110,6 +110,7 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
 
 fn project_mark(project: &viz_client::protocol::Project, t: &Theme) -> El {
     row()
+        .key("header-project")
         .center_y()
         .gap(S8)
         .child(ui::project_mark(Some(project), 18.0, t))
@@ -147,11 +148,14 @@ fn title(s: &Desktop, t: &Theme) -> El {
     };
     let thread = m.summary(id);
     let mark = m.project().map(|project| project_mark(project, t));
+    // Keyed so the marks keep their identity as the project mark and parent
+    // breadcrumb come and go between threads.
     let harness = ui::harness_mark(
         thread.map(|thread| (thread.harness.as_str(), thread.harness_name.as_str())),
         false,
         t,
-    );
+    )
+    .key("header-harness");
     let title = title_text(m.title(id), t);
     let with_menu = |el: El| {
         if m.connected() {
@@ -181,7 +185,12 @@ fn title(s: &Desktop, t: &Theme) -> El {
     with_menu(
         group
             .child(breadcrumb(s, parent, environment, t))
-            .child(icon(&ui::CHEVRON, ICON_SMALL).color(t.faint).a11y_hidden())
+            .child(
+                icon(&ui::CHEVRON, ICON_SMALL)
+                    .key("header-parent-chevron")
+                    .color(t.faint)
+                    .a11y_hidden(),
+            )
             .children(mark)
             .child(harness)
             .child(title),
@@ -201,6 +210,7 @@ fn breadcrumb(s: &Desktop, parent: ThreadId, environment: Option<&str>, t: &Them
             false,
             t,
         )
+        .key("mark")
     });
     let target = remote.map(str::to_owned);
     row()
@@ -221,6 +231,7 @@ fn breadcrumb(s: &Desktop, parent: ThreadId, environment: Option<&str>, t: &Them
         .children(mark)
         .child(
             text(&label)
+                .key("label")
                 .font(t.title)
                 .color(t.muted)
                 .group_color(t.text)

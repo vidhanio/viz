@@ -181,6 +181,7 @@ fn section_trailing(
     if total_files > 0 {
         strip = strip.child(
             text(total_files.to_string())
+                .key("file-count")
                 .font(t.mono_micro)
                 .color(t.faint),
         );
@@ -312,6 +313,7 @@ fn change_group(
     )
     .child(
         text(files.len().to_string())
+            .key("file-count")
             .font(t.mono_micro)
             .color(if danger { t.danger } else { t.faint })
             .ml(S4),
@@ -502,6 +504,7 @@ fn file_row(
     .children(stat)
     .child(
         row()
+            .key("status")
             .w(S12)
             .justify_end()
             .a11y_hidden()

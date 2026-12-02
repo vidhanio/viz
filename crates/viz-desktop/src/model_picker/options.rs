@@ -170,11 +170,18 @@ fn level_row(
     if level.checked {
         item = item.child(
             icon(&ui::CHECK, ICON_SMALL)
+                .key("check")
                 .color(t.text_strong)
                 .a11y_hidden(),
         );
     } else if level.default {
-        item = item.child(text("Default").font(t.micro).color(t.faint).a11y_hidden());
+        item = item.child(
+            text("Default")
+                .key("default")
+                .font(t.micro)
+                .color(t.faint)
+                .a11y_hidden(),
+        );
     }
     match (&column.model, column.option_id) {
         (Some(model), Some(option)) if column.editable => {

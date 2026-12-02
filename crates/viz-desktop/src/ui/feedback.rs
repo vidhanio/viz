@@ -35,9 +35,15 @@ pub fn empty(mark: Option<El>, title: &str, detail: &str, action: Option<El>, t:
 pub fn list_status(message: &str, loading: bool, t: &Theme) -> El {
     let mut line = row().gap(S8).center().role("status").label(message);
     if loading {
-        line = line.child(radar(ICON_SMALL, t.muted, t));
+        line = line.child(radar(ICON_SMALL, t.muted, t).key("loading"));
     }
-    line.child(text(message).font(t.small).color(t.faint).a11y_hidden())
+    line.child(
+        text(message)
+            .key("message")
+            .font(t.small)
+            .color(t.faint)
+            .a11y_hidden(),
+    )
 }
 
 /// Flat placeholder skeleton rows.

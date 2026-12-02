@@ -328,14 +328,17 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
     if let Some(error) = &page.error {
         body = body.child(
             text(error)
+                .key("error")
                 .font(t.small)
                 .color(t.danger)
                 .wrap()
                 .role("alert"),
         );
     }
+    // Keyed so the view's own content below keeps its identity while the
+    // error and pending lines come and go.
     if page.pending() {
-        body = body.child(status("Working…", t));
+        body = body.child(status("Working…", t).key("pending"));
     }
     match (&page.view, &page.data) {
         (View::Folders(_), Some(ProjectReply::Folders(data))) => {

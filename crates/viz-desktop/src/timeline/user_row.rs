@@ -85,23 +85,28 @@ pub fn user_row(s: &Desktop, user: &User, pos: StackPos, t: &Theme) -> El {
 
     if !user.prompt.text.is_empty() {
         let card = bubble(s, user, pos, collapsible, expanded, &fold_key, t);
-        if side_actions && let Some(strip) = actions {
-            column = column.child(
-                row()
-                    .w_full()
-                    .justify_end()
-                    .min_w(0.0)
-                    .gap(S4)
-                    .center_y()
-                    .child(strip)
-                    .child(card),
-            );
+        // The bubble always sits under the same keyed parent so its identity
+        // holds when a prompt sent after it moves the actions beside it (`pos`
+        // turning `Single` into `First`); re-parenting would fade it out and
+        // in. Only the key carries identity, so the parent may switch between
+        // a row and a column (which sizes the bubble to its wrapped lines).
+        let (beside, below) = if side_actions {
+            (actions, None)
         } else {
-            column = column.child(card);
-            if let Some(strip) = actions {
-                column = column.child(strip);
-            }
-        }
+            (None, actions)
+        };
+        let line = match beside {
+            Some(strip) => row()
+                .w_full()
+                .justify_end()
+                .min_w(0.0)
+                .gap(S4)
+                .center_y()
+                .child(strip)
+                .child(card),
+            None => col().w_full().min_w(0.0).items_end().child(card),
+        };
+        column = column.child(line.key("bubble-line")).children(below);
     } else if let Some(strip) = actions {
         column = column.child(strip);
     }

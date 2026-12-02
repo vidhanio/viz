@@ -330,20 +330,25 @@ fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &T
             },
         ))
         .child(rune::el().grow(1.0))
+        // Keyed so Next keeps its identity when Back appears on the second step.
         .children((step > 0).then(|| {
             action("Back", ButtonVariant::Ghost, disabled, t, move |app, tx| {
                 let text = app.widgets.request_edit.text.clone();
                 app.request_back(id, text, tx);
             })
+            .key("back")
         }))
-        .child(action(
-            if last { "Submit" } else { "Next" },
-            ButtonVariant::Submit,
-            disabled,
-            t,
-            move |app, tx| {
-                let text = app.widgets.request_edit.text.clone();
-                app.request_next(id, text, tx);
-            },
-        ))
+        .child(
+            action(
+                if last { "Submit" } else { "Next" },
+                ButtonVariant::Submit,
+                disabled,
+                t,
+                move |app, tx| {
+                    let text = app.widgets.request_edit.text.clone();
+                    app.request_next(id, text, tx);
+                },
+            )
+            .key("next"),
+        )
 }
