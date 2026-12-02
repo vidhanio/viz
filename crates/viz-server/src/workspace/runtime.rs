@@ -517,7 +517,6 @@ async fn handoff_note(
     let turns = runs::replay_prompts(db, thread, true).await?;
     let reason = match handoff {
         Handoff::Moved { from } => Reason::Moved { from, to: cwd },
-        Handoff::Forked { .. } => Reason::Forked,
         Handoff::Reopened => Reason::Reopened,
     };
     Ok(handoff::note(

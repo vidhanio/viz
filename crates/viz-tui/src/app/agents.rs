@@ -390,7 +390,6 @@ mod tests {
             worktree: None,
             parent,
             parent_environment: None,
-            forked_from: None,
             harness: "echo".into(),
             harness_name: "Echo".into(),
             model: None,

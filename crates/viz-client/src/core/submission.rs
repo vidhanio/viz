@@ -4,7 +4,7 @@
 use std::io;
 
 use sha2::{Digest, Sha256};
-use viz_protocol::{IdempotencyKey, LaunchThread, RunId, SendInput, ThreadId};
+use viz_protocol::{IdempotencyKey, LaunchThread, SendInput, ThreadId};
 
 /// Which composer target initiated an asynchronous attachment read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -13,10 +13,6 @@ pub enum AttachmentTarget {
     Draft(viz_protocol::DraftId),
     /// Existing server thread.
     Thread(ThreadId),
-    Queued {
-        thread: ThreadId,
-        run: RunId,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

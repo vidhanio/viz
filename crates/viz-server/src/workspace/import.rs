@@ -2,7 +2,7 @@
 //!
 //! The harness lists the sessions it saved for a directory. Importing one
 //! loads it in a disposable process and records the history it replays as
-//! finished runs, so the thread reads, forks and hands off like one viz ran
+//! finished runs, so the thread reads and hands off like one viz ran
 //! from the start. The thread then resumes the same session.
 
 use std::{path::Path, sync::Arc};

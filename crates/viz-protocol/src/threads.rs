@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttachmentCapabilities, Attention, ContextUsage, ForkSource, Lifecycle, LiveTurn, QueuedInput,
-    RunId, Shelf, ThreadId, ThreadWorktree, WorktreeTarget,
+    AttachmentCapabilities, Attention, ContextUsage, Lifecycle, LiveTurn, RunId, Shelf, ThreadId,
+    ThreadWorktree, WorktreeTarget,
 };
 
 /// `threads.list` params.
@@ -37,8 +37,6 @@ pub struct ThreadSummary {
     /// For a subagent: the thread that started it.
     pub parent: Option<ThreadId>,
     pub parent_environment: Option<String>,
-    /// The thread this one continues a copy of.
-    pub forked_from: Option<ForkSource>,
     /// The project directory this thread belongs to, if any.
     pub project: Option<String>,
     /// The project's linked Git worktree the thread runs in; `None` in the
@@ -252,8 +250,6 @@ pub struct ThreadState {
     pub options: Vec<ConfigOption>,
     /// Available slash commands.
     pub commands: Vec<SlashCommand>,
-    /// Inputs waiting for their turn.
-    pub queue: Vec<QueuedInput>,
     /// What kind of attachment the current runner accepts directly.
     pub attachments: AttachmentCapabilities,
     /// An ACP turn's in-progress text and tools; `None` when none runs.

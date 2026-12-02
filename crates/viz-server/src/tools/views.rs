@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 use viz_protocol::{
-    Attention, Body, Entry, EntryData, EntryId, EntryPage, OptionValue, PlanContent, Run, RunId,
+    Attention, Body, Entry, EntryData, EntryId, EntryPage, OptionValue, PlanContent, Run,
     RunRequest, Shelf, Task, TaskId, TaskStatus, ThreadId, ThreadState, ThreadStatus,
     ThreadSummary, ToolCall, ToolCallStatus, WaitResult,
 };
@@ -94,7 +94,6 @@ pub(super) struct State {
     worktree: Option<String>,
     /// The selected value of each option.
     options: Vec<Selected>,
-    queue: Vec<Queued>,
     /// The end of what the agent is saying right now.
     #[serde(skip_serializing_if = "Option::is_none")]
     live: Option<String>,
@@ -109,12 +108,6 @@ pub(super) struct State {
 struct Selected {
     id: String,
     value: OptionValue,
-}
-
-#[derive(Debug, Serialize)]
-struct Queued {
-    run: RunId,
-    text: String,
 }
 
 pub(super) fn state(state: ThreadState) -> State {
@@ -145,14 +138,6 @@ pub(super) fn state(state: ThreadState) -> State {
             .map(|option| Selected {
                 id: option.id,
                 value: option.value,
-            })
-            .collect(),
-        queue: state
-            .queue
-            .into_iter()
-            .map(|input| Queued {
-                run: input.run,
-                text: bounded(&input.prompt.display_text(), PREVIEW),
             })
             .collect(),
         live,

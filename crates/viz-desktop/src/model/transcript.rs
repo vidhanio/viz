@@ -308,8 +308,7 @@ impl TimelineItem {
 pub struct User {
     /// Stable element key.
     pub key: String,
-    /// Wire entry id, used for `thread.fork` (`Before` / `Through`) and
-    /// hydration.
+    /// Wire entry id, used for hydration.
     pub entry_id: Option<EntryId>,
     /// Stored byte size when the wire prompt was trimmed; cleared once
     /// hydrated over the content plane.
@@ -361,8 +360,6 @@ impl<T: Clone> EntryRow<T> {
 pub struct RunSummaryRow {
     /// Stable element key.
     pub key: String,
-    /// Wire entry id of the run-end record, for `ForkPoint::Through`.
-    pub entry_id: Option<EntryId>,
     /// Assistant prose produced in this turn, for one-click copy.
     pub answer: String,
     pub end: RunEnd,

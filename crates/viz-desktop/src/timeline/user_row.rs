@@ -2,12 +2,12 @@
 //! rendering with clickable `file://` / `@file` pills and inline embedded
 //! attachments (`![name][img-1]`, `[name][file-1]`), corner grouping for
 //! stacked prompts, steer header, auto-collapse with gradient fade, and hover
-//! action strip (Copy, Edit from here, Fork, Restore hook).
+//! action strip (Copy, Restore hook).
 
 use std::{collections::HashMap, fmt::Write as _, path::Path};
 
 use rune::{El, Image, TextStyle, Tx, col, icon, row, text};
-use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle};
+use rune_kit::{Markdown, MarkdownStyle};
 use viz_client::protocol::{PromptRef, ThreadId, VizUri};
 
 use super::{file_preview, markdown as timeline_md};
@@ -394,44 +394,16 @@ fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {
     if user.prompt.text.is_empty() && user.entry_id.is_none() {
         return None;
     }
-    let connected = s.model.connected();
     let copy_key = format!("copy-{}", user.key);
     let copied = s.model.timeline.copied_key.as_deref() == Some(copy_key.as_str());
 
-    let mut actions = row()
+    let actions = row()
         .key(format!("{}-actions", user.key))
         .h(Size::Small.height())
         .gap(S2)
         .px(S4)
         .center_y()
         .group_opacity(0.0, 1.0);
-
-    if let Some(entry) = user.entry_id {
-        actions = actions.child(
-            rune_kit::IconButton::new(&ui::GIT_FORK)
-                .help("Fork from here")
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(Size::Small.kit())
-                .disabled(!connected)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_fork_before(entry, false, tx);
-                })
-                .build(&t.k)
-                .key("fork-before"),
-        );
-        actions = actions.child(
-            rune_kit::IconButton::new(&ui::PENCIL)
-                .help("Edit from here")
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(Size::Small.kit())
-                .disabled(!connected)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_fork_before(entry, true, tx);
-                })
-                .build(&t.k)
-                .key("edit-from-here"),
-        );
-    }
 
     Some(actions.children(copy_action(user, copied, t)))
 }

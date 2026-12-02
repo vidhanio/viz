@@ -88,7 +88,7 @@ pub struct Theme {
     pub border_control: Color,
     /// Emphasized `1px` border for hovered outline controls and active inputs.
     pub border_strong: Color,
-    /// Muted border colour for queued message cards and dashed empty slots.
+    /// Muted border colour for dashed empty slots.
     pub border_dashed: Color,
     /// Primary body and UI copy (`>= 5.5:1` contrast).
     pub text: Color,

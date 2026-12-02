@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use viz_protocol::{
     AnswerRequest, AnsweredBy, CancelTask, ClearTasks, Cleared, CreateProject, DelegateInput,
-    DelegateTask, DeleteTask, Empty, EntryAnchor, EntryId, EnvironmentList, ForkThread, Forked,
-    HarnessList, HarnessOptions, HarnessRequestId, LaunchThread, Launched, ListBranches,
-    ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListTasks, ListThreads,
-    ListWorktrees, Method, MethodScope, MoveThread, ReadThreadState, RemoveProject, RemoveWorktree,
-    RequestAnswer, RetitleThread, SearchThreads, SendInput, Shelf, StopThread, TaskId, TaskResult,
+    DelegateTask, DeleteTask, Empty, EntryAnchor, EntryId, EnvironmentList, HarnessList,
+    HarnessOptions, HarnessRequestId, LaunchThread, Launched, ListBranches, ListEntries,
+    ListEnvironments, ListHarnesses, ListProjects, ListTasks, ListThreads, ListWorktrees, Method,
+    MethodScope, MoveThread, ReadThreadState, RemoveProject, RemoveWorktree, RequestAnswer,
+    RetitleThread, SearchThreads, SendInput, Shelf, StopThread, TaskId, TaskResult,
     TaskStatusRequest, ThreadId, ThreadStateResult, TriageThread, UpdateProject, UpdateThread,
     WaitThread,
 };
@@ -102,15 +102,13 @@ const fn no_link<T>(_: &T) -> Option<ThreadId> {
 
 tools! {
     "thread_state", ReadThreadState, ReadThreadState, no_link, |result: ThreadStateResult| views::state(result.state),
-        "Read what a thread is doing now: status, directory, selected options, queued inputs, and the end of its live output.";
+        "Read what a thread is doing now: status, directory, selected options, and the end of its live output.";
     "thread_search", SearchThreads, SearchThreads, no_link, identity,
         "Search all thread transcripts in an environment. Read a hit with thread_read.";
     "thread_launch", LaunchThread, LaunchThread, |response: &Launched| Some(response.thread), identity,
         "Start an independent thread for the user. Use delegate_task instead when you need its result.";
-    "thread_fork", ForkThread, ForkThread, |forked: &Forked| Some(forked.thread), identity,
-        "Copy a thread's history into a new idle thread: up to its head, through an entry's run, or before a prompt ({\"at\":\"before\",\"entry\":…}). Pass worktree {\"mode\":\"new\"} to give it its own checkout.";
     "thread_send", SendInput, SendText, no_link, identity,
-        "Send an input to an existing thread. mode \"steer\" ends its current turn for this input; otherwise it queues. Returns the run to wait for.";
+        "Send an input to an existing thread. A running turn stops and this input runs next. Returns the run to wait for.";
     "thread_wait", WaitThread, WaitRun, no_link, views::waited,
         "Wait up to 45 seconds for a thread's run to end. Pass run to wait for one input, or omit it for the latest. When timedOut is set, call again.";
     "thread_stop", StopThread, StopThread, no_link, identity,

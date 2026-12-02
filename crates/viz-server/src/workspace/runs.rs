@@ -6,7 +6,7 @@ use toasty::{
     Embed, Executor, Json, Model,
     stmt::{Expr, IntoExpr as _},
 };
-use viz_protocol::{Patch, Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
+use viz_protocol::{Prompt, RunState, ThreadStatus, TurnUsage};
 
 use super::{
     attachments,
@@ -16,11 +16,10 @@ use super::{
 };
 use crate::{
     error::Error,
-    tasks::store::StoredWake,
     wire::{EntryId, NewEntry, Run, RunId, RunKind, RunStatus, ThreadId},
     workspace::decisions::{
         lifecycle,
-        runs::{self as decisions, Claim, Move, Place, Settlement},
+        runs::{self as decisions, Claim, Place, Settlement},
         titles,
     },
 };
@@ -93,47 +92,25 @@ pub(super) struct StoredRun {
     pub(super) steered_from: Option<Vec<u8>>,
 }
 
-pub(super) async fn read_queue(
+pub(super) async fn read_status(
     db: &mut dyn Executor,
     thread: ThreadId,
     setup_failed: bool,
-) -> Result<(Vec<QueuedInput>, ThreadStatus), Error> {
+) -> Result<ThreadStatus, Error> {
     let fields = StoredRun::fields();
     let runs = StoredRun::filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()));
-    let wake = StoredWake::fields();
-    let key = thread.as_uuid().as_bytes().to_vec();
-    let run: Expr<Option<Vec<u8>>> = wake.run().into_expr();
-    let wakes = StoredWake::filter(wake.thread().eq(key).and(wake.run().is_some()))
-        .select(run.cast::<Vec<u8>>());
-    let queue = runs
+    let working = runs
         .clone()
-        .filter(fields.status().eq(StoredRunStatus::Queued))
-        .filter(fields.id().in_query(wakes).not())
-        .order_by((fields.position().asc(), fields.id().asc()))
-        .select((fields.id(), fields.prompt()))
+        .filter(
+            fields
+                .status()
+                .in_list([StoredRunStatus::Queued, StoredRunStatus::Running]),
+        )
+        .select(fields.id())
+        .first()
         .exec(db)
         .await?
-        .into_iter()
-        .map(|(id, prompt)| {
-            Ok(QueuedInput {
-                run: RunId::from_uuid(uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?),
-                prompt: prompt.0,
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let working = !queue.is_empty()
-        || runs
-            .clone()
-            .filter(
-                fields
-                    .status()
-                    .in_list([StoredRunStatus::Queued, StoredRunStatus::Running]),
-            )
-            .select(fields.id())
-            .first()
-            .exec(db)
-            .await?
-            .is_some();
+        .is_some();
     let last = if working || setup_failed {
         None
     } else {
@@ -145,9 +122,10 @@ pub(super) async fn read_queue(
             .await?
             .map(Into::into)
     };
-    Ok((
-        queue,
-        crate::workspace::decisions::threads::status(working, setup_failed, last),
+    Ok(crate::workspace::decisions::threads::status(
+        working,
+        setup_failed,
+        last,
     ))
 }
 
@@ -771,22 +749,6 @@ async fn queue(db: &mut dyn Executor, thread: ThreadId) -> Result<Vec<RunId>, Er
     .collect()
 }
 
-/// Updates a variable-length queue permutation in one SQLite statement.
-async fn save_order(db: &mut dyn Executor, queue: &[RunId]) -> Result<(), Error> {
-    let keys: Vec<_> = queue
-        .iter()
-        .map(|id| id.as_uuid().simple().to_string())
-        .collect();
-    toasty::sql::statement(
-        "UPDATE runs AS r SET position = j.key FROM json_each(?1) AS j
-         WHERE r.id = unhex(j.value) AND r.position <> j.key",
-    )
-    .bind(store::json(&keys)?)
-    .exec(db)
-    .await?;
-    Ok(())
-}
-
 async fn cancel_queued(db: &mut dyn Executor, runs: &[RunId], reason: &str) -> Result<(), Error> {
     let fields = StoredRun::fields();
     for batch in runs.chunks(512) {
@@ -798,48 +760,6 @@ async fn cancel_queued(db: &mut dyn Executor, runs: &[RunId], reason: &str) -> R
             .update()
             .status(StoredRunStatus::Cancelled)
             .error(Some(reason.to_owned()))
-            .exec(db)
-            .await?;
-    }
-    Ok(())
-}
-
-async fn require_user_input(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    run: RunId,
-) -> Result<(), Error> {
-    let wake = StoredWake::fields();
-    if StoredWake::filter(
-        wake.thread()
-            .eq(thread.as_uuid().as_bytes().to_vec())
-            .and(wake.run().eq(Some(run.as_uuid().as_bytes().to_vec()))),
-    )
-    .count()
-    .exec(db)
-    .await?
-        != 0
-    {
-        return Err(Error::invalid(
-            "task wake cannot be edited, removed, or steered",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) async fn promote(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    run: RunId,
-    steered_from: Option<RunId>,
-) -> Result<(), Error> {
-    require_user_input(db, thread, run).await?;
-    let order = decisions::promote(&queue(db, thread).await?, run)?;
-    save_order(db, &order).await?;
-    if let Some(active) = steered_from {
-        StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
-            .update()
-            .steered_from(Some(active.as_uuid().as_bytes().to_vec()))
             .exec(db)
             .await?;
     }
@@ -870,16 +790,6 @@ pub(crate) async fn steer_edges(
         Ok((run_id(from)?, run_id(&to)?))
     })
     .collect()
-}
-
-pub(super) async fn remove(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    run: RunId,
-) -> Result<(), Error> {
-    require_user_input(db, thread, run).await?;
-    let run = decisions::remove(&queue(db, thread).await?, run)?;
-    cancel_queued(db, &[run], "removed from queue").await
 }
 
 /// Cancels the queued runs the stop covers and returns the cancellation
@@ -952,31 +862,4 @@ pub(super) async fn has_history(db: &mut dyn Executor, thread: ThreadId) -> Resu
             .await?
             .is_some(),
     )
-}
-
-pub(super) async fn update_queue(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    run: RunId,
-    prompt: Option<&Prompt>,
-    before: Patch<RunId>,
-) -> Result<(), Error> {
-    require_user_input(db, thread, run).await?;
-    let placement = match before {
-        Patch::Set(target) => Move::Before(target),
-        Patch::Clear => Move::End,
-        Patch::Keep => Move::Keep,
-    };
-    if let Some(order) = decisions::reorder(queue(db, thread).await?, run, placement)? {
-        save_order(db, &order).await?;
-    }
-    if let Some(prompt) = prompt {
-        StoredRun::filter_by_id(run.as_uuid().as_bytes().to_vec())
-            .update()
-            .prompt(Json(prompt.clone()))
-            .resume(false)
-            .exec(db)
-            .await?;
-    }
-    Ok(())
 }

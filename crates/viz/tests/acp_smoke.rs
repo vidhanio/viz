@@ -287,7 +287,6 @@ async fn complete(client: &Driver, thread: ThreadId, prompt: &str) -> Result<Str
             thread,
             prompt: Prompt::new(prompt),
             request_id: None,
-            mode: None,
         })
         .await?;
     let outcome = client
@@ -315,7 +314,6 @@ async fn replay_prompt(
         thread,
         prompt: Prompt::new("smoke"),
         request_id: Some(IdempotencyKey::from(uuid::Uuid::new_v4())),
-        mode: None,
     };
     let sent = client.request(&input).await?;
     drop(client);
@@ -364,7 +362,6 @@ async fn permissions_auto_approve(client: &Driver, thread: ThreadId) -> Result<(
             thread,
             prompt: Prompt::new("approve"),
             request_id: None,
-            mode: None,
         })
         .await?;
     let outcome = client

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use toasty::{Executor, Model};
-use viz_protocol::{ForkSource, ThreadUpdated};
+use viz_protocol::ThreadUpdated;
 
 use super::{super::git::Reservations, from_json, json, lifecycle, now};
 use crate::{
@@ -26,12 +26,6 @@ pub(in crate::workspace) enum Handoff {
     /// It moved away from this directory. Harnesses differ in whether a
     /// restored session follows a new one.
     Moved { from: String },
-    /// Forked from another thread; `session` is the source's session to fork
-    /// natively, when the harness can.
-    Forked {
-        #[serde(default)]
-        session: Option<String>,
-    },
     /// The harness could not reopen the thread's session.
     Reopened,
 }
@@ -134,8 +128,6 @@ pub(in crate::workspace) struct StoredThread {
     pub(in crate::workspace) setup_failed: bool,
     settled_at: Option<i64>,
     pub(super) last_input_at: Option<i64>,
-    forked_from: Option<Vec<u8>>,
-    forked_at: Option<Vec<u8>>,
 }
 
 impl StoredThread {
@@ -340,27 +332,12 @@ impl StoredThread {
     ) -> Result<ThreadRecord, Error> {
         let lifecycle = self.lifecycle();
         let (activity, status) = activity.into_activity(&self);
-        let forked_from = self
-            .forked_from
-            .as_deref()
-            .map(|source| {
-                Ok::<_, Error>(ForkSource {
-                    thread: thread_id(source)?,
-                    entry: self
-                        .forked_at
-                        .as_deref()
-                        .map(super::transcript::entry_id)
-                        .transpose()?,
-                })
-            })
-            .transpose()?;
         Ok(ThreadRecord {
             summary: ThreadSummary {
                 id,
                 title: self.title,
                 parent: self.parent.as_deref().map(thread_id).transpose()?,
                 parent_environment: self.parent_environment,
-                forked_from,
                 project: self.project,
                 worktree: None,
                 harness_name: String::new(),
@@ -395,7 +372,7 @@ pub(in crate::workspace) async fn state_row(
 ) -> Result<(ThreadState, Option<String>), Error> {
     let record = StoredThread::require(db, thread).await?;
     let session: SavedSession = from_json(&record.session)?;
-    let (queue, status) = super::super::runs::read_queue(db, thread, record.setup_failed).await?;
+    let status = super::super::runs::read_status(db, thread, record.setup_failed).await?;
     let requests = super::requests::StoredRequest::pending(db, thread).await?;
     Ok((
         ThreadState {
@@ -410,7 +387,6 @@ pub(in crate::workspace) async fn state_row(
                 images: session.images,
             },
             usage: session.usage,
-            queue,
             live: None,
             requests,
         },

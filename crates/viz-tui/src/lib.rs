@@ -36,8 +36,9 @@ use viz_client::{
     core::Change,
     driver::{Incoming, RestoredWatches},
     protocol::{
-        ClientInfo, ClientKind, CreateProject, EntryData, EntryId, ListHarnesses, ListWorktrees,
-        RemoveQueuedInput, ResumeThread, SearchFiles, SearchThreads, StopThread, ThreadId, limits,
+        ClientInfo, ClientKind, CreateProject, EntryAnchor, EntryData, EntryId, ListEntries,
+        ListHarnesses, ListWorktrees, Method, ReadGitDiff, ResumeThread, SearchFiles,
+        SearchThreads, StopThread, ThreadId, limits,
     },
 };
 
@@ -133,6 +134,8 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
         app.submit_text(&prompt);
     }
 
+    // Before raw mode and the input stream, which would swallow the reply.
+    theme::detect();
     let mut terminal = Terminal::enter()?;
     let result = Session {
         app: &mut app,
@@ -177,7 +180,10 @@ impl Session<'_> {
                     let edited = self.edit(&text).await;
                     events = EventStream::new();
                     match edited {
-                        Ok(Some(text)) => self.app.edited(text),
+                        Ok(Some(text)) => {
+                            self.app.edited(text);
+                            self.app.track_draft();
+                        }
                         Ok(None) => {}
                         Err(error) => self.app.on_outcome(Outcome::Failed {
                             action: "open the editor",
@@ -208,6 +214,7 @@ impl Session<'_> {
                 _ = tick.tick(), if animating => self.app.frame = self.app.frame.wrapping_add(1),
                 () = tokio::time::sleep(FRAME.saturating_sub(drawn.elapsed())), if dirty => {}
                 () = self.reconnect.wait(), if offline => self.reconnect().await,
+                () = sleep_until(self.app.draft_due()) => self.app.flush_draft(),
             }
             dirty = true;
         }
@@ -229,8 +236,14 @@ impl Session<'_> {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Key(key) => self.app.key(key),
-            Event::Paste(text) => self.app.paste(&text),
+            Event::Key(key) => {
+                self.app.key(key);
+                self.app.track_draft();
+            }
+            Event::Paste(text) => {
+                self.app.paste(&text);
+                self.app.track_draft();
+            }
             Event::FocusGained => self.app.focused = true,
             Event::FocusLost => self.app.focused = false,
             Event::Resize(width, height) => self.terminal.resize(width, height),
@@ -241,7 +254,10 @@ impl Session<'_> {
     /// Executes one effect; returns whether to quit.
     async fn effect(&mut self, effect: Effect, outcomes: &mpsc::UnboundedSender<Outcome>) -> bool {
         match effect {
-            Effect::Quit => return true,
+            Effect::Quit => {
+                self.save_draft_before_quit().await;
+                return true;
+            }
             Effect::Watch(thread) => self.watch(thread).await,
             Effect::Unwatch => {
                 if let Some(driver) = &mut self.driver {
@@ -272,6 +288,20 @@ impl Session<'_> {
             },
         }
         false
+    }
+
+    /// Saves the editor's text as the thread's draft, giving up after a moment
+    /// so quitting never hangs on a slow connection.
+    async fn save_draft_before_quit(&mut self) {
+        let (Some(job), Some(driver)) = (self.app.draft_job(), &self.driver) else {
+            return;
+        };
+        let save = execute(driver.requests(), self.content.clone(), job);
+        if let Ok(Outcome::Failed { error, .. }) =
+            tokio::time::timeout(Duration::from_secs(2), save).await
+        {
+            tracing::warn!(%error, "couldn't save the draft before quitting");
+        }
     }
 
     /// Watches a thread and its checkout. A checkout watch that fails, such
@@ -419,8 +449,6 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Answer(_) => "answer",
         Job::Configure(_) => "change the setting",
         Job::Retitle(_) => "rename",
-        Job::Fork(_) => "fork",
-        Job::Dequeue { .. } => "edit the queue",
         Job::Harnesses => "list harnesses",
         Job::Files { .. } => "search files",
         Job::Resume(_) => "continue",
@@ -430,6 +458,10 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Worktrees { .. } => "list worktrees",
         Job::Search(_) => "search",
         Job::CancelTask(_) => "cancel the task",
+        Job::Diff(_) => "read the diff",
+        Job::SaveDraft(_) => "save the draft",
+        Job::DeleteDraft(_) => "discard the draft",
+        Job::History { .. } => "load earlier history",
         Job::Hydrate { .. } => "fetch the full entry",
     }
 }
@@ -483,31 +515,18 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             }
             .await
         }
-        Job::Send {
-            thread,
-            prompt,
-            mode,
-        } => client
-            .request(&viz_client::protocol::SendInput {
+        Job::Send { thread, prompt } => {
+            let send = viz_client::protocol::SendInput {
                 thread,
-                mode,
                 prompt,
                 request_id: None,
-            })
-            .await
-            .map(|_| Outcome::Done),
-        Job::Stop(thread) => client
-            .request(&StopThread { thread, run: None })
-            .await
-            .map(|_| Outcome::Done),
-        Job::Answer(answer) => client.request(&answer).await.map(|_| Outcome::Done),
-        Job::Configure(configure) => client.request(&configure).await.map(|_| Outcome::Done),
-        Job::Retitle(update) => client.request(&update).await.map(|_| Outcome::Done),
-        Job::Fork(fork) => client.request(&fork).await.map(Outcome::Forked),
-        Job::Dequeue { thread, run } => client
-            .request(&RemoveQueuedInput { thread, run })
-            .await
-            .map(|_| Outcome::Done),
+            };
+            done(&client, &send).await
+        }
+        Job::Stop(thread) => done(&client, &StopThread { thread, run: None }).await,
+        Job::Answer(answer) => done(&client, &answer).await,
+        Job::Configure(configure) => done(&client, &configure).await,
+        Job::Retitle(update) => done(&client, &update).await,
         Job::Harnesses => client
             .request(&ListHarnesses {})
             .await
@@ -527,6 +546,24 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
                 generation,
                 files: list.files,
             }),
+        Job::SaveDraft(save) => done(&client, save.as_ref()).await,
+        Job::DeleteDraft(delete) => done(&client, &delete).await,
+        Job::Diff(thread) => client
+            .request(&ReadGitDiff { thread })
+            .await
+            .map(|diff| Outcome::Diff { thread, diff }),
+        Job::History { thread, before } => client
+            .request(&ListEntries {
+                thread,
+                anchor: EntryAnchor::Before { entry: before },
+                limit: Some(limits::MAX_PAGE_LIMIT),
+            })
+            .await
+            .map(|page| Outcome::History {
+                thread,
+                before,
+                page,
+            }),
         // A failed fetch is reported in the outcome, leaving the entry trimmed.
         Job::Hydrate {
             thread,
@@ -537,12 +574,9 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             entry,
             data: hydrate(content, thread, payload).await,
         }),
-        Job::Resume(thread) => client
-            .request(&ResumeThread { thread })
-            .await
-            .map(|_| Outcome::Done),
-        Job::Triage(triage) => client.request(&triage).await.map(|_| Outcome::Done),
-        Job::Delete(delete) => client.request(&delete).await.map(|_| Outcome::Done),
+        Job::Resume(thread) => done(&client, &ResumeThread { thread }).await,
+        Job::Triage(triage) => done(&client, &triage).await,
+        Job::Delete(delete) => done(&client, &delete).await,
         Job::Move(move_thread) => client.request(&move_thread).await.map(Outcome::Moved),
         Job::Worktrees { project } => client
             .request(&ListWorktrees { project })
@@ -558,10 +592,23 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
                 query,
                 hits: found.hits,
             }),
-        Job::CancelTask(cancel) => client.request(&cancel).await.map(|_| Outcome::Done),
+        Job::CancelTask(cancel) => done(&client, &cancel).await,
     };
     result.unwrap_or_else(|error| Outcome::Failed {
         action,
         error: error.to_string(),
     })
+}
+
+/// Sends a request whose response the app does not need.
+async fn done<M: Method>(client: &Client, params: &M) -> Result<Outcome, Error> {
+    client.request(params).await.map(|_| Outcome::Done)
+}
+
+/// Waits until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
 }

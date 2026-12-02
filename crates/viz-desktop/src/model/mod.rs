@@ -457,13 +457,7 @@ impl Model {
         }
         self.thread_state()?;
         let thread = self.selection.selected()?;
-        Some(self.composer.editing_queued.as_ref().map_or(
-            AttachmentTarget::Thread(thread),
-            |edit| AttachmentTarget::Queued {
-                thread,
-                run: edit.run,
-            },
-        ))
+        Some(AttachmentTarget::Thread(thread))
     }
 
     /// Whether the composer can start attaching files right now.
@@ -489,9 +483,6 @@ impl Model {
         }
         if text.trim().is_empty() {
             return false;
-        }
-        if self.composer.editing_queued.is_some() {
-            return self.connected() && self.selection.selected().is_some();
         }
         if self.submissions.keys().any(|key| {
             key.environment == self.active_env_key() && self.attachment_target() == Some(key.target)

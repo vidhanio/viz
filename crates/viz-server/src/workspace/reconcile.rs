@@ -87,7 +87,7 @@ async fn collect_blob_metadata(
 }
 
 /// Prompt and transcript media references are indexed by thread membership
-/// when committed or forked, so collecting them needs no payload parsing.
+/// when committed, so collecting them needs no payload parsing.
 /// Toasty 29e06a6 can drop sibling negated subqueries from a conjunction.
 async fn orphaned_blobs(db: &mut dyn Executor) -> Result<Vec<StoredBlobRelease>, Error> {
     use toasty::stmt::Value;

@@ -1,13 +1,12 @@
 //! Preview scenes for centered Home hero states, Project
 //! Picker, Home context strip, inline `Mark::Pill` chips, two-row attachment
-//! strip, tucked `@`/`/`/`$`/`#` completion drawers, and active-run Steer/Queue
-//! CTA + dashed queued deck.
+//! strip, tucked `@`/`/`/`$`/`#` completion drawers, and active-run Steer
+//! CTA.
 
 use viz_client::protocol::{
     CommandSource, ConfigOption, DependentChoice, DependentOption, Environment, EnvironmentStatus,
     FileSearchKind, FileSearchMatch, Harness, HarnessStatus, OptionChoice, OptionKind, OptionValue,
-    Project, ProjectSettings, QueuedInput, RunId, SlashCommand, Task, TaskId, TaskStatus, ThreadId,
-    ThreadStatus, WorktreeTarget,
+    Project, ProjectSettings, SlashCommand, Task, TaskId, TaskStatus, ThreadId, WorktreeTarget,
 };
 
 use super::{
@@ -295,31 +294,6 @@ pub(super) fn composer_dollar(s: &mut Desktop) {
     s.model.composer.draft.text = "$".into();
     s.model.composer.draft_focused = true;
     s.model.composer.completion.preview_skills("", 0);
-    s.sync_widgets_from_model();
-}
-
-/// Active running thread with Steer/Queue/Stop CTA and right-aligned dashed
-/// `QueuedRunsControl` stack.
-pub(super) fn composer_queued(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
-        state.status = ThreadStatus::Working;
-        state.queue = vec![
-            QueuedInput {
-                run: RunId::from_u128(501),
-                prompt: viz_client::protocol::Prompt::new("Also check whether fenced code blocks preserve CRLF endings."),
-            },
-            QueuedInput {
-                run: RunId::from_u128(502),
-                prompt: viz_client::protocol::Prompt {
-                    text: "Update the CLI flag help text once the exporter passes. [export.log](ref:0)".into(),
-                    refs: vec![viz_client::protocol::PromptRef::Attachment { id: "export.log".into(), name: "export.log".into(), mime: "text/plain".into() }],
-                },
-            },
-        ];
-    }
-    s.model.composer.draft.text = "Focus on src/export/markdown.rs first.".into();
-    s.model.composer.draft_focused = true;
     s.sync_widgets_from_model();
 }
 

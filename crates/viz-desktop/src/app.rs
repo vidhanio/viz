@@ -690,7 +690,7 @@ impl Desktop {
     /// Saves the open draft to the server when its text, pills, or target
     /// changed since the server last saw it, or deletes it once blank.
     pub(crate) fn sync_open_draft(&mut self) {
-        if self.model.composer.editing_queued.is_some() || self.model.launch_sending() {
+        if self.model.launch_sending() {
             return;
         }
         let Some((id, target)) = self.model.open_draft_target() else {

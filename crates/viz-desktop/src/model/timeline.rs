@@ -151,7 +151,6 @@ impl FilePreviewBody {
 #[derive(Debug, Clone, Copy)]
 pub enum EntryAction {
     CopyPrompt,
-    EditPrompt,
     Preview(crate::model::Ticket),
 }
 

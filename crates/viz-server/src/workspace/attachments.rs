@@ -528,34 +528,6 @@ pub(super) async fn link_media_blobs(
     Ok(())
 }
 
-pub(super) async fn copy_attachments(
-    db: &mut dyn Executor,
-    source: ThreadId,
-    target: ThreadId,
-    ids: impl Iterator<Item = String> + Send,
-) -> Result<(), Error> {
-    for id in ids {
-        if let Some(row) = StoredThreadAttachment::filter_by_thread_and_id(
-            source.as_uuid().as_bytes().to_vec(),
-            id,
-        )
-        .first()
-        .exec(db)
-        .await?
-        {
-            StoredThreadAttachment::upsert_by_thread_and_id(
-                target.as_uuid().as_bytes().to_vec(),
-                row.id,
-            )
-            .on_create(|create| create.blob(row.blob).name(row.name).mime(row.mime))
-            .or_ignore()
-            .exec(db)
-            .await?;
-        }
-    }
-    Ok(())
-}
-
 /// Links peer-pushed content-addressed blobs into `thread_attachments` inside
 /// `db`, verifying each blob exists in `blobs`, matches its declared size, and
 /// stays within the unified prompt byte budget.

@@ -335,7 +335,7 @@ fn hint_pair(keys: &[&str], name: &str, font: rune::TextStyle, t: &Theme) -> El 
 }
 
 /// Flat drawer tucked cleanly behind the composer's top border (`@`/`$`/`/`
-/// completion menus, approvals, questions, queued prompts).
+/// completion menus, approvals, questions).
 pub fn tucked_drawer(key: impl Into<String>, order: i16, body: El, t: &Theme) -> El {
     col()
         .key(key)

@@ -1,5 +1,5 @@
 //! Direct composer actions, draft editing, attachment ingestion, completions,
-//! queued input editing, and submission RPCs on [`Desktop`].
+//! and submission RPCs on [`Desktop`].
 
 use std::{mem, time::Duration};
 
@@ -7,8 +7,7 @@ use rune::{TextEdit, Tx};
 use viz_client::{
     ContentClient, Error,
     protocol::{
-        FileRoot, LaunchThread, Patch, Prompt, PromptRef, RemoveQueuedInput, RunId, SearchFiles,
-        SendInput, SendMode, SteerQueuedInput, StopThread, ThreadId, UpdateQueuedInput,
+        FileRoot, LaunchThread, Prompt, PromptRef, SearchFiles, SendInput, StopThread, ThreadId,
     },
 };
 
@@ -41,7 +40,7 @@ const FILE_DELAY: Duration = Duration::from_millis(35);
 impl Desktop {
     pub fn composer_draft_changed(&mut self, tx: Option<&mut Tx>) {
         let was_draft = self.model.selection.new_thread().is_some();
-        self.model.composer.draft_dirty |= self.model.composer.editing_queued.is_none();
+        self.model.composer.draft_dirty = true;
         self.model.composer.history_cursor = None;
         self.model.composer.history_stash = None;
         if self.model.selection.selected().is_none()
@@ -58,12 +57,10 @@ impl Desktop {
         self.finish_mutation(tx, !was_draft && !is_draft);
     }
 
+    /// Sends the draft; a busy thread is steered: its running turn stops and
+    /// this input runs next.
     pub fn composer_send_input(&mut self, tx: &mut Tx) {
-        self.submit_composer_input(None, tx);
-    }
-
-    pub fn composer_queue_input(&mut self, tx: &mut Tx) {
-        self.submit_composer_input(Some(SendMode::Queue), tx);
+        self.submit_composer_input(tx);
     }
 
     pub fn composer_abort(&mut self, tx: &mut Tx) {
@@ -152,7 +149,7 @@ impl Desktop {
         {
             *open -= 1;
         }
-        self.model.composer.draft_dirty |= self.model.composer.editing_queued.is_none();
+        self.model.composer.draft_dirty = true;
         let mut draft = self.take_open_draft();
         let id = file.id.to_string();
         viz_client::core::codec::remove(
@@ -219,106 +216,11 @@ impl Desktop {
             let text = mem::take(&mut stashed.text);
             let pills = mem::take(&mut stashed.pills);
             self.model.composer.draft = stashed;
-            self.model.composer.draft_dirty |= self.model.composer.editing_queued.is_none();
+            self.model.composer.draft_dirty = true;
             self.replace_draft_with_pills(&text, &pills);
         }
         self.sync_open_draft();
         self.finish_mutation(Some(tx), false);
-    }
-
-    pub fn composer_steer_queued(&mut self, run: RunId, tx: &mut Tx) {
-        if self.model.connected()
-            && let Some(thread) = self.model.selection.selected()
-        {
-            self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                live.client.request(&SteerQueuedInput { thread, run }).await
-            });
-            self.finish_mutation(Some(tx), true);
-        }
-    }
-
-    pub fn composer_edit_queued(&mut self, run: RunId, tx: &mut Tx) {
-        let Some(prompt) = self
-            .model
-            .thread_state()
-            .and_then(|state| state.queue.iter().find(|item| item.run == run))
-            .map(|queued| queued.prompt.clone())
-        else {
-            return;
-        };
-        if self
-            .model
-            .composer
-            .editing_queued
-            .as_ref()
-            .is_some_and(|edit| edit.run == run)
-        {
-            return;
-        }
-        if let Some(mut edit) = self.model.composer.editing_queued.take() {
-            let queued = self.take_open_draft();
-            self.model.cache_mut().insert_queued_draft(edit.run, queued);
-            let text = mem::take(&mut edit.ordinary.text);
-            let pills = mem::take(&mut edit.ordinary.pills);
-            self.model.composer.draft = edit.ordinary;
-            self.replace_draft_with_pills(&text, &pills);
-        }
-        let mut draft = self
-            .model
-            .cache_mut()
-            .queued_drafts
-            .remove(&run)
-            .unwrap_or_else(|| viz_client::core::codec::decode(&prompt));
-        let ordinary = self.take_open_draft();
-        let text = mem::take(&mut draft.text);
-        let pills = mem::take(&mut draft.pills);
-        self.model.composer.draft = draft;
-        self.model.composer.editing_queued =
-            Some(crate::model::composer_state::QueuedEdit { run, ordinary });
-        self.model.composer.completion.reset();
-        self.replace_draft_with_pills(&text, &pills);
-        tx.focus("draft", false);
-        self.finish_mutation(Some(tx), true);
-    }
-
-    pub fn composer_cancel_edit_queued(&mut self, tx: &mut Tx) {
-        let Some(mut edit) = self.model.composer.editing_queued.take() else {
-            return;
-        };
-        let text = mem::take(&mut edit.ordinary.text);
-        let pills = mem::take(&mut edit.ordinary.pills);
-        self.model.composer.draft = edit.ordinary;
-        self.replace_draft_with_pills(&text, &pills);
-        tx.focus("draft", false);
-        self.sync_open_draft();
-        self.finish_mutation(Some(tx), true);
-    }
-
-    pub fn composer_remove_queued(&mut self, run: RunId, tx: &mut Tx) {
-        if self
-            .model
-            .composer
-            .editing_queued
-            .as_ref()
-            .is_some_and(|edit| edit.run == run)
-        {
-            self.composer_cancel_edit_queued(tx);
-        }
-        if self.model.connected()
-            && let Some(thread) = self.model.selection.selected()
-        {
-            self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                live.client
-                    .request(&RemoveQueuedInput { thread, run })
-                    .await
-            });
-            self.finish_mutation(Some(tx), true);
-        }
-    }
-
-    pub fn composer_toggle_queued_expanded(&mut self, tx: &mut Tx) {
-        self.model.composer.queued_expanded = !self.model.composer.queued_expanded;
-        self.finish_mutation(Some(tx), true);
     }
 
     pub fn composer_poll_completion(&mut self, clock: f64, cursor: &DraftCursor, tx: &mut Tx) {
@@ -526,7 +428,7 @@ impl Desktop {
         let text = mem::take(&mut decoded.text);
         let pills = mem::take(&mut decoded.pills);
         self.model.composer.draft = decoded;
-        self.model.composer.draft_dirty |= self.model.composer.editing_queued.is_none();
+        self.model.composer.draft_dirty = true;
         self.replace_draft_with_pills(&text, &pills);
     }
 
@@ -535,12 +437,8 @@ impl Desktop {
         self.model.composer.history_stash = None;
     }
 
-    fn submit_composer_input(&mut self, explicit_mode: Option<SendMode>, tx: &mut Tx) {
+    fn submit_composer_input(&mut self, tx: &mut Tx) {
         if !self.model.can_send(&self.widgets.draft.text) {
-            return;
-        }
-        if self.model.composer.editing_queued.is_some() {
-            self.submit_queued_edit(tx);
             return;
         }
         if self.model.selection.selected().is_none() && self.model.selection.new_thread().is_none()
@@ -579,19 +477,12 @@ impl Desktop {
                     .cache_mut()
                     .push_prompt_history(thread, prompt.clone());
             }
-            let mode = if self.model.busy() {
-                explicit_mode.or(Some(SendMode::Steer))
-            } else {
-                None
-            };
-            let mut input = SendInput {
+            let input = SendInput {
                 thread,
                 prompt,
                 request_id: None,
-                mode: None,
             };
             let identity = submission::fingerprint(&environment, &input);
-            input.mode = mode;
             (
                 SubmissionTarget::Thread(thread),
                 Submission::Send(input),
@@ -739,65 +630,6 @@ impl Desktop {
         }
     }
 
-    fn submit_queued_edit(&mut self, tx: &mut Tx) {
-        let (Some(thread), Some(mut edit)) = (
-            self.model.selection.selected(),
-            self.model.composer.editing_queued.take(),
-        ) else {
-            return;
-        };
-        let draft = self.take_open_draft();
-        let mut prompt = viz_client::core::codec::encode(&draft);
-        let text = mem::take(&mut edit.ordinary.text);
-        let pills = mem::take(&mut edit.ordinary.pills);
-        self.model.composer.draft = edit.ordinary;
-        self.model.composer.completion.reset();
-        self.replace_draft_with_pills(&text, &pills);
-        tx.focus("draft", false);
-        let environment = self.model.active_env_key().to_owned();
-        let run = edit.run;
-        let attachments = draft.attachments.clone();
-        let sent = self.spawn_rpc(
-            move |live| async move {
-                stage_into_prompt(&live.content, &attachments, &mut prompt).await?;
-                live.client
-                    .request(&UpdateQueuedInput {
-                        thread,
-                        run,
-                        prompt: Some(prompt),
-                        before: Patch::Keep,
-                    })
-                    .await
-                    .map(drop)
-            },
-            move |desktop, tx, res| {
-                if let Err(err) = res {
-                    desktop
-                        .model
-                        .envs
-                        .entry(environment)
-                        .or_default()
-                        .insert_queued_draft(run, draft);
-                    desktop.show_toast(
-                        tx,
-                        "Couldn’t update queued input",
-                        Some(err.to_string()),
-                        crate::ui::Tone::Danger,
-                    );
-                }
-            },
-        );
-        if !sent {
-            self.show_toast(
-                tx,
-                "Couldn’t update queued input",
-                Some("Server disconnected".into()),
-                crate::ui::Tone::Danger,
-            );
-        }
-        self.finish_mutation(Some(tx), true);
-    }
-
     fn dispatch_file_search(&mut self, query: String) {
         let Some(root) = self.model.composer.completion.root.clone() else {
             return;
@@ -865,7 +697,7 @@ impl Desktop {
                 {
                     self.widgets.draft.replace_text("/compact");
                     self.update_draft_outline();
-                    self.submit_composer_input(None, tx);
+                    self.submit_composer_input(tx);
                 } else {
                     let mut insertion = "/compact".to_owned();
                     if needs_space {
@@ -925,32 +757,9 @@ impl Desktop {
                         .map(|waiting| (false, &mut waiting.draft))
                 }
             }
-            AttachmentTarget::Thread(id) if self.model.selection.selected() == Some(id) => Some(
-                self.model
-                    .composer
-                    .editing_queued
-                    .as_mut()
-                    .map_or((true, &mut self.model.composer.draft), |edit| {
-                        (false, &mut edit.ordinary)
-                    }),
-            ),
-            AttachmentTarget::Queued { thread, run }
-                if self.model.selection.selected() == Some(thread)
-                    && self
-                        .model
-                        .composer
-                        .editing_queued
-                        .as_ref()
-                        .is_some_and(|edit| edit.run == run) =>
-            {
+            AttachmentTarget::Thread(id) if self.model.selection.selected() == Some(id) => {
                 Some((true, &mut self.model.composer.draft))
             }
-            AttachmentTarget::Queued { run, .. } => self
-                .model
-                .cache_mut()
-                .queued_drafts
-                .get_mut(&run)
-                .map(|draft| (false, draft)),
             AttachmentTarget::Thread(id) => Some((
                 false,
                 self.model

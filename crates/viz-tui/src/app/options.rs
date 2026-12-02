@@ -2,9 +2,9 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::protocol::{
-    Attention, ConfigOption, ConfigureThread, DeleteThread, ForkPoint, ForkThread, HarnessStatus,
-    MoveThread, OptionChoice, OptionKind, OptionValue, SearchHit, ThreadStatus, ThreadSummary,
-    Worktree, WorktreeTarget,
+    Attention, ConfigOption, ConfigureThread, DeleteThread, HarnessStatus, MoveThread,
+    OptionChoice, OptionKind, OptionValue, SearchHit, ThreadStatus, ThreadSummary, Worktree,
+    WorktreeTarget,
 };
 
 use super::{App, Choice, Effect, Job, Pick, THREADS};
@@ -244,6 +244,10 @@ impl App {
     }
 
     pub(super) fn open_harnesses(&mut self) {
+        if self.thread.is_some() {
+            self.flash("A thread keeps its harness; /new starts one in another");
+            return;
+        }
         if self.harnesses.is_empty() {
             self.flash("Loading harnesses…");
             return;
@@ -266,42 +270,25 @@ impl App {
                 value: Choice::Harness(harness.id.clone()),
             })
             .collect();
-        let title = if self.thread.is_some() {
-            "Continue in another harness"
-        } else {
-            "Harness"
-        };
-        self.pick = Some(Picker::new(title, items));
+        self.pick = Some(Picker::new("Harness", items));
     }
 
-    /// Uses `id` for the next thread, or forks the current thread into it:
-    /// a thread keeps the harness it launched with.
+    /// Uses `id` for the next thread; a thread keeps the harness it launched
+    /// with.
     fn choose_harness(&mut self, id: String) {
         let name = self
             .harnesses
             .iter()
             .find(|harness| harness.id == id)
             .map_or_else(|| id.clone(), |harness| harness.name.clone());
-        let Some(thread) = self.thread else {
-            self.settings.harness = Some(id);
-            self.settings.model = None;
-            self.settings.thinking = None;
-            self.settings.options.clear();
-            self.flash(format!("New threads use {name}"));
-            return;
-        };
-        if self.state.as_ref().is_some_and(|state| state.harness == id) {
+        if self.thread.is_some() {
             return;
         }
-        self.effects.push(Effect::Job(Job::Fork(ForkThread {
-            thread,
-            point: ForkPoint::Head,
-            worktree: None,
-            harness: Some(id),
-            title: None,
-            request_id: None,
-        })));
-        self.flash(format!("Forking into {name}…"));
+        self.settings.harness = Some(id);
+        self.settings.model = None;
+        self.settings.thinking = None;
+        self.settings.options.clear();
+        self.flash(format!("New threads use {name}"));
     }
 
     /// Lists the project's worktrees, or offers the two choices that need no

@@ -160,11 +160,6 @@ pub(super) fn thread_context_menu(
                     s.sidebar_set_project_filter(target_filter.clone(), tx);
                 }),
         ),
-        MenuEntry::item(
-            MenuItem::new("Fork thread")
-                .on_select_tx(move |s: &mut Desktop, tx| s.sidebar_fork_thread(id, tx))
-                .icon(&ui::GIT_FORK),
-        ),
         MenuEntry::Separator,
     ];
 

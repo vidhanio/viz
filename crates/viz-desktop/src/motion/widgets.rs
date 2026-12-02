@@ -1,25 +1,11 @@
-//! Interactive motion primitives: reflow, fold, morph, rolling counters, and
+//! Interactive motion primitives: fold, morph, rolling counters, and
 //! shared elements.
 
 use rune::{Color, El, GrowthSpec, Icon, TextStyle, Transition, Tx, icon, row};
 use rune_kit::{Kit, RollingText};
 
-use super::{
-    presence::fade,
-    tokens::{FOLD_FEATHER, MORPH_SCALE, QUICK, QUICK_PAIR, REFLOW, REFLOW_PAIR, SETTLE, SNAP},
-};
+use super::tokens::{FOLD_FEATHER, MORPH_SCALE, QUICK, QUICK_PAIR, REFLOW, SETTLE, SNAP};
 use crate::theme::{S6, Theme};
-
-/// Attaches zero-bounce FLIP layout reflow motion to a keyed list row.
-pub fn reflow(target: El) -> El {
-    target.motion(REFLOW)
-}
-
-/// Configures a list container so exiting rows dissolve cleanly while siblings
-/// close the gap.
-pub fn reflow_container(target: El) -> El {
-    target.motion(REFLOW).child_exit(fade(REFLOW_PAIR))
-}
 
 /// Configures a parent column to host smoothly folding disclosure bodies.
 ///

@@ -13,7 +13,6 @@ mod content;
 mod drafts;
 mod fold;
 mod folders;
-mod fork;
 mod form;
 mod git;
 mod history;
@@ -50,17 +49,15 @@ pub use content::{
 pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftTarget, SaveDraft};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
-pub use fork::{ForkPoint, ForkSource, ForkThread, Forked};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField, question_fields};
 pub use git::{
-    GitChanges, GitChangesFile, GitFailure, GitFileKind, GitLineStats, GitStatus, UnwatchGit,
-    WatchGit,
+    GitChanges, GitChangesFile, GitDiff, GitFailure, GitFileKind, GitLineStats, GitStatus,
+    ReadGitDiff, UnwatchGit, WatchGit,
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
-    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, QueuedInput,
-    RemoveQueuedInput, RunEnd, SearchHit, SearchHits, SearchThreads, SteerQueuedInput, StopReason,
-    TurnTokens, TurnUsage, UpdateQueuedInput, UsageCost,
+    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, RunEnd, SearchHit,
+    SearchHits, SearchThreads, StopReason, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
@@ -82,7 +79,7 @@ pub use requests::{
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
     ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, PromoteThread,
     PromotedThread, ReadFile, RemoveProject, RemoveWorktree, ResumeThread, SearchFiles, SendInput,
-    SendMode, Sent, StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
+    Sent, StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -297,8 +294,6 @@ macro_rules! with_methods {
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ReadProject => "project.read", ProjectResult, OP;
-            workspace $crate::SteerQueuedInput => "queue.steer", Empty, OP;
-            workspace $crate::UpdateQueuedInput => "queue.update", Empty, OP;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;
             workspace $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
             workspace $crate::RetitleThread => "thread.retitle", ThreadUpdated, OP_PEER;
@@ -314,6 +309,7 @@ macro_rules! with_methods {
             workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;
             checkout $crate::WatchGit => "git.watch", GitSnapshot, OP;
             checkout $crate::UnwatchGit => "git.unwatch", Empty, OP;
+            workspace $crate::ReadGitDiff => "git.diff", GitDiff, OP;
             workspace $crate::RemoveProject => "project.remove", Empty, OP_PEER;
             workspace $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
             workspace $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;
@@ -322,7 +318,6 @@ macro_rules! with_methods {
             workspace $crate::SearchFiles => "files.search", FileList, OP;
             workspace $crate::ReadFile => "files.read", FileContent, OP;
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
-            workspace $crate::ForkThread => "thread.fork", Forked, OP_PEER;
             workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
             workspace $crate::ResumeThread => "thread.resume", Sent, OP_PEER;
             session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
@@ -331,7 +326,6 @@ macro_rules! with_methods {
             workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
             workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;
             workspace $crate::AnswerRequest => "thread.answer", RunRequest, OP_AGENT;
-            workspace $crate::RemoveQueuedInput => "queue.remove", Empty, OP;
             workspace $crate::ListBranches => "project.branches", BranchList, OP_PEER;
             workspace $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER;
             workspace $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER;

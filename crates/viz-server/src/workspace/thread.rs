@@ -5,8 +5,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use toasty::{Executor, Model};
 use viz_protocol::{
-    LaunchThread, Launched, Patch, RunId, SendInput, SendMode, Sent, ThreadId, ThreadUpdated,
-    UpdateThread, Withdrawal,
+    LaunchThread, Launched, Patch, RunId, SendInput, Sent, ThreadId, ThreadUpdated, UpdateThread,
+    Withdrawal,
 };
 
 use super::{
@@ -287,13 +287,13 @@ impl Workspace {
                     };
                     let state = decisions::SubmissionState {
                         previous,
-                        active: if args.mode == Some(SendMode::Steer) && previous.is_none() {
+                        active: if previous.is_none() {
                             runs::active_run_from(tx, thread).await?
                         } else {
                             None
                         },
                     };
-                    let (place, steer) = match decisions::submit(state, args.mode) {
+                    let (place, steer) = match decisions::submit(state) {
                         decisions::Submission::Replay(run) => {
                             return Ok((Sent { run }, false, None));
                         }

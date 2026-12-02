@@ -151,7 +151,6 @@ impl Model {
         let mut restored = false;
         let open = self.open_draft_target();
         if !self.composer.draft_dirty
-            && self.composer.editing_queued.is_none()
             && let Some((id, _)) = &open
             && !self.protects_draft(*id, rev)
         {
@@ -168,10 +167,7 @@ impl Model {
                 continue;
             }
             if self.is_open_draft(draft.id) {
-                if self.composer.draft.is_empty()
-                    && !self.composer.draft_dirty
-                    && self.composer.editing_queued.is_none()
-                {
+                if self.composer.draft.is_empty() && !self.composer.draft_dirty {
                     self.composer.draft = codec::decode(&draft.prompt);
                     if let DraftTarget::Launch(launch) = draft.target {
                         self.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(

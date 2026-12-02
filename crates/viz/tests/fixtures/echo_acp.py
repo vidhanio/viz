@@ -36,6 +36,8 @@ def dispatch(method, params):
         )
         if prompt == "approve":
             prompt = request_approval(params["sessionId"])
+        if prompt == "tool":
+            run_tools(params["sessionId"])
         send(
             {
                 "method": "session/update",
@@ -50,6 +52,40 @@ def dispatch(method, params):
         )
         return {"stopReason": "end_turn"}
     raise ValueError(f"unsupported ACP method: {method}")
+
+
+def update(session_id, body):
+    send({"method": "session/update", "params": {"sessionId": session_id, "update": body}})
+
+
+def run_tools(session_id):
+    """Reports one tool call that succeeds and one that fails."""
+    for call, command, status, output in (
+        ("fixture-ok", "echo hi", "completed", "hi"),
+        ("fixture-fail", "false", "failed", "exit status 1"),
+    ):
+        update(
+            session_id,
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": call,
+                "title": command,
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": command},
+            },
+        )
+        update(
+            session_id,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call,
+                "status": status,
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": output}}
+                ],
+            },
+        )
 
 
 def request_approval(session_id):

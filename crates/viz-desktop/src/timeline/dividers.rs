@@ -1,10 +1,10 @@
-//! System dividers (compaction, continuation, turn stop status, forked-from,
+//! System dividers (compaction, continuation, turn stop status,
 //! omitted entry chunk loader), non-text media cards, and inline turn error
 //! banners.
 
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::ButtonVariant;
-use viz_client::protocol::{CompactionStatus, ContentKind, ForkSource};
+use viz_client::protocol::{CompactionStatus, ContentKind};
 
 use crate::{
     app::Desktop,
@@ -220,57 +220,6 @@ pub fn status_divider(
         &ui::INFO
     };
     hairline_divider(key, glyph, words, t.muted, t).role("status")
-}
-
-/// Hairline-flanked clickable banner at the top of a forked thread linking back
-/// to its source thread.
-pub fn forked_from_divider(s: &Desktop, source: ForkSource, t: &Theme) -> El {
-    let title = s.model.summary(source.thread).map_or_else(
-        || format!("thread {}", source.thread),
-        |sum| sum.title.clone(),
-    );
-    let link_label = format!("Forked from {title}");
-    let target = source.thread;
-    let pill = row()
-        .key("forked-from-link")
-        .role("link")
-        .label(link_label.clone())
-        .px(S8)
-        .py(S4)
-        .gap(S6)
-        .center_y()
-        .radius(RADIUS_SM)
-        .hover(t.hover_wash)
-        .hover_group()
-        .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.timeline_open_thread_link(target, None, tx);
-        })
-        .child(
-            icon(&ui::GIT_FORK, ICON_SMALL)
-                .color(t.faint)
-                .group_color(t.text)
-                .a11y_hidden(),
-        )
-        .child(
-            text(link_label)
-                .font(t.micro_medium)
-                .color(t.muted)
-                .group_color(t.text)
-                .truncate()
-                .shrink(),
-        );
-
-    row()
-        .key("forked-from")
-        .w_full()
-        .pb(S12)
-        .gap(S8)
-        .center_y()
-        .child(ui::rule(t).grow(1.0).w(0.0))
-        .child(pill)
-        .child(ui::rule(t).grow(1.0).w(0.0))
 }
 
 /// Compact surface card for non-text ACP media blocks (`Image`, `Audio`,

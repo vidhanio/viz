@@ -18,6 +18,25 @@ pub struct UnwatchGit {
     pub thread: ThreadId,
 }
 
+/// `git.diff` params: the unified patches of a thread's checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadGitDiff {
+    pub thread: ThreadId,
+}
+
+/// `git.diff` result. Patches are cut off at
+/// [`crate::limits::GIT_DIFF_BYTES`] together; files over 1 MiB show as
+/// binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitDiff {
+    /// HEAD against the index.
+    pub staged: String,
+    /// The index against the working tree, including untracked files.
+    pub unstaged: String,
+    /// The byte limit cut the patches short.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitStatus {
     pub checkout: String,
@@ -34,9 +53,7 @@ pub enum GitFailure {
     Cancelled,
     NotRepository,
     Invalid,
-    Authentication,
-    HostKey,
-    Command,
+    Hook,
     Unavailable,
 }
 

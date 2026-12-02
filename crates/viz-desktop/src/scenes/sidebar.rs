@@ -385,7 +385,6 @@ fn base_thread(
         shelf: Shelf::Active,
         attention: None,
         waiting_on: 0,
-        forked_from: None,
         last_input_at: Some(updated_at),
     }
 }

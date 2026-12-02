@@ -1,11 +1,11 @@
-//! Transcript history, search, queued inputs, and attachments.
+//! Transcript history, search, and attachments.
 
 use std::{borrow::Cow, fmt, str::FromStr};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{EntryId, Patch, RunId, TaskId, ThreadId, ToolCall, TranscriptEntry};
+use super::{EntryId, TaskId, ThreadId, ToolCall, TranscriptEntry};
 
 /// Content digest and presentation metadata for a named attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -23,27 +23,6 @@ pub struct BlobRef {
 pub struct AttachmentCapabilities {
     /// The runner accepts image prompts. Files can always be sent as paths.
     pub images: bool,
-}
-
-/// An input waiting for the next turn, removable until dispatched.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-pub struct QueuedInput {
-    pub run: RunId,
-    pub prompt: crate::Prompt,
-}
-
-/// Promote a queued run to the front and stop the active run, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SteerQueuedInput {
-    pub thread: ThreadId,
-    pub run: RunId,
-}
-
-/// Remove an input from the queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RemoveQueuedInput {
-    pub thread: ThreadId,
-    pub run: RunId,
 }
 
 /// Search across transcripts.
@@ -115,17 +94,6 @@ pub struct EntryPage {
     pub before: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<EntryId>,
-}
-
-/// Reorder a queued run or replace its prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct UpdateQueuedInput {
-    pub thread: ThreadId,
-    pub run: RunId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<crate::Prompt>,
-    #[serde(default, skip_serializing_if = "Patch::is_keep")]
-    pub before: Patch<RunId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

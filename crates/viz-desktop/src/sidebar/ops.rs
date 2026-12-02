@@ -3,8 +3,7 @@
 
 use rune::Tx;
 use viz_client::protocol::{
-    DeleteThread, ForkPoint, ForkThread, RetitleThread, Shelf, ThreadId, TriageAction,
-    TriageThread, WorktreeTarget,
+    DeleteThread, RetitleThread, Shelf, ThreadId, TriageAction, TriageThread, WorktreeTarget,
 };
 
 use crate::{
@@ -289,55 +288,6 @@ impl Desktop {
             self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
                 live.client.request(&RetitleThread { thread }).await
             });
-        }
-        self.finish_mutation(Some(tx), true);
-    }
-
-    pub fn sidebar_fork_thread(&mut self, thread: ThreadId, tx: &mut Tx) {
-        self.model.sidebar.menu = None;
-        if !self.model.connected() {
-            self.finish_mutation(Some(tx), true);
-            return;
-        }
-        let params = ForkThread {
-            thread,
-            point: ForkPoint::Head,
-            worktree: None,
-            harness: None,
-            title: None,
-            request_id: None,
-        };
-        let ticket = self.model.ticket();
-        self.model.selection.fork_request = Some(ticket);
-        let sent = self.spawn_rpc(
-            move |live| async move { live.client.request(&params).await },
-            move |desktop, tx, res| {
-                if desktop.model.selection.fork_request != Some(ticket) {
-                    return;
-                }
-                desktop.model.selection.fork_request = None;
-                match res {
-                    Ok(forked) => {
-                        desktop.select_thread(forked.thread, Some(tx));
-                    }
-                    Err(viz_client::Error::Closed) => {}
-                    Err(err) => desktop.show_toast(
-                        tx,
-                        "Couldn’t fork thread",
-                        Some(err.to_string()),
-                        crate::ui::Tone::Danger,
-                    ),
-                }
-            },
-        );
-        if !sent {
-            self.model.selection.fork_request = None;
-            self.show_toast(
-                tx,
-                "Couldn’t fork thread",
-                Some("Server disconnected".into()),
-                crate::ui::Tone::Danger,
-            );
         }
         self.finish_mutation(Some(tx), true);
     }

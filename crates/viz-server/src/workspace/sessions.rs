@@ -61,9 +61,7 @@ fn resolved_handoff(
     match operation {
         OpenSession::Restore { .. } if fell_back => Some(Handoff::Reopened),
         OpenSession::New if has_history && current.is_none() => Some(Handoff::Reopened),
-        OpenSession::Fork { .. } | OpenSession::Restore { .. } | OpenSession::New => {
-            current.cloned()
-        }
+        OpenSession::Restore { .. } | OpenSession::New => current.cloned(),
     }
 }
 

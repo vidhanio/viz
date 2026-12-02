@@ -861,7 +861,6 @@ impl Transcript {
         if !answer.is_empty() || end.usage.is_some() || end.stop_reason.is_some() {
             self.items.push(TimelineItem::TurnEnd(RunSummaryRow {
                 key: format!("e{id}-end"),
-                entry_id: Some(id),
                 answer,
                 end: end.clone(),
                 started_at,

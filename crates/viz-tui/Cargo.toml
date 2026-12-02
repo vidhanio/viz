@@ -22,6 +22,7 @@ serde_json.workspace = true
 shlex.workspace = true
 similar.workspace = true
 tempfile.workspace = true
+terminal-colorsaurus.workspace = true
 tokio = { workspace = true, features = [
   "fs",
   "macros",

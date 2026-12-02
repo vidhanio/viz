@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 pub use viz_client::core::{AttachmentTarget, DraftAttachment, DraftData, DraftPill};
-use viz_client::protocol::{EntryId, FileSearchMatch, RunId, SearchHit, ThreadId};
+use viz_client::protocol::{EntryId, FileSearchMatch, SearchHit, ThreadId};
 
 /// Maximum prompt characters before warning and disabling Send.
 pub const PROMPT_CHAR_LIMIT: usize = 200_000;
@@ -196,12 +196,6 @@ pub struct DraftBranchPickerState {
     pub highlighted: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct QueuedEdit {
-    pub run: RunId,
-    pub ordinary: DraftData,
-}
-
 /// Typed identifier for whichever inline popover/picker menu is currently open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Picker {
@@ -226,10 +220,6 @@ pub enum Picker {
 /// [`super::EnvState`]; in-flight attachment reads live in
 /// [`super::LiveSession`].
 #[derive(Debug, Clone, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "four independent composer UI state flags"
-)]
 pub struct ComposerState {
     /// Active attachment state with an editor snapshot during draft
     /// transitions.
@@ -261,10 +251,6 @@ pub struct ComposerState {
     pub history_cursor: Option<usize>,
     /// Unsent draft stashed when entering prompt history recall.
     pub history_stash: Option<DraftData>,
-    /// Queued run currently loaded into the composer for inline editing.
-    pub editing_queued: Option<QueuedEdit>,
-    /// Whether queued messages past the first 3 are expanded.
-    pub queued_expanded: bool,
     /// Clock deadline (`s`) until which Stop click guard suppresses accidental
     /// double-presses.
     pub stop_guard_until: Option<f64>,

@@ -291,8 +291,6 @@ pub enum ActiveTarget {
 pub struct SelectionState {
     pub target: ActiveTarget,
     pub watch: WatchPhase,
-    pub fork_request: Option<super::Ticket>,
-    pub fork_prompt: Option<(ThreadId, viz_client::protocol::Prompt)>,
     /// How the most recent thread change moves the main pane and title.
     pub switch: PaneSwitch,
     /// Threads left by navigating, newest last, for back navigation.

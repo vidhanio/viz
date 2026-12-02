@@ -1,5 +1,5 @@
 //! Direct timeline disclosure, history pagination, entry hydration, file and
-//! attachment previews, forks, links, and task cancellation on [`Desktop`].
+//! attachment previews, links, and task cancellation on [`Desktop`].
 
 use std::{mem, ops::Range, path::PathBuf};
 
@@ -8,8 +8,8 @@ use viz_client::{
     ContentClient,
     protocol::{
         CancelTask, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
-        FileContent, FileRoot, ForkPoint, ForkThread, LineWindow, ListEntries, ListTasks, ReadFile,
-        ResumeThread, TaskId, ThreadId, VizUri, limits,
+        FileContent, FileRoot, LineWindow, ListEntries, ListTasks, ReadFile, ResumeThread, TaskId,
+        ThreadId, VizUri, limits,
     },
 };
 
@@ -472,120 +472,12 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
-    pub fn timeline_fork_before(&mut self, entry: EntryId, load_prompt: bool, tx: &mut Tx) {
-        if !self.model.connected() {
-            return;
-        }
-        let Some(thread) = self.model.selection.selected() else {
-            return;
-        };
-        let trimmed_key = load_prompt
-            .then(|| {
-                self.model
-                    .transcript()
-                    .items
-                    .iter()
-                    .find_map(|item| match item {
-                        TimelineItem::User(user)
-                            if user.entry_id == Some(entry) && user.full.is_some() =>
-                        {
-                            Some(user.key.clone())
-                        }
-                        _ => None,
-                    })
-            })
-            .flatten();
-        if let Some(key) = trimmed_key {
-            self.model
-                .timeline
-                .entry_actions
-                .insert((thread, entry), EntryAction::EditPrompt);
-            self.request_entry_direct(key, entry);
-            self.finish_mutation(Some(tx), true);
-        } else {
-            self.fork_thread_direct(
-                ForkThread {
-                    thread,
-                    point: ForkPoint::Before { entry },
-                    worktree: None,
-                    harness: None,
-                    title: None,
-                    request_id: None,
-                },
-                load_prompt,
-                tx,
-            );
-        }
-    }
-
-    pub fn timeline_fork_through(&mut self, entry: EntryId, tx: &mut Tx) {
-        if let Some(thread) = self
-            .model
-            .selection
-            .selected()
-            .filter(|_| self.model.connected())
-        {
-            self.fork_thread_direct(
-                ForkThread {
-                    thread,
-                    point: ForkPoint::Through { entry },
-                    worktree: None,
-                    harness: None,
-                    title: None,
-                    request_id: None,
-                },
-                false,
-                tx,
-            );
-        }
-    }
-
-    fn fork_thread_direct(&mut self, params: ForkThread, load_prompt: bool, tx: &mut Tx) {
-        let ticket = self.model.ticket();
-        self.model.selection.fork_request = Some(ticket);
-        let sent = self.spawn_rpc(
-            move |live| async move { live.client.request(&params).await },
-            move |desktop, tx, res| {
-                if desktop.model.selection.fork_request != Some(ticket) {
-                    return;
-                }
-                desktop.model.selection.fork_request = None;
-                match res {
-                    Ok(forked) => {
-                        let thread = forked.thread;
-                        desktop.open_thread(thread, Some(tx));
-                        if load_prompt && let Some(prompt) = forked.prompt {
-                            desktop.model.selection.fork_prompt = Some((thread, prompt));
-                        }
-                    }
-                    Err(viz_client::Error::Closed) => {}
-                    Err(err) => desktop.show_toast(
-                        tx,
-                        "Couldn’t fork thread",
-                        Some(err.to_string()),
-                        crate::ui::Tone::Danger,
-                    ),
-                }
-            },
-        );
-        if !sent {
-            self.model.selection.fork_request = None;
-            self.show_toast(
-                tx,
-                "Couldn’t fork thread",
-                Some("Server disconnected".into()),
-                crate::ui::Tone::Danger,
-            );
-        }
-        self.finish_mutation(Some(tx), true);
-    }
-
     pub fn timeline_reply_to(&mut self, source: &str, tx: &mut Tx) {
         let quoted = quote_excerpt(source);
         if quoted.is_empty() {
             return;
         }
-        self.model.composer.draft_dirty = self.model.composer.editing_queued.is_none();
+        self.model.composer.draft_dirty = true;
         let mut draft = self.take_open_draft();
         let prefix = format!("{quoted}\n\n");
         if draft.text.trim().is_empty() {
@@ -1049,28 +941,11 @@ impl Desktop {
                         );
                     }
                 } else {
-                    if let EntryData::Prompt { prompt, .. } = loaded.as_ref() {
-                        match action {
-                            Some(EntryAction::CopyPrompt) => {
-                                self.model.timeline.copied_key = Some(format!("copy-{key}"));
-                                tx.copy(prompt.display_text());
-                            }
-                            Some(EntryAction::EditPrompt) => {
-                                self.fork_thread_direct(
-                                    ForkThread {
-                                        thread,
-                                        point: ForkPoint::Before { entry },
-                                        worktree: None,
-                                        harness: None,
-                                        title: None,
-                                        request_id: None,
-                                    },
-                                    true,
-                                    tx,
-                                );
-                            }
-                            _ => {}
-                        }
+                    if let EntryData::Prompt { prompt, .. } = loaded.as_ref()
+                        && matches!(action, Some(EntryAction::CopyPrompt))
+                    {
+                        self.model.timeline.copied_key = Some(format!("copy-{key}"));
+                        tx.copy(prompt.display_text());
                     }
                     if !oversized
                         && let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread)

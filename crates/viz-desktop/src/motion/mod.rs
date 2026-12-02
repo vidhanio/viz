@@ -32,7 +32,7 @@ pub use self::{
         SNAP, TITLE_ENTER_DELAY, TITLE_PAIR, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
     },
     widgets::{
-        chevron, fold_container, fold_row, icon_morph, reflow, reflow_container, rolling_count,
-        rolling_diff_stat, shared_pill, shared_surface, toggle_anchored,
+        chevron, fold_container, fold_row, icon_morph, rolling_count, rolling_diff_stat,
+        shared_pill, shared_surface, toggle_anchored,
     },
 };

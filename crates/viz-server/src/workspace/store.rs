@@ -1,7 +1,6 @@
 //! Shared persistence helpers and aggregate-specific stores.
 
 mod entry_wire;
-mod fork;
 mod lifecycle;
 mod projects;
 mod requests;
@@ -14,7 +13,6 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) use self::{
     entry_wire::{live_preview, read_entry_chunk},
-    fork::{History, fork_prompt, has_entry, turns},
     lifecycle::{lifecycle, save_lifecycle},
     projects::{StoredProject, directory, path_text, project_at, project_rows, thread_worktree},
     requests::{StoredRequest, insert_request, withdraw_pending},

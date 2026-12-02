@@ -21,8 +21,6 @@ pub enum Chord {
     Stop,
     /// Toggle the model picker.
     ModelPicker,
-    /// Queue the draft instead of sending or steering.
-    Queue,
     /// Jump to the Nth sidebar thread.
     JumpToThread,
     /// Rename the selected thread.
@@ -41,7 +39,6 @@ impl Chord {
             Self::NewThreadWithoutProject => "mod+alt+n",
             Self::Stop => "mod+.",
             Self::ModelPicker => "mod+/",
-            Self::Queue => "mod+enter",
             Self::JumpToThread => "mod+1",
             Self::Rename => "f2",
         }

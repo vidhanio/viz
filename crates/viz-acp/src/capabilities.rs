@@ -12,7 +12,6 @@ use crate::schema::InitializeResponse;
 pub struct Capabilities {
     pub load: bool,
     pub resume: bool,
-    pub fork: bool,
     pub list: bool,
     pub close: bool,
     pub delete: bool,
@@ -39,7 +38,6 @@ impl From<&InitializeResponse> for Capabilities {
         Self {
             load: agent.load_session,
             resume: session.resume.is_some(),
-            fork: session.fork.is_some(),
             list: session.list.is_some(),
             close: session.close.is_some(),
             delete: session.delete.is_some(),

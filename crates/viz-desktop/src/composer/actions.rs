@@ -1,8 +1,7 @@
-//! Composer primary circular CTA buttons (Send, Stop, Steer, Queue, Update,
+//! Composer primary circular CTA buttons (Send, Stop, Steer,
 //! Opening/Waiting spinner) and semantic `Mark::Pill` color palette.
 
 use rune::{Color, El, PillStyle, el, icon, row};
-use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
@@ -48,31 +47,6 @@ pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
             .disabled(true)
             .child(ui::radar(ICON_MD, t.muted, t));
         return actions.child(held);
-    }
-
-    if m.composer.editing_queued.is_some() {
-        let enabled = m.can_send(&s.widgets.draft.text);
-        let (fill, ink) = if enabled {
-            (t.accent, t.on_accent)
-        } else {
-            (t.text.alpha(0.12), t.faint)
-        };
-        let mut update = circle_action(
-            "send",
-            "Update queued message",
-            "Update queued message (Enter)",
-            &ui::CHECK,
-            fill,
-            ink,
-            enabled,
-            t,
-        );
-        if enabled {
-            update = update.on_press_tx(|s: &mut Desktop, tx| {
-                s.composer_send_input(tx);
-            });
-        }
-        return actions.child(update);
     }
 
     if m.busy() {
@@ -133,18 +107,6 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         return actions.child(stop);
     }
 
-    let queue_hint = format!("Queue message ({})", Chord::Queue.label());
-    let queue_btn = rune_kit::IconButton::new(&ui::LIST_PLUS)
-        .help(&queue_hint)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(Size::Compact.kit())
-        .disabled(!m.connected())
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.composer_queue_input(tx);
-        })
-        .build(&t.k)
-        .key("queue");
-
     let stop_btn = row()
         .key("stop")
         .role("button")
@@ -164,11 +126,10 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         })
         .child(el().size(9.0, 9.0).radius(2.0).fill(t.danger).a11y_hidden());
 
-    let steer_tip = format!("Steer active turn · {} to queue", Chord::Queue.label());
     let steer = circle_action(
         "send",
         "Steer active turn",
-        &steer_tip,
+        "Steer active turn (Enter)",
         &ui::CORNER_UP_RIGHT,
         t.steer,
         t.on_steer,
@@ -179,7 +140,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         s.composer_send_input(tx);
     });
 
-    actions.child(stop_btn).child(queue_btn).child(steer)
+    actions.child(stop_btn).child(steer)
 }
 
 #[expect(

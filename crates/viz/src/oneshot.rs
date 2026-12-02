@@ -90,7 +90,6 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::
                 thread,
                 prompt: Prompt::new(text),
                 request_id: None,
-                mode: None,
             })
             .await?
             .run;
@@ -148,18 +147,7 @@ async fn wait(client: &Driver, thread: ThreadId, run: RunId) -> anyhow::Result<(
             .await?;
         if result.timed_out {
             let state = client.request(&ReadThreadState { thread }).await?.state;
-            let queued = state.queue.iter().any(|input| input.run == run);
-            if let Some(request) = state
-                .requests
-                .iter()
-                .find(|request| request.run == run || queued)
-            {
-                if request.run != run {
-                    bail!(
-                        "run {run} is queued behind run {}, which is waiting for an answer. Run `viz --thread {thread}` to respond",
-                        request.run
-                    );
-                }
+            if state.requests.iter().any(|request| request.run == run) {
                 bail!("run {run} is waiting for an answer. Run `viz --thread {thread}` to respond");
             }
             continue;

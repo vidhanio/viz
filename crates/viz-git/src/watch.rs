@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use gix::{bstr::ByteSlice, index::entry::Mode, worktree::stack::state::ignore::Source};
 use ignore::WalkBuilder;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::{sync::Notify, time::Instant};
@@ -107,7 +108,7 @@ impl WatchInbox {
 
 struct WatchInner {
     watcher: RecommendedWatcher,
-    repo: git2::Repository,
+    repo: gix::Repository,
     checkout: Option<PathBuf>,
     refs_dir: PathBuf,
     watched_dirs: HashSet<PathBuf>,
@@ -157,7 +158,7 @@ impl Repository {
     ) -> Result<StatusWatch, Error> {
         let identity = self.identity().clone();
         blocking(cancel, move |_| {
-            let repo = git2::Repository::open(&identity.git_dir)?;
+            let repo = gix::open(identity.checkout.as_deref().unwrap_or(&identity.git_dir))?;
             let inbox = Arc::new(WatchInbox {
                 state: Mutex::new(WatchState::default()),
                 wake: Notify::new(),
@@ -170,7 +171,8 @@ impl Repository {
 
             let mut watched_dirs = HashSet::new();
             if let Some(checkout) = &identity.checkout {
-                for dir in checkout_dirs(checkout, &repo.index()?)? {
+                let index = repo.index_or_empty()?;
+                for dir in checkout_dirs(checkout, &index)? {
                     match watcher.watch(&dir, RecursiveMode::NonRecursive) {
                         Ok(()) => {
                             watched_dirs.insert(dir);
@@ -212,7 +214,7 @@ impl Repository {
     }
 }
 
-fn checkout_dirs(root: &Path, index: &git2::Index) -> Result<HashSet<PathBuf>, Error> {
+fn checkout_dirs(root: &Path, index: &gix::index::State) -> Result<HashSet<PathBuf>, Error> {
     std::fs::metadata(root)?;
     let mut dirs = HashSet::new();
     let mut walk = WalkBuilder::new(root);
@@ -236,8 +238,8 @@ fn checkout_dirs(root: &Path, index: &git2::Index) -> Result<HashSet<PathBuf>, E
         }
     }
     let mut indexed = HashSet::new();
-    for entry in index.iter() {
-        let path = PathBuf::from(crate::path_bytes(&entry.path));
+    for entry in index.entries() {
+        let path = PathBuf::from(crate::path_bytes(entry.path(index)));
         for parent in path.ancestors().skip(1) {
             let dir = root.join(parent);
             if dirs.contains(&dir) || !indexed.insert(dir) {
@@ -352,8 +354,7 @@ impl WatchInner {
         if let Some(checkout) = self.checkout.clone()
             && (rescan_dirs || !pending.checkout_paths.is_empty())
         {
-            let mut index = self.repo.index()?;
-            index.read(false)?;
+            let index = self.repo.index_or_empty()?;
             for path in pending.checkout_paths {
                 let Ok(rel) = path.strip_prefix(&checkout) else {
                     continue;
@@ -383,30 +384,47 @@ impl WatchInner {
         Ok(())
     }
 
-    fn is_path_ignored(&self, abs: &Path, rel: &Path, index: &git2::Index) -> Result<bool, Error> {
+    /// Whether a change at `abs` (`rel` in the checkout) can't affect status:
+    /// it is ignored, and neither tracked nor above anything tracked.
+    fn is_path_ignored(
+        &self,
+        abs: &Path,
+        rel: &Path,
+        index: &gix::index::State,
+    ) -> Result<bool, Error> {
         let missing = !abs.exists();
-        let mut ignored = self.repo.is_path_ignored(rel)?;
-        if !ignored
-            && missing
-            && let Some(rel) = rel.to_str()
-        {
-            ignored = self.repo.is_path_ignored(Path::new(&format!("{rel}/")))?;
+        let mut excludes =
+            self.repo
+                .excludes(index, None, Source::WorktreeThenIdMappingIfNotSkipped)?;
+        let mode = if abs.is_dir() { Mode::DIR } else { Mode::FILE };
+        let mut ignored = excludes.at_path(rel, Some(mode))?.is_excluded();
+        // A deleted directory looks like a missing file.
+        if !ignored && missing {
+            ignored = excludes.at_path(rel, Some(Mode::DIR))?.is_excluded();
         }
         if !ignored || self.watched_dirs.contains(abs) {
             return Ok(false);
         }
-        if (0..=3).any(|stage| index.get_path(rel, stage).is_some()) {
+        let Some(rel) = rel.to_str().map(|rel| rel.replace('\\', "/")) else {
+            return Ok(false);
+        };
+        if index.entry_by_path(rel.as_bytes().as_bstr()).is_some() {
             return Ok(false);
         }
         if abs.is_dir() || missing {
-            let mut prefix = rel.as_os_str().as_encoded_bytes().to_vec();
-            prefix.push(b'/');
-            return Ok(index.find_prefix(prefix).is_err());
+            let prefix = format!("{rel}/");
+            return Ok(index
+                .prefixed_entries(prefix.as_bytes().as_bstr())
+                .is_none_or(<[_]>::is_empty));
         }
         Ok(true)
     }
 
-    fn sync_watched_dirs(&mut self, checkout: &Path, index: &git2::Index) -> Result<(), Error> {
+    fn sync_watched_dirs(
+        &mut self,
+        checkout: &Path,
+        index: &gix::index::State,
+    ) -> Result<(), Error> {
         let desired = checkout_dirs(checkout, index)?;
         let stale: Vec<PathBuf> = self.watched_dirs.difference(&desired).cloned().collect();
         for dir in stale {

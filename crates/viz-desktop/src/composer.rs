@@ -1,5 +1,5 @@
 //! Per-thread composer, inline chips, attachments strip, tucked completion
-//! drawers, dashed queued deck, and Home context strip.
+//! drawers, and Home context strip.
 
 mod actions;
 pub mod attachments;
@@ -12,7 +12,6 @@ mod editor;
 pub mod markdown;
 mod menus;
 mod ops;
-mod queued;
 mod toolbar;
 
 pub use ops::COMPLETION_LIST;
@@ -24,16 +23,13 @@ use crate::{
     ui,
 };
 
-/// Renders the bottom-docked composer stack (dashed queued deck, tucked
-/// request dock, and composer card, with the completion popup in `layer`)
-/// when an active thread is selected.
+/// Renders the bottom-docked composer stack (tucked request dock, and composer
+/// card, with the completion popup in `layer`) when an active thread is
+/// selected.
 pub fn composer(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
     m.selection.selected()?;
     let mut column = col().w_full();
-    if let Some(queued) = queued::stack(s, t) {
-        column = column.child(queued);
-    }
     if let Some(drawer) = crate::requests::dock(s, t) {
         column = column.child(drawer);
     }

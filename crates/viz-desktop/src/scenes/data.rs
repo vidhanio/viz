@@ -88,7 +88,6 @@ pub fn list() -> Vec<ThreadSummary> {
         shelf: Shelf::Active,
         attention: (id == 9).then_some(Attention::Unread),
         waiting_on: 0,
-        forked_from: None,
         last_input_at: None,
     })
     .into()
@@ -118,7 +117,6 @@ pub(super) fn thread_state() -> ThreadState {
             hint: Some("[path]".into()),
             source: viz_client::protocol::CommandSource::Command,
         }],
-        queue: Vec::new(),
         attachments: AttachmentCapabilities { images: true },
         live: None,
         usage: None,

@@ -9,8 +9,6 @@ const HANDOFF_BYTES: usize = 24 * 1024;
 pub(crate) enum Reason<'a> {
     /// Its thread moved to another directory.
     Moved { from: &'a str, to: &'a str },
-    /// It was forked from another thread.
-    Forked,
     /// Its harness could not reopen the session it was in.
     Reopened,
 }
@@ -27,7 +25,6 @@ pub(crate) fn note<'a>(
                 "The working directory moved from {from} to {to}. This conversation continues in a new session"
             )
         }
-        Reason::Forked => "This conversation was forked from another thread into a new session, and continues from there".to_owned(),
         Reason::Reopened => "The agent could not reopen its earlier session, so this conversation continues in a new one".to_owned(),
     };
     let mut turns = Vec::new();

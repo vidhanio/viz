@@ -2,10 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use git2::{ErrorCode, RepositoryOpenFlags};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, blocking};
+use crate::{Cancel, Error, blocking};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -17,6 +16,9 @@ pub struct Identity {
 }
 
 /// A discovered repository. Callers coordinate concurrent checkout mutations.
+///
+/// Each operation opens the repository afresh, so configuration, references,
+/// and the index are read as they are now.
 #[derive(Debug, Clone)]
 pub struct Repository {
     identity: Identity,
@@ -31,27 +33,25 @@ impl Repository {
     pub async fn discover(path: &Path, cancel: &CancellationToken) -> Result<Self, Error> {
         let path = path.to_owned();
         blocking(cancel, move |_| {
-            let repo = git2::Repository::open_ext(
-                path,
-                RepositoryOpenFlags::empty(),
-                std::iter::empty::<&Path>(),
-            )
-            .map_err(|error| match error.code() {
-                ErrorCode::NotFound => Error::NotRepository,
-                _ => Error::Git(error),
+            let repo = gix::discover(path).map_err(|error| {
+                if error.is_not_found() {
+                    Error::NotRepository
+                } else {
+                    Error::Git(error)
+                }
             })?;
             Self::from_git(&repo)
         })
         .await
     }
 
-    fn from_git(repo: &git2::Repository) -> Result<Self, Error> {
+    fn from_git(repo: &gix::Repository) -> Result<Self, Error> {
         let checkout = repo.workdir().map(Path::canonicalize).transpose()?;
-        let git_dir = repo.path().canonicalize()?;
-        let common_dir = repo.commondir().canonicalize()?;
-        let linked = repo.is_worktree();
+        let git_dir = repo.git_dir().canonicalize()?;
+        let common_dir = repo.common_dir().canonicalize()?;
+        let linked = repo.kind() == gix::repository::Kind::LinkedWorkTree;
         let main_checkout = if linked {
-            git2::Repository::open(&common_dir)?
+            repo.main_repo()?
                 .workdir()
                 .map(Path::canonicalize)
                 .transpose()?
@@ -74,28 +74,27 @@ impl Repository {
         &self.identity
     }
 
+    /// Runs `job` on the blocking pool against the repository as it is now.
     pub(super) async fn read<T: Send + 'static>(
         &self,
         cancel: &CancellationToken,
-        job: impl FnOnce(&git2::Repository, &CancellationToken) -> Result<T, Error> + Send + 'static,
+        job: impl FnOnce(&gix::Repository, &Cancel) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let path = self.identity.git_dir.clone();
-        blocking(cancel, move |cancel| {
-            job(&git2::Repository::open(path)?, cancel)
-        })
-        .await
+        let path = self.open_path().to_owned();
+        blocking(cancel, move |cancel| job(&gix::open(path)?, cancel)).await
+    }
+
+    /// The checkout when there is one, so a linked worktree opens with its
+    /// own index and `HEAD`; else the bare repository.
+    fn open_path(&self) -> &Path {
+        self.identity
+            .checkout
+            .as_deref()
+            .unwrap_or(&self.identity.git_dir)
     }
 }
 
-pub fn head_unborn(repo: &git2::Repository) -> Result<bool, Error> {
-    match repo.head() {
-        Ok(_) => Ok(false),
-        Err(error) if error.code() == ErrorCode::UnbornBranch => Ok(true),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Fast synchronous `HEAD` branch inspection without opening libgit2 or
+/// Fast synchronous `HEAD` branch inspection without opening the repository or
 /// canonicalizing paths.
 ///
 /// Walks upward from `path` to locate `.git` (directory or worktree pointer

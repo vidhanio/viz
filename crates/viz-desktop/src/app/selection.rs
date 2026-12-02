@@ -156,8 +156,6 @@ impl Desktop {
         ) {
             return;
         }
-        self.model.selection.fork_request = None;
-        self.model.selection.fork_prompt = None;
         let generation = self.model.ticket();
         if self.model.connected() {
             self.model
@@ -227,8 +225,6 @@ impl Desktop {
     }
 
     pub(crate) fn cancel_watch(&mut self) {
-        self.model.selection.fork_request = None;
-        self.model.selection.fork_prompt = None;
         self.model.selection.watch = WatchPhase::Closed;
         if let Some(session) = self.session() {
             session.unwatch_thread();
@@ -236,11 +232,8 @@ impl Desktop {
     }
 
     pub(crate) fn clear_selection(&mut self) {
-        self.model.selection.fork_request = None;
-        self.model.selection.fork_prompt = None;
         self.model.selection.watch = WatchPhase::Closed;
-        let had_text =
-            !self.widgets.draft.text.is_empty() || self.model.composer.editing_queued.is_some();
+        let had_text = !self.widgets.draft.text.is_empty();
         self.leave_draft();
         reset_active_view(&mut self.model);
         if had_text {
@@ -321,14 +314,6 @@ impl Desktop {
     /// Puts the open draft away: flushes it, then parks the selected thread's
     /// composer text or the unlaunched thread in the cache.
     pub(crate) fn leave_draft(&mut self) {
-        if let Some(mut edit) = self.model.composer.editing_queued.take() {
-            let queued = self.take_open_draft();
-            self.model.cache_mut().insert_queued_draft(edit.run, queued);
-            let text = mem::take(&mut edit.ordinary.text);
-            let pills = mem::take(&mut edit.ordinary.pills);
-            self.model.composer.draft = edit.ordinary;
-            self.replace_draft_with_pills(&text, &pills);
-        }
         if self.model.launch_sending()
             && !self.draft_is_empty()
             && let Some(draft) = self.model.selection.new_thread_mut()
@@ -461,19 +446,6 @@ impl Desktop {
     }
 
     pub(crate) fn restore_active_draft_direct(&mut self, recovered: DraftData) {
-        if self.model.composer.editing_queued.is_some() {
-            if let Some(thread) = self.model.selection.selected() {
-                let saved = self.model.cache_mut().drafts.entry(thread).or_default();
-                prepend_draft(saved, recovered);
-                let prompt = wire_prompt(saved);
-                self.save_draft_prompt(
-                    thread_draft(thread),
-                    DraftTarget::Thread { thread },
-                    prompt,
-                );
-            }
-            return;
-        }
         let mut current = self.take_open_draft();
         prepend_draft(&mut current, recovered);
         let text = mem::take(&mut current.text);
@@ -926,8 +898,6 @@ pub fn reset_active_view(model: &mut crate::model::Model) {
     model.composer.lightbox = None;
     model.composer.history_cursor = None;
     model.composer.history_stash = None;
-    model.composer.editing_queued = None;
-    model.composer.queued_expanded = false;
 }
 
 pub fn prepend_draft(current: &mut DraftData, mut recovered: DraftData) {

@@ -26,7 +26,6 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
-use viz_client::protocol::ForkSource;
 
 use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
@@ -67,7 +66,6 @@ const FAR_FROM_BOTTOM_PX: f32 = 120.0;
 /// Typed identity for every row in the timeline's flat virtual growth stack.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RowKey {
-    ForkedFrom,
     UserRow(String),
     ContinuedRow(String),
     Item(String),
@@ -95,7 +93,6 @@ impl RowKey {
 
     fn to_element_key(&self) -> String {
         match self {
-            Self::ForkedFrom => "forked-from".to_owned(),
             Self::UserRow(key) => format!("{key}-row"),
             Self::ContinuedRow(key) => format!("turn-{key}-continued"),
             Self::Item(key)
@@ -133,7 +130,6 @@ pub struct TimelineRows {
     live_rev: u64,
     fold_rev: u64,
     busy: bool,
-    forked_from: Option<ForkSource>,
     has_status: bool,
     version: u64,
     index: RowIndex,
@@ -172,7 +168,7 @@ struct RowIndex {
     /// Settled committed turns strictly before the final (potentially live)
     /// turn.
     prefix_turns: Vec<PrefixTurn>,
-    /// Flat rows for `forked_from` + `prefix_turns`.
+    /// Flat rows for `prefix_turns`.
     prefix_rows: Vec<RowSpec>,
     /// Final turn (may contain live `acp_partial` entries or receive new
     /// committed appends).
@@ -196,7 +192,6 @@ enum TurnSlot {
 
 #[derive(Clone, Copy)]
 enum RowKind {
-    ForkedFrom(ForkSource),
     Item(usize, StackPos),
     Prose {
         item: usize,
@@ -254,32 +249,15 @@ impl RowIndex {
         self.tail_rows.clear();
     }
 
-    fn rebuild_all(&mut self, s: &Desktop, forked_from: Option<ForkSource>, has_status: bool) {
+    fn rebuild_all(&mut self, s: &Desktop, has_status: bool) {
         self.clear();
-        if let Some(source) = forked_from {
-            self.prefix_rows.push(RowSpec {
-                key: RowKey::ForkedFrom,
-                kind: RowKind::ForkedFrom(source),
-            });
-        }
         self.reindex_from_tail(s, has_status);
     }
 
     /// Rebuilds rows from existing pre-projected turns after a fold toggle
     /// without re-scanning transcript items, changed files, or tool diffs.
-    fn rebuild_rows_for_folds(
-        &mut self,
-        s: &Desktop,
-        forked_from: Option<ForkSource>,
-        has_status: bool,
-    ) {
+    fn rebuild_rows_for_folds(&mut self, s: &Desktop, has_status: bool) {
         self.prefix_rows.clear();
-        if let Some(source) = forked_from {
-            self.prefix_rows.push(RowSpec {
-                key: RowKey::ForkedFrom,
-                kind: RowKind::ForkedFrom(source),
-            });
-        }
         let transcript = s.model.transcript();
         for (turn_idx, entry) in self.prefix_turns.iter_mut().enumerate() {
             entry.row_start = self.prefix_rows.len();
@@ -357,7 +335,6 @@ impl RowIndex {
         };
         let kind = spec.kind;
         match kind {
-            RowKind::ForkedFrom(source) => lane(dividers::forked_from_divider(s, source, t)),
             RowKind::Item(item_index, pos) => {
                 let Some(item) = item_by_index(transcript, item_index) else {
                     return rune::el();
@@ -714,16 +691,6 @@ pub fn sync_rows(s: &mut Desktop) {
     let m = &s.model;
     let thread = m.transcript();
     let has_status = status_line::has_timeline_status(m);
-    let forked_from = thread
-        .before
-        .is_none()
-        .then(|| {
-            m.selection
-                .selected()
-                .and_then(|id| m.summary(id))
-                .and_then(|sum| sum.forked_from)
-        })
-        .flatten();
     let scope = TimelineScope {
         epoch: m.connection.epoch,
         page: m.timeline_page_key(),
@@ -737,9 +704,7 @@ pub fn sync_rows(s: &mut Desktop) {
 
     let rows = &s.widgets.timeline_rows;
     let same_scope = rows.scope.as_ref() == Some(&scope);
-    let same_committed_full = same_scope
-        && rows.committed_full_rev == committed_full_rev
-        && rows.forked_from == forked_from;
+    let same_committed_full = same_scope && rows.committed_full_rev == committed_full_rev;
     let same_committed = same_committed_full && rows.committed_append_rev == committed_append_rev;
     let same_live = rows.live_rev == live_rev && rows.busy == busy && rows.has_status == has_status;
     let same_folds = rows.fold_rev == fold_rev;
@@ -753,15 +718,15 @@ pub fn sync_rows(s: &mut Desktop) {
 
     if !same_scope {
         tool_diffs.clear();
-        index.rebuild_all(s, forked_from, has_status);
+        index.rebuild_all(s, has_status);
         tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
     } else if !same_committed_full || s.model.transcript().acp_start < index.prefix_item_end() {
-        index.rebuild_all(s, forked_from, has_status);
+        index.rebuild_all(s, has_status);
         tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
     } else if same_committed && same_live && !same_folds {
-        index.rebuild_rows_for_folds(s, forked_from, has_status);
+        index.rebuild_rows_for_folds(s, has_status);
     } else if !same_folds {
-        index.rebuild_rows_for_folds(s, forked_from, has_status);
+        index.rebuild_rows_for_folds(s, has_status);
         let start = index.reindex_from_tail(s, has_status);
         sync_tool_diffs_range(s.model.transcript(), start, &mut tool_diffs);
     } else {
@@ -776,7 +741,6 @@ pub fn sync_rows(s: &mut Desktop) {
     state.live_rev = live_rev;
     state.fold_rev = fold_rev;
     state.busy = busy;
-    state.forked_from = forked_from;
     state.has_status = has_status;
     state.version = state.version.wrapping_add(1);
     state.index = index;

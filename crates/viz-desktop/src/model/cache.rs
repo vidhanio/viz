@@ -59,8 +59,6 @@ pub(super) const MAX_FOLDS_PER_THREAD: usize = 256;
 pub(super) const MAX_HISTORY_THREADS: usize = 64;
 /// Maximum sent prompts retained per thread.
 pub(super) const MAX_HISTORY_PER_THREAD: usize = 50;
-/// Maximum queued-input recovery drafts retained per environment.
-pub(super) const MAX_QUEUED_DRAFTS: usize = 32;
 
 /// Consolidated server-synchronized and client-local state for one environment.
 #[derive(Debug, Clone, Default)]
@@ -82,7 +80,6 @@ pub struct EnvState {
     pub tasks: Vec<Task>,
     /// Waiting composer drafts keyed by thread id.
     pub drafts: BTreeMap<ThreadId, DraftData>,
-    pub queued_drafts: HashMap<viz_client::protocol::RunId, DraftData>,
     pub draft_writes: HashMap<viz_client::protocol::DraftId, super::drafts::DraftWrite>,
     /// Waiting drafts of threads not yet launched.
     pub launch_drafts: Vec<super::LaunchDraft>,
@@ -239,20 +236,6 @@ impl EnvState {
             }
         }
         self.checkouts.insert(project, slot);
-    }
-
-    /// Inserts a queued-edit recovery draft while keeping
-    /// [`Self::queued_drafts`] bounded to [`MAX_QUEUED_DRAFTS`].
-    pub fn insert_queued_draft(&mut self, run: viz_client::protocol::RunId, draft: DraftData) {
-        if self.queued_drafts.contains_key(&run) {
-            return;
-        }
-        if self.queued_drafts.len() >= MAX_QUEUED_DRAFTS
-            && let Some(&evict) = self.queued_drafts.keys().next()
-        {
-            self.queued_drafts.remove(&evict);
-        }
-        self.queued_drafts.insert(run, draft);
     }
 
     /// Appends `prompt` to `thread`'s recall history while enforcing per-thread

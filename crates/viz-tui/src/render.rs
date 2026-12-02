@@ -1,7 +1,7 @@
 //! Thread entries as styled lines.
 
 use ratatui::{
-    style::Style,
+    style::{Color, Style},
     text::{Line, Span},
 };
 use similar::{ChangeTag, TextDiff};
@@ -65,9 +65,11 @@ fn body(entry: &Entry, options: Options, cwd: Option<&str>) -> Vec<Line<'static>
     }
 }
 
-/// A user prompt, marked so it stands out in scrollback.
+/// A user prompt, marked so it stands out in scrollback: a tinted panel where
+/// the terminal allows.
 pub fn prompt_lines(text: &str) -> Vec<Line<'static>> {
-    text.trim_end()
+    let lines = text
+        .trim_end()
         .split('\n')
         .enumerate()
         .map(|(index, line)| {
@@ -76,6 +78,24 @@ pub fn prompt_lines(text: &str) -> Vec<Line<'static>> {
                 Span::styled(line.to_owned(), theme::user()),
             ])
         })
+        .collect();
+    match theme::tinted() {
+        Some(blocks) => panel(lines, blocks.user),
+        None => lines,
+    }
+}
+
+/// `lines` on a `background` panel, a cell in from its left edge and a row in
+/// from its top and bottom.
+fn panel(lines: Vec<Line<'static>>, background: Color) -> Vec<Line<'static>> {
+    let style = Style::new().bg(background);
+    let pad = || Line::default().style(style);
+    std::iter::once(pad())
+        .chain(lines.into_iter().map(|mut line| {
+            line.spans.insert(0, Span::raw(" "));
+            line.style(style)
+        }))
+        .chain(std::iter::once(pad()))
         .collect()
 }
 
@@ -141,15 +161,34 @@ fn thought(text: &str, expanded: bool) -> Vec<Line<'static>> {
     ])]
 }
 
+/// A tool call: on a panel tinted by its status where the terminal allows,
+/// else marked with a colored bullet.
 fn tool(tool: &ToolCall, expanded: bool, cwd: Option<&str>) -> Vec<Line<'static>> {
-    let (bullet, style) = match tool.status {
-        ToolCallStatus::Pending | ToolCallStatus::InProgress => ("○ ", theme::warning()),
-        ToolCallStatus::Completed => ("● ", theme::success()),
-        ToolCallStatus::Failed => ("● ", theme::error()),
+    let Some(blocks) = theme::tinted() else {
+        let (bullet, style) = match tool.status {
+            ToolCallStatus::Pending | ToolCallStatus::InProgress => ("○ ", theme::warning()),
+            ToolCallStatus::Completed => ("● ", theme::success()),
+            ToolCallStatus::Failed => ("● ", theme::error()),
+        };
+        let mut header = vec![Span::styled(bullet, style)];
+        header.extend(tool_header(tool, cwd));
+        let mut lines = vec![Line::from(header)];
+        lines.extend(tool_body(tool, expanded));
+        return lines;
     };
-    let mut header = vec![Span::styled(bullet, style)];
-    header.extend(tool_header(tool, cwd));
-    let mut lines = vec![Line::from(header)];
+    let background = match tool.status {
+        ToolCallStatus::Pending | ToolCallStatus::InProgress => blocks.pending,
+        ToolCallStatus::Completed => blocks.success,
+        ToolCallStatus::Failed => blocks.error,
+    };
+    let mut lines = vec![Line::from(tool_header(tool, cwd))];
+    lines.extend(tool_body(tool, expanded));
+    panel(lines, background)
+}
+
+/// A tool's diffs or output, and a failing exit code.
+fn tool_body(tool: &ToolCall, expanded: bool) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     let limit = if expanded {
         EXPANDED_LINES
     } else {
@@ -277,6 +316,30 @@ fn diff_lines(diff: &ToolDiff, limit: usize, expanded: bool) -> Vec<Line<'static
         lines.push(Line::styled(note, theme::dim()));
     }
     lines
+}
+
+/// A unified patch from `git diff`, colored by line kind.
+pub fn patch(text: &str) -> Vec<Line<'static>> {
+    text.lines()
+        .map(|line| {
+            let style = if line.starts_with("diff --git") {
+                theme::bold()
+            } else if line.starts_with("@@") {
+                theme::accent()
+            } else if line.starts_with("+++") || line.starts_with("---") {
+                theme::dim()
+            } else if line.starts_with('+') {
+                theme::added()
+            } else if line.starts_with('-') {
+                theme::removed()
+            } else if line.starts_with(' ') {
+                Style::new()
+            } else {
+                theme::dim()
+            };
+            Line::styled(format!("  {}", line.replace('\t', "    ")), style)
+        })
+        .collect()
 }
 
 fn plan_lines(content: &PlanContent) -> Vec<Line<'static>> {

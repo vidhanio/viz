@@ -20,7 +20,6 @@ pub enum Builtin {
     Parent,
     Cancel,
     Continue,
-    Fork,
     Copy,
     Stop,
     Settle,
@@ -87,7 +86,7 @@ pub const BUILTINS: &[Spec] = &[
         "harness",
         &["agent"],
         None,
-        "Choose the harness; a running thread continues as a fork",
+        "Choose the harness for new threads",
     ),
     spec(
         Builtin::Settings,
@@ -122,7 +121,7 @@ pub const BUILTINS: &[Spec] = &[
         "diff",
         &["changes"],
         None,
-        "List the working tree's changes",
+        "Show the working tree's changes and patches",
     ),
     spec(
         Builtin::Agents,
@@ -151,13 +150,6 @@ pub const BUILTINS: &[Spec] = &[
         &["retry"],
         None,
         "Ask the agent to pick up where its last turn stopped",
-    ),
-    spec(
-        Builtin::Fork,
-        "fork",
-        &[],
-        None,
-        "Continue a copy of this thread",
     ),
     spec(
         Builtin::Copy,
@@ -275,9 +267,8 @@ pub fn skills<'a>(query: &str, commands: &'a [SlashCommand]) -> Vec<&'a SlashCom
 
 /// Keyboard shortcuts, for `/hotkeys`.
 pub const HOTKEYS: &[(&str, &str)] = &[
-    ("enter", "Send; while a turn runs, queue it to send next"),
-    ("alt+enter", "While a turn runs, interrupt it and send now"),
-    ("shift+enter, ctrl+j", "New line"),
+    ("enter", "Send; while a turn runs, interrupt it to send now"),
+    ("shift+enter, alt+enter, ctrl+j", "New line"),
     ("esc", "Interrupt the running turn"),
     ("ctrl+c", "Clear the prompt; press twice to quit"),
     ("ctrl+d", "Quit when the prompt is empty"),
@@ -288,7 +279,6 @@ pub const HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+r", "Switch thread"),
     ("ctrl+t", "Show or hide thinking"),
     ("ctrl+o", "Expand or collapse tool output"),
-    ("alt+up", "Edit the last queued message"),
     ("up, down", "Move, or browse prompt history at the edges"),
     ("tab", "Complete a /command, @file, or $skill"),
     ("ctrl+w, alt+backspace", "Delete the previous word"),

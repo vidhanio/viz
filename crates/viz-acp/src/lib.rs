@@ -13,16 +13,15 @@
 //!
 //! | Operation | Native path | Fallback |
 //! | --- | --- | --- |
-//! | Fork | `session/fork` when advertised | Create a new session and insert the caller's rendered transcript as context in the next prompt. |
-//! | Restore | `session/resume`, then `session/load` with content replay filtered from the bound session | Create a new session with the same context handoff as fork. |
+//! | Restore | `session/resume`, then `session/load` with content replay filtered from the bound session | Create a new session and insert the caller's rendered transcript as context in the next prompt. |
 //! | Title | `session/set_title` when advertised | Return a local title for the caller to persist. |
 //! | Options | `session/options` when advertised | A prompt-free session reports options. Select the requested model there to discover dependent choices. Delete the disposable session when supported. |
 //!
 //! A missing method can trigger the same fallback as an absent capability.
 //! Other errors propagate because the operation may already have taken effect.
-//! The caller controls the replay text, including the fork point and context
-//! budget. A handoff is included as historical context alongside the first new
-//! user prompt. Interrupted prompts have no idempotency key and aren't retried.
+//! The caller controls the replay text and its context budget. A handoff is
+//! included as historical context alongside the first new user prompt.
+//! Interrupted prompts have no idempotency key and aren't retried.
 //!
 //! Standard skill blocks and skill command metadata belong to the
 //! [ACP v2 draft](https://github.com/agentclientprotocol/agent-client-protocol/commit/281608f).

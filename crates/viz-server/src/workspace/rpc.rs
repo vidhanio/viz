@@ -4,19 +4,19 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, ConfigureThread, CreateProject, DeleteDraft,
-    DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, ForkThread, HarnessList,
+    DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, GitDiff, HarnessList,
     HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
-    ProjectList, ProjectResult, PromoteThread, ReadFile, ReadProject, ReadThreadState,
-    RemoveProject, RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft,
-    SearchFiles, SearchHits, SearchThreads, SendInput, SteerQueuedInput, StopThread, ThreadList,
-    ThreadStateResult, TriageThread, UpdateProject, UpdateQueuedInput, UpdateThread, WaitThread,
+    ProjectList, ProjectResult, PromoteThread, ReadFile, ReadGitDiff, ReadProject, ReadThreadState,
+    RemoveProject, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft, SearchFiles, SearchHits,
+    SearchThreads, SendInput, StopThread, ThreadList, ThreadStateResult, TriageThread,
+    UpdateProject, UpdateThread, WaitThread,
 };
 
 use super::{
     Workspace,
     files::{FileError, LineWindowSpec, RegularFile, sniff_mime},
-    runs, store,
+    store,
 };
 use crate::{error::Error, rpc::handlers};
 
@@ -118,6 +118,17 @@ handlers! {
             branches.truncate(limit);
             Ok(BranchList { branches, next, default: all.default })
         }
+        ReadGitDiff, |workspace, ReadGitDiff { thread }| {
+            let repo = workspace.git_repository(thread).await?;
+            let patches = repo
+                .patches(viz_protocol::limits::GIT_DIFF_BYTES, &workspace.closing)
+                .await?;
+            Ok(GitDiff {
+                staged: patches.staged,
+                unstaged: patches.unstaged,
+                truncated: patches.truncated,
+            })
+        }
         ListWorktrees, |workspace, ListWorktrees { project }| {
             workspace.list_worktrees(&project).await
         }
@@ -130,9 +141,6 @@ handlers! {
         }
         LaunchThread, |workspace, ctx, input| {
             workspace.launch(ctx.principal.key(), input).await
-        }
-        ForkThread, |workspace, input| {
-            workspace.fork(input).await
         }
         ResumeThread, |workspace, ResumeThread { thread }| {
             workspace.resume_thread(thread).await
@@ -168,23 +176,6 @@ handlers! {
             workspace.delete(input.thread, input.remove_worktree).await?;
             Ok(Empty {})
         }
-        RemoveQueuedInput, |workspace, RemoveQueuedInput { thread, run }| {
-            workspace
-                .write_and_publish(move |tx| Box::pin(async move {
-                    store::StoredThread::require(tx, thread).await?;
-                    runs::remove(tx, thread, run).await
-                }), move |ws, ()| ws.settled(thread))
-                .await?;
-            Ok(Empty {})
-        }
-        UpdateQueuedInput, |workspace, ctx, input| {
-            workspace.update_queue(ctx.principal.key(), input).await?;
-            Ok(Empty {})
-        }
-        SteerQueuedInput, |workspace, input| {
-            workspace.steer_queue(input).await?;
-            Ok(Empty {})
-        }
         AnswerRequest, |workspace, input| {
             workspace.answer(input, viz_protocol::AnsweredBy::User).await
         }
@@ -205,70 +196,6 @@ handlers! {
 }
 
 impl Workspace {
-    async fn update_queue(
-        self: &Arc<Self>,
-        principal_key: String,
-        input: UpdateQueuedInput,
-    ) -> Result<(), Error> {
-        let UpdateQueuedInput {
-            thread,
-            run,
-            before,
-            prompt,
-        } = input;
-        let leases = Arc::clone(&self.leases);
-        self.write_and_publish(
-            move |tx| {
-                Box::pin(async move {
-                    store::StoredThread::require(tx, thread).await?;
-                    if let Some(prompt) = &prompt {
-                        super::attachments::claim_prompt(
-                            tx,
-                            &leases,
-                            &principal_key,
-                            thread,
-                            prompt,
-                        )
-                        .await?;
-                    }
-                    runs::update_queue(tx, thread, run, prompt.as_ref(), before).await
-                })
-            },
-            move |ws, ()| ws.changed(Some(thread)),
-        )
-        .await
-    }
-
-    async fn steer_queue(self: &Arc<Self>, input: SteerQueuedInput) -> Result<(), Error> {
-        let thread = input.thread;
-        let run = input.run;
-        let ws = Arc::clone(self);
-        self.db
-            .orm_write(async move |mut db| {
-                let active = super::sql::orm_transaction(&mut db, async |tx| {
-                    let active = runs::active_run_from(tx, thread).await?;
-                    runs::promote(tx, thread, run, active).await?;
-                    if let Some(active) = active {
-                        store::withdraw_pending(
-                            tx,
-                            Some(active),
-                            viz_protocol::Withdrawal::Steered,
-                        )
-                        .await?;
-                    }
-                    Ok(active)
-                })
-                .await?;
-                if let Some(active) = active {
-                    ws.steer_active(thread, active);
-                }
-                ws.changed(Some(thread));
-                ws.kick(thread, false);
-                Ok(())
-            })
-            .await
-    }
-
     async fn read_file_preview(&self, args: ReadFile) -> Result<FileContent, Error> {
         let resolved = self.resolve_file_path(args.root, &args.path).await?;
         let spec = args.window.map_or(

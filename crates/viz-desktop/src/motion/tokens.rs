@@ -30,8 +30,6 @@ pub const TITLE_PAIR: SpringPair = SpringPair::new(SNAP, INSTANT);
 /// Asymmetric enter/exit pair for transcript switches, Tasks Dock, banners, and
 /// toasts.
 pub const SETTLE_PAIR: SpringPair = SpringPair::new(SETTLE, Spring::new(0.18, 0.0));
-/// Asymmetric enter/exit pair for entering/exiting list rows.
-pub const REFLOW_PAIR: SpringPair = SpringPair::new(REFLOW, SNAP);
 
 /// Short upward emergence distance for tucked `@`/`$`/`/` completion menus
 /// (points).

@@ -19,9 +19,11 @@ pub fn lines(lines: &[Line<'_>], width: u16) -> Vec<Line<'static>> {
 }
 
 /// Wraps one line at word boundaries, breaking inside a word only when it
-/// is longer than a row.
+/// is longer than a row. A line whose style has a background fills every row
+/// it wraps to, so blocks of such lines read as a solid panel.
 pub fn line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
+    let fill = line.style.bg.is_some();
     let graphemes: Vec<(&str, Style)> = line
         .spans
         .iter()
@@ -58,8 +60,27 @@ pub fn line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
     rows.push(row);
     rows.into_iter()
         .enumerate()
-        .map(|(index, row)| to_line(row, if index > 0 { hang } else { 0 }))
+        .map(|(index, row)| {
+            let mut out = to_line(row, if index > 0 { hang } else { 0 });
+            if fill {
+                fill_row(&mut out, line.style, width);
+            }
+            out
+        })
         .collect()
+}
+
+/// Gives every cell of `row` the background of `style`, out to `width`.
+fn fill_row(row: &mut Line<'static>, style: Style, width: usize) {
+    for span in &mut row.spans {
+        span.style = style.patch(span.style);
+    }
+    let used = row.width();
+    if used < width {
+        row.spans
+            .push(Span::styled(" ".repeat(width - used), style));
+    }
+    row.style = style;
 }
 
 /// The width continuation rows are indented by: leading spaces and a marker.
@@ -130,6 +151,21 @@ mod tests {
     fn hangs_under_markers() {
         let wrapped = line(&Line::from("  • one two three"), 10);
         assert_eq!(text(&wrapped), ["  • one", "    two", "    three"]);
+    }
+
+    #[test]
+    fn fills_rows_of_lines_with_a_background() {
+        let style = Style::new().bg(ratatui::style::Color::Rgb(1, 2, 3));
+        let wrapped = line(&Line::styled("one two", style), 5);
+        assert!(wrapped.iter().all(|row| row.width() == 5));
+        assert!(
+            wrapped
+                .iter()
+                .flat_map(|row| &row.spans)
+                .all(|span| span.style.bg == style.bg)
+        );
+        let empty = line(&Line::default().style(style), 3);
+        assert_eq!(empty[0].width(), 3);
     }
 
     #[test]

@@ -65,8 +65,6 @@ lucide! {
     GIT_BRANCH = GitBranch;
     /// New Git worktree.
     GIT_BRANCH_PLUS = GitBranchPlus;
-    /// Fork / delegated branch.
-    GIT_FORK = GitFork;
     /// Add item or thread.
     PLUS = Plus;
     /// Local environment indicator.
@@ -137,8 +135,6 @@ lucide! {
     MAIL_OPEN = MailOpen;
     /// Settings dialog.
     SETTINGS = Settings;
-    /// Queue follow-up message.
-    LIST_PLUS = ListPlus;
     /// Retry / rerun clockwise.
     ROTATE_CW = RotateCw;
     /// Undo / revert counter-clockwise.

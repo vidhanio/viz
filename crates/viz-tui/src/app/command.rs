@@ -4,9 +4,7 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
-use viz_client::protocol::{
-    ForkPoint, ForkThread, GitFileKind, Patch, TriageAction, TriageThread, UpdateThread,
-};
+use viz_client::protocol::{GitDiff, GitFileKind, Patch, TriageAction, TriageThread, UpdateThread};
 
 use super::{App, Effect, Job};
 use crate::{
@@ -41,17 +39,6 @@ impl App {
                 Some(_) if self.working() => self.flash("A turn is already running"),
                 Some(thread) => self.effects.push(Effect::Job(Job::Resume(thread))),
                 None => self.flash("Nothing to continue yet"),
-            },
-            Builtin::Fork => match self.thread {
-                Some(thread) => self.effects.push(Effect::Job(Job::Fork(ForkThread {
-                    thread,
-                    point: ForkPoint::Head,
-                    worktree: None,
-                    harness: None,
-                    title: None,
-                    request_id: None,
-                }))),
-                None => self.flash("Nothing to fork yet"),
             },
             Builtin::Copy => match self.last_answer.clone() {
                 Some(answer) => {
@@ -88,6 +75,7 @@ impl App {
     /// Leaves the current thread for a new one, launched with the next prompt.
     /// The settings chosen for new threads stay.
     pub(super) fn start_new(&mut self, label: &str) {
+        self.leave_draft();
         if self.thread.take().is_some() {
             self.effects.push(Effect::Unwatch);
         }
@@ -167,6 +155,32 @@ impl App {
         if changes.incomplete {
             lines.push(Line::styled(
                 "  … more changes than viz summarizes",
+                theme::dim(),
+            ));
+        }
+        self.say_lines(lines);
+        if let Some(thread) = self.thread {
+            self.effects.push(Effect::Job(Job::Diff(thread)));
+        }
+    }
+
+    /// Shows the staged and unstaged patches under the `/diff` summary.
+    pub(super) fn show_patches(&mut self, diff: &GitDiff) {
+        let groups = [("Staged", &diff.staged), ("Unstaged", &diff.unstaged)];
+        let mut lines = Vec::new();
+        for (heading, patch) in groups {
+            if patch.is_empty() {
+                continue;
+            }
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::styled(format!("  {heading}"), theme::bold()));
+            lines.extend(render::patch(patch));
+        }
+        if diff.truncated {
+            lines.push(Line::styled(
+                "  … the rest is too large to show",
                 theme::dim(),
             ));
         }

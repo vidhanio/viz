@@ -1,16 +1,18 @@
-//! A thread's runs: the queue, the single running slot, and how runs end.
+//! A thread's runs: pending dispatch, the single running slot, and how runs
+//! end.
 //!
 //! Decisions are applied while the shell holds the workspace's write lease. A
-//! request ID replays the run it first created. A new input goes to the end of
-//! the queue, or to its front when it steers the running one. The worker
-//! claims the queue's head and persists its prompt in the same commit, before
-//! the harness sees it; agent output outside a turn claims the same slot as a
-//! continuation instead. Removing or stopping queued inputs cancels them
-//! without transcript entries, and stopping the running one signals the
-//! worker after the commit. A run ends once, with an end entry. A run found
-//! running at startup was interrupted, and is never replayed.
+//! request ID replays the run it first created. Users never queue: an input
+//! sent while a run is active steers it, going ahead of any pending task wakes
+//! and stopping the active run. Internal inputs (task wakes, resumes) wait in
+//! order until the slot frees. The worker claims the head and persists its
+//! prompt in the same commit, before the harness sees it; agent output outside
+//! a turn claims the same slot as a continuation instead. Stopping pending runs
+//! cancels them without transcript entries, and stopping the running one
+//! signals the worker after the commit. A run ends once, with an end entry. A
+//! run found running at startup was interrupted, and is never replayed.
 
-use viz_protocol::{RunEnd, RunId, RunStatus, SendMode};
+use viz_protocol::{RunEnd, RunId, RunStatus};
 
 /// Prompt dispatch placement within the queued runs.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -47,81 +49,20 @@ pub(crate) enum Submission {
     Enqueue { place: Place, steer: Option<RunId> },
 }
 
-/// Decide placement and the worker effect for a send.
+/// Decide placement and the worker effect for a send: an active run is
+/// always steered.
 #[must_use]
-pub(crate) fn submit(state: SubmissionState, mode: Option<SendMode>) -> Submission {
+pub(crate) const fn submit(state: SubmissionState) -> Submission {
     if let Some(run) = state.previous {
         return Submission::Replay(run);
     }
-    let steer = state.active.filter(|_| mode == Some(SendMode::Steer));
+    let steer = state.active;
     let place = if steer.is_some() {
         Place::Front
     } else {
         Place::End
     };
     Submission::Enqueue { place, steer }
-}
-
-/// A queue move independent of the edit to the prompt text.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Move {
-    #[default]
-    Keep,
-    End,
-    Before(RunId),
-}
-
-/// Rejected queue commands carry the reason the caller can act on.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum QueueRejection {
-    #[error("run is not queued")]
-    NotQueued,
-    #[error("target run is not queued")]
-    TargetNotQueued,
-}
-
-/// Return the new queue order when an edit moves an input.
-///
-/// # Errors
-/// Returns an error when the input or its requested predecessor is outside the
-/// queue.
-pub(crate) fn reorder(
-    mut queue: Vec<RunId>,
-    run: RunId,
-    placement: Move,
-) -> Result<Option<Vec<RunId>>, QueueRejection> {
-    let original = queue
-        .iter()
-        .position(|&id| id == run)
-        .ok_or(QueueRejection::NotQueued)?;
-    let before = match placement {
-        Move::Keep => return Ok(None),
-        Move::Before(target) if target == run => return Ok(None),
-        Move::Before(target) => Some(target),
-        Move::End => None,
-    };
-    queue.remove(original);
-    let index = match before {
-        Some(target) => queue
-            .iter()
-            .position(|&id| id == target)
-            .ok_or(QueueRejection::TargetNotQueued)?,
-        None => queue.len(),
-    };
-    queue.insert(index, run);
-    Ok(Some(queue))
-}
-
-/// The order that puts a queued input ahead of the others.
-///
-/// # Errors
-/// The input must be queued.
-pub(crate) fn promote(queue: &[RunId], run: RunId) -> Result<Vec<RunId>, QueueRejection> {
-    if !queue.contains(&run) {
-        return Err(QueueRejection::NotQueued);
-    }
-    let rest = queue.iter().copied().filter(|&other| other != run);
-    Ok(std::iter::once(run).chain(rest).collect())
 }
 
 /// What an idle worker does with its thread's runs.
@@ -166,18 +107,6 @@ pub(crate) fn cancel(
     Cancellation {
         queued,
         active: active.filter(|&run| applies(run)),
-    }
-}
-
-/// Take one input out of the queue.
-///
-/// # Errors
-/// The input must be queued.
-pub(crate) fn remove(queue: &[RunId], run: RunId) -> Result<RunId, QueueRejection> {
-    if queue.contains(&run) {
-        Ok(run)
-    } else {
-        Err(QueueRejection::NotQueued)
     }
 }
 

@@ -49,7 +49,7 @@ pub(crate) const fn error_code(error: &Error) -> ErrorCode {
 }
 
 const fn git_failure(error: &Error) -> Option<viz_protocol::GitFailure> {
-    use viz_git::{CommandFailure as Command, Error as Git};
+    use viz_git::Error as Git;
     use viz_protocol::GitFailure as Failure;
 
     let Error::Git(error) = error else {
@@ -62,11 +62,7 @@ const fn git_failure(error: &Error) -> Option<viz_protocol::GitFailure> {
         Git::Cancelled => Failure::Cancelled,
         Git::Bare | Git::NotRepository => Failure::NotRepository,
         Git::Invalid(_) => Failure::Invalid,
-        Git::Command { kind, .. } => match kind {
-            Command::Authentication => Failure::Authentication,
-            Command::HostKey => Failure::HostKey,
-            Command::Other => Failure::Command,
-        },
+        Git::Hook { .. } | Git::HookTimeout => Failure::Hook,
         _ => Failure::Unavailable,
     })
 }

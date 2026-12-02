@@ -794,30 +794,6 @@ impl StoredEntry {
             _ => Err(Error::corrupt("incomplete transcript payload reference")),
         }
     }
-
-    pub(super) async fn copy_to(
-        &self,
-        db: &mut dyn Executor,
-        thread: ThreadId,
-        id: EntryId,
-    ) -> Result<(), Error> {
-        Self::create()
-            .id(id.as_uuid().as_bytes().to_vec())
-            .thread(thread.as_uuid().as_bytes().to_vec())
-            .data(self.data.as_str())
-            .rev(0)
-            .kind(self.kind)
-            .tool_call(self.tool_call.clone())
-            .payload_blob(self.payload_blob.clone())
-            .payload_bytes(self.payload_bytes)
-            .exec(db)
-            .await?;
-        Ok(())
-    }
-
-    pub(super) fn entry_id(&self) -> Result<EntryId, Error> {
-        entry_id(&self.id)
-    }
 }
 
 pub(super) fn thread_entries(

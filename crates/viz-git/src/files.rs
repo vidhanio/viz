@@ -5,21 +5,20 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet},
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
+use gix::{
+    bstr::{BString, ByteSlice},
+    dir::{entry, walk::EmissionMode},
+};
 use ignore::WalkBuilder;
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
-use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    Error, blocking, check,
-    command::{COMMAND_TIMEOUT, git, kill_group, wrap},
-};
+use crate::{Cancel, Error, blocking};
 
 const MAX_ENTRIES_PER_ROOT: usize = 200_000;
 
@@ -43,10 +42,10 @@ type Ranked = (Reverse<u32>, PathBuf, bool, String);
 /// Find files and directories relative to a root, ordered by descending score
 /// then path.
 ///
-/// Inside a Git checkout, streams `git ls-files -z --cached --others
-/// --exclude-standard` directly into a bounded top-K heap without buffering the
-/// full repository listing in memory. Outside Git, falls back to a single-pass
-/// `ignore::WalkBuilder` scan.
+/// Inside a Git checkout, scores the tracked files and the untracked ones Git
+/// doesn't ignore (as `git ls-files --cached --others --exclude-standard`
+/// lists them) into a bounded top-K heap. Outside Git, falls back to a
+/// single-pass `ignore::WalkBuilder` scan.
 ///
 /// # Errors
 /// Returns an error if walking the root fails or the request is cancelled.
@@ -59,48 +58,26 @@ pub async fn find_files(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    check(cancel)?;
     let canonical = tokio::fs::canonicalize(root).await?;
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-    let mut utf32 = Vec::new();
-    let mut selected = BinaryHeap::new();
-
-    let handled = scan_git_files(
-        &canonical,
-        &pattern,
-        &mut matcher,
-        &mut utf32,
-        &mut selected,
-        limit,
-        cancel,
-    )
-    .await?;
-
-    if handled {
-        return Ok(finalize_matches(
-            selected,
-            &pattern,
-            &mut matcher,
-            &mut utf32,
-        ));
-    }
-
     let query = query.to_owned();
     blocking(cancel, move |cancel| {
         let pattern = Pattern::parse(&query, CaseMatching::Smart, Normalization::Smart);
-        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-        let mut utf32 = Vec::new();
-        let mut selected = BinaryHeap::new();
-        scan_walk(
-            &canonical,
-            &pattern,
-            &mut matcher,
-            &mut utf32,
-            &mut selected,
+        let mut scan = Scan {
+            pattern: &pattern,
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            utf32: Vec::new(),
+            selected: BinaryHeap::new(),
             limit,
-            cancel,
-        )?;
+        };
+        if !scan.git(&canonical, cancel)? {
+            scan.walk(&canonical, cancel)?;
+        }
+        let Scan {
+            mut matcher,
+            mut utf32,
+            selected,
+            ..
+        } = scan;
         Ok(finalize_matches(
             selected,
             &pattern,
@@ -139,6 +116,172 @@ fn finalize_matches(
         .collect()
 }
 
+/// The best matches so far.
+struct Scan<'a> {
+    pattern: &'a Pattern,
+    matcher: Matcher,
+    utf32: Vec<char>,
+    selected: BinaryHeap<Ranked>,
+    limit: usize,
+}
+
+impl Scan<'_> {
+    fn push(&mut self, display: &str, directory: bool) {
+        push_candidate(
+            display,
+            directory,
+            self.pattern,
+            &mut self.matcher,
+            &mut self.utf32,
+            &mut self.selected,
+            self.limit,
+        );
+    }
+
+    /// Scores the files Git knows under `root`, and their directories.
+    /// Returns `false` when `root` isn't in a Git checkout.
+    fn git(&mut self, root: &Path, cancel: &Cancel) -> Result<bool, Error> {
+        if crate::fast_head_branch(root).is_none() {
+            return Ok(false);
+        }
+        let Ok(repo) = gix::discover(root) else {
+            return Ok(false);
+        };
+        let Some(workdir) = repo.workdir().and_then(|dir| dir.canonicalize().ok()) else {
+            return Ok(false);
+        };
+        let Some(prefix) = root
+            .strip_prefix(&workdir)
+            .ok()
+            .and_then(Path::to_str)
+            .map(|prefix| prefix.replace('\\', "/"))
+        else {
+            return Ok(false);
+        };
+        let prefix = if prefix.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}/")
+        };
+        let mut seen_dirs = HashSet::new();
+        let mut count = 0;
+        let mut record = |scan: &mut Self, path: &[u8]| {
+            let Some(display) = path
+                .strip_prefix(prefix.as_bytes())
+                .and_then(|path| path.to_str().ok())
+            else {
+                return true;
+            };
+            count += 1;
+            scan.record(display, &mut seen_dirs);
+            count < MAX_ENTRIES_PER_ROOT
+        };
+
+        let index = repo.index_or_empty()?;
+        let entries = if prefix.is_empty() {
+            index.entries()
+        } else {
+            index
+                .prefixed_entries(prefix.as_bytes().as_bstr())
+                .unwrap_or(&[])
+        };
+        let mut last: Option<&[u8]> = None;
+        for (n, entry) in entries.iter().enumerate() {
+            if n.is_multiple_of(1024) {
+                cancel.check()?;
+            }
+            let path = entry.path(&index).as_bytes();
+            if last == Some(path) {
+                continue;
+            }
+            last = Some(path);
+            if !record(self, path) {
+                return Ok(true);
+            }
+        }
+
+        let patterns: Vec<BString> = if prefix.is_empty() {
+            Vec::new()
+        } else {
+            vec![prefix.clone().into()]
+        };
+        let options = repo
+            .dirwalk_options()?
+            .emit_untracked(EmissionMode::Matching)
+            .emit_ignored(None)
+            .recurse_repositories(false);
+        let walk = repo.dirwalk_iter(
+            index.clone(),
+            patterns,
+            cancel.shared_flag().into(),
+            options,
+        )?;
+        for item in walk {
+            cancel.check()?;
+            let item = item?;
+            let untracked_file = item.entry.status == entry::Status::Untracked
+                && matches!(
+                    item.entry.disk_kind,
+                    Some(entry::Kind::File | entry::Kind::Symlink)
+                );
+            if untracked_file && !record(self, item.entry.rela_path.as_bytes()) {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Scores `display` and each of its directories not yet seen.
+    fn record(&mut self, display: &str, seen_dirs: &mut HashSet<String>) {
+        self.push(display, false);
+        let mut cursor = display;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if !seen_dirs.insert(parent.to_owned()) {
+                break;
+            }
+            self.push(parent, true);
+            cursor = parent;
+        }
+    }
+
+    /// Scores everything under `root` that ignore files don't exclude.
+    fn walk(&mut self, root: &Path, cancel: &Cancel) -> Result<(), Error> {
+        std::fs::metadata(root)?;
+        let mut walk = WalkBuilder::new(root);
+        walk.require_git(false)
+            .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
+        for (count, entry) in walk.build().enumerate() {
+            if count.is_multiple_of(256) {
+                cancel.check()?;
+            }
+            if count >= MAX_ENTRIES_PER_ROOT {
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            let Some(kind) = entry.file_type() else {
+                continue;
+            };
+            if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+                continue;
+            }
+            let path = entry
+                .path()
+                .strip_prefix(root)
+                .map_err(|_| Error::Invalid("walk path"))?;
+            let Some(display) = path.to_str() else {
+                continue;
+            };
+            self.push(display, kind.is_dir());
+        }
+        Ok(())
+    }
+}
+
 fn push_candidate(
     display: &str,
     directory: bool,
@@ -159,201 +302,4 @@ fn push_candidate(
             selected.pop();
         }
     }
-}
-
-/// Streams `git ls-files -z` through the shared Git subprocess wrapper when
-/// `root` sits inside a Git repository, returning `Ok(true)` if Git handled the
-/// scan or `Ok(false)` to fall back to `ignore::WalkBuilder`.
-async fn scan_git_files(
-    root: &Path,
-    pattern: &Pattern,
-    matcher: &mut Matcher,
-    utf32: &mut Vec<char>,
-    selected: &mut BinaryHeap<Ranked>,
-    limit: usize,
-    cancel: &CancellationToken,
-) -> Result<bool, Error> {
-    let root_for_head = root.to_owned();
-    let in_git = blocking(cancel, move |_| {
-        Ok(crate::fast_head_branch(&root_for_head).is_some())
-    })
-    .await?;
-    if !in_git {
-        return Ok(false);
-    }
-
-    let mut command = git(root);
-    command
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args([
-            "ls-files",
-            "-z",
-            "--deduplicate",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let Ok(mut child) = wrap(command).spawn() else {
-        return Ok(false);
-    };
-    let Some(stdout) = child.stdout().take() else {
-        kill_group(&mut child).await;
-        return Ok(false);
-    };
-
-    let deadline = tokio::time::Instant::now() + COMMAND_TIMEOUT;
-    let mut reader = BufReader::new(stdout);
-    let mut buf = Vec::with_capacity(256);
-    let mut seen_dirs = HashSet::<String>::new();
-    let mut last_file = String::new();
-    let mut count = 0usize;
-
-    loop {
-        buf.clear();
-        let read = tokio::select! {
-            () = cancel.cancelled() => {
-                kill_group(&mut child).await;
-                return Err(Error::Cancelled);
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                kill_group(&mut child).await;
-                return Err(Error::Invalid("git command timed out"));
-            }
-            read = reader.read_until(0, &mut buf) => read,
-        };
-        match read {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) => {
-                kill_group(&mut child).await;
-                return Err(error.into());
-            }
-        }
-        count += 1;
-        if count > MAX_ENTRIES_PER_ROOT {
-            kill_group(&mut child).await;
-            return Ok(true);
-        }
-        if count.is_multiple_of(1024) {
-            tokio::task::yield_now().await;
-        }
-        let Ok(display) = std::str::from_utf8(buf.strip_suffix(&[0]).unwrap_or(&buf)) else {
-            continue;
-        };
-        if display != last_file {
-            last_file.clear();
-            last_file.push_str(display);
-            record_git_path(
-                display,
-                &mut seen_dirs,
-                pattern,
-                matcher,
-                utf32,
-                selected,
-                limit,
-            );
-        }
-    }
-
-    if !wait_git_child(&mut child, deadline, cancel).await? {
-        selected.clear();
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-async fn wait_git_child(
-    child: &mut Box<dyn process_wrap::tokio::ChildWrapper>,
-    deadline: tokio::time::Instant,
-    cancel: &CancellationToken,
-) -> Result<bool, Error> {
-    let result = tokio::select! {
-        () = cancel.cancelled() => Err(Error::Cancelled),
-        status = tokio::time::timeout_at(deadline, child.wait()) => status.map_or_else(
-            |_| Err(Error::Invalid("git command timed out")),
-            |status| status.map_err(Error::from),
-        ),
-    };
-    match result {
-        Ok(status) => Ok(status.success()),
-        Err(error) => {
-            kill_group(child).await;
-            Err(error)
-        }
-    }
-}
-
-fn record_git_path(
-    display: &str,
-    seen_dirs: &mut HashSet<String>,
-    pattern: &Pattern,
-    matcher: &mut Matcher,
-    utf32: &mut Vec<char>,
-    selected: &mut BinaryHeap<Ranked>,
-    limit: usize,
-) {
-    push_candidate(display, false, pattern, matcher, utf32, selected, limit);
-    let mut cursor = display;
-    while let Some((parent, _)) = cursor.rsplit_once('/') {
-        if seen_dirs.contains(parent) {
-            break;
-        }
-        seen_dirs.insert(parent.to_owned());
-        push_candidate(parent, true, pattern, matcher, utf32, selected, limit);
-        cursor = parent;
-    }
-}
-
-fn scan_walk(
-    root: &Path,
-    pattern: &Pattern,
-    matcher: &mut Matcher,
-    utf32: &mut Vec<char>,
-    selected: &mut BinaryHeap<Ranked>,
-    limit: usize,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
-    std::fs::metadata(root)?;
-    let mut walk = WalkBuilder::new(root);
-    walk.require_git(false)
-        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
-    for (count, entry) in walk.build().enumerate() {
-        if count.is_multiple_of(256) {
-            check(cancel)?;
-        }
-        if count >= MAX_ENTRIES_PER_ROOT {
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let Some(kind) = entry.file_type() else {
-            continue;
-        };
-        if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
-            continue;
-        }
-        let path = entry
-            .path()
-            .strip_prefix(root)
-            .map_err(|_| Error::Invalid("walk path"))?;
-        let Some(display) = path.to_str() else {
-            continue;
-        };
-        push_candidate(
-            display,
-            kind.is_dir(),
-            pattern,
-            matcher,
-            utf32,
-            selected,
-            limit,
-        );
-    }
-    Ok(())
 }

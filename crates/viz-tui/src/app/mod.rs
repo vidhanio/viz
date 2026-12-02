@@ -15,17 +15,18 @@ use ratatui::text::Line;
 use viz_client::{
     core::Change,
     protocol::{
-        AnswerRequest, CancelTask, ConfigureThread, DeleteThread, EntryData, EntryId, FileRoot,
-        FileSearchKind, FileSearchMatch, ForkThread, Forked, FormValue, GitStatus, Harness,
-        HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement,
-        Prompt, PromptRef, RequestBody, RequestState, RunRequest, SearchHit, SendMode, TaskId,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
+        AnswerRequest, CancelTask, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
+        EntryPage, FileRoot, FileSearchKind, FileSearchMatch, FormValue, GitDiff, GitStatus,
+        Harness, HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue,
+        Placement, Prompt, PromptRef, RequestBody, RequestState, RunRequest, SaveDraft, SearchHit,
+        TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
         UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget,
     },
 };
 
 mod agents;
 mod command;
+mod draft;
 mod options;
 mod requests;
 
@@ -102,17 +103,11 @@ pub enum Job {
     Send {
         thread: ThreadId,
         prompt: Prompt,
-        mode: Option<SendMode>,
     },
     Stop(ThreadId),
     Answer(AnswerRequest),
     Configure(ConfigureThread),
     Retitle(UpdateThread),
-    Fork(ForkThread),
-    Dequeue {
-        thread: ThreadId,
-        run: viz_client::protocol::RunId,
-    },
     Harnesses,
     Files {
         root: FileRoot,
@@ -128,6 +123,15 @@ pub enum Job {
     },
     Search(String),
     CancelTask(CancelTask),
+    /// Fetches the checkout's patches for `/diff`.
+    Diff(ThreadId),
+    SaveDraft(Box<SaveDraft>),
+    DeleteDraft(DeleteDraft),
+    /// Fetches the page of history before `before`.
+    History {
+        thread: ThreadId,
+        before: EntryId,
+    },
     /// Fetches the full content of an entry trimmed on the control channel.
     Hydrate {
         thread: ThreadId,
@@ -141,7 +145,6 @@ pub enum Job {
 #[derive(Debug)]
 pub enum Outcome {
     Launched(Launched),
-    Forked(Forked),
     Harnesses(Vec<Harness>),
     Files {
         generation: u64,
@@ -152,6 +155,15 @@ pub enum Outcome {
         thread: ThreadId,
         entry: EntryId,
         data: Result<Box<EntryData>, String>,
+    },
+    History {
+        thread: ThreadId,
+        before: EntryId,
+        page: EntryPage,
+    },
+    Diff {
+        thread: ThreadId,
+        diff: GitDiff,
     },
     Worktrees(Vec<Worktree>),
     Search {
@@ -284,6 +296,7 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     /// The prompt's text column, for mapping the editor to the screen.
     pub editor_width: u16,
+    draft: draft::DraftSync,
 }
 
 impl App {
@@ -309,6 +322,7 @@ impl App {
             files_generation: 0,
             cwd_generation: 0,
             reset_screen: false,
+            draft: draft::DraftSync::default(),
             control: Vec::new(),
             effects: vec![Effect::Job(Job::Harnesses)],
             launching: false,
@@ -417,9 +431,10 @@ impl App {
                 let state = *state;
                 let ingested = self
                     .transcript
-                    .baseline(state.page.entries, state.state.live.clone());
+                    .baseline(state.page, state.state.live.clone());
                 self.set_state(state.state);
                 self.apply_ingested(ingested);
+                self.load_draft(thread);
             }
             Change::Thread { thread, change } if Some(thread) == self.thread => match change {
                 ThreadChange::Append(entries) => {
@@ -444,13 +459,19 @@ impl App {
                 self.state = None;
                 self.effects.push(Effect::Watch(launched.thread));
             }
-            Outcome::Forked(forked) => {
-                // A fork keeps its source's title.
-                let title = self.title().map(str::to_owned);
-                self.switch_to(forked.thread, title);
-                self.say(Line::styled("Forked into a new thread", theme::dim()));
-                if let Some(prompt) = forked.prompt {
-                    self.editor.set_text(prompt.display_text());
+            Outcome::History {
+                thread,
+                before,
+                page,
+            } => {
+                if self.thread == Some(thread) {
+                    let ingested = self.transcript.older(before, page);
+                    self.apply_ingested(ingested);
+                }
+            }
+            Outcome::Diff { thread, diff } => {
+                if self.thread == Some(thread) {
+                    self.show_patches(&diff);
                 }
             }
             Outcome::Harnesses(harnesses) => self.harnesses = harnesses,
@@ -580,6 +601,10 @@ impl App {
             self.cost = Some(cost);
         }
         if let Some(thread) = self.thread {
+            if let Some(before) = ingested.older {
+                self.effects
+                    .push(Effect::Job(Job::History { thread, before }));
+            }
             for request in ingested.hydrate {
                 self.effects.push(Effect::Job(Job::Hydrate {
                     thread,
@@ -780,9 +805,9 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Enter if shift || (alt && !self.working()) => self.editor.insert("\n"),
+            KeyCode::Enter if shift || alt => self.editor.insert("\n"),
             KeyCode::Char('j') if ctrl => self.editor.insert("\n"),
-            KeyCode::Enter => self.submit(alt),
+            KeyCode::Enter => self.submit(),
             KeyCode::Esc => {
                 if self.working() {
                     self.stop();
@@ -821,7 +846,6 @@ impl App {
                     "Collapsed tool output"
                 });
             }
-            KeyCode::Up if alt => self.dequeue(),
             KeyCode::Up => {
                 if !self.editor.up(width) {
                     self.editor.history_previous();
@@ -902,7 +926,7 @@ impl App {
                 let takes_args = item.command.as_ref().is_some_and(Candidate::takes_args);
                 if submit && !takes_args {
                     self.editor.set_text(format!("/{}", item.label));
-                    self.submit(false);
+                    self.submit();
                 } else {
                     self.editor.set_text(format!("/{} ", item.label));
                 }
@@ -1031,10 +1055,11 @@ impl App {
     /// Submits `text` as if typed, such as a prompt given on the command line.
     pub fn submit_text(&mut self, text: &str) {
         self.editor.set_text(text);
-        self.submit(false);
+        self.submit();
     }
 
-    fn submit(&mut self, steer: bool) {
+    /// Sends the prompt; a running turn stops for it.
+    fn submit(&mut self) {
         if self.editor.text().trim().is_empty() {
             return;
         }
@@ -1055,19 +1080,9 @@ impl App {
         self.completion = None;
         let prompt = self.prompt(&text);
         if let Some(thread) = self.thread {
-            let mode = self.working().then_some(if steer {
-                SendMode::Steer
-            } else {
-                SendMode::Queue
-            });
-            if mode.is_none() {
-                self.pending_prompt = Some(text);
-            }
-            self.effects.push(Effect::Job(Job::Send {
-                thread,
-                prompt,
-                mode,
-            }));
+            self.pending_prompt = Some(text);
+            self.effects.push(Effect::Job(Job::Send { thread, prompt }));
+            self.flush_draft();
         } else {
             self.launch(prompt, text);
         }
@@ -1149,28 +1164,13 @@ impl App {
         }
     }
 
-    fn dequeue(&mut self) {
-        let (Some(thread), Some(queued)) = (
-            self.thread,
-            self.state.as_ref().and_then(|state| state.queue.last()),
-        ) else {
-            return;
-        };
-        let text = queued.prompt.display_text();
-        let run = queued.run;
-        if !self.editor.is_empty() {
-            self.editor.insert("\n");
-        }
-        self.editor.insert(&text);
-        self.effects.push(Effect::Job(Job::Dequeue { thread, run }));
-    }
-
     /// Leaves the current thread for `thread`, marking the switch in
     /// scrollback with `title`, or the thread's own title when known.
     fn switch_to(&mut self, thread: ThreadId, title: Option<String>) {
         if self.thread == Some(thread) {
             return;
         }
+        self.leave_draft();
         self.thread = Some(thread);
         self.state = None;
         self.answering = None;
@@ -1254,7 +1254,7 @@ mod tests {
         app.settings.project = Some("/tmp/project".into());
         app.settings.register = true;
         app.editor.insert("hello");
-        app.submit(false);
+        app.submit();
         let effects = app.take_effects();
         let Some(Effect::Job(Job::Launch { launch, register })) = effects.last() else {
             panic!("expected a launch, got {effects:?}");

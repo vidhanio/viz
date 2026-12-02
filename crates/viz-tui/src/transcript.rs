@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use ratatui::text::Line;
 use viz_client::protocol::{
-    Body, Entry, EntryData, EntryId, LiveDelta, LiveTurn, TranscriptEntry, UsageCost, limits,
+    Body, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, TranscriptEntry, UsageCost,
+    limits,
 };
 
 use super::{
@@ -40,6 +41,19 @@ pub struct Ingested {
     pub cost: Option<UsageCost>,
     /// Trimmed entries small enough to hydrate automatically.
     pub hydrate: Vec<HydrateRequest>,
+    /// Older history to fetch: the page before this entry.
+    pub older: Option<EntryId>,
+}
+
+/// How much of the thread's history before the watch baseline is loaded.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum History {
+    /// No baseline yet.
+    #[default]
+    Unknown,
+    /// Fetching the page before this entry.
+    Loading(EntryId),
+    Complete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +108,11 @@ pub struct Transcript {
     /// Keys of committed transcript entries, to hide their live previews.
     committed: HashSet<String>,
     live: Option<LiveTurn>,
+    history: History,
+    /// Older pages fetched so far, oldest first. They join [`Self::items`]
+    /// together once the oldest arrives, so the terminal redraws its
+    /// scrollback once rather than per page.
+    older: Vec<Entry>,
 }
 
 impl Transcript {
@@ -113,10 +132,65 @@ impl Transcript {
 
     /// Accepts a watch baseline (initial snapshot or resync after reconnect),
     /// merging new entries and tool updates without discarding hydrated
-    /// payloads or interleaved TUI-local notes.
-    pub fn baseline(&mut self, entries: Vec<Entry>, live: Option<LiveTurn>) -> Ingested {
+    /// payloads or interleaved TUI-local notes. The first baseline, or one
+    /// arriving while older history was loading, asks for the page before it.
+    pub fn baseline(&mut self, page: EntryPage, live: Option<LiveTurn>) -> Ingested {
         self.live = live;
-        self.append(entries)
+        let mut ingested = self.append(page.entries);
+        match self.history {
+            History::Unknown => {
+                self.history = page.before.map_or(History::Complete, History::Loading);
+                ingested.older = page.before;
+            }
+            History::Loading(cursor) => ingested.older = Some(cursor),
+            History::Complete => {}
+        }
+        ingested
+    }
+
+    /// Accepts the page before `cursor`, asking for the next older one until
+    /// the thread's start, then places all of it before the first entry.
+    /// Pages fold tool updates into their entries, so none are skipped.
+    pub fn older(&mut self, cursor: EntryId, page: EntryPage) -> Ingested {
+        let mut ingested = Ingested::default();
+        if self.history != History::Loading(cursor) {
+            return ingested;
+        }
+        let mut entries = page.entries;
+        entries.retain(|entry| {
+            !matches!(entry.data, EntryData::ToolUpdate { .. })
+                && !self.index.contains_key(&entry.id)
+        });
+        entries.append(&mut self.older);
+        self.older = entries;
+        if let Some(before) = page.before {
+            self.history = History::Loading(before);
+            ingested.older = Some(before);
+            return ingested;
+        }
+        self.history = History::Complete;
+        let mut admitted = Ingested::default();
+        let older: Vec<Item> = std::mem::take(&mut self.older)
+            .into_iter()
+            .map(|entry| Item::Entry(Box::new(self.admit(entry, &mut admitted))))
+            .collect();
+        ingested.hydrate = admitted.hydrate;
+        let at = self
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Entry(_)))
+            .unwrap_or(self.items.len());
+        self.items.splice(at..at, older);
+        self.index = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| match item {
+                Item::Entry(stored) => Some((stored.entry.id, idx)),
+                Item::Note(_) => None,
+            })
+            .collect();
+        ingested
     }
 
     /// Accepts newly committed entries and applies `ToolUpdate`s in place.
@@ -161,46 +235,47 @@ impl Transcript {
                 continue;
             }
 
-            match &entry.data {
-                EntryData::Prompt { .. } => ingested.prompt_committed = true,
-                EntryData::Run(end) => {
-                    if let Some(answer) = &end.answer {
-                        ingested.last_answer = Some(answer.clone());
-                    }
-                    if let Some(cost) = end.usage.as_ref().and_then(|usage| usage.cost.clone()) {
-                        ingested.cost = Some(cost);
-                    }
-                }
-                EntryData::Transcript(transcript) => {
-                    self.committed.insert(transcript.key.clone());
-                    if let Body::Text(segment) = &transcript.body {
-                        ingested.last_answer = Some(segment.text.clone());
-                    }
-                }
-                _ => {}
-            }
-
-            let hydrated_payload = if needs_auto_hydrate(entry.full) {
-                ingested.hydrate.push(HydrateRequest {
-                    entry: entry.id,
-                    payload: entry.id,
-                });
-                Some(entry.id)
-            } else {
-                None
-            };
-
             let id = entry.id;
-            let idx = self.items.len();
-            self.items.push(Item::Entry(Box::new(StoredEntry {
-                payload: id,
-                entry,
-                hydrated_payload,
-                cache: None,
-            })));
-            self.index.insert(id, idx);
+            let stored = self.admit(entry, &mut ingested);
+            self.index.insert(id, self.items.len());
+            self.items.push(Item::Entry(Box::new(stored)));
         }
         ingested
+    }
+
+    /// Notes what a new entry means for the app and wraps it for storage.
+    fn admit(&mut self, entry: Entry, ingested: &mut Ingested) -> StoredEntry {
+        match &entry.data {
+            EntryData::Prompt { .. } => ingested.prompt_committed = true,
+            EntryData::Run(end) => {
+                if let Some(answer) = &end.answer {
+                    ingested.last_answer = Some(answer.clone());
+                }
+                if let Some(cost) = end.usage.as_ref().and_then(|usage| usage.cost.clone()) {
+                    ingested.cost = Some(cost);
+                }
+            }
+            EntryData::Transcript(transcript) => {
+                self.committed.insert(transcript.key.clone());
+                if let Body::Text(segment) = &transcript.body {
+                    ingested.last_answer = Some(segment.text.clone());
+                }
+            }
+            _ => {}
+        }
+        let hydrated_payload = needs_auto_hydrate(entry.full).then(|| {
+            ingested.hydrate.push(HydrateRequest {
+                entry: entry.id,
+                payload: entry.id,
+            });
+            entry.id
+        });
+        StoredEntry {
+            payload: entry.id,
+            entry,
+            hydrated_payload,
+            cache: None,
+        }
     }
 
     /// Replaces a stored entry with its hydrated full content in place,
@@ -536,6 +611,67 @@ mod tests {
         assert!(rendered.contains("after"));
     }
 
+    fn page(entries: Vec<Entry>, before: Option<EntryId>) -> EntryPage {
+        EntryPage {
+            entries,
+            before,
+            after: None,
+        }
+    }
+
+    #[test]
+    fn older_pages_join_once_before_the_first_entry() {
+        let mut transcript = Transcript::default();
+        transcript.push_note(vec![Line::from("banner")]);
+        let ingested = transcript.baseline(
+            page(
+                vec![entry(5, EntryData::Transcript(text("t:5", 5, "newest")))],
+                Some(id(5)),
+            ),
+            None,
+        );
+        assert_eq!(ingested.older, Some(id(5)));
+
+        let ingested = transcript.older(
+            id(5),
+            page(
+                vec![entry(3, EntryData::Transcript(text("t:3", 3, "middle")))],
+                Some(id(3)),
+            ),
+        );
+        assert_eq!(ingested.older, Some(id(3)));
+        assert!(
+            !transcript
+                .plain_text(default_options(), None)
+                .contains("middle"),
+            "pages wait until the oldest arrives"
+        );
+        assert!(
+            transcript
+                .older(id(5), page(Vec::new(), None))
+                .older
+                .is_none(),
+            "a stale cursor is ignored"
+        );
+
+        let ingested = transcript.older(
+            id(3),
+            page(
+                vec![entry(1, EntryData::Transcript(text("t:1", 1, "oldest")))],
+                None,
+            ),
+        );
+        assert!(ingested.older.is_none());
+        let rendered = transcript.plain_text(default_options(), None);
+        let at = |needle| rendered.find(needle).expect(needle);
+        assert!(at("banner") < at("oldest"));
+        assert!(at("oldest") < at("middle"));
+        assert!(at("middle") < at("newest"));
+
+        let resync = transcript.baseline(page(Vec::new(), Some(id(5))), None);
+        assert!(resync.older.is_none(), "complete history is not refetched");
+    }
+
     #[test]
     fn baseline_preserves_notes_and_hydrated_entries() {
         let mut transcript = Transcript::default();
@@ -544,7 +680,7 @@ mod tests {
             EntryData::Transcript(tool("t:0", 0, ToolCallStatus::Completed, Some("prefix"))),
         );
         trimmed.full = Some(2_000);
-        let ingested = transcript.baseline(vec![trimmed.clone()], None);
+        let ingested = transcript.baseline(page(vec![trimmed.clone()], None), None);
         assert_eq!(ingested.hydrate.len(), 1);
         transcript.push_note(vec![Line::from("local note")]);
         transcript.hydrate(
@@ -553,7 +689,7 @@ mod tests {
         );
 
         let second = entry(2, EntryData::Transcript(text("t:1", 1, "second")));
-        let resync = transcript.baseline(vec![trimmed, second], None);
+        let resync = transcript.baseline(page(vec![trimmed, second], None), None);
         assert!(
             resync.hydrate.is_empty(),
             "already-hydrated entry must not be re-fetched on resync"

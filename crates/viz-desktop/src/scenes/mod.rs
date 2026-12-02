@@ -91,7 +91,6 @@ pub const SCENES: &[Scene] = &[
     ("composer-amp", home_composer::composer_amp),
     ("composer-slash", home_composer::composer_slash),
     ("composer-dollar", home_composer::composer_dollar),
-    ("composer-queued", home_composer::composer_queued),
 ];
 
 fn workspace(s: &mut Desktop) {

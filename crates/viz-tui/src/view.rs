@@ -21,8 +21,6 @@ use super::{
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Suggestions shown at once.
 const SUGGESTIONS: usize = 8;
-/// Queued inputs listed above the editor.
-const QUEUED: usize = 3;
 
 /// The full document's wrapped, encoded rows and optional editor/picker cursor.
 pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, u16)>) {
@@ -41,7 +39,6 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
 
     bottom.extend(status(app, width));
     bottom.extend(agents(app, width));
-    bottom.extend(queued(app, width));
     bottom.extend(request(app, width));
 
     if let Some(pick) = &app.pick {
@@ -189,37 +186,6 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
-    let Some(state) = &app.state else {
-        return Vec::new();
-    };
-    let mut lines: Vec<Line<'static>> = state
-        .queue
-        .iter()
-        .take(QUEUED)
-        .map(|input| {
-            let text = input.prompt.display_text();
-            Line::from(vec![
-                Span::styled("↳ ", theme::dim()),
-                Span::styled(
-                    truncate(&text, usize::from(width).saturating_sub(2)),
-                    theme::dim(),
-                ),
-            ])
-        })
-        .collect();
-    if state.queue.len() > QUEUED {
-        lines.push(Line::styled(
-            format!("  +{} more queued", state.queue.len() - QUEUED),
-            theme::dim(),
-        ));
-    }
-    if !lines.is_empty() {
-        lines.push(Line::styled("  alt+↑ to edit the last", theme::dim()));
-    }
-    lines
-}
-
 fn request(app: &App, width: u16) -> Vec<Line<'static>> {
     let (Some(request), Some(answering)) = (app.request(), app.answering.as_ref()) else {
         return Vec::new();
@@ -293,7 +259,7 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
         let placeholder = if app.thread.is_none() {
             "Ask anything · / for commands · @ for files"
         } else if app.working() {
-            "Queue a follow-up · alt+enter to interrupt and send"
+            "Steer · enter interrupts the turn to send"
         } else {
             "Reply · / for commands · @ for files"
         };

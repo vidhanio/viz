@@ -245,13 +245,6 @@ impl Desktop {
         if baseline && self.model.selection.watch.requested() == Some(watch) {
             self.model.selection.watch = WatchPhase::Live(watch);
             self.show_thread(watch.thread, false, tx);
-            if let Some((target, prompt)) = self.model.selection.fork_prompt.take()
-                && target == watch.thread
-            {
-                self.load_prompt(&prompt);
-                self.model.composer.draft_dirty = true;
-                self.sync_open_draft();
-            }
         }
         self.model.selection.watch.live() == Some(watch)
             && self.model.selection.selected() == Some(watch.thread)
@@ -260,8 +253,6 @@ impl Desktop {
     fn apply_status_changed(&mut self, status: Status) {
         if matches!(status, Status::Error(_) | Status::Incompatible(_)) {
             self.recover_submissions_direct();
-            self.model.selection.fork_request = None;
-            self.model.selection.fork_prompt = None;
             self.model.timeline.entry_actions.clear();
             self.model.palette.invalidate();
             self.model.palette.pages.request = None;
@@ -491,9 +482,10 @@ impl Desktop {
         self.model.requests.forget(&gone);
         let open = self.model.cache_mut().open_thread_mut(thread);
         let deck_changed = active
-            && open.state.as_ref().is_some_and(|prior| {
-                prior.requests != state.requests || prior.queue != state.queue
-            });
+            && open
+                .state
+                .as_ref()
+                .is_some_and(|prior| prior.requests != state.requests);
         open.transcript.sync_acp(live.as_ref());
         open.state = Some(state);
         if deck_changed && let Some(tx) = tx {
@@ -506,7 +498,7 @@ impl Desktop {
         gone: &[viz_client::protocol::HarnessRequestId],
         tx: Option<&mut Tx>,
     ) {
-        if !self.draft_is_empty() || self.model.composer.editing_queued.is_some() {
+        if !self.draft_is_empty() {
             return;
         }
         let text = gone
@@ -582,7 +574,6 @@ impl Desktop {
         if !self.model.selection.watch.fail(request) {
             return;
         }
-        self.model.selection.fork_prompt = None;
         match previous {
             Some(thread)
                 if self
@@ -751,7 +742,6 @@ mod tests {
                             cwd: String::new(),
                             options: Vec::new(),
                             commands: Vec::new(),
-                            queue: Vec::new(),
                             attachments: AttachmentCapabilities::default(),
                             live: None,
                             usage: None,

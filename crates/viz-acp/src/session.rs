@@ -41,8 +41,8 @@ pub struct Session {
 impl Session {
     /// Starts the harness in `cwd` and opens the thread's session as
     /// `operation` says. `mcp` gives the agent viz's tools, and `events`
-    /// receives the harness's requests. A restore or fork the harness cannot
-    /// do natively opens a new session; [`Self::take_handoff`] then returns
+    /// receives the harness's requests. A restore the harness cannot do
+    /// natively opens a new session; [`Self::take_handoff`] then returns
     /// the replay given for it.
     ///
     /// Dropping the future stops the harness.
@@ -118,7 +118,7 @@ impl Session {
     }
 
     /// Takes the replay a fallback session carries into its first prompt:
-    /// `Some` when a restore or fork opened a new session instead.
+    /// `Some` when a restore opened a new session instead.
     pub const fn take_handoff(&mut self) -> Option<String> {
         self.handoff.take()
     }

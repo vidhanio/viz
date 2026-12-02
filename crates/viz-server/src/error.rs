@@ -6,9 +6,7 @@
 use viz_protocol::{RunId, TaskId, ThreadId};
 
 use crate::workspace::decisions::{
-    fork, lifecycle, placement, projects, requests,
-    runs::{Busy, QueueRejection},
-    tasks, threads,
+    lifecycle, placement, projects, requests, runs::Busy, tasks, threads,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -24,15 +22,11 @@ pub(crate) enum Error {
     #[error("{0}")]
     NotFound(String),
     #[error(transparent)]
-    Queue(#[from] QueueRejection),
-    #[error(transparent)]
     Busy(#[from] Busy),
     #[error(transparent)]
     Thread(#[from] threads::Rejection),
     #[error(transparent)]
     Placement(#[from] placement::Rejection),
-    #[error(transparent)]
-    Fork(#[from] fork::Rejection),
     #[error(transparent)]
     Triage(#[from] lifecycle::Rejection),
     #[error(transparent)]
@@ -127,13 +121,11 @@ impl Error {
             | Self::NoTask(_)
             | Self::NoProject(_)
             | Self::NotFound(_) => Kind::NotFound,
-            Self::Queue(_)
-            | Self::Busy(_)
+            Self::Busy(_)
             | Self::Thread(_)
             | Self::Task(_)
             | Self::Answer(_)
             | Self::Triage(_)
-            | Self::Fork(_)
             | Self::Git(_)
             | Self::Project(_)
             | Self::Placement(_)

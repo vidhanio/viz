@@ -2,9 +2,8 @@
 //! subagent groups, proposed plan cards, and error banners.
 
 use viz_client::protocol::{
-    Body, Compaction, CompactionStatus, EntryData, ForkSource, Plan, PlanContent, PlanEntry,
-    PlanPriority, PlanStatus, Task, TaskId, TaskStatus, ThreadId, ToolCall, ToolCallStatus,
-    ToolPayload, VizLink,
+    Body, Compaction, CompactionStatus, EntryData, Plan, PlanContent, PlanEntry, PlanPriority,
+    PlanStatus, Task, TaskId, TaskStatus, ThreadId, ToolCall, ToolCallStatus, ToolPayload, VizLink,
 };
 
 use super::{
@@ -17,7 +16,7 @@ use super::{
 };
 use crate::{app::Desktop, model::Model};
 
-/// Rich timeline cards & dividers: Forked-from banner, overlapping-avatar
+/// Rich timeline cards & dividers: overlapping-avatar
 /// `SubagentGroup` (local + remote + failed), auto-collapsed Markdown
 /// `ProposedPlanCard` + priority checklist, expanded `Compaction` summary,
 /// and `UsageLimit` / `General` inline error banners.
@@ -31,13 +30,7 @@ fn seed_cards(m: &mut Model) {
     m.clear_folds(Some(THREAD));
     m.disclosure.tool_clock = BASE_TS + 50_000;
 
-    let mut threads = list();
-    if let Some(active) = threads.iter_mut().find(|t| t.id == THREAD) {
-        active.forked_from = Some(ForkSource {
-            thread: ThreadId::from_u128(10),
-            entry: None,
-        });
-    }
+    let threads = list();
     let cache = m.cache_mut();
     cache.set_threads(threads);
     cache.tasks = cards_tasks();

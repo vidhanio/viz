@@ -75,7 +75,6 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
 
     let copy_id = format!("copy-{}", end.key);
     let copied = s.model.timeline.copied_key.as_deref() == Some(copy_id.as_str());
-    let connected = s.model.connected();
 
     let mut bar = row()
         .key(format!("{}-actions", end.key))
@@ -99,21 +98,6 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
             },
             t,
         ));
-    }
-
-    if let Some(entry) = end.entry_id {
-        bar = bar.child(
-            rune_kit::IconButton::new(&ui::GIT_FORK)
-                .help("Fork from this response")
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(Size::Small.kit())
-                .disabled(!connected)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_fork_through(entry, tx);
-                })
-                .build(&t.k)
-                .key("fork-through"),
-        );
     }
 
     if !answer.is_empty() {

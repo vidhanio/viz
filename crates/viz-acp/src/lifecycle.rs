@@ -13,18 +13,18 @@ use crate::{
     error::Result,
     schema::{
         ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
-        DeleteSessionRequest, DeleteSessionResponse, ForkSessionRequest, ForkSessionResponse,
-        InitialSessionConfigOption, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-        LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse,
-        ResumeSessionRequest, ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue,
-        SessionId, SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
+        DeleteSessionRequest, DeleteSessionResponse, InitialSessionConfigOption,
+        ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
+        McpServer, NewSessionRequest, NewSessionResponse, ResumeSessionRequest,
+        ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue, SessionId,
+        SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
         SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
         SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt,
         SystemPromptMode, UnarchiveSessionRequest, UnarchiveSessionResponse,
     },
 };
 
-/// Inputs shared by new, load, resume, and fork.
+/// Inputs shared by new, load, and resume.
 #[derive(Clone)]
 pub struct SessionSetup {
     pub cwd: PathBuf,
@@ -63,10 +63,6 @@ impl fmt::Debug for SessionSetup {
 pub enum OpenSession<'a> {
     New,
     Restore {
-        id: &'a str,
-        replay: Option<&'a str>,
-    },
-    Fork {
         id: &'a str,
         replay: Option<&'a str>,
     },
@@ -129,26 +125,6 @@ impl Client {
                 }
                 Some(replay.ok_or(Error::Unsupported("session restore without replay"))?)
             }
-            OpenSession::Fork { id, replay } => {
-                if self.capabilities().fork {
-                    match self.fork_session(id, setup).await {
-                        Ok(response) => {
-                            return Ok(OpenedSession {
-                                id: response.session_id,
-                                modes: response.modes,
-                                options: response.config_options,
-                                restored: false,
-                                handoff: None,
-                            });
-                        }
-                        Err(error)
-                            if method_missing(&error)
-                                || (replay.is_some() && session_missing(&error)) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                Some(replay.ok_or(Error::Unsupported("session fork without replay"))?)
-            }
         };
         let response = self.new_session(setup).await?;
         Ok(OpenedSession {
@@ -199,24 +175,6 @@ impl Client {
         self.validate_setup(setup)?;
         self.request(setup_request!(
             ResumeSessionRequest::new(id.to_owned(), &setup.cwd),
-            setup
-        ))
-        .await
-    }
-
-    /// Creates an agent-native fork of the current saved session.
-    ///
-    /// # Errors
-    /// Returns capability, path, or ACP request errors.
-    pub async fn fork_session(
-        &self,
-        id: &str,
-        setup: &SessionSetup,
-    ) -> Result<ForkSessionResponse> {
-        require(self.capabilities().fork, "session/fork")?;
-        self.validate_setup(setup)?;
-        self.request(setup_request!(
-            ForkSessionRequest::new(id.to_owned(), &setup.cwd),
             setup
         ))
         .await

@@ -1525,13 +1525,6 @@
                   "$ref": "#/$defs/SlashCommand"
                 }
               },
-              "queue": {
-                "description": "Inputs waiting for their turn.",
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/QueuedInput"
-                }
-              },
               "attachments": {
                 "description": "What kind of attachment the current runner accepts directly.",
                 "$ref": "#/$defs/AttachmentCapabilities"
@@ -1572,7 +1565,6 @@
               "cwd",
               "options",
               "commands",
-              "queue",
               "attachments",
               "requests"
             ]
@@ -1849,224 +1841,6 @@
                 "const": "mcp"
               }
             ]
-          },
-          "QueuedInput": {
-            "description": "An input waiting for the next turn, removable until dispatched.",
-            "type": "object",
-            "properties": {
-              "run": {
-                "$ref": "#/$defs/RunId"
-              },
-              "prompt": {
-                "$ref": "#/$defs/Prompt"
-              }
-            },
-            "required": [
-              "run",
-              "prompt"
-            ]
-          },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "Prompt": {
-            "description": "Markdown with inline links into an ordered list of typed targets.",
-            "type": "object",
-            "properties": {
-              "text": {
-                "type": "string"
-              },
-              "refs": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/PromptRef"
-                }
-              }
-            },
-            "required": [
-              "text",
-              "refs"
-            ]
-          },
-          "PromptRef": {
-            "description": "A target addressed by a `ref:N` link.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "file"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "directory": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "type",
-                  "path",
-                  "directory"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "attachment"
-                  },
-                  "id": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "mime": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "id",
-                  "name",
-                  "mime"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "link"
-                  },
-                  "uri": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "uri",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "thread"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "thread"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "task"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "task"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "skill"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "environment"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "description": "A model, optionally pinned to a harness and thinking level.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "model"
-                  },
-                  "harness": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "thinking": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "model"
-                ]
-              }
-            ]
-          },
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "AttachmentCapabilities": {
             "description": "Attachment capabilities of a thread's runner.",
@@ -2779,6 +2553,11 @@
               }
             ]
           },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "ToolContent": {
             "description": "One block of a tool call's content.",
             "oneOf": [
@@ -2972,6 +2751,11 @@
             "required": [
               "tool"
             ]
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Review": {
             "description": "The verdict of a harness's own reviewer on another call.\n\ncodex-acp reports one `think` call titled `Guardian Review` next to every\ncommand it assesses. The fold gives it the reviewed action as its title,\nand a client can fold the record into the call it reviews or hide it unless\nit failed.",
@@ -3251,6 +3035,11 @@
             "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RequestBody": {
             "description": "What the harness asked for.",
@@ -3695,303 +3484,6 @@
         }
       }
     },
-    "queue.steer": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "SteerQueuedInput",
-        "description": "Promote a queued run to the front and stop the active run, if any.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "run": {
-            "$ref": "#/$defs/RunId"
-          }
-        },
-        "required": [
-          "thread",
-          "run"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
-      }
-    },
-    "queue.update": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "UpdateQueuedInput",
-        "description": "Reorder a queued run or replace its prompt.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "run": {
-            "$ref": "#/$defs/RunId"
-          },
-          "prompt": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Prompt"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "before": {
-            "$ref": "#/$defs/Nullable_RunId"
-          }
-        },
-        "required": [
-          "thread",
-          "run"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "Prompt": {
-            "description": "Markdown with inline links into an ordered list of typed targets.",
-            "type": "object",
-            "properties": {
-              "text": {
-                "type": "string"
-              },
-              "refs": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/PromptRef"
-                }
-              }
-            },
-            "required": [
-              "text",
-              "refs"
-            ]
-          },
-          "PromptRef": {
-            "description": "A target addressed by a `ref:N` link.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "file"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "directory": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "type",
-                  "path",
-                  "directory"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "attachment"
-                  },
-                  "id": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "mime": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "id",
-                  "name",
-                  "mime"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "link"
-                  },
-                  "uri": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "uri",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "thread"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "thread"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "task"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "task"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "skill"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "environment"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "description": "A model, optionally pinned to a harness and thinking level.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "model"
-                  },
-                  "harness": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "thinking": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "model"
-                ]
-              }
-            ]
-          },
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "Nullable_RunId": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
-      }
-    },
     "threads.list": {
       "scopes": [
         "operator",
@@ -4069,17 +3561,6 @@
                 "type": [
                   "string",
                   "null"
-                ]
-              },
-              "forkedFrom": {
-                "description": "The thread this one continues a copy of.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ForkSource"
-                  },
-                  {
-                    "type": "null"
-                  }
                 ]
               },
               "project": {
@@ -4181,35 +3662,6 @@
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "ForkSource": {
-            "description": "Where a thread was forked from.",
-            "type": "object",
-            "properties": {
-              "thread": {
-                "description": "The source thread, which may be gone.",
-                "$ref": "#/$defs/ThreadId"
-              },
-              "entry": {
-                "description": "The last of its entries the fork shares, if any.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/EntryId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "thread"
-            ]
-          },
-          "EntryId": {
-            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ThreadWorktree": {
             "description": "A linked Git worktree a thread runs in.",
@@ -6457,6 +5909,57 @@
         "type": "object"
       }
     },
+    "git.diff": {
+      "scopes": [
+        "operator"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ReadGitDiff",
+        "description": "`git.diff` params: the unified patches of a thread's checkout.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "GitDiff",
+        "description": "`git.diff` result. Patches are cut off at\n[`crate::limits::GIT_DIFF_BYTES`] together; files over 1 MiB show as\nbinary.",
+        "type": "object",
+        "properties": {
+          "staged": {
+            "description": "HEAD against the index.",
+            "type": "string"
+          },
+          "unstaged": {
+            "description": "The index against the working tree, including untracked files.",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "The byte limit cut the patches short.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "staged",
+          "unstaged",
+          "truncated"
+        ]
+      }
+    },
     "project.remove": {
       "scopes": [
         "operator",
@@ -8108,427 +7611,6 @@
         }
       }
     },
-    "thread.fork": {
-      "scopes": [
-        "operator",
-        "peer_tool"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "ForkThread",
-        "description": "Copy a thread's history into a new idle thread. A projectless fork gets its\nown scratch folder. A project fork shares the source checkout unless a\ndifferent worktree is requested.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "point": {
-            "$ref": "#/$defs/ForkPoint",
-            "default": {
-              "at": "head"
-            }
-          },
-          "worktree": {
-            "description": "Another checkout of the project to run in.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/WorktreeTarget"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "harness": {
-            "description": "Another harness to continue with.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "title": {
-            "description": "Defaults to the source's title.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "requestId": {
-            "description": "Idempotency key: a retry with the same id returns the same thread.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/IdempotencyKey"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "thread"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "ForkPoint": {
-            "description": "Where a fork leaves its source.",
-            "oneOf": [
-              {
-                "description": "After its last finished run.",
-                "type": "object",
-                "properties": {
-                  "at": {
-                    "type": "string",
-                    "const": "head"
-                  }
-                },
-                "required": [
-                  "at"
-                ]
-              },
-              {
-                "description": "After the run containing this entry.",
-                "type": "object",
-                "properties": {
-                  "at": {
-                    "type": "string",
-                    "const": "through"
-                  },
-                  "entry": {
-                    "$ref": "#/$defs/EntryId"
-                  }
-                },
-                "required": [
-                  "at",
-                  "entry"
-                ]
-              },
-              {
-                "description": "Before this prompt, to send another version of it.",
-                "type": "object",
-                "properties": {
-                  "at": {
-                    "type": "string",
-                    "const": "before"
-                  },
-                  "entry": {
-                    "$ref": "#/$defs/EntryId"
-                  }
-                },
-                "required": [
-                  "at",
-                  "entry"
-                ]
-              }
-            ]
-          },
-          "EntryId": {
-            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "WorktreeTarget": {
-            "description": "Where in a project's Git repository a thread runs.",
-            "oneOf": [
-              {
-                "description": "The project's own checkout.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "local"
-                  }
-                },
-                "required": [
-                  "mode"
-                ]
-              },
-              {
-                "description": "A new linked worktree on a new branch.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "new"
-                  },
-                  "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "branch": {
-                    "description": "New branch name; defaults to `viz/` and a slug of the thread title.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "mode"
-                ]
-              },
-              {
-                "description": "An existing linked worktree of the project's repository.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "existing"
-                  },
-                  "path": {
-                    "description": "Absolute path of the worktree root.",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "mode",
-                  "path"
-                ]
-              }
-            ]
-          },
-          "IdempotencyKey": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "not": {
-              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
-            }
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Forked",
-        "description": "`thread.fork` result.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "prompt": {
-            "description": "The prompt the fork was made before, to edit.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Prompt"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "thread"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "Prompt": {
-            "description": "Markdown with inline links into an ordered list of typed targets.",
-            "type": "object",
-            "properties": {
-              "text": {
-                "type": "string"
-              },
-              "refs": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/PromptRef"
-                }
-              }
-            },
-            "required": [
-              "text",
-              "refs"
-            ]
-          },
-          "PromptRef": {
-            "description": "A target addressed by a `ref:N` link.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "file"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "directory": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "type",
-                  "path",
-                  "directory"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "attachment"
-                  },
-                  "id": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "mime": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "id",
-                  "name",
-                  "mime"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "link"
-                  },
-                  "uri": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "uri",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "thread"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "thread"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "task"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "task"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "skill"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "environment"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "description": "A model, optionally pinned to a harness and thinking level.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "model"
-                  },
-                  "harness": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "thinking": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "model"
-                ]
-              }
-            ]
-          },
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      }
-    },
     "thread.send": {
       "scopes": [
         "operator",
@@ -8537,21 +7619,11 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "SendInput",
-        "description": "`thread.send` params.",
+        "description": "`thread.send` params. Input sent to a busy thread steers it: the running\nturn stops and this input runs next.",
         "type": "object",
         "properties": {
           "thread": {
             "$ref": "#/$defs/ThreadId"
-          },
-          "mode": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/SendMode"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "prompt": {
             "$ref": "#/$defs/Prompt"
@@ -8577,14 +7649,6 @@
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "SendMode": {
-            "description": "How to deliver input to a busy thread.",
-            "type": "string",
-            "enum": [
-              "queue",
-              "steer"
-            ]
           },
           "Prompt": {
             "description": "Markdown with inline links into an ordered list of typed targets.",
@@ -10643,13 +9707,6 @@
                   "$ref": "#/$defs/SlashCommand"
                 }
               },
-              "queue": {
-                "description": "Inputs waiting for their turn.",
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/QueuedInput"
-                }
-              },
               "attachments": {
                 "description": "What kind of attachment the current runner accepts directly.",
                 "$ref": "#/$defs/AttachmentCapabilities"
@@ -10690,7 +9747,6 @@
               "cwd",
               "options",
               "commands",
-              "queue",
               "attachments",
               "requests"
             ]
@@ -10968,27 +10024,6 @@
               }
             ]
           },
-          "QueuedInput": {
-            "description": "An input waiting for the next turn, removable until dispatched.",
-            "type": "object",
-            "properties": {
-              "run": {
-                "$ref": "#/$defs/RunId"
-              },
-              "prompt": {
-                "$ref": "#/$defs/Prompt"
-              }
-            },
-            "required": [
-              "run",
-              "prompt"
-            ]
-          },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "AttachmentCapabilities": {
             "description": "Attachment capabilities of a thread's runner.",
             "type": "object",
@@ -11060,6 +10095,11 @@
             "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RequestBody": {
             "description": "What the harness asked for.",
@@ -11963,17 +11003,6 @@
                   "null"
                 ]
               },
-              "forkedFrom": {
-                "description": "The thread this one continues a copy of.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ForkSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
               "project": {
                 "description": "The project directory this thread belongs to, if any.",
                 "type": [
@@ -12068,35 +11097,6 @@
               "waitingOn",
               "updatedAt"
             ]
-          },
-          "ForkSource": {
-            "description": "Where a thread was forked from.",
-            "type": "object",
-            "properties": {
-              "thread": {
-                "description": "The source thread, which may be gone.",
-                "$ref": "#/$defs/ThreadId"
-              },
-              "entry": {
-                "description": "The last of its entries the fork shares, if any.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/EntryId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "thread"
-            ]
-          },
-          "EntryId": {
-            "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ThreadWorktree": {
             "description": "A linked Git worktree a thread runs in.",
@@ -14579,47 +13579,6 @@
         }
       }
     },
-    "queue.remove": {
-      "scopes": [
-        "operator"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "RemoveQueuedInput",
-        "description": "Remove an input from the queue.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "$ref": "#/$defs/ThreadId"
-          },
-          "run": {
-            "$ref": "#/$defs/RunId"
-          }
-        },
-        "required": [
-          "thread",
-          "run"
-        ],
-        "$defs": {
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RunId": {
-            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          }
-        }
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Empty",
-        "description": "Empty successful response or notification params.",
-        "type": "object"
-      }
-    },
     "project.branches": {
       "scopes": [
         "operator",
@@ -17072,13 +16031,6 @@
               "$ref": "#/$defs/SlashCommand"
             }
           },
-          "queue": {
-            "description": "Inputs waiting for their turn.",
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/QueuedInput"
-            }
-          },
           "attachments": {
             "description": "What kind of attachment the current runner accepts directly.",
             "$ref": "#/$defs/AttachmentCapabilities"
@@ -17119,7 +16071,6 @@
           "cwd",
           "options",
           "commands",
-          "queue",
           "attachments",
           "requests"
         ]
@@ -17397,27 +16348,6 @@
           }
         ]
       },
-      "QueuedInput": {
-        "description": "An input waiting for the next turn, removable until dispatched.",
-        "type": "object",
-        "properties": {
-          "run": {
-            "$ref": "#/$defs/RunId"
-          },
-          "prompt": {
-            "$ref": "#/$defs/Prompt"
-          }
-        },
-        "required": [
-          "run",
-          "prompt"
-        ]
-      },
-      "RunId": {
-        "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
-        "type": "string",
-        "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-      },
       "AttachmentCapabilities": {
         "description": "Attachment capabilities of a thread's runner.",
         "type": "object",
@@ -17489,6 +16419,11 @@
         "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
         "type": "string",
         "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "RunId": {
+        "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "RequestBody": {
         "description": "What the harness asked for.",
@@ -18129,17 +17064,6 @@
               "null"
             ]
           },
-          "forkedFrom": {
-            "description": "The thread this one continues a copy of.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/ForkSource"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "project": {
             "description": "The project directory this thread belongs to, if any.",
             "type": [
@@ -18233,30 +17157,6 @@
           "shelf",
           "waitingOn",
           "updatedAt"
-        ]
-      },
-      "ForkSource": {
-        "description": "Where a thread was forked from.",
-        "type": "object",
-        "properties": {
-          "thread": {
-            "description": "The source thread, which may be gone.",
-            "$ref": "#/$defs/ThreadId"
-          },
-          "entry": {
-            "description": "The last of its entries the fork shares, if any.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/EntryId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "thread"
         ]
       },
       "Lifecycle": {
@@ -18801,9 +17701,7 @@
       "cancelled",
       "not_repository",
       "invalid",
-      "authentication",
-      "host_key",
-      "command",
+      "hook",
       "unavailable"
     ]
   },

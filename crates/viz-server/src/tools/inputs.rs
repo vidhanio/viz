@@ -6,9 +6,9 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use viz_protocol::{
-    CreateProject, ForkThread, LaunchThread, ListBranches, ListEntries, ListProjects, ListThreads,
+    CreateProject, LaunchThread, ListBranches, ListEntries, ListProjects, ListThreads,
     ListWorktrees, MoveThread, Patch, ReadThreadState, RemoveProject, RemoveWorktree,
-    RetitleThread, RunId, SearchThreads, SendInput, SendMode, StopThread, ThreadId, TriageThread,
+    RetitleThread, RunId, SearchThreads, SendInput, StopThread, ThreadId, TriageThread,
     UpdateProject, UpdateThread, WaitThread,
 };
 
@@ -20,8 +20,6 @@ pub(super) struct SendText {
     thread: ThreadId,
     #[schemars(length(min = 1))]
     text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mode: Option<SendMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<viz_protocol::IdempotencyKey>,
 }
@@ -72,7 +70,6 @@ macro_rules! thread_inputs {
 thread_inputs! {
     ListEntries => |input: &ListEntries| input.thread,
     ReadThreadState => |input: &ReadThreadState| input.thread,
-    ForkThread => |input: &ForkThread| input.thread,
     StopThread => |input: &StopThread| input.thread,
     MoveThread => |input: &MoveThread| input.thread,
     SendText => |input: &SendText| input.thread,
@@ -128,7 +125,6 @@ impl From<SendText> for SendInput {
         Self {
             thread: input.thread,
             prompt: viz_protocol::Prompt::new(input.text),
-            mode: input.mode,
             request_id: input.request_id,
         }
     }

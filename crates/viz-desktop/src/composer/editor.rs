@@ -2,7 +2,7 @@
 //! drag-and-drop accent frame, prompt history recall, length warning, and
 //! footer controls (no voice input).
 
-use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, icon, row, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, row, text, text_input};
 
 use super::{
     actions::{PillPalette, primary_actions},
@@ -13,8 +13,7 @@ use crate::{
     attachments as attachment_io,
     model::{PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT},
     motion,
-    theme::{HAIRLINE, ICON_SMALL, RADIUS_SURFACE, S4, S8, S10, S14, S16, S40, S44, Theme},
-    ui,
+    theme::{HAIRLINE, RADIUS_SURFACE, S4, S8, S14, S16, S40, S44, Theme},
 };
 
 /// Maximum visible lines before vertical scrolling inside the composer input.
@@ -26,12 +25,10 @@ const DRAFT_SCROLL_KEY: &str = "composer-draft-scroll";
 /// drag-over highlight, footer controls, and circular primary CTA.
 pub fn card(s: &Desktop, is_home: bool, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
-    let placeholder = if !m.connected() {
-        "Offline"
-    } else if m.composer.editing_queued.is_some() {
-        "Update queued message…"
-    } else {
+    let placeholder = if m.connected() {
         "Ask anything. @ files, ^ models, & threads, $ skills, / commands"
+    } else {
+        "Offline"
     };
 
     let field = draft_field(s, placeholder, t);
@@ -79,7 +76,6 @@ pub fn card(s: &Desktop, is_home: bool, window: [f32; 2], t: &Theme, layer: &mut
         .fill(t.surface)
         .border(HAIRLINE, border)
         .children(attachments::strip(s, t))
-        .children(editing_queued_banner(s, t))
         .child(
             col()
                 .w_full()
@@ -186,39 +182,6 @@ fn length_warning(s: &Desktop, t: &Theme) -> Option<El> {
     })
 }
 
-fn editing_queued_banner(s: &Desktop, t: &Theme) -> Option<El> {
-    s.model.composer.editing_queued.is_some().then(|| {
-        row()
-            .key("editing-queued-banner")
-            .w_full()
-            .px(S16)
-            .pt(S10)
-            .gap(S8)
-            .center_y()
-            .child(
-                icon(&ui::PENCIL, ICON_SMALL)
-                    .color(t.accent_text)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("Editing queued message")
-                    .font(t.small_medium)
-                    .color(t.accent_text)
-                    .grow(1.0),
-            )
-            .child(
-                rune_kit::Button::new("Cancel")
-                    .variant(rune_kit::ButtonVariant::GhostMuted)
-                    .control_size(crate::theme::Size::Micro.kit())
-                    .on_press_tx(|s: &mut Desktop, tx| {
-                        s.composer_cancel_edit_queued(tx);
-                    })
-                    .build(&t.k)
-                    .key("cancel-edit-queued"),
-            )
-    })
-}
-
 fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.refresh_draft_marks();
     if crate::requests::on_draft_key(s, ev, tx) || completion::on_key(s, ev, tx) {
@@ -232,21 +195,12 @@ fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.key == Key::Escape {
-        if s.model.composer.editing_queued.is_some() {
-            s.composer_cancel_edit_queued(tx);
-            return true;
-        }
-        if s.model.busy()
-            && s.widgets.draft.text.is_empty()
-            && s.model.composer.open_picker.is_none()
-        {
-            s.composer_abort_at(tx.clock(), tx);
-            return true;
-        }
-    }
-    if ev.key == Key::Enter && (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.shift && s.model.busy() {
-        s.composer_queue_input(tx);
+    if ev.key == Key::Escape
+        && s.model.busy()
+        && s.widgets.draft.text.is_empty()
+        && s.model.composer.open_picker.is_none()
+    {
+        s.composer_abort_at(tx.clock(), tx);
         return true;
     }
     if !ev.mods.ctrl

@@ -1,4 +1,4 @@
-//! Requests for updating threads, projects, worktrees, and queued inputs.
+//! Requests for updating threads, projects, and worktrees.
 
 use std::borrow::Cow;
 
@@ -425,12 +425,11 @@ pub struct BlobInfo {
     pub size: u64,
 }
 
-/// `thread.send` params.
+/// `thread.send` params. Input sent to a busy thread steers it: the running
+/// turn stops and this input runs next.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SendInput {
     pub thread: ThreadId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<SendMode>,
     pub prompt: crate::Prompt,
     /// Idempotency key: a retry with the same id returns the same run.
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
@@ -444,14 +443,6 @@ pub struct SendInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ResumeThread {
     pub thread: ThreadId,
-}
-
-/// How to deliver input to a busy thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum SendMode {
-    Queue,
-    Steer,
 }
 
 /// `thread.send` result.
