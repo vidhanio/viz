@@ -374,6 +374,7 @@ pub(in crate::workspace) async fn state_row(
     let session: SavedSession = from_json(&record.session)?;
     let status = super::super::runs::read_status(db, thread, record.setup_failed).await?;
     let requests = super::requests::StoredRequest::pending(db, thread).await?;
+    let queue = super::super::runs::read_queue(db, thread).await?;
     Ok((
         ThreadState {
             harness: record.harness,
@@ -389,6 +390,7 @@ pub(in crate::workspace) async fn state_row(
             usage: session.usage,
             live: None,
             requests,
+            queue,
         },
         record.worktree,
     ))

@@ -32,6 +32,7 @@ impl App {
             Builtin::Branch => self.open_branches(),
             Builtin::Attach => self.attach_command(args),
             Builtin::Detach => self.open_detach(),
+            Builtin::Queue => self.open_queue(),
             Builtin::Env => self.open_environments(),
             Builtin::Name => self.rename(args),
             Builtin::Session => self.describe(),

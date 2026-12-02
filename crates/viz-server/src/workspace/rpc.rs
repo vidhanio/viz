@@ -8,15 +8,15 @@ use viz_protocol::{
     HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
     ProjectList, ProjectResult, PromoteThread, ReadFile, ReadGitDiff, ReadProject, ReadThreadState,
-    RemoveProject, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft, SearchFiles, SearchHits,
-    SearchThreads, SendInput, StopThread, ThreadList, ThreadStateResult, TriageThread,
-    UpdateProject, UpdateThread, WaitThread,
+    RemoveProject, RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft,
+    SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadList, ThreadStateResult,
+    TriageThread, UpdateProject, UpdateThread, WaitThread,
 };
 
 use super::{
     Workspace,
     files::{FileError, LineWindowSpec, RegularFile, sniff_mime},
-    store,
+    runs, store,
 };
 use crate::{error::Error, rpc::handlers};
 
@@ -147,6 +147,17 @@ handlers! {
         }
         SendInput, |workspace, ctx, input| {
             workspace.send(ctx.principal.key(), input).await
+        }
+        RemoveQueuedInput, |workspace, RemoveQueuedInput { thread, run }| {
+            workspace
+                .write_and_publish(
+                    move |tx| Box::pin(async move {
+                        store::StoredThread::require(tx, thread).await?;
+                        runs::remove(tx, thread, run).await
+                    }),
+                    move |ws, _| ws.relist(thread),
+                )
+                .await
         }
         WaitThread, |workspace, WaitThread { thread, run, timeout_ms }| {
             let timeout = timeout_ms.unwrap_or(30_000);

@@ -61,6 +61,7 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
                     request_choices(request, answering.field).is_none()
                 });
         let thinking = app.current_value("thought_level");
+        bottom.extend(queued(app, width));
         bottom.extend(attachments_strip(app, width));
         bottom.push(rule(width, theme::thinking_level(thinking.as_deref())));
         let (lines, (row, column)) = editor(app, width);
@@ -310,6 +311,30 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
             u16::try_from(column + 2).unwrap_or(u16::MAX),
         ),
     )
+}
+
+/// Messages waiting for the running turn to stop, one line each.
+fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
+    let queue = app.queue();
+    if queue.is_empty() {
+        return Vec::new();
+    }
+    let room = usize::from(width).saturating_sub(4);
+    let mut lines: Vec<Line<'static>> = queue
+        .iter()
+        .map(|input| {
+            let text = input.prompt.display_text().replace('\n', " ");
+            Line::from(vec![
+                Span::styled("  ⧗ ", theme::dim()),
+                Span::styled(truncate(&text, room), theme::dim()),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(Span::styled(
+        "    queued until the turn stops · alt+↑ edit · /queue",
+        theme::dim(),
+    )));
+    lines
 }
 
 fn attachments_strip(app: &App, width: u16) -> Vec<Line<'static>> {

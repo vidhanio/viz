@@ -20,9 +20,9 @@ use viz_client::{
         EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch, FormValue,
         GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession,
         LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptRef,
-        RemoveWorktree, RequestBody, RequestState, RunRequest, SaveDraft, SearchHit, TaskId,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
-        UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
+        QueuedInput, RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft,
+        SearchHit, TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
+        TriageThread, UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
 };
@@ -31,6 +31,7 @@ mod agents;
 mod command;
 mod draft;
 mod options;
+mod queue;
 mod requests;
 
 use self::options::{ImportBrowser, ResumeView};
@@ -119,6 +120,13 @@ pub enum Job {
         attachments: Vec<DraftAttachment>,
     },
     Stop(ThreadId),
+    /// Takes a queued input out of the queue, back into the editor when
+    /// `edit` is set.
+    Unqueue {
+        thread: ThreadId,
+        run: RunId,
+        edit: bool,
+    },
     Answer(AnswerRequest),
     Configure(ConfigureThread),
     Retitle(UpdateThread),
@@ -191,6 +199,11 @@ pub enum Outcome {
         files: Vec<FileSearchMatch>,
     },
     Moved(Moved),
+    Unqueued {
+        thread: ThreadId,
+        input: QueuedInput,
+        edit: bool,
+    },
     Hydrated {
         thread: ThreadId,
         entry: EntryId,
@@ -291,6 +304,12 @@ pub enum Choice {
     Environment(String),
     /// Removes one attachment by index, or all when `None`.
     Detach(Option<usize>),
+    /// Takes a queued input out of the queue, back into the editor when
+    /// `edit` is set.
+    Unqueue {
+        run: RunId,
+        edit: bool,
+    },
     Delete(ThreadId),
     Task(TaskId),
     CancelTask(TaskId),
@@ -640,6 +659,11 @@ impl App {
                 }
             }
             Outcome::Moved(moved) => self.on_moved(moved),
+            Outcome::Unqueued {
+                thread,
+                input,
+                edit,
+            } => self.on_unqueued(thread, &input, edit),
             Outcome::Hydrated {
                 thread,
                 entry,
@@ -1098,6 +1122,7 @@ impl App {
                     "Collapsed tool output"
                 });
             }
+            KeyCode::Up if alt => self.edit_last_queued(),
             KeyCode::Up => {
                 if !self.editor.up(width) {
                     self.editor.history_previous();
@@ -1447,7 +1472,11 @@ impl App {
             text
         };
         if let Some(thread) = self.thread {
-            self.pending_prompt = Some(pending_display);
+            // Input to a working thread waits in its queue, which the server
+            // publishes; only an idle thread's prompt shows as pending.
+            if !self.working() {
+                self.pending_prompt = Some(pending_display);
+            }
             self.effects.push(Effect::Job(Job::Send {
                 thread,
                 prompt,
@@ -1528,10 +1557,10 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn app() -> App {
+    pub fn app() -> App {
         App::new(
             Context {
                 same_host: true,

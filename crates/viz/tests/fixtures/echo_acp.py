@@ -1,7 +1,9 @@
 """Deterministic ACP fixture for viz's end-to-end smoke test."""
 
 import json
+import os
 import sys
+import time
 
 
 def send(message):
@@ -38,6 +40,8 @@ def dispatch(method, params):
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
             run_tools(params["sessionId"])
+        if prompt.startswith("hold "):
+            hold(prompt.removeprefix("hold "))
         send(
             {
                 "method": "session/update",
@@ -86,6 +90,14 @@ def run_tools(session_id):
                 ],
             },
         )
+
+
+def hold(path):
+    """Blocks like a long command that ignores cancellation: writes
+    `<path>.started`, then waits until the test creates `path`."""
+    open(f"{path}.started", "w").close()
+    while not os.path.exists(path):
+        time.sleep(0.01)
 
 
 def request_approval(session_id):

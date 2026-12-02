@@ -6,7 +6,7 @@ use toasty::{
     Embed, Executor, Json, Model,
     stmt::{Expr, IntoExpr as _},
 };
-use viz_protocol::{Prompt, RunState, ThreadStatus, TurnUsage};
+use viz_protocol::{Prompt, QueuedInput, RunState, ThreadStatus, TurnUsage};
 
 use super::{
     attachments,
@@ -129,6 +129,45 @@ pub(super) async fn read_status(
     ))
 }
 
+/// Queued user inputs, in run order, while a run is under way. Wakes and
+/// resumes are the server's, and an input sent to an idle thread starts at
+/// once, so neither is shown waiting.
+pub(super) async fn read_queue(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+) -> Result<Vec<QueuedInput>, Error> {
+    if active_run_from(db, thread).await?.is_none() {
+        return Ok(Vec::new());
+    }
+    let fields = StoredRun::fields();
+    StoredRun::filter(user_inputs(thread))
+        .order_by((fields.position().asc(), fields.id().asc()))
+        .select((fields.id(), fields.prompt()))
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|(id, prompt)| {
+            Ok(QueuedInput {
+                run: run_id(&id)?,
+                prompt: prompt.0,
+            })
+        })
+        .collect()
+}
+
+/// Queued runs on `thread` that carry a user's prompt: no transcript entry
+/// yet (a task wake already has one) and not a resume.
+fn user_inputs(thread: ThreadId) -> toasty::stmt::Expr<bool> {
+    let fields = StoredRun::fields();
+    fields
+        .thread()
+        .eq(thread.as_uuid().as_bytes().to_vec())
+        .and(fields.status().eq(StoredRunStatus::Queued))
+        .and(fields.kind().eq(StoredRunKind::Prompt))
+        .and(fields.resume().eq(false))
+        .and(fields.prompt_entry().is_none())
+}
+
 pub(crate) async fn read_run(
     db: &mut dyn Executor,
     thread: ThreadId,
@@ -222,7 +261,7 @@ pub(super) async fn enqueue(
 ) -> Result<RunId, Error> {
     let fields = StoredRun::fields();
     let order = match new.place {
-        Place::Front => fields.position().asc(),
+        Place::AfterInputs => fields.position().asc(),
         Place::End => fields.position().desc(),
     };
     let boundary = StoredRun::filter(
@@ -236,11 +275,24 @@ pub(super) async fn enqueue(
     .first()
     .exec(db)
     .await?;
+    let id = RunId::new();
+    // Inputs already waiting keep their turn: insert after the last of them by
+    // renumbering the queue, ahead of server-owned runs such as task wakes.
+    let inputs = if new.place == Place::AfterInputs {
+        StoredRun::filter(user_inputs(thread))
+            .select(fields.id())
+            .exec(db)
+            .await?
+            .iter()
+            .map(|id| run_id(id))
+            .collect::<Result<HashSet<_>, Error>>()?
+    } else {
+        HashSet::new()
+    };
     let position = new
         .place
         .position(boundary.map(|pos| (pos, pos)))
         .ok_or_else(|| Error::corrupt("run queue position overflow"))?;
-    let id = RunId::new();
     StoredRun::create()
         .id(id.as_uuid().as_bytes().to_vec())
         .thread(thread.as_uuid().as_bytes().to_vec())
@@ -260,6 +312,16 @@ pub(super) async fn enqueue(
         )
         .exec(db)
         .await?;
+    if !inputs.is_empty() {
+        let mut order = queue(db, thread).await?;
+        order.retain(|&run| run != id);
+        let after = order
+            .iter()
+            .rposition(|run| inputs.contains(run))
+            .map_or(0, |last| last + 1);
+        order.insert(after, id);
+        save_order(db, &order).await?;
+    }
     let mut record = StoredThread::require(db, thread).await?;
     let title = titles::enqueue(record.title.clone(), &new.prompt.display_text());
     record.update().title(title).exec(db).await?;
@@ -764,6 +826,48 @@ async fn cancel_queued(db: &mut dyn Executor, runs: &[RunId], reason: &str) -> R
             .await?;
     }
     Ok(())
+}
+
+/// Rewrites queue positions to `order` in one statement.
+async fn save_order(db: &mut dyn Executor, order: &[RunId]) -> Result<(), Error> {
+    let keys: Vec<_> = order
+        .iter()
+        .map(|id| id.as_uuid().simple().to_string())
+        .collect();
+    toasty::sql::statement(
+        "UPDATE runs AS r SET position = j.key FROM json_each(?1) AS j
+         WHERE r.id = unhex(j.value) AND r.position <> j.key",
+    )
+    .bind(store::json(&keys)?)
+    .exec(db)
+    .await?;
+    Ok(())
+}
+
+/// Cancels a queued user input before it runs and returns it.
+///
+/// # Errors
+/// The run must be a user input that is still queued: one that has started,
+/// ended, or belongs to the server (a task wake or resume) is rejected.
+pub(super) async fn remove(
+    db: &mut dyn Executor,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<QueuedInput, Error> {
+    let fields = StoredRun::fields();
+    let prompt = StoredRun::filter(
+        user_inputs(thread).and(fields.id().eq(run.as_uuid().as_bytes().to_vec())),
+    )
+    .select(fields.prompt())
+    .first()
+    .exec(db)
+    .await?
+    .ok_or(decisions::NotQueued)?;
+    cancel_queued(db, &[run], "removed from queue").await?;
+    Ok(QueuedInput {
+        run,
+        prompt: prompt.0,
+    })
 }
 
 /// Returns `(steered_from, replacement)` edges for all steered runs on

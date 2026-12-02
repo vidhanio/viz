@@ -1557,6 +1557,13 @@
                 "items": {
                   "$ref": "#/$defs/RunRequest"
                 }
+              },
+              "queue": {
+                "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QueuedInput"
+                }
               }
             },
             "required": [
@@ -1566,7 +1573,8 @@
               "options",
               "commands",
               "attachments",
-              "requests"
+              "requests",
+              "queue"
             ]
           },
           "ThreadStatus": {
@@ -3249,6 +3257,209 @@
                 "description": "The server stopped or restarted while the request waited.",
                 "type": "string",
                 "const": "restarted"
+              }
+            ]
+          },
+          "QueuedInput": {
+            "description": "A user input waiting for the thread's running turn to stop. It has no\ntranscript entry until its run starts.",
+            "type": "object",
+            "properties": {
+              "run": {
+                "$ref": "#/$defs/RunId"
+              },
+              "prompt": {
+                "$ref": "#/$defs/Prompt"
+              }
+            },
+            "required": [
+              "run",
+              "prompt"
+            ]
+          },
+          "Prompt": {
+            "description": "Markdown with inline links into an ordered list of typed targets.",
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "refs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PromptRef"
+                }
+              }
+            },
+            "required": [
+              "text",
+              "refs"
+            ]
+          },
+          "PromptRef": {
+            "description": "A target addressed by a `ref:N` link.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "file"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "directory": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "type",
+                  "path",
+                  "directory"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "attachment"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "mime": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id",
+                  "name",
+                  "mime"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "link"
+                  },
+                  "uri": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "uri",
+                  "name"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "thread"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "thread"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "skill"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "environment"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ]
+              },
+              {
+                "description": "A model, optionally pinned to a harness and thinking level.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "model"
+                  },
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "model"
+                ]
               }
             ]
           }
@@ -7619,7 +7830,7 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "SendInput",
-        "description": "`thread.send` params. Input sent to a busy thread steers it: the running\nturn stops and this input runs next.",
+        "description": "`thread.send` params. Input sent to a busy thread steers it: the running\nturn stops, and this input waits in the thread state's `queue`, after any\ninputs already waiting, until the turn has stopped.",
         "type": "object",
         "properties": {
           "thread": {
@@ -7871,6 +8082,264 @@
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      }
+    },
+    "queue.remove": {
+      "scopes": [
+        "operator",
+        "peer_tool"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RemoveQueuedInput",
+        "description": "`queue.remove` params: cancel a queued input before it runs. Fails once its\nrun has started. Returns the removed input, so a client can put it back in\nthe composer to edit and resend.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "run": {
+            "$ref": "#/$defs/RunId"
+          }
+        },
+        "required": [
+          "thread",
+          "run"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "QueuedInput",
+        "description": "A user input waiting for the thread's running turn to stop. It has no\ntranscript entry until its run starts.",
+        "type": "object",
+        "properties": {
+          "run": {
+            "$ref": "#/$defs/RunId"
+          },
+          "prompt": {
+            "$ref": "#/$defs/Prompt"
+          }
+        },
+        "required": [
+          "run",
+          "prompt"
+        ],
+        "$defs": {
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "Prompt": {
+            "description": "Markdown with inline links into an ordered list of typed targets.",
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "refs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PromptRef"
+                }
+              }
+            },
+            "required": [
+              "text",
+              "refs"
+            ]
+          },
+          "PromptRef": {
+            "description": "A target addressed by a `ref:N` link.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "file"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "directory": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "type",
+                  "path",
+                  "directory"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "attachment"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "mime": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id",
+                  "name",
+                  "mime"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "link"
+                  },
+                  "uri": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "uri",
+                  "name"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "thread"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "thread"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "skill"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "environment"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ]
+              },
+              {
+                "description": "A model, optionally pinned to a harness and thinking level.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "model"
+                  },
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "model"
+                ]
+              }
+            ]
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -9739,6 +10208,13 @@
                 "items": {
                   "$ref": "#/$defs/RunRequest"
                 }
+              },
+              "queue": {
+                "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QueuedInput"
+                }
               }
             },
             "required": [
@@ -9748,7 +10224,8 @@
               "options",
               "commands",
               "attachments",
-              "requests"
+              "requests",
+              "queue"
             ]
           },
           "ThreadStatus": {
@@ -10310,6 +10787,22 @@
                 "type": "string",
                 "const": "restarted"
               }
+            ]
+          },
+          "QueuedInput": {
+            "description": "A user input waiting for the thread's running turn to stop. It has no\ntranscript entry until its run starts.",
+            "type": "object",
+            "properties": {
+              "run": {
+                "$ref": "#/$defs/RunId"
+              },
+              "prompt": {
+                "$ref": "#/$defs/Prompt"
+              }
+            },
+            "required": [
+              "run",
+              "prompt"
             ]
           }
         }
@@ -16063,6 +16556,13 @@
             "items": {
               "$ref": "#/$defs/RunRequest"
             }
+          },
+          "queue": {
+            "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/QueuedInput"
+            }
           }
         },
         "required": [
@@ -16072,7 +16572,8 @@
           "options",
           "commands",
           "attachments",
-          "requests"
+          "requests",
+          "queue"
         ]
       },
       "ThreadStatus": {
@@ -16634,6 +17135,22 @@
             "type": "string",
             "const": "restarted"
           }
+        ]
+      },
+      "QueuedInput": {
+        "description": "A user input waiting for the thread's running turn to stop. It has no\ntranscript entry until its run starts.",
+        "type": "object",
+        "properties": {
+          "run": {
+            "$ref": "#/$defs/RunId"
+          },
+          "prompt": {
+            "$ref": "#/$defs/Prompt"
+          }
+        },
+        "required": [
+          "run",
+          "prompt"
         ]
       },
       "LiveDelta": {

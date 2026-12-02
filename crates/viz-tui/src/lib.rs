@@ -40,8 +40,8 @@ use viz_client::{
     protocol::{
         ClientInfo, ClientKind, CreateProject, EntryAnchor, EntryData, EntryId, GitFailure,
         HarnessOptions, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
-        ListHarnesses, ListWorktrees, Method, Prompt, PromptRef, ReadGitDiff, ResumeThread,
-        SearchFiles, SearchThreads, StopThread, ThreadId, limits,
+        ListHarnesses, ListWorktrees, Method, Prompt, PromptRef, ReadGitDiff, RemoveQueuedInput,
+        ResumeThread, SearchFiles, SearchThreads, StopThread, ThreadId, limits,
     },
 };
 
@@ -505,6 +505,8 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Search(_) => "search",
         Job::CancelTask(_) => "cancel the task",
         Job::Diff(_) => "read the diff",
+        Job::Unqueue { edit: true, .. } => "edit the queued message",
+        Job::Unqueue { edit: false, .. } => "remove the queued message",
         Job::SaveDraft { .. } => "save the draft",
         Job::DeleteDraft { .. } => "discard the draft",
         Job::History { .. } => "load earlier history",
@@ -574,6 +576,20 @@ async fn hydrate(
         .map_err(|error| error.to_string())
 }
 
+async fn unqueue(
+    client: &Client,
+    thread: ThreadId,
+    run: viz_client::protocol::RunId,
+    edit: bool,
+) -> Result<Outcome, Error> {
+    let input = client.request(&RemoveQueuedInput { thread, run }).await?;
+    Ok(Outcome::Unqueued {
+        thread,
+        input,
+        edit,
+    })
+}
+
 async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Outcome {
     let action = job_action(&job);
     let result = match job {
@@ -637,6 +653,7 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
                 },
             };
         }
+        Job::Unqueue { thread, run, edit } => unqueue(&client, thread, run, edit).await,
         Job::Diff(thread) => client
             .request(&ReadGitDiff { thread })
             .await

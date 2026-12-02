@@ -78,8 +78,9 @@ pub use requests::{
     FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
     ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, PromoteThread,
-    PromotedThread, ReadFile, RemoveProject, RemoveWorktree, ResumeThread, SearchFiles, SendInput,
-    Sent, StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
+    PromotedThread, QueuedInput, ReadFile, RemoveProject, RemoveQueuedInput, RemoveWorktree,
+    ResumeThread, SearchFiles, SendInput, Sent, StopThread, UpdateProject, UpdateThread, Worktree,
+    WorktreeList,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -319,6 +320,7 @@ macro_rules! with_methods {
             workspace $crate::ReadFile => "files.read", FileContent, OP;
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
             workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
+            workspace $crate::RemoveQueuedInput => "queue.remove", QueuedInput, OP_PEER;
             workspace $crate::ResumeThread => "thread.resume", Sent, OP_PEER;
             session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
             session $crate::WatchWorkspace => "workspace.watch", Snapshot<WorkspaceSnapshot>, OP;

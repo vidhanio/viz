@@ -16,6 +16,7 @@ pub enum Builtin {
     Branch,
     Attach,
     Detach,
+    Queue,
     Env,
     Name,
     Session,
@@ -132,6 +133,13 @@ pub const BUILTINS: &[Spec] = &[
         &[],
         None,
         "Remove a pending attachment",
+    ),
+    spec(
+        Builtin::Queue,
+        "queue",
+        &["queued", "unqueue"],
+        None,
+        "Edit or remove messages waiting for the turn to stop",
     ),
     spec(
         Builtin::Env,
@@ -305,7 +313,10 @@ pub fn skills<'a>(query: &str, commands: &'a [SlashCommand]) -> Vec<&'a SlashCom
 
 /// Keyboard shortcuts, for `/hotkeys`.
 pub const HOTKEYS: &[(&str, &str)] = &[
-    ("enter", "Send; while a turn runs, interrupt it to send now"),
+    (
+        "enter",
+        "Send; while a turn runs, interrupt it and queue the message",
+    ),
     ("shift+enter, alt+enter, ctrl+j", "New line"),
     ("esc", "Interrupt the running turn"),
     ("ctrl+c", "Clear the prompt; press twice to quit"),
@@ -319,6 +330,10 @@ pub const HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+t", "Show or hide thinking"),
     ("ctrl+o", "Expand or collapse tool output"),
     ("up, down", "Move, or browse prompt history at the edges"),
+    (
+        "alt+up",
+        "Move the newest queued message back into the editor",
+    ),
     (
         "tab",
         "Complete /command, @file, $skill, ^model, or &thread",

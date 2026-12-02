@@ -30,6 +30,7 @@ pub const SCENES: &[Scene] = &[
     ("timeline-long", timeline::long),
     ("timeline-expanded", timeline::expanded),
     ("timeline-working", timeline::working),
+    ("timeline-queued", timeline::queued),
     ("timeline-status", timeline::status_line),
     ("file-preview", timeline::file_preview),
     ("entry-output", timeline::entry_output),

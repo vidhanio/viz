@@ -258,4 +258,7 @@ pub struct ThreadState {
     pub usage: Option<ContextUsage>,
     /// Questions awaiting an answer, oldest first.
     pub requests: Vec<crate::RunRequest>,
+    /// User inputs waiting for the running turn to stop, in the order they
+    /// will run.
+    pub queue: Vec<crate::QueuedInput>,
 }

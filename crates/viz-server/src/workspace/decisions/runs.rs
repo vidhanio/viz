@@ -2,15 +2,17 @@
 //! end.
 //!
 //! Decisions are applied while the shell holds the workspace's write lease. A
-//! request ID replays the run it first created. Users never queue: an input
-//! sent while a run is active steers it, going ahead of any pending task wakes
-//! and stopping the active run. Internal inputs (task wakes, resumes) wait in
-//! order until the slot frees. The worker claims the head and persists its
-//! prompt in the same commit, before the harness sees it; agent output outside
-//! a turn claims the same slot as a continuation instead. Stopping pending runs
-//! cancels them without transcript entries, and stopping the running one
-//! signals the worker after the commit. A run ends once, with an end entry. A
-//! run found running at startup was interrupted, and is never replayed.
+//! request ID replays the run it first created. An input sent while a run is
+//! active steers it: the active run stops, and the input waits after any user
+//! inputs already waiting but ahead of pending task wakes. Waiting user inputs
+//! are visible and can be removed until they start. Internal inputs (task
+//! wakes, resumes) wait in order until the slot frees. The worker claims the
+//! head and persists its prompt in the same commit, before the harness sees it;
+//! agent output outside a turn claims the same slot as a continuation instead.
+//! Stopping pending runs cancels them without transcript entries, and stopping
+//! the running one signals the worker after the commit. A run ends once, with
+//! an end entry. A run found running at startup was interrupted, and is never
+//! replayed.
 
 use viz_protocol::{RunEnd, RunId, RunStatus};
 
@@ -19,7 +21,8 @@ use viz_protocol::{RunEnd, RunId, RunStatus};
 pub(crate) enum Place {
     #[default]
     End,
-    Front,
+    /// After the user inputs already queued, ahead of the server's own runs.
+    AfterInputs,
 }
 
 impl Place {
@@ -28,7 +31,7 @@ impl Place {
     pub(crate) const fn position(self, bounds: Option<(i64, i64)>) -> Option<i64> {
         match (self, bounds) {
             (_, None) => Some(0),
-            (Self::Front, Some((first, _))) => first.checked_sub(1),
+            (Self::AfterInputs, Some((first, _))) => first.checked_sub(1),
             (Self::End, Some((_, last))) => last.checked_add(1),
         }
     }
@@ -58,7 +61,7 @@ pub(crate) const fn submit(state: SubmissionState) -> Submission {
     }
     let steer = state.active;
     let place = if steer.is_some() {
-        Place::Front
+        Place::AfterInputs
     } else {
         Place::End
     };
@@ -113,6 +116,11 @@ pub(crate) fn cancel(
 #[derive(Debug, thiserror::Error)]
 #[error("stop the thread's runs before moving it")]
 pub(crate) struct Busy;
+
+/// The input already started, ended, or is not a user's queued input.
+#[derive(Debug, thiserror::Error)]
+#[error("input is no longer queued")]
+pub(crate) struct NotQueued;
 
 /// A terminal status is required wherever the shell persists a run end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -426,7 +426,8 @@ pub struct BlobInfo {
 }
 
 /// `thread.send` params. Input sent to a busy thread steers it: the running
-/// turn stops and this input runs next.
+/// turn stops, and this input waits in the thread state's `queue`, after any
+/// inputs already waiting, until the turn has stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SendInput {
     pub thread: ThreadId,
@@ -434,6 +435,23 @@ pub struct SendInput {
     /// Idempotency key: a retry with the same id returns the same run.
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
+}
+
+/// A user input waiting for the thread's running turn to stop. It has no
+/// transcript entry until its run starts.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct QueuedInput {
+    pub run: RunId,
+    pub prompt: crate::Prompt,
+}
+
+/// `queue.remove` params: cancel a queued input before it runs. Fails once its
+/// run has started. Returns the removed input, so a client can put it back in
+/// the composer to edit and resend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoveQueuedInput {
+    pub thread: ThreadId,
+    pub run: RunId,
 }
 
 /// Ask the agent to pick up where its last turn stopped.

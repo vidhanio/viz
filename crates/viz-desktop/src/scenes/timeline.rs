@@ -187,6 +187,27 @@ pub(super) fn working(s: &mut Desktop) {
     s.sync_widgets_from_model();
 }
 
+/// Live turn stuck in a long command with two steering messages queued
+/// above the composer.
+pub(super) fn queued(s: &mut Desktop) {
+    seed_working(&mut s.model);
+    let open = s.model.cache_mut().open_thread_mut(THREAD);
+    if let Some(state) = &mut open.state {
+        state.queue = [
+            "Actually, skip the release build and only run clippy on viz-desktop.",
+            "Also check that the queued stack wraps long messages without pushing the composer off screen when someone pastes a paragraph of instructions that keeps going for several lines.",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| viz_client::protocol::QueuedInput {
+            run: viz_client::protocol::RunId::from_u128(900 + index as u128),
+            prompt: Prompt::new(text),
+        })
+        .collect();
+    }
+    s.sync_widgets_from_model();
+}
+
 /// Settled thread with a child subagent awaiting a question so both
 /// bottom-of-chat status line families (`ThreadNow` + `ThreadStatusLine`)
 /// render together.

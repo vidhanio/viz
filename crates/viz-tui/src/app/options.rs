@@ -1222,6 +1222,7 @@ impl App {
                     self.flash(format!("Removed {}", removed.name));
                 }
             }
+            Some(Choice::Unqueue { run, edit }) => self.unqueue(run, edit),
             Some(Choice::Detach(None)) => {
                 let count = self.attachments.len();
                 self.attachments.clear();

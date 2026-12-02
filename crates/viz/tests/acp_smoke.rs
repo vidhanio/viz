@@ -18,7 +18,7 @@ use viz_client::{
     driver::Driver,
     protocol::{
         ClientInfo, ClientKind, DeleteThread, IdempotencyKey, LaunchThread, ListThreads, Prompt,
-        ReadThreadState, RunState, SendInput, ThreadId, WaitThread,
+        ReadThreadState, RemoveQueuedInput, RunState, SendInput, ThreadId, WaitThread,
     },
 };
 
@@ -158,6 +158,126 @@ async fn prompt_replay_and_approval() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("ACP smoke test timed out")?
+}
+
+/// Input sent while a turn is stuck in a long command waits in the thread's
+/// queue in send order, can be removed until it starts, and runs once the turn
+/// lets go.
+#[tokio::test]
+async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint(), client_info());
+        let (client, _content) = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        send(&client, thread, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let first = send(&client, thread, "first").await?;
+        let second = send(&client, thread, "second").await?;
+        let third = send(&client, thread, "third").await?;
+        ensure!(
+            queued(&client, thread).await? == [first, second, third],
+            "steered inputs did not wait in send order"
+        );
+
+        let removed = client
+            .request(&RemoveQueuedInput {
+                thread,
+                run: second,
+            })
+            .await?;
+        ensure!(
+            removed.run == second && removed.prompt.text == "second",
+            "removing a queued input did not return it: {removed:?}"
+        );
+        ensure!(
+            queued(&client, thread).await? == [first, third],
+            "the removed input stayed queued"
+        );
+        ensure!(
+            client
+                .request(&RemoveQueuedInput {
+                    thread,
+                    run: second
+                })
+                .await
+                .is_err(),
+            "removing an input twice succeeded"
+        );
+
+        fs::write(&release, "")?;
+        let answer = wait_answer(&client, thread, first).await?;
+        ensure!(
+            answer == "echo: first",
+            "the first queued input ran as {answer:?}"
+        );
+        let answer = wait_answer(&client, thread, third).await?;
+        ensure!(
+            answer == "echo: third",
+            "the last queued input ran as {answer:?}"
+        );
+        ensure!(
+            queued(&client, thread).await?.is_empty(),
+            "the queue did not drain"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("queue test timed out")?
+}
+
+async fn send(
+    client: &Driver,
+    thread: ThreadId,
+    prompt: &str,
+) -> Result<viz_client::protocol::RunId> {
+    Ok(client
+        .request(&SendInput {
+            thread,
+            prompt: Prompt::new(prompt),
+            request_id: None,
+        })
+        .await?
+        .run)
+}
+
+async fn queued(client: &Driver, thread: ThreadId) -> Result<Vec<viz_client::protocol::RunId>> {
+    Ok(client
+        .request(&ReadThreadState { thread })
+        .await?
+        .state
+        .queue
+        .into_iter()
+        .map(|input| input.run)
+        .collect())
+}
+
+async fn wait_answer(
+    client: &Driver,
+    thread: ThreadId,
+    run: viz_client::protocol::RunId,
+) -> Result<String> {
+    let outcome = client
+        .request(&WaitThread {
+            thread,
+            run: Some(run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    match outcome.run.map(|run| run.state) {
+        Some(RunState::Completed {
+            answer: Some(answer),
+        }) => Ok(answer),
+        other => bail!("queued run did not complete with an answer: {other:?}"),
+    }
 }
 
 /// A terminating daemon closes both channels, and a restart over the same
