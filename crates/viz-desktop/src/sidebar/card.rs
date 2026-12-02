@@ -110,20 +110,20 @@ pub(super) fn thread_card(
                 }
             });
     }
-    let hovered_preview = m.sidebar.hover_card == Some(id) && !m.sidebar.hover_blocked();
-    if m.connected() && !renaming {
-        hover_card::wrap_hover_card(
-            format!("hover-card-{id}"),
-            card,
-            Placement::Right,
-            hovered_preview,
-            || hover_card::thread_preview(s, thread, now, t),
-            t,
-            layer,
-        )
-    } else {
-        card
-    }
+    // Always wrap, even while renaming or offline: the wrapper's key is the
+    // row's identity in the folding shelf stack, so dropping it would fold the
+    // row shut and open a new one in its place.
+    let hovered_preview =
+        allow_actions && m.sidebar.hover_card == Some(id) && !m.sidebar.hover_blocked();
+    hover_card::wrap_hover_card(
+        format!("hover-card-{id}"),
+        card,
+        Placement::Right,
+        hovered_preview,
+        || hover_card::thread_preview(s, thread, now, t),
+        t,
+        layer,
+    )
 }
 
 fn row_status(
@@ -264,10 +264,14 @@ fn title_row(
                     s.sidebar_commit_inline_rename(tx);
                 }
             });
+        // The field is taller than the title line; the negative margin keeps
+        // the row's height unchanged so entering and leaving rename does not
+        // move the rows below.
         return row()
             .key("row2-rename")
             .w_full()
             .h(22.0)
+            .my(-1.5)
             .px(S4)
             .center_y()
             .radius(RADIUS_XS)
@@ -294,9 +298,12 @@ fn title_row(
         .gap(S6)
         .center_y()
         .a11y_hidden()
-        .children(dot_color.map(ui::dot))
+        // Keyed so the title keeps its identity when the dot comes or goes,
+        // rather than inheriting the dot's position and accent fill.
+        .children(dot_color.map(|color| ui::dot(color).key("dot")))
         .child(
             text(thread_title(thread))
+                .key("title")
                 .font(t.panel_row)
                 .color(title_ink)
                 .group_color(t.text_strong)

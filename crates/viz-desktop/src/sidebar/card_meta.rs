@@ -30,10 +30,15 @@ pub(super) fn metadata_row(
         .a11y_hidden();
     if let Some(branch) = branch {
         if thread.worktree.is_some() {
-            left = left.child(icon(&ui::GIT_BRANCH, 11.0).color(t.faint));
+            left = left.child(
+                icon(&ui::GIT_BRANCH, 11.0)
+                    .key("branch-icon")
+                    .color(t.faint),
+            );
         }
         left = left.child(
             text(branch)
+                .key("branch")
                 .font(t.small)
                 .color(t.faint)
                 .truncate()
@@ -45,12 +50,14 @@ pub(super) fn metadata_row(
     if thread.status == ThreadStatus::Failed {
         right = right.child(
             icon(&ui::CIRCLE_ALERT, ICON_SMALL)
+                .key("failed")
                 .color(t.danger)
                 .help("Last run failed"),
         );
     }
     right = right.child(
         icon(ui::harness_icon(&thread.harness), ICON_MD)
+            .key("harness")
             .color(if selected { t.text } else { t.icon_muted })
             .group_color(t.text)
             .help(&thread.harness_name),
