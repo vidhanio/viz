@@ -1,11 +1,11 @@
 //! The TUI's state and its response to input and server changes.
 //!
 //! The app never performs I/O. It records [`Effect`]s, which the run loop
-//! executes against the client and answers with [`Outcome`]s, and it queues
-//! scrollback output for the next frame.
+//! executes against the client and answers with [`Outcome`]s, and it keeps the
+//! current thread's full transcript in memory for whole-document rendering.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -15,12 +15,12 @@ use ratatui::text::Line;
 use viz_client::{
     core::Change,
     protocol::{
-        AnswerRequest, Body, CancelTask, ConfigureThread, DeleteThread, Entry, EntryData, EntryId,
-        FileRoot, FileSearchKind, FileSearchMatch, ForkThread, Forked, FormValue, GitStatus,
-        Harness, HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue,
-        Placement, Prompt, PromptRef, RequestBody, RequestState, RunRequest, SearchHit, SendMode,
-        TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TranscriptEntry,
-        TriageThread, UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget, limits,
+        AnswerRequest, CancelTask, ConfigureThread, DeleteThread, EntryData, EntryId, FileRoot,
+        FileSearchKind, FileSearchMatch, ForkThread, Forked, FormValue, GitStatus, Harness,
+        HarnessRequestId, LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement,
+        Prompt, PromptRef, RequestBody, RequestState, RunRequest, SearchHit, SendMode, TaskId,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
+        UpdateThread, UsageCost, WorkspaceSnapshot, Worktree, WorktreeTarget,
     },
 };
 
@@ -38,10 +38,8 @@ use super::{
     editor::Editor,
     osc,
     picker::Picker,
-    render,
-    terminal::History,
-    theme,
-    transcript::Transcript,
+    render, theme,
+    transcript::{Ingested, Transcript},
 };
 
 /// The thread picker's title.
@@ -151,6 +149,7 @@ pub enum Outcome {
     },
     Moved(Moved),
     Hydrated {
+        thread: ThreadId,
         entry: EntryId,
         data: Result<Box<EntryData>, String>,
     },
@@ -223,14 +222,6 @@ struct Mention {
     target: PromptRef,
 }
 
-/// An entry on its way to scrollback.
-#[derive(Debug)]
-pub struct Outgoing {
-    pub entry: Entry,
-    /// Whether its full content is still being fetched.
-    pub waiting: bool,
-}
-
 /// Progress through answering the first pending request.
 #[derive(Debug)]
 pub struct Answering {
@@ -263,11 +254,11 @@ pub struct App {
     mentions: Vec<Mention>,
     /// The watched checkout's status.
     pub git: Option<GitStatus>,
-    /// Final entries on their way to scrollback, in order.
-    pub outbox: VecDeque<Outgoing>,
     files_generation: u64,
-    /// Scrollback output for the next frame.
-    pub history: Vec<History>,
+    /// Bumped when `state.cwd` changes, invalidating cached tool headers.
+    pub cwd_generation: u64,
+    /// Force a clear and full redraw on the next frame (e.g., thread switch).
+    pub reset_screen: bool,
     /// Position-independent sequences for the next frame.
     pub control: Vec<String>,
     effects: Vec<Effect>,
@@ -315,9 +306,9 @@ impl App {
             },
             mentions: Vec::new(),
             git: None,
-            outbox: VecDeque::new(),
             files_generation: 0,
-            history: Vec::new(),
+            cwd_generation: 0,
+            reset_screen: false,
             control: Vec::new(),
             effects: vec![Effect::Job(Job::Harnesses)],
             launching: false,
@@ -424,12 +415,17 @@ impl App {
             }
             Change::ThreadSnapshot { thread, state } if Some(thread) == self.thread => {
                 let state = *state;
-                self.transcript
+                let ingested = self
+                    .transcript
                     .baseline(state.page.entries, state.state.live.clone());
                 self.set_state(state.state);
+                self.apply_ingested(ingested);
             }
             Change::Thread { thread, change } if Some(thread) == self.thread => match change {
-                ThreadChange::Append(entries) => self.transcript.append(entries),
+                ThreadChange::Append(entries) => {
+                    let ingested = self.transcript.append(entries);
+                    self.apply_ingested(ingested);
+                }
                 ThreadChange::State(state) => self.set_state(*state),
                 ThreadChange::Live(delta) => self.transcript.live(delta),
             },
@@ -437,7 +433,6 @@ impl App {
             Change::Harnesses => self.effects.push(Effect::Job(Job::Harnesses)),
             Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
         }
-        self.write_ready();
     }
 
     pub fn on_outcome(&mut self, outcome: Outcome) {
@@ -447,15 +442,13 @@ impl App {
                 self.settings.register = false;
                 self.thread = Some(launched.thread);
                 self.state = None;
-                self.transcript.reset();
-                self.outbox.clear();
                 self.effects.push(Effect::Watch(launched.thread));
             }
             Outcome::Forked(forked) => {
-                self.say(Line::styled("Forked into a new thread", theme::dim()));
                 // A fork keeps its source's title.
                 let title = self.title().map(str::to_owned);
                 self.switch_to(forked.thread, title);
+                self.say(Line::styled("Forked into a new thread", theme::dim()));
                 if let Some(prompt) = forked.prompt {
                     self.editor.set_text(prompt.display_text());
                 }
@@ -500,7 +493,11 @@ impl App {
                     );
                 self.say(Line::styled(format!("Moved to {place}"), theme::dim()));
             }
-            Outcome::Hydrated { entry, data } => self.hydrated(entry, data),
+            Outcome::Hydrated {
+                thread,
+                entry,
+                data,
+            } => self.hydrated(thread, entry, data),
             Outcome::Worktrees(worktrees) => self.pick_worktree(&worktrees),
             Outcome::Search { query, hits } => self.pick_search(&query, hits),
             Outcome::Done => {}
@@ -546,6 +543,9 @@ impl App {
         } else {
             self.run_started = None;
         }
+        if self.state.as_ref().map(|prev| prev.cwd.as_str()) != Some(state.cwd.as_str()) {
+            self.cwd_generation = self.cwd_generation.wrapping_add(1);
+        }
         self.state = Some(state);
         let pending = self.request().map(|request| request.id);
         if pending.as_ref() != self.answering.as_ref().map(|answering| &answering.request) {
@@ -563,136 +563,57 @@ impl App {
         }
     }
 
-    /// Queues the entries that are final for scrollback. An entry the server
-    /// trimmed for the control channel waits for its full content when that
-    /// is small enough to fetch without asking, and later entries wait
-    /// behind it, because scrollback cannot be rewritten.
-    fn write_ready(&mut self) {
-        for ready in self.transcript.drain_ready() {
-            let waiting = self.thread.is_some_and(|thread| {
-                let fetch = ready
-                    .entry
-                    .full
-                    .is_some_and(|size| size <= limits::AUTO_HYDRATE_ENTRY_BYTES);
-                if fetch {
-                    self.effects.push(Effect::Job(Job::Hydrate {
-                        thread,
-                        entry: ready.entry.id,
-                        payload: ready.payload,
-                    }));
-                }
-                fetch
-            });
-            self.outbox.push_back(Outgoing {
-                entry: ready.entry,
-                waiting,
-            });
+    /// Applies side effects from newly ingested transcript entries and starts
+    /// non-blocking hydration fetches for trimmed entries.
+    fn apply_ingested(&mut self, ingested: Ingested) {
+        if ingested.prompt_committed {
+            self.pending_prompt = None;
+            // A prompt mark tells the terminal a new prompt began, which
+            // drops working and blocked status records.
+            self.reported = None;
+            self.reported_agents.clear();
         }
-        self.flush_outbox();
-    }
-
-    /// Writes the queued entries up to the first still waiting.
-    fn flush_outbox(&mut self) {
-        while self
-            .outbox
-            .front()
-            .is_some_and(|outgoing| !outgoing.waiting)
-        {
-            if let Some(outgoing) = self.outbox.pop_front() {
-                self.write_entry(&outgoing.entry);
+        if let Some(answer) = ingested.last_answer {
+            self.last_answer = Some(answer);
+        }
+        if let Some(cost) = ingested.cost {
+            self.cost = Some(cost);
+        }
+        if let Some(thread) = self.thread {
+            for request in ingested.hydrate {
+                self.effects.push(Effect::Job(Job::Hydrate {
+                    thread,
+                    entry: request.entry,
+                    payload: request.payload,
+                }));
             }
         }
     }
 
-    /// Replaces a queued entry with its full content, or writes it trimmed if
-    /// the fetch failed.
-    fn hydrated(&mut self, entry: EntryId, data: Result<Box<EntryData>, String>) {
-        let Some(outgoing) = self
-            .outbox
-            .iter_mut()
-            .find(|outgoing| outgoing.entry.id == entry)
-        else {
+    /// Replaces a stored entry with its full content in place, or leaves it
+    /// trimmed if the fetch failed.
+    fn hydrated(&mut self, thread: ThreadId, entry: EntryId, data: Result<Box<EntryData>, String>) {
+        if self.thread != Some(thread) {
             return;
-        };
-        outgoing.waiting = false;
+        }
         match data {
             Ok(data) => {
-                let complete = match (*data, &mut outgoing.entry.data) {
-                    (
-                        EntryData::ToolUpdate { record, .. },
-                        EntryData::Transcript(TranscriptEntry {
-                            body: Body::Tool(tool),
-                            ..
-                        }),
-                    ) => {
-                        *tool = record;
-                        true
-                    }
-                    (EntryData::ToolUpdate { .. }, _) => false,
-                    (data, current) => {
-                        *current = data;
-                        true
-                    }
-                };
-                if complete {
-                    outgoing.entry.full = None;
+                if let Some(answer) = self.transcript.hydrate(entry, *data) {
+                    self.last_answer = Some(answer);
                 }
             }
             Err(error) => tracing::debug!(%error, "couldn't fetch a full entry"),
         }
-        self.flush_outbox();
     }
 
-    fn write_entry(&mut self, entry: &Entry) {
-        let cwd = self.state.as_ref().map(|state| state.cwd.as_str());
-        let lines = render::entry(entry, self.options, cwd);
-        match &entry.data {
-            EntryData::Prompt { .. } => {
-                self.pending_prompt = None;
-                self.history.push(History::Lines(vec![Line::default()]));
-                self.history
-                    .push(History::Raw(osc::mark(osc::Mark::PromptStart)));
-                self.history.push(History::Lines(lines));
-                self.history
-                    .push(History::Raw(osc::mark(osc::Mark::OutputStart)));
-                // A prompt mark tells the terminal a new prompt began, which
-                // drops working and blocked status records.
-                self.reported = None;
-                self.reported_agents.clear();
-                return;
-            }
-            EntryData::Run(end) => {
-                if let Some(answer) = &end.answer {
-                    self.last_answer = Some(answer.clone());
-                }
-                if let Some(cost) = end.usage.as_ref().and_then(|usage| usage.cost.clone()) {
-                    self.cost = Some(cost);
-                }
-                if !lines.is_empty() {
-                    self.history.push(History::Lines(vec![Line::default()]));
-                    self.history.push(History::Lines(lines));
-                }
-                self.history
-                    .push(History::Raw(osc::mark(osc::Mark::TurnEnd)));
-                return;
-            }
-            EntryData::Transcript(transcript) => {
-                if let viz_client::protocol::Body::Text(segment) = &transcript.body {
-                    self.last_answer = Some(segment.text.clone());
-                }
-            }
-            _ => {}
-        }
-        if !lines.is_empty() {
-            self.history.push(History::Lines(vec![Line::default()]));
-            self.history.push(History::Lines(lines));
-        }
-    }
-
-    /// Writes a line of the TUI's own to scrollback.
+    /// Appends a single TUI-local line to the transcript.
     pub fn say(&mut self, line: Line<'static>) {
-        self.history
-            .push(History::Lines(vec![Line::default(), line]));
+        self.transcript.push_note(vec![line]);
+    }
+
+    /// Appends a block of TUI-local lines to the transcript.
+    pub(super) fn say_lines(&mut self, lines: Vec<Line<'static>>) {
+        self.transcript.push_note(lines);
     }
 
     fn flash(&mut self, text: impl Into<String>) {
@@ -733,6 +654,18 @@ impl App {
             out.push(osc::working_directory(&self.ctx.hostname, &cwd));
             self.reported_cwd = Some(cwd);
         }
+        out
+    }
+
+    /// Active OSC 7501 status sequences to re-emit after a full clear and
+    /// redraw, which replays OSC 133 prompt marks.
+    pub fn reassert_reports(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(status) = &self.reported {
+            out.push(osc::program_status(status));
+            out.push(osc::progress(status.state));
+        }
+        out.extend(self.reassert_agent_reports());
         out
     }
 
@@ -1248,14 +1181,11 @@ impl App {
         self.pending_prompt = None;
         self.git = None;
         self.transcript.reset();
-        self.outbox.clear();
+        self.reset_screen = true;
         let title = title
             .or_else(|| self.summary().map(|summary| summary.title.clone()))
             .unwrap_or_else(|| thread.short());
-        self.history.push(History::Lines(vec![
-            Line::default(),
-            Line::styled(format!("── {title} ──"), theme::dim()),
-        ]));
+        self.say(Line::styled(format!("── {title} ──"), theme::dim()));
         self.effects.push(Effect::Watch(thread));
     }
 }
@@ -1346,53 +1276,50 @@ mod tests {
         assert!(app.completion.is_none());
     }
 
-    fn history_text(app: &App) -> String {
-        app.history
-            .iter()
-            .filter_map(|item| match item {
-                History::Lines(lines) => Some(lines),
-                History::Raw(_) => None,
-            })
-            .flatten()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn transcript_text(app: &App) -> String {
+        let cwd = app.state.as_ref().map(|state| state.cwd.as_str());
+        app.transcript.plain_text(app.options, cwd)
     }
 
-    fn finished_tool(key: &str, output: &str) -> TranscriptEntry {
+    fn finished_tool(key: &str, output: &str) -> viz_client::protocol::TranscriptEntry {
         let mut tool = viz_client::protocol::ToolCall::new(key.to_owned());
         tool.title = "build".to_owned();
         tool.status = viz_client::protocol::ToolCallStatus::Completed;
         tool.display_output = Some(output.to_owned());
-        TranscriptEntry {
+        viz_client::protocol::TranscriptEntry {
             key: key.to_owned(),
             order: 0,
-            body: Body::Tool(Box::new(tool)),
+            body: viz_client::protocol::Body::Tool(Box::new(tool)),
         }
     }
 
     #[test]
-    fn trimmed_entries_wait_for_their_full_content() {
+    fn trimmed_entries_render_immediately_and_hydrate_in_place() {
         let mut app = app();
-        app.thread = Some(ThreadId::from_u128(1));
+        let thread = ThreadId::from_u128(1);
+        app.thread = Some(thread);
         app.take_effects();
         let trimmed = EntryId::from_u128(1);
-        app.transcript.append([
-            Entry {
-                id: trimmed,
-                full: Some(2_000),
-                data: EntryData::Transcript(finished_tool("t:0", "first lines")),
-            },
-            Entry {
-                id: EntryId::from_u128(2),
-                full: None,
-                data: EntryData::Continued,
-            },
-        ]);
-        app.write_ready();
+        app.on_change(Change::Thread {
+            thread,
+            change: ThreadChange::Append(vec![
+                viz_client::protocol::Entry {
+                    id: trimmed,
+                    full: Some(2_000),
+                    data: EntryData::Transcript(finished_tool("t:0", "first lines")),
+                },
+                viz_client::protocol::Entry {
+                    id: EntryId::from_u128(2),
+                    full: None,
+                    data: EntryData::Continued,
+                },
+            ]),
+        });
+        let initial = transcript_text(&app);
+        assert!(initial.contains("first lines"));
         assert!(
-            app.history.is_empty(),
-            "later entries wait behind the fetch"
+            initial.contains("continued"),
+            "later entries render without blocking on hydration"
         );
         assert!(app.take_effects().iter().any(|effect| matches!(
             effect,
@@ -1400,32 +1327,35 @@ mod tests {
         )));
 
         let full = EntryData::Transcript(finished_tool("t:0", "first lines\nthe real ending"));
-        app.hydrated(trimmed, Ok(Box::new(full)));
-        let text = history_text(&app);
+        app.hydrated(thread, trimmed, Ok(Box::new(full)));
+        let text = transcript_text(&app);
         assert!(text.contains("the real ending"));
         assert!(!text.contains("shortened by the server"));
-        assert!(text.contains("continued"), "the held entry follows");
-        assert!(app.outbox.is_empty());
+        assert!(text.contains("continued"));
     }
 
     #[test]
     fn hydrated_tool_output_over_preview_cap_shows_real_ending() {
         let mut app = app();
-        app.thread = Some(ThreadId::from_u128(1));
+        let thread = ThreadId::from_u128(1);
+        app.thread = Some(thread);
         let trimmed = EntryId::from_u128(1);
-        app.transcript.append([Entry {
-            id: trimmed,
-            full: Some(20_000),
-            data: EntryData::Transcript(finished_tool("t:0", "prefix")),
-        }]);
-        app.write_ready();
+        app.on_change(Change::Thread {
+            thread,
+            change: ThreadChange::Append(vec![viz_client::protocol::Entry {
+                id: trimmed,
+                full: Some(20_000),
+                data: EntryData::Transcript(finished_tool("t:0", "prefix")),
+            }]),
+        });
 
         let big = format!("{}\nfinal marker line", "x".repeat(12_000));
         app.hydrated(
+            thread,
             trimmed,
             Ok(Box::new(EntryData::Transcript(finished_tool("t:0", &big)))),
         );
-        let text = history_text(&app);
+        let text = transcript_text(&app);
         assert!(
             text.contains("final marker line"),
             "expected the real ending past 8k chars, got: {text}"
@@ -1433,20 +1363,71 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_fetch_writes_the_trimmed_entry() {
+    fn a_failed_fetch_keeps_the_trimmed_entry() {
         let mut app = app();
-        app.thread = Some(ThreadId::from_u128(1));
+        let thread = ThreadId::from_u128(1);
+        app.thread = Some(thread);
         let trimmed = EntryId::from_u128(1);
-        app.transcript.append([Entry {
-            id: trimmed,
-            full: Some(2_000),
-            data: EntryData::Transcript(finished_tool("t:0", "first lines")),
-        }]);
-        app.write_ready();
-        app.hydrated(trimmed, Err("gone".to_owned()));
-        let text = history_text(&app);
+        app.on_change(Change::Thread {
+            thread,
+            change: ThreadChange::Append(vec![viz_client::protocol::Entry {
+                id: trimmed,
+                full: Some(2_000),
+                data: EntryData::Transcript(finished_tool("t:0", "first lines")),
+            }]),
+        });
+        app.hydrated(thread, trimmed, Err("gone".to_owned()));
+        let text = transcript_text(&app);
         assert!(text.contains("first lines"));
         assert!(text.contains("shortened by the server; the full entry is 2 KB"));
+    }
+
+    #[test]
+    fn ctrl_o_and_ctrl_t_rerender_earlier_transcript_entries() {
+        let mut app = app();
+        let thread = ThreadId::from_u128(1);
+        app.thread = Some(thread);
+        let output = (1..=12)
+            .map(|n| format!("line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.on_change(Change::Thread {
+            thread,
+            change: ThreadChange::Append(vec![
+                viz_client::protocol::Entry {
+                    id: EntryId::from_u128(1),
+                    full: None,
+                    data: EntryData::Transcript(viz_client::protocol::TranscriptEntry {
+                        key: "t:0".into(),
+                        order: 0,
+                        body: viz_client::protocol::Body::Thought(viz_client::protocol::Segment {
+                            text: "first thought\nsecond thought detail".into(),
+                            message: "m".into(),
+                            started_at: None,
+                            ended_at: None,
+                        }),
+                    }),
+                },
+                viz_client::protocol::Entry {
+                    id: EntryId::from_u128(2),
+                    full: None,
+                    data: EntryData::Transcript(finished_tool("t:1", &output)),
+                },
+            ]),
+        });
+
+        let collapsed = transcript_text(&app);
+        assert!(!collapsed.contains("second thought detail"));
+        assert!(!collapsed.contains("line-1\n"));
+        assert!(collapsed.contains("ctrl+o to expand"));
+
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+
+        let expanded = transcript_text(&app);
+        assert!(expanded.contains("second thought detail"));
+        assert!(expanded.contains("line-1"));
+        assert!(!expanded.contains("ctrl+o to expand"));
     }
 
     #[test]

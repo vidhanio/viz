@@ -12,7 +12,6 @@ use super::{App, Choice, Effect, Job};
 use crate::{
     osc,
     picker::{Item, Picker, truncate},
-    terminal::History,
     theme,
 };
 
@@ -237,14 +236,11 @@ impl App {
         } else {
             format!("  {} · on {}", standing.label(), task.environment)
         };
-        let mut lines = vec![
-            Line::default(),
-            Line::from(vec![
-                Span::styled("◆ ", theme::accent()),
-                Span::styled(task.title.clone(), theme::bold()),
-                Span::styled(meta, theme::dim()),
-            ]),
-        ];
+        let mut lines = vec![Line::from(vec![
+            Span::styled("◆ ", theme::accent()),
+            Span::styled(task.title.clone(), theme::bold()),
+            Span::styled(meta, theme::dim()),
+        ])];
         let body = task.error.as_deref().or(task.result.as_deref());
         lines.extend(body.into_iter().flat_map(str::lines).map(|line| {
             Line::styled(
@@ -256,7 +252,7 @@ impl App {
                 },
             )
         }));
-        self.history.push(History::Lines(lines));
+        self.say_lines(lines);
     }
 
     /// Opens the thread that started this one.
@@ -313,6 +309,26 @@ impl App {
             out.push(osc::clear_agent(gone));
         }
         self.reported_agents = next;
+        out
+    }
+
+    /// Re-emits currently tracked child agent status records, for full redraws
+    /// that replay OSC 133 prompt marks.
+    pub(super) fn reassert_agent_reports(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for agent in self.agents() {
+            let Some(&state) = self.reported_agents.get(&agent.key) else {
+                continue;
+            };
+            out.push(osc::agent_status(
+                &agent.key,
+                &osc::Status {
+                    state,
+                    title: Some(agent.title),
+                    message: agent.outcome,
+                },
+            ));
+        }
         out
     }
 }
@@ -512,24 +528,14 @@ mod tests {
         assert_eq!(app.thread, Some(parent));
         app.take_effects();
 
-        // Picking the remote task describes it in scrollback.
-        app.history.clear();
+        // Picking the remote task describes it in the transcript.
+        app.transcript.reset();
         app.run(Builtin::Agents, "");
         let mut pick = app.pick.take().expect("subagents picker");
         pick.down();
         app.chose(pick);
         assert_eq!(app.thread, Some(parent));
-        let rendered = app
-            .history
-            .iter()
-            .filter_map(|item| match item {
-                History::Lines(lines) => Some(lines),
-                History::Raw(_) => None,
-            })
-            .flatten()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let rendered = app.transcript.plain_text(app.options, None);
         assert!(rendered.contains("Deploy"));
         assert!(rendered.contains("on prod"));
         assert!(rendered.contains("timeout"));
@@ -621,20 +627,20 @@ mod tests {
         );
         app.thread = Some(parent);
 
-        let (lines, _) = view::region(&mut app, 100, 30);
-        let screen = lines
+        let (rows, _) = view::document(&mut app, 100);
+        let screen = rows
             .iter()
-            .map(ToString::to_string)
+            .map(crate::terminal::RenderedRow::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen.contains("Audit · has a question"));
         assert!(screen.contains("Subagent: Bench"));
 
         app.thread = Some(child);
-        let (lines, _) = view::region(&mut app, 100, 30);
-        let screen = lines
+        let (rows, _) = view::document(&mut app, 100);
+        let screen = rows
             .iter()
-            .map(ToString::to_string)
+            .map(crate::terminal::RenderedRow::plain_text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen.contains("↳ Audit"));

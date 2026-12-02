@@ -1,5 +1,5 @@
-//! The live region: the unfinished tail of the turn, then status, requests,
-//! the editor, suggestions, and the footer.
+//! The full rendered document: the thread transcript, live tail, status,
+//! requests, editor, suggestions, and footer.
 
 use std::time::Instant;
 
@@ -13,9 +13,9 @@ use viz_client::protocol::{RequestBody, WorktreeTarget, question_fields};
 use super::{
     app::{Agent, App, CompletionKind, Standing, request_choices},
     picker::truncate,
-    render, theme,
-    transcript::Tail,
-    wrap,
+    render,
+    terminal::{RenderedRow, encode_rows},
+    theme, wrap,
 };
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -24,10 +24,20 @@ const SUGGESTIONS: usize = 8;
 /// Queued inputs listed above the editor.
 const QUEUED: usize = 3;
 
-/// The region's lines, each at most `width` wide, and the cursor.
-pub fn region(app: &mut App, width: u16, height: u16) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+/// The full document's wrapped, encoded rows and optional editor/picker cursor.
+pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, u16)>) {
+    let cwd = app.state.as_ref().map(|state| state.cwd.clone());
+    let mut rows = app.transcript.render_rows(
+        width,
+        app.options,
+        cwd.as_deref(),
+        app.cwd_generation,
+        app.pending_prompt.as_deref(),
+        true,
+    );
+
     let mut bottom: Vec<Line<'static>> = Vec::new();
-    let mut cursor = None;
+    let mut cursor: Option<(usize, u16)> = None;
 
     bottom.extend(status(app, width));
     bottom.extend(agents(app, width));
@@ -37,7 +47,7 @@ pub fn region(app: &mut App, width: u16, height: u16) -> (Vec<Line<'static>>, Op
     if let Some(pick) = &app.pick {
         let (lines, (row, column)) = (pick.lines(width), pick.cursor());
         bottom.push(rule(width, theme::dim()));
-        cursor = Some((offset(&bottom) + row, column));
+        cursor = Some((bottom.len() + usize::from(row), column));
         bottom.extend(lines);
     } else {
         let typing = app.answering.is_none()
@@ -51,7 +61,7 @@ pub fn region(app: &mut App, width: u16, height: u16) -> (Vec<Line<'static>>, Op
         bottom.push(rule(width, theme::thinking_level(thinking.as_deref())));
         let (lines, (row, column)) = editor(app, width);
         if typing {
-            cursor = Some((offset(&bottom) + row, column));
+            cursor = Some((bottom.len() + usize::from(row), column));
         }
         bottom.extend(lines);
         bottom.push(rule(width, theme::thinking_level(thinking.as_deref())));
@@ -59,51 +69,30 @@ pub fn region(app: &mut App, width: u16, height: u16) -> (Vec<Line<'static>>, Op
     }
     bottom.extend(footer(app, width));
 
-    let budget = usize::from(height.saturating_sub(1)).saturating_sub(bottom.len());
-    let mut tail = tail(app, width);
-    if tail.len() > budget {
-        tail.drain(..tail.len() - budget);
+    let bottom_rows = encode_rows(&bottom, width);
+    if !rows.is_empty() && !bottom_rows.is_empty() {
+        rows.push(RenderedRow::blank());
     }
-    let shift = u16::try_from(tail.len()).unwrap_or(u16::MAX);
-    tail.extend(bottom);
-    (tail, cursor.map(|(row, column)| (row + shift, column)))
+    let shift = rows.len();
+    rows.extend(bottom_rows);
+    (rows, cursor.map(|(row, column)| (row + shift, column)))
 }
 
-fn offset(lines: &[Line<'_>]) -> u16 {
-    u16::try_from(lines.len()).unwrap_or(u16::MAX)
+/// The transcript without live chrome, drawn on exit so scrollback stays clean.
+pub fn final_transcript(app: &mut App, width: u16) -> Vec<RenderedRow> {
+    let cwd = app.state.as_ref().map(|state| state.cwd.clone());
+    app.transcript.render_rows(
+        width,
+        app.options,
+        cwd.as_deref(),
+        app.cwd_generation,
+        None,
+        false,
+    )
 }
 
 fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
-}
-
-/// The submitted prompt and the turn's unfinished entries, wrapped.
-fn tail(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if let Some(prompt) = &app.pending_prompt {
-        lines.push(Line::default());
-        lines.extend(render::prompt_lines(prompt));
-    }
-    // Final entries still fetching their full content come first.
-    let outgoing = app
-        .outbox
-        .iter()
-        .map(|outgoing| Tail::Committed(&outgoing.entry));
-    let cwd = app.state.as_ref().map(|state| state.cwd.as_str());
-    for row in outgoing.chain(app.transcript.tail()) {
-        let rendered = match row {
-            Tail::Committed(entry) => render::entry(entry, app.options, cwd),
-            Tail::Live(entry) => render::transcript(entry, app.options, cwd),
-        };
-        if !rendered.is_empty() {
-            lines.push(Line::default());
-            lines.extend(rendered);
-        }
-    }
-    if !lines.is_empty() {
-        lines.push(Line::default());
-    }
-    wrap::lines(&lines, width)
 }
 
 fn status(app: &App, width: u16) -> Vec<Line<'static>> {

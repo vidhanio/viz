@@ -16,7 +16,7 @@ use viz_client::{
 use super::{markdown, theme};
 
 /// Display choices the user toggles.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Show thinking in full rather than its first line.
     pub thinking: bool,
@@ -158,7 +158,11 @@ fn tool(tool: &ToolCall, expanded: bool, cwd: Option<&str>) -> Vec<Line<'static>
     let diffs: Vec<&ToolDiff> = tool.diffs().collect();
     if !diffs.is_empty() {
         for diff in diffs {
-            lines.extend(diff_lines(diff, if expanded { EXPANDED_LINES } else { 12 }));
+            lines.extend(diff_lines(
+                diff,
+                if expanded { EXPANDED_LINES } else { 12 },
+                expanded,
+            ));
         }
         return lines;
     }
@@ -173,7 +177,7 @@ fn tool(tool: &ToolCall, expanded: bool, cwd: Option<&str>) -> Vec<Line<'static>
         } else {
             theme::dim()
         };
-        lines.extend(preview(output, limit, output_style));
+        lines.extend(preview(output, limit, expanded, output_style));
     }
     if let Some(exit) = &tool.exit
         && exit.code.is_some_and(|code| code != 0)
@@ -203,15 +207,17 @@ fn tool_header(tool: &ToolCall, cwd: Option<&str>) -> Vec<Span<'static>> {
 }
 
 /// The last `limit` lines of `output`, indented under the tool.
-fn preview(output: &str, limit: usize, style: Style) -> Vec<Line<'static>> {
+fn preview(output: &str, limit: usize, expanded: bool, style: Style) -> Vec<Line<'static>> {
     let lines: Vec<&str> = output.lines().collect();
     let skipped = lines.len().saturating_sub(limit);
     let mut out = Vec::new();
     if skipped > 0 {
-        out.push(Line::styled(
-            format!("  … {skipped} earlier lines (ctrl+o to expand)"),
-            theme::dim(),
-        ));
+        let note = if expanded {
+            format!("  … {skipped} earlier lines")
+        } else {
+            format!("  … {skipped} earlier lines (ctrl+o to expand)")
+        };
+        out.push(Line::styled(note, theme::dim()));
     }
     out.extend(
         lines[skipped..]
@@ -221,7 +227,7 @@ fn preview(output: &str, limit: usize, style: Style) -> Vec<Line<'static>> {
     out
 }
 
-fn diff_lines(diff: &ToolDiff, limit: usize) -> Vec<Line<'static>> {
+fn diff_lines(diff: &ToolDiff, limit: usize, expanded: bool) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(vec![
         Span::raw("  "),
         Span::styled(diff.path.clone(), theme::accent()),
@@ -263,10 +269,12 @@ fn diff_lines(diff: &ToolDiff, limit: usize) -> Vec<Line<'static>> {
         }
     }
     if hidden > 0 {
-        lines.push(Line::styled(
-            format!("  … {hidden} more lines (ctrl+o to expand)"),
-            theme::dim(),
-        ));
+        let note = if expanded {
+            format!("  … {hidden} more lines")
+        } else {
+            format!("  … {hidden} more lines (ctrl+o to expand)")
+        };
+        lines.push(Line::styled(note, theme::dim()));
     }
     lines
 }

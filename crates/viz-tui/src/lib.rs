@@ -1,10 +1,10 @@
 //! viz's terminal client: a coding agent on one thread at a time, rendered
 //! inline. The `viz` binary runs it as `viz tui`.
 //!
-//! [`app`] holds the state and decides what to do, [`view`] lays out the live
-//! region, and [`terminal`] writes frames. This module connects them to the
-//! client library: it executes effects as requests, feeds server changes back,
-//! and reconnects after the connection drops.
+//! [`app`] holds the state and decides what to do, [`view`] lays out the
+//! document, and [`terminal`] writes differential frames. This module connects
+//! them to the client library: it executes effects as requests, feeds server
+//! changes back, and reconnects after the connection drops.
 
 mod app;
 mod commands;
@@ -143,7 +143,8 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
     }
     .run()
     .await;
-    terminal.leave(&app.farewell())?;
+    let final_rows = view::final_transcript(&mut app, terminal.width());
+    terminal.leave(final_rows, &app.farewell())?;
     result
 }
 
@@ -213,13 +214,15 @@ impl Session<'_> {
     }
 
     fn draw(&mut self) -> std::io::Result<()> {
-        let (region, cursor) =
-            view::region(self.app, self.terminal.width(), self.terminal.height());
+        let (rows, cursor) = view::document(self.app, self.terminal.width());
+        let control = self.app.reports();
+        let reassert_control = self.app.reassert_reports();
         let frame = Frame {
-            history: std::mem::take(&mut self.app.history),
-            control: self.app.reports(),
-            region,
+            control,
+            reassert_control,
+            rows,
             cursor,
+            reset: std::mem::take(&mut self.app.reset_screen),
         };
         self.terminal.draw(frame)
     }
@@ -432,10 +435,11 @@ const fn job_action(job: &Job) -> &'static str {
 }
 
 /// The outcome of a job that could not run. A failed fetch still reports back,
-/// so the entry waiting on it is written trimmed.
+/// so the entry remains displayed trimmed.
 const fn failure(job: &Job, error: String) -> Outcome {
     match job {
-        Job::Hydrate { entry, .. } => Outcome::Hydrated {
+        Job::Hydrate { thread, entry, .. } => Outcome::Hydrated {
+            thread: *thread,
             entry: *entry,
             data: Err(error),
         },
@@ -523,13 +527,13 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
                 generation,
                 files: list.files,
             }),
-        // A failed fetch is reported in the outcome, which writes the entry
-        // trimmed instead.
+        // A failed fetch is reported in the outcome, leaving the entry trimmed.
         Job::Hydrate {
             thread,
             entry,
             payload,
         } => Ok(Outcome::Hydrated {
+            thread,
             entry,
             data: hydrate(content, thread, payload).await,
         }),

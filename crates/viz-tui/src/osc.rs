@@ -144,13 +144,12 @@ pub enum Mark {
     TurnEnd,
 }
 
-pub fn mark(mark: Mark) -> String {
-    let code = match mark {
-        Mark::PromptStart => "A",
-        Mark::OutputStart => "C",
-        Mark::TurnEnd => "D",
-    };
-    format!("{OSC}133;{code}{ST}")
+pub const fn mark_str(mark: Mark) -> &'static str {
+    match mark {
+        Mark::PromptStart => "\x1b]133;A\x1b\\",
+        Mark::OutputStart => "\x1b]133;C\x1b\\",
+        Mark::TurnEnd => "\x1b]133;D\x1b\\",
+    }
 }
 
 /// OSC 52 clipboard write.

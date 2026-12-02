@@ -11,9 +11,7 @@ use viz_client::protocol::{
 use super::{App, Effect, Job};
 use crate::{
     commands::{self, Builtin},
-    osc, render,
-    terminal::History,
-    theme,
+    osc, render, theme,
 };
 
 impl App {
@@ -74,17 +72,14 @@ impl App {
             }
             Builtin::Delete => self.confirm_delete(),
             Builtin::Hotkeys => {
-                let mut lines = vec![
-                    Line::default(),
-                    Line::styled("Keyboard shortcuts", theme::bold()),
-                ];
+                let mut lines = vec![Line::styled("Keyboard shortcuts", theme::bold())];
                 lines.extend(commands::HOTKEYS.iter().map(|(keys, action)| {
                     Line::from(vec![
                         Span::styled(format!("  {keys:<24}"), theme::accent()),
                         Span::styled((*action).to_owned(), theme::dim()),
                     ])
                 }));
-                self.history.push(History::Lines(lines));
+                self.say_lines(lines);
             }
             Builtin::Quit => self.effects.push(Effect::Quit),
         }
@@ -104,11 +99,8 @@ impl App {
         self.last_answer = None;
         self.settings.title = None;
         self.transcript.reset();
-        self.outbox.clear();
-        self.history.push(History::Lines(vec![
-            Line::default(),
-            Line::styled(label.to_owned(), theme::dim()),
-        ]));
+        self.reset_screen = true;
+        self.say(Line::styled(label.to_owned(), theme::dim()));
     }
 
     fn triage(&mut self, action: TriageAction, done: &str) {
@@ -137,17 +129,14 @@ impl App {
             return;
         }
         let total = changes.len();
-        let mut lines = vec![
-            Line::default(),
-            Line::from(vec![
-                Span::styled(
-                    format!("{total} changed file{}", if total == 1 { "" } else { "s" }),
-                    theme::bold(),
-                ),
-                Span::styled(format!("  +{}", changes.stats.added), theme::added()),
-                Span::styled(format!(" -{}", changes.stats.removed), theme::removed()),
-            ]),
-        ];
+        let mut lines = vec![Line::from(vec![
+            Span::styled(
+                format!("{total} changed file{}", if total == 1 { "" } else { "s" }),
+                theme::bold(),
+            ),
+            Span::styled(format!("  +{}", changes.stats.added), theme::added()),
+            Span::styled(format!(" -{}", changes.stats.removed), theme::removed()),
+        ])];
         let groups = [("Staged", &changes.staged), ("Unstaged", &changes.unstaged)];
         for (heading, files) in groups {
             if files.is_empty() {
@@ -181,7 +170,7 @@ impl App {
                 theme::dim(),
             ));
         }
-        self.history.push(History::Lines(lines));
+        self.say_lines(lines);
     }
 
     pub(super) fn rename(&mut self, title: &str) {
@@ -275,14 +264,16 @@ impl App {
         if let Some(cost) = &self.cost {
             rows.push(("cost", format!("{} {}", cost.amount, cost.currency)));
         }
-        let mut lines = vec![Line::default()];
-        lines.extend(rows.into_iter().map(|(label, value)| {
-            Line::from(vec![
-                Span::styled(format!("{label:<12}"), theme::dim()),
-                Span::raw(value),
-            ])
-        }));
-        self.history.push(History::Lines(lines));
+        let lines: Vec<Line<'static>> = rows
+            .into_iter()
+            .map(|(label, value)| {
+                Line::from(vec![
+                    Span::styled(format!("{label:<12}"), theme::dim()),
+                    Span::raw(value),
+                ])
+            })
+            .collect();
+        self.say_lines(lines);
     }
 }
 
