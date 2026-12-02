@@ -81,7 +81,6 @@ impl Editor {
         self.text.is_empty()
     }
 
-    #[cfg(test)]
     pub const fn cursor(&self) -> usize {
         self.cursor
     }
@@ -124,6 +123,15 @@ impl Editor {
         self.text.replace_range(range.clone(), text);
         self.cursor = range.start + text.len();
         self.goal = None;
+    }
+
+    /// Applies a replacement and moves the cursor to `cursor` (clamped to a
+    /// valid UTF-8 boundary).
+    pub fn apply_replacement(&mut self, range: Range<usize>, text: &str, cursor: usize) {
+        self.text.replace_range(range, text);
+        self.cursor = self.text.floor_char_boundary(cursor.min(self.text.len()));
+        self.goal = None;
+        self.browsing = None;
     }
 
     /// Takes the prompt with pastes expanded and records it in history.

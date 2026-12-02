@@ -208,6 +208,10 @@ pub struct Desktop {
     session_slot: Arc<OnceLock<SessionHandle>>,
     ui_slot: Arc<OnceLock<AppHandle<Self>>>,
     configure_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Pending debounced `SaveDraft` / `DeleteDraft` tasks, aborted when a
+    /// newer edit supersedes them for the same draft.
+    draft_write_tasks:
+        std::collections::HashMap<viz_client::protocol::DraftId, tokio::task::AbortHandle>,
     prefs_saver: Option<PrefsSaver>,
     last_selected: Option<ThreadId>,
     last_window_title: Option<&'static str>,
@@ -227,6 +231,7 @@ impl Desktop {
             session_slot,
             ui_slot,
             configure_lock: Arc::new(tokio::sync::Mutex::new(())),
+            draft_write_tasks: std::collections::HashMap::new(),
             prefs_saver: None,
             last_selected: None,
             last_window_title: None,
@@ -684,12 +689,35 @@ impl Desktop {
 
     pub(crate) fn update_draft_outline(&mut self) {
         self.widgets.draft_outline =
-            DraftOutline::parse(&mut self.widgets.draft, self.widgets.last_dark.get());
+            DraftOutline::parse(&self.widgets.draft, self.widgets.last_dark.get());
+    }
+
+    /// Applies a server-originated open-draft change to the editor widget
+    /// without disturbing focus or marking the draft dirty.
+    pub(crate) fn apply_remote_open_draft(&mut self) {
+        let text = std::mem::take(&mut self.model.composer.draft.text);
+        let pills = std::mem::take(&mut self.model.composer.draft.pills);
+        if self.widgets.draft.text == text && self.widgets.draft_outline.pills == pills {
+            return;
+        }
+        let focused = self.widgets.draft.focused;
+        self.replace_draft_with_pills(&text, &pills);
+        self.widgets.draft.focused = focused;
     }
 
     /// Saves the open draft to the server when its text, pills, or target
     /// changed since the server last saw it, or deletes it once blank.
     pub(crate) fn sync_open_draft(&mut self) {
+        self.sync_open_draft_with_delay(std::time::Duration::from_millis(350));
+    }
+
+    /// Immediately flushes the open draft without waiting for the debounce
+    /// delay.
+    pub(crate) fn flush_open_draft(&mut self) {
+        self.sync_open_draft_with_delay(std::time::Duration::ZERO);
+    }
+
+    fn sync_open_draft_with_delay(&mut self, delay: std::time::Duration) {
         if self.model.launch_sending() {
             return;
         }
@@ -711,11 +739,11 @@ impl Desktop {
         let prompt = crate::model::drafts::wire_prompt(&snapshot);
         if crate::model::drafts::is_blank(&prompt) {
             if self.model.composer.draft_target.take().is_some() {
-                self.write_draft(id, None);
+                self.write_draft_with_delay(id, None, delay);
             }
         } else {
             self.model.composer.draft_target = Some((id, target.clone()));
-            self.write_draft(
+            self.write_draft_with_delay(
                 id,
                 Some(viz_client::protocol::Draft {
                     id,
@@ -723,6 +751,7 @@ impl Desktop {
                     prompt,
                     updated_at: crate::model::time::now_ms(),
                 }),
+                delay,
             );
         }
     }
@@ -732,6 +761,15 @@ impl Desktop {
         &mut self,
         id: viz_client::protocol::DraftId,
         draft: Option<viz_client::protocol::Draft>,
+    ) {
+        self.write_draft_with_delay(id, draft, std::time::Duration::ZERO);
+    }
+
+    fn write_draft_with_delay(
+        &mut self,
+        id: viz_client::protocol::DraftId,
+        draft: Option<viz_client::protocol::Draft>,
+        delay: std::time::Duration,
     ) {
         let ticket = self.model.ticket();
         self.model.cache_mut().draft_writes.insert(
@@ -743,53 +781,85 @@ impl Desktop {
             },
         );
         if self.model.connected() {
-            self.spawn_write_draft(id, ticket, draft);
+            self.spawn_write_draft(id, ticket, draft, delay);
+        }
+    }
+
+    pub(crate) fn abort_draft_writes(&mut self) {
+        for (_, handle) in self.draft_write_tasks.drain() {
+            handle.abort();
         }
     }
 
     pub(crate) fn spawn_write_draft(
-        &self,
+        &mut self,
         id: viz_client::protocol::DraftId,
         ticket: crate::model::Ticket,
         draft: Option<viz_client::protocol::Draft>,
+        delay: std::time::Duration,
     ) {
-        self.spawn_rpc(
-            move |live| async move {
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                if let Some(draft) = draft {
-                    live.client
-                        .request_revisioned(&viz_client::protocol::SaveDraft { draft })
-                        .await
-                } else {
-                    live.client
-                        .request_revisioned(&viz_client::protocol::DeleteDraft { draft: id })
-                        .await
+        if let Some(previous) = self.draft_write_tasks.remove(&id) {
+            previous.abort();
+        }
+        let Some(handle) = self.session() else {
+            return;
+        };
+        let Some(live) = handle.live() else {
+            return;
+        };
+        let Some(rt) = handle.runtime() else {
+            return;
+        };
+        let Some(ui) = self.ui() else {
+            return;
+        };
+        let session_id = live.session;
+        let task = rt.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let res = if let Some(draft) = draft {
+                live.client
+                    .request_revisioned(&viz_client::protocol::SaveDraft { draft })
+                    .await
+            } else {
+                live.client
+                    .request_revisioned(&viz_client::protocol::DeleteDraft { draft: id })
+                    .await
+            };
+            ui.update(move |desktop, tx| {
+                if desktop.model.connection.live.id != session_id {
+                    return;
                 }
-            },
-            move |desktop, tx, res| match res {
-                Ok(reply) => {
-                    if let Some(write) = desktop.model.cache_mut().draft_writes.get_mut(&id)
-                        && write.ticket == ticket
-                    {
-                        write.ack = Some(reply.rev);
-                        write.draft = None;
+                match res {
+                    Ok(reply) => {
+                        if let Some(write) = desktop.model.cache_mut().draft_writes.get_mut(&id)
+                            && write.ticket == ticket
+                        {
+                            write.ack = Some(reply.rev);
+                            write.draft = None;
+                            desktop.draft_write_tasks.remove(&id);
+                        }
+                    }
+                    Err(viz_client::Error::Closed) => {}
+                    Err(error) => {
+                        let writes = &mut desktop.model.cache_mut().draft_writes;
+                        if writes.get(&id).is_some_and(|write| write.ticket == ticket) {
+                            writes.remove(&id);
+                            desktop.draft_write_tasks.remove(&id);
+                            desktop.show_toast(
+                                tx,
+                                "Couldn’t save draft change",
+                                Some(error.to_string()),
+                                crate::ui::Tone::Danger,
+                            );
+                        }
                     }
                 }
-                Err(viz_client::Error::Closed) => {}
-                Err(error) => {
-                    let writes = &mut desktop.model.cache_mut().draft_writes;
-                    if writes.get(&id).is_some_and(|write| write.ticket == ticket) {
-                        writes.remove(&id);
-                        desktop.show_toast(
-                            tx,
-                            "Couldn’t save draft change",
-                            Some(error.to_string()),
-                            crate::ui::Tone::Danger,
-                        );
-                    }
-                }
-            },
-        );
+                desktop.finish_mutation(Some(tx), false);
+            });
+        });
+        self.draft_write_tasks.insert(id, task.abort_handle());
     }
 
     /// Re-derives the sorted sidebar triage shelves from the current model and

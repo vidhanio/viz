@@ -14,6 +14,7 @@ mod endpoint;
 mod error;
 pub mod filter;
 pub mod links;
+pub mod markdown;
 pub mod options;
 pub mod present;
 mod reconnect;

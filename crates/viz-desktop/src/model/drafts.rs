@@ -101,11 +101,28 @@ impl Model {
         ) == Some(id)
     }
 
-    /// Records a draft the server saved, unless it is open here: the composer
-    /// is the newer copy.
-    pub fn upsert_draft(&mut self, draft: Draft, rev: u64) {
-        if self.protects_draft(draft.id, rev) || self.is_open_draft(draft.id) {
-            return;
+    /// Records a draft the server saved.
+    ///
+    /// When the draft is open in this composer and not protected by a local
+    /// write or dirty edit, updates [`super::ComposerState::draft`] in place
+    /// and returns `true` so the shell syncs the editor widget.
+    pub fn upsert_draft(&mut self, draft: Draft, rev: u64) -> bool {
+        if self.protects_draft(draft.id, rev) {
+            return false;
+        }
+        if self.is_open_draft(draft.id) {
+            if self.composer.draft_dirty {
+                return false;
+            }
+            self.composer.draft_target = Some((draft.id, draft.target.clone()));
+            let local = std::mem::take(&mut self.composer.draft);
+            self.composer.draft = merged(Some(local), &draft.prompt);
+            if let DraftTarget::Launch(launch) = draft.target {
+                self.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(
+                    new_thread_from(draft.id, *launch),
+                ));
+            }
+            return true;
         }
         let cache = self.cache_mut();
         match draft.target {
@@ -125,18 +142,40 @@ impl Model {
                 });
             }
         }
+        false
     }
 
-    /// Forgets a draft the server discarded, unless it is open here.
-    pub fn remove_draft(&mut self, id: DraftId, rev: u64) {
-        if self.protects_draft(id, rev) || self.is_open_draft(id) {
-            return;
+    /// Forgets a draft the server discarded.
+    ///
+    /// When the draft is open in this composer and not protected by a local
+    /// write or dirty edit, clears the synced text/pills (keeping any local
+    /// attachments) and returns `true` so the shell updates the editor widget.
+    pub fn remove_draft(&mut self, id: DraftId, rev: u64) -> bool {
+        if self.protects_draft(id, rev) {
+            return false;
+        }
+        if self.is_open_draft(id) {
+            if self.composer.draft_dirty {
+                return false;
+            }
+            self.composer.draft_target = None;
+            self.composer.draft.text.clear();
+            self.composer.draft.pills.clear();
+            return true;
         }
         let cache = self.cache_mut();
         cache.drafts.retain(|thread, _| thread_draft(*thread) != id);
         cache
             .launch_drafts
             .retain(|waiting| waiting.thread.id != id);
+        false
+    }
+
+    /// Drops acknowledged draft write fences that `rev` has moved past.
+    pub fn prune_draft_writes(&mut self, rev: u64) {
+        self.cache_mut()
+            .draft_writes
+            .retain(|_, write| write.protects(rev));
     }
 
     fn protects_draft(&self, id: DraftId, rev: u64) -> bool {
@@ -150,6 +189,8 @@ impl Model {
     pub fn set_drafts(&mut self, drafts: Vec<Draft>, rev: u64) -> bool {
         let mut restored = false;
         let open = self.open_draft_target();
+        let had_synced_open = self.composer.draft_target.is_some();
+        let mut saw_open = false;
         if !self.composer.draft_dirty
             && let Some((id, _)) = &open
             && !self.protects_draft(*id, rev)
@@ -167,8 +208,10 @@ impl Model {
                 continue;
             }
             if self.is_open_draft(draft.id) {
-                if self.composer.draft.is_empty() && !self.composer.draft_dirty {
-                    self.composer.draft = codec::decode(&draft.prompt);
+                saw_open = true;
+                if !self.composer.draft_dirty {
+                    let local = std::mem::take(&mut self.composer.draft);
+                    self.composer.draft = merged(Some(local), &draft.prompt);
                     if let DraftTarget::Launch(launch) = draft.target {
                         self.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(
                             new_thread_from(draft.id, *launch),
@@ -196,6 +239,16 @@ impl Model {
                 }
             }
         }
+        if !saw_open
+            && had_synced_open
+            && !self.composer.draft_dirty
+            && let Some((id, _)) = &open
+            && !self.protects_draft(*id, rev)
+        {
+            self.composer.draft.text.clear();
+            self.composer.draft.pills.clear();
+            restored = true;
+        }
         let cache = self.cache_mut();
         let protects = |id| {
             cache
@@ -217,5 +270,80 @@ impl Model {
         cache.launch_drafts.append(&mut local_launches);
         cache.draft_writes.retain(|_, write| write.protects(rev));
         restored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_client::{
+        core::RefId,
+        protocol::{Prompt, ThreadId},
+    };
+
+    use super::*;
+    use crate::model::{DraftAttachment, state::ActiveTarget};
+
+    fn thread_draft_msg(thread: ThreadId, text: &str) -> Draft {
+        Draft {
+            id: thread_draft(thread),
+            target: DraftTarget::Thread { thread },
+            prompt: Prompt::new(text),
+            updated_at: 100,
+        }
+    }
+
+    #[test]
+    fn live_upsert_and_remove_update_open_thread_draft() {
+        let mut model = Model::new(0);
+        let thread = ThreadId::from_u128(42);
+        model.selection.target = ActiveTarget::Thread(thread);
+        model.composer.draft.attachments.push(DraftAttachment {
+            id: RefId::new(),
+            name: "note.txt".into(),
+            mime: "text/plain".into(),
+            bytes: b"hi".to_vec().into(),
+        });
+
+        // Remote upsert updates open composer while preserving local
+        // attachments.
+        assert!(model.upsert_draft(thread_draft_msg(thread, "from tui"), 10));
+        assert_eq!(model.composer.draft.text, "from tui");
+        assert_eq!(model.composer.draft.attachments.len(), 1);
+        assert!(model.composer.draft_target.is_some());
+
+        // Local in-flight write fences remote updates until rev advances past
+        // ack.
+        let ticket = model.ticket();
+        model.cache_mut().draft_writes.insert(
+            thread_draft(thread),
+            DraftWrite {
+                ticket,
+                draft: None,
+                ack: Some(12),
+            },
+        );
+        assert!(!model.upsert_draft(thread_draft_msg(thread, "stale"), 12));
+        assert_eq!(model.composer.draft.text, "from tui");
+
+        // Newer remote revision supersedes the acked local write.
+        assert!(model.upsert_draft(thread_draft_msg(thread, "newer from tui"), 13));
+        assert_eq!(model.composer.draft.text, "newer from tui");
+
+        // Remote delete clears text/pills while preserving local attachments.
+        assert!(model.remove_draft(thread_draft(thread), 14));
+        assert_eq!(model.composer.draft.text, "");
+        assert!(model.composer.draft_target.is_none());
+        assert_eq!(model.composer.draft.attachments.len(), 1);
+    }
+
+    #[test]
+    fn dirty_local_composer_ignores_remote_open_draft_updates() {
+        let mut model = Model::new(0);
+        let thread = ThreadId::from_u128(99);
+        model.selection.target = ActiveTarget::Thread(thread);
+        model.composer.draft_dirty = true;
+
+        assert!(!model.upsert_draft(thread_draft_msg(thread, "remote"), 5));
+        assert_eq!(model.composer.draft.text, "");
     }
 }

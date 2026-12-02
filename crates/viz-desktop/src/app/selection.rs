@@ -322,7 +322,7 @@ impl Desktop {
             self.model.composer.draft_target = None;
             self.model.composer.draft_dirty = true;
         }
-        self.sync_open_draft();
+        self.flush_open_draft();
         self.model.composer.draft_target = None;
         self.model.composer.draft_dirty = false;
         let draft = self.take_open_draft();
@@ -474,6 +474,7 @@ impl Desktop {
         }
         self.recover_submissions_direct();
         self.leave_draft();
+        self.abort_draft_writes();
         self.model.connection.reset_session(SessionId(0));
         self.model.connection.status = Status::Connecting;
         self.model.connection.environment = Some(environment.clone());

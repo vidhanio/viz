@@ -516,7 +516,7 @@ impl Desktop {
         self.model.composer.history_stash = None;
         self.widgets.draft.clear();
         self.update_draft_outline();
-        self.sync_open_draft();
+        self.flush_open_draft();
         tx.scroll_to_bottom(self.model.timeline_page_key());
         self.spawn_submission(key, request, attachments, tx);
         self.finish_mutation(Some(tx), false);

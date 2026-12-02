@@ -154,8 +154,14 @@ pub enum Job {
     CancelTask(CancelTask),
     /// Fetches the checkout's patches for `/diff`.
     Diff(ThreadId),
-    SaveDraft(Box<SaveDraft>),
-    DeleteDraft(DeleteDraft),
+    SaveDraft {
+        ticket: viz_client::core::Ticket,
+        save: Box<SaveDraft>,
+    },
+    DeleteDraft {
+        ticket: viz_client::core::Ticket,
+        delete: DeleteDraft,
+    },
     /// Fetches the page of history before `before`.
     History {
         thread: ThreadId,
@@ -220,6 +226,17 @@ pub enum Outcome {
     Search {
         query: String,
         hits: Vec<SearchHit>,
+    },
+    DraftSynced {
+        draft: viz_client::protocol::DraftId,
+        ticket: viz_client::core::Ticket,
+        rev: u64,
+    },
+    DraftFailed {
+        draft: viz_client::protocol::DraftId,
+        ticket: viz_client::core::Ticket,
+        action: &'static str,
+        error: String,
     },
     Done,
     Failed {
@@ -310,7 +327,7 @@ pub struct App {
     pub options: render::Options,
     /// Completed `@file`, `$skill`, `^model`, and `&thread`/`&task` references,
     /// turned into prompt references on submit.
-    mentions: Vec<Mention>,
+    pub(crate) mentions: Vec<Mention>,
     /// Files or images queued to upload and attach to the next prompt.
     pub attachments: Vec<DraftAttachment>,
     /// Active filter tab in `/resume`.
@@ -471,24 +488,40 @@ impl App {
     pub fn on_change(&mut self, change: Change) {
         match change {
             Change::WorkspaceSnapshot(snapshot) => {
+                let rev = snapshot.seq;
                 self.workspace = Some(WorkspaceReplica::from_snapshot(
                     snapshot.seq,
                     snapshot.state,
                 ));
-                if self.thread.is_none() {
-                    self.load_launch_draft();
-                }
+                self.sync_draft_from_snapshot(rev);
                 if self.pick.as_ref().is_some_and(|pick| pick.title == THREADS) {
                     self.open_threads();
                 }
             }
             Change::Workspace { seq, changes } => {
+                let mut draft_events = Vec::new();
                 if let Some(workspace) = &mut self.workspace {
                     workspace.advance_rev(seq);
                     for change in changes {
+                        match &change {
+                            viz_client::protocol::WorkspaceChange::DraftUpsert { draft } => {
+                                draft_events.push((draft.id, Some(draft.as_ref().clone())));
+                            }
+                            viz_client::protocol::WorkspaceChange::DraftRemoved { draft } => {
+                                draft_events.push((*draft, None));
+                            }
+                            _ => {}
+                        }
                         workspace.apply_change(change);
                     }
                 }
+                for (id, draft) in draft_events {
+                    match draft {
+                        Some(draft) => self.on_remote_draft_upsert(&draft, seq),
+                        None => self.on_remote_draft_removed(id, seq),
+                    }
+                }
+                self.prune_draft_writes(seq);
             }
             Change::ThreadSnapshot { thread, state } if Some(thread) == self.thread => {
                 let state = *state;
@@ -547,6 +580,7 @@ impl App {
         self.last_answer = None;
         self.pending_prompt = None;
         self.launching = false;
+        self.draft = draft::DraftSync::default();
         self.transcript.reset();
         self.reset_screen = true;
         self.say(Line::styled(
@@ -630,6 +664,13 @@ impl App {
                 append,
             } => self.show_import_sessions(&harness, supported, sessions, next, append),
             Outcome::Search { query, hits } => self.pick_search(&query, hits),
+            Outcome::DraftSynced { draft, ticket, rev } => self.on_draft_synced(draft, ticket, rev),
+            Outcome::DraftFailed {
+                draft,
+                ticket,
+                action,
+                error,
+            } => self.on_draft_failed(draft, ticket, action, &error),
             Outcome::Done => {}
             Outcome::Failed { action, error } => self.on_failed(action, &error),
         }
@@ -1012,9 +1053,9 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Enter if shift || alt => self.editor.insert("\n"),
-            KeyCode::Char('j') if ctrl => self.editor.insert("\n"),
-            KeyCode::Enter => self.submit(),
+            KeyCode::Enter if shift || alt => self.editor_newline(),
+            KeyCode::Char('j') if ctrl => self.editor_newline(),
+            KeyCode::Enter => self.editor_enter(),
             KeyCode::Esc => {
                 if self.working() {
                     self.stop();
@@ -1037,7 +1078,7 @@ impl App {
                 self.effects.push(Effect::PasteClipboard);
                 return;
             }
-            KeyCode::BackTab => self.cycle_thinking(),
+            KeyCode::BackTab => self.editor_backtab(),
             KeyCode::Char('p') if ctrl => self.cycle_model(),
             KeyCode::Char('l') if ctrl => self.open_models(),
             KeyCode::Char('r') if ctrl => self.open_threads(),
@@ -1092,7 +1133,7 @@ impl App {
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Char('u') if ctrl => self.editor.kill_to_line_start(),
             KeyCode::Char('k') if ctrl => self.editor.kill_to_line_end(),
-            KeyCode::Tab => self.refresh_completion(),
+            KeyCode::Tab => self.editor_tab(),
             KeyCode::Char(ch) if !ctrl && !alt => {
                 let mut buffer = [0; 4];
                 self.editor.insert(ch.encode_utf8(&mut buffer));
@@ -1100,6 +1141,76 @@ impl App {
             _ => return,
         }
         self.refresh_completion();
+    }
+
+    fn editor_outline(&self) -> viz_client::markdown::Outline {
+        let text = self.editor.text();
+        let mentions = completion::mention_ranges(text, &self.mentions);
+        viz_client::markdown::Outline::parse(text, &mentions)
+    }
+
+    fn editor_enter(&mut self) {
+        let cursor = self.editor.cursor();
+        let outline = self.editor_outline();
+        if let Some(rep) = outline.enter_edit(
+            self.editor.text(),
+            cursor..cursor,
+            viz_client::markdown::EnterMode::Plain,
+        ) {
+            self.editor
+                .apply_replacement(rep.range, &rep.text, rep.selection.end);
+        } else {
+            self.submit();
+        }
+    }
+
+    fn editor_newline(&mut self) {
+        let cursor = self.editor.cursor();
+        let outline = self.editor_outline();
+        if let Some(rep) = outline.enter_edit(
+            self.editor.text(),
+            cursor..cursor,
+            viz_client::markdown::EnterMode::Newline,
+        ) {
+            self.editor
+                .apply_replacement(rep.range, &rep.text, rep.selection.end);
+        } else {
+            self.editor.insert("\n");
+        }
+    }
+
+    fn editor_tab(&mut self) {
+        let cursor = self.editor.cursor();
+        let outline = self.editor_outline();
+        match outline.tab_edit(
+            self.editor.text(),
+            cursor..cursor,
+            viz_client::markdown::IndentDirection::Indent,
+        ) {
+            viz_client::markdown::TabOutcome::Replace(rep) => {
+                self.editor
+                    .apply_replacement(rep.range, &rep.text, rep.selection.end);
+            }
+            viz_client::markdown::TabOutcome::Consumed => {}
+            viz_client::markdown::TabOutcome::Unhandled => self.refresh_completion(),
+        }
+    }
+
+    fn editor_backtab(&mut self) {
+        let cursor = self.editor.cursor();
+        let outline = self.editor_outline();
+        match outline.tab_edit(
+            self.editor.text(),
+            cursor..cursor,
+            viz_client::markdown::IndentDirection::Outdent,
+        ) {
+            viz_client::markdown::TabOutcome::Replace(rep) => {
+                self.editor
+                    .apply_replacement(rep.range, &rep.text, rep.selection.end);
+            }
+            viz_client::markdown::TabOutcome::Consumed
+            | viz_client::markdown::TabOutcome::Unhandled => self.cycle_thinking(),
+        }
     }
 
     /// Handles a key while suggestions are shown; `false` passes it on.
@@ -1214,6 +1325,14 @@ impl App {
         let trigger = token.trigger;
         let range = token.range;
         let query = token.query.to_owned();
+        if trigger != Trigger::Command
+            && self
+                .editor_outline()
+                .in_code(self.editor.text(), self.editor.cursor())
+        {
+            self.completion = None;
+            return;
+        }
         match trigger {
             Trigger::Command => {
                 let items = completion::match_commands(&query, self.commands());
@@ -1858,5 +1977,36 @@ mod tests {
             eff,
             Effect::SwitchEnvironment(env) if env == "remote-box"
         )));
+    }
+
+    #[test]
+    fn markdown_editor_handles_fences_lists_and_code_completion_guard() {
+        let mut app = app();
+        app.take_effects();
+
+        // Plain Enter inside a fenced code block inserts an indented newline
+        // instead of submitting.
+        app.editor.set_text("```rust\n  let x = 1;");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "```rust\n  let x = 1;\n  ");
+        assert!(
+            app.take_effects().is_empty(),
+            "Enter inside code fence must not submit"
+        );
+
+        // Shift+Enter continues numbered lists and Tab/BackTab
+        // indents/outdents.
+        app.editor.set_text("1. first");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.editor.text(), "1. first\n2. ");
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "1. first\n  2. ");
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.editor.text(), "1. first\n2. ");
+
+        // Inline code suppresses mention completion triggers.
+        app.editor.set_text("check `$HOME");
+        app.refresh_completion();
+        assert!(app.completion.is_none());
     }
 }

@@ -314,6 +314,44 @@ pub fn match_threads_and_tasks(
         .collect()
 }
 
+/// Byte ranges of recognized `@`, `$`, `^`, and `&` mentions inside `text`.
+///
+/// Used to mask mention tokens during live Markdown parsing so underscores or
+/// punctuation in paths and identifiers do not trigger inline emphasis.
+pub fn mention_ranges(text: &str, mentions: &[Mention]) -> Vec<Range<usize>> {
+    if mentions.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(['@', '$', '^', '&']) {
+        let start = offset + rel;
+        let sigil = text[start..].chars().next().unwrap_or('@');
+        let after_start = start + sigil.len_utf8();
+        let after = &text[after_start..];
+        let found = mentions
+            .iter()
+            .filter(|mention| {
+                mention.sigil == sigil
+                    && after.starts_with(mention.text.as_str())
+                    && after[mention.text.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| ch.is_whitespace() || (sigil == '@' && ch == '/'))
+            })
+            .max_by_key(|mention| mention.text.len());
+        if let Some(mention) = found {
+            let slash = sigil == '@' && after[mention.text.len()..].starts_with('/');
+            let end = after_start + mention.text.len() + usize::from(slash);
+            ranges.push(start..end);
+            offset = end;
+        } else {
+            offset = after_start;
+        }
+    }
+    ranges
+}
+
 /// Encodes `text` into a wire [`Prompt`], turning completed `@file`, `$skill`,
 /// `^model`, and `&thread`/`&task` mentions into typed references and appending
 /// inline references for any staged/pending attachments.

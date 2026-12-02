@@ -15,7 +15,9 @@ use viz_client::{
 
 use super::{
     app::{Agent, App, Standing, request_choices},
+    completion,
     editor::Trigger,
+    markdown,
     picker::truncate,
     render,
     terminal::{RenderedRow, encode_rows},
@@ -280,15 +282,24 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     }
     let layout = app.editor.layout(usize::from(text_width));
     let text = app.editor.text();
+    let mentions = completion::mention_ranges(text, &app.mentions);
+    let outline = viz_client::markdown::Outline::parse(text, &mentions);
     let lines = layout
         .rows
         .iter()
         .enumerate()
         .map(|(index, range)| {
-            Line::from(vec![
-                Span::styled(if index == 0 { "› " } else { "  " }, theme::accent()),
-                Span::raw(text[range.clone()].to_owned()),
-            ])
+            let mut spans = vec![Span::styled(
+                if index == 0 { "› " } else { "  " },
+                theme::accent(),
+            )];
+            spans.extend(markdown::style_editor_row(
+                text,
+                range.clone(),
+                &outline,
+                &mentions,
+            ));
+            Line::from(spans)
         })
         .collect();
     let (row, column) = layout.cursor;

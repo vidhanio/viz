@@ -274,6 +274,7 @@ impl Desktop {
             }
             self.model.cache_mut().workspace.edits.clear();
             self.model.composer.model_menu.loading_levels = None;
+            self.abort_draft_writes();
             self.model.connection.reset_session(SessionId(0));
             self.model.selection.watch = WatchPhase::Closed;
         }
@@ -428,8 +429,16 @@ impl Desktop {
                         .projects
                         .remove(&project);
                 }
-                WorkspaceChange::DraftUpsert { draft } => self.model.upsert_draft(*draft, rev),
-                WorkspaceChange::DraftRemoved { draft } => self.model.remove_draft(draft, rev),
+                WorkspaceChange::DraftUpsert { draft } => {
+                    if self.model.upsert_draft(*draft, rev) {
+                        self.apply_remote_open_draft();
+                    }
+                }
+                WorkspaceChange::DraftRemoved { draft } => {
+                    if self.model.remove_draft(draft, rev) {
+                        self.apply_remote_open_draft();
+                    }
+                }
                 WorkspaceChange::TaskUpsert { task } => {
                     self.model.cache_mut().upsert_task(*task);
                 }
@@ -442,6 +451,7 @@ impl Desktop {
         let cache = self.model.cache_mut();
         cache.workspace.rev = cache.workspace.rev.max(rev);
         cache.workspace.edits.advance(rev);
+        self.model.prune_draft_writes(rev);
         if selected_removed
             && self.model.connected()
             && self.model.selection.new_thread().is_none()
@@ -616,17 +626,22 @@ impl Desktop {
 
     fn restore_drafts(&mut self, drafts: Vec<Draft>, rev: u64) {
         if self.model.set_drafts(drafts, rev) {
-            let text = std::mem::take(&mut self.model.composer.draft.text);
-            let pills = std::mem::take(&mut self.model.composer.draft.pills);
-            self.replace_draft_with_pills(&text, &pills);
+            self.apply_remote_open_draft();
         }
     }
 
-    fn resend_pending_drafts(&self) {
-        for (&id, write) in &self.model.cache().draft_writes {
-            if write.ack.is_none() {
-                self.spawn_write_draft(id, write.ticket, write.draft.clone());
-            }
+    fn resend_pending_drafts(&mut self) {
+        self.abort_draft_writes();
+        let pending: Vec<_> = self
+            .model
+            .cache()
+            .draft_writes
+            .iter()
+            .filter(|(_, write)| write.ack.is_none())
+            .map(|(&id, write)| (id, write.ticket, write.draft.clone()))
+            .collect();
+        for (id, ticket, draft) in pending {
+            self.spawn_write_draft(id, ticket, draft, std::time::Duration::ZERO);
         }
     }
 

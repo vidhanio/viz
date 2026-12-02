@@ -314,7 +314,7 @@ impl Session<'_> {
             return;
         };
         let save = execute(driver.requests(), self.content.clone(), job);
-        if let Ok(Outcome::Failed { error, .. }) =
+        if let Ok(Outcome::Failed { error, .. } | Outcome::DraftFailed { error, .. }) =
             tokio::time::timeout(Duration::from_secs(2), save).await
         {
             tracing::warn!(%error, "couldn't save the draft before quitting");
@@ -505,8 +505,8 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Search(_) => "search",
         Job::CancelTask(_) => "cancel the task",
         Job::Diff(_) => "read the diff",
-        Job::SaveDraft(_) => "save the draft",
-        Job::DeleteDraft(_) => "discard the draft",
+        Job::SaveDraft { .. } => "save the draft",
+        Job::DeleteDraft { .. } => "discard the draft",
         Job::History { .. } => "load earlier history",
         Job::Hydrate { .. } => "fetch the full entry",
     }
@@ -605,8 +605,38 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             query,
             generation,
         } => search_files(&client, root, query, generation).await,
-        Job::SaveDraft(save) => done(&client, save.as_ref()).await,
-        Job::DeleteDraft(delete) => done(&client, &delete).await,
+        Job::SaveDraft { ticket, save } => {
+            let draft = save.draft.id;
+            return match client.request_revisioned(save.as_ref()).await {
+                Ok(reply) => Outcome::DraftSynced {
+                    draft,
+                    ticket,
+                    rev: reply.rev,
+                },
+                Err(error) => Outcome::DraftFailed {
+                    draft,
+                    ticket,
+                    action: "save the draft",
+                    error: error.to_string(),
+                },
+            };
+        }
+        Job::DeleteDraft { ticket, delete } => {
+            let draft = delete.draft;
+            return match client.request_revisioned(&delete).await {
+                Ok(reply) => Outcome::DraftSynced {
+                    draft,
+                    ticket,
+                    rev: reply.rev,
+                },
+                Err(error) => Outcome::DraftFailed {
+                    draft,
+                    ticket,
+                    action: "discard the draft",
+                    error: error.to_string(),
+                },
+            };
+        }
         Job::Diff(thread) => client
             .request(&ReadGitDiff { thread })
             .await

@@ -1,16 +1,20 @@
 //! The editor's text kept as a server draft — for both open threads and
 //! not-yet-launched threads — so it survives switching threads, quitting, and
-//! moving between desktop and TUI.
+//! live-syncs between desktop and TUI.
 //!
 //! A thread draft loads into an empty editor on its first snapshot; a
 //! pre-launch draft loads for the active project when starting a new thread.
 //! Both save shortly after typing stops, on submit, on leave, and before
-//! quitting. Slash commands are never saved as drafts.
+//! quitting, and mirror remote server updates live when no local edit is
+//! pending. Slash commands are never saved as drafts.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use viz_client::{
-    core::thread_draft,
+    core::{DraftWrite, Ticket, thread_draft},
     protocol::{
         DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, SaveDraft,
         ThreadId,
@@ -20,12 +24,21 @@ use viz_client::{
 use super::{App, Effect, Job};
 
 /// Quiet time after the last edit before saving.
-const SAVE_DELAY: Duration = Duration::from_millis(600);
+const SAVE_DELAY: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DraftSlot {
     Thread(ThreadId),
     Launch(DraftId),
+}
+
+impl DraftSlot {
+    const fn id(self) -> DraftId {
+        match self {
+            Self::Thread(thread) => thread_draft(thread),
+            Self::Launch(id) => id,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -36,6 +49,28 @@ pub(super) struct DraftSync {
     synced: String,
     /// When to save the editor's text.
     due: Option<Instant>,
+    /// Revision fences for local saves/deletes so our own echoes and stale
+    /// broadcasts never clobber newer local edits.
+    writes: HashMap<DraftId, DraftWrite>,
+    tickets: Ticket,
+}
+
+impl DraftSync {
+    const fn next_ticket(&mut self) -> Ticket {
+        self.tickets.next()
+    }
+
+    fn reset_slot(&mut self) {
+        self.slot = None;
+        self.synced.clear();
+        self.due = None;
+    }
+
+    fn protects(&self, id: DraftId, rev: u64) -> bool {
+        self.writes
+            .get(&id)
+            .is_some_and(|write| write.protects(rev))
+    }
 }
 
 impl App {
@@ -67,10 +102,13 @@ impl App {
     pub(super) fn clear_launch_draft(&mut self) {
         if let Some(DraftSlot::Launch(id)) = self.draft.slot.take() {
             if !self.draft.synced.trim().is_empty() {
-                self.effects
-                    .push(Effect::Job(Job::DeleteDraft(DeleteDraft { draft: id })));
+                let ticket = self.record_draft_write(id);
+                self.effects.push(Effect::Job(Job::DeleteDraft {
+                    ticket,
+                    delete: DeleteDraft { draft: id },
+                }));
             }
-            self.draft = DraftSync::default();
+            self.draft.reset_slot();
         }
     }
 
@@ -99,27 +137,68 @@ impl App {
                 })),
             ),
         };
+        let ticket = self.record_draft_write(id);
         let job = if text.trim().is_empty() {
-            Job::DeleteDraft(DeleteDraft { draft: id })
+            Job::DeleteDraft {
+                ticket,
+                delete: DeleteDraft { draft: id },
+            }
         } else {
-            Job::SaveDraft(Box::new(SaveDraft {
-                draft: Draft {
-                    id,
-                    target,
-                    prompt: Prompt::new(text.clone()),
-                    updated_at: now_ms(),
-                },
-            }))
+            Job::SaveDraft {
+                ticket,
+                save: Box::new(SaveDraft {
+                    draft: Draft {
+                        id,
+                        target,
+                        prompt: Prompt::new(text.clone()),
+                        updated_at: now_ms(),
+                    },
+                }),
+            }
         };
         self.draft.synced = text;
         Some(job)
+    }
+
+    /// Records the server revision that acknowledged our draft write.
+    pub(super) fn on_draft_synced(&mut self, draft: DraftId, ticket: Ticket, rev: u64) {
+        if let Some(write) = self.draft.writes.get_mut(&draft)
+            && write.ticket == ticket
+        {
+            write.ack = Some(rev);
+        }
+    }
+
+    /// Releases the write fence after a failed draft save/delete and flashes
+    /// the error.
+    pub(super) fn on_draft_failed(
+        &mut self,
+        draft: DraftId,
+        ticket: Ticket,
+        action: &'static str,
+        error: &str,
+    ) {
+        if self
+            .draft
+            .writes
+            .get(&draft)
+            .is_some_and(|write| write.ticket == ticket)
+        {
+            self.draft.writes.remove(&draft);
+            self.on_failed(action, error);
+        }
+    }
+
+    /// Drops acknowledged write fences that `rev` has moved past.
+    pub(super) fn prune_draft_writes(&mut self, rev: u64) {
+        self.draft.writes.retain(|_, write| write.protects(rev));
     }
 
     /// Saves the current draft and empties the editor for the next thread.
     pub(super) fn leave_draft(&mut self) {
         let had_draft = self.draft.slot.is_some();
         self.flush_draft();
-        self.draft = DraftSync::default();
+        self.draft.reset_slot();
         if had_draft {
             self.editor.set_text("");
             self.mentions.clear();
@@ -140,11 +219,9 @@ impl App {
             .and_then(|workspace| workspace.draft(thread_draft(thread)))
             .map(|draft| draft.prompt.display_text())
             .unwrap_or_default();
-        self.draft = DraftSync {
-            slot: Some(DraftSlot::Thread(thread)),
-            synced: saved.clone(),
-            due: None,
-        };
+        self.draft.slot = Some(DraftSlot::Thread(thread));
+        self.draft.synced.clone_from(&saved);
+        self.draft.due = None;
         if self.editor.is_empty() {
             self.editor.set_text(saved);
         } else {
@@ -172,16 +249,125 @@ impl App {
             || (DraftId::new(), String::new()),
             |draft| (draft.id, draft.prompt.display_text()),
         );
-        self.draft = DraftSync {
-            slot: Some(DraftSlot::Launch(id)),
-            synced: saved.clone(),
-            due: None,
-        };
+        self.draft.slot = Some(DraftSlot::Launch(id));
+        self.draft.synced.clone_from(&saved);
+        self.draft.due = None;
         if self.editor.is_empty() && !saved.is_empty() {
             self.editor.set_text(saved);
         } else if !self.editor.is_empty() {
             self.track_draft();
         }
+    }
+
+    /// Reconciles the open editor with a full workspace snapshot (initial
+    /// connect or reconnect).
+    pub(super) fn sync_draft_from_snapshot(&mut self, rev: u64) {
+        if let Some(thread) = self.thread {
+            let id = thread_draft(thread);
+            if self.draft.slot != Some(DraftSlot::Thread(thread)) {
+                self.load_draft(thread);
+            } else if let Some(draft) = self
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.draft(id))
+                .cloned()
+            {
+                self.on_remote_draft_upsert(&draft, rev);
+            } else if !self.draft.synced.is_empty() {
+                self.on_remote_draft_removed(id, rev);
+            }
+        } else if !matches!(self.draft.slot, Some(DraftSlot::Launch(_))) {
+            self.load_launch_draft();
+        } else if let Some(DraftSlot::Launch(id)) = self.draft.slot {
+            if let Some(draft) = self
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.draft(id))
+                .cloned()
+            {
+                self.on_remote_draft_upsert(&draft, rev);
+            } else if !self.draft.synced.is_empty() {
+                self.on_remote_draft_removed(id, rev);
+            }
+        }
+        self.prune_draft_writes(rev);
+    }
+
+    /// Mirrors a server `DraftUpsert` into the open editor when it targets the
+    /// active thread/launch slot and no local edit is pending.
+    pub(super) fn on_remote_draft_upsert(&mut self, draft: &Draft, rev: u64) {
+        if self.is_slash_command() {
+            return;
+        }
+        let matched = match (self.thread, self.draft.slot, &draft.target) {
+            (Some(thread), Some(DraftSlot::Thread(slot_thread)), _) if slot_thread == thread => {
+                draft.id == thread_draft(thread)
+            }
+            (Some(thread), None, _) if draft.id == thread_draft(thread) => {
+                self.draft.slot = Some(DraftSlot::Thread(thread));
+                true
+            }
+            (None, Some(DraftSlot::Launch(id)), _) if draft.id == id => true,
+            (None, _, DraftTarget::Launch(launch))
+                if self.editor.is_empty()
+                    && self.draft.due.is_none()
+                    && launch.placement.project.as_deref() == self.settings.project.as_deref() =>
+            {
+                self.draft.slot = Some(DraftSlot::Launch(draft.id));
+                true
+            }
+            _ => false,
+        };
+        if !matched || self.has_local_pending(draft.id, rev) {
+            return;
+        }
+        let incoming = draft.prompt.display_text();
+        self.draft.synced.clone_from(&incoming);
+        if self.editor.text() != incoming {
+            self.editor.set_text(incoming);
+            self.mentions.clear();
+            self.completion = None;
+        }
+    }
+
+    /// Clears the open editor when another client discards or submits the
+    /// active draft and no local edit is pending.
+    pub(super) fn on_remote_draft_removed(&mut self, id: DraftId, rev: u64) {
+        if self.is_slash_command() {
+            return;
+        }
+        if self.draft.slot.map(DraftSlot::id) != Some(id) || self.has_local_pending(id, rev) {
+            return;
+        }
+        self.draft.synced.clear();
+        if !self.editor.is_empty() {
+            self.editor.set_text("");
+            self.mentions.clear();
+            self.completion = None;
+        }
+    }
+
+    fn record_draft_write(&mut self, id: DraftId) -> Ticket {
+        let ticket = self.draft.next_ticket();
+        self.draft.writes.insert(
+            id,
+            DraftWrite {
+                ticket,
+                draft: None,
+                ack: None,
+            },
+        );
+        ticket
+    }
+
+    fn has_local_pending(&self, id: DraftId, rev: u64) -> bool {
+        self.draft.due.is_some()
+            || self.draft_text() != self.draft.synced
+            || self.draft.protects(id, rev)
+    }
+
+    fn is_slash_command(&self) -> bool {
+        self.editor.text().trim_start().starts_with('/')
     }
 
     fn draft_text(&self) -> String {
@@ -204,7 +390,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use viz_client::protocol::WorkspaceSnapshot;
+    use viz_client::protocol::{WorkspaceChange, WorkspaceSnapshot};
 
     use super::*;
     use crate::app::{Context, Settings};
@@ -249,7 +435,7 @@ mod tests {
         app.editor.insert(" more");
         app.track_draft();
         assert!(app.draft_due().is_some());
-        let Some(Job::SaveDraft(save)) = app.draft_job() else {
+        let Some(Job::SaveDraft { save, .. }) = app.draft_job() else {
             panic!("expected a save");
         };
         assert_eq!(save.draft.prompt.text, "half a thought more");
@@ -257,7 +443,7 @@ mod tests {
 
         app.editor.set_text("/diff");
         assert!(
-            matches!(app.draft_job(), Some(Job::DeleteDraft(_))),
+            matches!(app.draft_job(), Some(Job::DeleteDraft { .. })),
             "a slash command is not a draft"
         );
     }
@@ -307,7 +493,7 @@ mod tests {
 
         app.editor.insert("!");
         app.track_draft();
-        let Some(Job::SaveDraft(save)) = app.draft_job() else {
+        let Some(Job::SaveDraft { save, .. }) = app.draft_job() else {
             panic!("expected launch draft save");
         };
         assert_eq!(save.draft.id, id);
@@ -316,7 +502,10 @@ mod tests {
         app.clear_launch_draft();
         assert!(matches!(
             app.take_effects().as_slice(),
-            [Effect::Job(Job::DeleteDraft(DeleteDraft { draft }))] if *draft == id
+            [Effect::Job(Job::DeleteDraft {
+                delete: DeleteDraft { draft },
+                ..
+            })] if *draft == id
         ));
     }
 
@@ -330,7 +519,75 @@ mod tests {
         assert!(app.editor.is_empty());
         assert!(matches!(
             app.take_effects().as_slice(),
-            [Effect::Job(Job::SaveDraft(_))]
+            [Effect::Job(Job::SaveDraft { .. })]
         ));
+    }
+
+    #[test]
+    fn live_syncs_remote_draft_updates_and_deletes_without_clobbering_local_edits() {
+        let thread = ThreadId::from_u128(11);
+        let mut app = app_with_draft(thread, "");
+        app.load_draft(thread);
+
+        // Remote client saves draft text while thread is open in TUI.
+        app.on_change(viz_client::core::Change::Workspace {
+            seq: 2,
+            changes: vec![WorkspaceChange::DraftUpsert {
+                draft: Box::new(Draft {
+                    id: thread_draft(thread),
+                    target: DraftTarget::Thread { thread },
+                    prompt: Prompt::new("from desktop"),
+                    updated_at: 10,
+                }),
+            }],
+        });
+        assert_eq!(app.editor.text(), "from desktop");
+        assert!(
+            app.draft_job().is_none(),
+            "remote sync must not echo back a save"
+        );
+
+        // Local edit is fenced while unflushed and until rev moves past ack.
+        app.editor.insert(" + tui");
+        app.track_draft();
+        app.on_change(viz_client::core::Change::Workspace {
+            seq: 3,
+            changes: vec![WorkspaceChange::DraftUpsert {
+                draft: Box::new(Draft {
+                    id: thread_draft(thread),
+                    target: DraftTarget::Thread { thread },
+                    prompt: Prompt::new("stale desktop"),
+                    updated_at: 11,
+                }),
+            }],
+        });
+        assert_eq!(app.editor.text(), "from desktop + tui");
+
+        let Some(Job::SaveDraft { ticket, .. }) = app.draft_job() else {
+            panic!("expected save job");
+        };
+        // Ack at rev 4; echo at rev 4 is ignored.
+        app.on_draft_synced(thread_draft(thread), ticket, 4);
+        app.on_change(viz_client::core::Change::Workspace {
+            seq: 4,
+            changes: vec![WorkspaceChange::DraftUpsert {
+                draft: Box::new(Draft {
+                    id: thread_draft(thread),
+                    target: DraftTarget::Thread { thread },
+                    prompt: Prompt::new("old echo"),
+                    updated_at: 12,
+                }),
+            }],
+        });
+        assert_eq!(app.editor.text(), "from desktop + tui");
+
+        // Newer remote delete at rev 5 clears the open editor.
+        app.on_change(viz_client::core::Change::Workspace {
+            seq: 5,
+            changes: vec![WorkspaceChange::DraftRemoved {
+                draft: thread_draft(thread),
+            }],
+        });
+        assert!(app.editor.is_empty());
     }
 }

@@ -555,11 +555,19 @@ fn push_turn_segments(
             }
             TurnSegment::Prose { item, streaming } => {
                 if let Some(entry) = item_by_index(transcript, *item) {
+                    // Only the trailing partial item can still receive tokens.
+                    // A streaming growth row holds back part of its last line
+                    // under the feathered edge (`stream_height_lag`), so
+                    // marking earlier prose in a live run as streaming would
+                    // leave its last line clipped and unscrollable until
+                    // the run commits.
+                    let trailing = *item + 1
+                        == transcript.displayed_history().len() + transcript.acp_partial.len();
                     rows.push(RowSpec {
                         key: RowKey::Prose(entry.key().to_owned()),
                         kind: RowKind::Prose {
                             item: *item,
-                            streaming: *streaming,
+                            streaming: *streaming && trailing,
                         },
                     });
                 }
