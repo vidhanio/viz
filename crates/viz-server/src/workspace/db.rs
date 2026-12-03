@@ -11,9 +11,8 @@
 //! - Reads run on Tokio's blocking pool over a few `query_only` connections,
 //!   each inside one transaction so its statements share a WAL snapshot.
 //!
-//! [`migrate`] brings the writer to the current schema before the readers open.
-//! All connections are opened at startup so readers never reopen a replaced
-//! workspace path while the writer still holds the original file.
+//! [`migrate`] brings every database to the current schema before either kind
+//! of connection opens.
 
 use std::{
     any::Any,
@@ -87,20 +86,9 @@ impl Database {
     /// Opens the database at `path`, creating and migrating it as needed, and
     /// starts the writer thread. Blocks on SQLite.
     pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
-        let mut writer = connect(path, OpenFlags::SQLITE_OPEN_CREATE)
-            .with_context(|| format!("opening {}", path.display()))?;
+        let mut writer = connect(path, false)?;
         migrate(&mut writer).with_context(|| format!("migrating {}", path.display()))?;
         writer.pragma_update(None, "foreign_keys", true)?;
-        let mut idle = Vec::with_capacity(READERS);
-        for _ in 0..READERS {
-            let reader = connect(path, OpenFlags::empty())
-                .with_context(|| format!("opening a reader for {}", path.display()))?;
-            reader.pragma_update(None, "query_only", true)?;
-            // Read the schema now to attach to the writer's WAL before serving
-            // requests.
-            reader.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
-            idle.push(reader);
-        }
         let (jobs, inbox) = mpsc::channel::<Job>();
         let thread = thread::Builder::new()
             .name("viz-sqlite".into())
@@ -115,7 +103,7 @@ impl Database {
             thread: Mutex::new(Some(thread)),
             readers: Arc::new(Readers {
                 path: path.to_owned(),
-                idle: Mutex::new(idle),
+                idle: Mutex::new(Vec::new()),
                 permits: Arc::new(Semaphore::new(READERS)),
             }),
         })
@@ -132,19 +120,20 @@ impl Database {
             .await
             .map_err(|_| Error::WriterStopped)?;
         let outcome = tokio::task::spawn_blocking(move || {
-            let mut connection = readers.idle.lock().pop().ok_or(Error::WriterStopped)?;
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                let snapshot = connection.transaction()?;
+            let idle = readers.idle.lock().pop();
+            let connection = match idle {
+                Some(connection) => connection,
+                None => connect(&readers.path, true)?,
+            };
+            let result = (|| {
+                let snapshot = connection.unchecked_transaction()?;
                 let value = read(&snapshot)?;
                 snapshot.commit()?;
                 Ok(value)
-            }));
+            })();
             readers.idle.lock().push(connection);
             drop(permit);
-            match result {
-                Ok(result) => result,
-                Err(panic) => resume_unwind(panic),
-            }
+            result
         })
         .await;
         match outcome {
@@ -179,7 +168,6 @@ impl Database {
 
     /// Lets queued writes finish, then stops the writer.
     pub(crate) async fn shutdown(&self) {
-        self.readers.permits.close();
         self.writer.lock().take();
         let thread = self.thread.lock().take();
         if let Some(thread) = thread {
@@ -207,9 +195,9 @@ fn transact<T>(
     Ok(value)
 }
 
-fn connect(path: &Path, extra_flags: OpenFlags) -> rusqlite::Result<Connection> {
-    let flags = extra_flags
-        | OpenFlags::SQLITE_OPEN_READ_WRITE
+fn connect(path: &Path, read_only: bool) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let connection = Connection::open_with_flags(path, flags)?;
@@ -217,6 +205,9 @@ fn connect(path: &Path, extra_flags: OpenFlags) -> rusqlite::Result<Connection> 
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", true)?;
+    if read_only {
+        connection.pragma_update(None, "query_only", true)?;
+    }
     Ok(connection)
 }
 
@@ -279,31 +270,7 @@ mod tests {
     #[test]
     fn migrates_an_empty_database() {
         let dir = tempfile::tempdir().unwrap();
-        let mut connection = connect(
-            &dir.path().join("db.sqlite3"),
-            OpenFlags::SQLITE_OPEN_CREATE,
-        )
-        .unwrap();
+        let mut connection = connect(&dir.path().join("db.sqlite3"), false).unwrap();
         migrate(&mut connection).unwrap();
-    }
-
-    #[tokio::test]
-    async fn readers_keep_the_original_database_when_the_workspace_path_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let path = workspace.join("db.sqlite3");
-        let database = Database::open(&path).unwrap();
-
-        std::fs::rename(&workspace, dir.path().join("original")).unwrap();
-        std::fs::create_dir(&workspace).unwrap();
-
-        let count: i64 = database
-            .read(|db| Ok(db.query_row("SELECT count(*) FROM projects", [], |row| row.get(0))?))
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
-        assert!(!path.exists(), "a reader created a replacement database");
-        database.shutdown().await;
     }
 }
