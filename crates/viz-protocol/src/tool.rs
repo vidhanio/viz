@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use similar::{DiffOp, TextDiff};
 
-use crate::{ContentBlock, ContentKind, TaskId, ThreadId};
+use crate::{ContentBlock, ContentKind};
 
 /// Characters kept of a tool's input when shown as text.
 const INPUT_LIMIT: usize = 4000;
@@ -34,8 +34,6 @@ pub struct ToolCall {
     pub arguments: Option<String>,
     /// Display text derived from raw output or a harness envelope.
     pub display_output: Option<String>,
-    /// Task id confirmed by a delegation receipt.
-    pub task_id: Option<TaskId>,
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
     /// What the call produced, in the harness's order.
@@ -43,8 +41,6 @@ pub struct ToolCall {
     /// Output of the terminals [`ToolContent::Terminal`] refers to, and of
     /// commands that stream output without showing a terminal.
     pub terminals: Vec<Terminal>,
-    /// The call that made this one, when a subagent's calls are reported flat.
-    pub parent: Option<String>,
     /// Unix milliseconds when the call was first seen running, or first seen
     /// when the harness does not report that.
     pub started_at: Option<i64>,
@@ -52,8 +48,6 @@ pub struct ToolCall {
     pub ended_at: Option<i64>,
     /// How a command ended, when reported.
     pub exit: Option<Exit>,
-    /// The viz tool the call ran, if it was one.
-    pub viz: Option<VizLink>,
     /// Set when the call is an automatic approval review of another call.
     pub review: Option<Review>,
     /// Harness metadata, without the terminal stream.
@@ -174,8 +168,6 @@ pub enum ToolContent {
     Diff(ToolDiff),
     /// A terminal, described in [`ToolCall::terminals`].
     Terminal(String),
-    /// A child session the call operates on.
-    Session(String),
 }
 
 #[expect(
@@ -267,15 +259,6 @@ pub struct Exit {
     pub signal: Option<String>,
 }
 
-/// The viz tool behind a call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct VizLink {
-    pub tool: String,
-    /// The thread the call started or addressed.
-    pub child: Option<ThreadId>,
-    pub environment: Option<String>,
-}
-
 impl ToolCall {
     /// A call of which only the id is known.
     #[must_use]
@@ -290,16 +273,13 @@ impl ToolCall {
             payload: ToolPayload::Other { summary: None },
             arguments: None,
             display_output: None,
-            task_id: None,
             raw_input: None,
             raw_output: None,
             content: Vec::new(),
             terminals: Vec::new(),
-            parent: None,
             started_at: None,
             ended_at: None,
             exit: None,
-            viz: None,
             review: None,
             meta: None,
         }

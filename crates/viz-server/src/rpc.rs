@@ -57,15 +57,6 @@ impl CallCtx {
         }
     }
 
-    /// Context for an agent's tool call on this environment, which the tool
-    /// list itself restricts.
-    pub(crate) const fn tool() -> Self {
-        Self {
-            principal: Principal::Local,
-            scope: MethodScope::OPERATOR,
-        }
-    }
-
     /// Initial hello has its own capability before a session exists.
     pub(crate) const fn handshake(principal: Principal) -> Self {
         Self {

@@ -13,10 +13,7 @@ use viz_client::{
 use super::collapsible_section;
 use crate::{
     app::Desktop,
-    state::{
-        AgentStanding, TimelineItem, agent_standing, child_link, delegated_task, local_child,
-        spawned_subagent, subagent_title, thread_title,
-    },
+    state::{AgentStanding, thread_title},
     theme::{S4, S8, S12, Size, Theme},
     ui,
 };
@@ -25,74 +22,16 @@ use crate::{
 /// subagents (matches sidebar hover cards).
 const PREVIEW_WIDTH: f32 = 248.0;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "merges tool calls, task records, and local child threads in one ordered section"
-)]
 pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
-    let transcript = m.transcript();
-    let tools = transcript
-        .displayed_history()
-        .iter()
-        .chain(&transcript.acp_partial)
-        .rev()
-        .filter_map(|item| match item {
-            TimelineItem::Tool(tool) if spawned_subagent(tool) => Some(tool),
-            _ => None,
-        });
     let is_local = |environment: Option<&str>| {
         environment.is_none_or(|env| Some(env) == m.connection.environment.as_deref())
     };
-    let mut tasks = HashSet::new();
     let mut local_threads = HashSet::new();
     let mut rows = Vec::new();
     let mut active_count = 0usize;
 
-    for tool in tools {
-        let task = delegated_task(m, tool);
-        if task.is_some_and(|task| !tasks.insert(task.id)) {
-            continue;
-        }
-        if let Some((thread, env)) = child_link(tool, task)
-            && is_local(env)
-            && !local_threads.insert(thread)
-        {
-            continue;
-        }
-        let child = local_child(m, tool, task);
-        let title = subagent_title(tool, task, child);
-        let title = if title.is_empty() {
-            "Delegated task"
-        } else {
-            title
-        };
-        let standing = agent_standing(m, tool, task);
-        if standing.active() {
-            active_count += 1;
-        }
-        let target = child_link(tool, task)
-            .filter(|_| task.is_none_or(|task| task.reachable))
-            .map(|(thread, env)| (thread, env.map(str::to_owned)));
-        let cancel_task = task.filter(|_| standing.active()).map(|task| task.id);
-        let item = SubagentRow {
-            key: format!("details-{id}-{}", tool.key),
-            title,
-            standing,
-            subtitle: task.and_then(task_preview),
-            target,
-            child,
-            environment: child_link(tool, task).and_then(|(_, env)| env),
-            cancel_task,
-        }
-        .build(s, t, layer);
-        rows.push(item);
-    }
-
     for task in m.tasks().iter().filter(|task| task.parent == id) {
-        if tasks.contains(&task.id) {
-            continue;
-        }
         if let Some(thread) = task.thread
             && is_local(Some(&task.environment))
             && !local_threads.insert(thread)

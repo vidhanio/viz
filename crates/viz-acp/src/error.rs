@@ -57,10 +57,6 @@ pub enum Error {
     CancelTimeout,
     #[error("publishing ACP updates")]
     Publish(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("MCP bridge HTTP request failed")]
-    Http(#[from] reqwest::Error),
-    #[error("the {0} tool's input schema is not an object")]
-    ToolSchema(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -88,8 +88,7 @@ impl Workspace {
         };
         let run = turn.run;
         let cancel = &turn.cancel;
-        let mut transcript =
-            Transcript::new(entry.to_string(), Arc::default()).with_usage(session.latest_usage());
+        let mut transcript = Transcript::new(entry.to_string()).with_usage(session.latest_usage());
         let result = driver
             .interpret(&turn, async {
                 let mut pending = session.idle_updates();
@@ -353,7 +352,6 @@ impl Workspace {
                     handoff: handoff.as_deref(),
                     cwd: std::path::Path::new(&cwd),
                     turn: claim.entry.to_string(),
-                    run: claim.id,
                     attachments: &files,
                     cancel: turn.cancel.clone(),
                     steer: turn.steer.clone(),

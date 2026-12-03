@@ -65,9 +65,7 @@ process-wrap = { version = "11", default-features = false, features = [
   "job-object",
 ] }
 pulldown-cmark = { version = "0.13", default-features = false }
-reqwest = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false }
-rmcp = "3.11"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 rfd = { version = "0.18", default-features = false }

@@ -24,9 +24,6 @@ pub struct Capabilities {
     pub system_prompt_override: bool,
     pub image: bool,
     pub audio: bool,
-    pub mcp_http: bool,
-    pub mcp_acp: bool,
-    pub mcp_sse: bool,
 }
 
 impl From<&InitializeResponse> for Capabilities {
@@ -34,7 +31,6 @@ impl From<&InitializeResponse> for Capabilities {
         let agent = &initialized.agent_capabilities;
         let session = &agent.session_capabilities;
         let prompt = &agent.prompt_capabilities;
-        let mcp = &agent.mcp_capabilities;
         Self {
             load: agent.load_session,
             resume: session.resume.is_some(),
@@ -54,9 +50,6 @@ impl From<&InitializeResponse> for Capabilities {
                 .is_some_and(|modes| modes.override_.is_some()),
             image: prompt.image,
             audio: prompt.audio,
-            mcp_http: mcp.http,
-            mcp_sse: mcp.sse,
-            mcp_acp: mcp.acp,
         }
     }
 }

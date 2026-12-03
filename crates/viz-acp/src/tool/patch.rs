@@ -1,17 +1,12 @@
 //! Folds ACP tool call reports into a [`ToolCall`].
 
-use std::sync::Arc;
-
 use serde_json::Value;
 use viz_protocol::{Exit, FileTarget, Terminal, ToolCall, ToolCallStatus, ToolContent, ToolDiff};
 
 use super::{block, normalize, review};
-use crate::{
-    receipts::{ReceiptBook, Receipts},
-    schema::{
-        self, Meta, ToolCallContent, ToolCallLocation, ToolCallStatus as AcpStatus, ToolCallUpdate,
-        ToolKind,
-    },
+use crate::schema::{
+    self, Meta, ToolCallContent, ToolCallLocation, ToolCallStatus as AcpStatus, ToolCallUpdate,
+    ToolKind,
 };
 
 /// 20 MiB of media expands to about 27 MiB in base64.
@@ -88,7 +83,6 @@ pub struct ToolPatch {
     pub key: String,
     pub order: u64,
     pub(crate) fields: ToolFields,
-    pub(crate) receipts: Arc<Receipts>,
     pub(crate) observed_at: i64,
 }
 
@@ -96,14 +90,13 @@ impl ToolPatch {
     /// The stored call with this report applied.
     #[must_use]
     pub fn apply(self, mut call: ToolCall) -> ToolCall {
-        self.receipts
-            .with_book(|book| call.report(self.fields, book, self.observed_at));
+        call.report(self.fields, self.observed_at);
         call
     }
 }
 
 pub trait ToolReport {
-    fn report(&mut self, fields: ToolFields, receipts: &mut ReceiptBook, observed_at: i64);
+    fn report(&mut self, fields: ToolFields, observed_at: i64);
     fn set_status(&mut self, status: ToolCallStatus, observed_at: i64);
     fn replace_content(&mut self, content: Vec<ToolCallContent>);
     fn terminal(&mut self, id: &str) -> &mut Terminal;
@@ -112,7 +105,7 @@ pub trait ToolReport {
 
 impl ToolReport for ToolCall {
     /// Applies one report.
-    fn report(&mut self, fields: ToolFields, receipts: &mut ReceiptBook, observed_at: i64) {
+    fn report(&mut self, fields: ToolFields, observed_at: i64) {
         let input_changed = fields.title.is_some()
             || fields.name.is_some()
             || fields.kind.is_some()
@@ -182,9 +175,6 @@ impl ToolReport for ToolCall {
                 })
                 .collect();
         }
-        if self.viz.is_none() {
-            self.viz = receipts.claim(self);
-        }
         review::read(self);
         if input_changed {
             normalize::normalize_input(self);
@@ -222,9 +212,6 @@ impl ToolReport for ToolCall {
                     self.terminal(&terminal.terminal_id.0);
                     ToolContent::Terminal(terminal.terminal_id.0.to_string())
                 }
-                ToolCallContent::Session(session) => {
-                    ToolContent::Session(session.session_id.0.to_string())
-                }
                 _ => continue,
             };
             self.content.push(item);
@@ -249,18 +236,10 @@ impl ToolReport for ToolCall {
         &mut self.terminals[index]
     }
 
-    /// Keeps `meta`, reading the caller of a subagent's call and the terminal
-    /// stream that harnesses send there (`terminal_output` for a shown
-    /// terminal, `terminal_output_delta` for other commands).
+    /// Keeps `meta`, reading the terminal stream that harnesses send there
+    /// (`terminal_output` for a shown terminal, `terminal_output_delta` for
+    /// other commands).
     fn read_meta(&mut self, mut meta: Meta) {
-        let parent = meta
-            .get("claudeCode")
-            .and_then(|meta| meta.get("parentToolUseId"))
-            .or_else(|| meta.get("parentToolCallId"))
-            .and_then(Value::as_str);
-        if let Some(parent) = parent {
-            self.parent = Some(parent.to_owned());
-        }
         let [info, output, delta, exit] = TERMINAL_META.map(|key| meta.remove(key));
         if let Some(id) = info.as_ref().and_then(terminal_id) {
             self.terminal(id);

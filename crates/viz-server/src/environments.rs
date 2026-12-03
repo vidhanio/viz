@@ -232,36 +232,6 @@ impl Peers {
         Ok(())
     }
 
-    pub(crate) async fn read_entry(
-        &self,
-        id: &str,
-        thread: viz_protocol::ThreadId,
-        entry: viz_protocol::EntryId,
-    ) -> Result<viz_protocol::Entry, Error> {
-        let peer = self.require(id)?;
-        let _permit = peer
-            .permits
-            .acquire()
-            .await
-            .map_err(|error| Self::finish_error(id, error.into()))?;
-        let reply = async {
-            let client = peer.connect(true).await?;
-            timeout(
-                RPC_TIMEOUT,
-                client.get_entry(thread, entry, viz_protocol::limits::ATTACHMENT_TOTAL_BYTES),
-            )
-            .await?
-            .map_err(PeerRpcError::from)
-        }
-        .await;
-        let bytes = Self::finish(id, reply)?;
-        Ok(viz_protocol::Entry {
-            id: entry,
-            full: None,
-            data: serde_json::from_slice(&bytes).map_err(Error::corrupt)?,
-        })
-    }
-
     fn require(&self, id: &str) -> Result<&Peer, Error> {
         self.get(id)
             .ok_or_else(|| Error::unavailable(format!("unknown environment {id}")))

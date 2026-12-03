@@ -10,9 +10,7 @@ use super::{file_preview, inspector, lane, subagents};
 use crate::{
     app::Desktop,
     motion,
-    state::{
-        SubagentCall, TimelineItem, ToolBadge, ToolRow, WorkGroup, format_clock_hm, subagent_call,
-    },
+    state::{TimelineItem, ToolBadge, ToolRow, WorkGroup, format_clock_hm, subagent_call},
     theme::{self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S16, S24, S32, Theme},
     ui,
 };
@@ -47,7 +45,7 @@ pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option
             }
         }
         TimelineItem::Tool(tool) => match subagent_call(tool) {
-            Some(call) if call != SubagentCall::Spawn && tool.status != ToolBadge::Failed => None,
+            Some(_) if tool.status != ToolBadge::Failed => None,
             _ => (inspector::has_inspector(tool) && s.model.is_fold_open(&tool.key, false))
                 .then_some(EntryDetail::ToolInspector),
         },
@@ -173,7 +171,7 @@ pub fn entry_header_row(
             )
         }
         TimelineItem::Tool(tool) => match subagent_call(tool) {
-            Some(call) if call != SubagentCall::Spawn && tool.status != ToolBadge::Failed => lane(
+            Some(call) if tool.status != ToolBadge::Failed => lane(
                 col()
                     .key(tool.key.clone())
                     .w_full()
@@ -309,10 +307,7 @@ fn thinking_header(
     head
 }
 
-fn action_icon(action: ToolAction, is_viz_tool: bool) -> &'static Icon {
-    if is_viz_tool {
-        return &ui::BOT;
-    }
+fn action_icon(action: ToolAction) -> &'static Icon {
     match action {
         ToolAction::Read => &ui::EYE,
         ToolAction::Edit | ToolAction::Write | ToolAction::Move => &ui::COMPOSE,
@@ -347,7 +342,7 @@ fn tool_lead(
         .shrink()
         .min_w(0.0)
         .child(
-            icon(action_icon(pres.action, tool.record.viz.is_some()), ICON_MD)
+            icon(action_icon(pres.action), ICON_MD)
                 .color(icon_color)
                 .group_color(if failed { t.danger } else { t.text })
                 .a11y_hidden(),

@@ -13,7 +13,6 @@ use crate::{
     error::Result,
     interaction::{self, ClientEvents},
     local_io::Host,
-    mcp::McpEndpoint,
     process::Harnesses,
     schema::{CancelNotification, Implementation, InitializeRequest},
 };
@@ -27,7 +26,6 @@ pub struct Client {
     pub(super) connection: Arc<Connection>,
     capabilities: Capabilities,
     label: String,
-    has_mcp_endpoint: bool,
     stop: CancellationToken,
     dead: CancellationToken,
     _shutdown: DropGuard,
@@ -53,25 +51,25 @@ impl Client {
         updates: UpdateSink,
         events: ClientEvents,
     ) -> Result<Self> {
-        Self::start_with_endpoint(harnesses, config, cwd, updates, events, None).await
+        Self::start_with_env(harnesses, config, cwd, &[], updates, events).await
     }
 
-    pub(super) async fn start_with_endpoint(
+    /// Starts the harness with extra environment variables.
+    pub(super) async fn start_with_env(
         harnesses: &Harnesses,
         config: &HarnessConfig,
         cwd: &Path,
+        env: &[(String, String)],
         updates: UpdateSink,
         events: ClientEvents,
-        endpoint: Option<McpEndpoint>,
     ) -> Result<Self> {
         let label = config.command.clone();
         let host = Host::new(events.terminals, cwd, harnesses.exits()).await?;
         let (outgoing, lines) = mpsc::channel(OUTGOING_CAPACITY);
         let capabilities = events.capabilities();
-        let has_mcp_endpoint = endpoint.is_some();
         let connection = Arc::new(Connection::new(
             outgoing,
-            interaction::Incoming::new(events, host, endpoint),
+            interaction::Incoming::new(events, host),
         ));
         let stop = CancellationToken::new();
         let shutdown = stop.clone().drop_guard();
@@ -79,6 +77,7 @@ impl Client {
             .launch(
                 config,
                 cwd,
+                env,
                 Arc::clone(&connection),
                 lines,
                 updates,
@@ -108,7 +107,6 @@ impl Client {
             connection,
             capabilities,
             label,
-            has_mcp_endpoint,
             stop,
             dead,
             _shutdown: shutdown,
@@ -192,10 +190,6 @@ impl Client {
         terminal: &crate::schema::TerminalId,
     ) -> Option<crate::schema::TerminalOutputResponse> {
         self.connection.incoming.host.tool_output(session, terminal)
-    }
-
-    pub(super) const fn has_mcp_endpoint(&self) -> bool {
-        self.has_mcp_endpoint
     }
 
     /// Cancels the active turn and pending permission requests for that

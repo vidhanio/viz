@@ -203,7 +203,7 @@ fn finish_turn(
     if prompt.is_empty() && agent.is_empty() {
         return;
     }
-    let mut transcript = Transcript::new(format!("{turn_key}:{}", turns.len()), Arc::default());
+    let mut transcript = Transcript::new(format!("{turn_key}:{}", turns.len()));
     let mut entries = transcript.apply(std::mem::take(agent));
     entries.extend(transcript.finish());
     let prompt = std::mem::take(prompt);

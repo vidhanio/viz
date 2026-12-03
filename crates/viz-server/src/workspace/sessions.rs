@@ -103,8 +103,9 @@ impl Workspace {
         }
         slot.close().await;
         let (_, config) = self.harness(Some(&harness))?;
-        let endpoint = self.mcp.endpoint(thread);
-        let setup = self.session_setup(&checkout.cwd, project).await?;
+        let mut setup = self.session_setup(&checkout.cwd, project).await?;
+        setup.system_prompt = Some(self.agent.system_prompt(thread));
+        let env = self.agent.env(thread);
         let operation = session
             .session_id
             .as_deref()
@@ -112,7 +113,7 @@ impl Workspace {
         let running = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
-            result = Session::open(&self.harness_processes, config, setup, operation, Some(&endpoint), self.client_events(thread)) => result?,
+            result = Session::open(&self.harness_processes, config, setup, operation, &env, self.client_events(thread)) => result?,
         };
         let setup = async {
             let fell_back = running.fell_back();

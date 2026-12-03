@@ -5,13 +5,12 @@ use rune::{El, Tx, el, icon, row, text};
 use super::work_log;
 use crate::{
     app::Desktop,
-    state::{SubagentCall, ToolRow, delegated_task, local_child, subagent_title},
+    state::{SubagentCall, ToolRow, child_link, delegated_task, local_child, subagent_title},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S24, Theme},
     ui,
 };
 
-/// Compact `24pt` work-log row for non-spawn subagent interactions (message,
-/// status read, list, cancel).
+/// Compact `24pt` work-log row for a `viz agent` call.
 pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall, t: &Theme) -> El {
     let m = &s.model;
     let verb = match call {
@@ -22,15 +21,16 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall,
         SubagentCall::Cancel => "Stopped",
     };
     let task = delegated_task(m, tool);
-    let thread = local_child(m, tool, task);
+    let thread = task.and_then(|task| local_child(m, task));
     let glyph = thread.map_or(&ui::BOT, |thread| ui::harness_icon(&thread.harness));
-    let name = (tool.record.viz.as_ref().and_then(|viz| viz.child).is_some() || task.is_some())
-        .then(|| subagent_title(tool, task, thread))
+    let name = task
+        .map(|task| subagent_title(tool, Some(task), thread))
         .filter(|title| !title.is_empty());
     let verb = match (call, name) {
-        (SubagentCall::Read, None) => "Checked thread activity",
-        (SubagentCall::Message, None) => "Sent a message",
-        (SubagentCall::Cancel, None) => "Stopped a task",
+        (SubagentCall::Spawn, None) => "Started a subagent",
+        (SubagentCall::Read, None) => "Checked a subagent",
+        (SubagentCall::Message, None) => "Messaged a subagent",
+        (SubagentCall::Cancel, None) => "Stopped a subagent",
         _ => verb,
     };
     let label = name.map_or_else(|| verb.to_owned(), |name| format!("{verb} {name}"));
@@ -62,17 +62,10 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall,
                 .min_w(0.0)
         }));
 
-    let environment = tool
-        .record
-        .viz
-        .as_ref()
-        .and_then(|viz| viz.environment.clone());
-    if let Some(child) = tool
-        .record
-        .viz
-        .as_ref()
-        .and_then(|viz| viz.child)
-        .filter(|_| task.is_none_or(|task| task.reachable))
+    if let Some((child, environment)) = task
+        .filter(|task| task.reachable)
+        .and_then(child_link)
+        .map(|(child, environment)| (child, Some(environment.to_owned())))
     {
         line = line
             .role("link")

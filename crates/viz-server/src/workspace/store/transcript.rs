@@ -451,25 +451,6 @@ pub(in crate::workspace) fn latest_entry_id(
         .optional()?)
 }
 
-/// Reads a single stored entry without wire projection trimming (used by MCP
-/// `thread_read` whole-entry inspection).
-pub(in crate::workspace) async fn read_entry_raw(
-    workspace: &Workspace,
-    thread: ThreadId,
-    entry: EntryId,
-) -> Result<Entry, Error> {
-    let _files = workspace.leases.read_blob_files().await;
-    let payload = workspace
-        .db
-        .read(move |db| entry_payload(db, thread, entry))
-        .await?;
-    Ok(Entry {
-        id: entry,
-        full: None,
-        data: payload.read(&workspace.blobs).await?,
-    })
-}
-
 /// Which way a page reads from its anchor.
 #[derive(Clone, Copy)]
 enum Direction {

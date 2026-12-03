@@ -15,12 +15,12 @@ use crate::{
         ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
         DeleteSessionRequest, DeleteSessionResponse, InitialSessionConfigOption,
         ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
-        McpServer, NewSessionRequest, NewSessionResponse, ResumeSessionRequest,
-        ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue, SessionId,
-        SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
-        SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-        SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt,
-        SystemPromptMode, UnarchiveSessionRequest, UnarchiveSessionResponse,
+        NewSessionRequest, NewSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
+        SessionConfigOption, SessionConfigOptionValue, SessionId, SessionModeState,
+        SessionOptionsRequest, SessionOptionsResponse, SetSessionConfigOptionRequest,
+        SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+        SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt, SystemPromptMode,
+        UnarchiveSessionRequest, UnarchiveSessionResponse,
     },
 };
 
@@ -30,7 +30,6 @@ pub struct SessionSetup {
     pub cwd: PathBuf,
     pub additional_directories: Vec<PathBuf>,
     pub system_prompt: Option<SystemPrompt>,
-    pub mcp_servers: Vec<McpServer>,
     pub config_options: Vec<InitialSessionConfigOption>,
 }
 
@@ -42,7 +41,6 @@ impl SessionSetup {
             cwd: cwd.into(),
             additional_directories: Vec::new(),
             system_prompt: None,
-            mcp_servers: Vec::new(),
             config_options: Vec::new(),
         }
     }
@@ -53,7 +51,6 @@ impl fmt::Debug for SessionSetup {
         f.debug_struct("SessionSetup")
             .field("cwd", &self.cwd)
             .field("additional_directories", &self.additional_directories)
-            .field("mcp_server_count", &self.mcp_servers.len())
             .finish_non_exhaustive()
     }
 }
@@ -90,7 +87,6 @@ macro_rules! setup_request {
         $request
             .additional_directories($setup.additional_directories.clone())
             .system_prompt($setup.system_prompt.clone())
-            .mcp_servers($setup.mcp_servers.clone())
             .config_options($setup.config_options.clone())
     };
 }
@@ -293,17 +289,6 @@ impl Client {
             setup.config_options.is_empty() || caps.options,
             "initial configOptions",
         )?;
-        for server in &setup.mcp_servers {
-            match server {
-                McpServer::Http(_) => require(caps.mcp_http, "HTTP MCP")?,
-                McpServer::Sse(_) => require(caps.mcp_sse, "SSE MCP")?,
-                McpServer::Acp(_) => {
-                    require(caps.mcp_acp, "MCP over ACP")?;
-                    require(self.has_mcp_endpoint(), "client MCP endpoint")?;
-                }
-                _ => {}
-            }
-        }
         Ok(())
     }
 }

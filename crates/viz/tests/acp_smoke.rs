@@ -218,16 +218,23 @@ async fn authentication_failure_is_recorded(client: &Driver, thread: ThreadId) -
     Ok(())
 }
 
-/// A retried delegation delivers exactly one result and the parent's wake
-/// run receives that result before the parent is considered idle.
+/// A harness learns its thread from its environment and the `viz` CLI from
+/// its system prompt, and delegating twice through that CLI with one key
+/// delivers exactly one result, waking the parent before it is idle.
 #[tokio::test]
-async fn delegation_replay_delivers_once_and_wakes_parent() -> Result<()> {
+async fn delegation_through_the_cli_delivers_once_and_wakes_parent() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         let mut reconnect = Reconnect::new(daemon.endpoint());
         let client = connect(&mut server, &mut reconnect).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
+        let run = send(&client, parent, "context").await?;
+        let context = wait_answer(&client, parent, run).await?;
+        ensure!(
+            context == format!("echo: thread={parent} told=True"),
+            "the harness was not told where it runs: {context:?}"
+        );
         send(&client, parent, "delegate").await?;
         let idle = client
             .request(&WaitThread {

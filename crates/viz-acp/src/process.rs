@@ -39,10 +39,15 @@ impl Harnesses {
         self.exits.clone()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a launch takes the harness, its place, and its transport ends"
+    )]
     pub(crate) async fn launch(
         &self,
         config: &HarnessConfig,
         cwd: &Path,
+        env: &[(String, String)],
         connection: Arc<Connection>,
         lines: mpsc::Receiver<String>,
         updates: UpdateSink,
@@ -59,7 +64,7 @@ impl Harnesses {
         if actors.is_closed() {
             return Err(Error::Closed("the workspace is shutting down".to_owned()));
         }
-        let harness = spawn(config, cwd, &secrets, self.exits.clone())?;
+        let harness = spawn(config, cwd, env, &secrets, self.exits.clone())?;
         drop(secrets);
         let dead = CancellationToken::new();
         actors.spawn(supervise(
@@ -137,9 +142,12 @@ struct Harness {
     pub stderr: tokio::process::ChildStderr,
 }
 
+/// Starts the harness with the runtime environment, `env` (viz's own
+/// variables, which win over the runtime's), and its configured secrets.
 fn spawn(
     config: &HarnessConfig,
     cwd: &Path,
+    env: &[(String, String)],
     secrets: &BTreeMap<String, viz_config::SecretString>,
     exits: ExitWatcher,
 ) -> Result<Harness> {
@@ -149,7 +157,8 @@ fn spawn(
         .args(&config.args)
         .current_dir(cwd)
         .env_clear()
-        .envs(runtime_env());
+        .envs(runtime_env())
+        .envs(env.iter().map(|(name, value)| (name, value)));
     for (name, value) in secrets {
         command.env(name, viz_config::ExposeSecret::expose_secret(value));
     }

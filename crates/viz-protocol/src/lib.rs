@@ -35,9 +35,9 @@ pub use catalog::{
     ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    CancelTask, Environment, EnvironmentList, EnvironmentStatus, ListEnvironments, Notification,
-    ReadThreadState, Run, RunKind, RunState, RunStatus, Task, TaskStatus, ThreadStateResult,
-    Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
+    CancelTask, DelegateTask, Environment, EnvironmentList, EnvironmentStatus, ListEnvironments,
+    ListTasks, Notification, ReadThreadState, Run, RunKind, RunState, RunStatus, Task, TaskList,
+    TaskStatus, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ContentFrameError, ContentRequest, ContentResponse, ContentVariant,
@@ -91,7 +91,7 @@ pub use threads::{
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
-    ToolCallStatus, ToolContent, ToolDiff, ToolPayload, VizLink,
+    ToolCallStatus, ToolContent, ToolDiff, ToolPayload,
 };
 pub use transcript::{
     Body, Compaction, CompactionStatus, ContentBlock, ContentKind, LiveDelta, LiveTextAppend,
@@ -241,6 +241,8 @@ macro_rules! with_methods {
             handshake $crate::HelloParams => "hello", Hello, MethodScope::HANDSHAKE;
             server $crate::ListEnvironments => "environments.list", EnvironmentList, OP;
             tasks $crate::CancelTask => "task.cancel", Task, OP;
+            tasks $crate::DelegateTask => "task.delegate", Task, OP;
+            tasks $crate::ListTasks => "tasks.list", TaskList, OP;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;

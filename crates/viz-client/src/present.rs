@@ -531,6 +531,73 @@ impl AgentStanding {
     }
 }
 
+/// How a shell call to `viz agent` relates to the caller's subagents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentCall {
+    /// Started a subagent.
+    Spawn,
+    /// Gave an existing subagent more work or an answer.
+    Message,
+    /// Looked at or waited on one subagent.
+    Read,
+    /// Listed subagents.
+    List,
+    /// Cancelled a subagent.
+    Cancel,
+}
+
+/// A `viz agent` command an agent ran, and the task it names: from its
+/// arguments, or for a spawn the id the command printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentUse {
+    pub call: SubagentCall,
+    pub task: Option<viz_protocol::TaskId>,
+}
+
+impl SubagentUse {
+    /// Recognizes a shell tool call that ran `viz agent <verb>`.
+    #[must_use]
+    pub fn of(tool: &ToolCall) -> Option<Self> {
+        let ToolPayload::Execute {
+            command: Some(command),
+            ..
+        } = &tool.payload
+        else {
+            return None;
+        };
+        let words: Vec<&str> = command
+            .split_whitespace()
+            .map(|word| word.trim_matches(['"', '\'']))
+            .collect();
+        let at = words.windows(2).position(|pair| {
+            (pair[0] == "viz" || pair[0].ends_with("/viz")) && pair[1] == "agent"
+        })?;
+        let rest = &words[at + 2..];
+        let task_arg = |flag: Option<&str>| {
+            rest.iter()
+                .enumerate()
+                .filter(|(i, _)| flag.is_none_or(|flag| *i > 0 && rest[i - 1] == flag))
+                .find_map(|(_, word)| word.parse().ok())
+        };
+        let call = match *rest.first()? {
+            "spawn" if task_arg(Some("--to")).is_some() => SubagentCall::Message,
+            "spawn" => SubagentCall::Spawn,
+            "answer" => SubagentCall::Message,
+            "show" | "wait" => SubagentCall::Read,
+            "list" => SubagentCall::List,
+            "cancel" => SubagentCall::Cancel,
+            _ => return None,
+        };
+        let task = task_arg(None).or_else(|| {
+            (call == SubagentCall::Spawn)
+                .then(|| tool.output_text())
+                .flatten()
+                .and_then(|text| text.split_whitespace().find_map(|word| word.parse().ok()))
+        });
+        Some(Self { call, task })
+    }
+}
+
 #[must_use]
 pub fn task_preview(task: &viz_protocol::Task) -> Option<&str> {
     task.error
@@ -790,6 +857,39 @@ mod tests {
         call.payload = payload;
         call.status = status;
         call
+    }
+
+    #[test]
+    fn recognizes_agent_commands_and_their_task() {
+        let task = viz_protocol::TaskId::from_u128(7);
+        let shell = |command: String, output: Option<&str>| {
+            let mut call = sample_call(
+                ToolPayload::Execute {
+                    command: Some(command),
+                    timeout_ms: None,
+                },
+                ToolCallStatus::Completed,
+            );
+            call.display_output = output.map(str::to_owned);
+            SubagentUse::of(&call)
+        };
+        let spawned = shell(
+            "cd /repo && viz agent spawn --worktree 'fix the parser'".into(),
+            Some(&format!("{task}\nstarted: fix the parser")),
+        );
+        assert_eq!(
+            spawned,
+            Some(SubagentUse {
+                call: SubagentCall::Spawn,
+                task: Some(task)
+            })
+        );
+        let follow_up = shell(format!("viz agent spawn --to {task} \"also tests\""), None);
+        assert_eq!(follow_up.map(|use_| use_.call), Some(SubagentCall::Message));
+        let waited = shell(format!("/usr/bin/viz agent wait {task} --json"), None);
+        assert_eq!(waited.and_then(|use_| use_.task), Some(task));
+        assert_eq!(shell("viz thread list".into(), None), None);
+        assert_eq!(shell("echo viz agent".into(), None), None);
     }
 
     #[test]

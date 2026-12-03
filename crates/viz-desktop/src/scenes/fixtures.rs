@@ -4,14 +4,13 @@
 use viz_client::protocol::{
     Body, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit, GitBranch, LiveTurn,
     PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Task, TaskId, TaskOutcome, TaskStatus,
-    ThreadId, ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, VizLink,
-    Worktree,
+    ThreadId, ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, Worktree,
 };
 
 use super::data::{
-    THREAD, WORKTREE, list, now_ms, preview_command, preview_edit, preview_entry, preview_plan,
-    preview_read, preview_text, preview_thread, preview_tool, preview_tool_entry, prompt, response,
-    thread_state, transcript,
+    THREAD, WORKTREE, agent_tool, list, now_ms, preview_command, preview_edit, preview_entry,
+    preview_plan, preview_read, preview_text, preview_thread, preview_tool, preview_tool_entry,
+    prompt, response, thread_state, transcript,
 };
 use crate::state::{AsyncSlot, Checkouts, Model, PaneSwitch, Status, Transcript};
 
@@ -244,35 +243,31 @@ pub(super) fn seed_subagents(m: &mut Model) {
         .into(),
     );
     let open = cache.open_thread_mut(THREAD);
-    open.transcript = preview_thread([
-        prompt("Compare the export against the old CLI, and review line endings."),
-        response("I’ll delegate the export comparison and the line-ending review."),
-        preview_tool_entry(ToolCall {
-            viz: Some(VizLink {
-                tool: "delegate_task".into(),
-                child: Some(ThreadId::from_u128(20)),
-                environment: None,
-            }),
-            ..preview_tool("spawn-1", "Compare exports", ToolPayload::Other { summary: None }, ToolCallStatus::InProgress)
-        }),
-        preview_tool_entry(ToolCall {
-            viz: Some(VizLink {
-                tool: "delegate_task".into(),
-                child: Some(ThreadId::from_u128(21)),
-                environment: None,
-            }),
-            display_output: Some("CRLF survives the join; only the final newline was missing.\nNo other changes needed.".into()),
-            ..preview_tool("spawn-2", "Review line endings", ToolPayload::Other { summary: None }, ToolCallStatus::Completed)
-        }),
-        preview_tool_entry(ToolCall {
-            viz: Some(VizLink {
-                tool: "thread_send".into(),
-                child: Some(ThreadId::from_u128(20)),
-                environment: None,
-            }),
-            ..preview_tool("message-1", "Compare exports", ToolPayload::Other { summary: None }, ToolCallStatus::Completed)
-        }),
-    ], None);
+    open.transcript = preview_thread(
+        [
+            prompt("Compare the export against the old CLI, and review line endings."),
+            response("I’ll delegate the export comparison and the line-ending review."),
+            preview_tool_entry(agent_tool(
+                "spawn-1",
+                "spawn --title 'Compare exports' 'Diff the export against the old CLI'",
+                20,
+                ToolCallStatus::InProgress,
+            )),
+            preview_tool_entry(agent_tool(
+                "spawn-2",
+                "spawn --title 'Review line endings' 'Review CRLF handling'",
+                21,
+                ToolCallStatus::Completed,
+            )),
+            preview_tool_entry(agent_tool(
+                "message-1",
+                "spawn --to TASK 'Also check the header row'",
+                20,
+                ToolCallStatus::Completed,
+            )),
+        ],
+        None,
+    );
     if let Some(state) = &mut open.state {
         state.status = ThreadStatus::Working;
     }

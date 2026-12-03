@@ -16,14 +16,13 @@ use viz_protocol::{FormValue, RequestAnswer, RequestBody};
 
 use crate::{
     local_io::{Host, TerminalAccess},
-    mcp::McpEndpoint,
     schema::{
         AgentRequest, BooleanConfigOptionCapabilities, ClientCapabilities,
         ClientSessionCapabilities, CompactionCapabilities, CreateElicitationRequest,
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
-        ElicitationMode, ElicitationScope, MessageMcpRequest, PermissionOptionId,
-        PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome, RequestPermissionRequest,
+        ElicitationMode, ElicitationScope, PermissionOptionId, PermissionOptionKind,
+        PlanCapabilities, RequestPermissionOutcome, RequestPermissionRequest,
         RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOptionsCapabilities,
         SessionId,
     },
@@ -71,7 +70,6 @@ impl ClientEvents {
 pub struct Incoming {
     events: ClientEvents,
     pub host: Host,
-    endpoint: Option<McpEndpoint>,
     pending: Mutex<HashMap<RawJsonRpcId, Pending>>,
 }
 
@@ -81,11 +79,10 @@ struct Pending {
 }
 
 impl Incoming {
-    pub fn new(events: ClientEvents, host: Host, endpoint: Option<McpEndpoint>) -> Self {
+    pub fn new(events: ClientEvents, host: Host) -> Self {
         Self {
             events,
             host,
-            endpoint,
             pending: Mutex::default(),
         }
     }
@@ -203,7 +200,6 @@ impl Drop for Registration {
 enum Work {
     Permission(Box<RequestPermissionRequest>),
     Elicitation(Box<CreateElicitationRequest>),
-    Mcp(MessageMcpRequest),
     Host(Box<AgentRequest>),
 }
 
@@ -218,7 +214,6 @@ impl Work {
             {
                 Ok(Self::Elicitation(Box::new(request)))
             }
-            AgentRequest::MessageMcpRequest(request) => Ok(Self::Mcp(request)),
             request @ (AgentRequest::CreateTerminalRequest(_)
             | AgentRequest::TerminalOutputRequest(_)
             | AgentRequest::WaitForTerminalExitRequest(_)
@@ -238,7 +233,6 @@ impl Work {
                 },
                 _ => None,
             },
-            Self::Mcp(_) => None,
             Self::Host(request) => Some(host_session(request)?.clone()),
         }
     }
@@ -249,7 +243,7 @@ impl Work {
             Self::Elicitation(_) => {
                 CreateElicitationResponse::new(ElicitationAction::Cancel).into_json(method)
             }
-            Self::Mcp(_) | Self::Host(_) => Err(Error::request_cancelled()),
+            Self::Host(_) => Err(Error::request_cancelled()),
         }
     }
 
@@ -277,19 +271,6 @@ impl Work {
                 .map_or(ElicitationAction::Cancel, elicitation_action);
                 CreateElicitationResponse::new(action).into_json(method)
             }
-            Self::Mcp(request)
-                if incoming
-                    .endpoint
-                    .as_ref()
-                    .is_some_and(|endpoint| endpoint.owns_acp_request(request)) =>
-            {
-                let endpoint = incoming
-                    .endpoint
-                    .as_ref()
-                    .ok_or_else(Error::method_not_found)?;
-                endpoint.call_acp(request).await?.into_json(method)
-            }
-            Self::Mcp(_) => Err(Error::method_not_found()),
             Self::Host(request) => incoming.host.handle(request, method).await,
         }
     }

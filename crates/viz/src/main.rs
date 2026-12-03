@@ -1,6 +1,7 @@
 //! `viz`: the server, the desktop app, the terminal client, and one-shot
 //! commands, behind one binary.
 
+mod cli;
 mod oneshot;
 
 use std::{
@@ -16,6 +17,9 @@ use viz_client::{
     protocol::{ThreadId, WorktreeTarget},
 };
 use viz_config::Component;
+
+/// The server socket a harness viz started should use.
+const SOCKET_ENV: &str = "VIZ_SOCKET";
 
 #[derive(Debug, Parser)]
 #[command(version, about, propagate_version = true)]
@@ -51,9 +55,48 @@ enum Command {
     Config,
     /// Connect to the server and print its `hello`.
     Status,
-    /// Serve viz's tools to a harness over stdio MCP.
-    #[command(hide = true)]
-    McpBridge,
+    /// Delegate to subagents and manage them. Agents viz runs use this to
+    /// spawn their own subagents.
+    Agent {
+        #[command(subcommand)]
+        command: cli::AgentCommand,
+        #[command(flatten)]
+        output: cli::Output,
+    },
+    /// List, read, message, and stop threads.
+    Thread {
+        #[command(subcommand)]
+        command: cli::ThreadCommand,
+        #[command(flatten)]
+        output: cli::Output,
+    },
+    /// List the harnesses this environment runs, and their options.
+    Harness {
+        #[command(subcommand)]
+        command: ListCommand,
+        #[command(flatten)]
+        output: cli::Output,
+    },
+    /// List this environment and its peers.
+    Env {
+        #[command(subcommand)]
+        command: ListCommand,
+        #[command(flatten)]
+        output: cli::Output,
+    },
+    /// List registered projects.
+    Project {
+        #[command(subcommand)]
+        command: ListCommand,
+        #[command(flatten)]
+        output: cli::Output,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+enum ListCommand {
+    /// List them.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -210,8 +253,44 @@ fn run() -> anyhow::Result<()> {
             let endpoint = endpoint(config)?;
             client_runtime()?.block_on(oneshot::status(&endpoint))
         }
-        Command::McpBridge => viz_server::mcp_bridge(),
+        Command::Agent { command, output } => client(config, async |client| {
+            cli::agent(client, command, output).await
+        }),
+        Command::Thread { command, output } => client(config, async |client| {
+            cli::thread(client, command, output).await
+        }),
+        Command::Harness {
+            command: ListCommand::List,
+            output,
+        } => client(config, async |client| {
+            cli::list(client, cli::ListWhat::Harnesses, output).await
+        }),
+        Command::Env {
+            command: ListCommand::List,
+            output,
+        } => client(config, async |client| {
+            cli::list(client, cli::ListWhat::Environments, output).await
+        }),
+        Command::Project {
+            command: ListCommand::List,
+            output,
+        } => client(config, async |client| {
+            cli::list(client, cli::ListWhat::Projects, output).await
+        }),
     }
+}
+
+/// Connects to the server and runs one command against it.
+fn client(
+    config: Option<&Path>,
+    command: impl AsyncFnOnce(&viz_client::Driver) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    logging("viz_client=warn");
+    let endpoint = endpoint(config)?;
+    client_runtime()?.block_on(async {
+        let client = viz_client::Driver::connect(&endpoint, None).await?;
+        command(&client).await
+    })
 }
 
 fn tui(config: Option<&Path>, args: TuiArgs) -> anyhow::Result<()> {
@@ -264,8 +343,15 @@ fn send(config: Option<&Path>, args: SendArgs) -> anyhow::Result<()> {
     client_runtime()?.block_on(oneshot::send(&endpoint, target, text))
 }
 
-/// The server connection from the shared `[client]` table.
+/// The server connection: `$VIZ_SOCKET` inside a harness viz started, so an
+/// agent reaches the server running it, and otherwise the shared `[client]`
+/// table.
 fn endpoint(config: Option<&Path>) -> anyhow::Result<Endpoint> {
+    if config.is_none()
+        && let Some(path) = std::env::var_os(SOCKET_ENV)
+    {
+        return Ok(Endpoint::Unix { path: path.into() });
+    }
     let client = Component::Cli.client(config)?;
     Ok(Endpoint::from_connection(&client.server)?)
 }

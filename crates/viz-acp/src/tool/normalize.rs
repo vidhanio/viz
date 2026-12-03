@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 use viz_protocol::{
-    ContentKind, Exit, FileOperation, FileTarget, Location, SearchMatch, TaskId, ToolCall,
-    ToolCallStatus, ToolContent, ToolPayload,
+    ContentKind, Exit, FileOperation, FileTarget, Location, SearchMatch, ToolCall, ToolCallStatus,
+    ToolContent, ToolPayload,
 };
 
 const MAX_SEARCH_MATCHES: usize = 60;
@@ -114,7 +114,6 @@ pub(super) fn normalize_input(call: &mut ToolCall) {
             "prompt",
             "i",
         ])
-        .filter(|text| !text.starts_with("xd://mcp__viz_"))
         .or_else(|| parsed.as_ref().and_then(Value::as_str))
         .map(|text| cap(text, INPUT_CHARS))
     };
@@ -215,10 +214,6 @@ pub fn normalize_output(call: &mut ToolCall) {
             call.payload,
             ToolPayload::Read { .. } | ToolPayload::Search { .. }
         );
-    let delegation = call
-        .viz
-        .as_ref()
-        .is_some_and(|link| link.tool == "delegate_task");
     let head = call
         .content
         .iter()
@@ -241,11 +236,9 @@ pub fn normalize_output(call: &mut ToolCall) {
         && !head.is_empty()
         && !search
         && !(command && head.starts_with("Created At: "))
-        && !delegation
         && (preserve || !head.starts_with(['{', '[']))
     {
         call.display_output = None;
-        call.task_id = None;
         return;
     }
     let structured = call.structured_output_text();
@@ -259,13 +252,13 @@ pub fn normalize_output(call: &mut ToolCall) {
         })
         .unwrap_or_default();
     let source = call.trim_output(&source);
-    let envelope = if command || delegation {
+    let envelope = if command {
         antigravity_output(source, call.status)
     } else {
         None
     };
     let (body, exit) = envelope.unwrap_or((source, None));
-    let (body, task_id) = readable_output(body, preserve, delegation);
+    let body = readable_output(body, preserve);
     let hits = match call.payload {
         ToolPayload::Search { .. } => {
             parse_search_matches(&body, call.name.as_deref() == Some("web_search"))
@@ -282,7 +275,6 @@ pub fn normalize_output(call: &mut ToolCall) {
             signal: None,
         });
     }
-    call.task_id = task_id;
     match &mut call.payload {
         ToolPayload::Search { matches, .. } | ToolPayload::Fetch { matches, .. } => *matches = hits,
         _ => {}
@@ -424,34 +416,15 @@ fn terminal_timestamp(timestamp: &str) -> bool {
 
 /// Extracts prose from known result fields. A confirmed
 /// delegation can get its task ID from the same result before it is hidden.
-fn readable_output(
-    output: &str,
-    preserve_output: bool,
-    delegation: bool,
-) -> (Cow<'_, str>, Option<TaskId>) {
-    if (preserve_output && !delegation) || !output.trim_start().starts_with(['{', '[']) {
-        return (Cow::Borrowed(output), None);
+fn readable_output(output: &str, preserve_output: bool) -> Cow<'_, str> {
+    if preserve_output || !output.trim_start().starts_with(['{', '[']) {
+        return Cow::Borrowed(output);
     }
-    let parsed = serde_json::from_str::<Value>(output);
-    let task_id = if delegation {
-        let id = parsed
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("task")?.get("id"));
-        id.and_then(Value::as_str).and_then(|id| id.parse().ok())
-    } else {
-        None
-    };
-    let text = if preserve_output {
-        Cow::Borrowed(output)
-    } else {
-        match parsed {
-            Ok(value) => json_text(value).map_or(Cow::Borrowed(output), Cow::Owned),
-            Err(error) if error.is_eof() => Cow::Borrowed(""),
-            Err(_) => Cow::Borrowed(output),
-        }
-    };
-    (text, task_id)
+    match serde_json::from_str::<Value>(output) {
+        Ok(value) => json_text(value).map_or(Cow::Borrowed(output), Cow::Owned),
+        Err(error) if error.is_eof() => Cow::Borrowed(""),
+        Err(_) => Cow::Borrowed(output),
+    }
 }
 
 fn json_text(value: Value) -> Option<String> {

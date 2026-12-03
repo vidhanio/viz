@@ -15,15 +15,16 @@ class AuthRequired(Exception):
     pass
 
 
-mcp = None
+system_prompt = ""
 
 
 def dispatch(method, params):
-    global mcp
+    global system_prompt
     if method == "initialize":
         return {
             "protocolVersion": params["protocolVersion"],
             "agentInfo": {"name": "viz-echo", "version": "1"},
+            "agentCapabilities": {"sessionCapabilities": {"systemPrompt": {}}},
         }
     if method in ("session/new", "session/set_config_option"):
         response = {
@@ -40,14 +41,21 @@ def dispatch(method, params):
         }
         if method == "session/new":
             response["sessionId"] = "echo-session"
-            mcp = next((server for server in params.get("mcpServers", []) if server["name"] == "viz"), None)
+            system_prompt = "".join(
+                block["text"]
+                for block in (params.get("systemPrompt") or {}).get("content", [])
+                if block["type"] == "text"
+            )
         return response
     if method == "session/prompt":
         prompt = "".join(
             block["text"] for block in params["prompt"] if block["type"] == "text"
         )
         if prompt == "delegate":
-            delegate(mcp)
+            delegate()
+        if prompt == "context":
+            told = "viz agent spawn" in system_prompt
+            prompt = f"thread={os.environ.get('VIZ_THREAD')} told={told}"
         if prompt == "auth-required":
             raise AuthRequired("credentials must be renewed")
         if prompt == "approve":
@@ -72,45 +80,20 @@ def dispatch(method, params):
     raise ValueError(f"unsupported ACP method: {method}")
 
 
-def delegate(server):
-    """Retries one delegation through the configured viz MCP bridge."""
-    env = {**os.environ, **{item["name"]: item["value"] for item in server["env"]}}
-    with subprocess.Popen(
-        [server["command"], *server["args"]],
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as bridge:
-        def call(method, params, request_id=None):
-            message = {"jsonrpc": "2.0", "method": method, "params": params}
-            if request_id is not None:
-                message["id"] = request_id
-            bridge.stdin.write(json.dumps(message) + "\n")
-            bridge.stdin.flush()
-            if request_id is None:
-                return None
-            reply = json.loads(bridge.stdout.readline())
-            if reply.get("error") or reply["result"].get("isError"):
-                raise ValueError(f"MCP {method} failed")
-            return reply["result"]
-
-        call("initialize", {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "viz-echo", "version": "1"},
-        }, 1)
-        call("notifications/initialized", {})
-        args = {
-            "name": "delegate_task",
-            "arguments": {
-                "text": "fixture child",
-                "title": "Fixture child",
-                "requestId": "668ebb2f-66a4-4b1a-9aeb-98687394bde8",
-            },
-        }
-        call("tools/call", args, 2)
-        call("tools/call", args, 3)
+def delegate():
+    """Delegates the same task twice through the viz CLI on PATH; the shared
+    key makes the second call return the first task."""
+    for _ in range(2):
+        subprocess.run(
+            [
+                "viz", "agent", "spawn",
+                "--title", "Fixture child",
+                "--key", "668ebb2f-66a4-4b1a-9aeb-98687394bde8",
+                "fixture child",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
 
 
 def update(session_id, body):

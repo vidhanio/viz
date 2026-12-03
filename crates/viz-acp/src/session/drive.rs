@@ -4,15 +4,14 @@ use std::{future::Future, mem, sync::Arc, time::Instant};
 
 use tokio::time::sleep_until;
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{ContextUsage, RunId, TurnTokens, TurnUsage, UsageCost};
+use viz_protocol::{ContextUsage, TurnTokens, TurnUsage, UsageCost};
 
 use super::{
     Session, SessionSnapshot,
     state::{UPDATE_CAPACITY, UpdateSender, lock, update_channel},
 };
 use crate::{
-    Body, Client, Error, LiveTurn, ObservedUpdate, Output, Receipts, StoredAttachment, ToolCall,
-    Transcript,
+    Body, Client, Error, LiveTurn, ObservedUpdate, Output, StoredAttachment, ToolCall, Transcript,
     error::Result,
     prompt::{build_prompt, load_attachments},
     schema::{ContentBlock, PromptRequest, PromptResponse, StopReason},
@@ -27,8 +26,6 @@ pub struct Prompt<'a> {
     pub cwd: &'a std::path::Path,
     /// The live turn's identity; text run keys extend it.
     pub turn: String,
-    /// The run the turn belongs to: the scope of the MCP tools it calls.
-    pub run: RunId,
     pub attachments: &'a [StoredAttachment],
     /// Cancelling sends `session/cancel` at once; the turn then ends
     /// `cancelled`.
@@ -91,15 +88,25 @@ impl Session {
             &attachments,
             self.agent.capabilities(),
         )?;
-        if let Some(handoff) = input.handoff
-            && let Some(ContentBlock::Text(text)) = blocks.first_mut()
+        let mut preamble = String::new();
+        for text in [self.instructions.as_deref(), input.handoff]
+            .into_iter()
+            .flatten()
         {
-            text.text.insert_str(0, handoff);
+            preamble.push_str(text.trim_end());
+            preamble.push_str("\n\n");
+        }
+        if !preamble.is_empty() {
+            match blocks.first_mut() {
+                Some(ContentBlock::Text(text)) => text.text.insert_str(0, &preamble),
+                _ => blocks.insert(0, ContentBlock::from(preamble)),
+            }
         }
         if input.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         self.broken = true;
+        self.instructions = None;
         let (outcome, settled) = match self.drive_turn(input, blocks, &mut updates).await {
             Err(Error::FrameTooLarge) => {
                 self.broken = self.agent.is_closed();
@@ -126,15 +133,9 @@ impl Session {
         Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let receipts = Arc::new(Receipts::default());
-        let mut transcript =
-            Transcript::new(input.turn, Arc::clone(&receipts)).with_usage(self.latest_usage());
+        let mut transcript = Transcript::new(input.turn).with_usage(self.latest_usage());
         let (sender, receiver) = update_channel();
         let mut pending = self.begin_prompt(sender);
-        let tools = self
-            .mcp
-            .as_ref()
-            .map(|endpoint| endpoint.activate(input.run, input.cancel.child_token(), receipts));
         let state = Arc::clone(&self.state);
         let response = self.agent.prompt_with_boundary(
             PromptRequest::new(self.id.clone(), blocks),
@@ -203,7 +204,6 @@ impl Session {
         };
         let settled = guard.settled;
         drop(guard);
-        drop(tools);
         let usage = {
             let mut state = lock(&self.state);
             state.turn = None;

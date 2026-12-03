@@ -83,8 +83,8 @@ pub use self::{
         project_filter_options, sidebar_positions,
     },
     subagents::{
-        AgentStanding, SubagentCall, agent_standing, child_link, delegated_task, local_child,
-        spawned_subagent, subagent_call, subagent_title,
+        AgentStanding, SubagentCall, child_link, delegated_task, local_child, subagent_call,
+        subagent_title,
     },
     timeline::{
         EntryAction, FilePreview, FilePreviewBody, PreviewFile, PreviewLines, TimelineState,

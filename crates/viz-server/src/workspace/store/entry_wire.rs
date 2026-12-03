@@ -176,7 +176,7 @@ fn tool_preview(tool: &mut ToolCall) -> bool {
                     trimmed |= trim_for_status(text, TEXT_CAP, settled);
                 }
             }
-            ToolContent::Terminal(_) | ToolContent::Session(_) => {}
+            ToolContent::Terminal(_) => {}
         }
     }
 

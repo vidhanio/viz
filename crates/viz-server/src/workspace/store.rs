@@ -26,7 +26,7 @@ pub(super) use self::{
     },
     transcript::{
         PreparedEntry, Publication, Publisher, append_entry, entries, entries_after,
-        latest_entry_id, read_entry_raw, search,
+        latest_entry_id, search,
     },
 };
 use crate::error::Error;

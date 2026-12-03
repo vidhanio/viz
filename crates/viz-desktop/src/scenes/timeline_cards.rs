@@ -3,13 +3,13 @@
 
 use viz_client::protocol::{
     Body, Compaction, CompactionStatus, EntryData, Plan, PlanContent, PlanEntry, PlanPriority,
-    PlanStatus, Task, TaskId, TaskStatus, ThreadId, ToolCall, ToolCallStatus, ToolPayload, VizLink,
+    PlanStatus, Task, TaskId, TaskStatus, ThreadId, ToolCallStatus,
 };
 
 use super::{
     data::{
-        THREAD, list, preview_entry, preview_plan, preview_thread, preview_tool,
-        preview_tool_entry, prompt,
+        THREAD, agent_tool, list, preview_entry, preview_plan, preview_thread, preview_tool_entry,
+        prompt,
     },
     fixtures::seed_workspace,
     timeline::{BASE_TS, run_end, timed_text},
@@ -90,15 +90,14 @@ fn cards_tasks() -> Vec<Task> {
 }
 
 fn cards_entries() -> Vec<EntryData> {
-    let spawn = |id: &str, title: &str, child: u64, env: Option<&str>, status: ToolCallStatus| {
-        preview_tool_entry(ToolCall {
-            viz: Some(VizLink {
-                tool: "delegate_task".into(),
-                child: Some(ThreadId::from_u128(u128::from(child))),
-                environment: env.map(str::to_owned),
-            }),
-            ..preview_tool(id, title, ToolPayload::Other { summary: None }, status)
-        })
+    let spawn = |id: &str, title: &str, task: u64, env: Option<&str>, status: ToolCallStatus| {
+        let env = env.map_or_else(String::new, |env| format!(" --env {env}"));
+        preview_tool_entry(agent_tool(
+            id,
+            &format!("spawn --title '{title}'{env} '{title}'"),
+            task,
+            status,
+        ))
     };
 
     let long_plan_md = "# Timeline Rebuild Rollout\n\n\

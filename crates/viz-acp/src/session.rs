@@ -15,11 +15,8 @@ use state::{State, UpdateReceiver, lock, update_sink};
 use tokio::sync::watch;
 
 use crate::{
-    Client, ClientEvents, Error, HarnessConfig, Harnesses, OpenSession, SessionSetup, bridge,
-    error::Result,
-    lifecycle::SessionOrigin,
-    mcp::McpEndpoint,
-    schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio},
+    Client, ClientEvents, HarnessConfig, Harnesses, OpenSession, SessionSetup, error::Result,
+    lifecycle::SessionOrigin, schema::ContentBlock,
 };
 
 /// A thread's open ACP session. Dropping it stops the harness.
@@ -33,15 +30,18 @@ pub struct Session {
     origin: SessionOrigin,
     /// A prompt was sent, so a new session is one the harness has saved.
     prompted: bool,
-    mcp: Option<McpEndpoint>,
+    /// System instructions for a harness that cannot take them as a system
+    /// prompt, sent ahead of the session's first prompt instead.
+    instructions: Option<String>,
     /// A failed or abandoned turn left the session in an unknown state.
     broken: bool,
 }
 
 impl Session {
-    /// Starts the harness in `cwd` and opens the thread's session as
-    /// `operation` says. `mcp` gives the agent viz's tools, and `events`
-    /// receives the harness's requests. A restore the harness cannot do
+    /// Starts the harness in `cwd` with `env` added to its environment and
+    /// opens the thread's session as `operation` says. `events` receives the
+    /// harness's requests. A system prompt the harness cannot take is sent
+    /// ahead of a new session's first prompt. A restore the harness cannot do
     /// opens a new session, which [`Self::fell_back`] reports.
     ///
     /// Dropping the future stops the harness.
@@ -53,25 +53,35 @@ impl Session {
         config: &HarnessConfig,
         mut setup: SessionSetup,
         operation: OpenSession<'_>,
-        mcp: Option<&McpEndpoint>,
+        env: &[(String, String)],
         events: ClientEvents,
     ) -> Result<Self> {
         let state = Arc::new(Mutex::new(State::default()));
         let changes = Arc::new(watch::channel(()).0);
-        let agent = Client::start_with_endpoint(
+        let agent = Client::start_with_env(
             harnesses,
             config,
             &setup.cwd,
+            env,
             update_sink(&state, &changes),
             events,
-            mcp.cloned(),
         )
         .await?;
-        if let Some(endpoint) = mcp
-            && !setup.mcp_servers.contains(&endpoint.acp_server())
-        {
-            setup.mcp_servers.push(declaration(&agent, endpoint)?);
-        }
+        let instructions = if agent.capabilities().system_prompt {
+            None
+        } else {
+            setup.system_prompt.take().map(|prompt| {
+                prompt
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+        };
         if !agent.capabilities().additional_directories {
             setup.additional_directories.clear();
         }
@@ -87,6 +97,9 @@ impl Session {
         };
         let session_id = opened.id.0.to_string();
         let idle = lock(&state).bind(&session_id, opened.modes, opened.options);
+        // A restored session already saw them in its history.
+        let instructions =
+            instructions.filter(|_| !matches!(opened.origin, SessionOrigin::Restored));
         Ok(Self {
             agent,
             state,
@@ -96,7 +109,7 @@ impl Session {
             config: config.clone(),
             origin: opened.origin,
             prompted: false,
-            mcp: mcp.cloned(),
+            instructions,
             broken: false,
         })
     }
@@ -166,32 +179,4 @@ impl fmt::Debug for Session {
             .field("agent", &self.agent)
             .finish_non_exhaustive()
     }
-}
-
-/// Declares the scoped endpoint using HTTP, ACP, or the executable's stdio
-/// bridge.
-fn declaration(agent: &Client, endpoint: &McpEndpoint) -> Result<McpServer> {
-    if agent.capabilities().mcp_http {
-        return Ok(McpServer::Http(
-            McpServerHttp::new("viz", endpoint.url()).headers(vec![HttpHeader::new(
-                "Authorization",
-                format!("Bearer {}", endpoint.token()),
-            )]),
-        ));
-    }
-    if agent.capabilities().mcp_acp {
-        return Ok(endpoint.acp_server());
-    }
-    let executable = std::env::current_exe().map_err(|source| Error::Io {
-        operation: "locating the MCP bridge executable",
-        source,
-    })?;
-    Ok(McpServer::Stdio(
-        McpServerStdio::new("viz", executable)
-            .args(vec!["mcp-bridge".to_owned()])
-            .env(vec![
-                EnvVariable::new(bridge::URL_ENV, endpoint.url()),
-                EnvVariable::new(bridge::TOKEN_ENV, endpoint.token()),
-            ]),
-    ))
 }

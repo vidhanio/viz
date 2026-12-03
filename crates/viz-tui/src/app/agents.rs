@@ -164,8 +164,10 @@ impl App {
     }
 
     pub(super) fn cancel_task(&mut self, task: TaskId) {
-        self.effects
-            .push(Effect::Job(Job::CancelTask(CancelTask { task })));
+        self.effects.push(Effect::Job(Job::CancelTask(CancelTask {
+            task,
+            parent: None,
+        })));
         self.flash("Cancelling the task…");
     }
 
@@ -474,7 +476,7 @@ mod tests {
         app.chose(pick);
         assert!(app.take_effects().iter().any(|effect| matches!(
             effect,
-            Effect::Job(Job::CancelTask(CancelTask { task })) if *task == TaskId::from_u128(10)
+            Effect::Job(Job::CancelTask(CancelTask { task, .. })) if *task == TaskId::from_u128(10)
         )));
     }
 

@@ -141,6 +141,17 @@
         "properties": {
           "task": {
             "$ref": "#/$defs/TaskId"
+          },
+          "parent": {
+            "description": "When given, the thread that must have delegated the task.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -152,6 +163,11 @@
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -214,6 +230,431 @@
           "title"
         ],
         "$defs": {
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "TaskStatus": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "completed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              {
+                "description": "Waiting to be launched.",
+                "type": "string",
+                "const": "pending"
+              },
+              {
+                "description": "Its child is working.",
+                "type": "string",
+                "const": "running"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "task.delegate": {
+      "scopes": [
+        "operator"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "DelegateTask",
+        "description": "`task.delegate`: give a self-contained task to a new child of `parent`, or\nto one of its existing children. The result arrives as a new input to\n`parent` once the child finishes.",
+        "type": "object",
+        "properties": {
+          "parent": {
+            "description": "The delegating thread.",
+            "$ref": "#/$defs/ThreadId"
+          },
+          "text": {
+            "description": "What the child should do. It sees nothing else of the parent.",
+            "type": "string"
+          },
+          "title": {
+            "description": "A short name for the task and its thread. Defaults to the start of\n`text`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment": {
+            "description": "The environment to run in; this one when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "placement": {
+            "description": "Where a new child runs; where the parent does when omitted.",
+            "$ref": "#/$defs/Placement",
+            "default": {}
+          },
+          "thread": {
+            "description": "An existing child of `parent` to give the task to.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attachments": {
+            "description": "Ids of the parent's attachments to hand the child.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "requestId": {
+            "description": "Idempotency key: a retry with the same id returns the same task.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/IdempotencyKey"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "parent",
+          "text"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "Placement": {
+            "description": "Project, checkout, and initial runner options for a new thread.",
+            "type": "object",
+            "properties": {
+              "project": {
+                "description": "Registered project directory, if specified.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree": {
+                "description": "Checkout selection. Omit to use the workspace default.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorktreeTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "harness": {
+                "description": "Configured runner. Omit to use the workspace or project default.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thinking": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "WorktreeTarget": {
+            "description": "Where in a project's Git repository a thread runs.",
+            "oneOf": [
+              {
+                "description": "The project's own checkout.",
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "local"
+                  }
+                },
+                "required": [
+                  "mode"
+                ]
+              },
+              {
+                "description": "A new linked worktree on a new branch.",
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "new"
+                  },
+                  "base": {
+                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "branch": {
+                    "description": "New branch name; defaults to `viz/` and a slug of the thread title.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "mode"
+                ]
+              },
+              {
+                "description": "An existing linked worktree of the project's repository.",
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "existing"
+                  },
+                  "path": {
+                    "description": "Absolute path of the worktree root.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "path"
+                ]
+              }
+            ]
+          },
+          "IdempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "not": {
+              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
+            }
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Task",
+        "description": "A task a thread delegated, as the delegating side sees it.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "parent": {
+            "description": "The thread that delegated it.",
+            "$ref": "#/$defs/ThreadId"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "thread": {
+            "description": "The child thread, once launched.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/TaskStatus"
+          },
+          "reachable": {
+            "description": "Whether its environment can be reached now.",
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "parent",
+          "environment",
+          "status",
+          "reachable",
+          "title"
+        ],
+        "$defs": {
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "TaskStatus": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "completed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              {
+                "description": "Waiting to be launched.",
+                "type": "string",
+                "const": "pending"
+              },
+              {
+                "description": "Its child is working.",
+                "type": "string",
+                "const": "running"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "tasks.list": {
+      "scopes": [
+        "operator"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ListTasks",
+        "description": "`tasks.list`: the tasks `parent` delegated, or every task.",
+        "type": "object",
+        "properties": {
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "TaskList",
+        "description": "`tasks.list` result.",
+        "type": "object",
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Task"
+            }
+          }
+        },
+        "required": [
+          "tasks"
+        ],
+        "$defs": {
+          "Task": {
+            "description": "A task a thread delegated, as the delegating side sees it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/TaskId"
+              },
+              "parent": {
+                "description": "The thread that delegated it.",
+                "$ref": "#/$defs/ThreadId"
+              },
+              "environment": {
+                "type": "string"
+              },
+              "thread": {
+                "description": "The child thread, once launched.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/TaskStatus"
+              },
+              "reachable": {
+                "description": "Whether its environment can be reached now.",
+                "type": "boolean"
+              },
+              "title": {
+                "type": "string"
+              },
+              "result": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "parent",
+              "environment",
+              "status",
+              "reachable",
+              "title"
+            ]
+          },
           "TaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
@@ -1354,17 +1795,6 @@
                   "null"
                 ]
               },
-              "taskId": {
-                "description": "Task id confirmed by a delegation receipt.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
               "rawInput": true,
               "rawOutput": true,
               "content": {
@@ -1380,13 +1810,6 @@
                 "items": {
                   "$ref": "#/$defs/Terminal"
                 }
-              },
-              "parent": {
-                "description": "The call that made this one, when a subagent's calls are reported flat.",
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "startedAt": {
                 "description": "Unix milliseconds when the call was first seen running, or first seen\nwhen the harness does not report that.",
@@ -1409,17 +1832,6 @@
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Exit"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "viz": {
-                "description": "The viz tool the call ran, if it was one.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/VizLink"
                   },
                   {
                     "type": "null"
@@ -1723,11 +2135,6 @@
               }
             ]
           },
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "ToolContent": {
             "description": "One block of a tool call's content.",
             "oneOf": [
@@ -1771,23 +2178,6 @@
                   "type": {
                     "type": "string",
                     "const": "terminal"
-                  },
-                  "data": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "data"
-                ]
-              },
-              {
-                "description": "A child session the call operates on.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "session"
                   },
                   "data": {
                     "type": "string"
@@ -1892,40 +2282,6 @@
                 ]
               }
             }
-          },
-          "VizLink": {
-            "description": "The viz tool behind a call.",
-            "type": "object",
-            "properties": {
-              "tool": {
-                "type": "string"
-              },
-              "child": {
-                "description": "The thread the call started or addressed.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ThreadId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "environment": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "tool"
-            ]
-          },
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "Review": {
             "description": "The verdict of a harness's own reviewer on another call.\n\ncodex-acp reports one `think` call titled `Guardian Review` next to every\ncommand it assesses. The fold gives it the reviewed action as its title,\nand a client can fold the record into the call it reviews or hide it unless\nit failed.",
@@ -2205,6 +2561,11 @@
             "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunId": {
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
@@ -2624,6 +2985,11 @@
                 ]
               }
             ]
+          },
+          "TaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -8394,17 +8760,6 @@
                   "null"
                 ]
               },
-              "taskId": {
-                "description": "Task id confirmed by a delegation receipt.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
               "rawInput": true,
               "rawOutput": true,
               "content": {
@@ -8420,13 +8775,6 @@
                 "items": {
                   "$ref": "#/$defs/Terminal"
                 }
-              },
-              "parent": {
-                "description": "The call that made this one, when a subagent's calls are reported flat.",
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "startedAt": {
                 "description": "Unix milliseconds when the call was first seen running, or first seen\nwhen the harness does not report that.",
@@ -8449,17 +8797,6 @@
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Exit"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "viz": {
-                "description": "The viz tool the call ran, if it was one.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/VizLink"
                   },
                   {
                     "type": "null"
@@ -8815,23 +9152,6 @@
                   "type",
                   "data"
                 ]
-              },
-              {
-                "description": "A child session the call operates on.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "session"
-                  },
-                  "data": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "data"
-                ]
               }
             ]
           },
@@ -8927,35 +9247,6 @@
                 ]
               }
             }
-          },
-          "VizLink": {
-            "description": "The viz tool behind a call.",
-            "type": "object",
-            "properties": {
-              "tool": {
-                "type": "string"
-              },
-              "child": {
-                "description": "The thread the call started or addressed.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ThreadId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "environment": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "tool"
-            ]
           },
           "Review": {
             "description": "The verdict of a harness's own reviewer on another call.\n\ncodex-acp reports one `think` call titled `Guardian Review` next to every\ncommand it assesses. The fold gives it the reviewed action as its title,\nand a client can fold the record into the call it reviews or hide it unless\nit failed.",
@@ -12057,17 +12348,6 @@
                   "null"
                 ]
               },
-              "taskId": {
-                "description": "Task id confirmed by a delegation receipt.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
               "rawInput": true,
               "rawOutput": true,
               "content": {
@@ -12083,13 +12363,6 @@
                 "items": {
                   "$ref": "#/$defs/Terminal"
                 }
-              },
-              "parent": {
-                "description": "The call that made this one, when a subagent's calls are reported flat.",
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "startedAt": {
                 "description": "Unix milliseconds when the call was first seen running, or first seen\nwhen the harness does not report that.",
@@ -12112,17 +12385,6 @@
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Exit"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "viz": {
-                "description": "The viz tool the call ran, if it was one.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/VizLink"
                   },
                   {
                     "type": "null"
@@ -12478,23 +12740,6 @@
                   "type",
                   "data"
                 ]
-              },
-              {
-                "description": "A child session the call operates on.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "session"
-                  },
-                  "data": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "data"
-                ]
               }
             ]
           },
@@ -12590,35 +12835,6 @@
                 ]
               }
             }
-          },
-          "VizLink": {
-            "description": "The viz tool behind a call.",
-            "type": "object",
-            "properties": {
-              "tool": {
-                "type": "string"
-              },
-              "child": {
-                "description": "The thread the call started or addressed.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ThreadId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "environment": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "tool"
-            ]
           },
           "Review": {
             "description": "The verdict of a harness's own reviewer on another call.\n\ncodex-acp reports one `think` call titled `Guardian Review` next to every\ncommand it assesses. The fold gives it the reviewed action as its title,\nand a client can fold the record into the call it reviews or hide it unless\nit failed.",
@@ -14662,17 +14878,6 @@
               "null"
             ]
           },
-          "taskId": {
-            "description": "Task id confirmed by a delegation receipt.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/TaskId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "rawInput": true,
           "rawOutput": true,
           "content": {
@@ -14688,13 +14893,6 @@
             "items": {
               "$ref": "#/$defs/Terminal"
             }
-          },
-          "parent": {
-            "description": "The call that made this one, when a subagent's calls are reported flat.",
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "startedAt": {
             "description": "Unix milliseconds when the call was first seen running, or first seen\nwhen the harness does not report that.",
@@ -14717,17 +14915,6 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/Exit"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "viz": {
-            "description": "The viz tool the call ran, if it was one.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/VizLink"
               },
               {
                 "type": "null"
@@ -15083,23 +15270,6 @@
               "type",
               "data"
             ]
-          },
-          {
-            "description": "A child session the call operates on.",
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "const": "session"
-              },
-              "data": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "data"
-            ]
           }
         ]
       },
@@ -15195,35 +15365,6 @@
             ]
           }
         }
-      },
-      "VizLink": {
-        "description": "The viz tool behind a call.",
-        "type": "object",
-        "properties": {
-          "tool": {
-            "type": "string"
-          },
-          "child": {
-            "description": "The thread the call started or addressed.",
-            "anyOf": [
-              {
-                "$ref": "#/$defs/ThreadId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "environment": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "tool"
-        ]
       },
       "Review": {
         "description": "The verdict of a harness's own reviewer on another call.\n\ncodex-acp reports one `think` call titled `Guardian Review` next to every\ncommand it assesses. The fold gives it the reviewed action as its title,\nand a client can fold the record into the call it reviews or hide it unless\nit failed.",

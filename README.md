@@ -44,13 +44,13 @@ Status: early.
 
 - A thread can delegate a self-contained task to a child thread, optionally in a new worktree, and the result arrives as a new input. Tasks can be listed, waited on, cancelled, deleted, and cleared, and answers to a child's questions can be given from the parent.
 - Environments link to peers over SSH. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
-- viz serves its own tools to harnesses over MCP (the hidden `viz mcp-bridge` command): listing and reading threads, launching, sending, waiting, stopping, triaging and moving threads, managing projects and worktrees, delegating tasks, and listing environments and harnesses. Threads can drive each other.
+- Agents drive viz through the same CLI as users. Each harness starts with `VIZ_THREAD`, `VIZ_ENVIRONMENT`, and `VIZ_SOCKET` set and the running `viz` first on `PATH`, and a short system prompt (sent ahead of the first message when a harness cannot take one) tells it how to use `viz agent spawn | list | show | wait | answer | cancel`, which act for its own thread. Threads can drive each other with `viz thread`.
 
 ### Clients
 
 - **Desktop** (Rune): sidebar of threads grouped into shelves with filters, hover cards, and context menus; a timeline with work log, diff cards, plan cards, and file previews; a composer with completions, attachments, and branch and model pickers; a command palette with thread, project, and message search; project settings; details docked beside the conversation; light and dark base16 themes (including custom ones); and reduced-motion support. Headless scene rendering allows visual verification.
 - **Terminal**: see below.
-- **One-shot CLI**: `viz send` pipes a prompt and stdin to a thread and prints the answer, `viz status` and `viz config` show connection details.
+- **CLI**: `viz send` pipes a prompt and stdin to a thread and prints the answer; `viz agent` delegates to and manages subagents; `viz thread list | show | read | send | wait | stop | answer` works with any thread; `viz harness | env | project list` show the catalog; `viz status` and `viz config` show connection details. Every command takes `--json`.
 - Clients keep a disposable replica rebuilt from the server, and reconnect with backoff and replay after a dropped connection or server restart.
 
 ### Server and operations

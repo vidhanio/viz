@@ -1,5 +1,4 @@
-//! Supervised ACP v1 clients, sessions, turn folding, and caller-supplied MCP
-//! tools.
+//! Supervised ACP v1 clients, sessions, and turn folding.
 //!
 //! RPCs use the SDK's v1 request, response, notification, and envelope types.
 //! The internal process module documents the transport and shutdown contract.
@@ -7,7 +6,6 @@
 //! session to a process, filters load history, and folds observed updates into
 //! entries, tool patches, and a live tail. [`ClientEvents`] supplies the
 //! caller's request channel and optional host terminals.
-//! Bound MCP tools share one turn scope across HTTP, stdio relay, and ACP.
 //!
 //! # Fallback decisions
 //!
@@ -29,7 +27,6 @@
 //! Rich reports remain on the library boundary until a caller maps them into
 //! its own storage or UI.
 
-pub mod bridge;
 mod capabilities;
 mod client;
 mod config;
@@ -40,12 +37,10 @@ mod housekeeping;
 mod interaction;
 mod lifecycle;
 mod local_io;
-pub mod mcp;
 mod options;
 mod probe;
 mod process;
 mod prompt;
-mod receipts;
 mod session;
 mod settings;
 mod tool;
@@ -65,19 +60,17 @@ pub use housekeeping::{
 pub use interaction::{ClientEvents, ClientRequest};
 pub use lifecycle::{OpenSession, SessionSetup};
 pub use local_io::TerminalAccess;
-pub use mcp::Mcp;
 pub use options::{Catalog, Desired, Selection};
 pub use probe::{catalog, refresh};
 pub use process::Harnesses;
 pub use prompt::{StoredAttachment, build_prompt};
-pub use receipts::Receipts;
 pub use session::{Outcome, Prompt, Session, SessionSnapshot, stop_reason_name};
 pub use settings::{Command, Skill};
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};
 pub use viz_protocol::{
     Body, Compaction, CompactionStatus, LiveTurn, Media, Plan, PlanContent, PlanEntry,
-    PlanPriority, PlanStatus, Segment, TextKind, ToolCall, TranscriptEntry as Entry, VizLink,
+    PlanPriority, PlanStatus, Segment, TextKind, ToolCall, TranscriptEntry as Entry,
 };
 
 /// One update and the wall-clock observation time supplied to the pure fold.

@@ -1,6 +1,7 @@
 //! A local environment's ACP threads, durable run queue, project metadata, and
 //! transcript.
 
+mod agent;
 mod attachments;
 mod blobs;
 mod checkouts;
@@ -52,7 +53,6 @@ use self::{
     worker::Workers,
 };
 use crate::{
-    acp::Mcp,
     config::{Config, HarnessConfig},
     error::Error,
     wire::{Entry, EntryPage, ThreadState, WaitResult},
@@ -88,7 +88,7 @@ pub(crate) struct Workspace {
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
     pub(crate) tasks: Arc<Notify>,
-    mcp: Mcp,
+    agent: agent::AgentContext,
     closing: CancellationToken,
     runtime: tokio::runtime::Handle,
     jobs: TaskTracker,
@@ -105,7 +105,7 @@ impl std::fmt::Debug for Workspace {
 }
 
 impl Workspace {
-    pub(crate) async fn open(config: &Config, mcp: Mcp) -> anyhow::Result<Arc<Self>> {
+    pub(crate) async fn open(config: &Config) -> anyhow::Result<Arc<Self>> {
         let dir = config.state_dir.join(&config.environment);
         tokio::fs::DirBuilder::new()
             .recursive(true)
@@ -161,7 +161,7 @@ impl Workspace {
             requests: Arc::new(Requests::default()),
             checks: harnesses::Checks::default(),
             tasks: Arc::new(Notify::new()),
-            mcp,
+            agent: agent::AgentContext::new(&config.environment, &config.socket),
             closing,
             runtime: tokio::runtime::Handle::current(),
             jobs: TaskTracker::new(),
@@ -320,16 +320,6 @@ impl Workspace {
         self.db
             .read(move |db| store::entries(db, thread, anchor, limit, budget))
             .await
-    }
-
-    /// Reads a single stored entry without wire projection trimming for MCP
-    /// `thread_read`.
-    pub(crate) async fn read_entry_raw(
-        &self,
-        thread: ThreadId,
-        entry: EntryId,
-    ) -> Result<Entry, Error> {
-        store::read_entry_raw(self, thread, entry).await
     }
 
     /// Reads one binary chunk of a stored transcript entry.

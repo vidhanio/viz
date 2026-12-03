@@ -1,13 +1,12 @@
 //! Folds one turn's observed ACP output into committed entries and a live tail.
 
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 use agent_client_protocol::schema::MaybeUndefined;
 
 use crate::{
     Body, Compaction, CompactionStatus, Entry, LiveTurn, Media, ObservedUpdate, Plan, PlanContent,
-    PlanEntry, PlanPriority, PlanStatus, Receipts, Segment, TextKind, ToolCall, ToolPatch,
-    receipts::ReceiptBook,
+    PlanEntry, PlanPriority, PlanStatus, Segment, TextKind, ToolCall, ToolPatch,
     schema::{
         CompactionStatus as AcpCompaction, ContentBlock, PlanEntryPriority, PlanEntryStatus,
         PlanUpdateContent, SessionUpdate, ToolCallStatus as AcpStatus,
@@ -36,7 +35,6 @@ impl From<Entry> for Output {
 #[derive(Debug)]
 pub struct Transcript {
     turn: String,
-    receipts: Arc<Receipts>,
     tools: Vec<Entry>,
     /// Compactions still under way.
     compactions: Vec<Entry>,
@@ -54,11 +52,11 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    /// Starts the fold with the caller's turn key and turn-scoped MCP receipts.
-    pub fn new(turn: String, receipts: Arc<Receipts>) -> Self {
+    /// Starts the fold with the caller's turn key.
+    #[must_use]
+    pub fn new(turn: String) -> Self {
         Self {
             turn,
-            receipts,
             tools: Vec::new(),
             compactions: Vec::new(),
             finished_compactions: HashSet::new(),
@@ -96,11 +94,6 @@ impl Transcript {
 
     /// Applies content updates and returns the entries and patches they commit.
     pub fn apply(&mut self, updates: Vec<ObservedUpdate>) -> Vec<Output> {
-        let receipts = Arc::clone(&self.receipts);
-        receipts.with_book(|book| self.fold(updates, book))
-    }
-
-    fn fold(&mut self, updates: Vec<ObservedUpdate>, receipts: &mut ReceiptBook) -> Vec<Output> {
         let mut output = Vec::new();
         for ObservedUpdate {
             update,
@@ -118,13 +111,13 @@ impl Transcript {
                     let id = call.tool_call_id.0.to_string();
                     self.patched_tools.remove(&id);
                     self.tool_boundary(&mut output);
-                    self.report_tool(id, call.into(), observed_at, receipts, &mut output);
+                    self.report_tool(id, call.into(), observed_at, &mut output);
                 }
                 SessionUpdate::ToolCallUpdate(update) => {
                     let id = update.tool_call_id.0.to_string();
                     let fields: ToolFields = update.into();
                     if self.tools.iter().any(|entry| tool(entry).id == id) {
-                        self.report_tool(id, fields, observed_at, receipts, &mut output);
+                        self.report_tool(id, fields, observed_at, &mut output);
                     } else {
                         match fields.status() {
                             Some(AcpStatus::Pending | AcpStatus::InProgress) => {
@@ -145,7 +138,6 @@ impl Transcript {
                             order,
                             fields,
                             observed_at,
-                            receipts: Arc::clone(&self.receipts),
                         })));
                     }
                 }
@@ -438,7 +430,6 @@ impl Transcript {
         id: String,
         fields: ToolFields,
         observed_at: i64,
-        receipts: &mut ReceiptBook,
         output: &mut Vec<Output>,
     ) {
         let index = self
@@ -454,7 +445,7 @@ impl Transcript {
         let Body::Tool(call) = &mut entry.body else {
             unreachable!("tool entries contain calls")
         };
-        call.report(fields, receipts, observed_at);
+        call.report(fields, observed_at);
         if call.status.is_settled() {
             self.commit_text(output);
             output.push(self.tools.remove(index).into());

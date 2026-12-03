@@ -1,7 +1,7 @@
 //! Shared protocol types and the server's JSON-RPC envelope.
 
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, value::RawValue};
+use serde::Serialize;
+use serde_json::value::RawValue;
 pub(crate) use viz_acp::StoredAttachment;
 use viz_protocol::rpc::{ErrorCode, Response as JsonResponse, RpcError};
 pub(crate) use viz_protocol::{
@@ -65,10 +65,6 @@ const fn git_failure(error: &Error) -> Option<viz_protocol::GitFailure> {
         Git::Hook { .. } | Git::HookTimeout => Failure::Hook,
         _ => Failure::Unavailable,
     })
-}
-
-pub(crate) fn decode<T: DeserializeOwned>(params: Value) -> Result<T, Error> {
-    serde_json::from_value(params).map_err(|error| Error::invalid(error.to_string()))
 }
 
 pub(crate) fn encode(value: impl Serialize) -> Result<Box<RawValue>, Error> {

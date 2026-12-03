@@ -26,8 +26,9 @@ use std::{
 use tokio::{task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    CancelTask, IdempotencyKey, LaunchThread, Placement, Prompt, PromptAttachment, RunState,
-    SendInput, StopScope, StopThread, Task, TaskId, TaskStatus, ThreadId, WaitResult, WaitThread,
+    CancelTask, DelegateTask, IdempotencyKey, LaunchThread, ListTasks, Prompt, PromptAttachment,
+    RunState, SendInput, StopScope, StopThread, Task, TaskId, TaskList, TaskStatus, ThreadId,
+    WaitResult, WaitThread,
 };
 
 use crate::{
@@ -43,18 +44,6 @@ const SCAN: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(25);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-
-/// What an agent asks to delegate.
-#[derive(Debug, Clone)]
-pub(crate) struct DelegateInput {
-    pub(crate) environment: Option<String>,
-    pub(crate) placement: Placement,
-    pub(crate) thread: Option<ThreadId>,
-    pub(crate) text: String,
-    pub(crate) attachments: Vec<String>,
-    pub(crate) request_id: Option<IdempotencyKey>,
-    pub(crate) title: Option<String>,
-}
 
 pub(crate) struct Tasks {
     workspace: Arc<Workspace>,
@@ -108,11 +97,8 @@ impl Tasks {
     /// Delegates a task from `parent`. The first launch happens here, so a
     /// task its environment refuses outright fails this call and is not
     /// recorded; one that cannot reach its environment yet is retried.
-    pub(crate) async fn delegate(
-        self: &Arc<Self>,
-        parent: ThreadId,
-        input: DelegateInput,
-    ) -> Result<Task, Error> {
+    pub(crate) async fn delegate(self: &Arc<Self>, input: DelegateTask) -> Result<Task, Error> {
+        let parent = input.parent;
         let environment = input
             .environment
             .unwrap_or_else(|| self.peers.local.clone());
@@ -397,7 +383,11 @@ impl Tasks {
 
 crate::rpc::handlers! {
     Arc<Tasks> {
-        CancelTask, |tasks, CancelTask { task }| { tasks.cancel(task, None).await }
+        CancelTask, |tasks, CancelTask { task, parent }| { tasks.cancel(task, parent).await }
+        DelegateTask, |tasks, input| { tasks.delegate(input).await }
+        ListTasks, |tasks, ListTasks { parent }| {
+            Ok(TaskList { tasks: tasks.list(parent).await? })
+        }
     }
 }
 

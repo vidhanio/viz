@@ -220,4 +220,51 @@ impl TaskStatus {
 #[serde(deny_unknown_fields)]
 pub struct CancelTask {
     pub task: TaskId,
+    /// When given, the thread that must have delegated the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ThreadId>,
+}
+
+/// `task.delegate`: give a self-contained task to a new child of `parent`, or
+/// to one of its existing children. The result arrives as a new input to
+/// `parent` once the child finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegateTask {
+    /// The delegating thread.
+    pub parent: ThreadId,
+    /// What the child should do. It sees nothing else of the parent.
+    pub text: String,
+    /// A short name for the task and its thread. Defaults to the start of
+    /// `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The environment to run in; this one when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Where a new child runs; where the parent does when omitted.
+    #[serde(default)]
+    pub placement: crate::Placement,
+    /// An existing child of `parent` to give the task to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    /// Ids of the parent's attachments to hand the child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    /// Idempotency key: a retry with the same id returns the same task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<crate::IdempotencyKey>,
+}
+
+/// `tasks.list`: the tasks `parent` delegated, or every task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListTasks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ThreadId>,
+}
+
+/// `tasks.list` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskList {
+    pub tasks: Vec<Task>,
 }
