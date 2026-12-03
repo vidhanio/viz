@@ -253,13 +253,14 @@ impl Workspace {
     ) -> Result<WatchLease, Error> {
         let ws = Arc::clone(self);
         let lease = Arc::clone(&self.updates).open_watch(thread);
-        let cleared = self
-            .db
-            .write(move |tx| store::mark_read(tx, thread))
+        self.db
+            .write(move |tx| {
+                if store::mark_read(tx, thread)? {
+                    tx.after(move || ws.relist(thread));
+                }
+                Ok(())
+            })
             .await?;
-        if cleared {
-            ws.relist(thread);
-        }
         Ok(lease)
     }
 

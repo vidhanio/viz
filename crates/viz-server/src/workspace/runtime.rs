@@ -9,6 +9,7 @@ use viz_protocol::ThreadId;
 
 use super::{
     Workspace, attachments,
+    db::Tx,
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
     store::{Handoff, PreparedEntry, Publisher, StoredThread},
@@ -282,6 +283,16 @@ impl Workspace {
     ) {
         let message = format!("settling the run failed: {error}");
         let watched = self.updates.is_watched(thread);
+        // Each write publishes its own settlement once it commits, so a
+        // cancelled caller cannot leave a settled run unannounced.
+        let ws = Arc::clone(self);
+        let announce = move |tx: &mut Tx<'_>| {
+            tx.after(move || {
+                let _ = ws.updates.live(thread, None);
+                ws.settled(thread);
+            });
+        };
+        let fallback = announce.clone();
         let settled = self
             .db
             .write(move |tx| {
@@ -290,25 +301,27 @@ impl Workspace {
                 }
                 let settlement = Settlement::orphaned();
                 let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-                runs::settle(tx, thread, run, settlement, &prepared, watched)
+                runs::settle(tx, thread, run, settlement, &prepared, watched)?;
+                announce(tx);
+                Ok(())
             })
             .await;
-        let outcome = match settled {
-            Ok(()) => Ok(()),
-            Err(settling) => {
-                tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
-                self.db
-                    .write(move |tx| runs::mark_failed(tx, run, &message))
-                    .await
+        if let Err(settling) = settled {
+            tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
+            if let Err(error) = self
+                .db
+                .write(move |tx| {
+                    runs::mark_failed(tx, run, &message)?;
+                    fallback(tx);
+                    Ok(())
+                })
+                .await
+            {
+                tracing::error!(%thread, %run, %error, "could not fail an unsettled run");
             }
-        };
+        }
         driver.end();
         self.requests.release_run(run);
-        let _ = self.updates.live(thread, None);
-        match outcome {
-            Ok(()) => self.settled(thread),
-            Err(error) => tracing::error!(%thread, %run, %error, "could not fail an unsettled run"),
-        }
     }
 
     pub(super) async fn prompt(
