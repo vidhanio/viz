@@ -25,8 +25,8 @@ pub(super) use self::{
         thread_row, thread_rows, touch, updated,
     },
     transcript::{
-        PreparedEntry, Publication, Publisher, append_entry, append_prepared, entries,
-        entries_after, latest_entry_id, read_entry_raw, search,
+        PreparedEntry, Publication, Publisher, append_entry, entries, entries_after,
+        latest_entry_id, read_entry_raw, search,
     },
 };
 use crate::error::Error;

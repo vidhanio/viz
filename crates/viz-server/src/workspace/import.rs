@@ -5,12 +5,12 @@
 //! finished runs, so the thread reads and hands off like one viz ran
 //! from the start. The thread then resumes the same session.
 
-use std::{path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use viz_protocol::{
-    EntryId, HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions, Prompt,
-    RunEnd, RunId, ThreadId,
+    HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions, Prompt, RunEnd,
+    RunId, ThreadId,
 };
 
 use super::{
@@ -168,17 +168,23 @@ impl Workspace {
 
 struct ImportedTurn {
     prompt: Prompt,
-    start: (EntryId, NewEntry, PreparedEntry),
-    entries: Vec<Publication>,
-    end: (EntryId, NewEntry, PreparedEntry),
+    start: (NewEntry, PreparedEntry),
+    /// This turn's publications in [`ImportedTurns::entries`].
+    entries: Range<usize>,
+    end: (NewEntry, PreparedEntry),
     answer: String,
+}
+
+struct ImportedTurns {
+    turns: Vec<ImportedTurn>,
+    entries: Vec<Publication>,
 }
 
 async fn prepare_turns(
     ws: &Workspace,
     session: &str,
     turns: Vec<viz_acp::LoadedTurn>,
-) -> Result<Vec<ImportedTurn>, Error> {
+) -> Result<ImportedTurns, Error> {
     let mut publisher = Publisher::default();
     let mut prepared = Vec::with_capacity(turns.len());
     for turn in turns {
@@ -195,34 +201,36 @@ async fn prepare_turns(
         });
         let start_payload = PreparedEntry::stage(&ws.blobs, &start).await?;
         let end_payload = PreparedEntry::stage(&ws.blobs, &end).await?;
-        let mut entries = Vec::with_capacity(turn.entries.len());
+        let first = publisher.len();
         for output in turn.entries {
-            entries.push(publisher.prepare(ws, None, session, output).await?);
+            publisher.push(ws, None, session, output).await?;
         }
         prepared.push(ImportedTurn {
             prompt,
-            start: (EntryId::new(), start, start_payload),
-            entries,
-            end: (EntryId::new(), end, end_payload),
+            start: (start, start_payload),
+            entries: first..publisher.len(),
+            end: (end, end_payload),
             answer: turn.answer,
         });
     }
-    Ok(prepared)
+    Ok(ImportedTurns {
+        turns: prepared,
+        entries: publisher.finish(),
+    })
 }
 
 fn persist_turns(
     db: &Connection,
     thread: ThreadId,
     session: &str,
-    turns: &[ImportedTurn],
+    imported: &ImportedTurns,
 ) -> Result<(), Error> {
-    for turn in turns {
-        let prompt =
-            store::append_prepared(db, thread, turn.start.0, &turn.start.1, &turn.start.2)?;
-        for entry in &turn.entries {
+    for turn in &imported.turns {
+        let prompt = store::append_entry(db, thread, &turn.start.0, &turn.start.1)?;
+        for entry in &imported.entries[turn.entries.clone()] {
             entry.publish(db, thread, session)?;
         }
-        let end = store::append_prepared(db, thread, turn.end.0, &turn.end.1, &turn.end.2)?;
+        let end = store::append_entry(db, thread, &turn.end.0, &turn.end.1)?;
         db.execute(
             "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry, end_entry, answer)
              VALUES (?1, ?2, 'prompt', 'completed', ?3, ?4, ?5, ?6)",

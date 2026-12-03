@@ -392,14 +392,10 @@ impl Workspace {
         }
         let extracted = attachments::extract_media_blobs(self, &mut entries, live.as_mut()).await?;
         let mut publisher = Publisher::default();
-        let mut prepared = Vec::with_capacity(entries.len());
         for entry in entries {
-            prepared.push(
-                publisher
-                    .prepare(self, Some(thread), session, entry)
-                    .await?,
-            );
+            publisher.push(self, Some(thread), session, entry).await?;
         }
+        let prepared = publisher.finish();
         let session = session.to_owned();
         let ws = Arc::clone(self);
         self.db

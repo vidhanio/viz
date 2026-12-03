@@ -87,16 +87,7 @@ pub(in crate::workspace) fn append_entry(
     data: &NewEntry,
     prepared: &PreparedEntry,
 ) -> Result<EntryId, Error> {
-    append_prepared(db, thread, EntryId::new(), data, prepared)
-}
-
-pub(in crate::workspace) fn append_prepared(
-    db: &Connection,
-    thread: ThreadId,
-    id: EntryId,
-    data: &NewEntry,
-    prepared: &PreparedEntry,
-) -> Result<EntryId, Error> {
+    let id = EntryId::new();
     let seq = insert(db, thread, id, data, prepared, None)?;
     if let Some(text) = indexed_text(data) {
         index(db, seq, text)?;
@@ -196,115 +187,194 @@ pub(in crate::workspace) struct Publication {
 }
 
 struct PublicationEntry {
-    id: EntryId,
     data: NewEntry,
     prepared: PreparedEntry,
 }
 
-/// Folds tool reports into the tool entries they revise.
+/// The tool entry a report revises.
+enum Target {
+    /// Committed before this batch, with its stored id and current record.
+    Stored(EntryId, TranscriptEntry),
+    /// Created earlier in this batch: the report folds into it before it is
+    /// written, so it never needs an id before commit.
+    Pending(usize),
+}
+
+/// Stages a batch of harness output for one write, folding tool reports into
+/// the tool entries they revise.
 ///
-/// Only a thread's own worker writes its tool entries, so the earlier entry a
-/// report revises can be read before the write that publishes it.
+/// New entries get their ids when [`Publication::publish`] inserts them, on
+/// the writer: transcript order is commit order, so a watch that has seen an
+/// entry has seen every entry committed before it. Only a thread's own worker
+/// writes its tool entries, so the stored entry a report revises can be read
+/// before the write that publishes the revision.
 #[derive(Default)]
 pub(in crate::workspace) struct Publisher {
-    tools: HashMap<String, (EntryId, TranscriptEntry)>,
+    tools: HashMap<String, Target>,
+    staged: Vec<Publication>,
 }
 
 impl Publisher {
-    pub(in crate::workspace) async fn prepare(
+    /// How many publications are staged.
+    pub(in crate::workspace) const fn len(&self) -> usize {
+        self.staged.len()
+    }
+
+    /// The staged publications, in output order.
+    pub(in crate::workspace) fn finish(self) -> Vec<Publication> {
+        self.staged
+    }
+
+    /// Stages one output.
+    pub(in crate::workspace) async fn push(
         &mut self,
         workspace: &Workspace,
         thread: Option<ThreadId>,
         session: &str,
         output: Output,
-    ) -> Result<Publication, Error> {
+    ) -> Result<(), Error> {
         let blobs = &workspace.blobs;
-        let mut revision = None;
-        let mut patch = None;
-        let id = EntryId::new();
-        let data = match output {
-            Output::Entry(entry) => NewEntry::Transcript(*entry),
-            Output::ToolPatch(report) => {
-                if let (Some(thread), false) = (thread, self.tools.contains_key(&report.id)) {
-                    let (session, call) = (session.to_owned(), report.id.clone());
-                    let previous = workspace
-                        .db
-                        .read(move |db| {
-                            db.prepare_cached(
-                                "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
-                                 WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
-                                 ORDER BY id DESC LIMIT 1",
-                            )?
-                            .query_row(params![thread, session, call], |row| {
-                                Ok((
-                                    row.get::<_, EntryId>(0)?,
-                                    EntryPayload {
-                                        data: row.get(1)?,
-                                        blob: row.get(2)?,
-                                        size: row.get::<_, Option<i64>>(3)?.map(i64::cast_unsigned),
-                                        rev: row.get::<_, i64>(4)?.cast_unsigned(),
-                                    },
-                                ))
-                            })
-                            .optional()
-                            .map_err(Error::from)
-                        })
-                        .await?;
-                    if let Some((previous, payload)) = previous
-                        && let NewEntry::Transcript(entry) = payload.read(blobs).await?
-                        && matches!(entry.body, Body::Tool(_))
-                    {
-                        self.tools.insert(report.id.clone(), (previous, entry));
-                    }
-                }
-                if let Some((prior, original)) = self.tools.get_mut(&report.id)
-                    && let Body::Tool(record) = &mut original.body
-                {
-                    let updated = report.apply((**record).clone());
-                    patch = Some((updated.id.clone(), updated.status));
-                    if updated == **record {
-                        return Ok(Publication {
-                            entry: None,
-                            revision: None,
-                            patch,
-                        });
-                    }
-                    let title = (updated.title != record.title).then(|| updated.title.clone());
-                    **record = updated.clone();
-                    let prepared =
+        let report = match output {
+            Output::Entry(entry) => return self.push_entry(blobs, *entry).await,
+            Output::ToolPatch(report) => report,
+        };
+        if let (Some(thread), false) = (thread, self.tools.contains_key(&report.id))
+            && let Some(target) = stored_tool(workspace, thread, session, &report.id).await?
+        {
+            self.tools.insert(report.id.clone(), target);
+        }
+        match self.tools.get_mut(&report.id) {
+            Some(Target::Pending(index)) => {
+                let index = *index;
+                let Some(PublicationEntry {
+                    data: NewEntry::Transcript(original),
+                    prepared,
+                }) = &mut self.staged[index].entry
+                else {
+                    unreachable!("a pending tool target is a staged transcript entry");
+                };
+                let Body::Tool(record) = &mut original.body else {
+                    unreachable!("a pending tool target is a tool entry");
+                };
+                let updated = report.apply((**record).clone());
+                let patch = Some((updated.id.clone(), updated.status));
+                if updated != **record {
+                    **record = updated;
+                    *prepared =
                         PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone()))
                             .await?;
-                    revision = Some((*prior, prepared, title));
-                    NewEntry::ToolUpdate {
-                        entry: *prior,
-                        record: Box::new(updated),
-                    }
-                } else {
-                    let key = report.key.clone();
-                    let order = report.order;
-                    let id = report.id.clone();
-                    let record = report.apply(ToolCall::new(id));
-                    patch = Some((record.id.clone(), record.status));
-                    NewEntry::Transcript(TranscriptEntry {
-                        key,
-                        order,
-                        body: Body::Tool(Box::new(record)),
-                    })
                 }
+                self.staged.push(Publication {
+                    entry: None,
+                    revision: None,
+                    patch,
+                });
             }
-        };
-        if let NewEntry::Transcript(entry) = &data
-            && let Body::Tool(call) = &entry.body
-        {
-            self.tools.insert(call.id.clone(), (id, entry.clone()));
+            Some(Target::Stored(prior, original)) => {
+                let Body::Tool(record) = &mut original.body else {
+                    unreachable!("a stored tool target is a tool entry");
+                };
+                let updated = report.apply((**record).clone());
+                let patch = Some((updated.id.clone(), updated.status));
+                if updated == **record {
+                    self.staged.push(Publication {
+                        entry: None,
+                        revision: None,
+                        patch,
+                    });
+                    return Ok(());
+                }
+                let title = (updated.title != record.title).then(|| updated.title.clone());
+                **record = updated.clone();
+                let prior = *prior;
+                let revised =
+                    PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone())).await?;
+                let data = NewEntry::ToolUpdate {
+                    entry: prior,
+                    record: Box::new(updated),
+                };
+                let prepared = PreparedEntry::stage(blobs, &data).await?;
+                self.staged.push(Publication {
+                    entry: Some(PublicationEntry { data, prepared }),
+                    revision: Some((prior, revised, title)),
+                    patch,
+                });
+            }
+            None => {
+                let (key, order, id) = (report.key.clone(), report.order, report.id.clone());
+                let record = report.apply(ToolCall::new(id));
+                let entry = TranscriptEntry {
+                    key,
+                    order,
+                    body: Body::Tool(Box::new(record)),
+                };
+                self.push_entry(blobs, entry).await?;
+            }
         }
-        let prepared = PreparedEntry::stage(blobs, &data).await?;
-        Ok(Publication {
-            entry: Some(PublicationEntry { id, data, prepared }),
-            revision,
-            patch,
-        })
+        Ok(())
     }
+
+    async fn push_entry(&mut self, blobs: &BlobStore, entry: TranscriptEntry) -> Result<(), Error> {
+        let patch = match &entry.body {
+            Body::Tool(call) => {
+                self.tools
+                    .insert(call.id.clone(), Target::Pending(self.staged.len()));
+                Some((call.id.clone(), call.status))
+            }
+            _ => None,
+        };
+        let data = NewEntry::Transcript(entry);
+        let prepared = PreparedEntry::stage(blobs, &data).await?;
+        self.staged.push(Publication {
+            entry: Some(PublicationEntry { data, prepared }),
+            revision: None,
+            patch,
+        });
+        Ok(())
+    }
+}
+
+/// The latest stored entry for tool call `call` in `session`, if it is a tool
+/// entry.
+async fn stored_tool(
+    workspace: &Workspace,
+    thread: ThreadId,
+    session: &str,
+    call: &str,
+) -> Result<Option<Target>, Error> {
+    let (session, call) = (session.to_owned(), call.to_owned());
+    let previous = workspace
+        .db
+        .read(move |db| {
+            db.prepare_cached(
+                "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
+                 WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
+                 ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row(params![thread, session, call], |row| {
+                Ok((
+                    row.get::<_, EntryId>(0)?,
+                    EntryPayload {
+                        data: row.get(1)?,
+                        blob: row.get(2)?,
+                        size: row.get::<_, Option<i64>>(3)?.map(i64::cast_unsigned),
+                        rev: row.get::<_, i64>(4)?.cast_unsigned(),
+                    },
+                ))
+            })
+            .optional()
+            .map_err(Error::from)
+        })
+        .await?;
+    let Some((previous, payload)) = previous else {
+        return Ok(None);
+    };
+    Ok(match payload.read(&workspace.blobs).await? {
+        NewEntry::Transcript(entry) if matches!(entry.body, Body::Tool(_)) => {
+            Some(Target::Stored(previous, entry))
+        }
+        _ => None,
+    })
 }
 
 impl Publication {
@@ -334,7 +404,7 @@ impl Publication {
             let seq = insert(
                 db,
                 thread,
-                entry.id,
+                EntryId::new(),
                 &entry.data,
                 &entry.prepared,
                 Some(session),
