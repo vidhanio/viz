@@ -78,7 +78,7 @@ impl Desktop {
                     Err(err) => desktop.show_toast(
                         tx,
                         "Couldn’t load harnesses",
-                        Some(viz_client::present::report(&err)),
+                        Some(viz_client::report(&err)),
                         crate::ui::Tone::Danger,
                     ),
                 }
@@ -507,7 +507,7 @@ impl Desktop {
                     desktop.show_toast(
                         tx,
                         "Request failed",
-                        Some(viz_client::present::report(&err)),
+                        Some(viz_client::report(&err)),
                         crate::ui::Tone::Warning,
                     );
                 }
@@ -545,7 +545,7 @@ impl Desktop {
                     })
                     .await
                     .map(|reply| reply.options)
-                    .map_err(|err| viz_client::present::report(&err));
+                    .map_err(|err| viz_client::report(&err));
                 (env, res)
             },
             move |desktop, tx, (env, res)| {

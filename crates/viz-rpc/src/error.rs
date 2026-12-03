@@ -92,3 +92,27 @@ impl Error {
 
 /// A `Result` with this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// `error` and its sources, outermost first, joined with `: `: the one-line
+/// form of an error chain for status lines and logs.
+#[must_use]
+pub fn report(error: &dyn std::error::Error) -> String {
+    Report(error).to_string()
+}
+
+/// Displays an error with its sources, as [`report`] does, for `format!` and
+/// tracing fields (`error = %Report(&error)`) without an extra allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct Report<'a>(pub &'a dyn std::error::Error);
+
+impl std::fmt::Display for Report<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)?;
+        let mut source = self.0.source();
+        while let Some(error) = source {
+            write!(f, ": {error}")?;
+            source = error.source();
+        }
+        Ok(())
+    }
+}

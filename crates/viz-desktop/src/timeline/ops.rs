@@ -986,7 +986,7 @@ impl Desktop {
                         window: Some(window),
                     })
                     .await
-                    .map_err(|error| viz_client::present::report(&error))?;
+                    .map_err(|error| viz_client::report(&error))?;
                 if matches!(file.body, FileBody::Image {}) {
                     let payload = live
                         .client
@@ -997,7 +997,7 @@ impl Desktop {
                             limits::PREVIEW_IMAGE_BYTES,
                         )
                         .await
-                        .map_err(|error| viz_client::present::report(&error))?;
+                        .map_err(|error| viz_client::report(&error))?;
                     Ok((file, Some(payload.bytes)))
                 } else {
                     Ok((file, None))
@@ -1121,7 +1121,7 @@ impl Desktop {
                     .get_attachment(thread, &id_req, variant, limits::ATTACHMENT_TOTAL_BYTES)
                     .await
                     .map(|payload| (payload.mime, payload.bytes))
-                    .map_err(|error| viz_client::present::report(&error))
+                    .map_err(|error| viz_client::report(&error))
             },
             move |desktop, _tx, result| {
                 desktop.apply_thread_attachment_loaded_direct(thread, id, preview_request, result);
@@ -1347,23 +1347,23 @@ async fn save_file(content: &Client, root: Option<FileRoot>, path: &str) -> Resu
             .save_file()
     })
     .await
-    .map_err(|error| viz_client::present::report(&error))?;
+    .map_err(|error| viz_client::report(&error))?;
     let Some(destination) = destination else {
         return Ok(());
     };
     let directory = destination.parent().ok_or("Choose a file destination.")?;
     let (file, temporary_path) = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|error| viz_client::present::report(&error))?
+        .map_err(|error| viz_client::report(&error))?
         .into_parts();
     let mut file = tokio::fs::File::from_std(file);
     content
         .download_file(root, path, &mut file)
         .await
-        .map_err(|error| viz_client::present::report(&error))?;
+        .map_err(|error| viz_client::report(&error))?;
     drop(file);
     temporary_path
         .persist(&destination)
-        .map_err(|error| viz_client::present::report(&error.error))?;
+        .map_err(|error| viz_client::report(&error.error))?;
     Ok(())
 }
 
@@ -1375,12 +1375,12 @@ async fn fetch_entry(
     let bytes = content
         .get_entry(thread, entry, limits::ATTACHMENT_TOTAL_BYTES)
         .await
-        .map_err(|error| viz_client::present::report(&error))?;
+        .map_err(|error| viz_client::report(&error))?;
     tokio::task::spawn_blocking(move || {
         serde_json::from_slice::<EntryData>(&bytes)
             .map(Box::new)
-            .map_err(|error| viz_client::present::report(&error))
+            .map_err(|error| viz_client::report(&error))
     })
     .await
-    .map_err(|error| viz_client::present::report(&error))?
+    .map_err(|error| viz_client::report(&error))?
 }

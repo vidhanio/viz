@@ -470,7 +470,7 @@ impl Workspace {
                     tracing::warn!(
                         %thread,
                         %option,
-                        error = %viz_client::present::Report(error),
+                        error = %viz_rpc::Report(error),
                         "applying a deferred option"
                     );
                 }

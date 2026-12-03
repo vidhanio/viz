@@ -15,7 +15,7 @@ mod ticket;
 
 pub use async_slot::AsyncSlot;
 pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
-pub use draft::{DraftWrite, thread_draft};
+pub use draft::{DraftWrite, stage_prompt_attachments, thread_draft, write_draft};
 pub use overlay::{Overlay, PendingEdit};
 pub use scope::{SessionId, ThreadWatch, WatchPhase};
 pub use submission::{AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint};
@@ -119,9 +119,9 @@ pub enum Status {
 impl From<&Error> for Status {
     fn from(error: &Error) -> Self {
         if matches!(error, Error::Protocol { .. }) {
-            Self::Incompatible(crate::present::report(&error))
+            Self::Incompatible(crate::report(&error))
         } else {
-            Self::Error(crate::present::report(&error))
+            Self::Error(crate::report(&error))
         }
     }
 }

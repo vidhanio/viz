@@ -238,7 +238,7 @@ impl Session<'_> {
                         Ok(None) => {}
                         Err(error) => self.app.on_outcome(Outcome::Failed {
                             action: "open the editor",
-                            error: viz_client::present::report(&error),
+                            error: viz_client::report(&error),
                         }),
                     }
                     continue;
@@ -502,7 +502,7 @@ impl Session<'_> {
                 self.watching = previous;
                 self.app.on_outcome(Outcome::Failed {
                     action: "open the thread",
-                    error: viz_client::present::report(&error),
+                    error: viz_client::report(&error),
                 });
                 if self.app.thread == Some(thread) {
                     if let Some(previous) = previous {
@@ -522,8 +522,7 @@ impl Session<'_> {
                 );
             }
             SessionEvent::Disconnected { error, .. } => {
-                self.app
-                    .set_offline(Some(viz_client::present::report(&error)));
+                self.app.set_offline(Some(viz_client::report(&error)));
             }
             SessionEvent::Fatal(detail) => self.app.set_offline(Some(detail)),
             _ => {}
@@ -590,10 +589,10 @@ async fn hydrate(
     let bytes = client
         .get_entry(thread, payload, limit)
         .await
-        .map_err(|error| viz_client::present::report(&error))?;
+        .map_err(|error| viz_client::report(&error))?;
     serde_json::from_slice::<EntryData>(&bytes)
         .map(Box::new)
-        .map_err(|error| viz_client::present::report(&error))
+        .map_err(|error| viz_client::report(&error))
 }
 
 async fn unqueue(
@@ -696,7 +695,7 @@ async fn execute(client: Client, job: Job) -> Outcome {
     };
     result.unwrap_or_else(|error| Outcome::Failed {
         action,
-        error: viz_client::present::report(&error),
+        error: viz_client::report(&error),
     })
 }
 
@@ -707,7 +706,7 @@ async fn write_draft(
     draft: Option<viz_client::protocol::Draft>,
     action: &'static str,
 ) -> Outcome {
-    match client.write_draft(id, draft).await {
+    match viz_client::core::write_draft(client, id, draft).await {
         Ok(rev) => Outcome::DraftSynced {
             draft: id,
             ticket,
@@ -718,7 +717,7 @@ async fn write_draft(
             draft: id,
             ticket,
             action,
-            error: viz_client::present::report(&error),
+            error: viz_client::report(&error),
         },
     }
 }
@@ -822,7 +821,7 @@ async fn launch_job(
     attachments: &[DraftAttachment],
 ) -> Result<Outcome, Error> {
     if let Some(prompt) = launch.prompt.as_mut() {
-        client.stage_prompt_attachments(attachments, prompt).await?;
+        viz_client::core::stage_prompt_attachments(client, attachments, prompt).await?;
     }
     if let Some(path) = register {
         let project = client.request(&CreateProject { path, name: None }).await?;
@@ -837,9 +836,7 @@ async fn send_job(
     mut prompt: Prompt,
     attachments: &[DraftAttachment],
 ) -> Result<Outcome, Error> {
-    client
-        .stage_prompt_attachments(attachments, &mut prompt)
-        .await?;
+    viz_client::core::stage_prompt_attachments(client, attachments, &mut prompt).await?;
     let send = viz_client::protocol::SendInput {
         thread,
         prompt: Some(prompt),

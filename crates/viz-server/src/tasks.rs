@@ -255,7 +255,7 @@ impl Tasks {
             match self.launch(&task).await {
                 Ok(child) => self.workspace.task_launched(id, child).await?,
                 Err(error) if error.rejected() => {
-                    self.settle(id, Outcome::failed(viz_client::present::report(&error)))
+                    self.settle(id, Outcome::failed(viz_rpc::report(&error)))
                         .await?;
                 }
                 Err(error) => return Err(error),
@@ -282,7 +282,7 @@ impl Tasks {
                     id,
                     Outcome::failed(format!(
                         "its child thread is gone: {}",
-                        viz_client::present::report(&error)
+                        viz_rpc::report(&error)
                     )),
                 )
                 .await?;

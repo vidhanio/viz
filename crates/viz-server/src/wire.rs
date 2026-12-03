@@ -88,7 +88,7 @@ impl<'a, T> Response<'a, T> {
             id,
             result.map_err(|error| RpcError {
                 code: error_code(&error),
-                message: viz_client::present::report(&error),
+                message: viz_rpc::report(&error),
                 data: git_failure(&error).and_then(|failure| serde_json::to_value(failure).ok()),
             }),
         ))

@@ -124,7 +124,7 @@ impl App {
                 answering.field += 1;
                 answering.error = None;
             }
-            Err(error) => answering.error = Some(viz_client::present::report(&error)),
+            Err(error) => answering.error = Some(viz_client::report(&error)),
         }
         answering.selected = 0;
         answering.chosen.clear();

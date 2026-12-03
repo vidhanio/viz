@@ -229,7 +229,7 @@ impl Workspace {
                     _ => viz_protocol::RunErrorKind::General,
                 };
                 RunFailure {
-                    message: viz_client::present::report(&error),
+                    message: viz_rpc::report(&error),
                     kind,
                 }
             }),
@@ -275,10 +275,7 @@ impl Workspace {
         run: RunId,
         error: &Error,
     ) {
-        let message = format!(
-            "settling the run failed: {}",
-            viz_client::present::report(error)
-        );
+        let message = format!("settling the run failed: {}", viz_rpc::report(error));
         let watched = self.updates.is_watched(thread);
         // Each write publishes its own settlement once it commits, so a
         // cancelled caller cannot leave a settled run unannounced.

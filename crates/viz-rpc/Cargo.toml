@@ -1,0 +1,36 @@
+[package]
+name = "viz-rpc"
+description = "Transport for the viz server's JSON-RPC-over-WebSocket protocol, over a Unix socket or SSH"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+rustix = { workspace = true, features = ["process"] }
+serde_json.workspace = true
+shlex.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt",
+  "sync",
+  "time",
+] }
+tokio-tungstenite.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+viz-config.workspace = true
+viz-protocol.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

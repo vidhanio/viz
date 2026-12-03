@@ -319,7 +319,7 @@ impl Desktop {
                 desktop.show_toast(
                     tx,
                     title,
-                    Some(viz_client::present::report(&err)),
+                    Some(viz_client::report(&err)),
                     crate::ui::Tone::Warning,
                 );
             }
@@ -820,7 +820,7 @@ impl Desktop {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let res = live.client.write_draft(id, draft).await;
+            let res = viz_client::core::write_draft(&live.client, id, draft).await;
             ui.update(move |desktop, tx| {
                 if desktop.model.connection.live.id != session_id {
                     return;
@@ -847,7 +847,7 @@ impl Desktop {
                             desktop.show_toast(
                                 tx,
                                 "Couldn’t save draft change",
-                                Some(viz_client::present::report(&error)),
+                                Some(viz_client::report(&error)),
                                 crate::ui::Tone::Danger,
                             );
                         }

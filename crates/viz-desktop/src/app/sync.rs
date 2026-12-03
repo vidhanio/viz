@@ -43,7 +43,7 @@ impl Desktop {
                     self.show_toast(
                         tx,
                         "Lost the connection to the server",
-                        Some(viz_client::present::report(&error)),
+                        Some(viz_client::report(&error)),
                         crate::ui::Tone::Warning,
                     );
                 }
@@ -88,7 +88,7 @@ impl Desktop {
                 self.apply_select_failed(
                     ThreadWatch { thread, generation },
                     previous,
-                    viz_client::present::report(&error),
+                    viz_client::report(&error),
                     tx.as_deref_mut(),
                 );
                 self.finish_mutation(tx, false);
@@ -98,7 +98,7 @@ impl Desktop {
                     self.show_toast(
                         tx,
                         "Git status unavailable",
-                        Some(viz_client::present::report(&error)),
+                        Some(viz_client::report(&error)),
                         crate::ui::Tone::Warning,
                     );
                 }

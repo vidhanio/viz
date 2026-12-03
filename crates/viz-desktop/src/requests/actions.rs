@@ -45,7 +45,7 @@ impl Desktop {
                         desktop.show_toast(
                             tx,
                             "Couldn’t answer request",
-                            Some(viz_client::present::report(&err)),
+                            Some(viz_client::report(&err)),
                             crate::ui::Tone::Danger,
                         );
                     }
@@ -168,14 +168,14 @@ impl Desktop {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        form.error = Some(viz_client::present::report(&error));
+                        form.error = Some(viz_client::report(&error));
                         self.finish_mutation(Some(tx), true);
                         return;
                     }
                 }
             }
             if advance && let Err(error) = validate_answer(field, form.fields.get(name)) {
-                form.error = Some(viz_client::present::report(&error));
+                form.error = Some(viz_client::report(&error));
                 self.finish_mutation(Some(tx), true);
                 return;
             }

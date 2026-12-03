@@ -268,7 +268,7 @@ fn image_dims(size: Option<[u32; 2]>) -> [f32; 2] {
 
 fn image_decode_error(s: &Desktop, index: usize) -> Option<String> {
     let error = s.attachment_image(index)?.error()?;
-    Some(viz_client::present::report(&error))
+    Some(viz_client::report(&error))
 }
 
 /// A retry badge over a thumbnail whose decoder reported an error, pinned at

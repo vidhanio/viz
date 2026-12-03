@@ -1,6 +1,6 @@
 [package]
 name = "viz-client"
-description = "Client for the viz server's JSON-RPC-over-WebSocket protocol"
+description = "Subscriptions, replicas, drafts and presentation for viz clients, over viz-rpc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,11 +10,8 @@ publish.workspace = true
 [dependencies]
 nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
-shlex.workspace = true
 sha2.workspace = true
-rustix = { workspace = true, features = ["process"] }
 bytes.workspace = true
-futures-util = { workspace = true, features = ["sink"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -27,13 +24,11 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
-tokio-tungstenite.workspace = true
-tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4", "serde"] }
-viz-config.workspace = true
 viz-protocol.workspace = true
+viz-rpc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

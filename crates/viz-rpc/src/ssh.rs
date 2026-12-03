@@ -153,7 +153,7 @@ impl SshProcess {
         let detail = if unexpected {
             "unexpected non-HTTP output before the WebSocket upgrade".to_owned()
         } else {
-            crate::present::report(&error)
+            crate::report(&error)
         };
         let message = if diagnostic.is_empty() {
             status.map_or_else(

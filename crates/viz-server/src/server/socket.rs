@@ -870,7 +870,7 @@ enum PeerHelloError {
     #[error("unknown environment {0}")]
     UnknownEnvironment(String),
     #[error(transparent)]
-    Dial(#[from] viz_client::Error),
+    Dial(#[from] viz_rpc::Error),
     #[error("encoding the hello")]
     Encode(#[from] serde_json::Error),
     #[error("sending the hello to the peer")]
@@ -892,14 +892,14 @@ async fn connect_peer(
     environment: &str,
     id: &Id<'_>,
     params: &HelloParams,
-) -> Result<(viz_client::Socket, Hello), PeerHelloError> {
+) -> Result<(viz_rpc::Socket, Hello), PeerHelloError> {
     let peer = server
         .peers
         .get(environment)
         .ok_or_else(|| PeerHelloError::UnknownEnvironment(environment.to_owned()))?;
-    let mut link = viz_client::dial(
+    let mut link = viz_rpc::dial(
         &peer.endpoint,
-        Some(viz_client::PeerIdentity {
+        Some(viz_rpc::PeerIdentity {
             source: &server.peers.local,
             destination: environment,
             delegation: false,
@@ -959,7 +959,7 @@ async fn proxy(
     let (link, response) = match connected {
         Ok(pair) => pair,
         Err(error) => {
-            let detail = viz_client::present::report(&error);
+            let detail = viz_rpc::report(&error);
             let response = match &error {
                 PeerHelloError::UnknownEnvironment(_) => Error::invalid(detail),
                 PeerHelloError::Dial(error) if error.is_permanent() => Error::invalid(detail),

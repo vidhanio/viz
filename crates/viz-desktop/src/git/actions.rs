@@ -184,7 +184,7 @@ impl Desktop {
                     desktop.show_toast(
                         tx,
                         "Request failed",
-                        Some(viz_client::present::report(&error)),
+                        Some(viz_client::report(&error)),
                         crate::ui::Tone::Warning,
                     );
                 }
@@ -279,7 +279,7 @@ impl Desktop {
                     })
                 }
                 .await
-                .map_err(|err| viz_client::present::report(&err));
+                .map_err(|err| viz_client::report(&err));
                 (env, res)
             },
             move |desktop, tx, (env, res)| {
@@ -367,7 +367,7 @@ impl Desktop {
                         limit: Some(50),
                     })
                     .await
-                    .map_err(|err| viz_client::present::report(&err))
+                    .map_err(|err| viz_client::report(&err))
             },
             move |desktop, tx, res| {
                 if desktop.model.selection.selected() != Some(thread)

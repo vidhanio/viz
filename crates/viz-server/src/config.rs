@@ -8,8 +8,8 @@ use std::{
 };
 
 use serde::Deserialize;
-use viz_client::{Endpoint, ResolveEndpointError};
 use viz_config::{Component, Connection, Paths, default_socket, validate_socket_path};
+use viz_rpc::{Endpoint, ResolveEndpointError};
 
 #[derive(Debug)]
 pub(crate) struct Config {

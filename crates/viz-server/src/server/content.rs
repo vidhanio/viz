@@ -453,7 +453,7 @@ async fn send_error(outgoing: &mpsc::Sender<Message>, id: u64, error: &Error) ->
         &ContentResponse::Error {
             id,
             code: error_code(error),
-            message: viz_client::present::report(error),
+            message: viz_rpc::report(error),
         },
         &[],
     )

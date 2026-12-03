@@ -205,7 +205,7 @@ fn main() -> ExitCode {
         // A reader that stopped early, like `head`, is not a failure.
         Err(Error::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {}", viz_client::present::report(&error));
+            eprintln!("Error: {}", viz_client::report(&error));
             ExitCode::FAILURE
         }
     }

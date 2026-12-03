@@ -15,8 +15,8 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_client::{Client, Endpoint, PeerIdentity};
 use viz_protocol::Method;
+use viz_rpc::{Client, Endpoint, PeerIdentity};
 
 use crate::{
     config::Config,
@@ -245,7 +245,7 @@ impl Peers {
     }
 
     fn finish_error(id: &str, error: PeerRpcError) -> Error {
-        if let PeerRpcError::Client(viz_client::Error::Rpc { code, message, .. }) = error {
+        if let PeerRpcError::Client(viz_rpc::Error::Rpc { code, message, .. }) = error {
             crate::wire::peer_error(code, &message)
         } else {
             Error::PeerTransport {
@@ -264,7 +264,7 @@ async fn execute_rpc<M: Method>(
     match timeout(wait, client.request(params)).await {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(error)) => {
-            if matches!(error, viz_client::Error::Closed) {
+            if matches!(error, viz_rpc::Error::Closed) {
                 client.close();
             }
             Err(error.into())
@@ -286,7 +286,7 @@ pub(crate) enum PeerRpcError {
     #[error("peer link is unavailable")]
     Unavailable,
     #[error(transparent)]
-    Client(#[from] viz_client::Error),
+    Client(#[from] viz_rpc::Error),
 }
 
 impl Peer {
@@ -392,7 +392,7 @@ impl PeerLink {
                         .await;
                 }
                 Ok(Err(error)) if error.is_permanent() => {
-                    let message = viz_client::present::report(&error);
+                    let message = viz_rpc::report(&error);
                     tracing::warn!(
                         peer = %self.id,
                         error = %message,
@@ -405,11 +405,7 @@ impl PeerLink {
                 }
                 Ok(Err(error)) => {
                     immediate = self
-                        .handle_transient_failure(
-                            &viz_client::present::report(&error),
-                            &mut attempts,
-                            &stop,
-                        )
+                        .handle_transient_failure(&viz_rpc::report(&error), &mut attempts, &stop)
                         .await;
                 }
                 Err(_) => {

@@ -525,9 +525,12 @@ impl Desktop {
                         Submission::Launch(mut params) => {
                             params.request_id = Some(key_req.id.clone());
                             if let Some(prompt) = &mut params.prompt {
-                                live.client
-                                    .stage_prompt_attachments(&attachments, prompt)
-                                    .await?;
+                                viz_client::core::stage_prompt_attachments(
+                                    &live.client,
+                                    &attachments,
+                                    prompt,
+                                )
+                                .await?;
                             }
                             live.client
                                 .request(params.as_ref())
@@ -537,9 +540,12 @@ impl Desktop {
                         Submission::Send(mut input) => {
                             input.request_id = Some(key_req.id.clone());
                             if let Some(prompt) = &mut input.prompt {
-                                live.client
-                                    .stage_prompt_attachments(&attachments, prompt)
-                                    .await?;
+                                viz_client::core::stage_prompt_attachments(
+                                    &live.client,
+                                    &attachments,
+                                    prompt,
+                                )
+                                .await?;
                             }
                             live.client
                                 .request(&input)
@@ -561,7 +567,7 @@ impl Desktop {
                                 | viz_client::protocol::rpc::ErrorCode::METHOD_NOT_FOUND,
                             ..
                         },
-                    ) => SubmissionOutcome::Rejected(viz_client::present::report(&error)),
+                    ) => SubmissionOutcome::Rejected(viz_client::report(&error)),
                     Err(error) => {
                         tracing::warn!(
                             error = &error as &dyn std::error::Error,
@@ -641,7 +647,7 @@ impl Desktop {
                     })
                     .await
                     .map(|reply| reply.files)
-                    .map_err(|err| viz_client::present::report(&err))
+                    .map_err(|err| viz_client::report(&err))
             },
             move |desktop, _tx, result| {
                 if desktop.model.composer.completion.request == Some(request) {

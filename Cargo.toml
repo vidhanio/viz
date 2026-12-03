@@ -104,6 +104,7 @@ viz-config = { path = "crates/viz-config" }
 viz-desktop = { path = "crates/viz-desktop" }
 viz-git = { path = "crates/viz-git" }
 viz-protocol = { path = "crates/viz-protocol" }
+viz-rpc = { path = "crates/viz-rpc" }
 viz-server = { path = "crates/viz-server" }
 viz-tui = { path = "crates/viz-tui" }
 

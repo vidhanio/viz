@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 agent-client-protocol = { workspace = true, features = ["unstable"] }
 base64.workspace = true
-futures-util.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

@@ -7053,7 +7053,6 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
- "futures-util",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -7072,23 +7071,18 @@ name = "viz-client"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "futures-util",
  "nucleo-matcher",
  "pulldown-cmark",
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
- "shlex",
  "thiserror 2.0.21",
  "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
  "tracing",
  "url",
  "uuid",
- "viz-config",
  "viz-protocol",
+ "viz-rpc",
 ]
 
 [[package]]
@@ -7111,7 +7105,6 @@ dependencies = [
  "anstyle-parse",
  "bytes",
  "fontique",
- "jiff 1.0.2",
  "lucide-static-svg",
  "mime_guess",
  "pulldown-cmark",
@@ -7126,7 +7119,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "url",
  "uuid",
  "viz-client",
  "viz-config",
@@ -7166,6 +7158,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "viz-rpc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "rustix 1.1.6",
+ "serde_json",
+ "shlex",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "viz-config",
+ "viz-protocol",
+]
+
+[[package]]
 name = "viz-server"
 version = "0.1.0"
 dependencies = [
@@ -7196,10 +7206,10 @@ dependencies = [
  "tracing",
  "uuid",
  "viz-acp",
- "viz-client",
  "viz-config",
  "viz-git",
  "viz-protocol",
+ "viz-rpc",
 ]
 
 [[package]]
