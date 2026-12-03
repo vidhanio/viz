@@ -8,8 +8,8 @@ use viz_client::protocol::{CompactionStatus, ContentKind};
 
 use crate::{
     app::Desktop,
-    model::{CompactionRow, ErrorKind, MediaRow},
     motion,
+    state::{CompactionRow, ErrorKind, MediaRow},
     theme::{
         CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S4, S6, S8, S12,
         Size, Theme,
@@ -359,7 +359,11 @@ pub fn error_banner(
         .shrink()
         .min_w(0.0)
         .gap(S2)
-        .child(text(kind.heading()).font(t.small_medium).color(t.text))
+        .child(
+            text(viz_client::present::run_error_heading(kind))
+                .font(t.small_medium)
+                .color(t.text),
+        )
         .children((!message.trim().is_empty()).then(|| {
             text(message.trim())
                 .font(t.small)

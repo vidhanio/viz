@@ -11,8 +11,8 @@ use rune_kit::{
 
 use crate::{
     app::Desktop,
-    model::chord::Chord,
     motion,
+    state::chord::Chord,
     theme::{HAIRLINE, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, Theme},
     ui,
 };

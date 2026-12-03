@@ -5,7 +5,7 @@ use viz_client::protocol::{DefaultCheckout, Project, ProjectIcon, ProjectSetting
 
 use super::{OptionRow, push};
 use crate::{
-    model::projects::{Destination, Field, ProjectAction as Action, ProjectView as View},
+    state::projects::{Destination, Field, ProjectAction as Action, ProjectView as View},
     theme::{S8, S16, S24, Theme},
     ui,
 };

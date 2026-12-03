@@ -7,8 +7,8 @@ use viz_client::{present::task_status, protocol::TaskStatus};
 
 use crate::{
     app::Desktop,
-    model::{TaskResultRow, first_non_empty_line},
     motion,
+    state::{TaskResultRow, first_non_empty_line},
     theme::{CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, S4, S6, S8, S12, Size, Theme},
     ui,
 };

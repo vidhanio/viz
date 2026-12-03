@@ -13,12 +13,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, params};
 use viz_protocol::{HarnessIcon, HarnessStatus, ThreadId};
 
 use super::{
     Workspace,
-    sessions::{load_catalog, load_commands, save_catalog},
+    sessions::{load_catalog, save_catalog},
     store,
 };
 use crate::{
@@ -40,19 +40,27 @@ impl Workspace {
     /// Every configured harness as last checked. Starts checks for the stale.
     pub(super) async fn list_harnesses(self: &Arc<Self>) -> Result<Vec<Harness>, Error> {
         let now = store::now();
-        let names: Vec<String> = self.harnesses.keys().cloned().collect();
+        let names = store::json(&self.harnesses.keys().collect::<Vec<_>>())?;
         let stored = self
             .db
             .read(move |db| {
-                names
-                    .into_iter()
-                    .map(|name| {
-                        let catalog = load_catalog(db, &name)?;
-                        let commands = load_commands(db, &name)?;
-                        let status = load_status(db, &name)?;
-                        Ok((name, catalog, status, commands))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()
+                let mut query = db.prepare_cached(
+                    "SELECT names.value, catalogs.data, catalogs.commands, states.status, states.checked_at
+                     FROM json_each(?1) AS names
+                     LEFT JOIN harness_catalogs AS catalogs ON catalogs.name = names.value
+                     LEFT JOIN harness_status AS states ON states.name = names.value",
+                )?;
+                Ok(query.query_map([names], |row| {
+                    let catalog = row.get::<_, Option<String>>(1)?
+                        .and_then(|data| serde_json::from_str::<viz_acp::Catalog>(&data).ok());
+                    let commands = row.get::<_, Option<String>>(2)?
+                        .and_then(|data| serde_json::from_str(&data).ok())
+                        .unwrap_or_default();
+                    let status = row.get::<_, Option<String>>(3)?
+                        .and_then(|data| serde_json::from_str(&data).ok());
+                    let checked_at = row.get::<_, Option<i64>>(4)?;
+                    Ok((row.get::<_, String>(0)?, catalog, status.zip(checked_at), commands))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await?;
         let mut harnesses = Vec::with_capacity(stored.len());
@@ -229,18 +237,6 @@ fn icon(command: &str) -> HarnessIcon {
         name if name.starts_with("pi") => HarnessIcon::Pi,
         _ => HarnessIcon::Acp,
     }
-}
-
-/// The last check of a harness. A status this version cannot read counts as
-/// unchecked, so the harness is checked again.
-fn load_status(db: &Connection, name: &str) -> Result<Option<(HarnessStatus, i64)>, Error> {
-    Ok(db
-        .prepare_cached("SELECT status, checked_at FROM harness_status WHERE name = ?1")?
-        .query_row([name], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
-        .optional()?
-        .and_then(|(status, at)| Some((serde_json::from_str(&status).ok()?, at))))
 }
 
 fn save_status(db: &Connection, name: &str, status: &HarnessStatus) -> Result<(), Error> {

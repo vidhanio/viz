@@ -17,9 +17,9 @@ use viz_client::{
     core::Change,
     driver::Driver,
     protocol::{
-        ClientInfo, ClientKind, ContentVariant, DeleteThread, IdempotencyKey, LaunchThread,
-        ListThreads, Prompt, PromptRef, ReadThreadState, RemoveQueuedInput, RunState, SendInput,
-        ThreadId, WaitThread,
+        ContentVariant, DeleteThread, EntryAnchor, EntryData, IdempotencyKey, LaunchThread,
+        ListEntries, ListThreads, Prompt, PromptRef, ReadThreadState, RemoveQueuedInput,
+        RunErrorKind, RunState, SendInput, TaskStatus, ThreadId, WaitThread,
     },
 };
 
@@ -81,13 +81,6 @@ impl Daemon {
     }
 }
 
-fn client_info() -> ClientInfo {
-    ClientInfo {
-        kind: ClientKind::App,
-        name: "acp-smoke".into(),
-    }
-}
-
 /// Retries until the daemon accepts connections, failing if it exits first.
 async fn connect(server: &mut Child, reconnect: &mut Reconnect) -> Result<Driver> {
     loop {
@@ -118,9 +111,8 @@ async fn prompt_replay_and_approval() -> Result<()> {
 
     let result = time::timeout(Duration::from_secs(30), async {
         let endpoint = daemon.endpoint();
-        let info = client_info();
         let mut client = loop {
-            if let Ok(client) = Driver::connect(&endpoint, info.clone(), None).await {
+            if let Ok(client) = Driver::connect(&endpoint, None).await {
                 break client;
             }
             if let Some(status) = server.try_wait()? {
@@ -153,9 +145,10 @@ async fn prompt_replay_and_approval() -> Result<()> {
                 "replacement watch did not return the requested baseline"
             );
         }
-        let client = replay_prompt(client, endpoint, info, launched.thread).await?;
+        let client = replay_prompt(client, endpoint, launched.thread).await?;
         permissions_auto_approve(&client, launched.thread).await?;
-        transfer_attachment(&client, launched.thread).await
+        transfer_attachment(&client, launched.thread).await?;
+        authentication_failure_is_recorded(&client, launched.thread).await
     })
     .await;
     stop(&mut server).await?;
@@ -196,6 +189,91 @@ async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
     Ok(())
 }
 
+async fn authentication_failure_is_recorded(client: &Driver, thread: ThreadId) -> Result<()> {
+    let run = send(client, thread, "auth-required").await?;
+    let result = client
+        .request(&WaitThread {
+            thread,
+            run: Some(run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    ensure!(matches!(
+        result.run.map(|run| run.state),
+        Some(RunState::Failed { .. })
+    ));
+    let latest = client
+        .request(&ListEntries {
+            thread,
+            anchor: EntryAnchor::Latest,
+            limit: Some(8),
+        })
+        .await?;
+    ensure!(
+        latest.entries.iter().any(|entry| {
+            matches!(&entry.data, EntryData::Run(end) if end.error_kind == RunErrorKind::Auth)
+        }),
+        "the ACP auth code did not reach the persisted transcript"
+    );
+    Ok(())
+}
+
+/// A retried delegation delivers exactly one result and the parent's wake
+/// run receives that result before the parent is considered idle.
+#[tokio::test]
+async fn delegation_replay_delivers_once_and_wakes_parent() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        send(&client, parent, "delegate").await?;
+        let idle = client
+            .request(&WaitThread {
+                thread: parent,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        ensure!(!idle.timed_out, "delegation never reached an idle parent");
+        let Some(RunState::Completed {
+            answer: Some(answer),
+        }) = idle.run.map(|run| run.state)
+        else {
+            bail!("the parent's wake run failed");
+        };
+        ensure!(
+            answer.contains("echo: fixture child"),
+            "the parent did not receive the child answer: {answer:?}"
+        );
+        let latest = client
+            .request(&ListEntries {
+                thread: parent,
+                anchor: EntryAnchor::Latest,
+                limit: Some(30),
+            })
+            .await?;
+        let results: Vec<_> = latest
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.data {
+                EntryData::TaskResult { outcome, .. } => outcome.as_ref(),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            matches!(results.as_slice(), [task] if task.title == "Fixture child"
+                && task.thread.is_some() && task.status == TaskStatus::Completed),
+            "expected one successful child result: {results:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("delegation test timed out")?
+}
+
 /// Input sent while a turn is stuck in a long command waits in the thread's
 /// queue in send order, can be removed until it starts, and runs once the turn
 /// lets go.
@@ -205,7 +283,7 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint(), client_info());
+        let mut reconnect = Reconnect::new(daemon.endpoint());
         let client = connect(&mut server, &mut reconnect).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
@@ -324,7 +402,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint(), client_info());
+        let mut reconnect = Reconnect::new(daemon.endpoint());
         let mut client = connect(&mut server, &mut reconnect).await?;
         let selected = client.request(&LaunchThread::default()).await?.thread;
         let deleted = client.request(&LaunchThread::default()).await?.thread;
@@ -454,12 +532,7 @@ async fn complete(client: &Driver, thread: ThreadId, prompt: &str) -> Result<Str
     }
 }
 
-async fn replay_prompt(
-    client: Driver,
-    endpoint: Endpoint,
-    info: ClientInfo,
-    thread: ThreadId,
-) -> Result<Driver> {
+async fn replay_prompt(client: Driver, endpoint: Endpoint, thread: ThreadId) -> Result<Driver> {
     let input = SendInput {
         thread,
         prompt: Some(Prompt::new("smoke")),
@@ -468,7 +541,7 @@ async fn replay_prompt(
     let sent = client.request(&input).await?;
     drop(client);
 
-    let mut reconnect = Reconnect::new(endpoint, info);
+    let mut reconnect = Reconnect::new(endpoint);
     let mut client = reconnect.connect().await?;
     let watches = client.restore_watches(Some(thread)).await?;
     ensure!(

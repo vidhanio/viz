@@ -7,7 +7,7 @@ use viz_client::protocol::{
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         AsyncSlot, Checkouts, Ticket,
         git::{GitState, Popup},
     },
@@ -151,7 +151,7 @@ impl Desktop {
                 .as_ref()
                 .map_or(&[][..], |page| page.branches.as_slice());
             let Some(remote) =
-                crate::model::git::remote_branch_counterpart(&name, upstream, branches)
+                crate::state::git::remote_branch_counterpart(&name, upstream, branches)
             else {
                 self.show_toast(
                     tx,

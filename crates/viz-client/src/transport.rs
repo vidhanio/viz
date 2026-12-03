@@ -223,10 +223,9 @@ impl<V: Send + 'static> Transport<V> {
                 actual: hello.environment,
             });
         }
-        if hello.protocol.is_none() || hello.protocol != params.supported.negotiate(hello.supported)
-        {
+        if hello.protocol != params.protocol {
             return Err(Error::Protocol {
-                server: hello.supported,
+                server: hello.protocol,
             });
         }
         let pending = Arc::new(Pending(Mutex::new(Some(HashMap::new()))));

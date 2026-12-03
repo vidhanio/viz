@@ -7,7 +7,7 @@ use viz_client::protocol::{Project, Shelf, ThreadId, ThreadSummary, TriageAction
 
 use crate::{
     app::Desktop,
-    model::{ContextMenuTarget, ContextSubmenu, ProjectFilter, SidebarEdit},
+    state::{ContextMenuTarget, ContextSubmenu, ProjectFilter, SidebarEdit},
     theme::{S16, Theme},
     ui,
 };
@@ -253,7 +253,7 @@ pub(super) fn thread_context_menu(
 /// Offering "Delete with worktree" there led through the confirmation dialog
 /// to a server rejection (the worktree is still in use) instead of saying so
 /// up front.
-fn shares_worktree(m: &crate::model::Model, thread: ThreadId, path: &str) -> bool {
+fn shares_worktree(m: &crate::state::Model, thread: ThreadId, path: &str) -> bool {
     let path = std::path::Path::new(path);
     m.cache().threads().any(|other| {
         other.id != thread

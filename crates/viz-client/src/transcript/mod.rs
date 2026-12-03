@@ -219,52 +219,7 @@ impl Transcript {
     }
 }
 
-/// Semantic error severity for inline turn error banners.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorKind {
-    /// Harness reported a quota or rate limit (includes reset window when
-    /// known).
-    UsageLimit,
-    /// Harness reported an authentication or sign-in error.
-    Auth,
-    /// General run or protocol failure.
-    General,
-}
-
-impl ErrorKind {
-    /// Classifies an error string into a banner tone and heading.
-    #[must_use]
-    pub fn classify(message: &str) -> Self {
-        let lower = message.to_ascii_lowercase();
-        if lower.contains("usage limit")
-            || lower.contains("rate limit")
-            || lower.contains("5-hour limit")
-            || lower.contains("quota")
-            || lower.contains("too many requests")
-        {
-            Self::UsageLimit
-        } else if lower.contains("not signed in")
-            || lower.contains("authentication")
-            || lower.contains("unauthorized")
-            || lower.contains("api key")
-            || lower.contains("sign in")
-        {
-            Self::Auth
-        } else {
-            Self::General
-        }
-    }
-
-    /// Short human-readable heading for the inline error banner.
-    #[must_use]
-    pub const fn heading(self) -> &'static str {
-        match self {
-            Self::UsageLimit => "Usage limit reached",
-            Self::Auth => "Authentication required",
-            Self::General => "Run failed",
-        }
-    }
-}
+pub use viz_protocol::RunErrorKind as ErrorKind;
 
 /// One folded transcript row.
 #[derive(Debug, Clone)]

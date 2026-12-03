@@ -7,7 +7,7 @@ use rune_kit::{IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
 use super::{ansi::parse_ansi, diff_card::file_diffs_inspector, search_card::search_inspector};
 use crate::{
     app::Desktop,
-    model::{ToolAction, ToolBadge, ToolRow, relative_path},
+    state::{ToolAction, ToolBadge, ToolRow, relative_path},
     theme::{HAIRLINE, RADIUS_CONTROL, S2, S4, S6, S10, S12, S32, Size, Theme},
     ui,
 };

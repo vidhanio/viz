@@ -8,8 +8,8 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
-    model::{DraftAttachment, DraftPill},
     platform::AttachmentSource,
+    state::{DraftAttachment, DraftPill},
     theme::{Size, Theme},
     ui,
 };

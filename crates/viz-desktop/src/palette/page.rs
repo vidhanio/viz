@@ -5,21 +5,21 @@ use rune::{El, Key, ScrollSpec, col, row, text};
 use super::{FIELD, LIST, LIST_HEIGHT, query_input};
 use crate::{
     app::Desktop,
-    model::projects::ProjectAction,
     projects,
+    state::projects::ProjectAction,
     theme::{PALETTE_WIDTH, S8, S16, Size, Theme},
     ui,
 };
 
 pub(super) fn mount(
     s: &Desktop,
-    page: &crate::model::projects::ProjectPage,
+    page: &crate::state::projects::ProjectPage,
     t: &Theme,
     layer: &mut Vec<El>,
 ) {
     use crate::{
-        model::projects::{ProjectReply, ProjectView},
         motion::{Switch, TRAVEL_TITLE},
+        state::projects::{ProjectReply, ProjectView},
     };
     let options = projects::options(&s.model, page);
     let choices: Vec<_> = options
@@ -148,7 +148,7 @@ fn project_input(s: &Desktop, placeholder: &str, input: ProjectInput, t: &Theme)
             }
             let allow_backspace_pop = !matches!(
                 s.model.palette.pages.stack.last().map(|page| &page.view),
-                Some(crate::model::projects::ProjectView::Edit { .. })
+                Some(crate::state::projects::ProjectView::Edit { .. })
             );
             match ev.key {
                 Key::Backspace

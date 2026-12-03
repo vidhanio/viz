@@ -13,18 +13,18 @@ use viz_client::{
 
 use crate::{
     app::Desktop,
-    model::{
+    platform::{AttachmentSource, LoadedAttachments},
+    state::{
         AttachmentTarget, BuiltinCommand, CompletionChoice, CompletionKind, DraftAttachment,
         DraftCursor, Model, NewThread, PaneSwitch, Picker, TimelineItem, Transcript,
         completion_choice_at, completion_count, completion_model_choice, completion_token_at,
         matching_models,
-        state::ActiveTarget,
+        shell::ActiveTarget,
         step_index,
         submission::{
             self, PendingSubmission, Submission, SubmissionKey, SubmissionOutcome, SubmissionTarget,
         },
     },
-    platform::{AttachmentSource, LoadedAttachments},
     ui::NavKey,
 };
 
@@ -670,7 +670,7 @@ impl Desktop {
 
     fn apply_completion_choice(
         &mut self,
-        token: &crate::model::CompletionToken,
+        token: &crate::state::CompletionToken,
         choice: CompletionChoice,
         tx: &mut Tx,
     ) {
@@ -742,7 +742,7 @@ impl Desktop {
     fn resolve_attachment_target_draft(
         &mut self,
         target: AttachmentTarget,
-    ) -> Option<(bool, &mut crate::model::DraftData)> {
+    ) -> Option<(bool, &mut crate::state::DraftData)> {
         match target {
             AttachmentTarget::Draft(id) => {
                 if self

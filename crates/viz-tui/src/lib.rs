@@ -15,7 +15,6 @@ mod history;
 mod markdown;
 mod osc;
 mod picker;
-pub mod placement;
 mod render;
 mod terminal;
 mod theme;
@@ -36,11 +35,12 @@ use tokio::sync::mpsc;
 use viz_client::{
     Client, Endpoint, Error, SessionEvent, SessionHandle,
     core::{Change, DraftAttachment, SessionId, Ticket},
+    placement,
     protocol::{
-        ClientInfo, ClientKind, CreateProject, EntryAnchor, EntryData, EntryId, GitFailure,
-        HarnessOptions, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
-        ListHarnesses, ListWorktrees, Method, Prompt, ReadGitDiff, RemoveQueuedInput, SearchFiles,
-        SearchThreads, StopThread, ThreadId, limits,
+        CreateProject, EntryAnchor, EntryData, EntryId, GitFailure, HarnessOptions, ListBranches,
+        ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListWorktrees, Method,
+        Prompt, ReadGitDiff, RemoveQueuedInput, SearchFiles, SearchThreads, StopThread, ThreadId,
+        limits,
     },
 };
 
@@ -72,13 +72,6 @@ pub struct Start {
     pub cwd: PathBuf,
 }
 
-fn client_info() -> ClientInfo {
-    ClientInfo {
-        kind: ClientKind::App,
-        name: "tui".to_owned(),
-    }
-}
-
 /// Connects, then runs the TUI until the user quits.
 ///
 /// # Errors
@@ -87,14 +80,9 @@ fn client_info() -> ClientInfo {
 /// driven.
 pub async fn run(start: Start) -> anyhow::Result<()> {
     let (send_event, mut events) = mpsc::unbounded_channel();
-    let (handle, _) = SessionHandle::spawn(
-        Ok(start.endpoint),
-        client_info(),
-        start.thread,
-        move |event| {
-            let _ = send_event.send(event);
-        },
-    );
+    let handle = SessionHandle::start(start.endpoint, start.thread, move |event| {
+        let _ = send_event.send(event);
+    });
     let SessionEvent::Connected {
         session,
         hello,

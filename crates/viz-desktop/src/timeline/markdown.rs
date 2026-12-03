@@ -12,7 +12,7 @@ use viz_client::protocol::{EntityRef, OptionKind, TaskStatus, VizUri};
 use super::file_preview;
 use crate::{
     app::Desktop,
-    model::{Model, OptionRole, model_name, thinking_label, thread_title},
+    state::{Model, OptionRole, model_name, thinking_label, thread_title},
     theme::Theme,
 };
 

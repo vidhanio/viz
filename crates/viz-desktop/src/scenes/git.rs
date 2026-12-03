@@ -9,7 +9,7 @@ use super::{
     data::THREAD,
     fixtures::{seed_checkouts, seed_workspace},
 };
-use crate::{app::Desktop, model::git::Popup};
+use crate::{app::Desktop, state::git::Popup};
 
 pub fn full(s: &mut Desktop) {
     seed_workspace(&mut s.model);

@@ -7,9 +7,9 @@ use viz_client::protocol::ThreadId;
 use crate::{
     app::{Desktop, motion_switch},
     git,
-    model::chord::Chord,
     motion::{Switch, TITLE_ENTER_DELAY, TRAVEL_TITLE},
     sidebar,
+    state::chord::Chord,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SM, READING_INSET, S2, S6, S8, Size, TOOLBAR_PAD, Theme},
     ui,
 };
@@ -161,7 +161,7 @@ fn title(s: &Desktop, t: &Theme) -> El {
         if m.connected() {
             el.on_secondary_press(move |s: &mut Desktop, at, _| {
                 s.sidebar_open_row_menu_at(
-                    crate::model::ContextMenuTarget::HeaderThread(id),
+                    crate::state::ContextMenuTarget::HeaderThread(id),
                     at.x,
                     at.y,
                 );

@@ -1,7 +1,7 @@
 //! Managed background connection and watch loop for interactive clients.
 //!
-//! [`SessionHandle`] runs [`Reconnect`] and [`Driver`] on a dedicated Tokio
-//! thread, keeps the current live [`Client`] accessible
+//! [`SessionHandle`] runs [`Reconnect`] and [`Driver`] on Tokio, keeps the
+//! current live [`Client`] accessible
 //! for direct RPCs, and pushes sequenced [`SessionEvent`] updates to a caller
 //! callback (such as a GUI `AppHandle`).
 
@@ -13,8 +13,8 @@ use crate::{
     Client, Driver, Endpoint, Error, Reconnect,
     core::{Change, SessionId, Ticket},
     protocol::{
-        ClientInfo, Environment, Harness, Hello, ListEnvironments, ListHarnesses, Snapshot,
-        ThreadId, ThreadSnapshot, WorkspaceSnapshot,
+        Environment, Harness, Hello, ListEnvironments, ListHarnesses, Snapshot, ThreadId,
+        ThreadSnapshot, WorkspaceSnapshot,
     },
 };
 
@@ -117,6 +117,25 @@ impl SessionHandle {
         }
     }
 
+    /// Drives a session on the caller's Tokio runtime.
+    ///
+    /// # Panics
+    /// Panics when called outside a Tokio runtime.
+    #[must_use]
+    pub fn start(
+        endpoint: Endpoint,
+        selected: Option<ThreadId>,
+        on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
+    ) -> Self {
+        let (handle, rx) = Self::channel();
+        handle.set_runtime(tokio::runtime::Handle::current());
+        let live = Arc::clone(&handle.live);
+        tokio::spawn(async move {
+            run_loop(Ok(endpoint), rx, live, None, selected, &on_event).await;
+        });
+        handle
+    }
+
     /// Starts the background Tokio thread driving `endpoint`.
     ///
     /// The returned receiver fires once the first connection attempt completes
@@ -124,36 +143,30 @@ impl SessionHandle {
     /// initial state.
     pub fn spawn(
         endpoint: std::result::Result<Endpoint, String>,
-        info: ClientInfo,
         selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> (Self, std::sync::mpsc::Receiver<()>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (handle, rx) = Self::channel();
         let (first_tx, first_rx) = std::sync::mpsc::channel();
-        let live: Arc<RwLock<Option<LiveConnection>>> = Arc::new(RwLock::new(None));
-        let runtime: Arc<RwLock<Option<tokio::runtime::Handle>>> = Arc::new(RwLock::new(None));
-        let live_bg = Arc::clone(&live);
-        let runtime_bg = Arc::clone(&runtime);
-        let on_event: Arc<dyn Fn(SessionEvent) + Send + Sync> = Arc::new(on_event);
-
+        let live = Arc::clone(&handle.live);
+        let runtime = Arc::clone(&handle.runtime);
         std::thread::spawn(move || {
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
                 Ok(rt) => {
-                    *runtime_bg
+                    *runtime
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some(rt.handle().clone());
                     rt.block_on(run_loop(
                         endpoint,
-                        info,
                         rx,
-                        live_bg,
-                        first_tx,
+                        live,
+                        Some(first_tx),
                         selected,
-                        on_event.as_ref(),
+                        &on_event,
                     ));
                 }
                 Err(error) => {
@@ -165,15 +178,23 @@ impl SessionHandle {
                 }
             }
         });
+        (handle, first_rx)
+    }
 
-        (
-            Self {
-                control: Some(tx),
-                live,
-                runtime,
-            },
-            first_rx,
-        )
+    fn channel() -> (Self, mpsc::UnboundedReceiver<Control>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = Self {
+            control: Some(tx),
+            ..Self::detached()
+        };
+        (handle, rx)
+    }
+
+    fn set_runtime(&self, runtime: tokio::runtime::Handle) {
+        *self
+            .runtime
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime);
     }
 
     /// Returns the currently active connection handles, if connected.
@@ -260,14 +281,12 @@ enum Ended {
 
 async fn run_loop(
     endpoint: std::result::Result<Endpoint, String>,
-    info: ClientInfo,
     mut rx: mpsc::UnboundedReceiver<Control>,
     live: Arc<RwLock<Option<LiveConnection>>>,
-    first_tx: std::sync::mpsc::Sender<()>,
+    mut first: Option<std::sync::mpsc::Sender<()>>,
     mut selected: Option<ThreadId>,
     on_event: &(dyn Fn(SessionEvent) + Send + Sync),
 ) {
-    let mut first = Some(first_tx);
     let endpoint = match endpoint {
         Ok(endpoint) => endpoint,
         Err(detail) => {
@@ -280,7 +299,7 @@ async fn run_loop(
     on_event(SessionEvent::Endpoint(endpoint.to_string()));
 
     let mut next_id = 0_u64;
-    let mut reconnect = Reconnect::new(endpoint, info);
+    let mut reconnect = Reconnect::new(endpoint);
 
     loop {
         let Some(dialed) = dial(&mut reconnect, &mut rx, &mut selected).await else {

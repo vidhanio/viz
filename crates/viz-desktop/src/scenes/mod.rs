@@ -1,4 +1,4 @@
-//! Deterministic `AppSpec` scenes building pure [`crate::model::Model`]
+//! Deterministic `AppSpec` scenes building pure [`crate::state::Model`]
 //! fixtures for headless visual verification across dark and light themes.
 
 pub mod data;

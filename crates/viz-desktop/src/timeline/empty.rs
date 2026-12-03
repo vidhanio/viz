@@ -6,8 +6,8 @@ use rune_kit::ButtonVariant;
 
 use crate::{
     app::Desktop,
-    model::Status,
     motion,
+    state::Status,
     theme::{EMPTY_TOP, EMPTY_WIDTH, S8, Size, Theme},
     ui,
 };

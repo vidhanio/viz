@@ -10,7 +10,7 @@ use viz_client::protocol::{Attention, Shelf, ThreadStatus, ThreadSummary, Triage
 use super::{INLINE_RENAME_INPUT, card_meta, hover_card, menu};
 use crate::{
     app::Desktop,
-    model::{SidebarOutline, thread_title},
+    state::{SidebarOutline, thread_title},
     theme::{HAIRLINE, ICON_MD, RADIUS_SM, RADIUS_XS, S2, S4, S6, S10, Size, Theme},
     ui,
 };
@@ -45,7 +45,7 @@ pub(super) fn thread_card(
         .is_some_and(|edit| edit.thread == id);
     let allow_actions = m.connected() && !renaming;
 
-    let menu_target = crate::model::ContextMenuTarget::SidebarThread(id);
+    let menu_target = crate::state::ContextMenuTarget::SidebarThread(id);
     menu::thread_context_menu(s, thread, menu_target, shelf, now, window_width, t, layer);
 
     let title = title_row(s, thread, shelf, selected, renaming, t);
@@ -192,7 +192,7 @@ fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, t: &Theme) -> 
                 .child(text(label).font(t.mono_micro).color(color)),
         );
     }
-    crate::model::time::relative_age(thread.updated_at, now)
+    crate::state::time::relative_age(thread.updated_at, now)
         .map(|age| text(age).font(t.mono_micro).color(t.faint).a11y_hidden())
 }
 

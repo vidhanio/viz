@@ -10,7 +10,7 @@ use viz_client::protocol::ToolDiff;
 
 use crate::{
     app::Desktop,
-    model::{TimelineItem, ToolRow, relative_path, split_path},
+    state::{TimelineItem, ToolRow, relative_path, split_path},
     theme::{CARD_INSET, HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6, S8, S10, Size, Theme},
     ui,
 };

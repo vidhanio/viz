@@ -11,7 +11,7 @@ use viz_client::protocol::{
 use super::COMPLETION_LIST;
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         CompletionKind, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry, ThreadMentionKind,
         matching_commands, matching_files, matching_models_counted, matching_skills,
         matching_threads_and_tasks,
@@ -458,7 +458,7 @@ fn thinking_chip(
     reason = "renders unified thread and delegated-task mention rows"
 )]
 fn thread_mention_row(
-    m: &crate::model::Model,
+    m: &crate::state::Model,
     index: usize,
     entry: &ThreadMentionEntry,
     active: bool,
@@ -535,7 +535,7 @@ fn thread_mention_row(
     };
 
     let age = (now_ms > 0)
-        .then(|| crate::model::time::relative_age(entry.updated_at(), now_ms))
+        .then(|| crate::state::time::relative_age(entry.updated_at(), now_ms))
         .flatten();
     let mut meta = row().gap(S6).center_y();
     if let Some(sub) = subtitle {
@@ -652,12 +652,6 @@ fn skill_row(index: usize, entry: &SkillEntry, t: &Theme) -> PopupItem {
                         .color(t.muted)
                         .truncate(),
                 ),
-        )
-        .child(
-            Badge::new(entry.origin.label())
-                .variant(BadgeVariant::Subtle)
-                .build(&t.k)
-                .a11y_hidden(),
         );
     item(index, format!("${}", entry.name), body)
 }

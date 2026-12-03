@@ -8,7 +8,7 @@ use viz_client::protocol::{
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, Model, NewThread,
         ProjectFilter, SETTLED_PAGE_SIZE, SidebarEdit, UndoTriage, nth_visible_thread,
         project_filter_options, step_index, thread_title,
@@ -481,7 +481,7 @@ impl Desktop {
 /// Returns the next working/active thread in sidebar display order after
 /// `settling`, or the previous one if `settling` was last.
 fn next_active_after_settle(model: &Model, settling: ThreadId, now: i64) -> Option<ThreadId> {
-    let outline = crate::model::SidebarOutline::derive(model, now);
+    let outline = crate::state::SidebarOutline::derive(model, now);
     let visible: Vec<ThreadId> = outline.working.into_iter().chain(outline.active).collect();
     let Some(idx) = visible.iter().position(|&id| id == settling) else {
         return visible.first().copied();

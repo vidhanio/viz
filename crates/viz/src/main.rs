@@ -108,8 +108,14 @@ struct ThreadArgs {
 impl ThreadArgs {
     /// Splits into new-thread settings, the thread to open, and whether to
     /// continue the latest one.
-    fn split(self) -> (viz_tui::Settings, Option<ThreadId>, bool) {
-        let settings = viz_tui::Settings {
+    fn split(
+        self,
+    ) -> (
+        viz_client::placement::LaunchSettings,
+        Option<ThreadId>,
+        bool,
+    ) {
+        let settings = viz_client::placement::LaunchSettings {
             project: self.project,
             harness: self.harness,
             model: self.model,
@@ -118,7 +124,7 @@ impl ThreadArgs {
                 base: None,
                 branch: None,
             }),
-            ..viz_tui::Settings::default()
+            ..viz_client::placement::LaunchSettings::default()
         };
         (settings, self.thread, self.resume_latest)
     }

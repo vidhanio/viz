@@ -9,8 +9,8 @@ use viz_protocol::{
 };
 
 use super::{
-    CompactionRow, ErrorKind, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow,
-    RunSummaryRow, TaskResultRow, TimelineItem, ToolBadge, Transcript, User, tool::project_tool,
+    CompactionRow, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow, RunSummaryRow,
+    TaskResultRow, TimelineItem, ToolBadge, Transcript, User, tool::project_tool,
 };
 use crate::present;
 
@@ -911,7 +911,7 @@ impl Transcript {
         if let Some(text) = &end.error {
             self.push_item(TimelineItem::Notice {
                 key: format!("e{id}"),
-                kind: ErrorKind::classify(text),
+                kind: end.error_kind,
                 text: text.clone(),
             });
         } else if let Some(reason) = end

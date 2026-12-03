@@ -10,8 +10,8 @@
 //! Keyboard focus never leaves the search field: the model's
 //! [`PickerColumn`] decides where arrows, Enter, Tab and type-ahead go, and
 //! rows in other columns draw their ring with `focus_ring_for` the field.
-//! State and derivations live in [`crate::model::model_menu`] and
-//! [`crate::model::model_options`]; transitions live in [`actions`].
+//! State and derivations live in [`crate::state::model_menu`] and
+//! [`crate::state::model_options`]; transitions live in [`actions`].
 //!
 //! [`trigger_button`] (composer footer) is the public entry point.
 
@@ -27,7 +27,7 @@ use rune_kit::{Placement, scrim};
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         Picker, PickerColumn, chord::Chord, context_badge, effort_column, picker_list,
         picker_scope, speed,
     },
@@ -80,7 +80,7 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
     let open = is_open(s);
     let name = picker
         .as_ref()
-        .and_then(crate::model::ModelPicker::model_label)
+        .and_then(crate::state::ModelPicker::model_label)
         .unwrap_or_else(|| scope.harness_name());
     let label = picker
         .as_ref()
@@ -108,7 +108,7 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
         );
     if let Some((_, level)) = picker
         .as_ref()
-        .and_then(crate::model::ModelPicker::level_selection)
+        .and_then(crate::state::ModelPicker::level_selection)
     {
         // The level, fast mark, and context badge come and go independently;
         // keys keep each one's identity.
@@ -250,7 +250,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         },
         (Key::Text(text), _)
             if edit.text.is_empty()
-                && s.model.composer.model_menu.tab == Some(crate::model::RailTab::Favorites) =>
+                && s.model.composer.model_menu.tab == Some(crate::state::RailTab::Favorites) =>
         {
             text.chars()
                 .next()

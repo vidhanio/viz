@@ -13,7 +13,7 @@ use viz_client::{
 use super::collapsible_section;
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         AgentStanding, TimelineItem, agent_standing, child_link, delegated_task, local_child,
         spawned_subagent, subagent_title, thread_title,
     },

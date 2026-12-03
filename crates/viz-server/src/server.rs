@@ -132,10 +132,9 @@ impl Server {
 
 handlers! {
     Server {
-        HelloParams, sync |server, params| {
+        HelloParams, sync |server, _| {
             Ok(Hello {
-                supported: viz_protocol::PROTOCOL_RANGE,
-                protocol: viz_protocol::PROTOCOL_RANGE.negotiate(params.supported),
+                protocol: viz_protocol::PROTOCOL_VERSION,
                 version: VERSION.into(),
                 environment: server.environment.clone(),
                 host: server.host.clone(),

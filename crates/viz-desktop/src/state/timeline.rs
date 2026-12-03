@@ -6,20 +6,20 @@ use std::collections::{HashMap, HashSet};
 
 use viz_client::protocol::{EntryId, FileRoot, ThreadId};
 
-use super::{Model, state::SessionId};
+use super::{Model, shell::SessionId};
 
 /// Correlates an inline media slot or the open overlay.
 #[derive(Debug, Clone, Copy)]
 pub enum AttachmentRead {
     Inline(super::Ticket),
-    Preview(crate::model::Ticket),
+    Preview(crate::state::Ticket),
 }
 
 /// Active file or attachment preview overlay state.
 #[derive(Debug, Clone)]
 pub struct FilePreview {
     /// Monotonic request serial used to ignore stale responses.
-    pub request: crate::model::Ticket,
+    pub request: crate::state::Ticket,
     /// Display path or attachment filename.
     pub path: String,
     /// Optional 1-based inclusive line range (`start..=end`) highlighted and
@@ -151,7 +151,7 @@ impl FilePreviewBody {
 #[derive(Debug, Clone, Copy)]
 pub enum EntryAction {
     CopyPrompt,
-    Preview(crate::model::Ticket),
+    Preview(crate::state::Ticket),
 }
 
 /// Client-side timeline UI state persisted in session memory across thread

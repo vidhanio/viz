@@ -10,7 +10,7 @@ use viz_protocol::{ContentResponse, decode_content_frame_offset, rpc::Response};
 
 use crate::{
     Endpoint, Error, PeerIdentity, Result,
-    protocol::{ClientInfo, Hello, HelloParams, Method, Notification, PROTOCOL_RANGE},
+    protocol::{Hello, HelloParams, Method, Notification, PROTOCOL_VERSION},
     transport::{self, Pending, RpcReply, Transport},
 };
 
@@ -71,12 +71,8 @@ impl Client {
     /// # Panics
     ///
     /// Panics if called outside a Tokio runtime.
-    pub async fn connect(
-        endpoint: &Endpoint,
-        info: ClientInfo,
-        environment: Option<String>,
-    ) -> Result<Connection> {
-        Self::connect_with_peer(endpoint, info, environment, None).await
+    pub async fn connect(endpoint: &Endpoint, environment: Option<String>) -> Result<Connection> {
+        Self::connect_with_peer(endpoint, environment, None).await
     }
 
     /// Connects a persistent connection scoped to peer requests.
@@ -84,24 +80,14 @@ impl Client {
     /// # Errors
     ///
     /// As [`Self::connect`].
-    pub async fn connect_peer(
-        endpoint: &Endpoint,
-        info: ClientInfo,
-        peer: PeerIdentity<'_>,
-    ) -> Result<Self> {
-        Self::connect_with_peer(
-            endpoint,
-            info,
-            Some(peer.destination.to_owned()),
-            Some(peer),
-        )
-        .await
-        .map(|connection| connection.client)
+    pub async fn connect_peer(endpoint: &Endpoint, peer: PeerIdentity<'_>) -> Result<Self> {
+        Self::connect_with_peer(endpoint, Some(peer.destination.to_owned()), Some(peer))
+            .await
+            .map(|connection| connection.client)
     }
 
     async fn connect_with_peer(
         endpoint: &Endpoint,
-        info: ClientInfo,
         environment: Option<String>,
         peer: Option<PeerIdentity<'_>>,
     ) -> Result<Connection> {
@@ -110,8 +96,7 @@ impl Client {
         let (transport, hello) = Transport::connect(
             endpoint,
             HelloParams {
-                supported: PROTOCOL_RANGE,
-                client: info,
+                protocol: PROTOCOL_VERSION,
                 environment,
             },
             peer,

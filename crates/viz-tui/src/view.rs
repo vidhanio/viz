@@ -442,13 +442,17 @@ fn location(app: &App) -> Vec<Span<'static>> {
         .map(|state| state.cwd.clone())
         .or_else(|| app.settings.project.clone())
         .unwrap_or_else(|| app.ctx.cwd.display().to_string());
-    let directory = std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.is_empty() && directory.starts_with(home.as_str()))
-        .map_or_else(
-            || directory.clone(),
-            |home| format!("~{}", &directory[home.len()..]),
-        );
+    let directory = if app.ctx.same_host
+        && let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty())
+        && let Ok(relative) = std::path::Path::new(&directory).strip_prefix(home)
+    {
+        std::path::Path::new("~")
+            .join(relative)
+            .display()
+            .to_string()
+    } else {
+        directory
+    };
     let pending = app
         .settings
         .worktree

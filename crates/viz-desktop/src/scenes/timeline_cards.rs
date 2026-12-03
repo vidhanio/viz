@@ -14,7 +14,7 @@ use super::{
     fixtures::seed_workspace,
     timeline::{BASE_TS, run_end, timed_text},
 };
-use crate::{app::Desktop, model::Model};
+use crate::{app::Desktop, state::Model};
 
 /// Rich timeline cards & dividers: overlapping-avatar
 /// `SubagentGroup` (local + remote + failed), auto-collapsed Markdown
@@ -164,11 +164,13 @@ fn cards_entries() -> Vec<EntryData> {
                 },
             }),
         )),
-        run_end(
-            None,
-            None,
-            Some("Usage limit reached for this 5-hour window. Resets at 19:00 UTC."),
-        ),
+        EntryData::Run(viz_client::protocol::RunEnd {
+            stop_reason: Some(viz_client::protocol::StopReason::Error),
+            usage: None,
+            answer: None,
+            error: Some("Usage limit reached for this 5-hour window. Resets at 19:00 UTC.".into()),
+            error_kind: viz_client::protocol::RunErrorKind::UsageLimit,
+        }),
         EntryData::Resumed,
         timed_text(
             "resumed-text",

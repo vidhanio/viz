@@ -1,5 +1,5 @@
 //! Pure composer, inline pill, completion drawer, home picker, and
-//! command-palette state structs stored inside [`crate::model::Model`].
+//! command-palette state structs stored inside [`crate::state::Model`].
 
 use std::ops::Range;
 

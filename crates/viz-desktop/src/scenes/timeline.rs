@@ -17,7 +17,7 @@ use super::{
     },
     fixtures::seed_workspace,
 };
-use crate::{app::Desktop, model::Model};
+use crate::{app::Desktop, state::Model};
 
 /// Deterministic base Unix timestamp (ms) so clocks and durations stay stable.
 pub(super) const BASE_TS: i64 = 1_763_908_320_000;
@@ -68,12 +68,12 @@ pub(super) fn entry_output(s: &mut Desktop) {
             "Export item {i:05} preserved line endings and Markdown formatting."
         );
     }
-    s.model.timeline.file_preview = Some(crate::model::FilePreview {
-        request: crate::model::Ticket::default(),
+    s.model.timeline.file_preview = Some(crate::state::FilePreview {
+        request: crate::state::Ticket::default(),
         path: "Command output".into(),
         lines: None,
         source: None,
-        body: crate::model::FilePreviewBody::entry_text(output),
+        body: crate::state::FilePreviewBody::entry_text(output),
     });
     s.sync_widgets_from_model();
 }
@@ -95,19 +95,19 @@ pub fn build_prompt(prompt: &Prompt) -> Vec<ContentBlock> {
 }
 ";
     let window = sample.repeat(10);
-    s.model.timeline.file_preview = Some(crate::model::FilePreview {
-        request: crate::model::Ticket::default(),
+    s.model.timeline.file_preview = Some(crate::state::FilePreview {
+        request: crate::state::Ticket::default(),
         path: "/work/workbench/crates/viz-acp/src/prompt.rs".into(),
         lines: Some((6, 13)),
-        source: Some(crate::model::PreviewFile {
+        source: Some(crate::state::PreviewFile {
             root: Some(viz_client::protocol::FileRoot::Project {
                 project: "/work/workbench".into(),
             }),
             session: s.model.connection.live.id,
             local: false,
         }),
-        body: crate::model::FilePreviewBody::Text {
-            lines: crate::model::PreviewLines::new("prompt.rs", &window, 0, 120_000),
+        body: crate::state::FilePreviewBody::Text {
+            lines: crate::state::PreviewLines::new("prompt.rs", &window, 0, 120_000),
             size: (sample.len() * 6_000) as u64,
         },
     });
@@ -733,6 +733,7 @@ pub(super) fn run_end(
         usage,
         stop_reason,
         error: error.map(str::to_owned),
+        error_kind: viz_client::protocol::RunErrorKind::General,
         answer: None,
     })
 }

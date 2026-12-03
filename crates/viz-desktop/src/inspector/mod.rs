@@ -14,7 +14,7 @@ use viz_client::{
 
 use crate::{
     app::Desktop,
-    model::{TimelineItem, chord::Chord},
+    state::{TimelineItem, chord::Chord},
     theme::{
         HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_PILL, RADIUS_SM, S2, S4, S6, S8, S12, S24, Size,
         Theme,

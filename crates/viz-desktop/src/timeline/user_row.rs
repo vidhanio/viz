@@ -13,8 +13,8 @@ use viz_client::protocol::{PromptRef, ThreadId, VizUri};
 use super::{file_preview, markdown as timeline_md};
 use crate::{
     app::Desktop,
-    model::User,
     motion,
+    state::User,
     theme::{
         CARD_INSET, HAIRLINE, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, RADIUS_SURFACE, READING_WIDTH,
         S2, S4, S8, S12, Size, Theme,

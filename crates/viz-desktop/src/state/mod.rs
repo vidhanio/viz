@@ -21,9 +21,9 @@ pub mod picker;
 pub mod prefs;
 pub mod projects;
 pub mod requests;
+pub mod shell;
 pub mod sidebar;
 pub mod sidebar_outline;
-pub mod state;
 pub mod submission;
 pub use viz_client::core::{AsyncSlot, Ticket};
 pub mod subagents;
@@ -69,18 +69,18 @@ pub use self::{
         provider_name, sentence_label, thinking_ids, thinking_label, unseen_model_levels,
     },
     prefs::Prefs,
+    shell::{
+        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, INSPECTOR_DEFAULT_WIDTH,
+        INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, NewThread, PaneSwitch, PanelsState,
+        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState, SessionId,
+        SidebarEdit, SidebarState, Status, WINDOW_SIZE,
+    },
     sidebar::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED, UndoTriage,
     },
     sidebar_outline::{
         DraftPreview, ProjectFilterOption, SidebarOutline, nth_visible_thread,
         project_filter_options, sidebar_positions,
-    },
-    state::{
-        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, INSPECTOR_DEFAULT_WIDTH,
-        INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, NewThread, PaneSwitch, PanelsState,
-        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState, SessionId,
-        SidebarEdit, SidebarState, Status, WINDOW_SIZE,
     },
     subagents::{
         AgentStanding, SubagentCall, agent_standing, child_link, delegated_task, local_child,
@@ -383,10 +383,10 @@ impl Model {
     #[must_use]
     pub fn timeline_page_key(&self) -> String {
         match &self.selection.target {
-            state::ActiveTarget::Thread(id) if self.detached() => format!("history-{id}"),
-            state::ActiveTarget::Thread(id) => format!("page-{id}"),
-            state::ActiveTarget::Draft(draft) => format!("page-draft-{}", draft.id),
-            state::ActiveTarget::Home => "page-none".to_owned(),
+            shell::ActiveTarget::Thread(id) if self.detached() => format!("history-{id}"),
+            shell::ActiveTarget::Thread(id) => format!("page-{id}"),
+            shell::ActiveTarget::Draft(draft) => format!("page-draft-{}", draft.id),
+            shell::ActiveTarget::Home => "page-none".to_owned(),
         }
     }
 
@@ -451,13 +451,13 @@ impl Model {
     }
 
     /// Returns the editable launch draft, promoting connected
-    /// [`state::ActiveTarget::Home`] to a fresh [`NewThread`] draft on demand.
+    /// [`shell::ActiveTarget::Home`] to a fresh [`NewThread`] draft on demand.
     pub fn ensure_editable_launch(&mut self) -> Option<&mut NewThread> {
         if self.launch_sending() {
             return None;
         }
-        if self.connected() && matches!(self.selection.target, state::ActiveTarget::Home) {
-            self.selection.target = state::ActiveTarget::Draft(Box::new(NewThread::new(None)));
+        if self.connected() && matches!(self.selection.target, shell::ActiveTarget::Home) {
+            self.selection.target = shell::ActiveTarget::Draft(Box::new(NewThread::new(None)));
         }
         self.selection.new_thread_mut()
     }
@@ -488,7 +488,7 @@ impl Model {
     #[must_use]
     pub fn can_attach_here(&self) -> bool {
         self.can_attach()
-            || (self.connected() && matches!(self.selection.target, state::ActiveTarget::Home))
+            || (self.connected() && matches!(self.selection.target, shell::ActiveTarget::Home))
     }
 
     /// Whether the composer can submit the current draft.
@@ -531,7 +531,7 @@ impl Model {
             .and_then(|thread| thread.project.as_deref())
             .and_then(|path| self.cache().project(path))
             .and_then(|project| project.settings.default_harness.as_deref());
-        state::resolve_harness(chosen, project_default, self.harnesses())
+        shell::resolve_harness(chosen, project_default, self.harnesses())
     }
 
     /// Whether any non-archived thread in the active environment is unread.

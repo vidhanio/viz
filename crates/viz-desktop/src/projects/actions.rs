@@ -11,7 +11,7 @@ use viz_client::protocol::{
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         Model,
         projects::{
             Destination, Field, PagePhase, ProjectAction, ProjectPage, ProjectReply, ProjectView,
@@ -367,7 +367,7 @@ impl Desktop {
 
     fn on_project_reply(
         &mut self,
-        request: crate::model::Ticket,
+        request: crate::state::Ticket,
         result: Result<ProjectReply, String>,
         tx: &mut Tx,
     ) {

@@ -8,7 +8,7 @@ use viz_client::protocol::SearchMatch;
 use super::file_preview::line_range;
 use crate::{
     app::Desktop,
-    model::{ToolRow, plural, relative_path},
+    state::{ToolRow, plural, relative_path},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, RADIUS_SM, S2, S4, S6, S8, S10, Theme},
     ui::{self},
 };

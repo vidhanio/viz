@@ -32,6 +32,7 @@ use viz_protocol::ThreadId;
 use super::{Workspace, db::Database, worktree};
 use crate::error::Error;
 
+const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
 
 /// Deletes blob rows nothing references and no lease holds, then returns the
@@ -252,6 +253,17 @@ pub(super) async fn reconcile_startup(
 }
 
 impl Workspace {
+    /// Reconciles the workspace's files and checkouts until shutdown.
+    pub(super) async fn reconcile_forever(self: Arc<Self>) {
+        loop {
+            self.reconcile_periodic().await;
+            tokio::select! {
+                () = self.closing.cancelled() => return,
+                () = tokio::time::sleep(RECONCILE_EVERY) => {},
+            }
+        }
+    }
+
     /// Runs every periodic cleanup: released worktrees, unreferenced blobs, and
     /// orphaned attachment and scratch directories.
     pub(super) async fn reconcile_periodic(&self) {

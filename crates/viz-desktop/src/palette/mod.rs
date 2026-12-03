@@ -8,7 +8,7 @@ use rune_kit::TextInput;
 
 use crate::{
     app::Desktop,
-    model::{PaletteChoice, PaletteCommand, PaletteRow, PaletteSearch, palette_rows, thread_title},
+    state::{PaletteChoice, PaletteCommand, PaletteRow, PaletteSearch, palette_rows, thread_title},
     theme::{ICON, PALETTE_WIDTH, S8, S16, S32, Size, Theme},
     ui::{self, NavKey},
 };

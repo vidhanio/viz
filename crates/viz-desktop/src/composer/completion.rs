@@ -5,7 +5,7 @@ use rune::{Key, KeyEvent, Tx};
 
 use crate::{
     app::Desktop,
-    model::{CompletionKind, completion_count, completion_token_at, matching_models},
+    state::{CompletionKind, completion_count, completion_token_at, matching_models},
     ui::{self, NavKey},
 };
 

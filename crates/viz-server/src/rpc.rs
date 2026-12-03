@@ -8,7 +8,7 @@ use std::{future::Future, sync::Arc};
 
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
-use viz_protocol::{ClientInfo, Method, MethodScope};
+use viz_protocol::{Method, MethodScope};
 
 use crate::error::{Error, RequestError};
 
@@ -37,16 +37,14 @@ impl Principal {
 pub(crate) struct CallCtx {
     pub(crate) principal: Principal,
     pub(crate) scope: MethodScope,
-    pub(crate) client: Option<ClientInfo>,
 }
 
 impl CallCtx {
     /// Context for an authenticated WebSocket session after `hello`.
-    pub(crate) const fn websocket(principal: Principal, client: ClientInfo) -> Self {
+    pub(crate) const fn websocket(principal: Principal) -> Self {
         Self {
             principal,
             scope: MethodScope::OPERATOR,
-            client: Some(client),
         }
     }
 
@@ -56,7 +54,6 @@ impl CallCtx {
         Self {
             principal,
             scope: MethodScope::PEER,
-            client: None,
         }
     }
 
@@ -66,7 +63,6 @@ impl CallCtx {
         Self {
             principal: Principal::Local,
             scope: MethodScope::OPERATOR,
-            client: None,
         }
     }
 
@@ -75,7 +71,6 @@ impl CallCtx {
         Self {
             principal,
             scope: MethodScope::HANDSHAKE,
-            client: None,
         }
     }
 

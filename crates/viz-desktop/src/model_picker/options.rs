@@ -11,7 +11,7 @@ use rune::{Align, Color, El, Side, col, icon, row, text};
 use super::{FIELD, HEADER_HEIGHT};
 use crate::{
     app::Desktop,
-    model::{EffortColumn, EffortLevel, ExtraOption, PickerColumn, sentence_label},
+    state::{EffortColumn, EffortLevel, ExtraOption, PickerColumn, sentence_label},
     theme::{
         HAIRLINE, ICON_SMALL, MODEL_PICKER_OPTIONS_WIDTH, RADIUS_XS, S2, S4, S6, S8, S10, S12, S16,
         S32, S40, Theme,

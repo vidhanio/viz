@@ -10,7 +10,7 @@ use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle};
 use super::user_row::copy_morph_button;
 use crate::{
     app::Desktop,
-    model::{TurnView, format_clock_hm, format_cost, format_turn_duration},
+    state::{TurnView, format_clock_hm, format_cost, format_turn_duration},
     theme::{
         CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6,
         S12, Size, Theme,

@@ -7,16 +7,12 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use viz_client::{
-    Driver, Endpoint,
+    Driver, Endpoint, placement,
     protocol::{
-        ClientInfo, ClientKind, CreateProject, LaunchThread, ListProjects, ListThreads, Placement,
-        Prompt, ReadThreadState, RunId, RunState, SendInput, ThreadId, WaitThread,
+        CreateProject, LaunchThread, ListProjects, ListThreads, Placement, Prompt, ReadThreadState,
+        RunId, RunState, SendInput, ThreadId, WaitThread,
     },
 };
-use viz_tui::placement;
-
-/// The CLI's client name.
-const NAME: &str = "cli";
 
 pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Result<()> {
     let path = viz_config::config_path(explicit)?;
@@ -49,13 +45,13 @@ pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Res
 }
 
 pub async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
-    let driver = Driver::connect(endpoint, info(), None).await?;
+    let driver = Driver::connect(endpoint, None).await?;
     let hello = driver.hello();
     writeln!(
         io::stdout().lock(),
         "{endpoint}: viz {} (protocol {}), environment {}",
         hello.version,
-        hello.protocol.context("missing negotiated protocol")?,
+        hello.protocol,
         hello.environment
     )?;
     Ok(())
@@ -64,7 +60,7 @@ pub async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
 /// Sends `text` to a thread, launching one for this directory when none is
 /// given, and prints the answer.
 pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::Result<()> {
-    let client = Driver::connect(endpoint, info(), None).await?;
+    let client = Driver::connect(endpoint, None).await?;
     let same_host = client.same_host();
     let projects = client.request(&ListProjects {}).await?.projects;
     let (project, register) = placement::resolve(
@@ -132,7 +128,7 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::
 pub struct Target {
     pub thread: Option<ThreadId>,
     pub resume_latest: bool,
-    pub settings: viz_tui::Settings,
+    pub settings: viz_client::placement::LaunchSettings,
     pub cwd: std::path::PathBuf,
 }
 
@@ -168,12 +164,5 @@ async fn wait(client: &Driver, thread: ThreadId, run: RunId) -> anyhow::Result<(
             RunState::Cancelled => bail!("run was cancelled"),
             RunState::Queued | RunState::Running => bail!("wait returned before the run finished"),
         }
-    }
-}
-
-fn info() -> ClientInfo {
-    ClientInfo {
-        kind: ClientKind::Cli,
-        name: NAME.to_owned(),
     }
 }

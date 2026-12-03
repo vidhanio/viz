@@ -5,7 +5,7 @@ use rune_kit::Placement;
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         git::{BranchChoice, BranchChoiceAction, CARD_WIDTH, Popup},
         step_index,
     },

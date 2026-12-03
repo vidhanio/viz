@@ -107,6 +107,7 @@ impl Model {
     /// write or dirty edit, updates [`super::ComposerState::draft`] in place
     /// and returns `true` so the shell syncs the editor widget.
     pub fn upsert_draft(&mut self, draft: Draft, rev: u64) -> bool {
+        self.cache_mut().workspace.upsert_draft(draft.clone());
         if self.protects_draft(draft.id, rev) {
             return false;
         }
@@ -118,7 +119,7 @@ impl Model {
             let local = std::mem::take(&mut self.composer.draft);
             self.composer.draft = merged(Some(local), &draft.prompt);
             if let DraftTarget::Launch(launch) = draft.target {
-                self.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(
+                self.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(
                     new_thread_from(draft.id, *launch),
                 ));
             }
@@ -155,6 +156,7 @@ impl Model {
     /// write or dirty edit, clears the synced text/pills (keeping any local
     /// attachments) and returns `true` so the shell updates the editor widget.
     pub fn remove_draft(&mut self, id: DraftId, rev: u64) -> bool {
+        self.cache_mut().workspace.remove_draft(id);
         if self.protects_draft(id, rev) {
             return false;
         }
@@ -197,6 +199,7 @@ impl Model {
 
     /// Replaces waiting drafts underneath newer local writes.
     pub fn set_drafts(&mut self, drafts: Vec<Draft>, rev: u64) -> bool {
+        self.cache_mut().workspace.set_drafts(drafts.clone());
         let mut restored = false;
         let open = self.open_draft_target();
         let had_synced_open = self.composer.draft_target.is_some();
@@ -223,7 +226,7 @@ impl Model {
                     let local = std::mem::take(&mut self.composer.draft);
                     self.composer.draft = merged(Some(local), &draft.prompt);
                     if let DraftTarget::Launch(launch) = draft.target {
-                        self.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(
+                        self.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(
                             new_thread_from(draft.id, *launch),
                         ));
                     }
@@ -298,7 +301,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::model::{DraftAttachment, state::ActiveTarget};
+    use crate::state::{DraftAttachment, shell::ActiveTarget};
 
     fn thread_draft_msg(thread: ThreadId, text: &str) -> Draft {
         Draft {

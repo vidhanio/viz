@@ -10,9 +10,8 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    attachments as attachment_io,
-    model::{PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT},
-    motion,
+    attachments as attachment_io, motion,
+    state::{PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT},
     theme::{HAIRLINE, RADIUS_SURFACE, S4, S8, S14, S16, S40, S44, Theme},
 };
 
@@ -156,7 +155,7 @@ fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
 /// Reports a draft focus change immediately so completion opens or closes with
 /// focus without the frame poll comparing focus state.
 fn draft_focus_changed(s: &mut Desktop, focused: bool, tx: &mut Tx) {
-    let cursor = crate::model::DraftCursor {
+    let cursor = crate::state::DraftCursor {
         focused,
         ..s.draft_cursor()
     };

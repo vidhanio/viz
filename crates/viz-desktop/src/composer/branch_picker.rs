@@ -10,7 +10,7 @@ use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 use super::context_strip::{close_picker, strip_pill};
 use crate::{
     app::{DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, Desktop},
-    model::{NewThread, Picker, draft_branch_options, worktree_label},
+    state::{NewThread, Picker, draft_branch_options, worktree_label},
     theme::{S6, Theme},
     ui,
 };
@@ -149,11 +149,11 @@ fn popover(
             s.choose_draft_branch(name.clone(), upstream.as_deref(), tx);
         });
     let (empty_text, loading) = match s.model.cache().checkouts.get(&project.path) {
-        None | Some(crate::model::AsyncSlot::Idle | crate::model::AsyncSlot::Loading(_)) => {
+        None | Some(crate::state::AsyncSlot::Idle | crate::state::AsyncSlot::Loading(_)) => {
             ("Loading refs…", true)
         }
-        Some(crate::model::AsyncSlot::Error(error)) => (error.as_str(), false),
-        Some(crate::model::AsyncSlot::Ready(_)) => ("No matching refs", false),
+        Some(crate::state::AsyncSlot::Error(error)) => (error.as_str(), false),
+        Some(crate::state::AsyncSlot::Ready(_)) => ("No matching refs", false),
     };
     let mut shell = ui::combobox_shell(DRAFT_BRANCH_LIST)
         .width(BRANCH_POPOVER_WIDTH)

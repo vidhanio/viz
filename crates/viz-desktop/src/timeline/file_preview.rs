@@ -8,8 +8,8 @@ use rune_kit::{IconButtonVariant, ScrollBar, ScrollBarStyle};
 use crate::{
     app::Desktop,
     attachments::compact_bytes,
-    model::{FilePreview, FilePreviewBody, PreviewLines, relative_path, split_path},
     motion,
+    state::{FilePreview, FilePreviewBody, PreviewLines, relative_path, split_path},
     theme::{
         HAIRLINE, ICON, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S4, S6, S8, S12, S16,
         Size, Theme,
@@ -88,7 +88,7 @@ pub fn modal(s: &Desktop, window: [f32; 2], reduced: bool, t: &'static Theme, la
     layer.push(centered);
 }
 
-fn entry_body(request: crate::model::Ticket, count: usize, max_h: f32, t: &'static Theme) -> El {
+fn entry_body(request: crate::state::Ticket, count: usize, max_h: f32, t: &'static Theme) -> El {
     let body = motion::fold_container(col().key("entry-output-rows").w_full().padding(S12))
         .virtual_rows(
             count,
@@ -402,7 +402,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
 
 fn code_line(
     s: &Desktop,
-    request: crate::model::Ticket,
+    request: crate::state::Ticket,
     index: usize,
     range: Option<(usize, usize)>,
     gutter: f32,

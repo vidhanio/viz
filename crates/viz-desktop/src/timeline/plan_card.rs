@@ -7,8 +7,8 @@ use viz_client::protocol::{PlanContent, PlanEntry, PlanPriority, PlanStatus};
 
 use crate::{
     app::Desktop,
-    model::{PlanRow, TimelineItem, relative_path},
     motion,
+    state::{PlanRow, TimelineItem, relative_path},
     theme::{CARD_INSET, HAIRLINE, ICON_MD, RADIUS_CARD, S4, S6, S8, Size, Theme},
     ui,
 };

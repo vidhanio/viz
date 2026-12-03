@@ -9,8 +9,8 @@ use rune::{Color, El, Icon, col, el, icon, row};
 use super::FIELD;
 use crate::{
     app::Desktop,
-    model::{Catalog, PickerColumn, PickerList, RailTab, status_note, status_usable},
     motion,
+    state::{Catalog, PickerColumn, PickerList, RailTab, status_note, status_usable},
     theme::{HAIRLINE, MODEL_PICKER_RAIL_WIDTH, RADIUS_CONTROL, RADIUS_PILL, S2, S4, S20, Theme},
     ui,
 };

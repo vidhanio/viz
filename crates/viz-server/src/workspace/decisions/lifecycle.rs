@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use viz_protocol::{Attention, Lifecycle, RunStatus, Shelf, Standing, ThreadId, TriageAction};
+use viz_protocol::{Attention, Lifecycle, Shelf, Standing, ThreadId, TriageAction};
 
 /// What a thread is doing, as far as triage cares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,7 +89,7 @@ pub(crate) fn on_request(current: &Lifecycle, watched: bool) -> Lifecycle {
 
 /// A run ended.
 #[must_use]
-pub(crate) fn on_run_end(current: &Lifecycle, _status: RunStatus, watched: bool) -> Lifecycle {
+pub(crate) fn on_run_end(current: &Lifecycle, watched: bool) -> Lifecycle {
     let mut next = current.clone();
     next.unread |= !watched;
     next

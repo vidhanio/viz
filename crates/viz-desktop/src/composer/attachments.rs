@@ -8,8 +8,8 @@ use rune_kit::IconButtonVariant;
 use crate::{
     app::Desktop,
     attachments::compact_bytes,
-    model::DraftAttachment,
     motion,
+    state::DraftAttachment,
     theme::{
         HAIRLINE, ICON, ICON_MD, ICON_SMALL, RADIUS_CONTROL, RADIUS_PILL, RADIUS_SM, S4, S6, S8,
         S12, S16, S28, Size, Theme,

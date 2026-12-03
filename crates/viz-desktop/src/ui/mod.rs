@@ -49,7 +49,7 @@ pub use self::{
     },
 };
 use crate::{
-    model::chord::Chord,
+    state::chord::Chord,
     theme::{HAIRLINE, ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme},
 };
 

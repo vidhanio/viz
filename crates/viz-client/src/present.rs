@@ -539,6 +539,17 @@ pub fn task_preview(task: &viz_protocol::Task) -> Option<&str> {
         .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
 }
 
+/// Heading for an error recorded at the end of a run.
+#[must_use]
+pub const fn run_error_heading(kind: viz_protocol::RunErrorKind) -> &'static str {
+    use viz_protocol::RunErrorKind;
+    match kind {
+        RunErrorKind::UsageLimit => "Usage limit reached",
+        RunErrorKind::Auth => "Authentication required",
+        RunErrorKind::General => "Run failed",
+    }
+}
+
 /// How a task's status reads after its title: "Audit auth completed".
 #[must_use]
 pub const fn task_status(status: viz_protocol::TaskStatus) -> &'static str {

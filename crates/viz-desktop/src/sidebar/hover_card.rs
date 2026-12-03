@@ -8,7 +8,7 @@ use viz_client::protocol::{ThreadStatus, ThreadSummary};
 
 use crate::{
     app::Desktop,
-    model::thread_title,
+    state::thread_title,
     theme::{ICON_MD, S4, S6, S8, S12, Theme},
     ui,
 };
@@ -166,7 +166,7 @@ fn meta_row(glyph: &'static Icon, ink: rune::Color, label: &str, t: &Theme) -> E
 }
 
 fn model_summary(thread: &ThreadSummary) -> String {
-    let thinking = thread.thinking.as_deref().map(crate::model::thinking_label);
+    let thinking = thread.thinking.as_deref().map(crate::state::thinking_label);
     match (thread.model.as_deref(), thinking) {
         (Some(model), Some(thinking)) => format!("{model} · {thinking}"),
         (Some(model), None) => model.to_owned(),

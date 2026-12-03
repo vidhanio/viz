@@ -9,10 +9,10 @@ use viz_client::present::{ToolAction, describe_tool, format_thought_label};
 use super::{file_preview, inspector, lane, subagents};
 use crate::{
     app::Desktop,
-    model::{
+    motion,
+    state::{
         SubagentCall, TimelineItem, ToolBadge, ToolRow, WorkGroup, format_clock_hm, subagent_call,
     },
-    motion,
     theme::{self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S16, S24, S32, Theme},
     ui,
 };

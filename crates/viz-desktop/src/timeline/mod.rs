@@ -30,11 +30,11 @@ use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
 use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
     app::{Desktop, motion_switch},
-    model::{
+    motion,
+    state::{
         ProjectedTurn, TimelineItem, ToolBadge, TurnSegment, TurnView, item_by_index, item_row_key,
         turn_items, turn_specs_from,
     },
-    motion,
     theme::{
         EMPTY_TOP, HAIRLINE, ICON_SMALL, RADIUS_PILL, READING_INSET, READING_WIDTH, S4, S6, S8,
         S12, S16, S24, S32, Size, Theme,
@@ -421,7 +421,7 @@ impl RowIndex {
     }
 }
 
-fn push_bookends(m: &crate::model::Model, has_status: bool, rows: &mut Vec<RowSpec>) {
+fn push_bookends(m: &crate::state::Model, has_status: bool, rows: &mut Vec<RowSpec>) {
     let transcript = m.transcript();
     if transcript.items.is_empty() && transcript.acp_partial.is_empty() && m.busy() {
         rows.push(RowSpec {
@@ -439,7 +439,7 @@ fn push_bookends(m: &crate::model::Model, has_status: bool, rows: &mut Vec<RowSp
 
 fn push_turn_rows(
     s: &Desktop,
-    transcript: &crate::model::Transcript,
+    transcript: &crate::state::Transcript,
     projected: &ProjectedTurn,
     slot: TurnSlot,
     rows: &mut Vec<RowSpec>,
@@ -513,7 +513,7 @@ fn push_turn_rows(
 
 fn push_turn_segments(
     s: &Desktop,
-    transcript: &crate::model::Transcript,
+    transcript: &crate::state::Transcript,
     projected: &ProjectedTurn,
     slot: TurnSlot,
     turn_fold_open: bool,
@@ -629,7 +629,7 @@ fn push_work_entry(
     }
 }
 
-fn diff_signature(tool: &crate::model::ToolRow) -> ToolDiffKey {
+fn diff_signature(tool: &crate::state::ToolRow) -> ToolDiffKey {
     ToolDiffKey {
         status: tool.status,
         count: tool.record.diffs().count(),
@@ -644,7 +644,7 @@ fn diff_signature(tool: &crate::model::ToolRow) -> ToolDiffKey {
 }
 
 fn sync_tool_diffs_range(
-    transcript: &crate::model::Transcript,
+    transcript: &crate::state::Transcript,
     start_offset: usize,
     diffs: &mut HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
 ) {
@@ -666,7 +666,7 @@ fn sync_tool_diffs_range(
 }
 
 fn rebuild_tool_diffs_all(
-    transcript: &crate::model::Transcript,
+    transcript: &crate::state::Transcript,
     prev: &mut HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
 ) -> HashMap<String, (ToolDiffKey, Vec<FileDiff>)> {
     let mut next = HashMap::new();
@@ -937,7 +937,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
         && thread.before.is_none()
         && !m.busy()
         && !has_status
-        && crate::model::requests::pending(m).next().is_none();
+        && crate::state::requests::pending(m).next().is_none();
 
     let body = if m.is_loading() && m.connected() {
         ui::reading(empty::loading(t))

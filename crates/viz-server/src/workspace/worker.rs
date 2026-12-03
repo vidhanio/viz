@@ -17,7 +17,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{OptionValue, RunId, RunStatus, ThreadId};
+use viz_protocol::{OptionValue, RunId, ThreadId};
 
 use super::{
     Workspace, runs,
@@ -574,7 +574,7 @@ impl Workspace {
                 .write(move |tx| {
                     store::set_setup_failed(tx, thread, true)?;
                     let (current, _) = store::lifecycle(tx, thread)?;
-                    let next = on_run_end(&current, RunStatus::Failed, updates.is_watched(thread));
+                    let next = on_run_end(&current, updates.is_watched(thread));
                     store::save_lifecycle(tx, thread, &next)?;
                     tx.after(move || ws.relist(thread));
                     Ok(())

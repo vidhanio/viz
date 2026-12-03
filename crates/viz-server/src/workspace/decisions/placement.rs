@@ -122,19 +122,8 @@ pub(crate) fn child_worktree<'a>(
     Ok((project, source))
 }
 
-/// Whether viz may remove the worktree at `path`: it created it, and no other
-/// thread runs there.
-///
-/// # Errors
-/// Names the reason it may not.
-pub(crate) fn removable(
-    path: &str,
-    managed: bool,
-    user: Option<ThreadId>,
-) -> Result<(), Rejection> {
-    if !managed {
-        return Err(Rejection::Unmanaged(path.to_owned()));
-    }
+/// Rejects removal of a managed checkout while another thread uses it.
+pub(crate) fn removable(path: &str, user: Option<ThreadId>) -> Result<(), Rejection> {
     user.map_or(Ok(()), |user| {
         Err(Rejection::InUse {
             user,

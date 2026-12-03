@@ -30,8 +30,7 @@ use crate::{
     error::{Error, RequestError},
     rpc::{CallCtx, Principal, SessionHandler},
     wire::{
-        ClientKind, EntryId, Hello, HelloParams, Id, Notification, Response, ThreadId, ThreadState,
-        raw_params,
+        EntryId, Hello, HelloParams, Id, Notification, Response, ThreadId, ThreadState, raw_params,
     },
     workspace::{Change, EntityChange, LiveUpdate, WatchLease},
 };
@@ -91,7 +90,7 @@ pub(super) async fn connect(
         }
     };
     let hello = hello(&server, &handshake, params.clone()).await?;
-    if hello.protocol.is_none() {
+    if hello.protocol != params.protocol {
         session::send_hello(
             &mut socket,
             json_message(&Response::new(request.id, Ok(hello)))?,
@@ -130,7 +129,7 @@ pub(super) async fn connect(
     let ctx = if delegation {
         CallCtx::peer(principal)
     } else {
-        CallCtx::websocket(principal, params.client)
+        CallCtx::websocket(principal)
     };
     local_session(socket, server, ctx).await
 }
@@ -178,7 +177,7 @@ struct WatchCursor {
     last: Option<EntryId>,
     state: ThreadState,
     live_cursor: (u64, u64),
-    _lease: Option<WatchLease>,
+    _lease: WatchLease,
 }
 
 impl WatchCursor {
@@ -197,13 +196,8 @@ impl WatchCursor {
 async fn watch_thread(
     server: &Server,
     Watch { thread, stream }: Watch,
-    app: bool,
 ) -> Result<(WatchCursor, Snapshot<ThreadSnapshot>), Error> {
-    let lease = if app {
-        Some(server.workspace.open_watch(thread).await?)
-    } else {
-        None
-    };
+    let lease = server.workspace.open_watch(thread).await?;
     let (page, last, state, live_cursor) = server.workspace.watch_snapshot(thread, PAGE).await?;
     let seq = 0;
     let snapshot = Snapshot {
@@ -333,14 +327,10 @@ pub(super) struct Subscriptions {
 impl SessionHandler<Watch> for Subscriptions {
     async fn handle(
         &mut self,
-        ctx: &CallCtx,
+        _: &CallCtx,
         request: Watch,
     ) -> Result<Snapshot<ThreadSnapshot>, Error> {
-        let app = ctx
-            .client
-            .as_ref()
-            .is_some_and(|client| client.kind == ClientKind::App);
-        let (cursor, snapshot) = watch_thread(&self.server, request, app).await?;
+        let (cursor, snapshot) = watch_thread(&self.server, request).await?;
         self.watches.insert(request.thread, cursor);
         Ok(snapshot)
     }
@@ -912,11 +902,7 @@ async fn connect_peer(
         .payload
         .into_result()
         .map_err(|error| anyhow::anyhow!("peer rejected hello: {}", error.message))?;
-    ensure!(
-        reply.protocol == params.supported.negotiate(reply.supported)
-            && reply.environment == environment,
-        "peer identity or protocol changed"
-    );
+    ensure!(reply.environment == environment, "peer environment changed");
     Ok((link, reply))
 }
 
@@ -928,7 +914,7 @@ async fn proxy(
     params: HelloParams,
     principal: Principal,
 ) -> Result<()> {
-    let ctx = CallCtx::websocket(principal, params.client.clone());
+    let ctx = CallCtx::websocket(principal);
     let connected = tokio::select! {
         () = server.stop.cancelled() => return Ok(()),
         result = connect_peer(server, environment, &id, &params) => result,
@@ -954,7 +940,7 @@ async fn proxy(
             return Ok(());
         }
     };
-    let compatible = response.protocol.is_some();
+    let compatible = response.protocol == params.protocol;
     if compatible && !server.peers.reachable(environment) {
         server.peers.wake(environment);
     }

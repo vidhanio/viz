@@ -20,9 +20,8 @@ use viz_client::protocol::Project;
 
 use crate::{
     app::Desktop,
-    composer,
-    model::{Model, chord::Chord},
-    motion,
+    composer, motion,
+    state::{Model, chord::Chord},
     theme::{
         CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, HAIRLINE, ICON_MD, RADIUS_SM, S2, S4, S6, S8,
         S10, S16, S20, S24, Size, Theme,
@@ -344,7 +343,7 @@ fn zero_projects_hero(t: &Theme) -> El {
         .control_size(Size::Default.kit())
         .icon(&ui::PLUS)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.project_pick_folder(crate::model::projects::Destination::Add, tx);
+            s.project_pick_folder(crate::state::projects::Destination::Add, tx);
         })
         .build(&t.k)
         .key("hero-add-project");
@@ -407,5 +406,5 @@ fn hover_underline(always_visible: bool, open_color: Color, hover_color: Color) 
 
 fn is_project_picker_open(s: &Desktop) -> bool {
     let sending = s.model.launch_sending();
-    s.model.composer.open_picker == Some(crate::model::Picker::HomeProject) && !sending
+    s.model.composer.open_picker == Some(crate::state::Picker::HomeProject) && !sending
 }

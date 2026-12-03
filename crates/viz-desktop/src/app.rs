@@ -13,12 +13,12 @@ use viz_client::{LiveConnection, SessionHandle, protocol::ThreadId};
 
 use crate::{
     composer::markdown::DraftOutline,
-    model::{
+    motion::Switch,
+    prefs::PrefsSaver,
+    state::{
         DraftCursor, DraftPill, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH,
         Model, PaneSwitch, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
     },
-    motion::Switch,
-    prefs::PrefsSaver,
 };
 
 mod selection;
@@ -145,7 +145,7 @@ pub struct ShellWidgets {
     /// Derived index for the active timeline viewport.
     pub timeline_rows: crate::timeline::TimelineRows,
     /// Derived sidebar triage shelves synced on sidebar-affecting transitions.
-    pub sidebar_outline: crate::model::SidebarOutline,
+    pub sidebar_outline: crate::state::SidebarOutline,
     /// Last rendered theme polarity (`true` = dark), used to build composer
     /// decorations for the active theme only.
     pub last_dark: std::cell::Cell<bool>,
@@ -191,7 +191,7 @@ impl Default for ShellWidgets {
             open_thread_media: OpenThreadMedia::default(),
             attachment_images: crate::attachments::DraftImages::default(),
             timeline_rows: crate::timeline::TimelineRows::default(),
-            sidebar_outline: crate::model::SidebarOutline::default(),
+            sidebar_outline: crate::state::SidebarOutline::default(),
             last_dark: std::cell::Cell::new(false),
             draft_outline: DraftOutline::default(),
         }
@@ -226,7 +226,7 @@ impl Desktop {
         ui_slot: Arc<OnceLock<AppHandle<Self>>>,
     ) -> Self {
         Self {
-            model: Model::new(crate::model::time::now_ms()),
+            model: Model::new(crate::state::time::now_ms()),
             widgets: ShellWidgets::default(),
             session_slot,
             ui_slot,
@@ -550,10 +550,10 @@ impl Desktop {
 
         self.widgets.home_project_query = TextEdit::new(&self.model.composer.home_project.query);
         self.widgets.home_project_query.focused =
-            self.model.composer.open_picker == Some(crate::model::Picker::HomeProject);
+            self.model.composer.open_picker == Some(crate::state::Picker::HomeProject);
         self.widgets.draft_branch_query = TextEdit::new(&self.model.composer.draft_branch.query);
         self.widgets.draft_branch_query.focused =
-            self.model.composer.open_picker == Some(crate::model::Picker::DraftBranch);
+            self.model.composer.open_picker == Some(crate::state::Picker::DraftBranch);
         self.decode_draft_attachments();
 
         self.widgets.project_filter_query = TextEdit::new(&self.model.sidebar.filter_query);
@@ -580,7 +580,7 @@ impl Desktop {
 
         self.widgets.model_query = TextEdit::new(&self.model.composer.model_menu.query);
         self.widgets.model_query.focused =
-            self.model.composer.open_picker == Some(crate::model::Picker::Model);
+            self.model.composer.open_picker == Some(crate::state::Picker::Model);
 
         self.widgets
             .sidebar_pane
@@ -663,7 +663,7 @@ impl Desktop {
         self.widgets.open_thread_media.insert(id, image);
     }
 
-    pub(crate) fn save_prefs(&self, prefs: crate::model::Prefs) {
+    pub(crate) fn save_prefs(&self, prefs: crate::state::Prefs) {
         if let Some(saver) = &self.prefs_saver {
             saver.enqueue(prefs);
         }
@@ -732,13 +732,13 @@ impl Desktop {
             return;
         }
         self.model.composer.draft_dirty = false;
-        let snapshot = crate::model::DraftData {
+        let snapshot = crate::state::DraftData {
             text: self.widgets.draft.text.clone(),
             pills: self.widgets.draft_outline.pills.clone(),
-            ..crate::model::DraftData::default()
+            ..crate::state::DraftData::default()
         };
-        let prompt = crate::model::drafts::wire_prompt(&snapshot);
-        if crate::model::drafts::is_blank(&prompt) {
+        let prompt = crate::state::drafts::wire_prompt(&snapshot);
+        if crate::state::drafts::is_blank(&prompt) {
             if self.model.composer.draft_target.take().is_some() {
                 self.write_draft_with_delay(id, None, delay);
             }
@@ -750,7 +750,7 @@ impl Desktop {
                     id,
                     target,
                     prompt,
-                    updated_at: crate::model::time::now_ms(),
+                    updated_at: crate::state::time::now_ms(),
                 }),
                 delay,
             );
@@ -775,7 +775,7 @@ impl Desktop {
         let ticket = self.model.ticket();
         self.model.cache_mut().local.draft_writes.insert(
             id,
-            crate::model::drafts::DraftWrite::pending(ticket, draft.clone()),
+            crate::state::drafts::DraftWrite::pending(ticket, draft.clone()),
         );
         if self.model.connected() {
             self.spawn_write_draft(id, ticket, draft, delay);
@@ -791,7 +791,7 @@ impl Desktop {
     pub(crate) fn spawn_write_draft(
         &mut self,
         id: viz_client::protocol::DraftId,
-        ticket: crate::model::Ticket,
+        ticket: crate::state::Ticket,
         draft: Option<viz_client::protocol::Draft>,
         delay: std::time::Duration,
     ) {
@@ -859,7 +859,7 @@ impl Desktop {
     pub(crate) fn sync_sidebar_outline(&mut self) {
         let now = self.model.clock_ms();
         self.widgets.sidebar_outline =
-            crate::model::SidebarOutline::with_draft(&self.model, now, &self.widgets.draft.text);
+            crate::state::SidebarOutline::with_draft(&self.model, now, &self.widgets.draft.text);
     }
 
     /// Rune's input-change callback observes text. An undo can also change a

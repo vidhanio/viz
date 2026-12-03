@@ -1,5 +1,5 @@
 {
-  "protocol": 13,
+  "protocol": 14,
   "contentProtocol": 1,
   "methods": {
     "hello": {
@@ -12,13 +12,11 @@
         "description": "`hello` params: the first request on a connection.",
         "type": "object",
         "properties": {
-          "supported": {
-            "description": "Protocol versions supported by the client.",
-            "$ref": "#/$defs/ProtocolRange"
-          },
-          "client": {
-            "description": "Who is connecting.",
-            "$ref": "#/$defs/ClientInfo"
+          "protocol": {
+            "description": "Protocol version spoken by the client.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
           },
           "environment": {
             "type": [
@@ -28,64 +26,8 @@
           }
         },
         "required": [
-          "supported",
-          "client"
-        ],
-        "$defs": {
-          "ProtocolRange": {
-            "description": "Inclusive protocol versions supported by one side of the handshake.",
-            "type": "object",
-            "properties": {
-              "min": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              },
-              "max": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "min",
-              "max"
-            ]
-          },
-          "ClientInfo": {
-            "description": "Identifies a client in `hello`.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "description": "Client kind.",
-                "$ref": "#/$defs/ClientKind"
-              },
-              "name": {
-                "description": "Client name.",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "name"
-            ]
-          },
-          "ClientKind": {
-            "description": "What kind of client is connecting; decides which notifications it receives.",
-            "oneOf": [
-              {
-                "description": "Full UI (desktop, mobile): watches whole threads.",
-                "type": "string",
-                "const": "app"
-              },
-              {
-                "description": "One-off command-line client.",
-                "type": "string",
-                "const": "cli"
-              }
-            ]
-          }
-        }
+          "protocol"
+        ]
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -93,16 +35,9 @@
         "description": "`hello` result.",
         "type": "object",
         "properties": {
-          "supported": {
-            "description": "Protocol versions supported by the server.",
-            "$ref": "#/$defs/ProtocolRange"
-          },
           "protocol": {
-            "description": "Negotiated version, absent when the ranges do not overlap.",
-            "type": [
-              "integer",
-              "null"
-            ],
+            "description": "Protocol version spoken by the server.",
+            "type": "integer",
             "format": "uint32",
             "minimum": 0
           },
@@ -120,32 +55,12 @@
           }
         },
         "required": [
-          "supported",
+          "protocol",
           "version",
           "environment",
           "host"
         ],
         "$defs": {
-          "ProtocolRange": {
-            "description": "Inclusive protocol versions supported by one side of the handshake.",
-            "type": "object",
-            "properties": {
-              "min": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              },
-              "max": {
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "min",
-              "max"
-            ]
-          },
           "HostId": {
             "type": "string",
             "minLength": 1,
@@ -9346,6 +9261,10 @@
                   "null"
                 ]
               },
+              "errorKind": {
+                "$ref": "#/$defs/RunErrorKind",
+                "default": "general"
+              },
               "answer": {
                 "type": [
                   "string",
@@ -9367,6 +9286,15 @@
           "StopReason": {
             "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
             "type": "string"
+          },
+          "RunErrorKind": {
+            "description": "Where the harness reported a failure that can be acted on.",
+            "type": "string",
+            "enum": [
+              "general",
+              "usage_limit",
+              "auth"
+            ]
           },
           "TurnUsage": {
             "description": "The last usage update inside a turn and the tokens reported at its end.",
@@ -12991,6 +12919,10 @@
                   "null"
                 ]
               },
+              "errorKind": {
+                "$ref": "#/$defs/RunErrorKind",
+                "default": "general"
+              },
               "answer": {
                 "type": [
                   "string",
@@ -13012,6 +12944,15 @@
           "StopReason": {
             "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
             "type": "string"
+          },
+          "RunErrorKind": {
+            "description": "Where the harness reported a failure that can be acted on.",
+            "type": "string",
+            "enum": [
+              "general",
+              "usage_limit",
+              "auth"
+            ]
           },
           "TurnUsage": {
             "description": "The last usage update inside a turn and the tokens reported at its end.",
@@ -15583,6 +15524,10 @@
               "null"
             ]
           },
+          "errorKind": {
+            "$ref": "#/$defs/RunErrorKind",
+            "default": "general"
+          },
           "answer": {
             "type": [
               "string",
@@ -15604,6 +15549,15 @@
       "StopReason": {
         "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
         "type": "string"
+      },
+      "RunErrorKind": {
+        "description": "Where the harness reported a failure that can be acted on.",
+        "type": "string",
+        "enum": [
+          "general",
+          "usage_limit",
+          "auth"
+        ]
       },
       "TurnUsage": {
         "description": "The last usage update inside a turn and the tokens reported at its end.",

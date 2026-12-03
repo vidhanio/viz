@@ -12,10 +12,10 @@ use viz_client::{
 };
 
 use super::Desktop;
-use crate::model::{
+use crate::state::{
     Model, PaneSwitch, SessionId, Status, Ticket, Transcript,
     requests::pending_ids,
-    state::{ThreadWatch, WatchPhase},
+    shell::{ThreadWatch, WatchPhase},
     thread_title,
 };
 
@@ -257,7 +257,7 @@ impl Desktop {
             self.model.palette.invalidate();
             self.model.palette.pages.request = None;
             for page in &mut self.model.palette.pages.stack {
-                use crate::model::projects::PagePhase;
+                use crate::state::projects::PagePhase;
                 if !matches!(page.phase, PagePhase::Idle) {
                     page.phase = PagePhase::Idle;
                     page.error = Some("Server disconnected".into());
@@ -266,11 +266,11 @@ impl Desktop {
             if let Some(preview) = &mut self.model.timeline.file_preview
                 && matches!(
                     preview.body,
-                    crate::model::timeline::FilePreviewBody::Loading
+                    crate::state::timeline::FilePreviewBody::Loading
                 )
             {
                 preview.body =
-                    crate::model::timeline::FilePreviewBody::Error("Server disconnected".into());
+                    crate::state::timeline::FilePreviewBody::Error("Server disconnected".into());
             }
             self.model.cache_mut().workspace.edits.clear();
             self.model.composer.model_menu.loading_levels = None;
@@ -720,23 +720,22 @@ mod tests {
     use viz_client::{
         SessionEvent,
         protocol::{
-            AttachmentCapabilities, EntryPage, Hello, PROTOCOL_RANGE, Snapshot, StreamId, ThreadId,
-            ThreadSnapshot, ThreadState, ThreadStatus, WorkspaceSnapshot,
+            AttachmentCapabilities, EntryPage, Hello, PROTOCOL_VERSION, Snapshot, StreamId,
+            ThreadId, ThreadSnapshot, ThreadState, ThreadStatus, WorkspaceSnapshot,
         },
     };
 
     use crate::{
         app::Desktop,
-        model::SessionId,
         scenes::data::{THREAD, list},
+        state::SessionId,
     };
 
     fn connected(session: u64, watched: Option<ThreadId>) -> SessionEvent {
         SessionEvent::Connected {
             session: SessionId(session),
             hello: Hello {
-                supported: PROTOCOL_RANGE,
-                protocol: Some(PROTOCOL_RANGE.max),
+                protocol: PROTOCOL_VERSION,
                 version: "test".into(),
                 environment: "local".into(),
                 host: "test-host".parse().expect("valid host id"),

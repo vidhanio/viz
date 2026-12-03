@@ -5,7 +5,7 @@ use rune::{El, Tx, el, icon, row, text};
 use super::work_log;
 use crate::{
     app::Desktop,
-    model::{SubagentCall, ToolRow, delegated_task, local_child, subagent_title},
+    state::{SubagentCall, ToolRow, delegated_task, local_child, subagent_title},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S24, Theme},
     ui,
 };

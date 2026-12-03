@@ -236,35 +236,6 @@ impl ThreadMentionEntry {
     }
 }
 
-/// Source badge displayed on `$` skill rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkillOrigin {
-    /// Repository skill.
-    Repo,
-    /// Project skill.
-    Project,
-    /// Personal / user skill.
-    Personal,
-    /// System skill.
-    System,
-    /// ACP provider / harness skill.
-    Provider,
-}
-
-impl SkillOrigin {
-    /// Short badge text rendered on the trailing edge of a `$` skill row.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Repo => "Repo",
-            Self::Project => "Project",
-            Self::Personal => "Personal",
-            Self::System => "System",
-            Self::Provider => "Provider",
-        }
-    }
-}
-
 /// One selectable item in `$` skill completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillEntry {
@@ -272,8 +243,6 @@ pub struct SkillEntry {
     pub name: String,
     /// Single-line description.
     pub description: String,
-    /// Source badge label.
-    pub origin: SkillOrigin,
     /// Ranking score (higher is better).
     pub score: u32,
 }
@@ -308,24 +277,6 @@ pub fn score_named_item(ranker: &FuzzyRanker, name: &str, description: &str) -> 
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(s), None) | (None, Some(s)) => Some(s),
         (None, None) => None,
-    }
-}
-
-/// Infers a [`SkillOrigin`] badge from a skill's name and description.
-#[must_use]
-pub fn infer_skill_origin(name: &str, description: &str) -> SkillOrigin {
-    let lower_desc = description.to_ascii_lowercase();
-    let lower_name = name.to_ascii_lowercase();
-    if lower_desc.contains("repo") || lower_name.starts_with("repo:") {
-        SkillOrigin::Repo
-    } else if lower_desc.contains("project") || lower_name.starts_with("project:") {
-        SkillOrigin::Project
-    } else if lower_desc.contains("personal") || lower_desc.contains("user") {
-        SkillOrigin::Personal
-    } else if lower_desc.contains("system") {
-        SkillOrigin::System
-    } else {
-        SkillOrigin::Provider
     }
 }
 
@@ -379,7 +330,6 @@ pub fn rank_skills(commands: &[SlashCommand], query: &str) -> Vec<SkillEntry> {
             out.push(SkillEntry {
                 name: command.name.clone(),
                 description: command.description.clone(),
-                origin: infer_skill_origin(&command.name, &command.description),
                 score,
             });
         }

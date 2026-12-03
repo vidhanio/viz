@@ -8,8 +8,8 @@ use viz_client::protocol::Shelf;
 use super::{card, draft};
 use crate::{
     app::Desktop,
-    model::{SHELF_SETTLED, SidebarOutline},
     motion,
+    state::{SHELF_SETTLED, SidebarOutline},
     theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S10, S12, Theme},
     ui,
 };

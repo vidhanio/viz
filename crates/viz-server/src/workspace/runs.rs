@@ -460,7 +460,7 @@ pub(super) fn settle(
         crate::workspace::decisions::requests::on_settle(ended),
     )?;
     store::touch(db, thread, |current| {
-        lifecycle::on_run_end(current, ended, watched)
+        lifecycle::on_run_end(current, watched)
     })?;
     store::set_setup_failed(db, thread, false)
 }

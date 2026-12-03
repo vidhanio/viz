@@ -20,7 +20,7 @@ use rune_kit::{ButtonVariant, IconButtonVariant};
 
 use crate::{
     app::Desktop,
-    model::{ProjectFilter, chord::Chord},
+    state::{ProjectFilter, chord::Chord},
     theme::{
         HAIRLINE, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, Theme,
     },
@@ -68,7 +68,7 @@ pub fn sidebar(
 /// context menus independently of whether the sidebar is visible.
 pub fn overlays(s: &Desktop, window_width: f32, t: &Theme, layer: &mut Vec<El>) {
     if let Some(context) = &s.model.sidebar.menu
-        && let crate::model::ContextMenuTarget::HeaderThread(id) = context.target
+        && let crate::state::ContextMenuTarget::HeaderThread(id) = context.target
         && let Some(thread) = s.model.summary(id)
     {
         let now = s.model.clock_ms();
@@ -146,7 +146,7 @@ fn utility_bar(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) -> El {
         .control_size(Size::Compact.kit())
         .disabled(!m.connected())
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.project_pick_folder(crate::model::projects::Destination::Add, tx);
+            s.project_pick_folder(crate::state::projects::Destination::Add, tx);
         })
         .build(&t.k)
         .key("add-project");

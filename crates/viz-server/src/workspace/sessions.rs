@@ -314,19 +314,6 @@ pub(super) fn load_catalog(db: &Connection, name: &str) -> Result<Option<Catalog
         .and_then(|data| serde_json::from_str(&data).ok()))
 }
 
-pub(super) fn load_commands(
-    db: &Connection,
-    name: &str,
-) -> Result<Vec<viz_protocol::SlashCommand>, Error> {
-    Ok(db
-        .prepare_cached("SELECT commands FROM harness_catalogs WHERE name = ?1")?
-        .query_row([name], |row| row.get::<_, Option<String>>(0))
-        .optional()?
-        .flatten()
-        .and_then(|commands| serde_json::from_str(&commands).ok())
-        .unwrap_or_default())
-}
-
 pub(super) fn save_catalog(db: &Connection, name: &str, data: &Catalog) -> Result<(), Error> {
     db.execute(
         "INSERT INTO harness_catalogs (name, data) VALUES (?1, ?2)

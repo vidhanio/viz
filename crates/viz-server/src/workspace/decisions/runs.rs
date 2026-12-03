@@ -14,7 +14,7 @@
 //! an end entry. A run found running at startup was interrupted, and is never
 //! replayed.
 
-use viz_protocol::{RunEnd, RunId, RunStatus};
+use viz_protocol::{RunEnd, RunErrorKind, RunId, RunStatus};
 
 /// The dispatch information needed to accept a new input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,11 +146,16 @@ pub(crate) struct Signals {
     pub(crate) steered: bool,
 }
 
+pub(crate) struct RunFailure {
+    pub(crate) message: String,
+    pub(crate) kind: RunErrorKind,
+}
+
 /// Settle a run at the end of its turn. The shell's own reasons win over
 /// whatever the harness made of them, except that a turn which finished before
 /// steering reached it counts as finished.
 #[must_use]
-pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlement {
+pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunFailure>) -> Settlement {
     if signals.closing {
         return Settlement::interrupted();
     }
@@ -168,7 +173,7 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlem
         usage,
     } = match turn {
         Ok(end) => end,
-        Err(error) => return Settlement::failed(error),
+        Err(failure) => return Settlement::failed(failure.message, failure.kind),
     };
     let (status, error) = match stop {
         Stop::Cancelled if signals.steered => {
@@ -194,6 +199,7 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, String>) -> Settlem
             stop_reason: reason,
             answer: Some(answer),
             error,
+            error_kind: RunErrorKind::General,
             usage,
         },
     }
@@ -220,15 +226,19 @@ impl Settlement {
     /// End a run whose settlement could not be stored in time.
     #[must_use]
     pub(crate) fn orphaned() -> Self {
-        Self::failed("the run's outcome could not be stored".into())
+        Self::failed(
+            "the run's outcome could not be stored".into(),
+            RunErrorKind::General,
+        )
     }
 
-    const fn failed(error: String) -> Self {
+    const fn failed(error: String, error_kind: RunErrorKind) -> Self {
         Self {
             status: EndStatus::Failed,
             end: RunEnd {
                 stop_reason: Some(viz_protocol::StopReason::Error),
                 error: Some(error),
+                error_kind,
                 answer: None,
                 usage: None,
             },
@@ -241,6 +251,7 @@ impl Settlement {
             end: RunEnd {
                 stop_reason: Some(reason),
                 error: error.map(str::to_owned),
+                error_kind: RunErrorKind::General,
                 answer: None,
                 usage: None,
             },

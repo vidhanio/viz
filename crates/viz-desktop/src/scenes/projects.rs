@@ -6,7 +6,7 @@ use viz_client::protocol::{
 
 use crate::{
     app::Desktop,
-    model::projects::{Destination, ProjectPage, ProjectReply, ProjectView},
+    state::projects::{Destination, ProjectPage, ProjectReply, ProjectView},
 };
 
 const PROJECT: &str = "/work/workbench";

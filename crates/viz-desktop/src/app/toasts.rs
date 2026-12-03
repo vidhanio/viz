@@ -6,7 +6,7 @@ use rune::Tx;
 use rune_kit::{ToastEffect, ToastEvent, ToastPage};
 
 use super::Desktop;
-use crate::{model::UndoTriage, ui::Tone};
+use crate::{state::UndoTriage, ui::Tone};
 
 /// How long a toast stays up while unpaused.
 const TOAST_LIFE: Duration = Duration::from_secs(6);

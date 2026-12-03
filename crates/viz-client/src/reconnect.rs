@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until};
 
-use crate::{Driver, Endpoint, Error, Result, protocol::ClientInfo};
+use crate::{Driver, Endpoint, Error, Result};
 
 const INITIAL_DELAY: Duration = Duration::from_secs(3);
 const MAX_DELAY: Duration = Duration::from_secs(60);
@@ -18,7 +18,6 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 pub struct Reconnect {
     endpoint: Endpoint,
-    info: ClientInfo,
     environment: Option<String>,
     next_attempt: Option<Instant>,
     delay: Duration,
@@ -28,10 +27,9 @@ pub struct Reconnect {
 impl Reconnect {
     /// Starts with the default environment at this endpoint.
     #[must_use]
-    pub const fn new(endpoint: Endpoint, info: ClientInfo) -> Self {
+    pub const fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            info,
             environment: None,
             next_attempt: None,
             delay: INITIAL_DELAY,
@@ -98,8 +96,7 @@ impl Reconnect {
     ///
     /// Returns connection or handshake errors.
     pub async fn connect(&mut self) -> Result<Driver> {
-        let connection =
-            Driver::connect(&self.endpoint, self.info.clone(), self.environment.clone()).await?;
+        let connection = Driver::connect(&self.endpoint, self.environment.clone()).await?;
         self.environment = Some(connection.hello().environment.clone());
         self.connected_at = Some(Instant::now());
         Ok(connection)
@@ -109,18 +106,11 @@ impl Reconnect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ClientKind;
 
     fn reconnect() -> Reconnect {
-        Reconnect::new(
-            Endpoint::Unix {
-                path: "/nonexistent".into(),
-            },
-            ClientInfo {
-                kind: ClientKind::App,
-                name: "test".into(),
-            },
-        )
+        Reconnect::new(Endpoint::Unix {
+            path: "/nonexistent".into(),
+        })
     }
 
     fn scheduled(reconnect: &Reconnect) -> Option<Duration> {

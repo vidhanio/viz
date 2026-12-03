@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         ContextMenu, ContextMenuTarget, ContextSubmenu, DraftAttachment, NewThread, PaletteSearch,
         Picker, ProjectFilter, SidebarEdit, Status, Transcript,
     },
@@ -20,7 +20,7 @@ use crate::{
 pub(super) fn new_agent(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     let draft = NewThread::new(s.model.project());
-    s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
+    s.model.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(draft));
     s.model.cache_mut().harnesses = vec![
         Harness {
             icon: viz_client::protocol::HarnessIcon::Omp,
@@ -79,8 +79,8 @@ pub(super) fn context_menu_edge(s: &mut Desktop) {
     seed_workspace(&mut s.model);
     s.model.sidebar.menu = Some(ContextMenu::preview(
         ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
-        crate::model::WINDOW_SIZE.0 - 12.0,
-        crate::model::WINDOW_SIZE.1 - 12.0,
+        crate::state::WINDOW_SIZE.0 - 12.0,
+        crate::state::WINDOW_SIZE.1 - 12.0,
         Some(ContextSubmenu::Copy),
     ));
     s.sync_widgets_from_model();

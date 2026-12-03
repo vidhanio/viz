@@ -8,7 +8,7 @@ use rune::{Align, El, TextEdit, col, icon, row, text};
 use super::{FIELD, HEADER_HEIGHT, MODEL_LIST};
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         ListEmpty, ListItem, ModelRow, PickerColumn, PickerList, RailTab, status_note,
         status_usable,
     },
@@ -32,7 +32,7 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
             .width(None)
             .plain()
             .label("Search models")
-            .active_descendant(preview.as_ref().map(crate::model::ModelRef::row_key))
+            .active_descendant(preview.as_ref().map(crate::state::ModelRef::row_key))
             .on_edit(|s: &mut Desktop| &mut s.widgets.model_query)
             .on_change(|s: &mut Desktop, tx| {
                 let query = s.widgets.model_query.text.clone();

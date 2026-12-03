@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    model::{ModelMenuState, ModelRef, NewThread, Picker, PickerColumn, RailTab},
+    state::{ModelMenuState, ModelRef, NewThread, Picker, PickerColumn, RailTab},
 };
 
 fn levels(values: &[&str], default: &str) -> DependentOption {
@@ -249,7 +249,7 @@ fn on_draft(s: &mut Desktop, harness: &str) {
     s.model.cache_mut().harnesses = harnesses();
     let mut draft = NewThread::new(s.model.project());
     draft.harness = Some(harness.into());
-    s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
+    s.model.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(draft));
     open(s);
 }
 

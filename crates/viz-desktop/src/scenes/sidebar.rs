@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, Model, NewThread,
         ProjectFilter, SHELF_SETTLED, UndoTriage,
         time::{HOUR_MS, MINUTE_MS},
@@ -35,7 +35,7 @@ pub(super) fn triage(s: &mut Desktop) {
         base: Some("main".into()),
         branch: Some("viz/sidebar-polish".into()),
     });
-    s.model.selection.target = crate::model::state::ActiveTarget::Draft(Box::new(draft));
+    s.model.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(draft));
     s.model.composer.draft.text = "Polish sidebar triage hover transitions".into();
     s.model.sidebar.collapsed_shelves.remove(SHELF_SETTLED);
     s.model.sidebar.settled_limit = 2;

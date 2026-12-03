@@ -53,8 +53,9 @@ pub use git::{
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
-    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, RunEnd, SearchHit,
-    SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
+    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, RunEnd, RunErrorKind,
+    SearchHit, SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage,
+    UsageCost,
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
@@ -99,36 +100,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 13;
-
-/// The range implemented by this build.
-pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {
-    min: PROTOCOL_VERSION,
-    max: PROTOCOL_VERSION,
-};
-
-/// Inclusive protocol versions supported by one side of the handshake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProtocolRange {
-    pub min: u32,
-    pub max: u32,
-}
-
-impl ProtocolRange {
-    /// Selects the highest version in the intersection of the two ranges.
-    #[must_use]
-    pub fn negotiate(self, other: Self) -> Option<u32> {
-        let min = self.min.max(other.min);
-        let max = self.max.min(other.max);
-        (min <= max).then_some(max)
-    }
-}
-
-impl std::fmt::Display for ProtocolRange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}..={}", self.min, self.max)
-    }
-}
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -312,32 +284,11 @@ macro_rules! with_methods {
 
 with_methods!(methods);
 
-/// What kind of client is connecting; decides which notifications it receives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ClientKind {
-    /// Full UI (desktop, mobile): watches whole threads.
-    App,
-    /// One-off command-line client.
-    Cli,
-}
-
-/// Identifies a client in `hello`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ClientInfo {
-    /// Client kind.
-    pub kind: ClientKind,
-    /// Client name.
-    pub name: String,
-}
-
 /// `hello` params: the first request on a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloParams {
-    /// Protocol versions supported by the client.
-    pub supported: ProtocolRange,
-    /// Who is connecting.
-    pub client: ClientInfo,
+    /// Protocol version spoken by the client.
+    pub protocol: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
 }
@@ -345,10 +296,8 @@ pub struct HelloParams {
 /// `hello` result.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct Hello {
-    /// Protocol versions supported by the server.
-    pub supported: ProtocolRange,
-    /// Negotiated version, absent when the ranges do not overlap.
-    pub protocol: Option<u32>,
+    /// Protocol version spoken by the server.
+    pub protocol: u32,
     /// Server version.
     pub version: String,
     /// The selected environment.

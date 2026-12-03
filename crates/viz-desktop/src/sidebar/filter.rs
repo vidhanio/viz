@@ -12,7 +12,7 @@ use rune_kit::{Placement, PopupItem, PopupList};
 use super::{PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST};
 use crate::{
     app::Desktop,
-    model::{ProjectFilter, ProjectFilterOption, project_filter_options},
+    state::{ProjectFilter, ProjectFilterOption, project_filter_options},
     theme::{ICON_MD, S6, Theme},
     ui::{self, NavKey},
 };

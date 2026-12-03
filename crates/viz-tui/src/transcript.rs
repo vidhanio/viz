@@ -622,6 +622,7 @@ mod tests {
                 EntryData::Run(RunEnd {
                     stop_reason: None,
                     error: None,
+                    error_kind: viz_client::protocol::RunErrorKind::General,
                     answer: None,
                     usage: None,
                 }),

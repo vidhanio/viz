@@ -16,7 +16,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_client::{Client, Endpoint, PeerIdentity};
-use viz_protocol::{ClientInfo, ClientKind, Method};
+use viz_protocol::Method;
 
 use crate::{
     config::Config,
@@ -396,7 +396,7 @@ impl PeerLink {
             };
             let dial = timeout(
                 CONNECT_TIMEOUT,
-                Client::connect_peer(&self.endpoint, peer_info(), identity),
+                Client::connect_peer(&self.endpoint, identity),
             );
             let connected = tokio::select! {
                 biased;
@@ -530,11 +530,4 @@ fn backoff_delay(attempt: u32) -> Duration {
     let factor_milli = 800 + (u64::from(raw) * 400) / u64::from(u16::MAX);
     let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
     Duration::from_millis(((base_ms * factor_milli) / 1000).max(100))
-}
-
-fn peer_info() -> ClientInfo {
-    ClientInfo {
-        kind: ClientKind::Cli,
-        name: "viz-peer".into(),
-    }
 }

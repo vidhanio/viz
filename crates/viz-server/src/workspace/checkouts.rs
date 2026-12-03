@@ -160,7 +160,7 @@ impl Workspace {
                 row.get::<_, ThreadId>(0)
             })
             .optional()?;
-        Ok(placement::removable(path, true, user)?)
+        Ok(placement::removable(path, user)?)
     }
 
     pub(super) async fn remove_worktree(

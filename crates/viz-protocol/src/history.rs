@@ -284,9 +284,21 @@ impl JsonSchema for StopReason {
 pub struct RunEnd {
     pub stop_reason: Option<StopReason>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_kind: RunErrorKind,
     pub answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
+}
+
+/// Where the harness reported a failure that can be acted on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunErrorKind {
+    #[default]
+    General,
+    UsageLimit,
+    Auth,
 }
 
 /// The last usage update inside a turn and the tokens reported at its end.

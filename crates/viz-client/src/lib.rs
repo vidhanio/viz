@@ -17,6 +17,7 @@ pub mod git;
 pub mod links;
 pub mod markdown;
 pub mod options;
+pub mod placement;
 pub mod present;
 pub mod question;
 mod reconnect;

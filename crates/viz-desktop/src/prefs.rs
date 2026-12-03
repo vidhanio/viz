@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::model::Prefs;
+use crate::state::Prefs;
 
 /// Coalesces rapid preference updates before writing atomically off the UI
 /// thread.

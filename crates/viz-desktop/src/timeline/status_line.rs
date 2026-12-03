@@ -10,14 +10,14 @@ use viz_client::protocol::{
 
 use crate::{
     app::Desktop,
-    model::{Status, time},
+    state::{Status, time},
     theme::{ICON_MD, ICON_SMALL, S4, S6, S16, S20, Size, Theme},
     ui,
 };
 
 /// Fast pure check matching [`timeline_status`] without building any elements.
 #[must_use]
-pub fn has_timeline_status(m: &crate::model::Model) -> bool {
+pub fn has_timeline_status(m: &crate::state::Model) -> bool {
     let Some(selected) = m.selection.selected() else {
         return false;
     };
@@ -34,7 +34,7 @@ pub fn has_timeline_status(m: &crate::model::Model) -> bool {
     }) {
         return true;
     }
-    crate::model::requests::pending(m).next().is_none()
+    crate::state::requests::pending(m).next().is_none()
         && m.cache().threads().any(|thread| {
             thread.parent == Some(selected) && matches!(thread.attention, Some(Attention::Question))
         })
@@ -78,7 +78,7 @@ pub fn timeline_status(s: &Desktop, t: &Theme) -> Option<El> {
 
 fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     let m = &s.model;
-    if crate::model::requests::pending(m).next().is_some() {
+    if crate::state::requests::pending(m).next().is_some() {
         return None;
     }
     let waiting: Vec<&ThreadSummary> = m

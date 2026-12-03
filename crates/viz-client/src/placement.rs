@@ -1,8 +1,28 @@
 //! Where a new thread runs, from the directory viz was started in.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-use viz_client::protocol::{Project, ThreadId, ThreadSummary};
+use viz_protocol::{OptionValue, Project, ThreadId, ThreadSummary, WorktreeTarget};
+
+/// Choices for a thread that has not been launched yet.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchSettings {
+    /// The project directory new threads run in.
+    pub project: Option<String>,
+    /// Whether `project` must be registered before the first launch.
+    pub register: bool,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub title: Option<String>,
+    /// The checkout to run in; `None` uses the workspace default.
+    pub worktree: Option<WorktreeTarget>,
+    /// Other harness options by id.
+    pub options: BTreeMap<String, OptionValue>,
+}
 
 /// Chooses the project for new threads and whether it must be registered.
 ///

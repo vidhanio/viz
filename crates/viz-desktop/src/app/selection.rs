@@ -11,12 +11,12 @@ use viz_client::protocol::{
 
 use super::Desktop;
 use crate::{
-    model::{
+    state::{
         DraftData, LaunchDraft, NewThread, PaneSwitch, Picker, SessionId, Status,
         draft_branch_options,
         drafts::{is_blank, launch_of, thread_draft, wire_prompt},
         home_project_options,
-        state::{ActiveTarget, ThreadWatch, WatchPhase},
+        shell::{ActiveTarget, ThreadWatch, WatchPhase},
         step_index,
         submission::{PendingSubmission, SubmissionTarget},
         time::now_ms,
@@ -337,7 +337,7 @@ impl Desktop {
                         .connection
                         .live
                         .attachment_reads
-                        .contains(&crate::model::AttachmentTarget::Draft(thread.id)) =>
+                        .contains(&crate::state::AttachmentTarget::Draft(thread.id)) =>
             {
                 self.model
                     .cache_mut()
@@ -488,7 +488,7 @@ impl Desktop {
         self.model.selection.forward.clear();
         self.model.timeline.file_preview = None;
         self.model.sidebar.dismiss_overlays();
-        self.model.palette = crate::model::PaletteState::default();
+        self.model.palette = crate::state::PaletteState::default();
         reset_active_view(&mut self.model);
         self.widgets.preview_image = None;
         self.widgets.draft.clear();
@@ -555,7 +555,7 @@ impl Desktop {
         &mut self,
         thread: ThreadId,
         mutate: impl FnOnce(&mut viz_client::protocol::ThreadSummary),
-    ) -> Option<crate::model::Ticket> {
+    ) -> Option<crate::state::Ticket> {
         let mut summary = self.model.summary(thread).cloned()?;
         mutate(&mut summary);
         let ticket = self.model.ticket();
@@ -570,7 +570,7 @@ impl Desktop {
 
     fn spawn_thread_mutation(
         &mut self,
-        op_id: Option<crate::model::Ticket>,
+        op_id: Option<crate::state::Ticket>,
         params: UpdateThread,
         tx: &mut Tx,
     ) {
@@ -751,7 +751,7 @@ impl Desktop {
         {
             if want_remote {
                 let Some(remote) =
-                    crate::model::git::remote_branch_counterpart(&current, None, &branches)
+                    crate::state::git::remote_branch_counterpart(&current, None, &branches)
                 else {
                     draft.remote_base = false;
                     self.show_toast(
@@ -768,7 +768,7 @@ impl Desktop {
                 *base = Some(remote);
             } else {
                 draft.remote_base = false;
-                *base = Some(crate::model::git::local_branch_counterpart(
+                *base = Some(crate::state::git::local_branch_counterpart(
                     &current, &branches,
                 ));
             }
@@ -863,7 +863,7 @@ impl Desktop {
         if let Some(draft) = self.model.editable_launch() {
             let base = if draft.remote_base {
                 if let Some(remote) =
-                    crate::model::git::remote_branch_counterpart(&name, upstream, &branches)
+                    crate::state::git::remote_branch_counterpart(&name, upstream, &branches)
                 {
                     remote
                 } else {
@@ -893,7 +893,7 @@ impl Desktop {
     }
 }
 
-pub fn reset_active_view(model: &mut crate::model::Model) {
+pub fn reset_active_view(model: &mut crate::state::Model) {
     model.timeline.reset_viewport();
     model.composer.completion.reset();
     model.composer.open_picker = None;

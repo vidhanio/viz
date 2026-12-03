@@ -457,7 +457,7 @@ fn output(value: &impl Serialize, link: Option<(ThreadId, &str)>) -> Result<Tool
 
 #[derive(Deserialize, JsonSchema)]
 struct Target<T> {
-    /// Environment ID from `list_environments`. Omit for the environment
+    /// Environment ID from `environment_list`. Omit for the environment
     /// running this thread.
     environment: Option<String>,
     #[serde(flatten)]

@@ -1,6 +1,6 @@
 //! Errors talking to the server.
 
-use crate::protocol::{HelloParams, Method as _, PROTOCOL_RANGE, ProtocolRange, rpc::ErrorCode};
+use crate::protocol::{HelloParams, Method as _, PROTOCOL_VERSION, rpc::ErrorCode};
 
 /// Errors talking to the server.
 #[derive(Debug, thiserror::Error)]
@@ -68,10 +68,10 @@ pub enum Error {
         actual: String,
     },
     /// The server speaks another protocol version.
-    #[error("server supports protocol {server}, this client supports {PROTOCOL_RANGE}")]
+    #[error("server supports protocol {server}, this client supports {PROTOCOL_VERSION}")]
     Protocol {
-        /// The server's supported range.
-        server: ProtocolRange,
+        /// The server's protocol version.
+        server: u32,
     },
 }
 

@@ -7,8 +7,8 @@ use viz_client::present::format_worked_label;
 use super::lane;
 use crate::{
     app::Desktop,
-    model::{TimelineItem, ToolBadge, TurnView, format_clock_hm, format_turn_duration},
     motion,
+    state::{TimelineItem, ToolBadge, TurnView, format_clock_hm, format_turn_duration},
     theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S12, Theme},
     ui,
 };

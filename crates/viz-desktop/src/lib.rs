@@ -27,7 +27,6 @@ mod git;
 mod header;
 mod home;
 mod inspector;
-mod model;
 mod model_picker;
 mod motion;
 mod palette;
@@ -39,6 +38,7 @@ mod requests;
 mod scenes;
 mod shell;
 mod sidebar;
+mod state;
 mod theme;
 mod timeline;
 mod ui;
@@ -50,17 +50,14 @@ use std::{
 };
 
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
-use viz_client::{
-    Endpoint, SessionHandle,
-    protocol::{ClientInfo, ClientKind},
-};
+use viz_client::{Endpoint, SessionHandle};
 use viz_config::Component;
 
 use crate::{
     app::Desktop,
     config::DesktopConfig,
-    model::{PaletteSearch, WINDOW_SIZE},
     shell::ShellSlots,
+    state::{PaletteSearch, WINDOW_SIZE},
     theme::Theme,
 };
 
@@ -113,7 +110,7 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     shell::build(s, slots, cx.titlebar_inset(), reduced, t)
 }
 
-const fn has_blocking_overlay(model: &model::Model) -> bool {
+const fn has_blocking_overlay(model: &state::Model) -> bool {
     model.composer.open_picker.is_some()
         || model.composer.lightbox.is_some()
         || model.timeline.file_preview.is_some()
@@ -176,7 +173,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     for digit in 1_u8..=9 {
         let ch = char::from(b'0' + digit);
         if ev.is_command(ch) {
-            s.sidebar_jump_to_index(usize::from(digit - 1), crate::model::time::now_ms(), tx);
+            s.sidebar_jump_to_index(usize::from(digit - 1), crate::state::time::now_ms(), tx);
             return true;
         }
     }
@@ -223,7 +220,7 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     };
     let palette = poll_palette(s, clock, tx);
     let has_tool_timeout = s.model.transcript().acp_partial.iter().any(|item| {
-        matches!(item, model::TimelineItem::Tool(tool) if tool.status == model::ToolBadge::Running
+        matches!(item, state::TimelineItem::Tool(tool) if tool.status == state::ToolBadge::Running
             && tool.record.started_at.is_some() && tool.timeout_ms.is_some())
     });
     let tick_ms: Option<i64> = if has_tool_timeout {
@@ -236,7 +233,7 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         None
     };
     let tool_timer = if let Some(tick_ms) = tick_ms {
-        let now = crate::model::time::now_ms();
+        let now = crate::state::time::now_ms();
         tx.wake_after(Duration::from_millis(
             u64::try_from(tick_ms).unwrap_or(1_000),
         ));
@@ -295,7 +292,7 @@ fn poll_completion(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     let cursor = s.draft_cursor();
     let token = (s.model.connected() && s.model.composer.open_picker.is_none())
         .then(|| {
-            model::completion_token_at(
+            state::completion_token_at(
                 &s.widgets.draft.text,
                 &cursor,
                 &s.widgets.draft_outline.pills,
@@ -313,7 +310,7 @@ fn poll_completion(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
 fn poll_palette(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     if !s.model.palette.pages.stack.is_empty() {
         if s.model.palette.pages.stack.last().is_some_and(|page| {
-            use crate::model::projects::PagePhase;
+            use crate::state::projects::PagePhase;
             matches!(page.phase, PagePhase::Debouncing(due) if clock >= due)
         }) {
             s.palette_poll(clock, tx);
@@ -423,17 +420,9 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
     }
     if !preview {
         platform::install_notifications(ui.clone());
-        let (session, connected) = SessionHandle::spawn(
-            endpoint,
-            ClientInfo {
-                kind: ClientKind::App,
-                name: "desktop".into(),
-            },
-            None,
-            move |event| {
-                ui.update(move |s, tx| s.on_session_event(event, tx));
-            },
-        );
+        let (session, connected) = SessionHandle::spawn(endpoint, None, move |event| {
+            ui.update(move |s, tx| s.on_session_event(event, tx));
+        });
         let _ = session_slot.set(session);
         if headless {
             _ = connected.recv_timeout(HEADLESS_CONNECT_WAIT);

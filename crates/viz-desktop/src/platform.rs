@@ -10,7 +10,7 @@ use std::{
 use rune::AppHandle;
 use viz_client::protocol::{ThreadId, limits};
 
-use crate::{app::Desktop, model::DraftAttachment};
+use crate::{app::Desktop, state::DraftAttachment};
 
 /// Source for loading attachments asynchronously.
 #[derive(Debug, Clone)]

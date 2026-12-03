@@ -15,9 +15,9 @@ use viz_client::{
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         AsyncSlot, EntryAction, FilePreview, FilePreviewBody, HistoryWindow, MessageTarget, Model,
-        PreviewFile, PreviewLines, Ticket, TimelineItem, Transcript, state::ThreadWatch,
+        PreviewFile, PreviewLines, Ticket, TimelineItem, Transcript, shell::ThreadWatch,
         timeline::AttachmentRead,
     },
 };
@@ -186,7 +186,7 @@ impl Desktop {
             return;
         }
         self.model.palette.message_jump = None;
-        if let Some(target) = crate::model::message_row(self.model.transcript(), entry) {
+        if let Some(target) = crate::state::message_row(self.model.transcript(), entry) {
             if matches!(
                 self.model.history_request(),
                 Some(EntryAnchor::Around { .. })
@@ -301,7 +301,7 @@ impl Desktop {
             }
             EntryAnchor::Around { entry } => {
                 let transcript = Transcript::from_entries(&page.entries, page.before);
-                if let Some(target) = crate::model::message_row(&transcript, entry) {
+                if let Some(target) = crate::state::message_row(&transcript, entry) {
                     self.model.cache_mut().open_thread_mut(thread).history = Some(HistoryWindow {
                         transcript,
                         after: page.after,
@@ -816,7 +816,7 @@ impl Desktop {
             .find(|item| item.id == project)
             .map(|item| item.path.clone());
         if let Some(path) = found {
-            self.model.sidebar.project_filter = crate::model::ProjectFilter::Project(path);
+            self.model.sidebar.project_filter = crate::state::ProjectFilter::Project(path);
             if !self.model.panels.sidebar.open {
                 self.model.panels.sidebar.open = true;
                 self.widgets.sidebar_pane.set_open(true);

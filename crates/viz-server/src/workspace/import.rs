@@ -189,6 +189,7 @@ async fn prepare_turns(
         let end = NewEntry::Run(RunEnd {
             stop_reason: Some(viz_protocol::StopReason::EndTurn),
             error: None,
+            error_kind: viz_protocol::RunErrorKind::General,
             answer: Some(turn.answer.clone()),
             usage: None,
         });

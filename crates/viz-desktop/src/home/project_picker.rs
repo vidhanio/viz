@@ -10,7 +10,7 @@ use rune_kit::{Placement, PopupItem, PopupList};
 use super::PROJECT_TRIGGER_KEY;
 use crate::{
     app::{Desktop, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH},
-    model::{HomeProjectOption, home_project_options},
+    state::{HomeProjectOption, home_project_options},
     theme::{ICON_MD, S4, S6, Theme},
     ui,
 };
@@ -110,7 +110,7 @@ fn add_project_row(t: &Theme) -> El {
         .leading_icon(&ui::FOLDER_PLUS)
         .on_press_tx(|s: &mut Desktop, tx| {
             s.close_home_project_picker(Some(tx));
-            s.project_pick_folder(crate::model::projects::Destination::Add, tx);
+            s.project_pick_folder(crate::state::projects::Destination::Add, tx);
         })
         .build(t)
 }

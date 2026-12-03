@@ -6,7 +6,7 @@ use viz_client::protocol::{ConfigureThread, Harness, HarnessOptions, ListHarness
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         ExtraNav, Model, ModelMenuState, ModelPicker, ModelRef, OptionRole, OptionTarget, Picker,
         PickerColumn, PickerNav, RailTab, picker_nav, picker_scope, speed, thinking_ids,
         unseen_model_levels,
@@ -407,7 +407,7 @@ impl Desktop {
         let Some(draft) = self.model.ensure_editable_launch() else {
             return false;
         };
-        if crate::model::state::resolve_harness(
+        if crate::state::shell::resolve_harness(
             draft.harness.as_deref(),
             project_default.as_deref(),
             &harnesses,
@@ -418,7 +418,7 @@ impl Desktop {
             draft.options.clear();
         }
         draft.options.insert(id.clone(), chosen);
-        let Some(harness) = crate::model::state::resolve_harness(
+        let Some(harness) = crate::state::shell::resolve_harness(
             draft.harness.as_deref(),
             project_default.as_deref(),
             &harnesses,
@@ -474,7 +474,7 @@ impl Desktop {
 
     fn spawn_configure_thread(
         &mut self,
-        ticket: crate::model::Ticket,
+        ticket: crate::state::Ticket,
         thread: viz_client::protocol::ThreadId,
         option: String,
         value: OptionValue,
@@ -528,7 +528,7 @@ impl Desktop {
 
     fn spawn_harness_options(
         &mut self,
-        ticket: crate::model::Ticket,
+        ticket: crate::state::Ticket,
         harness: String,
         requested_model: String,
     ) {

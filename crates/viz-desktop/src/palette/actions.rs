@@ -7,12 +7,12 @@ use viz_client::protocol::{SearchThreads, Shelf, StopThread, TriageAction};
 
 use crate::{
     app::Desktop,
-    model::{
+    projects,
+    state::{
         Model, ModelMenuState, PaletteChoice, PaletteCommand, PaletteSearch,
         projects::{Destination, ProjectView},
         step_index,
     },
-    projects,
     ui::NavKey,
 };
 

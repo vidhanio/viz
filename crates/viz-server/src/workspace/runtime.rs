@@ -22,7 +22,7 @@ use crate::{
     wire::{NewEntry, RunId, RunStatus, ToolCallStatus},
     workspace::decisions::{
         handoff::{self, Reason},
-        runs::{self as decisions, Settlement, Signals, Stop, TurnEnd},
+        runs::{self as decisions, RunFailure, Settlement, Signals, Stop, TurnEnd},
     },
 };
 
@@ -223,7 +223,21 @@ impl Workspace {
         };
         let settlement = decisions::settle(
             signals,
-            end.map_err(|error| format!("{:#}", anyhow::Error::new(error))),
+            end.map_err(|error| {
+                use viz_protocol::{HarnessStatus, RunErrorKind};
+                let kind = match &error {
+                    Error::Harness(error) => match viz_acp::availability(error) {
+                        Some(HarnessStatus::LimitReached { .. }) => RunErrorKind::UsageLimit,
+                        Some(HarnessStatus::SignedOut { .. }) => RunErrorKind::Auth,
+                        _ => RunErrorKind::General,
+                    },
+                    _ => RunErrorKind::General,
+                };
+                RunFailure {
+                    message: format!("{:#}", anyhow::Error::new(error)),
+                    kind,
+                }
+            }),
         );
         let prepared =
             PreparedEntry::stage(&self.blobs, &NewEntry::Run(settlement.end.clone())).await?;

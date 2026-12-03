@@ -1,15 +1,11 @@
-//! Triage decisions, and the periodic reconciliation pass.
+//! Thread triage decisions.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use tokio::time;
 use viz_protocol::{TriageThread, Triaged};
 
 use super::{Workspace, store};
 use crate::{acp::Housekeeping, error::Error, workspace::decisions::lifecycle};
-
-/// How often reconciliation runs.
-const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 
 impl Workspace {
     pub(super) async fn triage(self: &Arc<Self>, request: TriageThread) -> Result<Triaged, Error> {
@@ -35,16 +31,5 @@ impl Workspace {
             self.housekeep(&binding, command);
         }
         Ok(Triaged { prior, lifecycle })
-    }
-
-    /// Reconciles the workspace's files and checkouts until shutdown.
-    pub(super) async fn reconcile_forever(self: Arc<Self>) {
-        loop {
-            self.reconcile_periodic().await;
-            tokio::select! {
-                () = self.closing.cancelled() => return,
-                () = time::sleep(RECONCILE_EVERY) => {},
-            }
-        }
     }
 }

@@ -9,7 +9,7 @@ use viz_client::protocol::{EnvironmentStatus, FolderIssue, ImportSession};
 
 use crate::{
     app::Desktop,
-    model::{
+    state::{
         Model,
         filter::FuzzyRanker,
         projects::{
@@ -365,7 +365,7 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
         }
         (
             View::Edit {
-                field: crate::model::projects::Field::Options,
+                field: crate::state::projects::Field::Options,
                 ..
             },
             _,

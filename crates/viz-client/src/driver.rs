@@ -4,8 +4,8 @@ use crate::{
     Client, Connection, Endpoint, Result,
     core::{Change, Command, Core, Event},
     protocol::{
-        ClientInfo, Hello, Method, Notification, Snapshot, ThreadId, ThreadSnapshot,
-        WorkspaceSnapshot, rpc::ErrorCode,
+        Hello, Method, Notification, Snapshot, ThreadId, ThreadSnapshot, WorkspaceSnapshot,
+        rpc::ErrorCode,
     },
 };
 
@@ -50,24 +50,21 @@ pub struct RestoredWatches {
 }
 
 impl Driver {
-    /// Connects, negotiates a protocol, and installs the session's identity.
+    /// Connects, checks the protocol version, and installs the session's
+    /// identity.
     ///
     /// # Errors
     ///
     /// See [`Client::connect`].
-    pub async fn connect(
-        endpoint: &Endpoint,
-        info: ClientInfo,
-        environment: Option<String>,
-    ) -> Result<Self> {
-        let connection = Client::connect(endpoint, info, environment).await?;
+    pub async fn connect(endpoint: &Endpoint, environment: Option<String>) -> Result<Self> {
+        let connection = Client::connect(endpoint, environment).await?;
         Ok(Self {
             connection,
             core: Core::default(),
         })
     }
 
-    /// Server identity and negotiated protocol for this connection.
+    /// Server identity and protocol version for this connection.
     #[must_use]
     pub const fn hello(&self) -> &Hello {
         &self.connection.hello

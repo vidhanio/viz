@@ -8,8 +8,8 @@ use viz_client::protocol::{EnvironmentStatus, Project, WorktreeTarget};
 use super::branch_picker;
 use crate::{
     app::Desktop,
-    model::{Checkouts, NewThread, Picker, worktree_label},
     motion,
+    state::{Checkouts, NewThread, Picker, worktree_label},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SM, S4, S6, S8, S24, S28, Theme},
     ui,
 };

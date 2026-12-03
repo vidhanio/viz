@@ -5,7 +5,7 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
-    model::{DraftPreview, ProjectFilter, Status},
+    state::{DraftPreview, ProjectFilter, Status},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, S4, S6, S8, S10, S16, Size, Theme},
     ui,
 };

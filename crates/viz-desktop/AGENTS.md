@@ -2,7 +2,7 @@
 
 Follow the root `AGENTS.md` first.
 
-- **Architecture.** `Desktop` owns the client replica (`model`), Rune widget controllers (`widgets`), and direct action methods calling `viz_client::SessionHandle`, `Desktop::spawn_rpc`, `Desktop::spawn_rpc_toast`, and `Desktop::spawn_blocking`, followed by `Desktop::finish_mutation`.
+- **Architecture.** `Desktop` owns the client replica (`state`), Rune widget controllers (`widgets`), and direct action methods calling `viz_client::SessionHandle`, `Desktop::spawn_rpc`, `Desktop::spawn_rpc_toast`, and `Desktop::spawn_blocking`, followed by `Desktop::finish_mutation`.
 - **UI conventions** cover layout, flat surfaces, tokens, and motion. They live in the `//!` docs of `src/lib.rs`, `theme`, `motion`, and `ui`.
 - **Rune and `rune-kit` components.** Build UI from `rune_kit` primitives (`Button`, `IconButton`, `TextInput`, `Switch`, `Popover`, `Dialog`, `Menu`, `HoverCard`, `ProgressCircle`, `Toast`, `scrim`/`scrim_tx`) and shared `src/ui/` helpers (`ui::list_row`, `ui::combobox_shell`, `ui::disclosure`, `ui::file_icon`, `ui::language_icon`). Pass `&'static Theme` down from `view`.
 - **Filetype icons.** Render file and language badges through `ui::file_icon` and `ui::language_icon`, backed by vendored full-color SVGs from `material-extensions/vscode-material-icon-theme` (MIT, `icons/files/LICENSE`) via `rune::Icon::svg`.

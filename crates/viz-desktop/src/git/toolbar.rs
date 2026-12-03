@@ -7,7 +7,7 @@ use viz_client::protocol::{Project, ThreadId, WorktreeTarget};
 
 use crate::{
     app::Desktop,
-    model::{Picker, worktree_label},
+    state::{Picker, worktree_label},
     theme::{ICON_SMALL, Size, Theme},
     ui,
 };

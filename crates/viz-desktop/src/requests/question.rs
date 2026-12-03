@@ -10,7 +10,7 @@ use viz_client::protocol::{
 use super::{Digits, choice_button, on_digit};
 use crate::{
     app::Desktop,
-    model::requests::question,
+    state::requests::question,
     theme::{ICON_SMALL, S4, S8, S12, Size, Theme},
     ui,
 };

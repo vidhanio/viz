@@ -8,7 +8,7 @@ use viz_client::protocol::{
     ThreadWorktree, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry,
 };
 
-use crate::model::Transcript;
+use crate::state::Transcript;
 
 pub const THREAD: ThreadId = ThreadId::from_u128(11);
 pub(super) const WORKTREE: &str = "/state/worktrees/workbench/viz-trim-export-whitespace";
@@ -172,6 +172,7 @@ pub(super) fn transcript(attachments: &[&str]) -> Transcript {
                 usage: None,
                 stop_reason: Some(viz_client::protocol::StopReason::EndTurn),
                 error: None,
+                error_kind: viz_client::protocol::RunErrorKind::General,
                 answer: Some(
                     "The export drops the final newline when it joins blocks. I’ll fix that at the boundary."
                         .into(),

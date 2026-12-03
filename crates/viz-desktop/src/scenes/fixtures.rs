@@ -13,7 +13,7 @@ use super::data::{
     preview_read, preview_text, preview_thread, preview_tool, preview_tool_entry, prompt, response,
     thread_state, transcript,
 };
-use crate::model::{AsyncSlot, Checkouts, Model, PaneSwitch, Status, Transcript};
+use crate::state::{AsyncSlot, Checkouts, Model, PaneSwitch, Status, Transcript};
 
 /// Populates the baseline connected workspace model.
 pub(super) fn seed_workspace(m: &mut Model) {
@@ -69,8 +69,8 @@ pub(super) fn select_preview(m: &mut Model, thread: ThreadId) {
                 .selected()
                 .map_or(PaneSwitch::Cut, |from| m.switch_direction(from, thread))
         };
-        m.selection.target = crate::model::state::ActiveTarget::Home;
-        m.selection.target = crate::model::state::ActiveTarget::Thread(thread);
+        m.selection.target = crate::state::shell::ActiveTarget::Home;
+        m.selection.target = crate::state::shell::ActiveTarget::Thread(thread);
         m.composer.draft_focused = false;
         m.clear_folds(Some(thread));
         m.composer.completion.reset();
@@ -203,6 +203,7 @@ pub(super) fn seed_worklog(m: &mut Model) {
                 usage: None,
                 stop_reason: Some(viz_client::protocol::StopReason::Cancelled),
                 error: None,
+                error_kind: viz_client::protocol::RunErrorKind::General,
                 answer: None,
             }),
         ],

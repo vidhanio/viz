@@ -7,8 +7,8 @@ use viz_client::protocol::{QueuedInput, RemoveQueuedInput, RunId};
 
 use crate::{
     app::Desktop,
-    model::submission::{PendingSubmission, SubmissionTarget},
     motion,
+    state::submission::{PendingSubmission, SubmissionTarget},
     theme::{HAIRLINE, RADIUS_SURFACE, S2, S4, S8, S12, Size, Theme},
     ui,
 };

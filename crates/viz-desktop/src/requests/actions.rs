@@ -8,7 +8,7 @@ use viz_client::{
     question::{parse_field_text, validate_answer},
 };
 
-use crate::{app::Desktop, model::requests::pending};
+use crate::{app::Desktop, state::requests::pending};
 
 impl Desktop {
     /// Submits an answer to a pending harness request directly over
@@ -196,7 +196,7 @@ impl Desktop {
     pub(crate) fn reconcile_requests(&mut self) {
         let environment = self.model.active_env_key();
         if self.model.requests.environment != environment {
-            self.model.requests = crate::model::requests::Requests {
+            self.model.requests = crate::state::requests::Requests {
                 environment: environment.to_owned(),
                 ..Default::default()
             };
@@ -207,7 +207,7 @@ impl Desktop {
     }
 }
 
-fn question_schema(model: &crate::model::Model, id: HarnessRequestId) -> Option<serde_json::Value> {
+fn question_schema(model: &crate::state::Model, id: HarnessRequestId) -> Option<serde_json::Value> {
     pending(model)
         .find(|request| request.id == id)
         .map(|request| {

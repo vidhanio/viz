@@ -3,7 +3,7 @@
 use rune::El;
 use rune_kit::ButtonVariant;
 
-use crate::{app::Desktop, model::SidebarEdit, theme::Theme, ui::DialogForm};
+use crate::{app::Desktop, state::SidebarEdit, theme::Theme, ui::DialogForm};
 
 /// Mounts the active delete confirmation dialog independently of
 /// whether the sidebar is open.
