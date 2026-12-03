@@ -424,6 +424,7 @@ pub(in crate::workspace) fn state_row(
     let status = super::super::runs::read_status(db, thread, record.setup_failed)?;
     let requests = super::requests::pending_requests(db, thread)?;
     let queue = super::super::runs::read_queue(db, thread)?;
+    let held = !queue.is_empty() && super::super::runs::is_held(db, thread)?;
     Ok((
         ThreadState {
             harness: record.harness,
@@ -440,6 +441,7 @@ pub(in crate::workspace) fn state_row(
             live: None,
             requests,
             queue,
+            held,
         },
         record.worktree,
     ))

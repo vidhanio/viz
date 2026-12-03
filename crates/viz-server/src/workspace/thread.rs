@@ -1,12 +1,12 @@
 //! Thread lifetime and thread-scoped transactions. Harness and Git effects
 //! run on either side of the commit as required by their ownership.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use viz_protocol::{
-    LaunchThread, Launched, Patch, RunId, SendInput, Sent, ThreadId, ThreadUpdated, UpdateThread,
-    Withdrawal,
+    LaunchThread, Launched, Patch, Prompt, RunId, SendInput, Sent, StopScope, ThreadId,
+    ThreadUpdated, UpdateThread, Withdrawal,
 };
 
 use super::{
@@ -305,20 +305,11 @@ impl Workspace {
                     decisions::Submission::Replay(run) => return Ok(Sent { run }),
                     decisions::Submission::Enqueue { steer } => steer,
                 };
-                let resume = viz_protocol::Prompt::new(RESUME_PROMPT);
-                let (prompt, origin) = match &args.prompt {
-                    Some(prompt) => {
-                        attachments::claim_prompt(
-                            tx,
-                            &ws.leases,
-                            &principal.key(),
-                            thread,
-                            prompt,
-                        )?;
-                        (prompt, Origin::Prompt)
-                    }
-                    None => (&resume, Origin::Resume),
-                };
+                if let Some(prompt) = &args.prompt {
+                    attachments::claim_prompt(tx, &ws.leases, &principal.key(), thread, prompt)?;
+                }
+                let (prompt, origin) = merge_held(&runs::take_held(tx, thread)?, args.prompt);
+                let prompt = &prompt;
                 let run = runs::enqueue(
                     tx,
                     thread,
@@ -351,28 +342,28 @@ impl Workspace {
         }
     }
 
-    /// Stops run `requested`, or everything the thread runs, queues and
-    /// delegated, then waits for its turn to end.
+    /// Stops what `scope` covers. Returns once the stop is committed; the
+    /// harness may still be ending its turn, which a thread watch or
+    /// `thread.wait` observes.
     pub(crate) async fn stop(
         self: &Arc<Self>,
         thread: ThreadId,
-        requested: Option<RunId>,
+        scope: StopScope,
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
-        let active = self
-            .db
+        self.db
             .write(move |tx| {
                 store::require_thread(tx, thread)?;
-                if let Some(run) = requested
+                if let StopScope::Run { run } = scope
                     && runs::read_run(tx, thread, Some(run))?.is_none()
                 {
                     return Err(Error::NoRun { thread, run });
                 }
-                let cancellation = runs::cancel(tx, thread, requested)?;
+                let cancellation = runs::cancel(tx, thread, scope)?;
                 if let Some(active) = cancellation.active {
                     store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled)?;
                 }
-                let tasks = requested.is_none() && tasks::stop_tasks_of(tx, thread)?;
+                let tasks = scope == StopScope::All && tasks::stop_tasks_of(tx, thread)?;
                 let active = cancellation.active;
                 tx.after(move || {
                     if let Some(active) = active {
@@ -386,18 +377,9 @@ impl Workspace {
                     }
                     ws.settled(thread);
                 });
-                Ok(active)
+                Ok(())
             })
-            .await?;
-        if let Some(active) = active {
-            let result = self
-                .wait_run(thread, Some(active), Duration::from_secs(120))
-                .await?;
-            if result.timed_out {
-                return Err(Error::unavailable("ACP cancellation is still in progress"));
-            }
-        }
-        Ok(())
+            .await
     }
 
     pub(super) async fn update(
@@ -561,4 +543,21 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+/// The input a send runs: inputs an interrupt held, oldest first, then the
+/// new one. A send without a prompt releases held inputs as they are, or
+/// asks the agent to continue when none are held.
+fn merge_held(held: &[Prompt], prompt: Option<Prompt>) -> (Prompt, Origin) {
+    if held.is_empty() {
+        return prompt.map_or_else(
+            || (Prompt::new(RESUME_PROMPT), Origin::Resume),
+            |prompt| (prompt, Origin::Prompt),
+        );
+    }
+    let mut merged = Prompt::default();
+    for input in held.iter().chain(&prompt) {
+        merged.append(input);
+    }
+    (merged, Origin::Prompt)
 }

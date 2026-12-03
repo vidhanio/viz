@@ -721,6 +721,11 @@
                 "items": {
                   "$ref": "#/$defs/QueuedInput"
                 }
+              },
+              "held": {
+                "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
+                "type": "boolean",
+                "default": false
               }
             },
             "required": [
@@ -3371,22 +3376,19 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "StopThread",
-        "description": "Stop a thread's active turn.",
+        "description": "Stop work on a thread.",
         "type": "object",
         "properties": {
           "thread": {
             "description": "The thread to stop.",
             "$ref": "#/$defs/ThreadId"
           },
-          "run": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "scope": {
+            "description": "What to stop; the running turn when omitted.",
+            "$ref": "#/$defs/StopScope",
+            "default": {
+              "kind": "turn"
+            }
           }
         },
         "required": [
@@ -3397,6 +3399,54 @@
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "StopScope": {
+            "description": "What [`StopThread`] stops.",
+            "oneOf": [
+              {
+                "description": "Interrupt the running turn. Queued inputs stay queued but are held:\nthey wait for the next input, which runs together with them.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "turn"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Stop one run, running or queued.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "run"
+                  },
+                  "run": {
+                    "$ref": "#/$defs/RunId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "run"
+                ]
+              },
+              {
+                "description": "Stop the running turn, cancel every queued input, and stop the\nthread's delegated tasks.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "all"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
           },
           "RunId": {
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
@@ -9560,6 +9610,11 @@
                 "items": {
                   "$ref": "#/$defs/QueuedInput"
                 }
+              },
+              "held": {
+                "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
+                "type": "boolean",
+                "default": false
               }
             },
             "required": [
@@ -15823,6 +15878,11 @@
             "items": {
               "$ref": "#/$defs/QueuedInput"
             }
+          },
+          "held": {
+            "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [

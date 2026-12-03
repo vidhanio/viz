@@ -199,7 +199,7 @@ fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && s.widgets.draft.text.is_empty()
         && s.model.composer.open_picker.is_none()
     {
-        s.composer_abort_at(tx.clock(), tx);
+        s.composer_abort(tx);
         return true;
     }
     if !ev.mods.ctrl

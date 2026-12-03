@@ -7,7 +7,8 @@ use rune::{TextEdit, Tx};
 use viz_client::{
     Error,
     protocol::{
-        FileRoot, LaunchThread, Prompt, PromptRef, SearchFiles, SendInput, StopThread, ThreadId,
+        FileRoot, LaunchThread, Prompt, PromptRef, SearchFiles, SendInput, StopScope, StopThread,
+        ThreadId,
     },
 };
 
@@ -63,24 +64,10 @@ impl Desktop {
         self.submit_composer_input(tx);
     }
 
+    /// Interrupts the selected thread's running turn; queued inputs stay,
+    /// held for the next send. A guard swallows repeats right after a stop.
     pub fn composer_abort(&mut self, tx: &mut Tx) {
-        if self.model.connected()
-            && self.model.busy()
-            && let Some(id) = self.model.selection.selected()
-        {
-            self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                live.client
-                    .request(&StopThread {
-                        thread: id,
-                        run: None,
-                    })
-                    .await
-            });
-            self.finish_mutation(Some(tx), true);
-        }
-    }
-
-    pub fn composer_abort_at(&mut self, clock: f64, tx: &mut Tx) {
+        let clock = tx.clock();
         if self
             .model
             .composer
@@ -98,7 +85,7 @@ impl Desktop {
                 live.client
                     .request(&StopThread {
                         thread: id,
-                        run: None,
+                        scope: StopScope::Turn,
                     })
                     .await
             });

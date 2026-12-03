@@ -1,5 +1,6 @@
-//! Messages waiting for the running turn to stop, stacked right-aligned
-//! above the composer until their runs start and they join the transcript.
+//! Messages waiting for the running turn to stop, or held by an interrupt
+//! until the next send, stacked right-aligned above the composer until their
+//! runs start and they join the transcript.
 
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::IconButtonVariant;
@@ -22,10 +23,12 @@ const MAX_HEIGHT: f32 = 220.0;
 
 /// The selected thread's queued messages, or `None` when nothing waits.
 pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
-    let queue = s.model.thread_state().map(|state| state.queue.as_slice())?;
+    let state = s.model.thread_state()?;
+    let queue = state.queue.as_slice();
     if queue.is_empty() {
         return None;
     }
+    let held = state.held;
     let connected = s.model.connected();
     let items = col()
         .key("queued-list")
@@ -33,7 +36,7 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
         .label("Queued messages")
         .w_full()
         .gap(S8)
-        .children(queue.iter().map(|input| card(input, connected, t)));
+        .children(queue.iter().map(|input| card(input, held, connected, t)));
     Some(
         col()
             .key("queued")
@@ -46,14 +49,19 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
     )
 }
 
-fn card(input: &QueuedInput, connected: bool, t: &Theme) -> El {
+fn card(input: &QueuedInput, held: bool, connected: bool, t: &Theme) -> El {
     let run = input.run;
     let display = input.prompt.display_text();
     let attachments = input.prompt.attachments().count();
+    let state = if held {
+        "Held · sends with your next message"
+    } else {
+        "Queued"
+    };
     let label = match attachments {
-        0 => "Queued".to_owned(),
-        1 => "Queued · 1 attachment".to_owned(),
-        n => format!("Queued · {n} attachments"),
+        0 => state.to_owned(),
+        1 => format!("{state} · 1 attachment"),
+        n => format!("{state} · {n} attachments"),
     };
     let actions = row()
         .key("actions")

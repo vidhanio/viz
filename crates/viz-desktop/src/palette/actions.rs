@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use rune::Tx;
-use viz_client::protocol::{SearchThreads, Shelf, StopThread, TriageAction};
+use viz_client::protocol::{SearchThreads, Shelf, StopScope, StopThread, TriageAction};
 
 use crate::{
     app::Desktop,
@@ -278,7 +278,7 @@ impl Desktop {
                         live.client
                             .request(&StopThread {
                                 thread: id,
-                                run: None,
+                                scope: StopScope::All,
                             })
                             .await
                     });

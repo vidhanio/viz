@@ -96,7 +96,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
             .focus_ring(HAIRLINE, S2, t.accent)
             .press_scale(motion::PRESS_SCALE)
             .on_press_tx(|s: &mut Desktop, tx| {
-                s.composer_abort_at(tx.clock(), tx);
+                s.composer_abort(tx);
             })
             .child(
                 el().size(STOP_GLYPH, STOP_GLYPH)
@@ -122,7 +122,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .press_scale(motion::PRESS_SCALE)
         .on_press_tx(|s: &mut Desktop, tx| {
-            s.composer_abort_at(tx.clock(), tx);
+            s.composer_abort(tx);
         })
         .child(el().size(9.0, 9.0).radius(2.0).fill(t.danger).a11y_hidden());
 

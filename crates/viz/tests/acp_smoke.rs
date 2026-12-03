@@ -19,7 +19,7 @@ use viz_client::{
     protocol::{
         ContentVariant, DeleteThread, EntryAnchor, EntryData, IdempotencyKey, LaunchThread,
         ListEntries, ListThreads, Prompt, PromptRef, ReadThreadState, RemoveQueuedInput,
-        RunErrorKind, RunState, SendInput, TaskStatus, ThreadId, WaitThread,
+        RunErrorKind, RunState, SendInput, StopScope, StopThread, TaskStatus, ThreadId, WaitThread,
     },
 };
 
@@ -346,6 +346,66 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("queue test timed out")?
+}
+
+/// Interrupting a turn holds the queue; the next input runs merged with it.
+#[tokio::test]
+async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let held = send(&client, thread, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = send(&client, thread, "first").await?;
+        let second = send(&client, thread, "second").await?;
+        client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::Turn,
+            })
+            .await?;
+        fs::write(&release, "")?;
+        let outcome = client
+            .request(&WaitThread {
+                thread,
+                run: Some(held),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        ensure!(!outcome.timed_out, "the interrupted turn did not end");
+
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        let waiting: Vec<_> = state.queue.iter().map(|input| input.run).collect();
+        ensure!(
+            state.held && waiting == [first, second],
+            "the interrupt did not hold the queue: held {}, {waiting:?}",
+            state.held
+        );
+
+        let merged = send(&client, thread, "third").await?;
+        let answer = wait_answer(&client, thread, merged).await?;
+        ensure!(
+            answer == "echo: first\n\nsecond\n\nthird",
+            "the held inputs did not run with the next one: {answer:?}"
+        );
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            !state.held && state.queue.is_empty(),
+            "the queue stayed held"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("interrupt test timed out")?
 }
 
 async fn send(

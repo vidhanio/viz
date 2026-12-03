@@ -46,9 +46,9 @@ pub(super) fn activities(
     archived: Option<bool>,
     project: Option<&str>,
 ) -> Result<HashMap<ThreadId, StoredActivity>, Error> {
-    db.prepare_cached(
+    db.prepare_cached(&format!(
         "SELECT t.id,
-            EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued', 'running')),
+            EXISTS (SELECT 1 FROM runs AS r WHERE r.thread = t.id AND {PENDING_RUN}),
             (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL
                 ORDER BY end_entry DESC LIMIT 1),
             (SELECT count(*) FROM tasks WHERE parent = t.id AND delivered = 0),
@@ -57,7 +57,8 @@ pub(super) fn activities(
          WHERE (?1 IS NULL OR t.id = ?1)
            AND (?2 IS NULL OR t.archived = ?2)
            AND (?3 IS NULL OR t.project = ?3)",
-    )?
+        PENDING_RUN = crate::workspace::runs::PENDING_RUN,
+    ))?
     .query_map(params![thread, archived, project], |row| {
         Ok((
             row.get::<_, ThreadId>(0)?,

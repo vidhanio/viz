@@ -148,8 +148,8 @@ handlers! {
             }
             workspace.wait_run(thread, run, Duration::from_millis(timeout)).await
         }
-        StopThread, |workspace, StopThread { thread, run }| {
-            workspace.stop(thread, run).await?;
+        StopThread, |workspace, StopThread { thread, scope }| {
+            workspace.stop(thread, scope).await?;
             Ok(Empty {})
         }
         UpdateThread, |workspace, input| {

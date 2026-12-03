@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use viz_protocol::{Prompt, QueuedInput, RunState, ThreadStatus};
+use viz_protocol::{Prompt, QueuedInput, RunState, StopScope, ThreadStatus};
 
 use super::store::{self, PreparedEntry, StoredThread};
 use crate::{
@@ -88,7 +88,48 @@ pub(super) fn decode_status(value: &str) -> Result<RunStatus, Error> {
 }
 
 /// The queue's order: user inputs first, then the server's, each by age.
-const QUEUE_ORDER: &str = "kind <> 'prompt', id";
+const QUEUE_ORDER: &str = "r.kind <> 'prompt', r.id";
+
+/// Whether run `r` of thread `t` is work the thread has under way: running,
+/// or queued and not a user input held by an interrupt.
+pub(super) const PENDING_RUN: &str = "(r.status = 'running' OR (r.status = 'queued'
+    AND NOT (r.kind = 'prompt' AND t.queue_held)))";
+
+/// Whether the thread's queued user inputs are held by an interrupt.
+pub(super) fn is_held(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
+    Ok(db
+        .prepare_cached("SELECT queue_held FROM threads WHERE id = ?1")?
+        .query_row([thread], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn set_held(db: &Connection, thread: ThreadId, held: bool) -> Result<(), Error> {
+    db.prepare_cached("UPDATE threads SET queue_held = ?2 WHERE id = ?1")?
+        .execute(params![thread, held])?;
+    Ok(())
+}
+
+/// Takes the held user inputs out of the queue, oldest first, and releases
+/// the hold. The caller sends them on merged with the new input.
+pub(super) fn take_held(db: &Connection, thread: ThreadId) -> Result<Vec<Prompt>, Error> {
+    if !is_held(db, thread)? {
+        return Ok(Vec::new());
+    }
+    set_held(db, thread, false)?;
+    let held: Vec<(RunId, String)> = db
+        .prepare_cached(
+            "SELECT id, prompt FROM runs
+             WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt' ORDER BY id",
+        )?
+        .query_map([thread], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let runs: Vec<RunId> = held.iter().map(|(run, _)| *run).collect();
+    cancel_queued(db, &runs, "merged into a later input")?;
+    held.into_iter()
+        .map(|(_, prompt)| store::from_json(&prompt))
+        .collect()
+}
 
 pub(super) fn read_status(
     db: &Connection,
@@ -119,17 +160,18 @@ pub(super) fn read_status(
 /// Whether a run is queued or running.
 pub(super) fn is_working(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
     Ok(db
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM runs WHERE thread = ?1 AND status IN ('queued', 'running'))",
-        )?
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM runs AS r JOIN threads AS t ON t.id = r.thread
+             WHERE r.thread = ?1 AND {PENDING_RUN})"
+        ))?
         .query_row([thread], |row| row.get(0))?)
 }
 
-/// Queued user inputs, in run order, while a run is under way. Wakes and
-/// resumes are the server's, and an input sent to an idle thread starts at
-/// once, so neither is shown waiting.
+/// Queued user inputs, in run order, while a run is under way or the queue
+/// is held. Wakes and resumes are the server's, and an input sent to an idle
+/// thread starts at once, so neither is shown waiting.
 pub(super) fn read_queue(db: &Connection, thread: ThreadId) -> Result<Vec<QueuedInput>, Error> {
-    if active_run_from(db, thread)?.is_none() {
+    if active_run_from(db, thread)?.is_none() && !is_held(db, thread)? {
         return Ok(Vec::new());
     }
     db.prepare_cached(
@@ -338,8 +380,10 @@ pub(super) fn next(db: &Connection, thread: ThreadId) -> Result<(Claim, Option<H
     let active = active_run_from(db, thread)?;
     let head = db
         .prepare_cached(&format!(
-            "SELECT id, kind, prompt, prompt_entry FROM runs
-             WHERE thread = ?1 AND status = 'queued' ORDER BY {QUEUE_ORDER} LIMIT 1"
+            "SELECT r.id, r.kind, r.prompt, r.prompt_entry
+             FROM runs AS r JOIN threads AS t ON t.id = r.thread
+             WHERE r.thread = ?1 AND r.status = 'queued' AND {PENDING_RUN}
+             ORDER BY {QUEUE_ORDER} LIMIT 1"
         ))?
         .query_row([thread], |row| {
             Ok((
@@ -501,7 +545,7 @@ pub(super) fn queued_threads(db: &Connection) -> Result<HashSet<ThreadId>, Error
 fn queue(db: &Connection, thread: ThreadId) -> Result<Vec<RunId>, Error> {
     Ok(db
         .prepare_cached(&format!(
-            "SELECT id FROM runs WHERE thread = ?1 AND status = 'queued' ORDER BY {QUEUE_ORDER}"
+            "SELECT r.id FROM runs AS r WHERE r.thread = ?1 AND r.status = 'queued' ORDER BY {QUEUE_ORDER}"
         ))?
         .query_map([thread], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -532,21 +576,33 @@ pub(super) fn remove(db: &Connection, thread: ThreadId, run: RunId) -> Result<Qu
         .optional()?
         .ok_or(decisions::NotQueued)?;
     cancel_queued(db, &[run], "removed from queue")?;
+    if read_queue(db, thread)?.is_empty() {
+        set_held(db, thread, false)?;
+    }
     Ok(QueuedInput {
         run,
         prompt: store::from_json(&prompt)?,
     })
 }
 
-/// Cancels the queued runs the stop covers and returns the cancellation
-/// summary.
+/// Cancels what `scope` covers and returns the runs to stop. Interrupting
+/// the turn holds any queued user inputs; stopping everything releases them
+/// by cancelling them.
 pub(super) fn cancel(
     db: &Connection,
     thread: ThreadId,
-    wanted: Option<RunId>,
+    scope: StopScope,
 ) -> Result<decisions::Cancellation, Error> {
-    let cancellation = decisions::cancel(queue(db, thread)?, active_run_from(db, thread)?, wanted);
+    let cancellation = decisions::cancel(queue(db, thread)?, active_run_from(db, thread)?, scope);
     cancel_queued(db, &cancellation.queued, "cancelled before dispatch")?;
+    match scope {
+        StopScope::Turn => {
+            let waiting = !read_queue(db, thread)?.is_empty();
+            set_held(db, thread, waiting)?;
+        }
+        StopScope::All => set_held(db, thread, false)?,
+        StopScope::Run { .. } => {}
+    }
     Ok(cancellation)
 }
 

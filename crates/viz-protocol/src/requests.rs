@@ -98,13 +98,29 @@ pub struct ConfigureThread {
     pub value: OptionValue,
 }
 
-/// Stop a thread's active turn.
+/// Stop work on a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StopThread {
     /// The thread to stop.
     pub thread: ThreadId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub run: Option<RunId>,
+    /// What to stop; the running turn when omitted.
+    #[serde(default)]
+    pub scope: StopScope,
+}
+
+/// What [`StopThread`] stops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopScope {
+    /// Interrupt the running turn. Queued inputs stay queued but are held:
+    /// they wait for the next input, which runs together with them.
+    #[default]
+    Turn,
+    /// Stop one run, running or queued.
+    Run { run: RunId },
+    /// Stop the running turn, cancel every queued input, and stop the
+    /// thread's delegated tasks.
+    All,
 }
 
 /// Delete a thread.

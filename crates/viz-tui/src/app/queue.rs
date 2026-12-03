@@ -136,6 +136,7 @@ mod tests {
             usage: None,
             requests: Vec::new(),
             queue: vec![queued("first", 1), queued("second", 2)],
+            held: false,
         });
         app.take_effects();
         app.editor.insert("typed");

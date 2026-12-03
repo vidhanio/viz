@@ -587,7 +587,16 @@ async fn execute(client: Client, job: Job) -> Outcome {
             prompt,
             attachments,
         } => send_job(&client, thread, prompt, &attachments).await,
-        Job::Stop(thread) => done(&client, &StopThread { thread, run: None }).await,
+        Job::Stop(thread) => {
+            done(
+                &client,
+                &StopThread {
+                    thread,
+                    scope: viz_client::protocol::StopScope::Turn,
+                },
+            )
+            .await
+        }
         Job::Answer(answer) => done(&client, &answer).await,
         Job::Configure(configure) => done(&client, &configure).await,
         Job::Retitle(update) => done(&client, &update).await,

@@ -327,4 +327,8 @@ pub struct ThreadState {
     /// User inputs waiting for the running turn to stop, in the order they
     /// will run.
     pub queue: Vec<crate::QueuedInput>,
+    /// The queue is held after an interrupt: it runs, merged with the next
+    /// input, once one is sent.
+    #[serde(default)]
+    pub held: bool,
 }

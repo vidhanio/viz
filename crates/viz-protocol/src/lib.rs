@@ -75,8 +75,8 @@ pub use requests::{
     FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
     ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, QueuedInput, ReadFile,
-    RemoveProject, RemoveQueuedInput, RemoveWorktree, SearchFiles, SendInput, Sent, StopThread,
-    UpdateProject, UpdateThread, Worktree, WorktreeList,
+    RemoveProject, RemoveQueuedInput, RemoveWorktree, SearchFiles, SendInput, Sent, StopScope,
+    StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

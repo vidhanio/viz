@@ -14,7 +14,7 @@
 //! an end entry. A run found running at startup was interrupted, and is never
 //! replayed.
 
-use viz_protocol::{RunEnd, RunErrorKind, RunId, RunStatus};
+use viz_protocol::{RunEnd, RunErrorKind, RunId, RunStatus, StopScope};
 
 /// The dispatch information needed to accept a new input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,18 +73,25 @@ pub(crate) struct Cancellation {
     pub(crate) active: Option<RunId>,
 }
 
-/// Stop `wanted`, or everything.
+/// What a stop of `scope` cancels: the running run, and queued runs only
+/// when named or when stopping everything.
 #[must_use]
 pub(crate) fn cancel(
     mut queued: Vec<RunId>,
     active: Option<RunId>,
-    wanted: Option<RunId>,
+    scope: StopScope,
 ) -> Cancellation {
-    let applies = |run: RunId| wanted.is_none_or(|wanted| wanted == run);
-    queued.retain(|&run| applies(run));
+    match scope {
+        StopScope::Turn => queued.clear(),
+        StopScope::Run { run } => queued.retain(|&queued| queued == run),
+        StopScope::All => {}
+    }
     Cancellation {
         queued,
-        active: active.filter(|&run| applies(run)),
+        active: active.filter(|&active| match scope {
+            StopScope::Run { run } => run == active,
+            StopScope::Turn | StopScope::All => true,
+        }),
     }
 }
 

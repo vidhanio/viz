@@ -27,7 +27,7 @@ use tokio::{task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     CancelTask, IdempotencyKey, LaunchThread, Placement, Prompt, PromptAttachment, RunState,
-    SendInput, StopThread, Task, TaskId, TaskStatus, ThreadId, WaitResult, WaitThread,
+    SendInput, StopScope, StopThread, Task, TaskId, TaskStatus, ThreadId, WaitResult, WaitThread,
 };
 
 use crate::{
@@ -377,9 +377,12 @@ impl Tasks {
         let id = task.id;
         tokio::spawn(async move {
             let stopped = if environment == peers.local {
-                workspace.stop(thread, None).await
+                workspace.stop(thread, StopScope::All).await
             } else {
-                let stop = StopThread { thread, run: None };
+                let stop = StopThread {
+                    thread,
+                    scope: StopScope::All,
+                };
                 peers
                     .call(&environment, &stop, Duration::ZERO)
                     .await

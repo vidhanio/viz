@@ -171,6 +171,24 @@ impl Prompt {
         text
     }
 
+    /// Appends `other` as a new paragraph, renumbering its references after
+    /// this prompt's own.
+    pub fn append(&mut self, other: &Self) {
+        let offset = self.refs.len();
+        if !self.text.is_empty() && !other.text.is_empty() {
+            self.text.push_str("\n\n");
+        }
+        let mut end = 0;
+        for anchor in other.anchors() {
+            self.text.push_str(&other.text[end..anchor.range.start]);
+            self.text
+                .push_str(&Self::reference_link(&anchor.label, offset + anchor.index));
+            end = anchor.range.end;
+        }
+        self.text.push_str(&other.text[end..]);
+        self.refs.extend(other.refs.iter().cloned());
+    }
+
     /// Appends a typed target and returns its escaped Markdown link.
     pub fn reference(&mut self, label: &str, target: PromptRef) -> String {
         let index = self.refs.len();
@@ -189,5 +207,58 @@ impl Prompt {
             escaped.push(if matches!(ch, '\r' | '\n') { ' ' } else { ch });
         }
         format!("[{escaped}](ref:{index})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Appended references keep pointing at their own targets.
+    #[test]
+    fn append_renumbers_references() {
+        let mut first = Prompt::new("look at ");
+        let link = first.reference(
+            "a.rs",
+            PromptRef::File {
+                path: "a.rs".into(),
+                directory: false,
+            },
+        );
+        first.text.push_str(&link);
+        let mut second = Prompt::new("and ");
+        let link = second.reference(
+            "b.rs",
+            PromptRef::File {
+                path: "b.rs".into(),
+                directory: false,
+            },
+        );
+        second.text.push_str(&link);
+        first.append(&second);
+        let targets: Vec<_> = first
+            .anchors()
+            .map(|anchor| (anchor.label, anchor.target.clone()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (
+                    "a.rs".to_owned(),
+                    PromptRef::File {
+                        path: "a.rs".into(),
+                        directory: false
+                    }
+                ),
+                (
+                    "b.rs".to_owned(),
+                    PromptRef::File {
+                        path: "b.rs".into(),
+                        directory: false
+                    }
+                ),
+            ]
+        );
+        assert_eq!(first.display_text(), "look at a.rs\n\nand b.rs");
     }
 }
