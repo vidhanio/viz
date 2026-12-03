@@ -3,7 +3,8 @@
 
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, Markdown};
-use viz_client::{present::task_status, protocol::TaskStatus};
+use viz_client::protocol::TaskStatus;
+use viz_transcript::present::task_status;
 
 use crate::{
     app::Desktop,

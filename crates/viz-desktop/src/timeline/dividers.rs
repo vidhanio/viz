@@ -360,7 +360,7 @@ pub fn error_banner(
         .min_w(0.0)
         .gap(S2)
         .child(
-            text(viz_client::present::run_error_heading(kind))
+            text(viz_transcript::present::run_error_heading(kind))
                 .font(t.small_medium)
                 .color(t.text),
         )

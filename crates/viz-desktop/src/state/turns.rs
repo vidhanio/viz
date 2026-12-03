@@ -1,7 +1,8 @@
 //! Pure chronological turn grouping for interleaved timeline rendering with
 //! nested work bursts.
 
-use viz_client::{present::WorkSummaryCounts, protocol::CompactionStatus};
+use viz_client::protocol::CompactionStatus;
+use viz_transcript::present::WorkSummaryCounts;
 
 use super::{ErrorKind, Model, RunSummaryRow, TimelineItem, ToolBadge, Transcript};
 

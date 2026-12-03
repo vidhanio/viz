@@ -14,11 +14,9 @@ pub mod links;
 pub mod markdown;
 pub mod options;
 pub mod placement;
-pub mod present;
 pub mod question;
 mod reconnect;
 pub mod session;
-pub mod transcript;
 pub mod workspace;
 pub use viz_protocol as protocol;
 pub use viz_rpc::{

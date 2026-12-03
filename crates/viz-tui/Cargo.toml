@@ -37,6 +37,7 @@ tui-markdown.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 viz-client.workspace = true
+viz-transcript.workspace = true
 viz-config.workspace = true
 
 [lints]

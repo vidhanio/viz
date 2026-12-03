@@ -6,7 +6,7 @@ use super::{ToolBadge, ToolRow};
 use crate::present::{TOOL_DETAIL_CHARS, ToolAction, first_line_truncated};
 
 /// Projects a normalized call into a timeline row.
-pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> ToolRow {
+pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> ToolRow {
     let action = ToolAction::from_payload(&record.payload);
     let (detail, input, timeout_ms) = match &record.payload {
         ToolPayload::Execute {

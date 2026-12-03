@@ -7,10 +7,8 @@ mod subagents;
 
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::IconButtonVariant;
-use viz_client::{
-    present::format_tokens,
-    protocol::{PlanContent, PlanPriority, PlanStatus},
-};
+use viz_client::protocol::{PlanContent, PlanPriority, PlanStatus};
+use viz_transcript::present::format_tokens;
 
 use crate::{
     app::Desktop,

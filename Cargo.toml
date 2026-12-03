@@ -106,6 +106,7 @@ viz-git = { path = "crates/viz-git" }
 viz-protocol = { path = "crates/viz-protocol" }
 viz-rpc = { path = "crates/viz-rpc" }
 viz-server = { path = "crates/viz-server" }
+viz-transcript = { path = "crates/viz-transcript" }
 viz-tui = { path = "crates/viz-tui" }
 
 rune = { git = "https://github.com/anomalyco/rune", branch = "dev" }

@@ -1,10 +1,10 @@
 //! Nested work-group summary headers and indented work-log rows (`Ran ...`,
 //! `Thought for 11s`, `Read [Material icon] FILE.md #L1-51`, `Edited ...`)
-//! driven by [`viz_client::present`].
+//! driven by [`viz_transcript::present`].
 
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::ProgressCircle;
-use viz_client::present::{ToolAction, describe_tool, format_thought_label};
+use viz_transcript::present::{ToolAction, describe_tool, format_thought_label};
 
 use super::{file_preview, inspector, lane, subagents};
 use crate::{
@@ -321,7 +321,7 @@ fn action_icon(action: ToolAction) -> &'static Icon {
 
 fn tool_lead(
     tool: &ToolRow,
-    pres: &viz_client::present::ToolPresentation,
+    pres: &viz_transcript::present::ToolPresentation,
     full_label: &str,
     diff_totals: Option<(u32, u32)>,
     disclosure: Option<bool>,

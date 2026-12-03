@@ -5,10 +5,8 @@ use std::{collections::HashSet, time::Duration};
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{IconButtonVariant, Placement};
-use viz_client::{
-    present::task_preview,
-    protocol::{Attention, TaskId, ThreadId, ThreadSummary},
-};
+use viz_client::protocol::{Attention, TaskId, ThreadId, ThreadSummary};
+use viz_transcript::present::task_preview;
 
 use super::collapsible_section;
 use crate::{

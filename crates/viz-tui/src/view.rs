@@ -8,10 +8,8 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr as _;
-use viz_client::{
-    present,
-    protocol::{RequestBody, WorktreeTarget, question_fields},
-};
+use viz_client::protocol::{RequestBody, WorktreeTarget, question_fields};
+use viz_transcript::present;
 
 use super::{
     app::{Agent, App, Standing, request_choices},

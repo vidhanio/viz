@@ -12,7 +12,6 @@ use clap_complete::ArgValueCandidates;
 use serde::Serialize;
 use viz_client::{
     Driver,
-    present::task_status,
     protocol::{
         AnswerRequest, AnswerTask, CancelTask, DelegateTask, EntryAnchor, EntryData, FormValue,
         HarnessRequestId, IdempotencyKey, ListEntries, ListEnvironments, ListHarnesses,
@@ -22,6 +21,7 @@ use viz_client::{
         question_fields,
     },
 };
+use viz_transcript::present::task_status;
 
 use crate::{
     complete,

@@ -14,7 +14,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use viz_client::{
     core::{Change, DraftAttachment},
-    present,
     protocol::{
         AnswerRequest, CancelTask, ConfigOption, ConfigureThread, DeleteDraft, DeleteThread,
         EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch, FormValue,
@@ -26,6 +25,7 @@ use viz_client::{
     },
     workspace::WorkspaceReplica,
 };
+use viz_transcript::present;
 
 mod agents;
 mod command;

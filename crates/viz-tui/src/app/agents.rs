@@ -4,11 +4,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ratatui::text::{Line, Span};
-pub use viz_client::present::AgentStanding as Standing;
-use viz_client::{
-    present::task_preview,
-    protocol::{CancelTask, TaskId, ThreadId},
-};
+use viz_client::protocol::{CancelTask, TaskId, ThreadId};
+pub use viz_transcript::present::AgentStanding as Standing;
+use viz_transcript::present::task_preview;
 
 use super::{App, Choice, Effect, Job};
 use crate::{

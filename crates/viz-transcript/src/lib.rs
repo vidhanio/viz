@@ -3,6 +3,7 @@
 //! plans and compactions, media, and run ends.
 
 mod fold;
+pub mod present;
 mod tool;
 
 use std::{
@@ -27,16 +28,16 @@ fn next_transcript_id() -> u64 {
 /// streaming [`viz_protocol::LiveDelta`] patches update only the changed entry
 /// in place without rebuilding the live tail.
 #[derive(Debug, Clone)]
-pub(super) struct LiveEntryMeta {
-    pub(super) wire_key: String,
-    pub(super) order: u64,
-    pub(super) committed_prefix_len: usize,
+pub(crate) struct LiveEntryMeta {
+    pub(crate) wire_key: String,
+    pub(crate) order: u64,
+    pub(crate) committed_prefix_len: usize,
 }
 
 /// Tracks whether newly appended entries can still belong to a leading
 /// incomplete turn at the start of the oldest loaded page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum LeadingPrefix {
+pub(crate) enum LeadingPrefix {
     /// No committed entries have been folded yet.
     #[default]
     Empty,
@@ -49,7 +50,7 @@ pub(super) enum LeadingPrefix {
 
 /// A `ToolUpdate` held for a tool entry outside the loaded window:
 /// `(update entry, record, full bytes)`.
-pub(super) type OrphanUpdate = (EntryId, ToolCall, Option<u64>);
+pub(crate) type OrphanUpdate = (EntryId, ToolCall, Option<u64>);
 
 /// A thread's folded transcript window and reconciled live uncommitted ACP
 /// tail.
@@ -78,50 +79,50 @@ pub struct Transcript {
     pub items: Vec<TimelineItem>,
     /// Per-item monotonic revision aligned 1:1 with [`Self::items`], bumped
     /// whenever that slot is created or mutated in place.
-    pub(super) item_revs: Vec<u64>,
+    pub(crate) item_revs: Vec<u64>,
     /// Next per-item revision number to assign.
-    pub(super) next_item_rev: u64,
+    pub(crate) next_item_rev: u64,
     /// Exclusive cursor for the next page of older entries.
     pub before: Option<EntryId>,
     /// Committed entry ids already folded into this transcript, making
     /// reconnect resync baselines idempotent without discarding hydrated data.
-    pub(super) seen_entries: HashSet<EntryId>,
-    pub(super) message_rows: BTreeMap<EntryId, String>,
+    pub(crate) seen_entries: HashSet<EntryId>,
+    pub(crate) message_rows: BTreeMap<EntryId, String>,
     /// O(1) index from committed [`EntryId`] to its slot in [`Self::items`],
     /// eliminating linear scans on `ToolUpdate` and content-plane hydration.
-    pub(super) entry_indices: HashMap<EntryId, usize>,
+    pub(crate) entry_indices: HashMap<EntryId, usize>,
     /// Tool call ids already committed in the active turn (`acp_start..`),
     /// giving O(1) deduplication when reconciling live entries.
-    pub(super) committed_turn_tools: HashSet<String>,
-    pub(super) plan: Option<(Option<String>, usize)>,
-    pub(super) ended_run: bool,
-    pub(super) acp_turn: Option<String>,
+    pub(crate) committed_turn_tools: HashSet<String>,
+    pub(crate) plan: Option<(Option<String>, usize)>,
+    pub(crate) ended_run: bool,
+    pub(crate) acp_turn: Option<String>,
     /// Index in [`Self::items`] where the active run began (not reset by
     /// steered user prompts so unfinished pre-steer tools still settle on
     /// `RunEnd`).
-    pub(super) run_start: usize,
+    pub(crate) run_start: usize,
     /// Index in [`Self::items`] where the current turn's prose/live boundary
     /// began.
     pub acp_start: usize,
-    pub(super) acp_text_index: Option<usize>,
+    pub(crate) acp_text_index: Option<usize>,
     /// Active turn id for [`Self::acp_partial`].
-    pub(super) live_turn: Option<String>,
+    pub(crate) live_turn: Option<String>,
     /// Per-entry wire metadata aligned 1:1 with [`Self::acp_partial`].
-    pub(super) live_meta: Vec<LiveEntryMeta>,
+    pub(crate) live_meta: Vec<LiveEntryMeta>,
     /// Live streaming text and unfinished tool calls for the active run.
     pub acp_partial: Vec<TimelineItem>,
     /// Raw entries belonging to a leading incomplete turn ONLY when the oldest
     /// loaded page did not begin on a turn boundary (empty for normal
     /// turn-aligned pages).
-    pub(super) leading_raw: Vec<Entry>,
+    pub(crate) leading_raw: Vec<Entry>,
     /// Number of items at the start of [`Self::items`] produced by
     /// [`Self::leading_raw`].
-    pub(super) leading_item_count: usize,
+    pub(crate) leading_item_count: usize,
     /// Leading-turn state machine replacing separate boundary booleans.
-    pub(super) leading_prefix: LeadingPrefix,
+    pub(crate) leading_prefix: LeadingPrefix,
     /// Latest `ToolUpdate` per target tool entry that is not loaded yet,
     /// as `(update entry, record, full bytes)`.
-    pub(super) orphan_updates: HashMap<EntryId, OrphanUpdate>,
+    pub(crate) orphan_updates: HashMap<EntryId, OrphanUpdate>,
 }
 
 impl Default for Transcript {
@@ -348,7 +349,7 @@ impl TimelineItem {
         }
     }
 
-    pub(super) fn from_segment(key: String, segment: Segment, thinking: bool) -> Self {
+    pub(crate) fn from_segment(key: String, segment: Segment, thinking: bool) -> Self {
         if thinking {
             Self::Thinking {
                 key,
@@ -406,7 +407,7 @@ pub type CompactionRow = EntryRow<Compaction>;
 pub type MediaRow = EntryRow<Media>;
 
 impl<T: Clone> EntryRow<T> {
-    pub(super) fn from_wire(
+    pub(crate) fn from_wire(
         key: String,
         entry_id: Option<EntryId>,
         full: Option<u64>,
@@ -454,7 +455,7 @@ pub struct TaskResultRow {
 }
 
 impl TaskResultRow {
-    pub(super) fn new(
+    pub(crate) fn new(
         key: String,
         entry_id: Option<EntryId>,
         full: Option<u64>,

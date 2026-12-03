@@ -1,8 +1,8 @@
 //! Pure derivations for delegated tasks and the `viz agent` calls that drive
 //! them.
 
-pub use viz_client::present::{AgentStanding, SubagentCall, SubagentUse};
 use viz_client::protocol::{Task, ThreadId, ThreadSummary};
+pub use viz_transcript::present::{AgentStanding, SubagentCall, SubagentUse};
 
 use super::{Model, ToolRow};
 

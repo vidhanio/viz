@@ -7044,6 +7044,7 @@ dependencies = [
  "viz-config",
  "viz-desktop",
  "viz-server",
+ "viz-transcript",
  "viz-tui",
 ]
 
@@ -7122,6 +7123,7 @@ dependencies = [
  "uuid",
  "viz-client",
  "viz-config",
+ "viz-transcript",
  "windows-sys 0.61.2",
 ]
 
@@ -7213,6 +7215,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "viz-transcript"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "viz-protocol",
+]
+
+[[package]]
 name = "viz-tui"
 version = "0.1.0"
 dependencies = [
@@ -7239,6 +7249,7 @@ dependencies = [
  "unicode-width",
  "viz-client",
  "viz-config",
+ "viz-transcript",
 ]
 
 [[package]]

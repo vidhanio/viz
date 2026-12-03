@@ -2,10 +2,8 @@
 
 use std::{io, path::PathBuf};
 
-use viz_client::{
-    present::task_status,
-    protocol::{FormParseError, TaskId, TaskStatus, ThreadId},
-};
+use viz_client::protocol::{FormParseError, TaskId, TaskStatus, ThreadId};
+use viz_transcript::present::task_status;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

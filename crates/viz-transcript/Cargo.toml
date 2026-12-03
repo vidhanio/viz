@@ -1,0 +1,15 @@
+[package]
+name = "viz-transcript"
+description = "The transcript read model and shared presentation text for viz clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+viz-protocol.workspace = true
+
+[lints]
+workspace = true

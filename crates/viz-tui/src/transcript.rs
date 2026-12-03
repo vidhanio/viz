@@ -3,17 +3,17 @@
 //! Protocol folding (4 KiB text/thought coalescing, live-prefix merging,
 //! `ToolUpdate` + orphan adoption, `Plan` and `Compaction` deduplication,
 //! anchored pagination, and hydration) is owned by
-//! [`viz_client::transcript::Transcript`]. This module layers TUI-local notes
+//! [`viz_transcript::Transcript`]. This module layers TUI-local notes
 //! (`/diff`, `/session`, banners), eager history buffering, OSC 133 marks, and
 //! per-item wrapped ANSI row caches on top.
 
 use std::collections::{HashMap, HashSet};
 
 use ratatui::text::Line;
-use viz_client::{
-    protocol::{Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, UsageCost, limits},
-    transcript::{TimelineItem, Transcript as ClientTranscript},
+use viz_client::protocol::{
+    Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, UsageCost, limits,
 };
+use viz_transcript::{TimelineItem, Transcript as ClientTranscript};
 
 use super::{
     render,

@@ -2,7 +2,7 @@
 //! (`"Worked for 22m ∨"`).
 
 use rune::{El, col, el, row, text};
-use viz_client::present::format_worked_label;
+use viz_transcript::present::format_worked_label;
 
 use super::lane;
 use crate::{

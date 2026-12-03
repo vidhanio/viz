@@ -6,7 +6,7 @@ use viz_client::protocol::UsageCost;
 /// 12s"`.
 #[must_use]
 pub fn format_turn_duration(ms: i64) -> String {
-    viz_client::present::format_duration(ms)
+    viz_transcript::present::format_duration(ms)
 }
 
 /// Formats a Unix millisecond timestamp as `HH:MM` (UTC, deterministic).

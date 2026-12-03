@@ -29,7 +29,7 @@ pub use viz_client::core::{AsyncSlot, Ticket};
 pub mod subagents;
 pub mod time;
 pub mod timeline;
-pub use viz_client::transcript;
+pub use viz_transcript as transcript;
 pub mod turn_format;
 pub mod turns;
 

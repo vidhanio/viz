@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
     options::{OptionRole, model_name},
-    present,
     protocol::{
         Attention, ConfigOption, ConfigureThread, DeleteThread, DependentChoice, DependentOption,
         EnvironmentStatus, GitBranch, Harness, HarnessSession, ImportSession, MoveThread,
@@ -15,6 +14,7 @@ use viz_client::{
         ThreadSummary, Worktree, WorktreeTarget,
     },
 };
+use viz_transcript::present;
 
 use super::{App, Choice, Effect, Job, Pick, THREADS};
 use crate::picker::{Item, Picker, truncate};

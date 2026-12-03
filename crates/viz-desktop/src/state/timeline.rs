@@ -229,14 +229,14 @@ impl TimelineState {
     }
 }
 
-pub use viz_client::present::{ToolAction, plural, split_path};
+pub use viz_transcript::present::{ToolAction, plural, split_path};
 
 /// Strips the open thread's working directory prefix from `path` when inside
 /// it.
 #[must_use]
 pub fn relative_path<'a>(model: &Model, path: &'a str) -> &'a str {
     let cwd = model.thread_state().map(|state| state.cwd.as_str());
-    viz_client::present::relative_path(path, cwd)
+    viz_transcript::present::relative_path(path, cwd)
 }
 
 /// First non-empty trimmed line of `text`.

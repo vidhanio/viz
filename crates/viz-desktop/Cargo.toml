@@ -27,6 +27,7 @@ toml.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 viz-client.workspace = true
+viz-transcript.workspace = true
 viz-config.workspace = true
 
 [target.'cfg(windows)'.dependencies]

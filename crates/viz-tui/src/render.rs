@@ -5,10 +5,10 @@ use ratatui::{
     text::{Line, Span},
 };
 use similar::{ChangeTag, TextDiff};
-use viz_client::{
+use viz_client::protocol::{PlanContent, PlanStatus, StopReason, ToolCall, ToolDiff, ToolPayload};
+use viz_transcript::{
+    TimelineItem, ToolBadge,
     present::{self, describe_tool},
-    protocol::{PlanContent, PlanStatus, StopReason, ToolCall, ToolDiff, ToolPayload},
-    transcript::{TimelineItem, ToolBadge},
 };
 
 use super::{markdown, theme};
