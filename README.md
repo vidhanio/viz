@@ -42,7 +42,7 @@ Status: early.
 
 ### Delegation and peers
 
-- A thread can delegate a self-contained task to a child thread, optionally in a new worktree, and the result arrives as a new input. Tasks can be listed, waited on, cancelled, deleted, and cleared, and answers to a child's questions can be given from the parent.
+- A thread can delegate a self-contained task to a child thread, optionally in a new worktree or on another environment. Nothing is pushed into the parent: it waits on or lists its tasks to read results, sees when a child is waiting on a question, and answers it wherever the child runs. Tasks can be cancelled, deleted, and cleared.
 - Environments link to peers over SSH. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
 - Agents drive viz through the same CLI as users. Each harness starts with `VIZ_THREAD`, `VIZ_ENVIRONMENT`, and `VIZ_SOCKET` set and the running `viz` first on `PATH`, and a short system prompt (sent ahead of the first message when a harness cannot take one) tells it how to use `viz agent spawn | list | show | wait | answer | cancel`, which act for its own thread. Threads can drive each other with `viz thread`.
 

@@ -35,9 +35,10 @@ pub use catalog::{
     ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    CancelTask, DelegateTask, Environment, EnvironmentList, EnvironmentStatus, ListEnvironments,
-    ListTasks, Notification, ReadThreadState, Run, RunKind, RunState, RunStatus, Task, TaskList,
-    TaskStatus, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
+    AnswerTask, CancelTask, DelegateTask, Environment, EnvironmentList, EnvironmentStatus,
+    ListEnvironments, ListTasks, Notification, ReadTaskQuestion, ReadThreadState, Run, RunKind,
+    RunState, RunStatus, Task, TaskList, TaskQuestion, TaskStatus, ThreadStateResult, Unwatch,
+    WaitResult, WaitThread, Watch, WorkspaceChange,
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ContentFrameError, ContentRequest, ContentResponse, ContentVariant,
@@ -243,6 +244,8 @@ macro_rules! with_methods {
             tasks $crate::CancelTask => "task.cancel", Task, OP;
             tasks $crate::DelegateTask => "task.delegate", Task, OP;
             tasks $crate::ListTasks => "tasks.list", TaskList, OP;
+            tasks $crate::ReadTaskQuestion => "task.question", TaskQuestion, OP;
+            tasks $crate::AnswerTask => "task.answer", RunRequest, OP;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;

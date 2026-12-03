@@ -85,12 +85,12 @@ another environment:
 - `viz agent spawn \"<task>\"` starts a subagent and prints its task id. It \
 sees only the text you give it. Options: `--title`, `--worktree` (isolate its \
 changes), `--harness`, `--model`, `--env <environment>`, `--to <task>` (give \
-an existing subagent another task).
-- When a subagent finishes, its result arrives here as a new message, so end \
-your turn instead of waiting unless you need the result right now; then use \
-`viz agent wait <task>`.
-- `viz agent list` shows your subagents and their results; \
-`viz agent show <task>` shows one, with any question it is waiting on; \
+an existing subagent another task), `--wait`.
+- Subagents run while you keep working; nothing about them is sent to you. \
+`viz agent wait <task>` blocks until one finishes and prints its result, or \
+stops early if it is waiting on a question. `viz agent list` shows your \
+subagents with their status and results.
+- `viz agent show <task>` shows one, with the question it is waiting on; \
 `viz agent answer <task> <answer>` answers it; `viz agent cancel <task>` \
 stops it.
 

@@ -263,8 +263,4 @@ impl Workspace {
             .await?;
         Ok(lease)
     }
-
-    pub(super) fn is_watched(&self, thread: ThreadId) -> bool {
-        self.updates.is_watched(thread)
-    }
 }

@@ -256,6 +256,28 @@ pub struct DelegateTask {
     pub request_id: Option<crate::IdempotencyKey>,
 }
 
+/// `task.question`: the question a task's child is waiting on, wherever it
+/// runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadTaskQuestion {
+    pub task: TaskId,
+}
+
+/// `task.question` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskQuestion {
+    /// The child's pending question, if it has one.
+    pub question: Option<crate::RunRequest>,
+}
+
+/// `task.answer`: answer a task's child, as the thread that delegated it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AnswerTask {
+    pub task: TaskId,
+    pub request: crate::HarnessRequestId,
+    pub answer: crate::RequestAnswer,
+}
+
 /// `tasks.list`: the tasks `parent` delegated, or every task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ListTasks {

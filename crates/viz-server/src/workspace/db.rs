@@ -225,6 +225,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../../migrations/0004_harness_catalog_checks.sql"
         )),
+        M::up(include_str!("../../migrations/0005_tasks_undelivered.sql")),
     ])
 }
 

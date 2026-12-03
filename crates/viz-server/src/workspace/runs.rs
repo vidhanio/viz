@@ -26,7 +26,8 @@ pub(super) enum Origin {
     Prompt,
     /// The server asking the agent to continue after a stop.
     Resume,
-    /// A delegated task's result for the thread that delegated it.
+    /// A delegated task's result, from when results were pushed to the
+    /// parent; only read from older databases.
     Wake,
     /// The agent continuing on its own after its turn ended.
     Unprompted,

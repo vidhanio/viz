@@ -26,9 +26,10 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    CancelTask, DelegateTask, IdempotencyKey, LaunchThread, ListTasks, Prompt, PromptAttachment,
-    RunState, SendInput, StopScope, StopThread, Task, TaskId, TaskList, TaskStatus, ThreadId,
-    WaitResult, WaitThread,
+    AnswerRequest, AnswerTask, AnsweredBy, CancelTask, DelegateTask, IdempotencyKey, LaunchThread,
+    ListTasks, Prompt, PromptAttachment, ReadTaskQuestion, ReadThreadState, RequestState,
+    RunRequest, RunState, SendInput, StopScope, StopThread, Task, TaskId, TaskList, TaskQuestion,
+    TaskStatus, ThreadId, WaitResult, WaitThread,
 };
 
 use crate::{
@@ -226,11 +227,7 @@ impl Tasks {
         let Some(task) = self.workspace.task(id).await? else {
             return Ok(true);
         };
-        if task.delivered {
-            return Ok(true);
-        }
         if task.status.is_settled() {
-            self.workspace.deliver_task(id).await?;
             return Ok(true);
         }
         if task.environment != self.peers.local && self.peers.get(&task.environment).is_none() {
@@ -367,6 +364,57 @@ impl Tasks {
         }
     }
 
+    /// The task's child thread and where it runs.
+    async fn child(&self, id: TaskId) -> Result<(StoredTask, ThreadId), Error> {
+        let task = self.workspace.task(id).await?.ok_or(Error::NoTask(id))?;
+        let thread = task
+            .thread
+            .ok_or_else(|| Error::invalid(format!("task {id} has not started its thread yet")))?;
+        Ok((task, thread))
+    }
+
+    /// The question the task's child is waiting on, read from wherever it
+    /// runs.
+    pub(crate) async fn question(&self, id: TaskId) -> Result<Option<RunRequest>, Error> {
+        let (task, thread) = self.child(id).await?;
+        let state = if task.environment == self.peers.local {
+            self.workspace.state(thread).await?
+        } else {
+            self.peers
+                .call(
+                    &task.environment,
+                    &ReadThreadState { thread },
+                    Duration::ZERO,
+                )
+                .await?
+                .state
+        };
+        Ok(state
+            .requests
+            .into_iter()
+            .find(|request| matches!(request.state, RequestState::Pending)))
+    }
+
+    /// Answers the task's child as the thread that delegated it.
+    pub(crate) async fn answer(&self, input: AnswerTask) -> Result<RunRequest, Error> {
+        let (task, thread) = self.child(input.task).await?;
+        let answer = AnswerRequest {
+            thread,
+            request: input.request,
+            answer: input.answer,
+            on_behalf_of: Some(task.parent),
+        };
+        if task.environment == self.peers.local {
+            self.workspace
+                .answer(answer, AnsweredBy::Agent(task.parent), None)
+                .await
+        } else {
+            self.peers
+                .call(&task.environment, &answer, Duration::ZERO)
+                .await
+        }
+    }
+
     /// Tells a cancelled task's child to stop its turn and drop its queue.
     async fn stop_child(&self, environment: &str, thread: ThreadId) -> Result<(), Error> {
         if environment == self.peers.local {
@@ -391,6 +439,10 @@ crate::rpc::handlers! {
         ListTasks, |tasks, ListTasks { parent }| {
             Ok(TaskList { tasks: tasks.list(parent).await? })
         }
+        ReadTaskQuestion, |tasks, ReadTaskQuestion { task }| {
+            Ok(TaskQuestion { question: tasks.question(task).await? })
+        }
+        AnswerTask, |tasks, input| { tasks.answer(input).await }
     }
 }
 

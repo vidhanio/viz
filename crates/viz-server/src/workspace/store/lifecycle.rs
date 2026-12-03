@@ -38,8 +38,8 @@ impl StoredActivity {
     }
 }
 
-/// Reads every listed thread's activity in one query. A thread waits on the
-/// tasks it delegated until their results are delivered.
+/// Reads every listed thread's activity in one query, counting the tasks each
+/// thread delegated that are still running.
 pub(super) fn activities(
     db: &Connection,
     thread: Option<ThreadId>,
@@ -51,7 +51,7 @@ pub(super) fn activities(
             EXISTS (SELECT 1 FROM runs AS r WHERE r.thread = t.id AND {PENDING_RUN}),
             (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL
                 ORDER BY end_entry DESC LIMIT 1),
-            (SELECT count(*) FROM tasks WHERE parent = t.id AND delivered = 0),
+            (SELECT count(*) FROM tasks WHERE parent = t.id AND status IN ('pending', 'running')),
             EXISTS (SELECT 1 FROM run_requests WHERE thread = t.id AND pending = 1)
          FROM threads AS t
          WHERE (?1 IS NULL OR t.id = ?1)

@@ -58,6 +58,8 @@ def dispatch(method, params):
             prompt = f"thread={os.environ.get('VIZ_THREAD')} told={told}"
         if prompt == "auth-required":
             raise AuthRequired("credentials must be renewed")
+        if prompt == "ask":
+            prompt = ask(params["sessionId"])
         if prompt == "approve":
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
@@ -136,6 +138,31 @@ def hold(path):
     open(f"{path}.started", "w").close()
     while not os.path.exists(path):
         time.sleep(0.01)
+
+
+def ask(session_id):
+    """Asks the client a one-field question and echoes the answer."""
+    send(
+        {
+            "id": "fixture-question",
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "sessionId": session_id,
+                "message": "Which colour?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"colour": {"type": "string", "title": "Colour"}},
+                    "required": ["colour"],
+                },
+            },
+        }
+    )
+    reply = json.loads(next(sys.stdin))
+    result = reply.get("result", {})
+    if result.get("action") != "accept":
+        return f"declined {result.get('action')}"
+    return f"colour {result['content']['colour']}"
 
 
 def request_approval(session_id):

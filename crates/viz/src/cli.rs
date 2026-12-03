@@ -15,11 +15,12 @@ use viz_client::{
     Driver,
     present::task_status,
     protocol::{
-        AnswerRequest, CancelTask, DelegateTask, EntryAnchor, EntryData, FormValue,
+        AnswerRequest, AnswerTask, CancelTask, DelegateTask, EntryAnchor, EntryData, FormValue,
         HarnessRequestId, IdempotencyKey, ListEntries, ListEnvironments, ListHarnesses,
-        ListProjects, ListTasks, ListThreads, Placement, Prompt, ReadThreadState, RequestAnswer,
-        RequestBody, RequestState, RunRequest, RunState, SendInput, StopScope, StopThread, Task,
-        TaskId, TaskStatus, ThreadId, WaitThread, WorktreeTarget, question_fields,
+        ListProjects, ListTasks, ListThreads, Placement, Prompt, ReadTaskQuestion, ReadThreadState,
+        RequestAnswer, RequestBody, RequestState, RunRequest, RunState, SendInput, StopScope,
+        StopThread, Task, TaskId, TaskStatus, ThreadId, WaitThread, WorktreeTarget,
+        question_fields,
     },
 };
 
@@ -39,8 +40,8 @@ pub struct Output {
 /// `viz agent`: subagents of the current thread.
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// Start a subagent on a self-contained task, and print its task id. Its
-    /// result arrives in the delegating thread as a new message.
+    /// Start a subagent on a self-contained task, and print its task id. Wait
+    /// for or list it to read its result.
     Spawn(Spawn),
     /// List the subagents a thread started.
     List(Parent),
@@ -210,16 +211,27 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> anyho
                 })
                 .await?
                 .tasks;
-            out.print(&tasks, |w| {
-                if tasks.is_empty() {
+            let mut listed = Vec::with_capacity(tasks.len());
+            for task in &tasks {
+                listed.push(Shown {
+                    task,
+                    question: task_question(client, task).await?,
+                });
+            }
+            out.print(&listed, |w| {
+                if listed.is_empty() {
                     writeln!(w, "no subagents")?;
                 }
-                for task in &tasks {
+                for Shown { task, question } in &listed {
+                    let status = if question.is_some() {
+                        "question"
+                    } else {
+                        task_status(task.status)
+                    };
                     writeln!(
                         w,
-                        "{}  {:<9}  {}{}",
+                        "{}  {status:<9}  {}{}",
                         task.id,
-                        task_status(task.status),
                         task.title,
                         environment_note(client, task)
                     )?;
@@ -229,14 +241,11 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> anyho
         }
         AgentCommand::Show { task } => {
             let task = find_task(client, task).await?;
-            let question = match task.thread.filter(|_| is_local(client, &task)) {
-                Some(thread) => pending_question(client, thread).await?,
-                None => None,
-            };
+            let question = task_question(client, &task).await?;
             out.print(
                 &Shown {
                     task: &task,
-                    question: question.as_ref(),
+                    question: question.clone(),
                 },
                 |w| {
                     write_task(w, &task)?;
@@ -253,17 +262,17 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> anyho
         }
         AgentCommand::Answer { task, answer } => {
             let task = find_task(client, task).await?;
-            if !is_local(client, &task) {
-                bail!(
-                    "task {} runs on {}; answer it there with `viz thread answer`",
-                    task.id,
-                    task.environment
-                );
-            }
-            let thread = task
-                .thread
-                .with_context(|| format!("task {} has not started a thread yet", task.id))?;
-            answer_thread(client, thread, answer, out).await
+            let question = task_question(client, &task)
+                .await?
+                .with_context(|| format!("task {} is not waiting on a question", task.id))?;
+            let answered = client
+                .request(&AnswerTask {
+                    task: task.id,
+                    request: question.id,
+                    answer: build_answer(&question, answer)?,
+                })
+                .await?;
+            out.print(&answered, |w| writeln!(w, "answered"))
         }
         AgentCommand::Cancel { task } => {
             let task = client.request(&CancelTask { task, parent: None }).await?;
@@ -325,9 +334,10 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> anyhow::Result<()>
         } else {
             writeln!(
                 w,
-                "started: {}{}. Its result will arrive here as a new message.",
+                "started: {}{}. `viz agent wait {}` waits for its result.",
                 task.title,
-                environment_note(client, &task)
+                environment_note(client, &task),
+                task.id
             )
         }
     })
@@ -338,7 +348,7 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> anyhow::Result<()>
 struct Shown<'a> {
     #[serde(flatten)]
     task: &'a Task,
-    question: Option<&'a RunRequest>,
+    question: Option<RunRequest>,
 }
 
 /// `viz thread …`
@@ -543,8 +553,9 @@ async fn find_task(client: &Driver, id: TaskId) -> anyhow::Result<Task> {
         .with_context(|| format!("no task {id}"))
 }
 
-/// Polls `id` until it settles. Tasks settle through their parent's driver,
-/// which already waits on the child, so a short poll costs one local read.
+/// Polls `id` until it settles, or its child asks a question. Tasks settle
+/// through the delegating server's driver, which already follows the child,
+/// so a poll costs one local read, plus one for the question while running.
 async fn wait_task(client: &Driver, id: TaskId, timeout: Option<Duration>) -> anyhow::Result<Task> {
     let started = tokio::time::Instant::now();
     loop {
@@ -555,9 +566,7 @@ async fn wait_task(client: &Driver, id: TaskId, timeout: Option<Duration>) -> an
         if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
             bail!("task {id} is still {}", task_status(task.status));
         }
-        if let Some(thread) = task.thread.filter(|_| is_local(client, &task))
-            && let Some(question) = pending_question(client, thread).await?
-        {
+        if let Some(question) = task_question(client, &task).await? {
             let RequestBody::Question { message, .. } = &question.body;
             bail!(
                 "task {id} is waiting on a question: {message}\nAnswer it with `viz agent answer {id} <answer>`"
@@ -603,6 +612,17 @@ async fn wait_run(
             RunState::Queued | RunState::Running => bail!("wait returned before the run finished"),
         };
     }
+}
+
+/// The question a running task's child is waiting on, wherever it runs.
+async fn task_question(client: &Driver, task: &Task) -> anyhow::Result<Option<RunRequest>> {
+    if task.thread.is_none() || task.status != TaskStatus::Running {
+        return Ok(None);
+    }
+    Ok(client
+        .request(&ReadTaskQuestion { task: task.id })
+        .await?
+        .question)
 }
 
 async fn pending_question(client: &Driver, thread: ThreadId) -> anyhow::Result<Option<RunRequest>> {

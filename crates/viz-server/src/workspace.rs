@@ -397,8 +397,7 @@ impl Workspace {
     }
 
     /// Waits for run `requested` to end, or without one for the thread to go
-    /// idle: no run open and no task of its own still owed. Returns the run
-    /// waited for, or the latest.
+    /// idle: no run open. Returns the run waited for, or the latest.
     pub(crate) async fn wait_run(
         &self,
         thread: ThreadId,
@@ -416,7 +415,7 @@ impl Workspace {
                         Some(_) => run
                             .as_ref()
                             .is_none_or(|run| !decisions::runs::is_open(run.state.status())),
-                        None => !runs::is_working(db, thread)? && !tasks::owes(db, thread)?,
+                        None => !runs::is_working(db, thread)?,
                     };
                     Ok((run, done))
                 })

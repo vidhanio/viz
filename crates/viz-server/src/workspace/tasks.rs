@@ -1,26 +1,19 @@
-//! Tasks a thread delegated, as the delegating side records them, and the
-//! delivery of their outcomes back to that thread.
+//! Tasks a thread delegated, as the delegating side records them.
 //!
 //! A task's child is an ordinary thread, here or on a peer; `crate::tasks`
 //! launches and follows it. This module keeps the record: what the task asks
-//! until its child exists, whether someone wants it stopped, its outcome, and
-//! whether the parent has been told. Telling the parent appends a task result
-//! entry and, unless the task was cancelled, queues a run that hands the agent
-//! the result, in the same commit that marks the task delivered.
+//! until its child exists, whether someone wants it stopped, and its outcome.
+//! Nothing is pushed into the parent: it reads outcomes by waiting on or
+//! listing its tasks, so its conversation only ever holds what it asked for.
 
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Serialize};
-use viz_protocol::{Lifecycle, Placement, Prompt, Task, TaskId, TaskOutcome, TaskStatus, ThreadId};
+use viz_protocol::{Placement, Task, TaskId, TaskStatus, ThreadId};
 
-use super::{
-    Workspace,
-    notifications::EntityChange,
-    runs::{self, NewRun, Origin},
-    store::{self, PreparedEntry},
-};
-use crate::{error::Error, wire::NewEntry};
+use super::{Workspace, notifications::EntityChange, store};
+use crate::error::Error;
 
 /// What a task asks of its child, kept until the child exists.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +43,6 @@ pub(crate) struct StoredTask {
     pub(crate) stop: bool,
     pub(crate) result: Option<String>,
     pub(crate) error: Option<String>,
-    pub(crate) delivered: bool,
 }
 
 /// How a task ended.
@@ -75,31 +67,9 @@ impl StoredTask {
             error: self.error.clone(),
         }
     }
-
-    /// What the delegating agent reads when the result arrives.
-    fn report(&self) -> String {
-        let place = self.thread.map_or_else(
-            || self.environment.clone(),
-            |thread| format!("{} thread {thread}", self.environment),
-        );
-        let status = match self.status {
-            TaskStatus::Pending => "pending",
-            TaskStatus::Running => "running",
-            TaskStatus::Completed => "completed",
-            TaskStatus::Failed => "failed",
-            TaskStatus::Cancelled => "cancelled",
-        };
-        let mut text = format!("Task {} ({}) on {place} {status}.", self.id, self.title);
-        if let Some(details) = self.result.as_deref().or(self.error.as_deref()) {
-            text.push_str("\n\n");
-            text.push_str(details);
-        }
-        text
-    }
 }
 
-const COLUMNS: &str =
-    "id, parent, environment, title, input, thread, status, stop, result, error, delivered";
+const COLUMNS: &str = "id, parent, environment, title, input, thread, status, stop, result, error";
 
 fn row(row: &Row<'_>) -> rusqlite::Result<(StoredTask, Option<String>, String)> {
     Ok((
@@ -114,7 +84,6 @@ fn row(row: &Row<'_>) -> rusqlite::Result<(StoredTask, Option<String>, String)> 
             stop: row.get(7)?,
             result: row.get(8)?,
             error: row.get(9)?,
-            delivered: row.get(10)?,
         },
         row.get(4)?,
         row.get(6)?,
@@ -167,19 +136,12 @@ pub(super) fn all_tasks(db: &Connection) -> Result<Vec<StoredTask>, Error> {
     select(db, "1", [])
 }
 
-/// Whether `thread` waits on a task it delegated.
-pub(super) fn owes(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
-    Ok(db
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM tasks WHERE parent = ?1 AND delivered = 0)")?
-        .query_row([thread], |row| row.get(0))?)
-}
-
 /// Asks every unfinished task `thread` delegated to stop, returning whether
 /// there were any.
 pub(super) fn stop_tasks_of(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
     Ok(db.execute(
         "UPDATE tasks SET stop = 1
-         WHERE parent = ?1 AND delivered = 0 AND status IN ('pending', 'running')",
+         WHERE parent = ?1 AND status IN ('pending', 'running')",
         [thread],
     )? > 0)
 }
@@ -255,7 +217,9 @@ impl Workspace {
 
     /// The tasks whose parent has yet to be told how they ended.
     pub(crate) async fn owed_tasks(&self) -> Result<Vec<StoredTask>, Error> {
-        self.db.read(|db| select(db, "delivered = 0", [])).await
+        self.db
+            .read(|db| select(db, "status IN ('pending', 'running')", []))
+            .await
     }
 
     /// Records the child a task launched.
@@ -275,9 +239,17 @@ impl Workspace {
                         |row| row.get(0),
                     )
                     .optional()?;
-                if let Some(parent) = parent {
-                    tx.after(move || ws.task_changed(id, parent));
+                let Some(parent) = parent else {
+                    return Ok(());
+                };
+                // A deleted parent's unfinished tasks were kept only until
+                // their children were told to stop.
+                if !store::thread_exists(tx, parent)? {
+                    tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+                    tx.after(move || ws.emit_entity(EntityChange::TaskRemoved(id)));
+                    return Ok(());
                 }
+                tx.after(move || ws.task_changed(id, parent));
                 Ok(())
             })
             .await
@@ -353,81 +325,6 @@ impl Workspace {
                         ws.relist(parent);
                     });
                 }
-                Ok(())
-            })
-            .await
-    }
-
-    /// Tells a settled task's parent how it ended. A task whose parent is gone
-    /// is dropped instead.
-    pub(crate) async fn deliver_task(self: &Arc<Self>, id: TaskId) -> Result<(), Error> {
-        let Some(task) = self.task(id).await? else {
-            return Ok(());
-        };
-        if task.delivered || !task.status.is_settled() {
-            return Ok(());
-        }
-        let entry = NewEntry::TaskResult {
-            task: task.id,
-            text: task
-                .result
-                .clone()
-                .or_else(|| task.error.clone())
-                .unwrap_or_default(),
-            outcome: Some(TaskOutcome {
-                title: task.title.clone(),
-                environment: task.environment.clone(),
-                thread: task.thread,
-                status: task.status,
-            }),
-        };
-        let prepared = PreparedEntry::stage(&self.blobs, &entry).await?;
-        let ws = Arc::clone(self);
-        self.db
-            .write(move |tx| {
-                let still_owed = tx
-                    .query_row("SELECT delivered FROM tasks WHERE id = ?1", [id], |row| {
-                        row.get::<_, bool>(0)
-                    })
-                    .optional()?
-                    == Some(false);
-                if !still_owed {
-                    return Ok(());
-                }
-                let parent = task.parent;
-                if !store::thread_exists(tx, parent)? {
-                    tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
-                    tx.after(move || ws.emit_entity(EntityChange::TaskRemoved(id)));
-                    return Ok(());
-                }
-                let entry_id = store::append_entry(tx, parent, &entry, &prepared)?;
-                let woken = task.status != TaskStatus::Cancelled;
-                if woken {
-                    let prompt = Prompt::new(task.report());
-                    runs::enqueue(
-                        tx,
-                        parent,
-                        NewRun {
-                            origin: Origin::Wake,
-                            existing_entry: Some(entry_id),
-                            ..NewRun::new(&prompt)
-                        },
-                    )?;
-                } else {
-                    let watched = ws.is_watched(parent);
-                    store::touch(tx, parent, |current| Lifecycle {
-                        unread: current.unread || !watched,
-                        ..current.clone()
-                    })?;
-                }
-                tx.execute("UPDATE tasks SET delivered = 1 WHERE id = ?1", [id])?;
-                tx.after(move || {
-                    drop(prepared);
-                    ws.task_changed(id, parent);
-                    if woken {
-                        ws.kick(parent, false);
-                    }
-                });
                 Ok(())
             })
             .await

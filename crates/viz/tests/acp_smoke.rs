@@ -63,7 +63,18 @@ impl Daemon {
     /// Runs the `viz` CLI against this daemon, as an agent's shell would,
     /// and returns its standard output.
     async fn cli(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_viz"))
+        let output = self.cli_status(args).await?;
+        ensure!(
+            output.status.success(),
+            "viz {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    async fn cli_status(&self, args: &[&str]) -> Result<std::process::Output> {
+        Command::new(env!("CARGO_BIN_EXE_viz"))
             .args(args)
             .env_clear()
             .env("VIZ_SOCKET", &self.socket)
@@ -72,14 +83,7 @@ impl Daemon {
             .stdin(Stdio::null())
             .output()
             .await
-            .context("running the viz CLI")?;
-        ensure!(
-            output.status.success(),
-            "viz {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(String::from_utf8(output.stdout)?)
+            .context("running the viz CLI")
     }
 
     fn spawn(&self) -> Result<Child> {
@@ -241,10 +245,11 @@ async fn authentication_failure_is_recorded(client: &Driver, thread: ThreadId) -
 }
 
 /// A harness learns its thread from its environment and the `viz` CLI from
-/// its system prompt, and delegating twice through that CLI with one key
-/// delivers exactly one result, waking the parent before it is idle.
+/// its system prompt. Delegating twice through that CLI with one key makes
+/// one task, whose result the parent reads by waiting; nothing is pushed into
+/// the parent's conversation.
 #[tokio::test]
-async fn delegation_through_the_cli_delivers_once_and_wakes_parent() -> Result<()> {
+async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
@@ -257,44 +262,39 @@ async fn delegation_through_the_cli_delivers_once_and_wakes_parent() -> Result<(
             context == format!("echo: thread={parent} told=True"),
             "the harness was not told where it runs: {context:?}"
         );
-        send(&client, parent, "delegate").await?;
-        let idle = client
-            .request(&WaitThread {
-                thread: parent,
-                run: None,
-                timeout_ms: Some(10_000),
-            })
+        let run = send(&client, parent, "delegate").await?;
+        wait_answer(&client, parent, run).await?;
+        let listed = daemon
+            .cli(&["agent", "list", "--json", "--parent", &parent.to_string()])
             .await?;
-        ensure!(!idle.timed_out, "delegation never reached an idle parent");
-        let Some(RunState::Completed {
-            answer: Some(answer),
-        }) = idle.run.map(|run| run.state)
-        else {
-            bail!("the parent's wake run failed");
+        let listed: serde_json::Value = serde_json::from_str(&listed)?;
+        let [task] = listed.as_array().map(Vec::as_slice).unwrap_or_default() else {
+            bail!("expected one task: {listed}");
         };
+        let task = task["id"].as_str().context("listed task has no id")?;
+        let waited = daemon.cli(&["agent", "wait", task]).await?;
         ensure!(
-            answer.contains("echo: fixture child"),
-            "the parent did not receive the child answer: {answer:?}"
+            waited.trim() == "echo: fixture child",
+            "waiting did not print the child's answer: {waited:?}"
         );
-        let latest = client
+        let entries = client
             .request(&ListEntries {
                 thread: parent,
                 anchor: EntryAnchor::Latest,
-                limit: Some(30),
+                limit: Some(50),
             })
-            .await?;
-        let results: Vec<_> = latest
-            .entries
+            .await?
+            .entries;
+        let prompts = entries
             .iter()
-            .filter_map(|entry| match &entry.data {
-                EntryData::TaskResult { outcome, .. } => outcome.as_ref(),
-                _ => None,
-            })
-            .collect();
+            .filter(|entry| matches!(entry.data, EntryData::Prompt { .. }))
+            .count();
         ensure!(
-            matches!(results.as_slice(), [task] if task.title == "Fixture child"
-                && task.thread.is_some() && task.status == TaskStatus::Completed),
-            "expected one successful child result: {results:?}"
+            prompts == 2
+                && !entries
+                    .iter()
+                    .any(|entry| matches!(entry.data, EntryData::TaskResult { .. })),
+            "something was pushed into the parent: {entries:?}"
         );
         Ok(())
     })
@@ -303,8 +303,48 @@ async fn delegation_through_the_cli_delivers_once_and_wakes_parent() -> Result<(
     result.context("delegation test timed out")?
 }
 
-/// Cancelling a running subagent through the CLI stops its child, and the
-/// parent receives exactly one cancelled result.
+/// A child's question ends the parent's wait, and the parent answers it
+/// through its task.
+#[tokio::test]
+async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let spawned = daemon
+            .cli(&["agent", "spawn", "--parent", &parent.to_string(), "ask"])
+            .await?;
+        let task = spawned
+            .lines()
+            .next()
+            .context("spawn printed nothing")?
+            .to_owned();
+        let waited = daemon.cli_status(&["agent", "wait", &task]).await?;
+        ensure!(
+            !waited.status.success()
+                && String::from_utf8_lossy(&waited.stderr).contains("Which colour?"),
+            "wait did not stop on the question: {waited:?}"
+        );
+        let shown = daemon
+            .cli(&["agent", "list", "--parent", &parent.to_string()])
+            .await?;
+        ensure!(shown.contains("question"), "list hid the question: {shown}");
+        daemon.cli(&["agent", "answer", &task, "teal"]).await?;
+        let result = daemon.cli(&["agent", "wait", &task]).await?;
+        ensure!(
+            result.trim() == "echo: colour teal",
+            "the child did not get the answer: {result:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("question test timed out")?
+}
+
+/// Cancelling a running subagent through the CLI stops its child.
 #[tokio::test]
 async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
     let daemon = Daemon::new()?;
@@ -341,28 +381,6 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
             waited["status"] == "cancelled",
             "task did not cancel: {waited}"
         );
-        loop {
-            let entries = client
-                .request(&ListEntries {
-                    thread: parent,
-                    anchor: EntryAnchor::Latest,
-                    limit: Some(30),
-                })
-                .await?
-                .entries;
-            let results: Vec<_> = entries
-                .iter()
-                .filter_map(|entry| match &entry.data {
-                    EntryData::TaskResult { outcome, .. } => outcome.as_ref(),
-                    _ => None,
-                })
-                .collect();
-            match results.as_slice() {
-                [] => time::sleep(Duration::from_millis(20)).await,
-                [outcome] if outcome.status == TaskStatus::Cancelled => break,
-                other => bail!("expected one cancelled result: {other:?}"),
-            }
-        }
         Ok(())
     })
     .await;
