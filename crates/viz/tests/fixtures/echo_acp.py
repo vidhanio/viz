@@ -16,6 +16,9 @@ class AuthRequired(Exception):
 
 
 system_prompt = ""
+# A session saved before viz saw it, which `session/load` replays.
+SAVED = "saved-session"
+SAVED_TURNS = (("first saved", "first answer"), ("second saved", "second answer"))
 # Run after the current response is sent, as output with no prompt running.
 after_response = []
 
@@ -26,7 +29,10 @@ def dispatch(method, params):
         return {
             "protocolVersion": params["protocolVersion"],
             "agentInfo": {"name": "viz-echo", "version": "1"},
-            "agentCapabilities": {"sessionCapabilities": {"systemPrompt": {}}},
+            "agentCapabilities": {
+                "loadSession": True,
+                "sessionCapabilities": {"systemPrompt": {}, "list": {}},
+            },
         }
     if method in ("session/new", "session/set_config_option"):
         response = {
@@ -49,6 +55,15 @@ def dispatch(method, params):
                 if block["type"] == "text"
             )
         return response
+    if method == "session/list":
+        return {"sessions": [{"sessionId": SAVED, "cwd": params["cwd"], "title": "Saved"}]}
+    if method == "session/load":
+        if params["sessionId"] != SAVED:
+            raise ValueError("unknown session")
+        for prompt, answer in SAVED_TURNS:
+            for kind, text in (("user_message_chunk", prompt), ("agent_message_chunk", answer)):
+                update(SAVED, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+        return {}
     if method == "session/prompt":
         prompt = "".join(
             block["text"] for block in params["prompt"] if block["type"] == "text"

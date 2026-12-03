@@ -213,7 +213,7 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunFailure>) -> Set
 }
 
 /// A terminal state and the corresponding transcript entry.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Settlement {
     pub(crate) status: EndStatus,
     pub(crate) end: RunEnd,
@@ -228,6 +228,21 @@ impl Settlement {
             viz_protocol::StopReason::Interrupted,
             Some("server was interrupted during the ACP turn; the prompt was not resent"),
         )
+    }
+
+    /// A turn that completed outside viz, with its answer.
+    #[must_use]
+    pub(crate) const fn imported(answer: String) -> Self {
+        Self {
+            status: EndStatus::Completed,
+            end: RunEnd {
+                stop_reason: Some(viz_protocol::StopReason::EndTurn),
+                error: None,
+                error_kind: RunErrorKind::General,
+                answer: Some(answer),
+                usage: None,
+            },
+        }
     }
 
     /// End a run whose settlement could not be stored in time.

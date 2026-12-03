@@ -464,6 +464,27 @@ pub(super) fn begin_unprompted(
     Ok((run, entry))
 }
 
+/// Records a run that already finished elsewhere, such as a turn imported
+/// from a harness's saved history, through the same settlement as a live run.
+/// It counts as seen: nobody was waiting for it.
+pub(super) fn record_finished(
+    db: &Connection,
+    thread: ThreadId,
+    prompt: &Prompt,
+    prompt_entry: EntryId,
+    settlement: Settlement,
+    prepared: &PreparedEntry,
+) -> Result<RunId, Error> {
+    let run = RunId::new();
+    db.execute(
+        "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
+         VALUES (?1, ?2, 'prompt', 'running', ?3, ?4)",
+        params![run, thread, store::json(prompt)?, prompt_entry],
+    )?;
+    settle(db, thread, run, settlement, prepared, true)?;
+    Ok(run)
+}
+
 pub(super) fn has_queue(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
     Ok(db
         .prepare_cached(

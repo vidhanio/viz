@@ -9,12 +9,13 @@ use std::{ops::Range, path::Path, sync::Arc};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use viz_protocol::{
-    HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions, Prompt, RunEnd,
-    RunId, ThreadId,
+    HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions, Prompt, ThreadId,
 };
 
 use super::{
     Workspace,
+    decisions::runs::Settlement,
+    runs,
     store::{self, NewThread, PreparedEntry, Publication, Publisher, SavedSession},
 };
 use crate::{acp, error::Error, wire::NewEntry};
@@ -171,8 +172,7 @@ struct ImportedTurn {
     start: (NewEntry, PreparedEntry),
     /// This turn's publications in [`ImportedTurns::entries`].
     entries: Range<usize>,
-    end: (NewEntry, PreparedEntry),
-    answer: String,
+    end: (Settlement, PreparedEntry),
 }
 
 struct ImportedTurns {
@@ -192,15 +192,9 @@ async fn prepare_turns(
         let start = NewEntry::Prompt {
             prompt: prompt.clone(),
         };
-        let end = NewEntry::Run(RunEnd {
-            stop_reason: Some(viz_protocol::StopReason::EndTurn),
-            error: None,
-            error_kind: viz_protocol::RunErrorKind::General,
-            answer: Some(turn.answer.clone()),
-            usage: None,
-        });
+        let end = Settlement::imported(turn.answer);
         let start_payload = PreparedEntry::stage(&ws.blobs, &start).await?;
-        let end_payload = PreparedEntry::stage(&ws.blobs, &end).await?;
+        let end_payload = PreparedEntry::stage(&ws.blobs, &NewEntry::Run(end.end.clone())).await?;
         let first = publisher.len();
         for output in turn.entries {
             publisher.push(ws, None, session, output).await?;
@@ -210,7 +204,6 @@ async fn prepare_turns(
             start: (start, start_payload),
             entries: first..publisher.len(),
             end: (end, end_payload),
-            answer: turn.answer,
         });
     }
     Ok(ImportedTurns {
@@ -230,18 +223,14 @@ fn persist_turns(
         for entry in &imported.entries[turn.entries.clone()] {
             entry.publish(db, thread, session)?;
         }
-        let end = store::append_entry(db, thread, &turn.end.0, &turn.end.1)?;
-        db.execute(
-            "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry, end_entry, answer)
-             VALUES (?1, ?2, 'prompt', 'completed', ?3, ?4, ?5, ?6)",
-            params![
-                RunId::new(),
-                thread,
-                store::json(&turn.prompt)?,
-                prompt,
-                end,
-                turn.answer
-            ],
+        let (settlement, prepared) = &turn.end;
+        runs::record_finished(
+            db,
+            thread,
+            &turn.prompt,
+            prompt,
+            settlement.clone(),
+            prepared,
         )?;
     }
     Ok(())
