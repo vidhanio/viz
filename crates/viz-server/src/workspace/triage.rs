@@ -28,7 +28,10 @@ impl Workspace {
             } else {
                 Housekeeping::Unarchive
             };
-            self.housekeep(&binding, command);
+            match self.workers.get(thread) {
+                Some(driver) => driver.housekeep(binding, command),
+                None => self.housekeep(&binding, command),
+            }
         }
         Ok(Triaged { prior, lifecycle })
     }

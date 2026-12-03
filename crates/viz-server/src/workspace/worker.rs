@@ -27,6 +27,7 @@ use super::{
     worktree::Placement,
 };
 use crate::{
+    acp::Housekeeping,
     error::Error,
     wire::NewEntry,
     workspace::decisions::{
@@ -117,6 +118,9 @@ enum Request {
         reply: oneshot::Sender<Result<(), Error>>,
     },
     Title(String),
+    /// Archive or unarchive the saved session once the worker has released
+    /// it, so only one process ever has the session open.
+    Housekeep(Box<store::Binding>, Housekeeping),
 }
 
 #[derive(Clone, Copy)]
@@ -259,6 +263,13 @@ impl Driver {
     /// Names the open session after the user's title once the worker is free.
     pub(super) fn title(&self, title: String) {
         let _ = self.inbox.send(Request::Title(title));
+    }
+
+    /// Applies `command` to the saved session once the worker is free.
+    pub(super) fn housekeep(&self, binding: store::Binding, command: Housekeeping) {
+        let _ = self
+            .inbox
+            .send(Request::Housekeep(Box::new(binding), command));
     }
 
     pub(super) async fn close(&self) {
@@ -440,7 +451,7 @@ impl Workspace {
     async fn handle_request(
         self: &Arc<Self>,
         thread: ThreadId,
-        driver: &Driver,
+        driver: &Arc<Driver>,
         slot: &mut SessionSlot,
         request: Request,
     ) {
@@ -475,6 +486,15 @@ impl Workspace {
                 }
             }
             Request::Title(title) => self.title_session(thread, slot, &title).await,
+            Request::Housekeep(binding, command) => {
+                if let Some(session) = &slot.current
+                    && let Err(error) = self.continue_idle(thread, driver, session).await
+                {
+                    tracing::error!(%thread, %error, "saving idle ACP output");
+                }
+                slot.close().await;
+                self.housekeep_now(&binding, command).await;
+            }
         }
     }
 

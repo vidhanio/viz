@@ -1,7 +1,7 @@
 //! Open and configure the worker's ACP session and persist its latest view.
 //! Session notifications are read by the worker that owns the process.
 
-use std::{path::Path, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use tokio::sync::watch;
@@ -265,26 +265,40 @@ impl Workspace {
 
 impl Workspace {
     /// Deletes or archives a thread's saved harness session in the
-    /// background, where the harness supports it.
-    pub(super) fn housekeep(&self, binding: &Binding, command: Housekeeping) {
-        let (Some(id), Some(config)) = (
-            binding.session.session_id.clone(),
-            self.harnesses.get(&binding.harness).cloned(),
-        ) else {
+    /// background, where the harness supports it. Only for a session no
+    /// worker holds: a live one goes through [`Driver::housekeep`].
+    ///
+    /// [`Driver::housekeep`]: super::worker::Driver::housekeep
+    pub(super) fn housekeep(self: &Arc<Self>, binding: &Binding, command: Housekeeping) {
+        let Some(saved) = SavedRef::of(binding) else {
             return;
         };
-        let cwd = binding.checkout.cwd.clone();
-        let harnesses = Arc::clone(&self.harness_processes);
-        self.jobs.spawn(async move {
-            match housekeep(&harnesses, &config, Path::new(&cwd), &id, command).await {
-                Ok(done) => {
-                    tracing::debug!(session = %id, ?command, done, "ACP session housekeeping");
-                }
-                Err(error) => {
-                    tracing::warn!(session = %id, ?command, %error, "ACP session housekeeping");
-                }
+        let ws = Arc::clone(self);
+        self.jobs
+            .spawn(async move { ws.housekeep_saved(&saved, command).await });
+    }
+
+    /// Applies `command` to the thread's saved session through a short-lived
+    /// harness process.
+    pub(super) async fn housekeep_now(&self, binding: &Binding, command: Housekeeping) {
+        if let Some(saved) = SavedRef::of(binding) {
+            self.housekeep_saved(&saved, command).await;
+        }
+    }
+
+    async fn housekeep_saved(&self, saved: &SavedRef, command: Housekeeping) {
+        let Some(config) = self.harnesses.get(&saved.harness) else {
+            return;
+        };
+        let id = &saved.session;
+        match housekeep(&self.harness_processes, config, &saved.cwd, id, command).await {
+            Ok(done) => {
+                tracing::debug!(session = %id, ?command, done, "ACP session housekeeping");
             }
-        });
+            Err(error) => {
+                tracing::warn!(session = %id, ?command, %error, "ACP session housekeeping");
+            }
+        }
     }
 
     /// Names the thread's open session after the user's title.
@@ -427,4 +441,21 @@ pub(super) fn persist_snapshot(
         params![thread, store::json(&session)?, title, model, thinking],
     )?;
     Ok(relist)
+}
+
+/// A thread's saved harness session, as housekeeping addresses it.
+struct SavedRef {
+    harness: String,
+    session: String,
+    cwd: PathBuf,
+}
+
+impl SavedRef {
+    fn of(binding: &Binding) -> Option<Self> {
+        Some(Self {
+            harness: binding.harness.clone(),
+            session: binding.session.session_id.clone()?,
+            cwd: PathBuf::from(&binding.checkout.cwd),
+        })
+    }
 }
