@@ -295,6 +295,12 @@ fn client(
     })
 }
 
+#[cfg(not(feature = "tui"))]
+fn tui(_config: Option<&Path>, _args: TuiArgs) -> Result<()> {
+    Err(Error::NoTui)
+}
+
+#[cfg(feature = "tui")]
 fn tui(config: Option<&Path>, args: TuiArgs) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error::NotATerminal);

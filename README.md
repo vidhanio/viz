@@ -59,7 +59,7 @@ Status: early.
 - One SQLite database per environment, with numbered migrations that upgrade existing databases.
 - Local clients use a private `0600` Unix socket, and remote clients tunnel over SSH. The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
 - A generated JSON Schema for the wire protocol lives in [`protocol/schema.json`](protocol/schema.json).
-- A Nix flake with a Home Manager module, plus a headless package without the desktop app.
+- A Nix flake with a Home Manager module, plus a headless package without the desktop app or terminal client.
 - Secrets in the config can be inline, read from a file, or read from the environment.
 
 ## Run
@@ -81,7 +81,7 @@ Clients default to a private Unix socket. To connect across hosts, configure an 
 
 The server runs in the foreground, supports `Type=notify`, and shuts down on SIGTERM. A systemd socket activation unit can pass in one Unix listener with mode `0600`. Otherwise, the server binds and secures its socket itself. Configuration changes take effect on restart.
 
-With Home Manager, import `inputs.viz.homeModules.default`. On a headless machine, use the `headless` package, which leaves out the desktop app. Set `programs.viz.enable = true` and translate the example into `programs.viz.settings`. See [`nix/home-module.nix`](nix/home-module.nix) for the module's options and examples.
+With Home Manager, import `inputs.viz.homeModules.default`. On a headless machine, use the `headless` package, which leaves out the desktop app and the terminal client. Set `programs.viz.enable = true` and translate the example into `programs.viz.settings`. See [`nix/home-module.nix`](nix/home-module.nix) for the module's options and examples.
 
 ## Terminal client
 

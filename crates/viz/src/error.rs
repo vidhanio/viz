@@ -17,8 +17,12 @@ pub enum Error {
     Client(#[from] viz_client::Error),
     #[error(transparent)]
     Server(#[from] viz_server::ServeError),
+    #[cfg(feature = "tui")]
     #[error(transparent)]
     Tui(#[from] viz_tui::TuiError),
+    #[cfg(not(feature = "tui"))]
+    #[error("this viz was built without the terminal client; run `viz --help` for its commands")]
+    NoTui,
     #[error("starting Tokio")]
     Runtime(#[source] io::Error),
     #[error("reading {0}")]
@@ -40,6 +44,7 @@ pub enum Error {
     #[error("encoding JSON")]
     Json(#[from] serde_json::Error),
 
+    #[cfg(feature = "tui")]
     #[error("the TUI needs a terminal; use `viz send` to send a prompt from a script")]
     NotATerminal,
     #[error("nothing to send")]
