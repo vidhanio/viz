@@ -269,10 +269,9 @@ async fn execute_rpc<M: Method>(
             }
             Err(error.into())
         }
-        Err(elapsed) => {
-            client.close();
-            Err(elapsed.into())
-        }
+        // The link stays up: other calls share it, and its heartbeat
+        // notices a dead peer. The late reply is dropped.
+        Err(elapsed) => Err(elapsed.into()),
     }
 }
 

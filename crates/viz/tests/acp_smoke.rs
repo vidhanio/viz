@@ -60,6 +60,28 @@ impl Daemon {
         }
     }
 
+    /// Runs the `viz` CLI against this daemon, as an agent's shell would,
+    /// and returns its standard output.
+    async fn cli(&self, args: &[&str]) -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_viz"))
+            .args(args)
+            .env_clear()
+            .env("VIZ_SOCKET", &self.socket)
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path())
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .context("running the viz CLI")?;
+        ensure!(
+            output.status.success(),
+            "viz {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
     fn spawn(&self) -> Result<Child> {
         Command::new(env!("CARGO_BIN_EXE_viz"))
             .arg("server")
@@ -279,6 +301,73 @@ async fn delegation_through_the_cli_delivers_once_and_wakes_parent() -> Result<(
     .await;
     stop(&mut server).await?;
     result.context("delegation test timed out")?
+}
+
+/// Cancelling a running subagent through the CLI stops its child, and the
+/// parent receives exactly one cancelled result.
+#[tokio::test]
+async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let spawned = daemon
+            .cli(&[
+                "agent",
+                "spawn",
+                "--json",
+                "--parent",
+                &parent.to_string(),
+                &format!("hold {}", release.display()),
+            ])
+            .await?;
+        let task: serde_json::Value = serde_json::from_str(&spawned)?;
+        let task = task["id"]
+            .as_str()
+            .context("spawn printed no task id")?
+            .to_owned();
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon.cli(&["agent", "cancel", &task]).await?;
+        fs::write(&release, "")?;
+        let waited = daemon.cli(&["agent", "wait", "--json", &task]).await?;
+        let waited: serde_json::Value = serde_json::from_str(&waited)?;
+        ensure!(
+            waited["status"] == "cancelled",
+            "task did not cancel: {waited}"
+        );
+        loop {
+            let entries = client
+                .request(&ListEntries {
+                    thread: parent,
+                    anchor: EntryAnchor::Latest,
+                    limit: Some(30),
+                })
+                .await?
+                .entries;
+            let results: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match &entry.data {
+                    EntryData::TaskResult { outcome, .. } => outcome.as_ref(),
+                    _ => None,
+                })
+                .collect();
+            match results.as_slice() {
+                [] => time::sleep(Duration::from_millis(20)).await,
+                [outcome] if outcome.status == TaskStatus::Cancelled => break,
+                other => bail!("expected one cancelled result: {other:?}"),
+            }
+        }
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("cancel test timed out")?
 }
 
 /// Input sent while a turn is stuck in a long command waits in the thread's

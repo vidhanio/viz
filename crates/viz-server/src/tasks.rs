@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{task::JoinHandle, time};
+use tokio::{sync::watch, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     CancelTask, DelegateTask, IdempotencyKey, LaunchThread, ListTasks, Prompt, PromptAttachment,
@@ -51,8 +51,9 @@ pub(crate) struct Tasks {
     shutdown: CancellationToken,
     /// Tasks with a driver running.
     driving: Mutex<HashSet<TaskId>>,
-    /// Tasks whose child this process has told to stop.
-    stopped: Mutex<HashSet<TaskId>>,
+    /// Wakes drivers waiting on a child, so a cancelled task stops its child
+    /// now instead of after the current wait.
+    cancelled: watch::Sender<()>,
 }
 
 impl std::fmt::Debug for Tasks {
@@ -68,7 +69,7 @@ impl Tasks {
             peers,
             shutdown: CancellationToken::new(),
             driving: Mutex::default(),
-            stopped: Mutex::default(),
+            cancelled: watch::Sender::new(()),
         })
     }
 
@@ -149,7 +150,7 @@ impl Tasks {
         parent: Option<ThreadId>,
     ) -> Result<Task, Error> {
         let task = self.workspace.stop_task(id, parent).await?;
-        self.stop_child(&task);
+        self.cancelled.send_replace(());
         Ok(self.wire(&task))
     }
 
@@ -158,9 +159,6 @@ impl Tasks {
             match self.workspace.owed_tasks().await {
                 Ok(tasks) => {
                     for task in tasks {
-                        if task.stop {
-                            self.stop_child(&task);
-                        }
                         if self.claim(task.id) {
                             self.spawn_driver(task.id);
                         }
@@ -222,6 +220,9 @@ impl Tasks {
 
     /// Takes the task's next step, returning whether it is done.
     async fn step(&self, id: TaskId) -> Result<bool, Error> {
+        // Subscribed before the read, so a cancel after it still interrupts
+        // the wait below.
+        let mut cancelled = self.cancelled.subscribe();
         let Some(task) = self.workspace.task(id).await? else {
             return Ok(true);
         };
@@ -231,6 +232,18 @@ impl Tasks {
         if task.status.is_settled() {
             self.workspace.deliver_task(id).await?;
             return Ok(true);
+        }
+        if task.environment != self.peers.local && self.peers.get(&task.environment).is_none() {
+            let outcome = if task.stop {
+                Outcome::of(TaskStatus::Cancelled)
+            } else {
+                Outcome::failed(format!(
+                    "environment {} is no longer configured",
+                    task.environment
+                ))
+            };
+            self.settle(id, outcome).await?;
+            return Ok(false);
         }
         let Some(child) = task.thread else {
             if task.stop {
@@ -246,7 +259,16 @@ impl Tasks {
             }
             return Ok(false);
         };
-        match self.wait(&task.environment, child).await {
+        // A stop is re-sent on every step until the child is seen to end, so
+        // it survives a partition and a restart.
+        if task.stop {
+            self.stop_child(&task.environment, child).await?;
+        }
+        let waited = tokio::select! {
+            waited = self.wait(&task.environment, child) => waited,
+            _ = cancelled.changed(), if !task.stop => return Ok(false),
+        };
+        match waited {
             Ok(waited) if waited.timed_out => {}
             Ok(waited) => {
                 let outcome = Outcome::from_run(task.stop, waited.run.map(|run| run.state));
@@ -345,39 +367,20 @@ impl Tasks {
         }
     }
 
-    /// Tells a stopped task's child to stop, once per process.
-    fn stop_child(&self, task: &StoredTask) {
-        let Some(thread) = task.thread.filter(|_| task.stop && !task.delivered) else {
-            return;
-        };
-        if !self
-            .stopped
-            .lock()
-            .expect("tasks lock poisoned")
-            .insert(task.id)
-        {
-            return;
+    /// Tells a cancelled task's child to stop its turn and drop its queue.
+    async fn stop_child(&self, environment: &str, thread: ThreadId) -> Result<(), Error> {
+        if environment == self.peers.local {
+            return self.workspace.stop(thread, StopScope::All).await;
         }
-        let (workspace, peers) = (Arc::clone(&self.workspace), Arc::clone(&self.peers));
-        let environment = task.environment.clone();
-        let id = task.id;
-        tokio::spawn(async move {
-            let stopped = if environment == peers.local {
-                workspace.stop(thread, StopScope::All).await
-            } else {
-                let stop = StopThread {
-                    thread,
-                    scope: StopScope::All,
-                };
-                peers
-                    .call(&environment, &stop, Duration::ZERO)
-                    .await
-                    .map(drop)
-            };
-            if let Err(error) = stopped {
-                tracing::warn!(task = %id, %error, "stopping a cancelled task's child");
-            }
-        });
+        let stop = StopThread {
+            thread,
+            scope: StopScope::All,
+        };
+        match self.peers.call(environment, &stop, Duration::ZERO).await {
+            // The child is gone; the wait reports how it ended.
+            Err(error) if error.rejected() => Ok(()),
+            result => result.map(drop),
+        }
     }
 }
 
