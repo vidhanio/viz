@@ -151,14 +151,11 @@
                 # Each registration calls back into `viz` at completion time, so
                 # ids come live from the server.
                 postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
-                  for shell in bash fish zsh nushell; do
-                    COMPLETE=$shell $out/bin/viz > viz.$shell
-                  done
                   installShellCompletion --cmd viz \
-                    --bash viz.bash \
-                    --fish viz.fish \
-                    --zsh viz.zsh \
-                    --nushell viz.nushell
+                    --bash <(COMPLETE=bash $out/bin/viz) \
+                    --fish <(COMPLETE=fish $out/bin/viz) \
+                    --zsh <(COMPLETE=zsh $out/bin/viz) \
+                    --nushell <(COMPLETE=nushell $out/bin/viz)
                 '';
                 postFixup = ''
                   wrapProgram $out/bin/viz ${
