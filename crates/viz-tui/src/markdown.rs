@@ -8,7 +8,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use tui_markdown::{AlertKind, Options, StyleSheet, from_str_with_options};
-use viz_client::markdown::{Outline, SpanKind};
+use viz_draft_markdown::{Outline, SpanKind};
 
 use super::theme;
 

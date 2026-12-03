@@ -1152,10 +1152,10 @@ impl App {
         self.refresh_completion();
     }
 
-    fn editor_outline(&self) -> viz_client::markdown::Outline {
+    fn editor_outline(&self) -> viz_draft_markdown::Outline {
         let text = self.editor.text();
         let mentions = completion::mention_ranges(text, &self.mentions);
-        viz_client::markdown::Outline::parse(text, &mentions)
+        viz_draft_markdown::Outline::parse(text, &mentions)
     }
 
     fn editor_enter(&mut self) {
@@ -1164,7 +1164,7 @@ impl App {
         if let Some(rep) = outline.enter_edit(
             self.editor.text(),
             cursor..cursor,
-            viz_client::markdown::EnterMode::Plain,
+            viz_draft_markdown::EnterMode::Plain,
         ) {
             self.editor
                 .apply_replacement(rep.range, &rep.text, rep.selection.end);
@@ -1179,7 +1179,7 @@ impl App {
         if let Some(rep) = outline.enter_edit(
             self.editor.text(),
             cursor..cursor,
-            viz_client::markdown::EnterMode::Newline,
+            viz_draft_markdown::EnterMode::Newline,
         ) {
             self.editor
                 .apply_replacement(rep.range, &rep.text, rep.selection.end);
@@ -1194,14 +1194,14 @@ impl App {
         match outline.tab_edit(
             self.editor.text(),
             cursor..cursor,
-            viz_client::markdown::IndentDirection::Indent,
+            viz_draft_markdown::IndentDirection::Indent,
         ) {
-            viz_client::markdown::TabOutcome::Replace(rep) => {
+            viz_draft_markdown::TabOutcome::Replace(rep) => {
                 self.editor
                     .apply_replacement(rep.range, &rep.text, rep.selection.end);
             }
-            viz_client::markdown::TabOutcome::Consumed => {}
-            viz_client::markdown::TabOutcome::Unhandled => self.refresh_completion(),
+            viz_draft_markdown::TabOutcome::Consumed => {}
+            viz_draft_markdown::TabOutcome::Unhandled => self.refresh_completion(),
         }
     }
 
@@ -1211,14 +1211,14 @@ impl App {
         match outline.tab_edit(
             self.editor.text(),
             cursor..cursor,
-            viz_client::markdown::IndentDirection::Outdent,
+            viz_draft_markdown::IndentDirection::Outdent,
         ) {
-            viz_client::markdown::TabOutcome::Replace(rep) => {
+            viz_draft_markdown::TabOutcome::Replace(rep) => {
                 self.editor
                     .apply_replacement(rep.range, &rep.text, rep.selection.end);
             }
-            viz_client::markdown::TabOutcome::Consumed
-            | viz_client::markdown::TabOutcome::Unhandled => self.cycle_thinking(),
+            viz_draft_markdown::TabOutcome::Consumed
+            | viz_draft_markdown::TabOutcome::Unhandled => self.cycle_thinking(),
         }
     }
 

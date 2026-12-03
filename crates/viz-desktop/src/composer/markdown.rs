@@ -1,11 +1,11 @@
 //! Desktop Markdown decorations and Rune keyboard adapter for the live
-//! composer draft, backed by [`viz_client::markdown`].
+//! composer draft, backed by [`viz_draft_markdown`].
 
 use std::ops::Range;
 
 use rune::{Color, Key, KeyEvent, Span, TextEdit};
 use rune_kit::syntax::highlight;
-use viz_client::markdown::{
+use viz_draft_markdown::{
     EnterMode, IndentDirection, Outline, SpanKind, TabOutcome, TextReplacement, toggle_wrap,
     wrap_selection,
 };

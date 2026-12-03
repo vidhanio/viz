@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 nucleo-matcher.workspace = true
-pulldown-cmark.workspace = true
 sha2.workspace = true
 bytes.workspace = true
 serde.workspace = true

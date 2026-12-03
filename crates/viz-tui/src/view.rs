@@ -282,7 +282,7 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     let layout = app.editor.layout(usize::from(text_width));
     let text = app.editor.text();
     let mentions = completion::mention_ranges(text, &app.mentions);
-    let outline = viz_client::markdown::Outline::parse(text, &mentions);
+    let outline = viz_draft_markdown::Outline::parse(text, &mentions);
     let lines = layout
         .rows
         .iter()
