@@ -465,7 +465,6 @@ pub enum AgentStanding {
     Done,
     Failed,
     Stopped,
-    Unreachable,
 }
 
 impl AgentStanding {
@@ -475,9 +474,8 @@ impl AgentStanding {
         child: Option<&viz_protocol::ThreadSummary>,
     ) -> Self {
         use viz_protocol::TaskStatus;
-        if !task.reachable {
-            return Self::Unreachable;
-        }
+        // The durable status, whatever the link: a task finished on a peer
+        // that is now down is still done, and a running one stays cancellable.
         match task.status {
             TaskStatus::Pending => Self::Queued,
             TaskStatus::Running if child.is_some_and(Self::has_question) => Self::Question,
@@ -515,14 +513,12 @@ impl AgentStanding {
             (Self::Done, true) => "Done",
             (Self::Failed, true) => "Failed",
             (Self::Stopped, true) => "Stopped",
-            (Self::Unreachable, true) => "Unreachable",
             (Self::Queued, false) => "queued",
             (Self::Working, false) => "working",
             (Self::Question, false) => "has a question",
             (Self::Done, false) => "done",
             (Self::Failed, false) => "failed",
             (Self::Stopped, false) => "stopped",
-            (Self::Unreachable, false) => "unreachable",
         }
     }
 
@@ -857,6 +853,29 @@ mod tests {
         call.payload = payload;
         call.status = status;
         call
+    }
+
+    /// A lost link does not hide a task's durable outcome or its cancel.
+    #[test]
+    fn task_standing_ignores_the_link() {
+        use viz_protocol::{Task, TaskId, TaskStatus, ThreadId};
+        let task = |status| Task {
+            id: TaskId::from_u128(1),
+            parent: ThreadId::from_u128(2),
+            environment: "peer".into(),
+            thread: None,
+            status,
+            reachable: false,
+            title: "remote".into(),
+            result: None,
+            error: None,
+        };
+        assert_eq!(
+            AgentStanding::for_task(&task(TaskStatus::Completed), None),
+            AgentStanding::Done
+        );
+        let running = AgentStanding::for_task(&task(TaskStatus::Running), None);
+        assert!(running.active(), "{running:?}");
     }
 
     #[test]

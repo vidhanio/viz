@@ -140,7 +140,7 @@ impl SubagentRow<'_> {
             AgentStanding::Working | AgentStanding::Question => t.accent,
             AgentStanding::Failed => t.danger,
             AgentStanding::Done => t.success,
-            AgentStanding::Queued | AgentStanding::Stopped | AgentStanding::Unreachable => t.muted,
+            AgentStanding::Queued | AgentStanding::Stopped => t.muted,
         };
         (self.standing.label(true), ink, false)
     }

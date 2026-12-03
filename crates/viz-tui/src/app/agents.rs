@@ -22,7 +22,7 @@ const fn report(standing: Standing) -> osc::State {
         Standing::Queued | Standing::Working => osc::State::Working,
         Standing::Question => osc::State::Blocked(osc::Blocked::Question),
         Standing::Done => osc::State::Done,
-        Standing::Failed | Standing::Unreachable => osc::State::Error,
+        Standing::Failed => osc::State::Error,
         Standing::Stopped => osc::State::Idle,
     }
 }
