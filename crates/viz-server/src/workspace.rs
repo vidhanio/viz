@@ -21,6 +21,7 @@ pub(crate) mod runs;
 mod runtime;
 mod scratch;
 mod sessions;
+mod state_dir;
 pub(crate) mod store;
 mod tasks;
 mod thread;
@@ -62,6 +63,11 @@ pub(crate) struct Workspace {
     /// Concurrent WAL reader pool paired with a serialized synchronous SQLite
     /// writer thread.
     pub(crate) db: Database,
+    /// The lock on the state directory, held for the server's lifetime.
+    state: state_dir::StateDir,
+    /// The database file opened at startup; cleanup refuses to run against
+    /// any other.
+    identity: state_dir::DbIdentity,
     pub(crate) environment: String,
     cwd: PathBuf,
     dir: PathBuf,
@@ -108,6 +114,10 @@ impl Workspace {
             .await
             .with_context(|| format!("creating workspace directory {}", dir.display()))?;
         let dir = tokio::fs::canonicalize(&dir).await?;
+        let state = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || state_dir::StateDir::claim(&dir)).await??
+        };
         let worktrees = dir.join("worktrees");
         tokio::fs::create_dir_all(&worktrees)
             .await
@@ -118,14 +128,24 @@ impl Workspace {
             .unwrap_or_else(|_| config.cwd.clone());
         let leases = Arc::new(ResourceLeases::default());
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
-        let path = dir.join("workspace.sqlite3");
-        let db = tokio::task::spawn_blocking(move || Database::open(&path)).await??;
+        let path = state.database().to_owned();
+        let (db, identity) = tokio::task::spawn_blocking(move || {
+            let db = Database::open(&path)?;
+            let identity = state_dir::DbIdentity::of(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            anyhow::Ok((db, identity))
+        })
+        .await??;
         let closing = CancellationToken::new();
         let scratch = scratch::root(&dir, &closing).await?;
-        reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
+        if !state.is_fresh() {
+            reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
+        }
         db.write(|tx| runs::recover(tx)).await?;
         Ok(Arc::new(Self {
             db,
+            state,
+            identity,
             environment: config.environment.clone(),
             cwd,
             dir,

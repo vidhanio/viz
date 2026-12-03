@@ -270,6 +270,14 @@ impl Workspace {
         if let Err(error) = self.release_worktrees().await {
             tracing::warn!(%error, "releasing deleted thread worktrees");
         }
+        if !self.identity.matches(self.state.database()) {
+            tracing::error!(
+                database = %self.state.database().display(),
+                "the workspace database is no longer the file opened at startup; \
+                 skipping cleanup until the server restarts"
+            );
+            return;
+        }
         if let Err(error) = self.gc_blobs().await {
             tracing::warn!(%error, "collecting unreferenced attachment blobs");
         }
