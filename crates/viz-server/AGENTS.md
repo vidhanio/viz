@@ -2,7 +2,7 @@
 
 Follow the root `AGENTS.md` first.
 
-- **Migrations.** Every SQLite schema change is the next numbered file under `toasty/migrations/`, registered by ID and filename in `toasty/history.toml` for `toasty::embed_migrations!("toasty")`. Existing databases must upgrade cleanly. Check this against a copy of a real state database, never the original.
+- **Migrations.** Every SQLite schema change is the next numbered file under `migrations/`, listed in `workspace/db.rs` and applied with `rusqlite_migration` (tracked in `PRAGMA user_version`). Name tables and files for what they hold, never with version suffixes; a table rebuild uses a temporary `new_<table>` name. Existing databases must upgrade cleanly. Check this against a copy of a real state database, never the original.
 - **Wire schema.** After any protocol change, regenerate the schema and commit it with the change:
 
   ```sh

@@ -1,10 +1,10 @@
-//! Thread bindings, persisted session metadata, and projected summaries.
+//! Thread records, their persisted session, and projected summaries.
 
-use serde::{Deserialize, Serialize};
-use toasty::{Executor, Model};
-use viz_protocol::ThreadUpdated;
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use viz_protocol::{Lifecycle, Standing, ThreadUpdated};
 
-use super::{super::git::Reservations, from_json, json, lifecycle, now};
+use super::{super::git::Reservations, json, lifecycle, now};
 use crate::{
     acp::{Desired, Selection},
     error::Error,
@@ -30,19 +30,38 @@ pub(in crate::workspace) enum Handoff {
     Reopened,
 }
 
+/// What the server keeps about a thread's ACP session.
+///
+/// The harness's options and commands are a cache of what it last reported;
+/// one this version cannot read is dropped and reported again when the session
+/// opens, rather than making the thread unreadable.
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(in crate::workspace) struct SavedSession {
     pub(in crate::workspace) session_id: Option<String>,
+    #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) options: Vec<ConfigOption>,
+    #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) commands: Vec<Command>,
     pub(in crate::workspace) desired: Desired,
     pub(in crate::workspace) images: bool,
+    #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) usage: Option<Usage>,
     /// The harness's latest title for the session.
     pub(in crate::workspace) title: Option<String>,
     pub(in crate::workspace) selection: Option<Selection>,
     /// The earlier turns the next prompt must carry, and why.
     pub(in crate::workspace) handoff: Option<Handoff>,
+}
+
+/// Reads a cached value, or its default when this version cannot.
+pub(in crate::workspace) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Debug)]
@@ -55,14 +74,6 @@ pub(in crate::workspace) struct Binding {
     pub(in crate::workspace) session: SavedSession,
 }
 
-impl Binding {
-    pub(in crate::workspace) fn is_local_origin(&self, environment: &str) -> bool {
-        self.parent_environment
-            .as_deref()
-            .is_none_or(|origin| origin == environment)
-    }
-}
-
 /// A change of metadata as reported to the client.
 pub(in crate::workspace) fn updated(prior: &Metadata, next: &Metadata) -> ThreadUpdated {
     ThreadUpdated {
@@ -73,18 +84,8 @@ pub(in crate::workspace) fn updated(prior: &Metadata, next: &Metadata) -> Thread
     }
 }
 
-/// A thread's user metadata, and whether it runs in a linked worktree.
-pub(in crate::workspace) async fn metadata(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-) -> Result<(Metadata, bool), Error> {
-    let record = StoredThread::require(db, thread).await?;
-    let linked = record.worktree.is_some();
-    Ok((record.metadata(), linked))
-}
-
-pub(in crate::workspace) async fn save_metadata(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn save_metadata(
+    db: &Connection,
     thread: ThreadId,
     metadata: &Metadata,
 ) -> Result<(), Error> {
@@ -92,92 +93,79 @@ pub(in crate::workspace) async fn save_metadata(
         Title::Derived(title) => (title, false),
         Title::User(title) => (title, true),
     };
-    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .update()
-        .title(title.as_str())
-        .user_title(user)
-        .project(metadata.project.clone())
-        .exec(db)
-        .await?;
+    db.execute(
+        "UPDATE threads SET title = ?2, user_title = ?3, project = ?4 WHERE id = ?1",
+        params![thread, title, user, metadata.project],
+    )?;
     Ok(())
 }
 
-#[derive(Debug, Model)]
-#[table = "threads"]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "separate flags mirror existing SQLite columns"
-)]
+/// One row of `threads`.
+#[derive(Debug)]
 pub(in crate::workspace) struct StoredThread {
-    #[key]
-    id: Vec<u8>,
+    pub(in crate::workspace) id: ThreadId,
     pub(in crate::workspace) title: String,
     pub(in crate::workspace) user_title: bool,
     harness: String,
     cwd: String,
     pub(in crate::workspace) project: Option<String>,
-    worktree: Option<String>,
-    parent: Option<Vec<u8>>,
+    pub(in crate::workspace) worktree: Option<String>,
+    parent: Option<ThreadId>,
     parent_environment: Option<String>,
-    archived: bool,
-    pub(in crate::workspace) unread: bool,
+    lifecycle: Lifecycle,
     pub(in crate::workspace) updated_at: i64,
-    pub(in crate::workspace) session: String,
+    session: String,
     pub(in crate::workspace) model: Option<String>,
     pub(in crate::workspace) thinking: Option<String>,
     pub(in crate::workspace) setup_failed: bool,
-    settled_at: Option<i64>,
-    pub(super) last_input_at: Option<i64>,
+    pub(in crate::workspace) last_input_at: Option<i64>,
 }
 
+const COLUMNS: &str = "id, title, user_title, harness, cwd, project, worktree, parent, \
+     parent_environment, archived, unread, updated_at, session, model, thinking, setup_failed, \
+     settled_at, last_input_at";
+
 impl StoredThread {
-    pub(in crate::workspace) async fn require(
-        db: &mut dyn Executor,
-        id: ThreadId,
-    ) -> Result<Self, Error> {
-        Self::filter_by_id(id.as_uuid().as_bytes().to_vec())
-            .first()
-            .exec(db)
-            .await?
-            .ok_or(Error::NoThread(id))
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            user_title: row.get(2)?,
+            harness: row.get(3)?,
+            cwd: row.get(4)?,
+            project: row.get(5)?,
+            worktree: row.get(6)?,
+            parent: row.get(7)?,
+            parent_environment: row.get(8)?,
+            lifecycle: Lifecycle {
+                standing: row
+                    .get::<_, Option<i64>>(16)?
+                    .map_or(Standing::Open, |at| Standing::Settled { at }),
+                archived: row.get(9)?,
+                unread: row.get(10)?,
+            },
+            updated_at: row.get(11)?,
+            session: row.get(12)?,
+            model: row.get(13)?,
+            thinking: row.get(14)?,
+            setup_failed: row.get(15)?,
+            last_input_at: row.get(17)?,
+        })
     }
 
-    pub(super) const fn lifecycle(&self) -> viz_protocol::Lifecycle {
-        use viz_protocol::{Lifecycle, Standing};
-        let standing = match self.settled_at {
-            Some(at) => Standing::Settled { at },
-            None => Standing::Open,
-        };
-        Lifecycle {
-            standing,
-            archived: self.archived,
-            unread: self.unread,
-        }
+    pub(in crate::workspace) fn find(db: &Connection, id: ThreadId) -> Result<Option<Self>, Error> {
+        Ok(db
+            .prepare_cached(&format!("SELECT {COLUMNS} FROM threads WHERE id = ?1"))?
+            .query_row([id], Self::from_row)
+            .optional()?)
     }
 
-    pub(in crate::workspace) async fn touch(
-        &mut self,
-        db: &mut dyn Executor,
-        change: impl FnOnce(&viz_protocol::Lifecycle) -> viz_protocol::Lifecycle,
-    ) -> Result<(), Error> {
-        use viz_protocol::Standing;
-        let current = self.lifecycle();
-        let next = change(&current);
-        let update = self.update().updated_at(now());
-        let update = if next == current {
-            update
-        } else {
-            let settled_at = match next.standing {
-                Standing::Open => None,
-                Standing::Settled { at } => Some(at),
-            };
-            update
-                .settled_at(settled_at)
-                .archived(next.archived)
-                .unread(next.unread)
-        };
-        update.exec(db).await?;
-        Ok(())
+    pub(in crate::workspace) fn require(db: &Connection, id: ThreadId) -> Result<Self, Error> {
+        Self::find(db, id)?.ok_or(Error::NoThread(id))
+    }
+
+    pub(in crate::workspace) fn lifecycle(&self) -> Lifecycle {
+        self.lifecycle.clone()
     }
 
     pub(in crate::workspace) fn metadata(&self) -> Metadata {
@@ -191,152 +179,32 @@ impl StoredThread {
         }
     }
 
-    pub(in crate::workspace) fn saved_session(&self) -> Result<SavedSession, Error> {
-        from_json(&self.session)
+    pub(in crate::workspace) fn saved_session(&self) -> SavedSession {
+        decode_session(self.id, &self.session)
     }
 
-    pub(in crate::workspace) fn into_binding(self) -> Result<Binding, Error> {
-        Ok(Binding {
+    pub(in crate::workspace) fn into_binding(self) -> Binding {
+        Binding {
+            session: decode_session(self.id, &self.session),
             harness: self.harness,
             checkout: Checkout {
                 cwd: self.cwd,
                 worktree: self.worktree,
             },
             project: self.project,
-            parent: self
-                .parent
-                .map(|id| uuid::Uuid::from_slice(&id).map(ThreadId::from_uuid))
-                .transpose()
-                .map_err(Error::corrupt)?,
+            parent: self.parent,
             parent_environment: self.parent_environment,
-            session: from_json(&self.session)?,
-        })
-    }
-}
-
-pub(in crate::workspace) async fn thread_cwd(
-    db: &mut dyn toasty::Executor,
-    thread: ThreadId,
-) -> Result<String, Error> {
-    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .select(StoredThread::fields().cwd())
-        .first()
-        .exec(db)
-        .await?
-        .ok_or(Error::NoThread(thread))
-}
-
-pub(in crate::workspace) struct NewThread<'a> {
-    pub(in crate::workspace) harness: &'a str,
-    pub(in crate::workspace) checkout: &'a Checkout,
-    pub(in crate::workspace) project: Option<&'a str>,
-    pub(in crate::workspace) parent: Option<ThreadId>,
-    pub(in crate::workspace) parent_environment: Option<&'a str>,
-    pub(in crate::workspace) title: Option<&'a str>,
-    pub(in crate::workspace) session: SavedSession,
-}
-
-pub(in crate::workspace) async fn create_thread_record(
-    reservations: &Reservations,
-    db: &mut dyn Executor,
-    new: &NewThread<'_>,
-) -> Result<ThreadId, Error> {
-    reservations.admit_checkout(new.checkout)?;
-    let id = ThreadId::new();
-    StoredThread::create()
-        .id(id.as_uuid().as_bytes().to_vec())
-        .harness(new.harness)
-        .cwd(new.checkout.cwd.as_str())
-        .project(new.project.map(str::to_owned))
-        .worktree(new.checkout.worktree.clone())
-        .parent(
-            new.parent
-                .map(|parent| parent.as_uuid().as_bytes().to_vec()),
-        )
-        .parent_environment(new.parent_environment.map(str::to_owned))
-        .title(new.title.unwrap_or_default())
-        .user_title(new.title.is_some())
-        .session(json(&new.session)?)
-        .updated_at(now())
-        .archived(false)
-        .unread(false)
-        .setup_failed(false)
-        .exec(db)
-        .await?;
-    Ok(id)
-}
-
-/// Raw persisted thread record ready to be enriched with harness labels and
-/// worktree Git branches outside any database lock.
-pub(in crate::workspace) struct ThreadRecord {
-    pub(in crate::workspace) summary: ThreadSummary,
-    pub(in crate::workspace) activity: triage::Activity,
-    pub(in crate::workspace) worktree_path: Option<String>,
-}
-
-pub(in crate::workspace) async fn thread_rows(
-    db: &mut dyn Executor,
-    archived: Option<bool>,
-    project: Option<&str>,
-) -> Result<Vec<ThreadRecord>, Error> {
-    let fields = StoredThread::fields();
-    let mut query = StoredThread::all();
-    if let Some(archived) = archived {
-        query = query.filter(fields.archived().eq(archived));
-    }
-    if let Some(project) = project {
-        query = query.filter(fields.project().eq(Some(project.to_owned())));
-    }
-    let mut activities = lifecycle::activities(db, None, archived, project).await?;
-    query
-        .exec(db)
-        .await?
-        .into_iter()
-        .map(|record| {
-            let id = record.thread_id()?;
-            let activity = activities
-                .remove(&id)
-                .ok_or_else(|| Error::corrupt("missing thread activity"))?;
-            record.into_summary(id, activity)
-        })
-        .collect()
-}
-
-/// Reads one thread's summary in constant queries for incremental deltas.
-pub(in crate::workspace) async fn thread_row(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-) -> Result<Option<ThreadRecord>, Error> {
-    let Some(record) = StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .first()
-        .exec(db)
-        .await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(record.into_summary(
-        thread,
-        lifecycle::activity(db, thread).await?,
-    )?))
-}
-
-impl StoredThread {
-    pub(super) fn thread_id(&self) -> Result<ThreadId, Error> {
-        thread_id(&self.id)
+        }
     }
 
-    fn into_summary(
-        self,
-        id: ThreadId,
-        activity: lifecycle::StoredActivity,
-    ) -> Result<ThreadRecord, Error> {
+    fn into_summary(self, activity: lifecycle::StoredActivity) -> ThreadRecord {
         let lifecycle = self.lifecycle();
         let (activity, status) = activity.into_activity(&self);
-        Ok(ThreadRecord {
+        ThreadRecord {
             summary: ThreadSummary {
-                id,
+                id: self.id,
                 title: self.title,
-                parent: self.parent.as_deref().map(thread_id).transpose()?,
+                parent: self.parent,
                 parent_environment: self.parent_environment,
                 project: self.project,
                 worktree: None,
@@ -354,27 +222,208 @@ impl StoredThread {
             },
             activity,
             worktree_path: self.worktree,
-        })
+        }
     }
 }
 
-fn thread_id(bytes: &[u8]) -> Result<ThreadId, Error> {
-    uuid::Uuid::from_slice(bytes)
-        .map(ThreadId::from_uuid)
-        .map_err(Error::corrupt)
+/// A session this version cannot read at all starts over: the harness reports
+/// its options again, and the thread hands its history to a new session.
+fn decode_session(thread: ThreadId, text: &str) -> SavedSession {
+    serde_json::from_str(text).unwrap_or_else(|error| {
+        tracing::warn!(%thread, %error, "discarding an unreadable saved session");
+        SavedSession {
+            handoff: Some(Handoff::Reopened),
+            ..SavedSession::default()
+        }
+    })
+}
+
+pub(in crate::workspace) fn thread_exists(db: &Connection, id: ThreadId) -> Result<bool, Error> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1)")?
+        .query_row([id], |row| row.get(0))?)
+}
+
+pub(in crate::workspace) fn require_thread(db: &Connection, id: ThreadId) -> Result<(), Error> {
+    if thread_exists(db, id)? {
+        Ok(())
+    } else {
+        Err(Error::NoThread(id))
+    }
+}
+
+pub(in crate::workspace) fn save_session(
+    db: &Connection,
+    thread: ThreadId,
+    session: &SavedSession,
+) -> Result<(), Error> {
+    db.execute(
+        "UPDATE threads SET session = ?2 WHERE id = ?1",
+        params![thread, json(session)?],
+    )?;
+    Ok(())
+}
+
+/// Records activity on a thread now, moving its lifecycle as `change` says.
+pub(in crate::workspace) fn touch(
+    db: &Connection,
+    thread: ThreadId,
+    change: impl FnOnce(&Lifecycle) -> Lifecycle,
+) -> Result<(), Error> {
+    let current = StoredThread::require(db, thread)?.lifecycle();
+    save_lifecycle(db, thread, &change(&current))?;
+    db.execute(
+        "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
+        params![thread, now()],
+    )?;
+    Ok(())
+}
+
+pub(in crate::workspace) fn save_lifecycle(
+    db: &Connection,
+    thread: ThreadId,
+    lifecycle: &Lifecycle,
+) -> Result<(), Error> {
+    let settled_at = match lifecycle.standing {
+        Standing::Open => None,
+        Standing::Settled { at } => Some(at),
+    };
+    db.execute(
+        "UPDATE threads SET settled_at = ?2, archived = ?3, unread = ?4 WHERE id = ?1",
+        params![thread, settled_at, lifecycle.archived, lifecycle.unread],
+    )?;
+    Ok(())
+}
+
+pub(in crate::workspace) fn set_title(
+    db: &Connection,
+    thread: ThreadId,
+    title: &str,
+) -> Result<(), Error> {
+    db.execute(
+        "UPDATE threads SET title = ?2 WHERE id = ?1",
+        params![thread, title],
+    )?;
+    Ok(())
+}
+
+pub(in crate::workspace) fn set_setup_failed(
+    db: &Connection,
+    thread: ThreadId,
+    failed: bool,
+) -> Result<(), Error> {
+    db.execute(
+        "UPDATE threads SET setup_failed = ?2 WHERE id = ?1",
+        params![thread, failed],
+    )?;
+    Ok(())
+}
+
+/// Marks a thread read, returning whether it was unread.
+pub(in crate::workspace) fn mark_read(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
+    require_thread(db, thread)?;
+    Ok(db.execute(
+        "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
+        [thread],
+    )? > 0)
+}
+
+pub(in crate::workspace) fn thread_cwd(db: &Connection, thread: ThreadId) -> Result<String, Error> {
+    db.prepare_cached("SELECT cwd FROM threads WHERE id = ?1")?
+        .query_row([thread], |row| row.get(0))
+        .optional()?
+        .ok_or(Error::NoThread(thread))
+}
+
+pub(in crate::workspace) struct NewThread<'a> {
+    pub(in crate::workspace) harness: &'a str,
+    pub(in crate::workspace) checkout: &'a Checkout,
+    pub(in crate::workspace) project: Option<&'a str>,
+    pub(in crate::workspace) parent: Option<ThreadId>,
+    pub(in crate::workspace) parent_environment: Option<&'a str>,
+    pub(in crate::workspace) title: Option<&'a str>,
+    pub(in crate::workspace) session: SavedSession,
+}
+
+pub(in crate::workspace) fn create_thread_record(
+    reservations: &Reservations,
+    db: &Connection,
+    new: &NewThread<'_>,
+) -> Result<ThreadId, Error> {
+    reservations.admit_checkout(new.checkout)?;
+    let id = ThreadId::new();
+    db.execute(
+        "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
+            parent_environment, session, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            new.title.unwrap_or_default(),
+            new.title.is_some(),
+            new.harness,
+            new.checkout.cwd,
+            new.project,
+            new.checkout.worktree,
+            new.parent,
+            new.parent_environment,
+            json(&new.session)?,
+            now(),
+        ],
+    )?;
+    Ok(id)
+}
+
+/// Raw persisted thread record ready to be enriched with harness labels and
+/// worktree Git branches outside any database lock.
+pub(in crate::workspace) struct ThreadRecord {
+    pub(in crate::workspace) summary: ThreadSummary,
+    pub(in crate::workspace) activity: triage::Activity,
+    pub(in crate::workspace) worktree_path: Option<String>,
+}
+
+pub(in crate::workspace) fn thread_rows(
+    db: &Connection,
+    archived: Option<bool>,
+    project: Option<&str>,
+) -> Result<Vec<ThreadRecord>, Error> {
+    let mut activities = lifecycle::activities(db, None, archived, project)?;
+    db.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM threads
+         WHERE (?1 IS NULL OR archived = ?1) AND (?2 IS NULL OR project = ?2)"
+    ))?
+    .query_map(params![archived, project], StoredThread::from_row)?
+    .map(|record| {
+        let record = record?;
+        let activity = activities
+            .remove(&record.id)
+            .ok_or_else(|| Error::corrupt("missing thread activity"))?;
+        Ok(record.into_summary(activity))
+    })
+    .collect()
+}
+
+/// Reads one thread's summary in constant queries for incremental deltas.
+pub(in crate::workspace) fn thread_row(
+    db: &Connection,
+    thread: ThreadId,
+) -> Result<Option<ThreadRecord>, Error> {
+    let Some(record) = StoredThread::find(db, thread)? else {
+        return Ok(None);
+    };
+    Ok(Some(record.into_summary(lifecycle::activity(db, thread)?)))
 }
 
 /// Reads persisted thread state within the caller's snapshot. The caller
 /// resolves its worktree branch after releasing the snapshot.
-pub(in crate::workspace) async fn state_row(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn state_row(
+    db: &Connection,
     thread: ThreadId,
 ) -> Result<(ThreadState, Option<String>), Error> {
-    let record = StoredThread::require(db, thread).await?;
-    let session: SavedSession = from_json(&record.session)?;
-    let status = super::super::runs::read_status(db, thread, record.setup_failed).await?;
-    let requests = super::requests::StoredRequest::pending(db, thread).await?;
-    let queue = super::super::runs::read_queue(db, thread).await?;
+    let record = StoredThread::require(db, thread)?;
+    let session = record.saved_session();
+    let status = super::super::runs::read_status(db, thread, record.setup_failed)?;
+    let requests = super::requests::pending_requests(db, thread)?;
+    let queue = super::super::runs::read_queue(db, thread)?;
     Ok((
         ThreadState {
             harness: record.harness,

@@ -452,7 +452,7 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
                 |item| {
                     let status = match item.status {
                         TaskStatus::Running => "running",
-                        TaskStatus::Queued => "queued",
+                        TaskStatus::Pending => "queued",
                         TaskStatus::Completed => "completed",
                         TaskStatus::Failed => "failed",
                         TaskStatus::Cancelled => "stopped",

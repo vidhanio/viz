@@ -6,7 +6,7 @@ use std::time::Duration;
 use rune::Tx;
 use viz_client::protocol::{
     BrowseFolders, CreateProject, ImportSession, ListHarnessSessions, Patch, Project, ProjectIcon,
-    ProjectSettingsPatch, PromoteThread, ReadProject, RemoveProject, UpdateProject,
+    ProjectSettingsPatch, RemoveProject, UpdateProject,
 };
 
 use crate::{
@@ -32,7 +32,6 @@ enum ProjectRequest {
         patch: Box<ProjectSettingsPatch>,
     },
     Remove(String),
-    Promote(PromoteThread),
 }
 
 impl Desktop {
@@ -214,16 +213,6 @@ impl Desktop {
         if let Some(page) = page_mut(&mut self.model) {
             page.active = Some(index);
             tx.scroll_into_view_in("palette-results", format!("project-option-{index}"));
-            self.finish_mutation(Some(tx), true);
-        }
-    }
-
-    pub(crate) fn project_promote(&mut self, tx: &mut Tx) {
-        if let Some(thread) = self.model.selection.selected() {
-            self.send_project_request(
-                ProjectRequest::Promote(PromoteThread { thread, name: None }),
-                tx,
-            );
             self.finish_mutation(Some(tx), true);
         }
     }
@@ -431,7 +420,7 @@ impl Desktop {
                 }
                 _ => {}
             },
-            ProjectReply::Removed | ProjectReply::Promoted => {
+            ProjectReply::Removed => {
                 tx.animated();
                 self.palette_close(Some(tx));
             }
@@ -554,22 +543,18 @@ async fn execute_project_request(
             name,
             patch,
         } => {
-            client
+            let updated = client
                 .request(&UpdateProject {
-                    project: project.clone(),
+                    project,
                     name,
                     changes: Some(*patch),
                 })
                 .await?;
-            ProjectReply::Updated(client.request(&ReadProject { project }).await?.project)
+            ProjectReply::Updated(updated.project)
         }
         ProjectRequest::Remove(project) => {
             client.request(&RemoveProject { project }).await?;
             ProjectReply::Removed
-        }
-        ProjectRequest::Promote(args) => {
-            client.request(&args).await?;
-            ProjectReply::Promoted
         }
     };
     Ok(reply)

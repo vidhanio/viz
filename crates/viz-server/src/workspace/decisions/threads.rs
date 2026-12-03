@@ -73,11 +73,21 @@ impl Metadata {
     }
 }
 
-/// Changes to [`Metadata`].
+/// Changes to [`Metadata`]. Clearing the title gives it back to the harness,
+/// or else to the latest prompt.
 #[derive(Debug, Default)]
 pub(crate) struct Changes {
-    pub(crate) title: Option<String>,
+    pub(crate) title: Patch<String>,
     pub(crate) project: Patch<String>,
+}
+
+/// Where a cleared title comes from.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Derivable<'a> {
+    /// The harness's latest title for the session.
+    pub(crate) harness: Option<&'a str>,
+    /// The latest prompt.
+    pub(crate) prompt: Option<&'a str>,
 }
 
 /// Apply `changes` to a thread that may run in a linked worktree.
@@ -89,31 +99,30 @@ pub(crate) fn update(
     current: Metadata,
     in_worktree: bool,
     changes: Changes,
+    derivable: Derivable<'_>,
 ) -> Result<Metadata, Rejection> {
-    validate_title(changes.title.as_deref())?;
     if in_worktree && !matches!(changes.project, Patch::Keep) {
         return Err(Rejection::InWorktree);
     }
+    let title = match changes.title {
+        Patch::Keep => current.title.clone(),
+        Patch::Set(title) => {
+            validate_title(Some(&title))?;
+            Title::User(title)
+        }
+        Patch::Clear => Title::Derived(
+            [derivable.harness, derivable.prompt]
+                .into_iter()
+                .flatten()
+                .map(titles::from_prompt)
+                .find(|title| !title.is_empty())
+                .unwrap_or_else(|| current.title().to_owned()),
+        ),
+    };
     Ok(Metadata {
-        title: changes.title.map_or(current.title, Title::User),
+        title,
         project: changes.project.apply(current.project),
     })
-}
-
-/// Replace a title by the harness's latest, or else one from the latest
-/// prompt.
-#[must_use]
-pub(crate) fn retitle(current: Metadata, harness: Option<&str>, prompt: Option<&str>) -> Metadata {
-    let title = [harness, prompt]
-        .into_iter()
-        .flatten()
-        .map(titles::from_prompt)
-        .find(|title| !title.is_empty())
-        .unwrap_or_else(|| current.title().to_owned());
-    Metadata {
-        title: Title::Derived(title),
-        ..current
-    }
 }
 
 /// The handoff a move leaves for the next prompt. One still waiting for its

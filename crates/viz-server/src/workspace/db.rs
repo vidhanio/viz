@@ -1,0 +1,276 @@
+//! The workspace's SQLite database.
+//!
+//! SQLite blocks the thread that calls it, so nothing here runs on Tokio's
+//! workers:
+//!
+//! - Writes run one at a time, in submission order, on a dedicated writer
+//!   thread, each in an immediate transaction. A write's [`Tx::after`] hooks
+//!   run on that thread right after its commit, so what they publish leaves in
+//!   commit order and before the next write starts. A write whose caller stops
+//!   waiting still runs to completion.
+//! - Reads run on Tokio's blocking pool over a few `query_only` connections,
+//!   each inside one transaction so its statements share a WAL snapshot.
+//!
+//! [`migrate`] brings every database to the current schema before either kind
+//! of connection opens.
+
+use std::{
+    any::Any,
+    ops::Deref,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context as _, bail};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite_migration::{M, Migrations};
+use tokio::sync::{Semaphore, oneshot};
+
+use crate::error::Error;
+
+/// Concurrent readers; WAL lets them share the file with the writer.
+const READERS: usize = 4;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+type Panic = Box<dyn Any + Send>;
+
+pub(crate) struct Database {
+    writer: Mutex<Option<mpsc::Sender<Job>>>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+    readers: Arc<Readers>,
+}
+
+struct Readers {
+    path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+    permits: Arc<Semaphore>,
+}
+
+/// A write transaction. It derefs to the connection for queries; work that
+/// must happen only once it commits goes in [`Tx::after`].
+pub(crate) struct Tx<'c> {
+    tx: Transaction<'c>,
+    after: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl Deref for Tx<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.tx
+    }
+}
+
+impl Tx<'_> {
+    /// Runs `hook` on the writer thread once this transaction commits, before
+    /// any later write begins. Nothing runs if it rolls back.
+    pub(crate) fn after(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.after.push(Box::new(hook));
+    }
+}
+
+impl std::fmt::Debug for Database {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Database")
+            .field("path", &self.readers.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Database {
+    /// Opens the database at `path`, creating and migrating it as needed, and
+    /// starts the writer thread. Blocks on SQLite.
+    pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
+        let mut writer = connect(path, false)?;
+        migrate(&mut writer).with_context(|| format!("migrating {}", path.display()))?;
+        writer.pragma_update(None, "foreign_keys", true)?;
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let thread = thread::Builder::new()
+            .name("viz-sqlite".into())
+            .spawn(move || {
+                for job in inbox {
+                    job(&mut writer);
+                }
+            })
+            .context("starting the SQLite writer")?;
+        Ok(Self {
+            writer: Mutex::new(Some(jobs)),
+            thread: Mutex::new(Some(thread)),
+            readers: Arc::new(Readers {
+                path: path.to_owned(),
+                idle: Mutex::new(Vec::new()),
+                permits: Arc::new(Semaphore::new(READERS)),
+            }),
+        })
+    }
+
+    /// Runs `read` against one snapshot of the database.
+    pub(crate) async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let readers = Arc::clone(&self.readers);
+        let permit = Arc::clone(&readers.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::WriterStopped)?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let idle = readers.idle.lock().pop();
+            let connection = match idle {
+                Some(connection) => connection,
+                None => connect(&readers.path, true)?,
+            };
+            let result = (|| {
+                let snapshot = connection.unchecked_transaction()?;
+                let value = read(&snapshot)?;
+                snapshot.commit()?;
+                Ok(value)
+            })();
+            readers.idle.lock().push(connection);
+            drop(permit);
+            result
+        })
+        .await;
+        match outcome {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => resume_unwind(error.into_panic()),
+            Err(_) => Err(Error::WriterStopped),
+        }
+    }
+
+    /// Runs `write` in a transaction on the writer thread, committing on `Ok`
+    /// and rolling back on `Err` or a panic, which is raised again here.
+    pub(crate) async fn write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&mut Tx<'_>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let (reply, result) = oneshot::channel::<Result<Result<T, Error>, Panic>>();
+        let job: Job = Box::new(move |connection| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| transact(connection, write)));
+            let _ = reply.send(outcome);
+        });
+        self.writer
+            .lock()
+            .as_ref()
+            .ok_or(Error::WriterStopped)?
+            .send(job)
+            .map_err(|_| Error::WriterStopped)?;
+        match result.await.map_err(|_| Error::WriterStopped)? {
+            Ok(result) => result,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+
+    /// Lets queued writes finish, then stops the writer.
+    pub(crate) async fn shutdown(&self) {
+        self.writer.lock().take();
+        let thread = self.thread.lock().take();
+        if let Some(thread) = thread {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+        self.readers.idle.lock().clear();
+    }
+}
+
+fn transact<T>(
+    connection: &mut Connection,
+    write: impl FnOnce(&mut Tx<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut tx = Tx {
+        tx,
+        after: Vec::new(),
+    };
+    let value = write(&mut tx)?;
+    let Tx { tx, after } = tx;
+    tx.commit()?;
+    for hook in after {
+        hook();
+    }
+    Ok(value)
+}
+
+fn connect(path: &Path, read_only: bool) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let connection = Connection::open_with_flags(path, flags)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
+    connection.pragma_update(None, "foreign_keys", true)?;
+    if read_only {
+        connection.pragma_update(None, "query_only", true)?;
+    }
+    Ok(connection)
+}
+
+/// The schema, one migration per file. Applied with foreign keys off so a
+/// migration can rebuild a referenced table, and checked afterwards.
+fn migrations() -> Migrations<'static> {
+    Migrations::new(vec![
+        M::up(include_str!("../../migrations/0001_baseline.sql")),
+        M::up(include_str!("../../migrations/0002_tasks_and_runs.sql")).foreign_key_check(),
+    ])
+}
+
+/// Brings the database at `connection` to the current schema.
+fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
+    connection.pragma_update(None, "foreign_keys", false)?;
+    adopt_toasty(connection)?;
+    migrations().to_latest(connection)?;
+    Ok(())
+}
+
+/// Moves a database Toasty created onto `user_version`. Toasty's last two
+/// migrations left it at [`migrations`]'s baseline; the last one, which only
+/// dropped fork records, is applied here if missing.
+fn adopt_toasty(connection: &mut Connection) -> anyhow::Result<()> {
+    let toasty: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__toasty_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !toasty {
+        return Ok(());
+    }
+    let tx = connection.transaction()?;
+    let latest: i64 = tx.query_row("SELECT max(id) FROM __toasty_migrations", [], |row| {
+        row.get(0)
+    })?;
+    match latest {
+        29 => {}
+        28 => tx.execute_batch(
+            "DROP TABLE fork_requests;
+             ALTER TABLE threads DROP COLUMN forked_from;
+             ALTER TABLE threads DROP COLUMN forked_at;
+             UPDATE threads
+             SET session = json_set(session, '$.handoff', json_object('kind', 'reopened'))
+             WHERE json_extract(session, '$.handoff.kind') = 'forked';",
+        )?,
+        _ => bail!("the workspace database predates viz's oldest supported schema"),
+    }
+    tx.execute_batch("DROP TABLE __toasty_migrations; PRAGMA user_version = 1;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every migration applies to an empty database and leaves foreign keys
+    /// consistent.
+    #[test]
+    fn migrates_an_empty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut connection = connect(&dir.path().join("db.sqlite3"), false).unwrap();
+        migrate(&mut connection).unwrap();
+    }
+}

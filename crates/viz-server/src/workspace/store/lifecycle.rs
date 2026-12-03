@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use toasty::{Executor, stmt::Value};
-use viz_protocol::{Lifecycle, RunStatus, Standing, ThreadId, ThreadStatus};
+use rusqlite::{Connection, params};
+use viz_protocol::{Lifecycle, RunStatus, ThreadId, ThreadStatus};
 
 use super::StoredThread;
 use crate::{
@@ -38,112 +38,61 @@ impl StoredActivity {
     }
 }
 
-/// Correlated counts and latest rows keep thread listing to a bounded number of
-/// queries.
-pub(super) async fn activities(
-    db: &mut dyn Executor,
+/// Reads every listed thread's activity in one query. A thread waits on the
+/// tasks it delegated until their results are delivered.
+pub(super) fn activities(
+    db: &Connection,
     thread: Option<ThreadId>,
     archived: Option<bool>,
     project: Option<&str>,
 ) -> Result<HashMap<ThreadId, StoredActivity>, Error> {
-    let mut sql = String::from(
+    db.prepare_cached(
         "SELECT t.id,
-            EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued','running')),
-            (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL ORDER BY end_entry DESC LIMIT 1),
-            (SELECT count(*) FROM agent_tasks WHERE parent = t.id AND status IN ('queued','running')),
-            EXISTS (SELECT 1 FROM run_requests WHERE thread = t.id AND pending)
-         FROM threads AS t WHERE 1 = 1",
-    );
-    if thread.is_some() {
-        sql.push_str(" AND t.id = ?");
-    }
-    if archived.is_some() {
-        sql.push_str(" AND t.archived = ?");
-    }
-    if project.is_some() {
-        sql.push_str(" AND t.project = ?");
-    }
-    let mut query = toasty::sql::query(sql);
-    if let Some(thread) = thread {
-        query = query.bind(thread.as_uuid().as_bytes().to_vec());
-    }
-    if let Some(archived) = archived {
-        query = query.bind(i64::from(archived));
-    }
-    if let Some(project) = project {
-        query = query.bind(project);
-    }
-    query
-        .exec(db)
-        .await?
-        .into_iter()
-        .map(|value| {
-            let Value::Record(record) = value else {
-                return Err(Error::corrupt("expected thread activity record"));
-            };
-            let [
-                Value::Bytes(id),
-                Value::I64(working),
-                last,
-                Value::I64(waiting_on),
-                Value::I64(awaiting_question),
-            ] = <[Value; 5]>::try_from(record.fields)
-                .map_err(|_| Error::corrupt("unexpected thread activity width"))?
-            else {
-                return Err(Error::corrupt("unexpected thread activity types"));
-            };
-            let last = match last {
-                Value::Null => None,
-                Value::String(status) => Some(runs::decode_status(&status)?),
-                _ => return Err(Error::corrupt("unexpected last run status")),
-            };
-            Ok((
-                ThreadId::from_uuid(uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?),
-                StoredActivity {
-                    working: working != 0,
-                    last,
-                    waiting_on: u32::try_from(waiting_on).unwrap_or(u32::MAX),
-                    awaiting_question: awaiting_question != 0,
-                },
-            ))
-        })
-        .collect()
+            EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued', 'running')),
+            (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL
+                ORDER BY end_entry DESC LIMIT 1),
+            (SELECT count(*) FROM tasks WHERE parent = t.id AND delivered = 0),
+            EXISTS (SELECT 1 FROM run_requests WHERE thread = t.id AND pending = 1)
+         FROM threads AS t
+         WHERE (?1 IS NULL OR t.id = ?1)
+           AND (?2 IS NULL OR t.archived = ?2)
+           AND (?3 IS NULL OR t.project = ?3)",
+    )?
+    .query_map(params![thread, archived, project], |row| {
+        Ok((
+            row.get::<_, ThreadId>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, bool>(4)?,
+        ))
+    })?
+    .map(|row| {
+        let (id, working, last, waiting_on, awaiting_question) = row?;
+        Ok((
+            id,
+            StoredActivity {
+                working,
+                last: last.as_deref().map(runs::decode_status).transpose()?,
+                waiting_on: u32::try_from(waiting_on).unwrap_or(u32::MAX),
+                awaiting_question,
+            },
+        ))
+    })
+    .collect()
 }
 
-pub(super) async fn activity(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-) -> Result<StoredActivity, Error> {
-    activities(db, Some(thread), None, None)
-        .await?
+pub(super) fn activity(db: &Connection, thread: ThreadId) -> Result<StoredActivity, Error> {
+    activities(db, Some(thread), None, None)?
         .remove(&thread)
         .ok_or(Error::NoThread(thread))
 }
 
-pub(in crate::workspace) async fn lifecycle(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn lifecycle(
+    db: &Connection,
     thread: ThreadId,
 ) -> Result<(Lifecycle, Activity), Error> {
-    let record = StoredThread::require(db, thread).await?;
-    let (activity, _) = activity(db, thread).await?.into_activity(&record);
+    let record = StoredThread::require(db, thread)?;
+    let (activity, _) = activity(db, thread)?.into_activity(&record);
     Ok((record.lifecycle(), activity))
-}
-
-pub(in crate::workspace) async fn save_lifecycle(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    lifecycle: &Lifecycle,
-) -> Result<(), Error> {
-    let settled_at = match lifecycle.standing {
-        Standing::Open => None,
-        Standing::Settled { at } => Some(at),
-    };
-    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .update()
-        .settled_at(settled_at)
-        .archived(lifecycle.archived)
-        .unread(lifecycle.unread)
-        .exec(db)
-        .await?;
-    Ok(())
 }

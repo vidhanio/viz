@@ -91,7 +91,6 @@ pub enum ProjectReply {
     Added(Project),
     Updated(Project),
     Removed,
-    Promoted,
     Imported(ThreadId),
 }
 

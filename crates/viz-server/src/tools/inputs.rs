@@ -7,9 +7,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use viz_protocol::{
     CreateProject, LaunchThread, ListBranches, ListEntries, ListProjects, ListThreads,
-    ListWorktrees, MoveThread, Patch, ReadThreadState, RemoveProject, RemoveWorktree,
-    RetitleThread, RunId, SearchThreads, SendInput, StopThread, ThreadId, TriageThread,
-    UpdateProject, UpdateThread, WaitThread,
+    ListWorktrees, MoveThread, Patch, ReadThreadState, RemoveProject, RemoveWorktree, RunId,
+    SearchThreads, SendInput, StopThread, ThreadId, TriageThread, UpdateProject, UpdateThread,
+    WaitThread,
 };
 
 use super::{DEFAULT_WAIT, MAX_WAIT};
@@ -27,8 +27,10 @@ pub(super) struct SendText {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub(super) struct ThreadUpdate {
     thread: ThreadId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    /// A new title, or `null` to let the harness or the latest prompt name
+    /// the thread again.
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    title: Patch<String>,
 }
 
 /// Tool inputs can project thread context and timeouts without inspecting JSON.
@@ -75,7 +77,6 @@ thread_inputs! {
     SendText => |input: &SendText| input.thread,
     ThreadUpdate => |input: &ThreadUpdate| input.thread,
     TriageThread => |input: &TriageThread| input.thread,
-    RetitleThread => |input: &RetitleThread| input.thread,
 }
 
 /// A wait short enough for an MCP client.
@@ -124,7 +125,7 @@ impl From<SendText> for SendInput {
     fn from(input: SendText) -> Self {
         Self {
             thread: input.thread,
-            prompt: viz_protocol::Prompt::new(input.text),
+            prompt: Some(viz_protocol::Prompt::new(input.text)),
             request_id: input.request_id,
         }
     }

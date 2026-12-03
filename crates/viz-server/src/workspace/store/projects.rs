@@ -5,10 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use toasty::{Executor, Json, Model};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{ProjectId, ProjectSettings};
 
-use super::super::worktree;
+use super::{super::worktree, from_json, json};
 use crate::{
     error::Error,
     wire::{Project, ThreadWorktree},
@@ -39,43 +39,98 @@ pub(in crate::workspace) fn path_text(path: &Path) -> Result<&str, Error> {
         .ok_or_else(|| Error::invalid("working directory is not UTF-8"))
 }
 
-#[derive(Debug, Model)]
-#[table = "projects"]
+/// One row of `projects`.
+#[derive(Debug)]
 pub(in crate::workspace) struct StoredProject {
-    #[key]
     pub(in crate::workspace) path: String,
-    #[unique]
-    id: Vec<u8>,
     pub(in crate::workspace) name: String,
+    pub(in crate::workspace) settings: ProjectSettings,
+    id: ProjectId,
     created_at: i64,
-    #[column(type = text)]
-    pub(in crate::workspace) settings: Json<ProjectSettings>,
 }
 
+const COLUMNS: &str = "id, path, name, created_at, settings";
+
 impl StoredProject {
-    pub(in crate::workspace) async fn require(
-        db: &mut dyn Executor,
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<(Self, String)> {
+        Ok((
+            Self {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                name: row.get(2)?,
+                created_at: row.get(3)?,
+                settings: ProjectSettings::default(),
+            },
+            row.get(4)?,
+        ))
+    }
+
+    fn decode((mut project, settings): (Self, String)) -> Result<Self, Error> {
+        project.settings = from_json(&settings)?;
+        Ok(project)
+    }
+
+    pub(in crate::workspace) fn find(db: &Connection, path: &str) -> Result<Option<Self>, Error> {
+        db.prepare_cached(&format!("SELECT {COLUMNS} FROM projects WHERE path = ?1"))?
+            .query_row([path], Self::from_row)
+            .optional()?
+            .map(Self::decode)
+            .transpose()
+    }
+
+    pub(in crate::workspace) fn require(db: &Connection, path: &str) -> Result<Self, Error> {
+        Self::find(db, path)?.ok_or_else(|| Error::NoProject(path.to_owned()))
+    }
+
+    /// Records a new project, or returns the one at `path`.
+    pub(in crate::workspace) fn insert(
+        db: &Connection,
         path: &str,
+        name: &str,
     ) -> Result<Self, Error> {
-        Self::filter_by_path(path)
-            .first()
-            .exec(db)
-            .await?
-            .ok_or_else(|| Error::NoProject(path.to_owned()))
+        let project = Self {
+            id: ProjectId::new(),
+            path: path.to_owned(),
+            name: name.to_owned(),
+            created_at: super::now(),
+            settings: ProjectSettings::default(),
+        };
+        db.execute(
+            "INSERT INTO projects (id, path, name, created_at, settings) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                project.id,
+                project.path,
+                project.name,
+                project.created_at,
+                json(&project.settings)?
+            ],
+        )?;
+        Ok(project)
     }
 
-    pub(in crate::workspace) async fn paths(db: &mut dyn Executor) -> Result<Vec<String>, Error> {
-        Ok(Self::all().select(Self::fields().path()).exec(db).await?)
+    pub(in crate::workspace) fn save(&self, db: &Connection) -> Result<(), Error> {
+        db.execute(
+            "UPDATE projects SET name = ?2, settings = ?3 WHERE path = ?1",
+            params![self.path, self.name, json(&self.settings)?],
+        )?;
+        Ok(())
     }
 
-    pub(in crate::workspace) fn into_project_row(self) -> Result<ProjectRow, Error> {
-        Ok(ProjectRow {
-            id: ProjectId::from_uuid(uuid::Uuid::from_slice(&self.id).map_err(Error::corrupt)?),
+    pub(in crate::workspace) fn paths(db: &Connection) -> Result<Vec<String>, Error> {
+        Ok(db
+            .prepare_cached("SELECT path FROM projects")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(in crate::workspace) fn into_project_row(self) -> ProjectRow {
+        ProjectRow {
+            id: self.id,
             path: self.path,
             name: self.name,
             created_at: self.created_at,
-            settings: self.settings.0,
-        })
+            settings: self.settings,
+        }
     }
 }
 
@@ -114,15 +169,11 @@ pub(in crate::workspace) async fn thread_worktree(path: Option<String>) -> Optio
     })
 }
 
-pub(in crate::workspace) async fn project_rows(
-    db: &mut dyn Executor,
-) -> Result<Vec<ProjectRow>, Error> {
-    let fields = StoredProject::fields();
-    StoredProject::all()
-        .order_by((fields.name().asc(), fields.path().asc()))
-        .exec(db)
-        .await?
-        .into_iter()
-        .map(StoredProject::into_project_row)
-        .collect()
+pub(in crate::workspace) fn project_rows(db: &Connection) -> Result<Vec<ProjectRow>, Error> {
+    db.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM projects ORDER BY name, path"
+    ))?
+    .query_map([], StoredProject::from_row)?
+    .map(|row| Ok(StoredProject::decode(row?)?.into_project_row()))
+    .collect()
 }

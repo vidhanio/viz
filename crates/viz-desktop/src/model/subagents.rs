@@ -46,7 +46,7 @@ impl AgentStanding {
         }
         match task.status {
             TaskStatus::Running => Self::Working,
-            TaskStatus::Queued => Self::Queued,
+            TaskStatus::Pending => Self::Queued,
             TaskStatus::Completed => Self::Done,
             TaskStatus::Failed => Self::Failed,
             TaskStatus::Cancelled => Self::Stopped,

@@ -9,8 +9,8 @@ publish.workspace = true
 
 [dependencies]
 viz-client.workspace = true
-toasty.workspace = true
-toasty-driver-sqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
+rusqlite_migration.workspace = true
 jiff.workspace = true
 anyhow.workspace = true
 axum = { workspace = true, features = ["ws"] }
@@ -47,7 +47,7 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 viz-acp.workspace = true
 viz-git.workspace = true
-viz-protocol.workspace = true
+viz-protocol = { workspace = true, features = ["sqlite"] }
 viz-config.workspace = true
 
 [target.'cfg(unix)'.dependencies]

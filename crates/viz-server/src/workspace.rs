@@ -1,15 +1,14 @@
 //! A local environment's ACP threads, durable run queue, project metadata, and
 //! transcript.
 
-mod admission;
 mod attachments;
 mod blobs;
 mod checkouts;
+pub(crate) mod db;
 pub(crate) mod decisions;
 mod drafts;
 mod files;
 mod folders;
-mod follow_ups;
 mod git;
 mod harnesses;
 mod import;
@@ -22,8 +21,8 @@ pub(crate) mod runs;
 mod runtime;
 mod scratch;
 mod sessions;
-pub(crate) mod sql;
-mod store;
+pub(crate) mod store;
+mod tasks;
 mod thread;
 mod thumbs;
 mod triage;
@@ -38,29 +37,25 @@ use std::{
 };
 
 use anyhow::Context as _;
-use tokio::time;
+use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{EntryId, Lifecycle, RunId, TaskId, ThreadId};
+use viz_protocol::{EntryId, RunId, ThreadId};
 
 pub(crate) use self::{
-    admission::LocalDelegation,
     blobs::StagedUpload,
-    notifications::{Change, EntityChange, LiveUpdate, WatchLease, capture_revision},
-    runs::active_run_from,
+    notifications::{Change, EntityChange, LiveUpdate, WatchLease},
+    tasks::{Delegation, Outcome, StoredTask},
 };
 use self::{
-    notifications::Updates, reconcile::ResourceLeases, requests::Requests, runs::NewRun,
-    sql::Database, worker::Workers,
+    db::Database, notifications::Updates, reconcile::ResourceLeases, requests::Requests,
+    worker::Workers,
 };
 use crate::{
     acp::Mcp,
     config::{Config, HarnessConfig},
     error::Error,
-    wire::{Entry, EntryPage, NewEntry, ThreadState, WaitResult},
-    workspace::decisions::{
-        placement::Checkout,
-        tasks::{self, Wake, WakeMode, WakeSource},
-    },
+    wire::{Entry, EntryPage, ThreadState, WaitResult},
+    workspace::decisions::placement::Checkout,
 };
 
 pub(crate) struct Workspace {
@@ -70,6 +65,8 @@ pub(crate) struct Workspace {
     pub(crate) environment: String,
     cwd: PathBuf,
     dir: PathBuf,
+    /// Where projectless threads get their private folders.
+    scratch: PathBuf,
     leases: Arc<ResourceLeases>,
     blobs: blobs::BlobStore,
     /// Canonical parent of the worktrees viz creates. A checkout below it
@@ -81,33 +78,15 @@ pub(crate) struct Workspace {
     workers: Arc<Workers>,
     reservations: Arc<git::Reservations>,
     requests: Arc<Requests>,
-    /// PTYs owned by threads: the commands agents run, and later the user's
-    /// own shells.
     checks: harnesses::Checks,
+    /// Woken when a task needs the task supervisor: stopped, or owed to a
+    /// thread.
+    pub(crate) tasks: Arc<Notify>,
     mcp: Mcp,
     closing: CancellationToken,
     runtime: tokio::runtime::Handle,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
-}
-
-/// A task's news for its parent thread.
-#[derive(Debug, Clone)]
-pub(crate) struct NewWake {
-    pub(crate) thread: ThreadId,
-    pub(crate) task: TaskId,
-    pub(crate) source: WakeSource,
-    pub(crate) text: String,
-    pub(crate) mode: WakeMode,
-}
-
-/// What became of a wake.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Woken {
-    Run(RunId),
-    Entry,
-    /// The thread is gone.
-    Deleted,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -139,18 +118,18 @@ impl Workspace {
             .unwrap_or_else(|_| config.cwd.clone());
         let leases = Arc::new(ResourceLeases::default());
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
-        let db = Database::open(dir.join("workspace.sqlite3")).await?;
+        let path = dir.join("workspace.sqlite3");
+        let db = tokio::task::spawn_blocking(move || Database::open(&path)).await??;
+        let closing = CancellationToken::new();
+        let scratch = scratch::root(&dir, &closing).await?;
         reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
-        let env_for_recover = config.environment.clone();
-        db.orm_write_tx(move |tx| {
-            Box::pin(async move { runs::recover(tx, &env_for_recover).await })
-        })
-        .await?;
+        db.write(|tx| runs::recover(tx)).await?;
         Ok(Arc::new(Self {
             db,
             environment: config.environment.clone(),
             cwd,
             dir,
+            scratch,
             leases,
             blobs,
             worktrees,
@@ -161,8 +140,9 @@ impl Workspace {
             reservations: Arc::new(git::Reservations::default()),
             requests: Arc::new(Requests::default()),
             checks: harnesses::Checks::default(),
+            tasks: Arc::new(Notify::new()),
             mcp,
-            closing: CancellationToken::new(),
+            closing,
             runtime: tokio::runtime::Handle::current(),
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
@@ -171,54 +151,50 @@ impl Workspace {
 
     pub(crate) async fn resume(self: &Arc<Self>) -> Result<(), Error> {
         self.release_worktrees().await?;
-        let queued = self
-            .db
-            .orm_read(move |db| Box::pin(async move { runs::queued_threads(db).await }))
-            .await?;
+        let queued = self.db.read(runs::queued_threads).await?;
         for thread in queued {
             self.kick(thread, false);
         }
-        self.jobs.spawn(Arc::clone(self).keep_time());
+        self.jobs.spawn(Arc::clone(self).reconcile_forever());
         Ok(())
     }
 
     pub(crate) async fn list_projects(&self) -> Result<Vec<crate::wire::Project>, Error> {
-        let rows = self
+        let rows = self.db.read(store::project_rows).await?;
+        Ok(projects(rows).await)
+    }
+
+    /// Everything a workspace watch starts from, read in one snapshot, and the
+    /// revision it covers.
+    pub(crate) async fn snapshot(&self) -> Result<WorkspaceState, Error> {
+        let rev = self.revision();
+        let (rows, drafts, records, tasks) = self
             .db
-            .orm_read(move |db| Box::pin(async move { store::project_rows(db).await }))
+            .read(|db| {
+                Ok((
+                    store::project_rows(db)?,
+                    drafts::list_drafts(db)?,
+                    store::thread_rows(db, None, None)?,
+                    tasks::all_tasks(db)?,
+                ))
+            })
             .await?;
-        let mut projects: Vec<_> =
-            futures_util::future::join_all(rows.into_iter().map(store::project_at)).await;
-        projects.sort_by_key(|project| project.settings.order.unwrap_or(i64::MAX));
-        Ok(projects)
+        Ok(WorkspaceState {
+            rev,
+            projects: projects(rows).await,
+            drafts,
+            threads: self.summaries(records).await,
+            tasks,
+        })
     }
 
     pub(crate) async fn read_project(&self, path: &str) -> Result<crate::wire::Project, Error> {
         let path = path.to_owned();
         let row = self
             .db
-            .orm_read(move |db| {
-                Box::pin(async move {
-                    {
-                        store::StoredProject::require(db, &path)
-                            .await?
-                            .into_project_row()
-                    }
-                })
-            })
+            .read(move |db| Ok(store::StoredProject::require(db, &path)?.into_project_row()))
             .await?;
         Ok(store::project_at(row).await)
-    }
-
-    pub(crate) async fn read_project_opt(
-        &self,
-        path: &str,
-    ) -> Result<Option<crate::wire::Project>, Error> {
-        match self.read_project(path).await {
-            Ok(project) => Ok(Some(project)),
-            Err(Error::NoProject(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
     }
 
     /// Reads one thread's projected summary in `O(1)` for incremental
@@ -229,7 +205,7 @@ impl Workspace {
     ) -> Result<Option<crate::wire::ThreadSummary>, Error> {
         let Some(mut record) = self
             .db
-            .orm_snapshot(move |tx| Box::pin(async move { store::thread_row(tx, thread).await }))
+            .read(move |db| store::thread_row(db, thread))
             .await?
         else {
             return Ok(None);
@@ -249,10 +225,17 @@ impl Workspace {
         let project = project.map(str::to_owned);
         let records = self
             .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move { store::thread_rows(tx, archived, project.as_deref()).await })
-            })
+            .read(move |db| store::thread_rows(db, archived, project.as_deref()))
             .await?;
+        Ok(self.summaries(records).await)
+    }
+
+    /// Summaries for thread records, with their harness names and worktree
+    /// branches, in list order.
+    async fn summaries(
+        &self,
+        records: Vec<store::ThreadRecord>,
+    ) -> Vec<crate::wire::ThreadSummary> {
         let mut unique_worktrees: Vec<String> = records
             .iter()
             .filter_map(|record| record.worktree_path.clone())
@@ -287,21 +270,17 @@ impl Workspace {
                 thread.id,
             )
         });
-        Ok(threads.into_iter().map(|(thread, _)| thread).collect())
+        threads.into_iter().map(|(thread, _)| thread).collect()
     }
 
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
         let updates = Arc::clone(&self.updates);
         let (mut state, worktree_path) = self
             .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    {
-                        let (mut state, worktree_path) = store::state_row(tx, thread).await?;
-                        state.live = updates.latest(thread);
-                        Ok((state, worktree_path))
-                    }
-                })
+            .read(move |db| {
+                let (mut state, worktree_path) = store::state_row(db, thread)?;
+                state.live = updates.latest(thread);
+                Ok((state, worktree_path))
             })
             .await?;
         state.worktree = store::thread_worktree(worktree_path).await;
@@ -319,9 +298,7 @@ impl Workspace {
             _ => viz_protocol::limits::PAGE_WIRE_BYTES,
         };
         self.db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move { store::entries(tx, thread, anchor, limit, budget).await })
-            })
+            .read(move |db| store::entries(db, thread, anchor, limit, budget))
             .await
     }
 
@@ -358,22 +335,19 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (page, last, mut state, worktree_path, live_cursor) = self
             .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    let page = store::entries(
-                        tx,
-                        thread,
-                        viz_protocol::EntryAnchor::Latest,
-                        limit,
-                        viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
-                    )
-                    .await?;
-                    let last = store::latest_entry_id(tx, thread).await?;
-                    let (mut state, worktree_path) = store::state_row(tx, thread).await?;
-                    let (revision, version, live) = updates.live_snapshot(thread);
-                    state.live = live;
-                    Ok((page, last, state, worktree_path, (revision, version)))
-                })
+            .read(move |db| {
+                let page = store::entries(
+                    db,
+                    thread,
+                    viz_protocol::EntryAnchor::Latest,
+                    limit,
+                    viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
+                )?;
+                let last = store::latest_entry_id(db, thread)?;
+                let (mut state, worktree_path) = store::state_row(db, thread)?;
+                let (revision, version, live) = updates.live_snapshot(thread);
+                state.live = live;
+                Ok((page, last, state, worktree_path, (revision, version)))
             })
             .await?;
         state.worktree = store::thread_worktree(worktree_path).await;
@@ -391,18 +365,15 @@ impl Workspace {
         let updates = Arc::clone(&self.updates);
         let (entries, state) = self
             .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    let (entries, has_more) =
-                        store::entries_after(tx, thread, after, limit).await?;
-                    if has_more {
-                        return Ok((entries, None));
-                    }
-                    let (mut state, worktree_path) = store::state_row(tx, thread).await?;
-                    let (revision, version, live) = updates.live_snapshot(thread);
-                    state.live = live;
-                    Ok((entries, Some((state, worktree_path, (revision, version)))))
-                })
+            .read(move |db| {
+                let (entries, has_more) = store::entries_after(db, thread, after, limit)?;
+                if has_more {
+                    return Ok((entries, None));
+                }
+                let (mut state, worktree_path) = store::state_row(db, thread)?;
+                let (revision, version, live) = updates.live_snapshot(thread);
+                state.live = live;
+                Ok((entries, Some((state, worktree_path, (revision, version)))))
             })
             .await?;
         let state = match state {
@@ -415,6 +386,9 @@ impl Workspace {
         Ok((entries, state))
     }
 
+    /// Waits for run `requested` to end, or without one for the thread to go
+    /// idle: no run open and no task of its own still owed. Returns the run
+    /// waited for, or the latest.
     pub(crate) async fn wait_run(
         &self,
         thread: ThreadId,
@@ -423,41 +397,43 @@ impl Workspace {
     ) -> Result<WaitResult, Error> {
         let mut changes = self.subscribe();
         let deadline = time::Instant::now() + timeout;
-        let timer = time::sleep_until(deadline);
-        tokio::pin!(timer);
-        let mut id = requested;
         loop {
-            let run = self
+            let (run, done) = self
                 .db
-                .orm_read(move |db| Box::pin(async move { runs::read_run(db, thread, id).await }))
+                .read(move |db| {
+                    let run = runs::read_run(db, thread, requested)?;
+                    let done = match requested {
+                        Some(_) => run
+                            .as_ref()
+                            .is_none_or(|run| !decisions::runs::is_open(run.state.status())),
+                        None => !runs::is_working(db, thread)? && !tasks::owes(db, thread)?,
+                    };
+                    Ok((run, done))
+                })
                 .await?;
-            let Some(run) = run else {
+            if done {
                 return Ok(WaitResult {
-                    run: None,
-                    timed_out: false,
-                });
-            };
-            if !crate::workspace::decisions::runs::is_open(run.state.status()) {
-                return Ok(WaitResult {
-                    run: Some(run),
+                    run,
                     timed_out: false,
                 });
             }
             if time::Instant::now() >= deadline || self.closing.is_cancelled() {
                 return Ok(WaitResult {
-                    run: Some(run),
+                    run,
                     timed_out: true,
                 });
             }
-            id = Some(run.id);
             tokio::select! {
-                () = &mut timer => {},
+                () = time::sleep_until(deadline) => {},
                 () = self.closing.cancelled() => {},
                 () = async {
                     loop {
                         match changes.recv().await {
-                            Ok(event) if !matches!(event, Change::Settled(id) if id == thread) => {},
-                            _ => break,
+                            Ok(Change::Settled(id) | Change::Thread(id)) if id == thread => break,
+                            Ok(Change::Entity { change: EntityChange::ThreadUpsert(id), .. })
+                                if id == thread => break,
+                            Ok(_) => {},
+                            Err(_) => break,
                         }
                     }
                 } => {},
@@ -472,9 +448,7 @@ impl Workspace {
     ) -> Result<viz_protocol::BlobInfo, Error> {
         let id = id.to_owned();
         self.db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move { attachments::stat(tx, thread, &id).await })
-            })
+            .read(move |db| attachments::stat(db, thread, &id))
             .await
     }
 
@@ -485,15 +459,6 @@ impl Workspace {
                 max_bytes.min(viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64),
             )
             .await
-    }
-
-    pub(crate) async fn prepare_delegated_attachments(
-        &self,
-        principal_key: &str,
-        parent: ThreadId,
-        refs: Vec<viz_protocol::DelegateAttachment>,
-    ) -> Result<Vec<viz_protocol::peer::PeerAttachment>, Error> {
-        attachments::prepare_delegated(self, principal_key, parent, refs).await
     }
 
     /// Begins a disk-streamed upload into `$STATE/<env>/blobs/uploads/`.
@@ -624,18 +589,12 @@ impl Workspace {
         let base = match root {
             Some(viz_protocol::FileRoot::Thread { thread }) => Some(
                 self.db
-                    .orm_read(move |db| {
-                        Box::pin(async move { store::thread_cwd(db, thread).await })
-                    })
+                    .read(move |db| store::thread_cwd(db, thread))
                     .await?,
             ),
             Some(viz_protocol::FileRoot::Project { project }) => Some(
                 self.db
-                    .orm_read(move |db| {
-                        Box::pin(async move {
-                            Ok(store::StoredProject::require(db, &project).await?.path)
-                        })
-                    })
+                    .read(move |db| Ok(store::StoredProject::require(db, &project)?.path))
                     .await?,
             ),
             None => None,
@@ -722,145 +681,6 @@ impl Workspace {
         self.dir.join("attachments").join(thread.to_string())
     }
 
-    /// Records a task wake and the caller's resulting state transition in a
-    /// single transaction. `resolve` re-checks the durable wake mode under the
-    /// write transaction so a concurrent thread stop cannot race a stale prompt
-    /// wake; returning `Ok(None)` skips appending the wake altogether.
-    pub(crate) async fn wake<T: Send + 'static>(
-        self: &Arc<Self>,
-        wake: NewWake,
-        resolve: impl for<'a> FnOnce(
-            &'a mut dyn toasty::Executor,
-        ) -> futures_util::future::BoxFuture<
-            'a,
-            Result<Option<WakeMode>, Error>,
-        > + Send
-        + 'static,
-        then: impl for<'a> FnOnce(
-            &'a mut dyn toasty::Executor,
-            Option<Woken>,
-        ) -> futures_util::future::BoxFuture<'a, Result<T, Error>>
-        + Send
-        + 'static,
-        publish: impl FnOnce(&Self, &T) + Send + 'static,
-    ) -> Result<T, Error> {
-        let ws = Arc::clone(self);
-        self.db
-            .orm_write(async move |mut db| {
-                let entry = NewEntry::TaskResult {
-                    task: wake.task,
-                    text: wake.text.clone(),
-                };
-                let prepared = store::PreparedEntry::stage(&ws.blobs, &entry).await?;
-                let committed = sql::orm_transaction(&mut db, async |tx| {
-                    let woken = if let Some(mode) = resolve(tx).await? {
-                        let resolved = NewWake {
-                            mode,
-                            ..wake.clone()
-                        };
-                        Some(ws.append_wake(tx, &resolved, &entry, &prepared).await?)
-                    } else {
-                        None
-                    };
-                    let result = then(tx, woken).await?;
-                    Ok((result, woken))
-                })
-                .await;
-                let (result, woken) = attachments::release_failed_adoption(
-                    &mut db,
-                    prepared.blob_id().as_slice(),
-                    committed,
-                )
-                .await?;
-                publish(&ws, &result);
-                if matches!(woken, Some(Woken::Run(_) | Woken::Entry)) {
-                    ws.relist(wake.thread);
-                }
-                if matches!(woken, Some(Woken::Run(_))) {
-                    ws.kick(wake.thread, false);
-                }
-                Ok(result)
-            })
-            .await
-    }
-
-    async fn append_wake(
-        &self,
-        db: &mut dyn toasty::Executor,
-        wake: &NewWake,
-        entry: &NewEntry,
-        prepared: &store::PreparedEntry,
-    ) -> Result<Woken, Error> {
-        use crate::tasks::store::StoredWake;
-
-        let NewWake {
-            thread,
-            task,
-            source,
-            text,
-            mode,
-        } = wake;
-        let key = thread.as_uuid().as_bytes().to_vec();
-        let task_key = task.as_uuid().as_bytes().to_vec();
-        let sequence = source
-            .sequence()
-            .map_or_else(Vec::new, |run| run.as_uuid().as_bytes().to_vec());
-        let previous =
-            StoredWake::filter_by_thread_and_task_and_sequence(&key, &task_key, &sequence)
-                .select(StoredWake::fields().run())
-                .first()
-                .exec(db)
-                .await?
-                .map(|run| {
-                    run.as_deref()
-                        .map(uuid::Uuid::from_slice)
-                        .transpose()
-                        .map(|run| run.map(RunId::from_uuid))
-                })
-                .transpose()
-                .map_err(Error::corrupt)?;
-        let mut record = match store::StoredThread::require(db, *thread).await {
-            Ok(record) => Some(record),
-            Err(Error::NoThread(_)) => None,
-            Err(error) => return Err(error),
-        };
-        let mode = match tasks::wake(previous, record.is_some(), *mode) {
-            Wake::Replay(Some(run)) => return Ok(Woken::Run(run)),
-            Wake::Replay(None) => return Ok(Woken::Entry),
-            Wake::MissingThread => return Ok(Woken::Deleted),
-            Wake::Append(mode) => mode,
-        };
-        let entry = store::append_entry(db, *thread, entry, prepared).await?;
-        let run = if mode == WakeMode::Prompt {
-            let prompt = viz_protocol::Prompt::new(text);
-            let run = NewRun {
-                existing_entry: Some(entry),
-                by_agent: true,
-                ..NewRun::new(&prompt)
-            };
-            Some(runs::enqueue(db, *thread, run).await?)
-        } else {
-            let watched = self.is_watched(*thread);
-            record
-                .as_mut()
-                .ok_or(Error::NoThread(*thread))?
-                .touch(db, |current| Lifecycle {
-                    unread: current.unread || !watched,
-                    ..current.clone()
-                })
-                .await?;
-            None
-        };
-        StoredWake::create()
-            .thread(key)
-            .task(task_key)
-            .sequence(sequence)
-            .run(run.map(|run| run.as_uuid().as_bytes().to_vec()))
-            .exec(db)
-            .await?;
-        Ok(run.map_or(Woken::Entry, Woken::Run))
-    }
-
     fn harness(&self, name: Option<&str>) -> Result<(&str, &HarnessConfig), Error> {
         let name = name.or(self.default_harness.as_deref()).ok_or_else(|| {
             Error::invalid(if self.harnesses.is_empty() {
@@ -885,13 +705,13 @@ impl Workspace {
 
     /// The checkout of `project`, or the default directory (pure SQLite check;
     /// zero Git or filesystem I/O).
-    async fn checkout_for(
+    fn checkout_for(
         &self,
-        db: &mut dyn toasty::Executor,
+        db: &rusqlite::Connection,
         project: Option<&str>,
     ) -> Result<Checkout, Error> {
         let cwd = match project {
-            Some(project) => store::StoredProject::require(db, project).await?.path,
+            Some(project) => store::StoredProject::require(db, project)?.path,
             None => store::path_text(&self.cwd)?.to_owned(),
         };
         Ok(Checkout {
@@ -903,6 +723,23 @@ impl Workspace {
     fn default_cwd(&self) -> &Path {
         &self.cwd
     }
+}
+
+/// The workspace as a watch starts from it.
+pub(crate) struct WorkspaceState {
+    pub(crate) rev: u64,
+    pub(crate) projects: Vec<crate::wire::Project>,
+    pub(crate) drafts: Vec<viz_protocol::Draft>,
+    pub(crate) threads: Vec<crate::wire::ThreadSummary>,
+    pub(crate) tasks: Vec<StoredTask>,
+}
+
+/// Projects with their checkouts' Git state, in the user's order.
+async fn projects(rows: Vec<store::ProjectRow>) -> Vec<crate::wire::Project> {
+    let mut projects: Vec<_> =
+        futures_util::future::join_all(rows.into_iter().map(store::project_at)).await;
+    projects.sort_by_key(|project| project.settings.order.unwrap_or(i64::MAX));
+    projects
 }
 
 fn slice_preview(

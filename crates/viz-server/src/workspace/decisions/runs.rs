@@ -3,11 +3,11 @@
 //!
 //! Decisions are applied while the shell holds the workspace's write lease. A
 //! request ID replays the run it first created. An input sent while a run is
-//! active steers it: the active run stops, and the input waits after any user
-//! inputs already waiting but ahead of pending task wakes. Waiting user inputs
-//! are visible and can be removed until they start. Internal inputs (task
-//! wakes, resumes) wait in order until the slot frees. The worker claims the
-//! head and persists its prompt in the same commit, before the harness sees it;
+//! active steers it: the active run stops, and the input waits. User inputs
+//! run in the order sent, ahead of the server's own runs (task results,
+//! resumes), which wait in order behind them. Waiting user inputs are visible
+//! and can be removed until they start. The worker claims the head and
+//! persists its prompt in the same commit, before the harness sees it;
 //! agent output outside a turn claims the same slot as a continuation instead.
 //! Stopping pending runs cancels them without transcript entries, and stopping
 //! the running one signals the worker after the commit. A run ends once, with
@@ -15,27 +15,6 @@
 //! replayed.
 
 use viz_protocol::{RunEnd, RunId, RunStatus};
-
-/// Prompt dispatch placement within the queued runs.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Place {
-    #[default]
-    End,
-    /// After the user inputs already queued, ahead of the server's own runs.
-    AfterInputs,
-}
-
-impl Place {
-    /// Compute a position relative to the remaining queue, if any.
-    #[must_use]
-    pub(crate) const fn position(self, bounds: Option<(i64, i64)>) -> Option<i64> {
-        match (self, bounds) {
-            (_, None) => Some(0),
-            (Self::AfterInputs, Some((first, _))) => first.checked_sub(1),
-            (Self::End, Some((_, last))) => last.checked_add(1),
-        }
-    }
-}
 
 /// The dispatch information needed to accept a new input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +28,7 @@ pub(crate) struct SubmissionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Submission {
     Replay(RunId),
-    Enqueue { place: Place, steer: Option<RunId> },
+    Enqueue { steer: Option<RunId> },
 }
 
 /// Decide placement and the worker effect for a send: an active run is
@@ -59,13 +38,9 @@ pub(crate) const fn submit(state: SubmissionState) -> Submission {
     if let Some(run) = state.previous {
         return Submission::Replay(run);
     }
-    let steer = state.active;
-    let place = if steer.is_some() {
-        Place::AfterInputs
-    } else {
-        Place::End
-    };
-    Submission::Enqueue { place, steer }
+    Submission::Enqueue {
+        steer: state.active,
+    }
 }
 
 /// What an idle worker does with its thread's runs.
@@ -114,7 +89,7 @@ pub(crate) fn cancel(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("stop the thread's runs before moving it")]
+#[error("the thread is working; stop it first")]
 pub(crate) struct Busy;
 
 /// The input already started, ended, or is not a user's queued input.

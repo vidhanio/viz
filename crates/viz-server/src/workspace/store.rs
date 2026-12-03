@@ -13,17 +13,20 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) use self::{
     entry_wire::{live_preview, read_entry_chunk},
-    lifecycle::{lifecycle, save_lifecycle},
-    projects::{StoredProject, directory, path_text, project_at, project_rows, thread_worktree},
-    requests::{StoredRequest, insert_request, withdraw_pending},
+    lifecycle::lifecycle,
+    projects::{
+        ProjectRow, StoredProject, directory, path_text, project_at, project_rows, thread_worktree,
+    },
+    requests::{insert_request, read_request, save_request_state, withdraw_pending},
     threads::{
-        Binding, Handoff, NewThread, SavedSession, StoredThread, create_thread_record, metadata,
-        save_metadata, state_row, thread_cwd, thread_row, thread_rows, updated,
+        Binding, Handoff, NewThread, SavedSession, StoredThread, ThreadRecord,
+        create_thread_record, mark_read, require_thread, save_lifecycle, save_metadata,
+        save_session, set_setup_failed, set_title, state_row, thread_cwd, thread_exists,
+        thread_row, thread_rows, touch, updated,
     },
     transcript::{
-        PreparedEntry, Publication, Publisher, SearchEntry, StoredEntry, StoredEntryKind,
-        append_entry, append_prepared, entries, entries_after, latest_entry_id, read_entry_raw,
-        search,
+        PreparedEntry, Publication, Publisher, append_entry, append_prepared, entries,
+        entries_after, latest_entry_id, read_entry_raw, search,
     },
 };
 use crate::error::Error;

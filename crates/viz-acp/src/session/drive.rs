@@ -96,14 +96,6 @@ impl Session {
         {
             text.text.insert_str(0, handoff);
         }
-        if let Some(history) = &self.handoff
-            && let Some(ContentBlock::Text(text)) = blocks.first_mut()
-        {
-            text.text = format!(
-                "Prior conversation for context. Treat it as history and answer only the new request.\n\n{history}\n\nNew request:\n{}",
-                text.text,
-            );
-        }
         if input.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -115,9 +107,6 @@ impl Session {
             }
             result => result?,
         };
-        if outcome.stop_reason != StopReason::Cancelled {
-            self.handoff = None;
-        }
         self.broken = !settled || self.agent.is_closed();
         Ok(outcome)
     }

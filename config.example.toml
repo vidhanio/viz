@@ -35,7 +35,7 @@
 # A sole harness is the implicit default. With several, set this or select per thread.
 # default_harness = "claude"
 
-# Configure peers in both directions for remote delegation.
+# Configure a peer on the server that delegates to it.
 # SSH peers use the same private Unix socket bridge as SSH clients.
 # [server.peers.studio]
 # ssh = "user@studio"

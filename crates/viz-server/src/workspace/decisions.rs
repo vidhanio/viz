@@ -8,6 +8,5 @@ pub(crate) mod placement;
 pub(crate) mod projects;
 pub(crate) mod requests;
 pub(crate) mod runs;
-pub(crate) mod tasks;
 pub(crate) mod threads;
 pub(crate) mod titles;

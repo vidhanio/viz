@@ -102,12 +102,12 @@ pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx
 
 const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) {
     let attachment = MethodScope::OPERATOR;
-    let stage = attachment.union(MethodScope::PEER_DELEGATION);
+    let stage = attachment.union(MethodScope::PEER);
     match request {
         ContentRequest::GetAttachment { .. } => (attachment, "content.getAttachment"),
         ContentRequest::GetFile { .. } => (MethodScope::OPERATOR, "content.getFile"),
         ContentRequest::GetEntry { .. } => {
-            (attachment.union(MethodScope::PEER_TOOL), "content.getEntry")
+            (attachment.union(MethodScope::PEER), "content.getEntry")
         }
         ContentRequest::UploadChunk { .. } => (stage, "content.uploadChunk"),
         ContentRequest::UploadStage { .. } => (stage, "content.uploadStage"),

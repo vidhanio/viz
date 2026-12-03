@@ -78,9 +78,10 @@ pub struct Empty {}
 pub struct UpdateThread {
     /// The thread to change.
     pub thread: ThreadId,
-    /// A new title, if changing it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    /// Omit to keep the title, set it to name the thread, or `null` to let the
+    /// harness or the latest prompt name it again.
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub title: Patch<String>,
     /// Omit to leave the project alone; `null` clears it.
     #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub project: Patch<String>,
@@ -428,10 +429,15 @@ pub struct BlobInfo {
 /// `thread.send` params. Input sent to a busy thread steers it: the running
 /// turn stops, and this input waits in the thread state's `queue`, after any
 /// inputs already waiting, until the turn has stopped.
+///
+/// Without a prompt, asks the agent to pick up where its last turn stopped,
+/// as after a rate limit or a failure: the thread shows a `resumed` marker in
+/// place of a prompt, and the agent receives a short instruction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SendInput {
     pub thread: ThreadId,
-    pub prompt: crate::Prompt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<crate::Prompt>,
     /// Idempotency key: a retry with the same id returns the same run.
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
@@ -454,32 +460,9 @@ pub struct RemoveQueuedInput {
     pub run: RunId,
 }
 
-/// Ask the agent to pick up where its last turn stopped.
-///
-/// Useful after a rate limit or a failure. The thread shows a `resumed` marker
-/// in place of a prompt; the agent receives a short hidden instruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ResumeThread {
-    pub thread: ThreadId,
-}
-
 /// `thread.send` result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct Sent {
     /// The run the input became.
     pub run: RunId,
-}
-
-/// Register this thread's scratch workspace in place and file the threads
-/// sharing it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-pub struct PromoteThread {
-    pub thread: ThreadId,
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-pub struct PromotedThread {
-    pub project: Project,
-    pub threads: Vec<ThreadId>,
 }

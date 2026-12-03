@@ -6,7 +6,6 @@
 //! immediately after commit.
 
 use std::{
-    cell::Cell,
     collections::HashMap,
     sync::{Arc, Mutex},
 };
@@ -14,10 +13,7 @@ use std::{
 use tokio::sync::broadcast;
 use viz_protocol::{LiveDelta, TaskId};
 
-use super::{
-    Workspace,
-    store::{self, StoredThread},
-};
+use super::{Workspace, store};
 use crate::{
     error::Error,
     wire::{LiveTurn, ThreadId},
@@ -188,55 +184,10 @@ impl Updates {
     }
 }
 
-tokio::task_local! {
-    static MUTATION_REVISION: Cell<Option<u64>>;
-}
-
-/// Captures the revision published by the in-flight RPC. Unrelated calls can
-/// publish between storage completion and reply serialization.
-pub(crate) async fn capture_revision<T>(call: impl Future<Output = T>) -> (T, Option<u64>) {
-    MUTATION_REVISION
-        .scope(Cell::new(None), async {
-            let result = call.await;
-            (result, MUTATION_REVISION.with(Cell::get))
-        })
-        .await
-}
-
-pub(super) fn record_revision(revision: u64) {
-    let _ = MUTATION_REVISION.try_with(|current| current.set(Some(revision)));
-}
-
 impl Workspace {
-    /// Publishes a committed mutation while the writer still owns its place in
-    /// the queue. A caller dropping its reply cannot drop the revision.
-    pub(crate) async fn write_and_publish<T: Send + 'static>(
-        self: &Arc<Self>,
-        write: impl for<'a, 'db> FnOnce(
-            &'a mut toasty::Transaction<'db>,
-        )
-            -> futures_util::future::BoxFuture<'a, Result<T, Error>>
-        + Send
-        + 'static,
-        publish: impl FnOnce(&Self, &T) + Send + 'static,
-    ) -> Result<T, Error> {
-        let workspace = Arc::clone(self);
-        self.db
-            .orm_write(async move |mut db| {
-                let result =
-                    super::sql::orm_transaction(&mut db, async |tx| write(tx).await).await?;
-                publish(&workspace, &result);
-                Ok(result)
-            })
-            .await
-    }
-
-    /// Current monotonic workspace revision.
-    ///
-    /// Standalone lists read this before querying. The workspace subscription
-    /// brackets its collection reads with this revision and retries if any
-    /// mutation was published in between. A commit whose notification is
-    /// still pending arrives as a subsequent idempotent entity delta.
+    /// Current workspace revision. Every committed workspace change advances
+    /// it after its commit, from the writer thread, so a revision read after a
+    /// write returns covers that write.
     pub(crate) fn revision(&self) -> u64 {
         *self.updates.rev.lock().expect("workspace lock poisoned")
     }
@@ -249,7 +200,6 @@ impl Workspace {
         let mut rev = self.updates.rev.lock().expect("workspace lock poisoned");
         let base_rev = *rev;
         *rev += 1;
-        record_revision(*rev);
         let _ = self.updates.changes.send(Change::Entity {
             base_rev,
             rev: *rev,
@@ -296,43 +246,21 @@ impl Workspace {
         self.emit_entity(EntityChange::ProjectRemoved(path));
     }
 
-    pub(crate) fn task_upserted(&self, task: TaskId, parent: Option<ThreadId>) {
-        self.emit_entity(EntityChange::TaskUpsert(task));
-        if let Some(parent) = parent {
-            self.emit_entity(EntityChange::ThreadUpsert(parent));
-        }
-    }
-
-    pub(crate) fn task_removed(&self, task: TaskId, parent: Option<ThreadId>) {
-        self.emit_entity(EntityChange::TaskRemoved(task));
-        if let Some(parent) = parent {
-            self.emit_entity(EntityChange::ThreadUpsert(parent));
-        }
-    }
-
-    pub(crate) fn workspace_resync(&self) {
-        self.emit_entity(EntityChange::Resync);
-    }
-
+    /// Counts an app watching `thread`, which also reads it.
     pub(crate) async fn open_watch(
         self: &Arc<Self>,
         thread: ThreadId,
     ) -> Result<WatchLease, Error> {
-        let workspace = Arc::clone(self);
-        self.db
-            .orm_write(async move |mut db| {
-                let mut record = StoredThread::require(&mut db, thread).await?;
-                let cleared = record.unread;
-                if cleared {
-                    record.update().unread(false).exec(&mut db).await?;
-                }
-                let lease = Arc::clone(&workspace.updates).open_watch(thread);
-                if cleared {
-                    workspace.relist(thread);
-                }
-                Ok(lease)
-            })
-            .await
+        let ws = Arc::clone(self);
+        let lease = Arc::clone(&self.updates).open_watch(thread);
+        let cleared = self
+            .db
+            .write(move |tx| store::mark_read(tx, thread))
+            .await?;
+        if cleared {
+            ws.relist(thread);
+        }
+        Ok(lease)
     }
 
     pub(super) fn is_watched(&self, thread: ThreadId) -> bool {

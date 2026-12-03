@@ -88,7 +88,7 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::
         let run = client
             .request(&SendInput {
                 thread,
-                prompt: Prompt::new(text),
+                prompt: Some(Prompt::new(text)),
                 request_id: None,
             })
             .await?

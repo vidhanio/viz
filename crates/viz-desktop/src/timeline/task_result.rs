@@ -3,6 +3,7 @@
 
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, Markdown};
+use viz_client::{present::task_status, protocol::TaskStatus};
 
 use crate::{
     app::Desktop,
@@ -67,17 +68,21 @@ fn task_result_heading(
     t: &Theme,
 ) -> El {
     let task = s.model.tasks().iter().find(|task| task.id == result.task);
-    let title = task
-        .map(|task| task.title.as_str())
+    let outcome = result.outcome.as_ref();
+    let title = outcome
+        .map(|outcome| outcome.title.as_str())
         .filter(|title| !title.is_empty())
-        .or_else(|| (!result.title.is_empty()).then_some(result.title.as_str()))
+        .or_else(|| {
+            task.map(|task| task.title.as_str())
+                .filter(|title| !title.is_empty())
+        })
         .unwrap_or("Delegated task");
-    let (word, ink) = match result.status.as_str() {
-        "completed" => ("finished", t.success),
-        "continued" => ("continued", t.muted),
-        "failed" => ("failed", t.danger),
-        "cancelled" => ("was stopped", t.muted),
-        _ => ("ended", t.muted),
+    let (word, ink) = match outcome.map(|outcome| outcome.status) {
+        Some(TaskStatus::Completed) => ("finished", t.success),
+        Some(TaskStatus::Failed) => (task_status(TaskStatus::Failed), t.danger),
+        Some(TaskStatus::Cancelled) => ("was stopped", t.muted),
+        Some(status) => (task_status(status), t.muted),
+        None => ("ended", t.muted),
     };
     let preview = (!open)
         .then(|| first_non_empty_line(&result.detail))

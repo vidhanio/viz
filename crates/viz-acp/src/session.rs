@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use crate::{
     Client, ClientEvents, Error, HarnessConfig, Harnesses, OpenSession, SessionSetup, bridge,
     error::Result,
+    lifecycle::SessionOrigin,
     mcp::McpEndpoint,
     schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio},
 };
@@ -29,21 +30,19 @@ pub struct Session {
     idle: UpdateReceiver,
     id: String,
     config: HarnessConfig,
-    restored: bool,
+    origin: SessionOrigin,
     /// A prompt was sent, so a new session is one the harness has saved.
     prompted: bool,
     mcp: Option<McpEndpoint>,
     /// A failed or abandoned turn left the session in an unknown state.
     broken: bool,
-    handoff: Option<String>,
 }
 
 impl Session {
     /// Starts the harness in `cwd` and opens the thread's session as
     /// `operation` says. `mcp` gives the agent viz's tools, and `events`
     /// receives the harness's requests. A restore the harness cannot do
-    /// natively opens a new session; [`Self::take_handoff`] then returns
-    /// the replay given for it.
+    /// opens a new session, which [`Self::fell_back`] reports.
     ///
     /// Dropping the future stops the harness.
     ///
@@ -95,11 +94,10 @@ impl Session {
             idle,
             id: session_id,
             config: config.clone(),
-            restored: opened.restored,
+            origin: opened.origin,
             prompted: false,
             mcp: mcp.cloned(),
             broken: false,
-            handoff: opened.handoff,
         })
     }
 
@@ -107,7 +105,7 @@ impl Session {
     /// reopen the session, and has saved it.
     #[must_use]
     pub const fn is_restorable(&self) -> bool {
-        self.agent.capabilities().can_restore() && (self.restored || self.prompted)
+        self.agent.capabilities().can_restore() && (self.restored() || self.prompted)
     }
 
     /// The runner's ACP session ID, to persist so the thread reopens the same
@@ -117,10 +115,15 @@ impl Session {
         &self.id
     }
 
-    /// Takes the replay a fallback session carries into its first prompt:
-    /// `Some` when a restore opened a new session instead.
-    pub const fn take_handoff(&mut self) -> Option<String> {
-        self.handoff.take()
+    /// Whether a restore opened a new session instead, which needs the
+    /// thread's history handed to it.
+    #[must_use]
+    pub const fn fell_back(&self) -> bool {
+        matches!(self.origin, SessionOrigin::Fallback)
+    }
+
+    const fn restored(&self) -> bool {
+        matches!(self.origin, SessionOrigin::Restored)
     }
 
     /// Tells the harness the session is done here, when it supports closing,

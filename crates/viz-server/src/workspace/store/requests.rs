@@ -1,143 +1,130 @@
 //! Persisted harness question requests.
 
-use toasty::{Executor, Json, Model};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{
     HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId, Withdrawal,
 };
 
-use super::now;
+use super::{from_json, json, now};
 use crate::{
     error::Error,
     workspace::decisions::requests::{self, Command},
 };
 
-#[derive(Debug, Model)]
-#[table = "run_requests"]
-pub(in crate::workspace) struct StoredRequest {
-    #[key]
-    id: Vec<u8>,
-    thread: Vec<u8>,
-    run: Vec<u8>,
-    created_at: i64,
-    #[column(type = text)]
-    body: Json<RequestBody>,
-    #[column(type = text)]
-    state: Json<RequestState>,
-    pending: bool,
+const COLUMNS: &str = "id, thread, run, created_at, body, state";
+
+type Raw = (HarnessRequestId, ThreadId, RunId, i64, String, String);
+
+fn request(row: &Row<'_>) -> rusqlite::Result<Raw> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
 }
 
-impl StoredRequest {
-    pub(in crate::workspace) async fn read(
-        db: &mut dyn Executor,
-        thread: ThreadId,
-        id: HarnessRequestId,
-    ) -> Result<Option<RunRequest>, Error> {
-        Self::filter_by_id(id.as_uuid().as_bytes().to_vec())
-            .filter(
-                Self::fields()
-                    .thread()
-                    .eq(thread.as_uuid().as_bytes().to_vec()),
-            )
-            .first()
-            .exec(db)
-            .await?
-            .map(Self::into_request)
-            .transpose()
-    }
-
-    fn into_request(self) -> Result<RunRequest, Error> {
-        Ok(RunRequest {
-            id: HarnessRequestId::from_uuid(
-                uuid::Uuid::from_slice(&self.id).map_err(Error::corrupt)?,
-            ),
-            thread: ThreadId::from_uuid(
-                uuid::Uuid::from_slice(&self.thread).map_err(Error::corrupt)?,
-            ),
-            run: RunId::from_uuid(uuid::Uuid::from_slice(&self.run).map_err(Error::corrupt)?),
-            created_at: self.created_at,
-            body: self.body.0,
-            state: self.state.0,
-        })
-    }
-
-    pub(in crate::workspace) async fn pending(
-        db: &mut dyn Executor,
-        thread: ThreadId,
-    ) -> Result<Vec<RunRequest>, Error> {
-        let fields = Self::fields();
-        Self::filter(
-            fields
-                .thread()
-                .eq(thread.as_uuid().as_bytes().to_vec())
-                .and(fields.pending().eq(true)),
-        )
-        .order_by(fields.id().asc())
-        .exec(db)
-        .await?
-        .into_iter()
-        .map(Self::into_request)
-        .collect()
-    }
-
-    pub(in crate::workspace) async fn save_state(
-        db: &mut dyn Executor,
-        request: &RunRequest,
-    ) -> Result<(), Error> {
-        Self::filter_by_id(request.id.as_uuid().as_bytes().to_vec())
-            .update()
-            .state(Json(request.state.clone()))
-            .exec(db)
-            .await?;
-        Ok(())
-    }
-}
-
-/// SQLite generates `pending` from the inserted request state.
-pub(in crate::workspace) async fn insert_request(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    run: RunId,
-    body: RequestBody,
-) -> Result<RunRequest, Error> {
-    let id = HarnessRequestId::new();
-    let created_at = now();
-    let state = RequestState::Pending;
-    toasty::sql::statement(
-        "INSERT INTO run_requests (id, thread, run, created_at, body, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )
-    .bind(id.as_uuid().as_bytes().to_vec())
-    .bind(thread.as_uuid().as_bytes().to_vec())
-    .bind(run.as_uuid().as_bytes().to_vec())
-    .bind(created_at)
-    .bind(super::json(&body)?)
-    .bind(super::json(&state)?)
-    .exec(db)
-    .await?;
+fn decode((id, thread, run, created_at, body, state): Raw) -> Result<RunRequest, Error> {
     Ok(RunRequest {
         id,
         thread,
         run,
         created_at,
-        body,
-        state,
+        body: from_json(&body)?,
+        state: from_json(&state)?,
     })
 }
 
-pub(in crate::workspace) async fn withdraw_pending(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn read_request(
+    db: &Connection,
+    thread: ThreadId,
+    id: HarnessRequestId,
+) -> Result<Option<RunRequest>, Error> {
+    db.query_row(
+        &format!("SELECT {COLUMNS} FROM run_requests WHERE id = ?1 AND thread = ?2"),
+        params![id, thread],
+        request,
+    )
+    .optional()?
+    .map(decode)
+    .transpose()
+}
+
+pub(in crate::workspace) fn pending_requests(
+    db: &Connection,
+    thread: ThreadId,
+) -> Result<Vec<RunRequest>, Error> {
+    db.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM run_requests WHERE thread = ?1 AND pending = 1 ORDER BY id"
+    ))?
+    .query_map([thread], request)?
+    .map(|row| decode(row?))
+    .collect()
+}
+
+pub(in crate::workspace) fn save_request_state(
+    db: &Connection,
+    request: &RunRequest,
+) -> Result<(), Error> {
+    db.execute(
+        "UPDATE run_requests SET state = ?2, pending = ?3 WHERE id = ?1",
+        params![
+            request.id,
+            json(&request.state)?,
+            matches!(request.state, RequestState::Pending)
+        ],
+    )?;
+    Ok(())
+}
+
+pub(in crate::workspace) fn insert_request(
+    db: &Connection,
+    thread: ThreadId,
+    run: RunId,
+    body: RequestBody,
+) -> Result<RunRequest, Error> {
+    let request = RunRequest {
+        id: HarnessRequestId::new(),
+        thread,
+        run,
+        created_at: now(),
+        body,
+        state: RequestState::Pending,
+    };
+    db.execute(
+        "INSERT INTO run_requests (id, thread, run, created_at, body, state, pending)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+        params![
+            request.id,
+            thread,
+            run,
+            request.created_at,
+            json(&request.body)?,
+            json(&request.state)?
+        ],
+    )?;
+    Ok(request)
+}
+
+/// Withdraws the pending requests of `run`, or of every run, and returns the
+/// threads that had one.
+pub(in crate::workspace) fn withdraw_pending(
+    db: &Connection,
     run: Option<RunId>,
     reason: Withdrawal,
 ) -> Result<Vec<ThreadId>, Error> {
-    let fields = StoredRequest::fields();
-    let mut query = StoredRequest::filter(fields.pending().eq(true));
-    if let Some(run) = run {
-        query = query.filter(fields.run().eq(run.as_uuid().as_bytes().to_vec()));
-    }
+    let pending = db
+        .prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM run_requests WHERE pending = 1 AND (?1 IS NULL OR run = ?1)"
+        ))?
+        .query_map([run], request)?
+        .map(|row| decode(row?))
+        .collect::<Result<Vec<_>, Error>>()?;
     let at = now();
     let mut threads = Vec::new();
-    for record in query.exec(db).await? {
-        let mut request = record.into_request()?;
+    for mut request in pending {
         if let Ok(state) = requests::decide(
             &request.state,
             &request.body,
@@ -146,7 +133,7 @@ pub(in crate::workspace) async fn withdraw_pending(
             at,
         ) {
             request.state = state;
-            StoredRequest::save_state(db, &request).await?;
+            save_request_state(db, &request)?;
             if !threads.contains(&request.thread) {
                 threads.push(request.thread);
             }

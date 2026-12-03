@@ -620,7 +620,7 @@ fn score_task(
     let score = if ranker.is_empty() {
         let active_boost = match task.status {
             TaskStatus::Running => 25,
-            TaskStatus::Queued => 15,
+            TaskStatus::Pending => 15,
             TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => 0,
         };
         100 + active_boost

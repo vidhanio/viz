@@ -58,24 +58,31 @@ impl fmt::Debug for SessionSetup {
     }
 }
 
-/// How to open a bound session. Replay is caller-rendered conversation context.
+/// How to open a bound session.
 #[derive(Debug, Clone, Copy)]
 pub enum OpenSession<'a> {
     New,
+    /// Reopen session `id`, or open a new one when the harness cannot: the
+    /// caller then hands the new session the thread's history.
     Restore {
         id: &'a str,
-        replay: Option<&'a str>,
     },
 }
 
-/// Initial state and optional handoff for the first prompt.
+/// A session's initial state.
 #[derive(Debug, Clone)]
 pub struct OpenedSession {
     pub id: SessionId,
     pub modes: Option<SessionModeState>,
     pub options: Option<Vec<SessionConfigOption>>,
-    pub restored: bool,
-    pub handoff: Option<String>,
+    pub(crate) origin: SessionOrigin,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SessionOrigin {
+    New,
+    Restored,
+    Fallback,
 }
 
 macro_rules! setup_request {
@@ -98,17 +105,15 @@ impl Client {
         setup: &SessionSetup,
         operation: OpenSession<'_>,
     ) -> Result<OpenedSession> {
-        let handoff = match operation {
-            OpenSession::New => None,
-            OpenSession::Restore { id, replay } => {
+        let origin = match operation {
+            OpenSession::New => SessionOrigin::New,
+            OpenSession::Restore { id } => {
                 if self.capabilities().resume {
                     match self.resume_session(id, setup).await {
                         Ok(response) => {
                             return Ok(restored(id, response.modes, response.config_options));
                         }
-                        Err(error)
-                            if method_missing(&error)
-                                || (replay.is_some() && session_missing(&error)) => {}
+                        Err(error) if method_missing(&error) || session_missing(&error) => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -117,13 +122,11 @@ impl Client {
                         Ok(response) => {
                             return Ok(restored(id, response.modes, response.config_options));
                         }
-                        Err(error)
-                            if method_missing(&error)
-                                || (replay.is_some() && session_missing(&error)) => {}
+                        Err(error) if method_missing(&error) || session_missing(&error) => {}
                         Err(error) => return Err(error),
                     }
                 }
-                Some(replay.ok_or(Error::Unsupported("session restore without replay"))?)
+                SessionOrigin::Fallback
             }
         };
         let response = self.new_session(setup).await?;
@@ -131,8 +134,7 @@ impl Client {
             id: response.session_id,
             modes: response.modes,
             options: response.config_options,
-            restored: false,
-            handoff: handoff.map(str::to_owned),
+            origin,
         })
     }
 
@@ -337,8 +339,7 @@ fn restored(
         id: SessionId::new(id.to_owned()),
         modes,
         options,
-        restored: true,
-        handoff: None,
+        origin: SessionOrigin::Restored,
     }
 }
 
@@ -355,7 +356,7 @@ pub fn method_missing(error: &Error) -> bool {
 }
 
 /// Harnesses that drop or never persisted a session report missing-resource or
-/// invalid-params on restore; when replay text is available we fall back to a
+/// invalid-params on restore; we then fall back to a
 /// fresh session with durable history instead of wedging the thread.
 fn session_missing(error: &Error) -> bool {
     matches!(

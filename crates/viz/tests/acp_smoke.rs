@@ -242,7 +242,7 @@ async fn send(
     Ok(client
         .request(&SendInput {
             thread,
-            prompt: Prompt::new(prompt),
+            prompt: Some(Prompt::new(prompt)),
             request_id: None,
         })
         .await?
@@ -405,7 +405,7 @@ async fn complete(client: &Driver, thread: ThreadId, prompt: &str) -> Result<Str
     let sent = client
         .request(&SendInput {
             thread,
-            prompt: Prompt::new(prompt),
+            prompt: Some(Prompt::new(prompt)),
             request_id: None,
         })
         .await?;
@@ -432,7 +432,7 @@ async fn replay_prompt(
 ) -> Result<Driver> {
     let input = SendInput {
         thread,
-        prompt: Prompt::new("smoke"),
+        prompt: Some(Prompt::new("smoke")),
         request_id: Some(IdempotencyKey::from(uuid::Uuid::new_v4())),
     };
     let sent = client.request(&input).await?;
@@ -480,7 +480,7 @@ async fn permissions_auto_approve(client: &Driver, thread: ThreadId) -> Result<(
     let sent = client
         .request(&SendInput {
             thread,
-            prompt: Prompt::new("approve"),
+            prompt: Some(Prompt::new("approve")),
             request_id: None,
         })
         .await?;

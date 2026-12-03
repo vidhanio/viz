@@ -100,6 +100,10 @@ pub struct LaunchThread {
     /// Initial configuration by option id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub options: std::collections::BTreeMap<String, OptionValue>,
+    /// The thread delegating this one, on the caller's environment: its
+    /// agent may answer the new thread's questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ThreadId>,
 }
 
 /// `thread.launch` result.

@@ -479,7 +479,7 @@ impl Desktop {
             }
             let input = SendInput {
                 thread,
-                prompt,
+                prompt: Some(prompt),
                 request_id: None,
             };
             let identity = submission::fingerprint(&environment, &input);
@@ -547,8 +547,9 @@ impl Desktop {
                         }
                         Submission::Send(mut input) => {
                             input.request_id = Some(key_req.id.clone());
-                            stage_into_prompt(&live.content, &attachments, &mut input.prompt)
-                                .await?;
+                            if let Some(prompt) = &mut input.prompt {
+                                stage_into_prompt(&live.content, &attachments, prompt).await?;
+                            }
                             live.client
                                 .request(&input)
                                 .await

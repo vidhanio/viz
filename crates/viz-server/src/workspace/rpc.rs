@@ -7,10 +7,10 @@ use viz_protocol::{
     DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, GitDiff, HarnessList,
     HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
-    ProjectList, ProjectResult, PromoteThread, ReadFile, ReadGitDiff, ReadProject, ReadThreadState,
-    RemoveProject, RemoveQueuedInput, RemoveWorktree, ResumeThread, RetitleThread, SaveDraft,
-    SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadList, ThreadStateResult,
-    TriageThread, UpdateProject, UpdateThread, WaitThread,
+    ProjectList, ProjectResult, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
+    RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits, SearchThreads,
+    SendInput, StopThread, ThreadList, ThreadStateResult, TriageThread, UpdateProject,
+    UpdateThread, WaitThread,
 };
 
 use super::{
@@ -35,19 +35,16 @@ handlers! {
         }
         SearchThreads, |workspace, SearchThreads { query, limit }| {
             let limit = page_limit(limit, 50)?;
-            let hits = workspace
-                .db
-                .orm_read(move |db| Box::pin(async move { store::search(db, &query, limit).await }))
-                .await?;
+            let hits = workspace.db.read(move |db| store::search(db, &query, limit)).await?;
             Ok(SearchHits { hits })
         }
         SearchFiles, |workspace, SearchFiles { root, query, limit }| {
             let cwd = match root {
                 FileRoot::Thread { thread } => {
-                    workspace.db.orm_read(move |db| Box::pin(async move { store::thread_cwd(db, thread).await })).await?
+                    workspace.db.read(move |db| store::thread_cwd(db, thread)).await?
                 }
                 FileRoot::Project { project } => {
-                    workspace.db.orm_read(move |db| Box::pin(async move { Ok(store::StoredProject::require(db, &project).await?.path) })).await?
+                    workspace.db.read(move |db| Ok(store::StoredProject::require(db, &project)?.path)).await?
                 }
             };
             let files = viz_git::find_files(
@@ -79,10 +76,6 @@ handlers! {
             let projects = workspace.list_projects().await?;
             Ok(ProjectList { rev, projects })
         }
-        ReadProject, |workspace, ReadProject { project }| {
-            let project = workspace.read_project(&project).await?;
-            Ok(ProjectResult { project })
-        }
         CreateProject, |workspace, CreateProject { path, name }| {
             Ok(ProjectResult { project: workspace.create_project(&path, name).await? })
         }
@@ -90,10 +83,9 @@ handlers! {
             workspace
                 .update_project(&project, name, changes.unwrap_or_default())
                 .await?;
-            Ok(Empty {})
+            Ok(ProjectResult { project: workspace.read_project(&project).await? })
         }
         BrowseFolders, |workspace, args| { workspace.browse_folders(args).await }
-        PromoteThread, |workspace, args| { workspace.promote_thread(args).await }
         RemoveProject, |workspace, RemoveProject { project }| {
             workspace.remove_project(&project).await?;
             Ok(Empty {})
@@ -101,7 +93,7 @@ handlers! {
         ListBranches, |workspace, ListBranches { project, query, offset, limit }| {
             let project = workspace
                 .db
-                .orm_read(move |db| Box::pin(async move { Ok(store::StoredProject::require(db, &project).await?.path) }))
+                .read(move |db| Ok(store::StoredProject::require(db, &project)?.path))
                 .await?;
             let query = query.unwrap_or_default().to_lowercase();
             let offset = offset.unwrap_or_default();
@@ -140,23 +132,21 @@ handlers! {
             workspace.move_thread(input).await
         }
         LaunchThread, |workspace, ctx, input| {
-            workspace.launch(ctx.principal.key(), input).await
-        }
-        ResumeThread, |workspace, ResumeThread { thread }| {
-            workspace.resume_thread(thread).await
+            workspace.launch(ctx.principal.clone(), input).await
         }
         SendInput, |workspace, ctx, input| {
-            workspace.send(ctx.principal.key(), input).await
+            workspace.send(ctx.principal.clone(), input).await
         }
         RemoveQueuedInput, |workspace, RemoveQueuedInput { thread, run }| {
+            let ws = Arc::clone(workspace);
             workspace
-                .write_and_publish(
-                    move |tx| Box::pin(async move {
-                        store::StoredThread::require(tx, thread).await?;
-                        runs::remove(tx, thread, run).await
-                    }),
-                    move |ws, _| ws.relist(thread),
-                )
+                .db
+                .write(move |tx| {
+                    store::require_thread(tx, thread)?;
+                    let removed = runs::remove(tx, thread, run)?;
+                    tx.after(move || ws.relist(thread));
+                    Ok(removed)
+                })
                 .await
         }
         WaitThread, |workspace, WaitThread { thread, run, timeout_ms }| {
@@ -173,9 +163,6 @@ handlers! {
         UpdateThread, |workspace, input| {
             workspace.update(input).await
         }
-        RetitleThread, |workspace, input| {
-            workspace.retitle(input).await
-        }
         TriageThread, |workspace, input| {
             workspace.triage(input).await
         }
@@ -187,8 +174,19 @@ handlers! {
             workspace.delete(input.thread, input.remove_worktree).await?;
             Ok(Empty {})
         }
-        AnswerRequest, |workspace, input| {
-            workspace.answer(input, viz_protocol::AnsweredBy::User).await
+        AnswerRequest, |workspace, ctx, input| {
+            // A peer answers for the thread it delegated from; a client, as
+            // the user.
+            let (by, from) = match (ctx.peer_id(), input.on_behalf_of) {
+                (Some(peer), Some(parent)) => {
+                    (viz_protocol::AnsweredBy::Agent(parent), Some(peer.to_owned()))
+                }
+                (Some(_), None) => {
+                    return Err(Error::invalid("a peer answers on behalf of its thread"));
+                }
+                (None, _) => (viz_protocol::AnsweredBy::User, None),
+            };
+            workspace.answer(input, by, from).await
         }
         ListHarnesses, |workspace, _| {
             Ok(HarnessList { harnesses: workspace.list_harnesses().await? })

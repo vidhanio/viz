@@ -23,10 +23,17 @@ use super::{
     Workspace, runs,
     runtime::turn_end,
     sessions::{self, SessionSlot},
-    store,
+    store::{self, PreparedEntry},
     worktree::Placement,
 };
-use crate::{error::Error, workspace::decisions::lifecycle::on_run_end};
+use crate::{
+    error::Error,
+    wire::NewEntry,
+    workspace::decisions::{
+        lifecycle::on_run_end,
+        runs::{Claim, Settlement},
+    },
+};
 
 /// Restorable idle processes are released after ten minutes.
 const IDLE_SESSION: Duration = Duration::from_mins(10);
@@ -321,10 +328,9 @@ impl Workspace {
         let (reply, result) = oneshot::channel();
         let (driver, deferred) = self
             .db
-            .orm_write(async move |mut db| {
-                let options = store::StoredThread::require(&mut db, thread)
-                    .await?
-                    .saved_session()?
+            .write(move |tx| {
+                let options = store::StoredThread::require(tx, thread)?
+                    .saved_session()
                     .options;
                 if !options.is_empty()
                     && !options
@@ -335,9 +341,8 @@ impl Workspace {
                 }
                 let driver = ws.driver(thread)?;
                 let deferred = if driver.active_run().is_some() {
-                    let relist =
-                        sessions::defer_option(&mut db, thread, &option, value.clone()).await?;
-                    ws.session_changed(thread, relist);
+                    let relist = sessions::defer_option(tx, thread, &option, value.clone())?;
+                    tx.after(move || ws.session_changed(thread, relist));
                     true
                 } else {
                     false
@@ -489,36 +494,59 @@ impl Workspace {
                 slot.close().await;
             }
         }
-        let root = self.turn_root(thread).await?;
-        let driver_for_write = Arc::clone(driver);
-        let reservations = Arc::clone(&self.reservations);
-        let blobs = self.blobs.clone();
-        let environment = self.environment.clone();
-        let ws = Arc::clone(self);
-        let claim = self
-            .db
-            .orm_write(async move |mut db| {
-                if driver_for_write.lifetime.is_cancelled() {
-                    return Ok(None);
-                }
-                let occupancy = reservations.occupy(root.as_deref());
-                let found = match &occupancy {
-                    Some(_) => runs::claim(&mut db, &blobs, &environment, thread).await?,
-                    None => runs::Found::default(),
-                };
-                let claim = found.claimed.zip(occupancy).map(|(claim, occupancy)| {
-                    let turn = driver_for_write.begin(claim.id);
-                    (claim, turn, occupancy)
-                });
-                if found.recovered {
-                    ws.settled(thread);
-                }
-                if claim.is_some() {
-                    ws.changed(Some(thread));
-                }
-                Ok(claim)
-            })
-            .await?;
+        let (claim, head) = self.db.read(move |db| runs::next(db, thread)).await?;
+        if let Claim::Orphan(run) = claim {
+            // No worker is on it: its settlement failed earlier.
+            let ws = Arc::clone(self);
+            self.db
+                .write(move |tx| {
+                    let settlement = Settlement::orphaned();
+                    let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
+                    runs::settle(tx, thread, run, settlement, &prepared, false)?;
+                    tx.after(move || ws.settled(thread));
+                    Ok(())
+                })
+                .await?;
+            return Ok(true);
+        }
+        let claim = if let Some(head) = head {
+            let root = self.turn_root(thread).await?;
+            let staged = match head.start_entry() {
+                Some(data) => Some(PreparedEntry::stage(&self.blobs, data).await?),
+                None => None,
+            };
+            let writer = Arc::clone(driver);
+            let reservations = Arc::clone(&self.reservations);
+            let ws = Arc::clone(self);
+            let claimed = self
+                .db
+                .write(move |tx| {
+                    if writer.lifetime.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let Some(occupancy) = reservations.occupy(root.as_deref()) else {
+                        return Ok(None);
+                    };
+                    let Some(claim) = head.start(tx, thread, staged.as_ref())? else {
+                        return Ok(None);
+                    };
+                    // Begun under the write lease, so a stop committed after
+                    // this claim finds the turn to signal.
+                    let turn = writer.begin(claim.id);
+                    tx.after(move || {
+                        drop(staged);
+                        ws.changed(Some(thread));
+                    });
+                    Ok(Some((claim, turn, occupancy)))
+                })
+                .await;
+            if claimed.is_err() {
+                driver.end();
+            }
+            claimed?
+        } else {
+            None
+        };
         if let Some((claim, turn, _occupancy)) = claim {
             let result = driver
                 .interpret(&turn, Box::pin(self.prompt(thread, slot, claim, &turn)))
@@ -541,23 +569,17 @@ impl Workspace {
         {
             tracing::warn!(%thread, %error, "ACP thread setup failed");
             let updates = Arc::clone(&self.updates);
-            self.write_and_publish(
-                move |tx| {
-                    Box::pin(async move {
-                        store::StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-                            .update()
-                            .setup_failed(true)
-                            .exec(tx)
-                            .await?;
-                        let (current, _) = store::lifecycle(tx, thread).await?;
-                        let next =
-                            on_run_end(&current, RunStatus::Failed, updates.is_watched(thread));
-                        store::save_lifecycle(tx, thread, &next).await
-                    })
-                },
-                move |ws, ()| ws.relist(thread),
-            )
-            .await?;
+            let ws = Arc::clone(self);
+            self.db
+                .write(move |tx| {
+                    store::set_setup_failed(tx, thread, true)?;
+                    let (current, _) = store::lifecycle(tx, thread)?;
+                    let next = on_run_end(&current, RunStatus::Failed, updates.is_watched(thread));
+                    store::save_lifecycle(tx, thread, &next)?;
+                    tx.after(move || ws.relist(thread));
+                    Ok(())
+                })
+                .await?;
         }
         Ok(true)
     }

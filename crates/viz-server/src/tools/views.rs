@@ -307,6 +307,8 @@ struct TaskLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     thread: Option<ThreadId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -321,33 +323,9 @@ pub(super) fn tasks(tasks: Vec<Task>) -> Tasks {
                 environment: task.environment,
                 unreachable: !task.reachable,
                 thread: task.thread,
+                result: task.result.map(|result| bounded(&result, OUTPUT)),
                 error: task.error.map(|error| bounded(&error, PREVIEW)),
             })
             .collect(),
     }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TaskView {
-    task: Task,
-    timed_out: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hint: Option<&'static str>,
-}
-
-pub(super) fn task(task: Task, timed_out: bool) -> TaskView {
-    TaskView {
-        task: Task {
-            result: task.result.map(|result| bounded(&result, WHOLE)),
-            ..task
-        },
-        timed_out,
-        hint: timed_out.then_some(AGAIN),
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct Deleted {
-    pub(super) deleted: TaskId,
 }

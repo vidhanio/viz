@@ -1,7 +1,6 @@
 //! Peer calls and incremental WebSocket sessions over private Unix sockets.
 
 mod content;
-mod peer_rpc;
 mod session;
 mod socket;
 
@@ -20,7 +19,7 @@ use futures_util::future::BoxFuture;
 use serde_json::value::RawValue;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{EnvironmentList, HostId, ListEnvironments, Method, RPC_PATH, peer::PeerMethod};
+use viz_protocol::{EnvironmentList, HostId, ListEnvironments, Method, RPC_PATH};
 
 use crate::{
     config::Config,
@@ -189,9 +188,6 @@ macro_rules! route_entry {
             Box::pin(call_service::<$method>(&server.tasks, ctx, raw))
         })
     };
-    (peer, $method:ty) => {
-        Route::Service(|server, ctx, raw| Box::pin(call_peer::<$method>(server, ctx, raw)))
-    };
     (session, $method:ty) => {
         Route::Subscription(|state, ctx, raw| {
             Box::pin(rpc::session_call::<_, $method>(state, ctx, raw))
@@ -202,23 +198,6 @@ macro_rules! route_entry {
             Box::pin(rpc::session_call::<_, $method>(state, ctx, raw))
         })
     };
-}
-
-async fn call_peer<M: PeerMethod>(
-    server: &Server,
-    ctx: &CallCtx,
-    raw: &str,
-) -> Result<Box<RawValue>, Error>
-where
-    Server: Handler<M>,
-{
-    let result = rpc::invoke::<M>(server, ctx, || {
-        let input = rpc::parse(raw)?;
-        peer_rpc::verify_source(ctx, &input)?;
-        Ok(input)
-    })
-    .await?;
-    encode(result)
 }
 
 macro_rules! routes {

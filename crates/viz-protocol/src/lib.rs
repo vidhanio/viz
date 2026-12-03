@@ -20,7 +20,6 @@ mod ids;
 mod interactions;
 mod lifecycle;
 pub mod limits;
-pub mod peer;
 mod project_settings;
 mod prompt;
 mod requests;
@@ -36,11 +35,9 @@ pub use catalog::{
     ImportSession, ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    CancelTask, ClearTasks, Cleared, DelegateAttachment, DelegateInput, DelegateTask, DeleteTask,
-    Environment, EnvironmentList, EnvironmentStatus, ListEnvironments, ListTasks, Notification,
-    ReadProject, ReadThreadState, Run, RunKind, RunState, RunStatus, Task, TaskList, TaskResult,
-    TaskStatus, TaskStatusRequest, TaskStatusResult, ThreadStateResult, Unwatch, WaitResult,
-    WaitThread, Watch, WorkspaceChange,
+    CancelTask, Environment, EnvironmentList, EnvironmentStatus, ListEnvironments, Notification,
+    ReadThreadState, Run, RunKind, RunState, RunStatus, Task, TaskStatus, ThreadStateResult,
+    Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ConnectionChannel, ContentFrameError, ContentRequest,
@@ -57,7 +54,7 @@ pub use git::{
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
     ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, RunEnd, SearchHit,
-    SearchHits, SearchThreads, StopReason, TurnTokens, TurnUsage, UsageCost,
+    SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
@@ -68,8 +65,7 @@ pub use interactions::{
     Withdrawal,
 };
 pub use lifecycle::{
-    Attention, Lifecycle, RetitleThread, Shelf, Standing, ThreadUpdated, TriageAction,
-    TriageThread, Triaged,
+    Attention, Lifecycle, Shelf, Standing, ThreadUpdated, TriageAction, TriageThread, Triaged,
 };
 pub use project_settings::{DefaultCheckout, ProjectIcon, ProjectSettings, ProjectSettingsPatch};
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
@@ -77,10 +73,9 @@ pub use requests::{
     BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread, Empty, FileBody,
     FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
-    ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, PromoteThread,
-    PromotedThread, QueuedInput, ReadFile, RemoveProject, RemoveQueuedInput, RemoveWorktree,
-    ResumeThread, SearchFiles, SendInput, Sent, StopThread, UpdateProject, UpdateThread, Worktree,
-    WorktreeList,
+    ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, QueuedInput, ReadFile,
+    RemoveProject, RemoveQueuedInput, RemoveWorktree, SearchFiles, SendInput, Sent, StopThread,
+    UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -138,57 +133,44 @@ impl std::fmt::Display for ProtocolRange {
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
 
-/// Capability bitmask declaring which authenticated caller classes may invoke
-/// a protocol method.
+/// Which authenticated callers may invoke a protocol method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethodScope(u8);
 
 impl MethodScope {
-    /// Local MCP adapters that bind the request to the thread grant.
-    pub const AGENT: Self = Self(1 << 1);
-    /// Initial connection handshake (`hello`).
-    pub const HANDSHAKE: Self = Self(1 << 4);
-    /// Full operator session (direct or peer-proxied desktop/CLI WebSocket).
-    pub const OPERATOR: Self = Self(1 << 0);
-    /// Server-to-server durable delegation RPC over an authenticated peer
-    /// WebSocket.
-    pub const PEER_DELEGATION: Self = Self(1 << 2);
-    /// Workspace RPC exposed to MCP tools locally and over peer WebSocket
-    /// connections.
-    pub const PEER_TOOL: Self = Self(1 << 3);
+    /// The connection handshake (`hello`).
+    pub const HANDSHAKE: Self = Self(1 << 0);
+    /// A client of this environment: the desktop, the terminal, `viz send`,
+    /// and the agents of this environment's threads through their tools.
+    pub const OPERATOR: Self = Self(1 << 1);
+    /// Another environment, delegating to this one or reading its threads on
+    /// behalf of its agents.
+    pub const PEER: Self = Self(1 << 2);
 
-    /// Combines two capability bitmasks.
+    /// Combines two scopes.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
-    /// Returns whether `self` and `other` share at least one capability bit.
+    /// Whether `self` and `other` share a caller.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
 
-    /// Human-readable scope labels emitted into `protocol/schema.json`.
+    /// Scope labels written into `protocol/schema.json`.
     #[must_use]
     pub fn names(self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.intersects(Self::HANDSHAKE) {
-            out.push("handshake");
-        }
-        if self.intersects(Self::OPERATOR) {
-            out.push("operator");
-        }
-        if self.intersects(Self::AGENT) {
-            out.push("agent");
-        }
-        if self.intersects(Self::PEER_TOOL) {
-            out.push("peer_tool");
-        }
-        if self.intersects(Self::PEER_DELEGATION) {
-            out.push("peer_delegation");
-        }
-        out
+        [
+            (Self::HANDSHAKE, "handshake"),
+            (Self::OPERATOR, "operator"),
+            (Self::PEER, "peer"),
+        ]
+        .into_iter()
+        .filter(|(scope, _)| self.intersects(*scope))
+        .map(|(_, name)| name)
+        .collect()
     }
 }
 
@@ -221,8 +203,7 @@ pub(crate) const fn is_false(value: &bool) -> bool {
 }
 
 const OP: MethodScope = MethodScope::OPERATOR;
-const OP_AGENT: MethodScope = OP.union(MethodScope::AGENT);
-const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER_TOOL);
+const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER);
 
 /// A successful workspace write and the sequence published by that write.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -238,7 +219,6 @@ macro_rules! methods {
     (@value $response:ident) => { $response };
     (@revisioned revisioned) => { true };
     (@revisioned) => { false };
-    (@schema peer, $entries:ident, $name:literal, $params:ty) => {};
     (@schema $lane:ident, $entries:ident, $name:literal, $params:ty) => {
         $entries.insert($name.to_owned(), serde_json::json!({
             "scopes": <$params as Method>::SCOPE.names(),
@@ -279,25 +259,20 @@ macro_rules! methods {
     };
 }
 
-/// Supplies the wire method declarations to a callback macro.
+/// Supplies the wire method declarations to a callback macro. Each starts
+/// with the server's dispatch lane: the service or per-connection state that
+/// handles it.
 #[macro_export]
 macro_rules! with_methods {
     ($callback:ident) => {
         $callback! {
             handshake $crate::HelloParams => "hello", Hello, MethodScope::HANDSHAKE;
-            server $crate::ListEnvironments => "environments.list", EnvironmentList, OP_AGENT;
-            tasks $crate::ListTasks => "tasks.list", TaskList, OP_AGENT;
-            tasks $crate::TaskStatusRequest => "task.status", TaskStatusResult, OP_AGENT;
-            tasks $crate::CancelTask => "task.cancel", TaskResult, OP_AGENT;
-            tasks $crate::DelegateTask => "task.delegate", TaskResult, OP_AGENT;
-            tasks $crate::DeleteTask => "task.delete", Empty, OP_AGENT;
-            tasks $crate::ClearTasks => "tasks.clear", Cleared, OP_AGENT;
+            server $crate::ListEnvironments => "environments.list", EnvironmentList, OP;
+            tasks $crate::CancelTask => "task.cancel", Task, OP;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
-            workspace $crate::ReadProject => "project.read", ProjectResult, OP;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;
             workspace $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
-            workspace $crate::RetitleThread => "thread.retitle", ThreadUpdated, OP_PEER;
             workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
             workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
             workspace $crate::StopThread => "thread.stop", Empty, OP_PEER;
@@ -306,7 +281,7 @@ macro_rules! with_methods {
             workspace $crate::SaveDraft => "draft.save", Empty, OP, revisioned;
             workspace $crate::DeleteDraft => "draft.delete", Empty, OP, revisioned;
             workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
-            workspace $crate::UpdateProject => "project.update", Empty, OP_PEER, revisioned;
+            workspace $crate::UpdateProject => "project.update", ProjectResult, OP_PEER, revisioned;
             workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;
             checkout $crate::WatchGit => "git.watch", GitSnapshot, OP;
             checkout $crate::UnwatchGit => "git.unwatch", Empty, OP;
@@ -320,23 +295,17 @@ macro_rules! with_methods {
             workspace $crate::ReadFile => "files.read", FileContent, OP;
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
             workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
-            workspace $crate::RemoveQueuedInput => "queue.remove", QueuedInput, OP_PEER;
-            workspace $crate::ResumeThread => "thread.resume", Sent, OP_PEER;
+            workspace $crate::RemoveQueuedInput => "thread.dequeue", QueuedInput, OP_PEER;
             session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
             session $crate::WatchWorkspace => "workspace.watch", Snapshot<WorkspaceSnapshot>, OP;
             session $crate::Unwatch => "thread.unwatch", Empty, OP;
             workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
             workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;
-            workspace $crate::AnswerRequest => "thread.answer", RunRequest, OP_AGENT;
+            workspace $crate::AnswerRequest => "thread.answer", RunRequest, OP_PEER;
             workspace $crate::ListBranches => "project.branches", BranchList, OP_PEER;
             workspace $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER;
             workspace $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER;
             workspace $crate::MoveThread => "thread.move", Moved, OP_PEER;
-            workspace $crate::PromoteThread => "thread.promoteProject", PromotedThread, OP;
-            peer $crate::peer::ReceiveTask => "task.receive", peer::Received, MethodScope::PEER_DELEGATION;
-            peer $crate::peer::RetractTask => "task.retract", Option<peer::Received>, MethodScope::PEER_DELEGATION;
-            peer $crate::peer::ProgressRequest => "task.progress", peer::ProgressResult, MethodScope::PEER_DELEGATION;
-            peer $crate::peer::FollowUp => "task.follow_up", bool, MethodScope::PEER_DELEGATION;
         }
     };
 }

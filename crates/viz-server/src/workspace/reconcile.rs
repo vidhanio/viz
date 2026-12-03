@@ -1,21 +1,20 @@
-//! Unified convergent reconciliation for external on-disk and Git resources
-//! owned by the workspace SQLite database.
+//! Reconciliation of the files and checkouts the workspace database owns.
 //!
 //! SQLite is the single source of truth for:
-//! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`)
-//!   referenced by `blobs` and `thread_attachments`.
+//! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`), kept
+//!   while `thread_attachments`, a transcript payload or a preview references
+//!   them.
 //! - Materialized read-only harness attachment directories
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<dir>`), owned by
-//!   `threads.cwd` or promoted `projects.path`.
+//!   `threads.cwd` or a registered `projects.path`.
 //!
 //! Managed worktrees are removed only for explicit deletion intents recorded
 //! in `worktree_releases` and only while Git permits clean removal.
 //!
-//! [`ResourceLeases`] protects in-flight creations (blobs being staged, peer
-//! blobs awaiting `task.receive`, and scratch directories prepared outside the
-//! database lock) so periodic reconciliation can never race a committing
-//! operation.
+//! [`ResourceLeases`] protects in-flight creations (blobs being written or
+//! staged, and scratch directories prepared outside the database) so
+//! reconciliation never races an operation that has yet to commit.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -26,110 +25,44 @@ use std::{
 };
 
 use anyhow::Context as _;
-use toasty::{Executor, Model};
+use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::{RwLock, RwLockReadGuard};
+use viz_protocol::ThreadId;
 
-use super::{
-    Workspace,
-    attachments::StoredBlob,
-    blobs,
-    sql::{self, Database},
-    store::{StoredProject, StoredThread},
-    worktree,
-};
+use super::{Workspace, db::Database, worktree};
 use crate::error::Error;
-
-#[derive(Debug, Model)]
-#[table = "worktree_releases"]
-pub(super) struct StoredWorktreeRelease {
-    #[key]
-    path: String,
-    token: String,
-}
 
 const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Model)]
-#[table = "blob_releases"]
-pub(super) struct StoredBlobRelease {
-    #[key]
-    id: String,
-}
-
-async fn collect_blob_metadata(
-    tx: &mut dyn Executor,
-    active: &HashSet<String>,
-) -> Result<(), Error> {
-    for _ in 0..2 {
-        let candidates = orphaned_blobs(tx).await?;
+/// Deletes blob rows nothing references and no lease holds, then returns the
+/// blobs that remain. A preview goes once the blob it previews has.
+fn collect_blob_rows(db: &Connection, active: &HashSet<String>) -> Result<HashSet<String>, Error> {
+    loop {
+        let orphans = db
+            .prepare_cached(
+                "SELECT id FROM blobs
+                 WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
+                   AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
+                   AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut deleted = 0;
-        for StoredBlobRelease { id } in candidates
-            .into_iter()
-            .filter(|row| !active.contains(&row.id))
-        {
-            StoredBlob::delete_by_id(tx, &id).await?;
-            StoredBlobRelease::upsert_by_id(id)
-                .or_ignore()
-                .exec(tx)
-                .await?;
-            deleted += 1;
+        for id in orphans.iter().filter(|id| !active.contains(*id)) {
+            deleted += db.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
         }
         if deleted == 0 {
             break;
         }
     }
-    let existing = StoredBlob::all().select(StoredBlob::fields().id());
-    StoredBlobRelease::filter(StoredBlobRelease::fields().id().in_query(existing))
-        .delete()
-        .exec(tx)
-        .await?;
-    Ok(())
+    known_blobs(db)
 }
 
-/// Prompt and transcript media references are indexed by thread membership
-/// when committed, so collecting them needs no payload parsing.
-/// Toasty 29e06a6 can drop sibling negated subqueries from a conjunction.
-async fn orphaned_blobs(db: &mut dyn Executor) -> Result<Vec<StoredBlobRelease>, Error> {
-    use toasty::stmt::Value;
-
-    toasty::sql::query(
-        "SELECT id FROM blobs
-         WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-           AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
-           AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)",
-    )
-    .exec(db)
-    .await?
-    .into_iter()
-    .map(|row| {
-        let Value::Record(row) = row else {
-            return Err(Error::corrupt("expected a blob candidate record"));
-        };
-        let [Value::String(id)] = <[Value; 1]>::try_from(row.fields)
-            .map_err(|_| Error::corrupt("unexpected blob candidate width"))?
-        else {
-            return Err(Error::corrupt("unexpected blob candidate type"));
-        };
-        Ok(StoredBlobRelease { id })
-    })
-    .collect()
-}
-
-fn unlink_blobs(root: &Path, candidates: Vec<String>) -> Result<Vec<String>, Error> {
-    let mut removed = Vec::with_capacity(candidates.len());
-    for id in candidates {
-        let path = blobs::blob_path(root, &id)?;
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(ref error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(%id, %error, "unlinking garbage-collected blob");
-                continue;
-            }
-        }
-        removed.push(id);
-    }
-    Ok(removed)
+fn known_blobs(db: &Connection) -> Result<HashSet<String>, Error> {
+    Ok(db
+        .prepare_cached("SELECT id FROM blobs")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// In-memory lease registry preventing background reconciliation from removing
@@ -257,62 +190,58 @@ impl ResourceLeases {
         }
     }
 
+    /// Blobs a lease protects: being written, or staged by a client.
+    fn active_blobs(&self) -> HashSet<String> {
+        let mut state = self.lock();
+        state.expire_stages();
+        state
+            .active_blobs()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn is_scratch_leased(&self, path: &Path) -> bool {
         self.lock().scratch_dirs.contains_key(path)
     }
 }
 
-async fn live_workspace_paths(
-    tx: &mut dyn Executor,
-) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
-    let fields = StoredThread::fields();
-    let threads = StoredThread::all()
-        .select((fields.id(), fields.cwd()))
-        .exec(tx)
-        .await?;
-    let projects = StoredProject::all()
-        .select(StoredProject::fields().path())
-        .exec(tx)
-        .await?;
-    let mut live_threads = HashSet::with_capacity(threads.len());
-    let mut live_paths: HashSet<_> = projects.into_iter().map(PathBuf::from).collect();
-    for (id, cwd) in threads {
-        let id = uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?;
-        live_threads.insert(viz_protocol::ThreadId::from_uuid(id).to_string());
+fn live_workspace_paths(db: &Connection) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
+    let mut live_threads = HashSet::new();
+    let mut live_paths: HashSet<PathBuf> = db
+        .prepare_cached("SELECT path FROM projects")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|path| path.map(PathBuf::from))
+        .collect::<rusqlite::Result<_>>()?;
+    let mut threads = db.prepare_cached("SELECT id, cwd FROM threads")?;
+    for row in threads.query_map([], |row| {
+        Ok((row.get::<_, ThreadId>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (id, cwd) = row?;
+        live_threads.insert(id.to_string());
         live_paths.insert(PathBuf::from(cwd));
     }
     Ok((live_threads, live_paths))
 }
 
-/// Startup reconciliation executed before serving traffic: removes leftover
-/// temp files, orphaned blob files absent from `blobs`, materialized
-/// attachment directories for deleted threads, and orphaned scratch
-/// directories not referenced by any thread or promoted project.
+/// Startup reconciliation, before serving traffic: removes leftover temp
+/// files, blob files with no row, materialized attachment directories of
+/// deleted threads, and scratch directories no thread or project uses.
 pub(super) async fn reconcile_startup(
     dir: &Path,
     blobs_root: &Path,
     db: &Database,
 ) -> anyhow::Result<()> {
-    let (known_blobs, live_threads, live_paths) = db
-        .orm_snapshot(move |tx| {
-            Box::pin(async move {
-                {
-                    let known_blobs = StoredBlob::all()
-                        .select(StoredBlob::fields().id())
-                        .exec(tx)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    let (live_threads, live_paths) = live_workspace_paths(tx).await?;
-                    Ok((known_blobs, live_threads, live_paths))
-                }
-            })
+    let (known, live_threads, live_paths) = db
+        .read(|db| {
+            let (live_threads, live_paths) = live_workspace_paths(db)?;
+            Ok((known_blobs(db)?, live_threads, live_paths))
         })
         .await?;
     let dir = dir.to_owned();
     let blobs_root = blobs_root.to_owned();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        reconcile_blob_dir(&blobs_root.join("sha256"), &known_blobs)?;
+        reconcile_blob_dir(&blobs_root.join("sha256"), &known, None)?;
         sweep_upload_temps(&blobs_root.join("uploads"));
         sweep_attachment_dirs(&dir.join("attachments"), &live_threads);
         sweep_scratch_dirs(&dir.join("scratch"), &live_paths);
@@ -323,9 +252,8 @@ pub(super) async fn reconcile_startup(
 }
 
 impl Workspace {
-    /// Runs every convergent external-resource cleanup pass in one cycle:
-    /// unreferenced blobs, orphaned
-    /// materialized attachment directories, and orphaned scratch directories.
+    /// Runs every periodic cleanup: released worktrees, unreferenced blobs, and
+    /// orphaned attachment and scratch directories.
     pub(super) async fn reconcile_periodic(&self) {
         if let Err(error) = self.release_worktrees().await {
             tracing::warn!(%error, "releasing deleted thread worktrees");
@@ -338,100 +266,64 @@ impl Workspace {
         }
     }
 
-    /// Readers may save a generated preview while holding the file gate.
-    /// Waiting for that gate on the SQLite writer would deadlock their commits,
-    /// so a busy gate defers collection to the next reconciliation.
+    /// Deletes blobs nothing references, rows first and then their files.
+    ///
+    /// Readers hold the file gate while they open blobs, and may record a new
+    /// preview meanwhile, so collection takes the gate only when it is free and
+    /// otherwise waits for the next pass. A file written under a lease is
+    /// spared until the lease ends, whether or not its reference committed.
     async fn gc_blobs(&self) -> Result<(), Error> {
-        let leases = Arc::clone(&self.leases);
-        let root = self.blobs.root().to_owned();
-        self.db
-            .orm_write(async move |mut db| {
-                let Ok(files) = leases.blob_files.clone().try_write_owned() else {
-                    return Ok(());
-                };
-                let active = {
-                    let mut state = leases.lock();
-                    state.expire_stages();
-                    state
-                        .active_blobs()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect()
-                };
-                sql::orm_transaction(&mut db, async |tx| collect_blob_metadata(tx, &active).await)
-                    .await?;
-
-                let ids = StoredBlobRelease::all()
-                    .select(StoredBlobRelease::fields().id())
-                    .exec(&mut db)
-                    .await?;
-                let candidates = {
-                    let state = leases.lock();
-                    let active = state.active_blobs();
-                    let candidates = ids
-                        .into_iter()
-                        .filter(|id| !active.contains(id.as_str()))
-                        .collect();
-                    drop(state);
-                    candidates
-                };
-                let removed = tokio::task::spawn_blocking(move || {
-                    let _files = files;
-                    unlink_blobs(&root, candidates)
-                })
-                .await
-                .map_err(|error| {
-                    Error::unavailable(format!("blob unlink worker failed: {error}"))
-                })??;
-                if !removed.is_empty() {
-                    sql::orm_transaction(&mut db, async |tx| {
-                        for id in removed {
-                            StoredBlobRelease::delete_by_id(tx, id).await?;
-                        }
-                        Ok(())
-                    })
-                    .await?;
-                }
-                Ok(())
-            })
-            .await
+        let Ok(files) = Arc::clone(&self.leases.blob_files).try_write_owned() else {
+            return Ok(());
+        };
+        // The gate keeps new leases out, so leases can only end from here on:
+        // one taken before collection also spares a blob whose row commits
+        // after collection read the rest.
+        let active = Arc::new(self.leases.active_blobs());
+        let rows = Arc::clone(&active);
+        let known = self
+            .db
+            .write(move |tx| collect_blob_rows(tx, &rows))
+            .await?;
+        let root = self.blobs.root().join("sha256");
+        tokio::task::spawn_blocking(move || {
+            let _files = files;
+            reconcile_blob_dir(&root, &known, Some(&active))
+        })
+        .await
+        .map_err(|error| Error::unavailable(format!("blob collector failed: {error}")))?
+        .map_err(|error| Error::unavailable(format!("{error:#}")))
     }
 
     /// Resumes explicit worktree removals left pending by interruption.
     pub(super) async fn release_worktrees(&self) -> Result<(), Error> {
         let paths = self
             .db
-            .orm_read(move |db| {
-                Box::pin(async move {
-                    {
-                        Ok(StoredWorktreeRelease::all()
-                            .select(StoredWorktreeRelease::fields().path())
-                            .exec(db)
-                            .await?)
-                    }
-                })
+            .read(|db| {
+                Ok(db
+                    .prepare("SELECT path FROM worktree_releases")?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await?;
         for path in paths {
+            let reservations = Arc::clone(&self.reservations);
+            let workers = Arc::clone(&self.workers);
+            let unused = path.clone();
             let reservation = self
                 .db
-                .orm_write({
-                    let path = path.clone();
-                    let reservations = Arc::clone(&self.reservations);
-                    let workers = Arc::clone(&self.workers);
-                    async move |mut db| {
-                        match Self::require_unused(&mut db, &path, None).await {
-                            Ok(()) => {}
-                            Err(Error::Placement(
-                                crate::workspace::decisions::placement::Rejection::InUse { .. },
-                            )) => {
-                                StoredWorktreeRelease::delete_by_path(&mut db, path).await?;
-                                return Ok(None);
-                            }
-                            Err(error) => return Err(error),
+                .write(move |tx| {
+                    match Self::require_unused(tx, &unused, None) {
+                        Ok(()) => {}
+                        Err(Error::Placement(
+                            crate::workspace::decisions::placement::Rejection::InUse { .. },
+                        )) => {
+                            tx.execute("DELETE FROM worktree_releases WHERE path = ?1", [&unused])?;
+                            return Ok(None);
                         }
-                        Ok(Some(reservations.reserve(&workers, Path::new(&path))?))
+                        Err(error) => return Err(error),
                     }
+                    Ok(Some(reservations.reserve(&workers, Path::new(&unused))?))
                 })
                 .await;
             match reservation {
@@ -450,29 +342,27 @@ impl Workspace {
     /// Removes an explicitly released worktree while the caller holds its
     /// exclusive reservation. An already absent checkout completes the intent.
     pub(super) async fn remove_released_worktree(&self, path: &str) -> Result<(), Error> {
-        let path_for_read = path.to_owned();
+        let path = path.to_owned();
+        let read = path.clone();
         let token = self
             .db
-            .orm_read(move |db| {
-                Box::pin(async move {
-                    {
-                        Ok(StoredWorktreeRelease::filter_by_path(path_for_read)
-                            .select(StoredWorktreeRelease::fields().token())
-                            .first()
-                            .exec(db)
-                            .await?)
-                    }
-                })
+            .read(move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT token FROM worktree_releases WHERE path = ?1",
+                        [read],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?)
             })
             .await?;
         let Some(token) = token else {
             return Ok(());
         };
-        worktree::remove_released(&self.worktrees, path, &token).await?;
-        let path = path.to_owned();
+        worktree::remove_released(&self.worktrees, &path, &token).await?;
         self.db
-            .orm_write(async move |mut db| {
-                StoredWorktreeRelease::delete_by_path(&mut db, path).await?;
+            .write(move |tx| {
+                tx.execute("DELETE FROM worktree_releases WHERE path = ?1", [path])?;
                 Ok(())
             })
             .await
@@ -480,14 +370,9 @@ impl Workspace {
 
     /// Reconciles `attachments/<thread>` and `scratch/<dir>` against SQLite.
     ///
-    /// Linearizability proof against concurrent creation:
-    /// 1. List disk entries first.
-    /// 2. Check in-memory leases (`ScratchPermit` is acquired before
-    ///    `create_dir` and dropped only after SQLite commit).
-    /// 3. Query SQLite `live_threads` and `live_paths`.
-    ///
-    /// Any directory that was not leased in step 2 either already committed
-    /// before step 3 (so step 3 observes it) or was truly orphaned.
+    /// Disk is listed first and leases checked before SQLite is read, so a
+    /// directory created concurrently is either leased or already committed
+    /// when the database is read.
     async fn sweep_orphan_directories(&self) -> Result<(), Error> {
         let attachments_root = self.dir.join("attachments");
         let scratch_root = self.dir.join("scratch");
@@ -509,10 +394,7 @@ impl Workspace {
         if attachment_candidates.is_empty() && scratch_candidates.is_empty() {
             return Ok(());
         }
-        let (live_threads, live_paths) = self
-            .db
-            .orm_snapshot(move |tx| Box::pin(async move { live_workspace_paths(tx).await }))
-            .await?;
+        let (live_threads, live_paths) = self.db.read(live_workspace_paths).await?;
         let leases = Arc::clone(&self.leases);
         tokio::task::spawn_blocking(move || {
             for (name, path) in attachment_candidates {
@@ -537,7 +419,13 @@ impl Workspace {
     }
 }
 
-fn reconcile_blob_dir(sha_dir: &Path, known: &HashSet<String>) -> anyhow::Result<()> {
+/// Unlinks blob files with no row, and temporary files, except what `active`
+/// leases protect. At startup (`active` absent) nothing is in flight.
+fn reconcile_blob_dir(
+    sha_dir: &Path,
+    known: &HashSet<String>,
+    active: Option<&HashSet<String>>,
+) -> anyhow::Result<()> {
     let entries = match fs::read_dir(sha_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -553,11 +441,16 @@ fn reconcile_blob_dir(sha_dir: &Path, known: &HashSet<String>) -> anyhow::Result
         for entry in fs::read_dir(shard.path())? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            if name_str.starts_with(".viz-tmp-") || !known.contains(name_str) {
-                let _ = fs::remove_file(entry.path());
+            let removable = if name.starts_with(".viz-tmp-") {
+                active.is_none()
+            } else {
+                !known.contains(name) && active.is_none_or(|active| !active.contains(name))
+            };
+            if removable {
+                remove_path(&entry.path(), "unreferenced blob");
             }
         }
     }

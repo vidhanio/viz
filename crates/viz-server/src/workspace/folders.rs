@@ -18,7 +18,7 @@ impl Workspace {
     pub(super) async fn browse_folders(&self, args: BrowseFolders) -> Result<FolderEntries, Error> {
         let projects: HashSet<_> = self
             .db
-            .orm_read(|db| Box::pin(StoredProject::paths(db)))
+            .read(StoredProject::paths)
             .await?
             .into_iter()
             .collect();

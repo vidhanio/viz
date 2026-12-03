@@ -65,19 +65,10 @@ impl Workspace {
             }),
             WorktreeTarget::Existing { path } => worktree::existing(source, path).await,
             WorktreeTarget::New { base, branch } => {
-                let project_owned = project.to_owned();
+                let project = project.to_owned();
                 let preferences = self
                     .db
-                    .orm_read(move |db| {
-                        Box::pin(async move {
-                            {
-                                Ok(store::StoredProject::require(db, &project_owned)
-                                    .await?
-                                    .settings
-                                    .0)
-                            }
-                        })
-                    })
+                    .read(move |db| Ok(store::StoredProject::require(db, &project)?.settings))
                     .await?;
                 worktree::create(
                     &self.worktrees,
@@ -93,43 +84,24 @@ impl Workspace {
     }
 
     pub(super) async fn list_worktrees(&self, project: &str) -> Result<WorktreeList, Error> {
-        let project_owned = project.to_owned();
-        let project = self
+        let project = project.to_owned();
+        let (project, filed) = self
             .db
-            .orm_read(move |db| {
-                Box::pin(async move {
-                    Ok(store::StoredProject::require(db, &project_owned)
-                        .await?
-                        .path)
-                })
+            .read(move |db| {
+                let project = store::StoredProject::require(db, &project)?.path;
+                let filed = db
+                    .prepare(
+                        "SELECT id, cwd FROM threads
+                         WHERE project = ?1 OR worktree IS NOT NULL ORDER BY id",
+                    )?
+                    .query_map([&project], |row| {
+                        Ok((row.get::<_, ThreadId>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((project, filed))
             })
             .await?;
         let listed = worktree::list(Path::new(&project)).await?;
-        let project_for_query = project.clone();
-        let filed: Vec<(ThreadId, String)> = self
-            .db
-            .orm_read(move |db| {
-                Box::pin(async move {
-                    let fields = StoredThread::fields();
-                    StoredThread::filter(
-                        fields
-                            .project()
-                            .eq(project_for_query)
-                            .or(fields.worktree().is_some()),
-                    )
-                    .order_by(fields.id().asc())
-                    .select((fields.id(), fields.cwd()))
-                    .exec(db)
-                    .await?
-                    .into_iter()
-                    .map(|(id, cwd)| {
-                        let id = uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?;
-                        Ok((ThreadId::from_uuid(id), cwd))
-                    })
-                    .collect()
-                })
-            })
-            .await?;
         let mut by_checkout = std::collections::HashMap::<String, Vec<ThreadId>>::new();
         let mut resolved = std::collections::HashMap::new();
         for (thread, cwd) in filed {
@@ -168,33 +140,26 @@ impl Workspace {
 
     /// Checks that no thread other than `except` runs in `path`.
     /// Uses a binary range for descendants whose paths begin with `path/`.
-    pub(super) async fn require_unused(
-        db: &mut dyn toasty::Executor,
+    pub(super) fn require_unused(
+        db: &rusqlite::Connection,
         path: &str,
         except: Option<ThreadId>,
     ) -> Result<(), Error> {
-        let fields = store::StoredThread::fields();
-        let mut query = store::StoredThread::filter(
-            fields
-                .worktree()
-                .eq(Some(path.to_owned()))
-                .or(fields.cwd().eq(path))
-                .or(fields
-                    .cwd()
-                    .ge(format!("{path}/"))
-                    .and(fields.cwd().lt(format!("{path}0")))),
-        );
-        if let Some(except) = except {
-            query = query.filter(fields.id().ne(except.as_uuid().as_bytes().to_vec()));
-        }
-        let user = query
-            .select(fields.id())
-            .first()
-            .exec(db)
-            .await?
-            .map(|id| uuid::Uuid::from_slice(&id).map(ThreadId::from_uuid))
-            .transpose()
-            .map_err(Error::corrupt)?;
+        use rusqlite::OptionalExtension as _;
+
+        // `/` sorts just before `0`, so the range holds every path below
+        // `path`.
+        let user = db
+            .prepare_cached(
+                "SELECT id FROM threads
+                 WHERE (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
+                   AND (?2 IS NULL OR id <> ?2)
+                 LIMIT 1",
+            )?
+            .query_row(rusqlite::params![path, except], |row| {
+                row.get::<_, ThreadId>(0)
+            })
+            .optional()?;
         Ok(placement::removable(path, true, user)?)
     }
 
@@ -210,13 +175,13 @@ impl Workspace {
                 if !worktree::managed(&workspace.worktrees, &path).await {
                     return Err(placement::Rejection::Unmanaged(path).into());
                 }
-                let path_for_write = path.clone();
+                let unused = path.clone();
                 let ws = Arc::clone(&workspace);
                 let reservation = workspace
                     .db
-                    .orm_write(async move |mut db| {
-                        Self::require_unused(&mut db, &path_for_write, None).await?;
-                        ws.reserve(Path::new(&path_for_write))
+                    .write(move |tx| {
+                        Self::require_unused(tx, &unused, None)?;
+                        ws.reserve(Path::new(&unused))
                     })
                     .await?;
                 let result = worktree::remove(&workspace.worktrees, &path, force).await;
@@ -237,13 +202,11 @@ impl Workspace {
         let thread = args.thread;
         let (binding, title) = self
             .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    let record = StoredThread::require(tx, thread).await?;
-                    runs::require_idle(tx, thread).await?;
-                    let title = record.title.clone();
-                    Ok((record.into_binding()?, title))
-                })
+            .read(move |db| {
+                let record = StoredThread::require(db, thread)?;
+                runs::require_idle(db, thread)?;
+                let title = record.title.clone();
+                Ok((record.into_binding(), title))
             })
             .await?;
         let project = binding
@@ -286,8 +249,8 @@ impl Workspace {
         let ws = Arc::clone(self);
         let driver = self
             .db
-            .orm_write(async move |mut db| {
-                store::StoredThread::require(&mut db, thread).await?;
+            .write(move |tx| {
+                store::require_thread(tx, thread)?;
                 ws.driver(thread)
             })
             .await?;
@@ -312,39 +275,38 @@ impl Workspace {
         let expected_checkout = before.checkout.clone();
         let next_checkout = placement.checkout.clone();
         let reservations = Arc::clone(&self.reservations);
-        self.write_and_publish(
-            move |tx| {
-                Box::pin(async move {
-                    let current = StoredThread::require(tx, thread).await?.into_binding()?;
-                    if current.checkout != expected_checkout {
-                        return Err(threads::Rejection::Moved.into());
-                    }
-                    runs::require_idle(tx, thread).await?;
-                    if reservations.removing(&canonical) {
-                        return Err(viz_git::Error::Busy.into());
-                    }
-                    reservations.admit_checkout(&next_checkout)?;
-                    let prompted = runs::has_history(tx, thread).await?;
-                    let mut session = current.session;
-                    session.handoff =
-                        threads::handoff(prompted, session.handoff, || Handoff::Moved {
-                            from: current.checkout.cwd,
-                        });
-                    session.session_id = None;
-                    StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-                        .update()
-                        .cwd(next_checkout.cwd)
-                        .worktree(next_checkout.worktree)
-                        .setup_failed(false)
-                        .session(store::json(&session)?)
-                        .exec(tx)
-                        .await?;
-                    Ok(())
-                })
-            },
-            move |ws, ()| ws.relist(thread),
-        )
-        .await
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                let current = StoredThread::require(tx, thread)?.into_binding();
+                if current.checkout != expected_checkout {
+                    return Err(threads::Rejection::Moved.into());
+                }
+                runs::require_idle(tx, thread)?;
+                if reservations.removing(&canonical) {
+                    return Err(viz_git::Error::Busy.into());
+                }
+                reservations.admit_checkout(&next_checkout)?;
+                let prompted = runs::has_history(tx, thread)?;
+                let mut session = current.session;
+                session.handoff = threads::handoff(prompted, session.handoff, || Handoff::Moved {
+                    from: current.checkout.cwd,
+                });
+                session.session_id = None;
+                tx.execute(
+                    "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failed = 0, session = ?4
+                     WHERE id = ?1",
+                    rusqlite::params![
+                        thread,
+                        next_checkout.cwd,
+                        next_checkout.worktree,
+                        store::json(&session)?
+                    ],
+                )?;
+                tx.after(move || ws.relist(thread));
+                Ok(())
+            })
+            .await
     }
 }
 

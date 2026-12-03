@@ -1,88 +1,46 @@
 //! Transcript entries, tool patches, turn-aligned anchored pagination, and the
 //! full-text search index.
+//!
+//! An entry too large for one wire page keeps a shortened projection inline,
+//! for paging, and its full JSON in a blob, for the content channel.
 
 use std::collections::HashMap;
 
-use toasty::{Embed, Executor, Model};
-use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits, starts_turn};
 
 use super::{
     entry_wire::{bound_tool_content, preview, serialized_len, shorten},
-    from_json,
-    threads::StoredThread,
+    from_json, now, require_thread,
 };
 use crate::{
     acp::Output,
     error::Error,
     wire::{Entry, EntryId, EntryPage, NewEntry, SearchHit, ThreadId, ToolCallStatus},
+    workspace::{Workspace, attachments, blobs::BlobStore, reconcile::BlobPermit},
 };
 
-#[derive(Debug, Clone, Copy, Embed)]
-#[column(type = text)]
-pub(in crate::workspace) enum StoredEntryKind {
-    Prompt,
-    Transcript,
-    ToolUpdate,
-    Run,
-    Continued,
-    Resumed,
-    TaskResult,
-}
-
-#[derive(Debug, Model)]
-#[table = "entries"]
-pub(in crate::workspace) struct StoredEntry {
-    #[key]
-    #[auto]
-    seq: i64,
-    #[unique]
-    id: Vec<u8>,
-    thread: Vec<u8>,
-    tool_session: Option<String>,
-    data: String,
-    rev: i64,
-    pub(super) kind: StoredEntryKind,
-    tool_call: Option<String>,
-    payload_blob: Option<String>,
-    payload_bytes: Option<i64>,
-}
-
-/// The FTS5 virtual table is created by the workspace migrations.
-#[derive(Debug, Model)]
-#[table = "search_entries"]
-pub(in crate::workspace) struct SearchEntry {
-    #[key]
-    #[column("rowid")]
-    seq: i64,
-    text: String,
-}
-
-impl From<&NewEntry> for StoredEntryKind {
-    fn from(data: &NewEntry) -> Self {
-        match data {
-            NewEntry::Prompt { .. } => Self::Prompt,
-            NewEntry::Transcript(_) => Self::Transcript,
-            NewEntry::ToolUpdate { .. } => Self::ToolUpdate,
-            NewEntry::Run(_) => Self::Run,
-            NewEntry::Continued => Self::Continued,
-            NewEntry::Resumed => Self::Resumed,
-            NewEntry::TaskResult { .. } => Self::TaskResult,
-        }
+/// The `entries.kind` an entry is stored under.
+const fn kind(data: &NewEntry) -> &'static str {
+    match data {
+        NewEntry::Prompt { .. } => "prompt",
+        NewEntry::Transcript(_) => "transcript",
+        NewEntry::ToolUpdate { .. } => "tool_update",
+        NewEntry::Run(_) => "run",
+        NewEntry::Continued => "continued",
+        NewEntry::Resumed => "resumed",
+        NewEntry::TaskResult { .. } => "task_result",
     }
 }
 
-/// Holds the blob lease until the transaction that publishes its reference
-/// returns.
+/// An entry's stored form, with its payload blob already written. The blob's
+/// lease lasts until this is dropped, after the row referencing it commits.
 pub(in crate::workspace) struct PreparedEntry {
     data: String,
-    blob: Option<(String, u64, super::super::reconcile::BlobPermit)>,
+    blob: Option<(String, u64, BlobPermit)>,
 }
 
 impl PreparedEntry {
-    pub(in crate::workspace) fn blob_id(&self) -> Option<&str> {
-        self.blob.as_ref().map(|(id, _, _)| id.as_str())
-    }
-
     pub(in crate::workspace) fn inline(data: &NewEntry) -> Result<Self, Error> {
         Ok(Self {
             data: serde_json::to_string(data)?,
@@ -91,7 +49,7 @@ impl PreparedEntry {
     }
 
     pub(in crate::workspace) async fn stage(
-        blobs: &super::super::blobs::BlobStore,
+        blobs: &BlobStore,
         data: &NewEntry,
     ) -> Result<Self, Error> {
         let full = serde_json::to_string(data)?;
@@ -109,84 +67,79 @@ impl PreparedEntry {
             blob: Some(blobs.put(full.into_bytes()).await?),
         })
     }
-}
 
-pub(in crate::workspace) async fn append_entry(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    data: &NewEntry,
-    prepared: &PreparedEntry,
-) -> Result<EntryId, Error> {
-    append_prepared(db, thread, EntryId::new(), data, prepared).await
-}
-
-pub(in crate::workspace) async fn append_prepared(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    id: EntryId,
-    data: &NewEntry,
-    prepared: &PreparedEntry,
-) -> Result<EntryId, Error> {
-    let entry = insert(db, thread, id, data, prepared, None).await?;
-    if let Some(text) = indexed_text(data) {
-        index(db, entry.seq, text).await?;
-    }
-    Ok(id)
-}
-
-impl PreparedEntry {
-    async fn record_blob(
-        &self,
-        db: &mut dyn Executor,
-    ) -> Result<(Option<String>, Option<i64>), Error> {
+    /// Records the payload blob, returning its id and size for the row.
+    fn record_blob(&self, db: &Connection) -> Result<(Option<&str>, Option<i64>), Error> {
         let Some((blob, size, _lease)) = &self.blob else {
             return Ok((None, None));
         };
-        super::super::attachments::record_blob(
-            db,
-            blob.clone(),
-            *size,
-            "application/json".to_owned(),
-            super::now(),
-        )
-        .await?;
+        attachments::record_blob(db, blob, *size, "application/json", now())?;
         Ok((
-            Some(blob.clone()),
+            Some(blob),
             Some(i64::try_from(*size).map_err(Error::corrupt)?),
         ))
     }
 }
 
-pub(super) async fn insert(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn append_entry(
+    db: &Connection,
+    thread: ThreadId,
+    data: &NewEntry,
+    prepared: &PreparedEntry,
+) -> Result<EntryId, Error> {
+    append_prepared(db, thread, EntryId::new(), data, prepared)
+}
+
+pub(in crate::workspace) fn append_prepared(
+    db: &Connection,
+    thread: ThreadId,
+    id: EntryId,
+    data: &NewEntry,
+    prepared: &PreparedEntry,
+) -> Result<EntryId, Error> {
+    let seq = insert(db, thread, id, data, prepared, None)?;
+    if let Some(text) = indexed_text(data) {
+        index(db, seq, text)?;
+    }
+    Ok(id)
+}
+
+fn insert(
+    db: &Connection,
     thread: ThreadId,
     id: EntryId,
     data: &NewEntry,
     prepared: &PreparedEntry,
     session: Option<&str>,
-) -> Result<StoredEntry, Error> {
-    let (blob, size) = prepared.record_blob(db).await?;
+) -> Result<i64, Error> {
+    let (blob, size) = prepared.record_blob(db)?;
     let tool = match data {
         NewEntry::Transcript(TranscriptEntry {
             body: Body::Tool(call),
             ..
-        }) => Some(call.id.clone()),
+        }) => Some(call.id.as_str()),
         _ => None,
     };
-    Ok(StoredEntry::create()
-        .id(id.as_uuid().as_bytes().to_vec())
-        .thread(thread.as_uuid().as_bytes().to_vec())
-        .data(prepared.data.as_str())
-        .rev(0)
-        .kind(StoredEntryKind::from(data))
-        .tool_session(session.filter(|_| tool.is_some()).map(str::to_owned))
-        .tool_call(tool)
-        .payload_blob(blob)
-        .payload_bytes(size)
-        .exec(db)
-        .await?)
+    db.prepare_cached(
+        "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
+            payload_bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        id,
+        thread,
+        prepared.data,
+        kind(data),
+        session.filter(|_| tool.is_some()),
+        tool,
+        blob,
+        size,
+    ])?;
+    Ok(db.last_insert_rowid())
 }
 
+/// One stored entry: its inline JSON, where its full payload lives, and its
+/// revision.
 pub(super) struct EntryPayload {
     pub(super) data: String,
     pub(super) blob: Option<String>,
@@ -194,37 +147,48 @@ pub(super) struct EntryPayload {
     pub(super) rev: u64,
 }
 
-pub(super) async fn entry_payload(
-    db: &mut dyn Executor,
+impl EntryPayload {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            data: row.get(0)?,
+            blob: row.get(1)?,
+            size: row.get::<_, Option<i64>>(2)?.map(i64::cast_unsigned),
+            rev: row.get::<_, i64>(3)?.cast_unsigned(),
+        })
+    }
+
+    /// The full entry, from its blob when it spilled.
+    async fn read(self, blobs: &BlobStore) -> Result<NewEntry, Error> {
+        match (self.blob, self.size) {
+            (Some(blob), Some(size)) => {
+                let bytes = blobs.read(&blob, size).await.map_err(|error| {
+                    Error::unavailable(format!("reading entry payload: {error}"))
+                })?;
+                serde_json::from_slice(&bytes).map_err(Error::corrupt)
+            }
+            (None, None) => from_json(&self.data),
+            _ => Err(Error::corrupt("incomplete transcript payload reference")),
+        }
+    }
+}
+
+pub(super) fn entry_payload(
+    db: &Connection,
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<EntryPayload, Error> {
-    let fields = StoredEntry::fields();
-    let (data, blob, size, rev) = StoredEntry::filter_by_id(entry.as_uuid().as_bytes().to_vec())
-        .filter(fields.thread().eq(thread.as_uuid().as_bytes().to_vec()))
-        .select((
-            fields.data(),
-            fields.payload_blob(),
-            fields.payload_bytes(),
-            fields.rev(),
-        ))
-        .first()
-        .exec(db)
-        .await?
-        .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
-    Ok(EntryPayload {
-        data,
-        blob,
-        size: size
-            .map(u64::try_from)
-            .transpose()
-            .map_err(Error::corrupt)?,
-        rev: u64::try_from(rev).map_err(Error::corrupt)?,
-    })
+    db.prepare_cached(
+        "SELECT data, payload_blob, payload_bytes, rev FROM entries WHERE id = ?1 AND thread = ?2",
+    )?
+    .query_row(params![entry, thread], EntryPayload::from_row)
+    .optional()?
+    .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))
 }
 
 type ToolPatch = (String, ToolCallStatus);
 
+/// One transcript output, staged and ready to commit with
+/// [`Publication::publish`].
 pub(in crate::workspace) struct Publication {
     entry: Option<PublicationEntry>,
     revision: Option<(EntryId, PreparedEntry, Option<String>)>,
@@ -237,22 +201,24 @@ struct PublicationEntry {
     prepared: PreparedEntry,
 }
 
+/// Folds tool reports into the tool entries they revise.
+///
+/// Only a thread's own worker writes its tool entries, so the earlier entry a
+/// report revises can be read before the write that publishes it.
 #[derive(Default)]
 pub(in crate::workspace) struct Publisher {
     tools: HashMap<String, (EntryId, TranscriptEntry)>,
 }
 
 impl Publisher {
-    /// The writer queue serializes the lookup and staging with the later
-    /// transaction. Repeated patches in a batch see earlier staged revisions.
     pub(in crate::workspace) async fn prepare(
         &mut self,
-        db: &mut dyn Executor,
-        blobs: &super::super::blobs::BlobStore,
+        workspace: &Workspace,
         thread: Option<ThreadId>,
         session: &str,
         output: Output,
     ) -> Result<Publication, Error> {
+        let blobs = &workspace.blobs;
         let mut revision = None;
         let mut patch = None;
         let id = EntryId::new();
@@ -260,19 +226,35 @@ impl Publisher {
             Output::Entry(entry) => NewEntry::Transcript(*entry),
             Output::ToolPatch(report) => {
                 if let (Some(thread), false) = (thread, self.tools.contains_key(&report.id)) {
-                    let fields = StoredEntry::fields();
-                    if let Some(previous) = thread_entries(thread)
-                        .filter(fields.tool_session().eq(Some(session.to_owned())))
-                        .filter(fields.tool_call().eq(Some(report.id.clone())))
-                        .order_by(fields.id().desc())
-                        .first()
-                        .exec(db)
-                        .await?
-                        && let NewEntry::Transcript(entry) = previous.read_data(blobs).await?
+                    let (session, call) = (session.to_owned(), report.id.clone());
+                    let previous = workspace
+                        .db
+                        .read(move |db| {
+                            db.prepare_cached(
+                                "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
+                                 WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
+                                 ORDER BY id DESC LIMIT 1",
+                            )?
+                            .query_row(params![thread, session, call], |row| {
+                                Ok((
+                                    row.get::<_, EntryId>(0)?,
+                                    EntryPayload {
+                                        data: row.get(1)?,
+                                        blob: row.get(2)?,
+                                        size: row.get::<_, Option<i64>>(3)?.map(i64::cast_unsigned),
+                                        rev: row.get::<_, i64>(4)?.cast_unsigned(),
+                                    },
+                                ))
+                            })
+                            .optional()
+                            .map_err(Error::from)
+                        })
+                        .await?;
+                    if let Some((previous, payload)) = previous
+                        && let NewEntry::Transcript(entry) = payload.read(blobs).await?
                         && matches!(entry.body, Body::Tool(_))
                     {
-                        self.tools
-                            .insert(report.id.clone(), (entry_id(&previous.id)?, entry));
+                        self.tools.insert(report.id.clone(), (previous, entry));
                     }
                 }
                 if let Some((prior, original)) = self.tools.get_mut(&report.id)
@@ -300,8 +282,8 @@ impl Publisher {
                 } else {
                     let key = report.key.clone();
                     let order = report.order;
-                    let call = ToolCall::new(report.id.clone());
-                    let record = report.apply(call);
+                    let id = report.id.clone();
+                    let record = report.apply(ToolCall::new(id));
                     patch = Some((record.id.clone(), record.status));
                     NewEntry::Transcript(TranscriptEntry {
                         key,
@@ -316,16 +298,7 @@ impl Publisher {
         {
             self.tools.insert(call.id.clone(), (id, entry.clone()));
         }
-        let prepared = match PreparedEntry::stage(blobs, &data).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let blob = revision
-                    .as_ref()
-                    .and_then(|(_, prepared, _)| prepared.blob_id());
-                super::super::attachments::release_unadopted(db, blob.as_slice()).await;
-                return Err(error);
-            }
-        };
+        let prepared = PreparedEntry::stage(blobs, &data).await?;
         Ok(Publication {
             entry: Some(PublicationEntry { id, data, prepared }),
             revision,
@@ -335,55 +308,39 @@ impl Publisher {
 }
 
 impl Publication {
-    pub(in crate::workspace) fn blob_ids(&self) -> [Option<&str>; 2] {
-        [
-            self.entry
-                .as_ref()
-                .and_then(|entry| entry.prepared.blob_id()),
-            self.revision
-                .as_ref()
-                .and_then(|(_, prepared, _)| prepared.blob_id()),
-        ]
-    }
-
-    pub(in crate::workspace) async fn publish(
+    pub(in crate::workspace) fn publish(
         &self,
-        db: &mut dyn Executor,
+        db: &Connection,
         thread: ThreadId,
         session: &str,
     ) -> Result<Option<ToolPatch>, Error> {
         if let Some((id, prepared, title)) = &self.revision {
-            let mut row = StoredEntry::filter_by_id(id.as_uuid().as_bytes().to_vec())
-                .first()
-                .exec(db)
-                .await?
+            let (blob, bytes) = prepared.record_blob(db)?;
+            let seq: i64 = db
+                .prepare_cached(
+                    "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
+                        rev = rev + 1
+                     WHERE id = ?1 RETURNING seq",
+                )?
+                .query_row(params![id, prepared.data, blob, bytes], |row| row.get(0))
+                .optional()?
                 .ok_or_else(|| Error::corrupt("missing tool entry"))?;
-            let (blob, bytes) = prepared.record_blob(db).await?;
-            let rev = row.rev + 1;
-            row.update()
-                .data(prepared.data.as_str())
-                .payload_blob(blob)
-                .payload_bytes(bytes)
-                .rev(rev)
-                .exec(db)
-                .await?;
             if let Some(title) = title {
-                SearchEntry::delete_by_seq(db, row.seq).await?;
-                index(db, row.seq, title).await?;
+                db.execute("DELETE FROM search_entries WHERE rowid = ?1", [seq])?;
+                index(db, seq, title)?;
             }
         }
         if let Some(entry) = &self.entry {
-            let row = insert(
+            let seq = insert(
                 db,
                 thread,
                 entry.id,
                 &entry.data,
                 &entry.prepared,
                 Some(session),
-            )
-            .await?;
+            )?;
             if let Some(text) = indexed_text(&entry.data) {
-                index(db, row.seq, text).await?;
+                index(db, seq, text)?;
             }
         }
         Ok(self.patch.clone())
@@ -406,440 +363,323 @@ fn indexed_text(data: &NewEntry) -> Option<&str> {
 
 /// Indexes an entry's text under the entry's rowid, which search joins back
 /// to `entries`.
-async fn index(db: &mut dyn Executor, rowid: i64, text: &str) -> Result<(), Error> {
+fn index(db: &Connection, rowid: i64, text: &str) -> Result<(), Error> {
     if !text.trim().is_empty() {
-        SearchEntry::create()
-            .seq(rowid)
-            .text(text.replace(['\0', '\u{1}', '\u{2}'], " "))
-            .exec(db)
-            .await?;
+        db.prepare_cached("INSERT INTO search_entries (rowid, text) VALUES (?1, ?2)")?
+            .execute(params![rowid, text.replace(['\0', '\u{1}', '\u{2}'], " ")])?;
     }
     Ok(())
 }
 
-pub(in crate::workspace) async fn latest_entry_id(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn latest_entry_id(
+    db: &Connection,
     thread: ThreadId,
 ) -> Result<Option<EntryId>, Error> {
-    let fields = StoredEntry::fields();
-    thread_entries(thread)
-        .order_by(fields.id().desc())
-        .select(fields.id())
-        .first()
-        .exec(db)
-        .await?
-        .map(|id| entry_id(&id))
-        .transpose()
+    Ok(db
+        .prepare_cached("SELECT id FROM entries WHERE thread = ?1 ORDER BY id DESC LIMIT 1")?
+        .query_row([thread], |row| row.get(0))
+        .optional()?)
 }
 
 /// Reads a single stored entry without wire projection trimming (used by MCP
 /// `thread_read` whole-entry inspection).
 pub(in crate::workspace) async fn read_entry_raw(
-    workspace: &super::super::Workspace,
+    workspace: &Workspace,
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<Entry, Error> {
     let _files = workspace.leases.read_blob_files().await;
-    let stored = workspace
+    let payload = workspace
         .db
-        .orm_read(move |db| Box::pin(async move { entry_payload(db, thread, entry).await }))
+        .read(move |db| entry_payload(db, thread, entry))
         .await?;
-    let data = match (stored.blob, stored.size) {
-        (Some(blob), Some(size)) => {
-            let bytes =
-                workspace.blobs.read(&blob, size).await.map_err(|error| {
-                    Error::unavailable(format!("reading entry payload: {error}"))
-                })?;
-            serde_json::from_slice(&bytes).map_err(Error::corrupt)?
-        }
-        (None, None) => from_json(&stored.data)?,
-        _ => return Err(Error::corrupt("incomplete transcript payload reference")),
-    };
     Ok(Entry {
         id: entry,
         full: None,
-        data,
+        data: payload.read(&workspace.blobs).await?,
     })
+}
+
+/// Which way a page reads from its anchor.
+#[derive(Clone, Copy)]
+enum Direction {
+    /// Older entries, newest first.
+    Back,
+    /// Newer entries, oldest first.
+    Forward,
+}
+
+/// Reads up to `limit` visible entries next to `anchor` (exclusive when
+/// reading back, inclusive when `inclusive`), with each entry's stored size.
+fn visible(
+    db: &Connection,
+    thread: ThreadId,
+    anchor: Option<EntryId>,
+    direction: Direction,
+    inclusive: bool,
+    limit: usize,
+) -> Result<Vec<(Entry, u64)>, Error> {
+    let (comparison, order) = match (direction, inclusive) {
+        (Direction::Back, false) => ("<", "DESC"),
+        (Direction::Back, true) => ("<=", "DESC"),
+        (Direction::Forward, false) => (">", "ASC"),
+        (Direction::Forward, true) => (">=", "ASC"),
+    };
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    db.prepare_cached(&format!(
+        "SELECT id, data, payload_bytes FROM entries
+         WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id {comparison} ?2)
+         ORDER BY id {order} LIMIT ?3"
+    ))?
+    .query_map(params![thread, anchor, limit], sized_entry)?
+    .map(|row| row?)
+    .collect()
+}
+
+fn sized_entry(row: &Row<'_>) -> rusqlite::Result<Result<(Entry, u64), Error>> {
+    let id: EntryId = row.get(0)?;
+    let data: String = row.get(1)?;
+    let full: Option<i64> = row.get(2)?;
+    let stored = data.len() as u64;
+    Ok(from_json(&data).map(|data| {
+        (
+            Entry {
+                id,
+                full: full.map(i64::cast_unsigned),
+                data,
+            },
+            stored,
+        )
+    }))
+}
+
+/// Appends entries in order while they fit in `budget` bytes, counting the
+/// `used` bytes already in `out`, but always at least one. Returns whether
+/// entries were left over.
+fn fill(
+    fetched: Vec<(Entry, u64)>,
+    limit: usize,
+    budget: usize,
+    mut used: usize,
+    out: &mut Vec<Entry>,
+) -> bool {
+    let mut more = fetched.len() > limit;
+    let started = out.len();
+    for (mut entry, stored) in fetched.into_iter().take(limit) {
+        let size = projected_size(&mut entry, stored);
+        let needed = size.saturating_add(usize::from(!out.is_empty()));
+        if out.len() > started && used.saturating_add(needed) > budget {
+            more = true;
+            break;
+        }
+        used = used.saturating_add(needed);
+        out.push(entry);
+    }
+    more
+}
+
+const fn is_turn_start(entry: &Entry) -> bool {
+    starts_turn(&entry.data)
+}
+
+/// A page cut short of a turn's start ends at the last turn start it holds, so
+/// pages begin on turn boundaries.
+fn align_to_turn(back: &mut Vec<Entry>) {
+    if back.last().is_some_and(|oldest| !is_turn_start(oldest))
+        && let Some(cut) = back.iter().rposition(is_turn_start)
+    {
+        back.truncate(cut + 1);
+    }
+}
+
+fn has_visible(
+    db: &Connection,
+    thread: ThreadId,
+    from: EntryId,
+    direction: Direction,
+) -> Result<bool, Error> {
+    Ok(!visible(db, thread, Some(from), direction, false, 1)?.is_empty())
 }
 
 /// Reads an anchored, turn-aligned page of projected entries bounded safely
 /// below [`limits::MAX_WS_FRAME`].
-pub(in crate::workspace) async fn entries(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn entries(
+    db: &Connection,
     thread: ThreadId,
     anchor: EntryAnchor,
     limit: usize,
     byte_budget: usize,
 ) -> Result<EntryPage, Error> {
     let budget = byte_budget.min(limits::PAGE_WIRE_BYTES);
-    if StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .count()
-        .exec(db)
-        .await?
-        == 0
-    {
-        return Err(Error::NoThread(thread));
-    }
+    require_thread(db, thread)?;
     match anchor {
-        EntryAnchor::Latest => page_backward(db, thread, None, limit, budget).await,
-        EntryAnchor::Before { entry } => {
-            page_backward(db, thread, Some(entry), limit, budget).await
-        }
-        EntryAnchor::After { entry } => page_forward(db, thread, entry, limit, budget).await,
-        EntryAnchor::Around { entry } => page_around(db, thread, entry, limit, budget).await,
+        EntryAnchor::Latest => page_back(db, thread, None, limit, budget),
+        EntryAnchor::Before { entry } => page_back(db, thread, Some(entry), limit, budget),
+        EntryAnchor::After { entry } => page_forward(db, thread, entry, limit, budget),
+        EntryAnchor::Around { entry } => page_around(db, thread, entry, limit, budget),
     }
 }
 
-async fn page_backward(
-    db: &mut dyn Executor,
+fn page_back(
+    db: &Connection,
     thread: ThreadId,
     before: Option<EntryId>,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let fields = StoredEntry::fields();
-    let mut query = visible_entries(thread);
-    if let Some(before) = before {
-        query = query.filter(fields.id().lt(before.as_uuid().as_bytes().to_vec()));
-    }
-    let fetched = sized_entries(db, query.order_by(fields.id().desc()).limit(limit + 1)).await?;
-
+    let fetched = visible(db, thread, before, Direction::Back, false, limit + 1)?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
-    let mut bytes = 0usize;
-    let mut has_older = fetched.len() > limit;
-    for (mut entry, stored_bytes) in fetched.into_iter().take(limit) {
-        let size = projected_size(&mut entry, stored_bytes);
-        let needed = size.saturating_add(usize::from(!entries.is_empty()));
-        if !entries.is_empty() && bytes.saturating_add(needed) > budget {
-            has_older = true;
-            break;
-        }
-        bytes = bytes.saturating_add(needed);
-        entries.push(entry);
+    let has_older = fill(fetched, limit, budget, 0, &mut entries);
+    if has_older {
+        align_to_turn(&mut entries);
     }
-
-    if has_older
-        && entries.last().is_some_and(|oldest| !is_turn_start(oldest))
-        && let Some(cut) = entries.iter().rposition(is_turn_start)
-    {
-        entries.truncate(cut + 1);
-    }
-
     entries.reverse();
-    let older_cursor = if has_older {
-        entries.first().map(|entry| entry.id)
-    } else {
-        None
-    };
-    let newer_cursor = if before.is_some()
-        && let Some(last) = entries.last()
-        && has_visible_after(db, thread, last.id).await?
-    {
-        Some(last.id)
-    } else {
-        None
+    let older = has_older
+        .then(|| entries.first().map(|entry| entry.id))
+        .flatten();
+    let newer = match (before, entries.last()) {
+        (Some(_), Some(last)) if has_visible(db, thread, last.id, Direction::Forward)? => {
+            Some(last.id)
+        }
+        _ => None,
     };
     Ok(EntryPage {
         entries,
-        before: older_cursor,
-        after: newer_cursor,
+        before: older,
+        after: newer,
     })
 }
 
-async fn page_forward(
-    db: &mut dyn Executor,
+fn page_forward(
+    db: &Connection,
     thread: ThreadId,
     after: EntryId,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let fields = StoredEntry::fields();
-    let query = visible_entries(thread).filter(fields.id().gt(after.as_uuid().as_bytes().to_vec()));
-    let fetched = sized_entries(db, query.order_by(fields.id().asc()).limit(limit + 1)).await?;
-
+    let fetched = visible(
+        db,
+        thread,
+        Some(after),
+        Direction::Forward,
+        false,
+        limit + 1,
+    )?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
-    let mut bytes = 0usize;
-    let mut has_newer = fetched.len() > limit;
-    for (mut entry, stored_bytes) in fetched.into_iter().take(limit) {
-        let size = projected_size(&mut entry, stored_bytes);
-        let needed = size.saturating_add(usize::from(!entries.is_empty()));
-        if !entries.is_empty() && bytes.saturating_add(needed) > budget {
-            has_newer = true;
-            break;
-        }
-        bytes = bytes.saturating_add(needed);
-        entries.push(entry);
-    }
-
-    let older_cursor = if let Some(first) = entries.first()
-        && has_visible_before(db, thread, first.id).await?
-    {
-        Some(first.id)
-    } else {
-        None
+    let has_newer = fill(fetched, limit, budget, 0, &mut entries);
+    let older = match entries.first() {
+        Some(first) if has_visible(db, thread, first.id, Direction::Back)? => Some(first.id),
+        _ => None,
     };
-    let newer_cursor = if has_newer {
-        entries.last().map(|entry| entry.id)
-    } else {
-        None
-    };
+    let newer = has_newer
+        .then(|| entries.last().map(|entry| entry.id))
+        .flatten();
     Ok(EntryPage {
         entries,
-        before: older_cursor,
-        after: newer_cursor,
+        before: older,
+        after: newer,
     })
 }
 
-async fn page_around(
-    db: &mut dyn Executor,
+fn page_around(
+    db: &Connection,
     thread: ThreadId,
     target: EntryId,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let fields = StoredEntry::fields();
-    let target_key = target.as_uuid().as_bytes().to_vec();
-    let turn_start = thread_entries(thread)
-        .filter(
-            fields.id().le(target_key.clone()).and(
-                fields
-                    .kind()
-                    .in_list([StoredEntryKind::Prompt, StoredEntryKind::Continued]),
-            ),
-        )
-        .order_by(fields.id().desc())
-        .select(fields.id())
-        .first()
-        .exec(db)
-        .await?
-        .map(|key| entry_id(&key))
-        .transpose()?;
+    let turn_start: Option<EntryId> = db
+        .prepare_cached(
+            "SELECT id FROM entries
+             WHERE thread = ?1 AND id <= ?2
+               AND kind IN ('prompt', 'continued', 'resumed', 'task_result')
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![thread, target], |row| row.get(0))
+        .optional()?;
     let half_limit = limit / 2;
     let half_budget = (budget / 2).max(limits::ENTRY_WIRE_BUDGET);
-    let back_fetched = sized_entries(
+    let fetched = visible(
         db,
-        visible_entries(thread)
-            .filter(fields.id().lt(target_key.clone()))
-            .order_by(fields.id().desc())
-            .limit(half_limit + 1),
-    )
-    .await?;
-
-    let mut back = Vec::with_capacity(back_fetched.len().min(half_limit));
-    let mut back_bytes = 0usize;
-    let mut has_older = back_fetched.len() > half_limit;
-    for (mut entry, stored_bytes) in back_fetched.into_iter().take(half_limit) {
-        let size = projected_size(&mut entry, stored_bytes);
+        thread,
+        Some(target),
+        Direction::Back,
+        false,
+        half_limit + 1,
+    )?;
+    let mut back = Vec::with_capacity(fetched.len().min(half_limit));
+    // The target's own turn is kept whole, up to the full budget.
+    let in_turn = |entry: &Entry| turn_start.is_some_and(|start| entry.id >= start);
+    let mut back_bytes = 0;
+    let mut has_older = fetched.len() > half_limit;
+    for (mut entry, stored) in fetched.into_iter().take(half_limit) {
+        let size = projected_size(&mut entry, stored);
         let needed = size.saturating_add(usize::from(!back.is_empty()));
-        let must_include_turn = turn_start.is_some_and(|start| entry.id >= start);
-        if !back.is_empty() && !must_include_turn && back_bytes.saturating_add(needed) > half_budget
-        {
+        let over_half = back_bytes + needed > half_budget;
+        if (!back.is_empty() && !in_turn(&entry) && over_half) || back_bytes + needed > budget {
             has_older = true;
             break;
         }
-        if back_bytes.saturating_add(needed) > budget {
-            has_older = true;
-            break;
-        }
-        back_bytes = back_bytes.saturating_add(needed);
+        back_bytes += needed;
         back.push(entry);
     }
-    if has_older
-        && back.last().is_some_and(|oldest| !is_turn_start(oldest))
-        && let Some(cut) = back.iter().rposition(is_turn_start)
-    {
-        back.truncate(cut + 1);
+    if has_older {
+        align_to_turn(&mut back);
     }
     back.reverse();
 
-    let fwd_limit = limit - back.len();
-    let fwd_budget = budget.saturating_sub(back_bytes);
-    let fwd_fetched = sized_entries(
+    let forward_limit = limit - back.len();
+    let fetched = visible(
         db,
-        visible_entries(thread)
-            .filter(fields.id().ge(target_key))
-            .order_by(fields.id().asc())
-            .limit(fwd_limit + 1),
-    )
-    .await?;
-
-    let mut forward = Vec::with_capacity(fwd_fetched.len().min(fwd_limit));
-    let mut fwd_bytes = 0usize;
-    let mut has_newer = fwd_fetched.len() > fwd_limit;
-    for (mut entry, stored_bytes) in fwd_fetched.into_iter().take(fwd_limit) {
-        let size = projected_size(&mut entry, stored_bytes);
-        let needed = size.saturating_add(usize::from(!forward.is_empty() || !back.is_empty()));
-        if !forward.is_empty() && fwd_bytes.saturating_add(needed) > fwd_budget {
-            has_newer = true;
-            break;
+        thread,
+        Some(target),
+        Direction::Forward,
+        true,
+        forward_limit + 1,
+    )?;
+    let has_newer = fill(fetched, forward_limit, budget, back_bytes, &mut back);
+    let older = match back.first() {
+        Some(first) if has_older || has_visible(db, thread, first.id, Direction::Back)? => {
+            Some(first.id)
         }
-        fwd_bytes = fwd_bytes.saturating_add(needed);
-        forward.push(entry);
-    }
-
-    back.extend(forward);
-    let older_cursor = if let Some(first) = back.first()
-        && (has_older || has_visible_before(db, thread, first.id).await?)
-    {
-        Some(first.id)
-    } else {
-        None
+        _ => None,
     };
-    let newer_cursor = if let Some(last) = back.last()
-        && (has_newer || has_visible_after(db, thread, last.id).await?)
-    {
-        Some(last.id)
-    } else {
-        None
+    let newer = match back.last() {
+        Some(last) if has_newer || has_visible(db, thread, last.id, Direction::Forward)? => {
+            Some(last.id)
+        }
+        _ => None,
     };
     Ok(EntryPage {
         entries: back,
-        before: older_cursor,
-        after: newer_cursor,
+        before: older,
+        after: newer,
     })
-}
-
-const fn is_turn_start(entry: &Entry) -> bool {
-    matches!(
-        entry.data,
-        NewEntry::Prompt { .. } | NewEntry::Continued | NewEntry::Resumed
-    )
-}
-
-async fn has_visible_before(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    id: EntryId,
-) -> Result<bool, Error> {
-    let field = StoredEntry::fields().id();
-    Ok(visible_entries(thread)
-        .filter(field.clone().lt(id.as_uuid().as_bytes().to_vec()))
-        .select(field)
-        .first()
-        .exec(db)
-        .await?
-        .is_some())
-}
-
-async fn has_visible_after(
-    db: &mut dyn Executor,
-    thread: ThreadId,
-    id: EntryId,
-) -> Result<bool, Error> {
-    let field = StoredEntry::fields().id();
-    Ok(visible_entries(thread)
-        .filter(field.clone().gt(id.as_uuid().as_bytes().to_vec()))
-        .select(field)
-        .first()
-        .exec(db)
-        .await?
-        .is_some())
 }
 
 /// Reads incremental entries after `after`, stopping early when either `limit`
 /// or `PAGE_WIRE_BYTES` is reached. Returns `(entries, has_more)`.
-pub(in crate::workspace) async fn entries_after(
-    db: &mut dyn Executor,
+pub(in crate::workspace) fn entries_after(
+    db: &Connection,
     thread: ThreadId,
     after: Option<EntryId>,
     limit: usize,
 ) -> Result<(Vec<Entry>, bool), Error> {
-    const PAGE_BUDGET: usize = limits::PAGE_WIRE_BYTES;
-
-    if StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .count()
-        .exec(db)
-        .await?
-        == 0
-    {
-        return Err(Error::NoThread(thread));
-    }
-    let id = StoredEntry::fields().id();
-    let mut query = thread_entries(thread);
-    if let Some(after) = after {
-        query = query.filter(id.clone().gt(after.as_uuid().as_bytes().to_vec()));
-    }
-    let fetched = sized_entries(db, query.order_by(id.asc()).limit(limit + 1)).await?;
+    require_thread(db, thread)?;
+    let fetched = db
+        .prepare_cached(
+            "SELECT id, data, payload_bytes FROM entries
+             WHERE thread = ?1 AND (?2 IS NULL OR id > ?2) ORDER BY id LIMIT ?3",
+        )?
+        .query_map(
+            params![thread, after, i64::try_from(limit + 1).unwrap_or(i64::MAX)],
+            sized_entry,
+        )?
+        .map(|row| row?)
+        .collect::<Result<Vec<_>, Error>>()?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
-    let mut bytes = 0usize;
-    let mut has_more = fetched.len() > limit;
-    for (mut entry, stored_bytes) in fetched.into_iter().take(limit) {
-        let size = projected_size(&mut entry, stored_bytes);
-        let needed = size.saturating_add(usize::from(!entries.is_empty()));
-        if !entries.is_empty() && bytes.saturating_add(needed) > PAGE_BUDGET {
-            has_more = true;
-            break;
-        }
-        bytes = bytes.saturating_add(needed);
-        entries.push(entry);
-    }
+    let has_more = fill(fetched, limit, limits::PAGE_WIRE_BYTES, 0, &mut entries);
     Ok((entries, has_more))
-}
-
-impl StoredEntry {
-    pub(super) fn projection(&self) -> Result<NewEntry, Error> {
-        from_json(&self.data)
-    }
-
-    pub(super) async fn read_data(
-        &self,
-        blobs: &super::super::blobs::BlobStore,
-    ) -> Result<NewEntry, Error> {
-        match (&self.payload_blob, self.payload_bytes) {
-            (Some(blob), Some(bytes)) => {
-                let bytes = u64::try_from(bytes).map_err(Error::corrupt)?;
-                serde_json::from_slice(&blobs.read(blob, bytes).await?).map_err(Error::corrupt)
-            }
-            (None, None) => self.projection(),
-            _ => Err(Error::corrupt("incomplete transcript payload reference")),
-        }
-    }
-}
-
-pub(super) fn thread_entries(
-    thread: ThreadId,
-) -> toasty::stmt::Query<toasty::stmt::List<StoredEntry>> {
-    toasty::stmt::Query::<toasty::stmt::List<StoredEntry>>::all().filter(
-        StoredEntry::fields()
-            .thread()
-            .eq(thread.as_uuid().as_bytes().to_vec()),
-    )
-}
-
-fn visible_entries(thread: ThreadId) -> toasty::stmt::Query<toasty::stmt::List<StoredEntry>> {
-    thread_entries(thread).filter(StoredEntry::fields().kind().ne(StoredEntryKind::ToolUpdate))
-}
-
-pub(super) fn entry_id(id: &[u8]) -> Result<EntryId, Error> {
-    uuid::Uuid::from_slice(id)
-        .map(EntryId::from_uuid)
-        .map_err(Error::corrupt)
-}
-
-async fn sized_entries(
-    db: &mut dyn Executor,
-    query: toasty::stmt::Query<toasty::stmt::List<StoredEntry>>,
-) -> Result<Vec<(Entry, u64)>, Error> {
-    let fields = StoredEntry::fields();
-    query
-        .select((fields.id(), fields.data(), fields.payload_bytes()))
-        .exec(db)
-        .await?
-        .into_iter()
-        .map(|(id, text, full)| {
-            Ok((
-                Entry {
-                    id: entry_id(&id)?,
-                    full: full
-                        .map(u64::try_from)
-                        .transpose()
-                        .map_err(Error::corrupt)?,
-                    data: from_json(&text)?,
-                },
-                text.len() as u64,
-            ))
-        })
-        .collect()
 }
 
 fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
@@ -850,62 +690,38 @@ fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
     }
 }
 
-pub(in crate::workspace) async fn search(
-    db: &mut toasty::Db,
+pub(in crate::workspace) fn search(
+    db: &Connection,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>, Error> {
-    use toasty::stmt::Value;
-
-    let mut terms = String::new();
-    for term in query
+    let terms = query
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|term| !term.is_empty())
-    {
-        if !terms.is_empty() {
-            terms.push(' ');
-        }
-        terms.push('"');
-        terms.push_str(term);
-        terms.push('"');
-    }
+        .map(|term| format!("\"{term}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
     if terms.is_empty() {
         return Ok(Vec::new());
     }
     let limit =
         i64::try_from(limit).map_err(|_| Error::invalid("search limit exceeds SQLite range"))?;
-    toasty::sql::query(
+    db.prepare_cached(
         "SELECT e.thread, e.id, snippet(search_entries, 0, char(1), char(2), '…', 32)
-        FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
-        WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.id DESC LIMIT ?2",
-    )
-    .bind(terms)
-    .bind(limit)
-    .exec(db)
-    .await?
-    .into_iter()
-    .map(|row| {
-        let Value::Record(row) = row else {
-            return Err(Error::corrupt("expected an FTS search result record"));
-        };
-        let [
-            Value::Bytes(thread),
-            Value::Bytes(entry),
-            Value::String(snippet),
-        ] = <[Value; 3]>::try_from(row.fields)
-            .map_err(|_| Error::corrupt("unexpected FTS search result width"))?
-        else {
-            return Err(Error::corrupt("unexpected FTS search result types"));
-        };
-        let (snippet, highlights) = extract_snippet_highlights(&snippet);
+         FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
+         WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.id DESC LIMIT ?2",
+    )?
+    .query_map(params![terms, limit], |row| {
+        let (snippet, highlights) = extract_snippet_highlights(&row.get::<_, String>(2)?);
         Ok(SearchHit {
-            thread: ThreadId::from_uuid(uuid::Uuid::from_slice(&thread).map_err(Error::corrupt)?),
-            entry: EntryId::from_uuid(uuid::Uuid::from_slice(&entry).map_err(Error::corrupt)?),
+            thread: row.get(0)?,
+            entry: row.get(1)?,
             snippet,
             highlights,
         })
-    })
-    .collect()
+    })?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(Error::from)
 }
 
 /// Strips SQLite FTS5 `char(1)`/`char(2)` highlight markers into structured

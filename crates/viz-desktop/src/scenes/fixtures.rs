@@ -3,8 +3,9 @@
 
 use viz_client::protocol::{
     Body, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit, GitBranch, LiveTurn,
-    PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Task, TaskId, TaskStatus, ThreadId,
-    ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, VizLink, Worktree,
+    PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Task, TaskId, TaskOutcome, TaskStatus,
+    ThreadId, ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, VizLink,
+    Worktree,
 };
 
 use super::data::{
@@ -190,7 +191,13 @@ pub(super) fn seed_worklog(m: &mut Model) {
             response("The test caught the last block's ending; I’ll fix that next."),
             EntryData::TaskResult {
                 task: TaskId::from_u128(21),
-                text: "Task tsk_00000000 (Review line endings) on local thread 21 completed.\n\nCRLF survives the join; only the final newline was missing.".into(),
+                text: "CRLF survives the join; only the final newline was missing.".into(),
+                outcome: Some(TaskOutcome {
+                    title: "Review line endings".into(),
+                    environment: "local".into(),
+                    thread: Some(ThreadId::from_u128(21)),
+                    status: TaskStatus::Completed,
+                }),
             },
             EntryData::Run(RunEnd {
                 usage: None,
@@ -226,7 +233,6 @@ pub(super) fn seed_subagents(m: &mut Model) {
             parent: THREAD,
             environment: "local".into(),
             thread: Some(ThreadId::from_u128(u128::from(id))),
-            run: None,
             status,
             reachable: true,
             title: title.into(),
@@ -279,7 +285,6 @@ pub(super) fn seed_thread_details_subagents(m: &mut Model) {
         parent: THREAD,
         environment: "build-box".into(),
         thread: Some(ThreadId::from_u128(22)),
-        run: None,
         status: TaskStatus::Completed,
         reachable: true,
         title: "Verify Linux release build".into(),
@@ -291,7 +296,6 @@ pub(super) fn seed_thread_details_subagents(m: &mut Model) {
         parent: THREAD,
         environment: "local".into(),
         thread: Some(ThreadId::from_u128(23)),
-        run: None,
         status: TaskStatus::Completed,
         reachable: true,
         title: "Check markdown table escaping".into(),

@@ -1,4 +1,10 @@
 //! Transcript history, search, and attachments.
+//!
+//! [`EntryData`] and everything it holds (prompts, transcript entries, tool
+//! calls, run ends) is also the server's durable history format: each entry is
+//! stored as this JSON. A change to these types must still read every stored
+//! entry, through a serde default or a migration that rewrites the rows and
+//! their spilled payloads.
 
 use std::{borrow::Cow, fmt, str::FromStr};
 
@@ -127,10 +133,27 @@ pub enum EntryData {
     /// The user asked the agent to continue: the start of a run whose prompt
     /// is a hidden instruction to pick up where it stopped.
     Resumed,
+    /// A delegated task's outcome, delivered to the thread that delegated it.
     TaskResult {
         task: TaskId,
+        /// The child's answer, or why it failed. Entries recorded before
+        /// outcomes were structured carry the whole report here instead, and
+        /// no [`TaskOutcome`].
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<TaskOutcome>,
     },
+}
+
+/// How a delegated task ended, and where it ran.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct TaskOutcome {
+    pub title: String,
+    pub environment: String,
+    /// The child thread, when the task got one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<crate::ThreadId>,
+    pub status: crate::TaskStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

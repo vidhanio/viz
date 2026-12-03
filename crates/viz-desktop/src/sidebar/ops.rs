@@ -3,7 +3,7 @@
 
 use rune::Tx;
 use viz_client::protocol::{
-    DeleteThread, RetitleThread, Shelf, ThreadId, TriageAction, TriageThread, WorktreeTarget,
+    DeleteThread, Patch, Shelf, ThreadId, TriageAction, TriageThread, UpdateThread, WorktreeTarget,
 };
 
 use crate::{
@@ -286,7 +286,12 @@ impl Desktop {
         self.model.sidebar.menu = None;
         if self.model.connected() {
             self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                live.client.request(&RetitleThread { thread }).await
+                let retitle = UpdateThread {
+                    thread,
+                    title: Patch::Clear,
+                    project: Patch::Keep,
+                };
+                live.client.request(&retitle).await
             });
         }
         self.finish_mutation(Some(tx), true);

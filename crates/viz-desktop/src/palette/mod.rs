@@ -23,7 +23,7 @@ const fn command_glyph(command: PaletteCommand) -> &'static Icon {
         PaletteCommand::Projects => &ui::FOLDER,
         PaletteCommand::Settings => &ui::SETTINGS,
         PaletteCommand::Import | PaletteCommand::Archive => &ui::ARCHIVE,
-        PaletteCommand::Promote | PaletteCommand::AddProject => &ui::FOLDER_PLUS,
+        PaletteCommand::AddProject => &ui::FOLDER_PLUS,
         PaletteCommand::Environments => &ui::GLOBE,
         PaletteCommand::Scratch => &ui::MESSAGE_SQUARE_DASHED,
         PaletteCommand::NewThread => &ui::COMPOSE,

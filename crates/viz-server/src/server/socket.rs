@@ -128,7 +128,7 @@ pub(super) async fn connect(
     )
     .await?;
     let ctx = if delegation {
-        CallCtx::delegation(principal)
+        CallCtx::peer(principal)
     } else {
         CallCtx::websocket(principal, params.client)
     };
@@ -232,31 +232,21 @@ async fn watch_workspace(
     server: &Server,
     stream: StreamId,
 ) -> Result<Snapshot<WorkspaceSnapshot>, Error> {
-    for _ in 0..16 {
-        let seq = server.workspace.revision();
-        let (projects, drafts, threads, tasks) = tokio::try_join!(
-            server.workspace.list_projects(),
-            server.workspace.list_drafts(),
-            server.workspace.list_threads(None, None),
-            server.tasks.list(None),
-        )?;
-        if seq == server.workspace.revision() {
-            return Ok(Snapshot {
-                stream,
-                seq,
-                state: WorkspaceSnapshot {
-                    projects,
-                    drafts,
-                    threads,
-                    tasks,
-                },
-            });
-        }
-        tokio::task::yield_now().await;
-    }
-    Err(Error::unavailable(
-        "workspace changed while taking a snapshot",
-    ))
+    let state = server.workspace.snapshot().await?;
+    Ok(Snapshot {
+        stream,
+        seq: state.rev,
+        state: WorkspaceSnapshot {
+            projects: state.projects,
+            drafts: state.drafts,
+            threads: state.threads,
+            tasks: state
+                .tasks
+                .iter()
+                .map(|task| server.tasks.wire(task))
+                .collect(),
+        },
+    })
 }
 
 async fn send_note(outgoing: &mpsc::Sender<Message>, value: Notification) -> Result<()> {
@@ -644,13 +634,14 @@ async fn resolve_entity_changes(
         Vec::with_capacity(batch.projects.len() + batch.threads.len() + batch.tasks.len());
     for (path, present) in &batch.projects {
         if *present {
-            match server.workspace.read_project_opt(path).await? {
-                Some(project) => changes.push(WorkspaceChange::ProjectUpsert {
+            match server.workspace.read_project(path).await {
+                Ok(project) => changes.push(WorkspaceChange::ProjectUpsert {
                     project: Box::new(project),
                 }),
-                None => changes.push(WorkspaceChange::ProjectRemoved {
+                Err(Error::NoProject(_)) => changes.push(WorkspaceChange::ProjectRemoved {
                     project: path.clone(),
                 }),
+                Err(error) => return Err(error.into()),
             }
         } else {
             changes.push(WorkspaceChange::ProjectRemoved {
@@ -683,9 +674,9 @@ async fn resolve_entity_changes(
     }
     for (task_id, &present) in &batch.tasks {
         if present {
-            match server.tasks.read_opt(task_id).await? {
+            match server.workspace.task(*task_id).await? {
                 Some(task) => changes.push(WorkspaceChange::TaskUpsert {
-                    task: Box::new(task),
+                    task: Box::new(server.tasks.wire(&task)),
                 }),
                 None => changes.push(WorkspaceChange::TaskRemoved { task: *task_id }),
             }
@@ -867,11 +858,10 @@ async fn client_call(
 ) -> Result<()> {
     let call = server.call(ctx, method, raw, selected);
     let result = if viz_protocol::publishes_revision(method) {
-        let (result, rev) = crate::workspace::capture_revision(call).await;
-        result.and_then(|value| {
-            let rev = rev.ok_or_else(|| {
-                Error::corrupt("mutation completed without publishing a revision")
-            })?;
+        // The revision after the call covers the call's own writes; the
+        // client waits for its replica to reach it.
+        call.await.and_then(|value| {
+            let rev = server.workspace.revision();
             crate::wire::encode(viz_protocol::Revisioned { rev, value })
         })
     } else {

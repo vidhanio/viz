@@ -29,6 +29,7 @@ impl Desktop {
         self.model.requests.sending.insert(id);
         let params = AnswerRequest {
             thread,
+            on_behalf_of: None,
             request: id,
             answer,
         };

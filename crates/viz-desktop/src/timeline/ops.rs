@@ -8,8 +8,8 @@ use viz_client::{
     ContentClient,
     protocol::{
         CancelTask, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
-        FileContent, FileRoot, LineWindow, ListEntries, ListTasks, ReadFile, ResumeThread, TaskId,
-        ThreadId, VizUri, limits,
+        FileContent, FileRoot, LineWindow, ListEntries, ReadFile, SendInput, TaskId, ThreadId,
+        VizUri, limits,
     },
 };
 
@@ -25,39 +25,11 @@ use crate::{
 const FILE_PREVIEW_WINDOW: u32 = 192;
 
 impl Desktop {
+    /// Cancels a task; its new state arrives with the workspace's deltas.
     pub fn timeline_cancel_task(&mut self, task: TaskId, tx: &mut Tx) {
-        let sent = self.spawn_rpc(
-            move |live| async move {
-                let env = live.environment.clone();
-                live.client.request(&CancelTask { task }).await?;
-                let list = live.client.request(&ListTasks::default()).await?;
-                Ok::<_, viz_client::Error>((env, list.tasks))
-            },
-            move |desktop, tx, res| match res {
-                Ok((env, tasks)) => {
-                    if desktop
-                        .model
-                        .connection
-                        .environment
-                        .as_deref()
-                        .is_none_or(|active| active == env)
-                    {
-                        desktop.model.connection.environment.get_or_insert(env);
-                        desktop.model.cache_mut().workspace.set_tasks(tasks);
-                    }
-                }
-                Err(viz_client::Error::Closed) => {}
-                Err(err) => desktop.show_toast(
-                    tx,
-                    "Request failed",
-                    Some(err.to_string()),
-                    crate::ui::Tone::Warning,
-                ),
-            },
-        );
-        if !sent {
-            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
-        }
+        self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
+            live.client.request(&CancelTask { task }).await
+        });
         self.finish_mutation(Some(tx), true);
     }
 
@@ -700,7 +672,12 @@ impl Desktop {
             && let Some(thread) = self.model.selection.selected()
         {
             self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                live.client.request(&ResumeThread { thread }).await
+                let resume = SendInput {
+                    thread,
+                    prompt: None,
+                    request_id: None,
+                };
+                live.client.request(&resume).await
             });
             self.finish_mutation(Some(tx), true);
         }

@@ -50,20 +50,22 @@ impl CallCtx {
         }
     }
 
-    /// Context for a persistent delegation channel.
-    pub(crate) const fn delegation(principal: Principal) -> Self {
+    /// Context for a peer acting as itself: delegating, or reading threads
+    /// for its agents.
+    pub(crate) const fn peer(principal: Principal) -> Self {
         Self {
             principal,
-            scope: MethodScope::PEER_DELEGATION.union(MethodScope::PEER_TOOL),
+            scope: MethodScope::PEER,
             client: None,
         }
     }
 
-    /// Capability for an MCP call at its origin.
-    pub(crate) const fn tool(scope: MethodScope) -> Self {
+    /// Context for an agent's tool call on this environment, which the tool
+    /// list itself restricts.
+    pub(crate) const fn tool() -> Self {
         Self {
             principal: Principal::Local,
-            scope,
+            scope: MethodScope::OPERATOR,
             client: None,
         }
     }
@@ -87,7 +89,7 @@ impl CallCtx {
     }
 
     /// Peer environment ID asserted on the private Unix socket.
-    pub(crate) fn peer(&self) -> Option<&str> {
+    pub(crate) fn peer_id(&self) -> Option<&str> {
         match &self.principal {
             Principal::Peer(source) => Some(source),
             Principal::Local => None,

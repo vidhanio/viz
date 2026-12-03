@@ -456,6 +456,18 @@ pub fn format_line_range(location: Location) -> Option<String> {
     )
 }
 
+/// How a task's status reads after its title: "Audit auth completed".
+#[must_use]
+pub const fn task_status(status: viz_protocol::TaskStatus) -> &'static str {
+    match status {
+        viz_protocol::TaskStatus::Pending => "pending",
+        viz_protocol::TaskStatus::Running => "running",
+        viz_protocol::TaskStatus::Completed => "completed",
+        viz_protocol::TaskStatus::Failed => "failed",
+        viz_protocol::TaskStatus::Cancelled => "cancelled",
+    }
+}
+
 /// Formats elapsed or completed duration concisely (`"5s"`, `"2m 14s"`,
 /// `"22m"`, `"1h 4m"`).
 #[must_use]

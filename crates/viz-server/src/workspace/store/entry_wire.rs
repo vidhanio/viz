@@ -284,7 +284,7 @@ pub(in crate::workspace) async fn read_entry_chunk(
     let _files = workspace.leases.read_blob_files().await;
     let stored = workspace
         .db
-        .orm_read(move |db| Box::pin(async move { entry_payload(db, thread, entry).await }))
+        .read(move |db| entry_payload(db, thread, entry))
         .await?;
     let rev = stored.rev;
     if expected_rev.is_some_and(|wanted| wanted != rev) {

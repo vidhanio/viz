@@ -3,7 +3,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use toasty::{Executor, Json, Model};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::ThreadId;
@@ -83,12 +83,10 @@ impl Workspace {
             has_history,
         ) = self
             .db
-            .orm_read(move |db| {
-                Box::pin(async move {
-                    let binding = StoredThread::require(db, thread).await?.into_binding()?;
-                    let has_history = !runs::replay_prompts(db, thread, true).await?.is_empty();
-                    Ok((binding, has_history))
-                })
+            .read(move |db| {
+                let binding = StoredThread::require(db, thread)?.into_binding();
+                let has_history = !runs::replay_prompts(db, thread, true)?.is_empty();
+                Ok((binding, has_history))
             })
             .await?;
         if slot.current.as_ref().is_some_and(Session::is_alive) {
@@ -107,20 +105,17 @@ impl Workspace {
         let (_, config) = self.harness(Some(&harness))?;
         let endpoint = self.mcp.endpoint(thread);
         let setup = self.session_setup(&checkout.cwd, project).await?;
-        let operation = match (session.session_id.as_deref(), &session.handoff) {
-            (Some(id), _) => OpenSession::Restore {
-                id,
-                replay: Some(""),
-            },
-            (None, _) => OpenSession::New,
-        };
-        let mut running = tokio::select! {
+        let operation = session
+            .session_id
+            .as_deref()
+            .map_or(OpenSession::New, |id| OpenSession::Restore { id });
+        let running = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
             result = Session::open(&self.harness_processes, config, setup, operation, Some(&endpoint), self.client_events(thread)) => result?,
         };
         let setup = async {
-            let fell_back = running.take_handoff().is_some();
+            let fell_back = running.fell_back();
             tracing::info!(%thread, session = running.id(), ?operation, fell_back, "opened ACP session");
             let handoff =
                 resolved_handoff(operation, session.handoff.as_ref(), fell_back, has_history);
@@ -165,19 +160,11 @@ impl Workspace {
         handoff: Option<Handoff>,
     ) -> Result<(), Error> {
         self.db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let mut record = StoredThread::require(tx, thread).await?;
-                    let mut session = record.saved_session()?;
-                    session.session_id = running_id;
-                    session.handoff = handoff;
-                    record
-                        .update()
-                        .session(store::json(&session)?)
-                        .exec(tx)
-                        .await?;
-                    Ok(())
-                })
+            .write(move |tx| {
+                let mut session = StoredThread::require(tx, thread)?.saved_session();
+                session.session_id = running_id;
+                session.handoff = handoff;
+                store::save_session(tx, thread, &session)
             })
             .await
     }
@@ -191,16 +178,7 @@ impl Workspace {
         if let Some(project) = project {
             let prefs = self
                 .db
-                .orm_read(move |db| {
-                    Box::pin(async move {
-                        {
-                            Ok(store::StoredProject::require(db, &project)
-                                .await?
-                                .settings
-                                .0)
-                        }
-                    })
-                })
+                .read(move |db| Ok(store::StoredProject::require(db, &project)?.settings))
                 .await?;
             setup.additional_directories = prefs
                 .additional_directories
@@ -246,17 +224,15 @@ impl Workspace {
         let snapshot = session.snapshot();
         let harness = harness.to_owned();
         let desired = desired.clone();
-        self.write_and_publish(
-            move |tx| {
-                Box::pin(async move {
-                    update_catalog(tx, &harness, &snapshot).await?;
-                    persist_snapshot(tx, thread, snapshot, Some(&desired)).await
-                })
-            },
-            move |ws, updated| ws.session_changed(thread, *updated),
-        )
-        .await?;
-        Ok(())
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                update_catalog(tx, &harness, &snapshot)?;
+                let relist = persist_snapshot(tx, thread, snapshot, Some(&desired))?;
+                tx.after(move || ws.session_changed(thread, relist));
+                Ok(())
+            })
+            .await
     }
 
     pub(super) async fn refresh_session(
@@ -268,12 +244,14 @@ impl Workspace {
             return Ok(());
         };
         let snapshot = session.snapshot();
-        self.write_and_publish(
-            move |tx| Box::pin(async move { persist_snapshot(tx, thread, snapshot, None).await }),
-            move |ws, updated| ws.session_changed(thread, *updated),
-        )
-        .await?;
-        Ok(())
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                let relist = persist_snapshot(tx, thread, snapshot, None)?;
+                tx.after(move || ws.session_changed(thread, relist));
+                Ok(())
+            })
+            .await
     }
 
     pub(super) fn session_changed(&self, thread: ThreadId, relist: bool) {
@@ -326,60 +304,56 @@ pub(super) struct Bound<'slot> {
     desired: Desired,
 }
 
-#[derive(Debug, Model)]
-#[table = "harness_catalogs"]
-pub(super) struct StoredCatalog {
-    #[key]
-    name: String,
-    #[column(type = text)]
-    pub(super) data: Json<Catalog>,
-    #[column(type = text)]
-    pub(super) commands: Option<Json<Vec<viz_protocol::SlashCommand>>>,
+/// The options and commands each harness last reported, which new threads
+/// start from. A cache: a row this version cannot read counts as absent.
+pub(super) fn load_catalog(db: &Connection, name: &str) -> Result<Option<Catalog>, Error> {
+    Ok(db
+        .prepare_cached("SELECT data FROM harness_catalogs WHERE name = ?1")?
+        .query_row([name], |row| row.get::<_, String>(0))
+        .optional()?
+        .and_then(|data| serde_json::from_str(&data).ok()))
 }
 
-impl StoredCatalog {
-    pub(super) async fn load(db: &mut dyn Executor, name: &str) -> Result<Option<Catalog>, Error> {
-        Ok(Self::filter_by_name(name)
-            .select(Self::fields().data())
-            .first()
-            .exec(db)
-            .await?
-            .map(|catalog| catalog.0))
-    }
-
-    pub(super) async fn save(
-        db: &mut dyn Executor,
-        name: &str,
-        data: Catalog,
-    ) -> Result<(), Error> {
-        if Self::load(db, name).await?.as_ref() != Some(&data) {
-            Self::upsert_by_name(name).data(Json(data)).exec(db).await?;
-        }
-        Ok(())
-    }
-}
-
-async fn update_catalog(
-    db: &mut dyn Executor,
+pub(super) fn load_commands(
+    db: &Connection,
     name: &str,
-    snapshot: &SessionSnapshot,
-) -> Result<(), Error> {
-    let stored = StoredCatalog::load(db, name).await?;
-    if let Some(updated) = Catalog::merge(stored.as_ref(), &snapshot.options, &snapshot.opened) {
-        StoredCatalog::save(db, name, updated).await?;
+) -> Result<Vec<viz_protocol::SlashCommand>, Error> {
+    Ok(db
+        .prepare_cached("SELECT commands FROM harness_catalogs WHERE name = ?1")?
+        .query_row([name], |row| row.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten()
+        .and_then(|commands| serde_json::from_str(&commands).ok())
+        .unwrap_or_default())
+}
+
+pub(super) fn save_catalog(db: &Connection, name: &str, data: &Catalog) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO harness_catalogs (name, data) VALUES (?1, ?2)
+         ON CONFLICT (name) DO UPDATE SET data = excluded.data",
+        params![name, store::json(data)?],
+    )?;
+    Ok(())
+}
+
+fn update_catalog(db: &Connection, name: &str, snapshot: &SessionSnapshot) -> Result<(), Error> {
+    let stored = load_catalog(db, name)?;
+    if let Some(updated) = Catalog::merge(stored.as_ref(), &snapshot.options, &snapshot.opened)
+        && stored.as_ref() != Some(&updated)
+    {
+        save_catalog(db, name, &updated)?;
     }
     if !snapshot.commands.is_empty() {
-        let commands = snapshot
+        let commands: Vec<_> = snapshot
             .commands
             .iter()
             .cloned()
             .map(slash_command)
             .collect();
-        StoredCatalog::filter_by_name(name)
-            .update()
-            .commands(Some(Json(commands)))
-            .exec(db)
-            .await?;
+        db.execute(
+            "UPDATE harness_catalogs SET commands = ?2 WHERE name = ?1",
+            params![name, store::json(&commands)?],
+        )?;
     }
     Ok(())
 }
@@ -403,47 +377,39 @@ fn slash_command(command: viz_acp::Command) -> viz_protocol::SlashCommand {
 /// Saves `value` as the thread's choice for `option` while a turn holds the
 /// session, showing it in the thread's options until the harness reports
 /// otherwise. Returns whether the thread's summary labels changed.
-pub(super) async fn defer_option(
-    db: &mut dyn Executor,
+pub(super) fn defer_option(
+    db: &Connection,
     thread: ThreadId,
     option: &str,
     value: OptionValue,
 ) -> Result<bool, Error> {
-    let mut record = StoredThread::require(db, thread).await?;
-    let mut session = record.saved_session()?;
-    let before = Labels::from_options(&session.options);
-    let model = before.model.map(str::to_owned);
-    let thinking = before.thinking.map(str::to_owned);
+    let record = StoredThread::require(db, thread)?;
+    let mut session = record.saved_session();
     if let Some(shown) = session.options.iter_mut().find(|shown| shown.id == option) {
         shown.value = value.clone();
     }
     session.desired.insert(option.to_owned(), value);
-    let after = Labels::from_options(&session.options);
-    let relist = after.model != model.as_deref() || after.thinking != thinking.as_deref();
-    record
-        .update()
-        .session(store::json(&session)?)
-        .model(after.model.map(str::to_owned))
-        .thinking(after.thinking.map(str::to_owned))
-        .exec(db)
-        .await?;
+    let Labels { model, thinking } = Labels::from_options(&session.options);
+    let relist = model != record.model.as_deref() || thinking != record.thinking.as_deref();
+    db.execute(
+        "UPDATE threads SET session = ?2, model = ?3, thinking = ?4 WHERE id = ?1",
+        params![thread, store::json(&session)?, model, thinking],
+    )?;
     Ok(relist)
 }
 
-pub(super) async fn persist_snapshot(
-    db: &mut dyn Executor,
+/// Saves what the harness last reported about the session, returning whether
+/// the thread's summary changed.
+pub(super) fn persist_snapshot(
+    db: &Connection,
     thread: ThreadId,
     snapshot: SessionSnapshot,
     desired: Option<&Desired>,
 ) -> Result<bool, Error> {
-    let Some(mut record) = StoredThread::filter_by_id(thread.as_uuid().as_bytes().to_vec())
-        .first()
-        .exec(db)
-        .await?
-    else {
+    let Some(record) = StoredThread::find(db, thread)? else {
         return Ok(false);
     };
-    let mut session = record.saved_session()?;
+    let mut session = record.saved_session();
     let title = titles::observed(
         record.title.clone(),
         record.user_title,
@@ -468,14 +434,10 @@ pub(super) async fn persist_snapshot(
         || model != record.model.as_deref()
         || thinking != record.thinking.as_deref()
         || record.setup_failed;
-    record
-        .update()
-        .session(store::json(&session)?)
-        .title(title)
-        .model(model.map(str::to_owned))
-        .thinking(thinking.map(str::to_owned))
-        .setup_failed(false)
-        .exec(db)
-        .await?;
+    db.execute(
+        "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5, setup_failed = 0
+         WHERE id = ?1",
+        params![thread, store::json(&session)?, title, model, thinking],
+    )?;
     Ok(relist)
 }

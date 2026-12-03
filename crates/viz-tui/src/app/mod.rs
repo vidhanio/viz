@@ -141,7 +141,7 @@ pub enum Job {
         query: String,
         generation: u64,
     },
-    Resume(ThreadId),
+    Resume(viz_client::protocol::SendInput),
     Triage(TriageThread),
     Delete(DeleteThread),
     Move(MoveThread),
@@ -1498,6 +1498,7 @@ impl App {
             title: self.settings.title.clone(),
             prompt: Some(prompt),
             request_id: None,
+            parent: None,
             placement: Placement {
                 project: self.settings.project.clone(),
                 worktree: self.settings.worktree.clone(),

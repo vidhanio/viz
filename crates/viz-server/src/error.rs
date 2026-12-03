@@ -8,7 +8,7 @@ use viz_protocol::{RunId, TaskId, ThreadId};
 use crate::workspace::decisions::{
     lifecycle, placement, projects, requests,
     runs::{Busy, NotQueued},
-    tasks, threads,
+    threads,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -34,8 +34,6 @@ pub(crate) enum Error {
     #[error(transparent)]
     Triage(#[from] lifecycle::Rejection),
     #[error(transparent)]
-    Task(#[from] tasks::Rejection),
-    #[error(transparent)]
     Project(#[from] projects::Rejection),
     #[error(transparent)]
     Answer(#[from] requests::Rejection),
@@ -60,7 +58,7 @@ pub(crate) enum Error {
         source: crate::environments::PeerRpcError,
     },
     #[error("workspace database: {0}")]
-    Toasty(#[from] toasty::Error),
+    Database(#[from] rusqlite::Error),
     #[error("workspace SQLite writer stopped")]
     WriterStopped,
     /// A stored value this version cannot interpret.
@@ -128,7 +126,6 @@ impl Error {
             Self::Busy(_)
             | Self::NotQueued(_)
             | Self::Thread(_)
-            | Self::Task(_)
             | Self::Answer(_)
             | Self::Triage(_)
             | Self::Git(_)
@@ -138,7 +135,7 @@ impl Error {
             | Self::Request(_) => Kind::Invalid,
             Self::Unavailable(_) | Self::PeerTransport { .. } => Kind::Unavailable,
             Self::Peer { kind, .. } => *kind,
-            Self::Toasty(_)
+            Self::Database(_)
             | Self::WriterStopped
             | Self::Corrupt(_)
             | Self::Json(_)

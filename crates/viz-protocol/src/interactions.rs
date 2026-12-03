@@ -100,8 +100,13 @@ pub enum Withdrawal {
 
 /// `thread.answer`: resolve one of a thread's pending requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct AnswerRequest {
     pub thread: ThreadId,
     pub request: HarnessRequestId,
     pub answer: RequestAnswer,
+    /// The delegating thread answering for its child, when the answer comes
+    /// from another environment's agent. A client answers as the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<ThreadId>,
 }

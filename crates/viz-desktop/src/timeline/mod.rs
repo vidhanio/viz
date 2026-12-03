@@ -779,7 +779,7 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
                 && matches!(
                     task.status,
                     viz_client::protocol::TaskStatus::Running
-                        | viz_client::protocol::TaskStatus::Queued
+                        | viz_client::protocol::TaskStatus::Pending
                 )
             {
                 task.id.hash(&mut hasher);

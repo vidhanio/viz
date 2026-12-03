@@ -88,12 +88,6 @@ pub struct Triaged {
     pub lifecycle: Lifecycle,
 }
 
-/// Give up a user-chosen title for one from the harness or the conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RetitleThread {
-    pub thread: ThreadId,
-}
-
 /// Result of renaming, refiling or retitling a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -491,40 +491,29 @@ pub struct TaskResultRow {
     pub full: Option<u64>,
     /// The task's id, to find it among the thread's tasks.
     pub task: TaskId,
-    /// Task title extracted from the delivery header.
-    pub title: String,
-    /// `completed`, `failed` or `cancelled`.
-    pub status: String,
+    /// How the task ended. Results recorded before outcomes were structured
+    /// have none, and carry their whole report in [`Self::detail`].
+    pub outcome: Option<viz_protocol::TaskOutcome>,
     /// The task's result or error.
     pub detail: String,
-    /// Raw delivery text as sent by the server.
-    pub raw: String,
 }
 
 impl TaskResultRow {
-    pub(super) fn parse(
+    pub(super) fn new(
         key: String,
         entry_id: Option<EntryId>,
         full: Option<u64>,
         task: TaskId,
         text: &str,
+        outcome: Option<viz_protocol::TaskOutcome>,
     ) -> Self {
-        let (head, detail) = text.split_once("\n\n").unwrap_or((text, ""));
-        let head = head.trim().trim_end_matches('.');
-        let title = head
-            .split_once(" (")
-            .and_then(|(_, rest)| rest.rsplit_once(") on "))
-            .map_or("", |(title, _)| title);
-        let status = head.rsplit_once(' ').map_or("", |(_, status)| status);
         Self {
             key,
             entry_id,
             full,
             task,
-            title: title.to_owned(),
-            status: status.to_owned(),
-            detail: detail.trim().to_owned(),
-            raw: text.to_owned(),
+            outcome,
+            detail: text.trim().to_owned(),
         }
     }
 }

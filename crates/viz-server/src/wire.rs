@@ -8,8 +8,8 @@ pub(crate) use viz_protocol::{
     AttachmentCapabilities, ClientKind, ConfigOption, ContextUsage as Usage, Entry,
     EntryData as NewEntry, EntryId, EntryPage, Environment, EnvironmentStatus, Harness, Hello,
     HelloParams, LiveTurn, Notification, OptionValue, PROTOCOL_VERSION, Project, PromptAttachment,
-    Run, RunId, RunKind, RunStatus, SearchHit, SlashCommand as Command, Task, TaskStatus, ThreadId,
-    ThreadState, ThreadSummary, ThreadWorktree, ToolCallStatus, WaitResult,
+    Run, RunId, RunKind, RunStatus, SearchHit, SlashCommand as Command, ThreadId, ThreadState,
+    ThreadSummary, ThreadWorktree, ToolCallStatus, WaitResult,
     rpc::{Id, IncomingRequest as Request},
 };
 

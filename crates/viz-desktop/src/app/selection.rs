@@ -525,7 +525,7 @@ impl Desktop {
         });
         let params = UpdateThread {
             thread,
-            title: Some(title),
+            title: Patch::Set(title),
             project: Patch::Keep,
         };
         self.spawn_thread_mutation(op_id, params, tx);
@@ -544,7 +544,7 @@ impl Desktop {
         });
         let params = UpdateThread {
             thread,
-            title: None,
+            title: Patch::Keep,
             project: project.map_or(Patch::Clear, Patch::Set),
         };
         self.spawn_thread_mutation(op_id, params, tx);

@@ -21,8 +21,8 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, runs, sql,
-    store::{self, StoredRequest, StoredThread},
+    Workspace, runs,
+    store::{self, StoredThread},
 };
 use crate::{
     error::Error,
@@ -142,47 +142,52 @@ impl Workspace {
         let requests = Arc::clone(&self.requests);
         let ws = Arc::clone(self);
         self.db
-            .orm_write(async move |mut db| {
+            .write(move |tx| {
                 if !driver.is_current(run)
                     || driver.stopping(run)
-                    || runs::status(&mut db, thread, run).await? != Some(RunStatus::Running)
+                    || runs::status(tx, thread, run)? != Some(RunStatus::Running)
                 {
                     return Ok(Admitted::Refuse);
                 }
                 let watched = updates.is_watched(thread);
-                let request = sql::orm_transaction(&mut db, async |tx| {
-                    let request = store::insert_request(tx, thread, run, body).await?;
-                    StoredThread::require(tx, thread)
-                        .await?
-                        .touch(tx, |current| lifecycle::on_request(current, watched))
-                        .await?;
-                    Ok(request)
-                })
-                .await?;
+                let request = store::insert_request(tx, thread, run, body)?;
+                store::touch(tx, thread, |current| {
+                    lifecycle::on_request(current, watched)
+                })?;
+                // Waiting starts with the commit: an answer can only find the
+                // request once it is stored.
                 let (sender, receiver) = oneshot::channel();
-                requests.waiters().insert(
-                    request.id,
-                    Waiter {
-                        run,
-                        answer: sender,
-                    },
-                );
-                ws.relist(thread);
-                Ok(Admitted::Wait(request.id, receiver))
+                let id = request.id;
+                tx.after(move || {
+                    requests.waiters().insert(
+                        id,
+                        Waiter {
+                            run,
+                            answer: sender,
+                        },
+                    );
+                    ws.relist(thread);
+                });
+                Ok(Admitted::Wait(id, receiver))
             })
             .await
     }
 
     /// Resolves a pending request even if the RPC caller disconnects while
     /// the decision is being saved.
+    ///
+    /// `from` is the environment the answer comes from, `None` for this one. An
+    /// agent may answer only for a thread it delegated, from the environment
+    /// it delegated from.
     pub(crate) async fn answer(
         self: &Arc<Self>,
         input: AnswerRequest,
         by: AnsweredBy,
+        from: Option<String>,
     ) -> Result<RunRequest, Error> {
         let workspace = Arc::clone(self);
         self.jobs
-            .spawn(async move { workspace.apply_answer(input, by).await })
+            .spawn(async move { workspace.apply_answer(input, by, from).await })
             .await
             .map_err(|error| Error::unavailable(format!("answering request: {error}")))?
     }
@@ -191,31 +196,27 @@ impl Workspace {
         self: &Arc<Self>,
         input: AnswerRequest,
         by: AnsweredBy,
+        from: Option<String>,
     ) -> Result<RunRequest, Error> {
         let AnswerRequest {
             thread,
             request: id,
             answer,
+            ..
         } = input;
         let requests = Arc::clone(&self.requests);
-        let environment = self.environment.clone();
         let ws = Arc::clone(self);
         let (request, delivered) = self
             .db
-            .orm_write(async move |mut db| {
-                let mut request =
-                    StoredRequest::read(&mut db, thread, id)
-                        .await?
-                        .ok_or_else(|| {
-                            Error::not_found(format!("no request {id} in thread {thread}"))
-                        })?;
-                let binding = StoredThread::require(&mut db, thread)
-                    .await?
-                    .into_binding()?;
+            .write(move |tx| {
+                let mut request = store::read_request(tx, thread, id)?.ok_or_else(|| {
+                    Error::not_found(format!("no request {id} in thread {thread}"))
+                })?;
+                let binding = StoredThread::require(tx, thread)?.into_binding();
                 let asker = Asker {
                     parent: binding
                         .parent
-                        .filter(|_| binding.is_local_origin(&environment)),
+                        .filter(|_| binding.parent_environment == from),
                 };
                 request.state = requests::decide(
                     &request.state,
@@ -232,7 +233,7 @@ impl Workspace {
                     .get(&id)
                     .is_some_and(|waiter| !waiter.answer.is_closed());
                 if waiting {
-                    StoredRequest::save_state(&mut db, &request).await?;
+                    store::save_request_state(tx, &request)?;
                 }
                 let delivered = requests
                     .waiters()
@@ -243,9 +244,9 @@ impl Workspace {
                         at: store::now(),
                         reason: Withdrawal::Harness,
                     };
-                    StoredRequest::save_state(&mut db, &request).await?;
+                    store::save_request_state(tx, &request)?;
                 }
-                ws.relist(thread);
+                tx.after(move || ws.relist(thread));
                 Ok((request, delivered))
             })
             .await?;
@@ -265,8 +266,8 @@ impl Workspace {
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
         self.db
-            .orm_write(async move |mut db| {
-                let Some(mut request) = StoredRequest::read(&mut db, thread, id).await? else {
+            .write(move |tx| {
+                let Some(mut request) = store::read_request(tx, thread, id)? else {
                     return Ok(());
                 };
                 let asker = Asker { parent: None };
@@ -280,8 +281,8 @@ impl Workspace {
                     return Ok(());
                 };
                 request.state = state;
-                StoredRequest::save_state(&mut db, &request).await?;
-                ws.relist(thread);
+                store::save_request_state(tx, &request)?;
+                tx.after(move || ws.relist(thread));
                 Ok(())
             })
             .await

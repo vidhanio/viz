@@ -140,6 +140,7 @@ impl App {
             thread,
             request: request.id,
             answer,
+            on_behalf_of: None,
         })));
         self.answering = None;
     }

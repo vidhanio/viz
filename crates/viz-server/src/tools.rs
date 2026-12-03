@@ -1,5 +1,5 @@
-//! ACP tools use the same authenticated dispatch as clients; task ownership
-//! comes from the MCP grant.
+//! viz's tools for agents, served over MCP. They call the same methods clients
+//! do, here or on a peer; the grant names the thread calling.
 
 mod inputs;
 mod views;
@@ -15,14 +15,12 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use viz_protocol::{
-    AnswerRequest, AnsweredBy, CancelTask, ClearTasks, Cleared, CreateProject, DelegateInput,
-    DelegateTask, DeleteTask, Empty, EntryAnchor, EntryId, EnvironmentList, HarnessList,
-    HarnessOptions, HarnessRequestId, LaunchThread, Launched, ListBranches, ListEntries,
-    ListEnvironments, ListHarnesses, ListProjects, ListTasks, ListThreads, ListWorktrees, Method,
+    AnswerRequest, AnsweredBy, CreateProject, Empty, EntryAnchor, EntryId, EnvironmentList,
+    HarnessList, HarnessOptions, HarnessRequestId, IdempotencyKey, LaunchThread, Launched,
+    ListBranches, ListEntries, ListHarnesses, ListProjects, ListThreads, ListWorktrees, Method,
     MethodScope, MoveThread, ReadThreadState, RemoveProject, RemoveWorktree, RequestAnswer,
-    RetitleThread, SearchThreads, SendInput, Shelf, StopThread, TaskId, TaskResult,
-    TaskStatusRequest, ThreadId, ThreadStateResult, TriageThread, UpdateProject, UpdateThread,
-    WaitThread,
+    SearchThreads, SendInput, Shelf, StopThread, TaskId, ThreadId, ThreadStateResult, TriageThread,
+    UpdateProject, UpdateThread, WaitThread,
 };
 
 use self::inputs::{SendText, ThreadUpdate, ToolInput, WaitRun};
@@ -31,7 +29,7 @@ use crate::{
     environments::Peers,
     error::Error,
     rpc::{self, CallCtx, Handler},
-    tasks::Tasks,
+    tasks::{DelegateInput, Tasks},
     wire::decode,
     workspace::Workspace,
 };
@@ -61,13 +59,12 @@ macro_rules! tools {
     (
         $($name:literal, $method:ty, $input:ty, $link:expr, $view:expr, $description:literal;)*
         adapters {
-            $($adapter:literal, $args_type:ty, $cap:ident [$($checked:ty),+], $help:literal,
+            $($adapter:literal, $args_type:ty, $help:literal,
                 |$tools:ident, $scope:pat_param, $args:ident| $body:block;)*
         }
     ) => {
         const _: () = {
-            $(assert!(<$method as Method>::SCOPE.intersects(MethodScope::PEER_TOOL));)*
-            $($(assert!(<$checked as Method>::SCOPE.intersects(MethodScope::$cap));)+)*
+            $(assert!(<$method as Method>::SCOPE.intersects(MethodScope::PEER));)*
         };
 
         pub(crate) fn definitions() -> Vec<ToolDefinition> {
@@ -82,8 +79,6 @@ macro_rules! tools {
                 match name {
                     $($name => self.rpc::<$method, $input, _>(args, $link, $view).await,)*
                     $($adapter => {
-                        let ctx = CallCtx::tool(MethodScope::$cap);
-                        $(ctx.authorize::<$checked>()?;)+
                         let $tools = self;
                         let $scope = scope;
                         let $args = args;
@@ -102,7 +97,7 @@ const fn no_link<T>(_: &T) -> Option<ThreadId> {
 
 tools! {
     "thread_state", ReadThreadState, ReadThreadState, no_link, |result: ThreadStateResult| views::state(result.state),
-        "Read what a thread is doing now: status, directory, selected options, and the end of its live output.";
+        "Read what a thread is doing now: status, directory, selected options, the end of its live output, and the questions it waits on.";
     "thread_search", SearchThreads, SearchThreads, no_link, identity,
         "Search all thread transcripts in an environment. Read a hit with thread_read.";
     "thread_launch", LaunchThread, LaunchThread, |response: &Launched| Some(response.thread), identity,
@@ -110,13 +105,11 @@ tools! {
     "thread_send", SendInput, SendText, no_link, identity,
         "Send an input to an existing thread. A running turn stops and this input runs next. Returns the run to wait for.";
     "thread_wait", WaitThread, WaitRun, no_link, views::waited,
-        "Wait up to 45 seconds for a thread's run to end. Pass run to wait for one input, or omit it for the latest. When timedOut is set, call again.";
+        "Wait up to 45 seconds for a thread's run to end, or without run for the thread to finish all its work. When timedOut is set, call again.";
     "thread_stop", StopThread, StopThread, no_link, identity,
-        "Stop one run of a thread, or its active run and everything queued if run is omitted.";
+        "Stop one run of a thread, or everything it runs, queues and delegated if run is omitted.";
     "thread_update", UpdateThread, ThreadUpdate, no_link, identity,
-        "Rename a thread.";
-    "thread_retitle", RetitleThread, RetitleThread, no_link, identity,
-        "Replace a thread's title by one from its harness or latest prompt.";
+        "Rename a thread, or set title to null to let its harness or latest prompt name it.";
     "thread_triage", TriageThread, TriageThread, no_link, identity,
         "Change where a thread stands in the user's list: settle finished work, reopen it, archive it, or mark it read. Returns the state before, which the restore action puts back.";
     "thread_move", MoveThread, MoveThread, no_link, identity,
@@ -126,7 +119,7 @@ tools! {
     "project_create", CreateProject, CreateProject, no_link, identity,
         "Register an existing directory as a project.";
     "project_update", UpdateProject, UpdateProject, no_link, identity,
-        "Rename a project, given by its absolute path.";
+        "Change a project's name or settings, given by its absolute path.";
     "project_remove", RemoveProject, RemoveProject, no_link, identity,
         "Remove a project from the list. Its files and threads stay.";
     "project_branches", ListBranches, ListBranches, no_link, identity,
@@ -136,82 +129,55 @@ tools! {
     "worktree_remove", RemoveWorktree, RemoveWorktree, no_link, identity,
         "Remove a worktree viz created once no thread runs in it. Refuses uncommitted changes unless force is set; the branch is kept.";
     adapters {
-        "environment_list", Empty, AGENT [ListEnvironments], "List the local environment and the configured peers, with their reachability.",
+        "environment_list", Empty, "List the local environment and the configured peers, with their reachability.",
             |tools, _, args| {
                 let _: Empty = decode(args)?;
-                output(
-                    &EnvironmentList {
-                        environments: tools.peers.list(),
-                    },
-                    None,
-                )
+                output(&EnvironmentList { environments: tools.peers.list() }, None)
             };
-        "harness_list", Target<SpawnOptions>, PEER_TOOL [ListHarnesses, HarnessOptions, ReadThreadState], "List the harnesses threads can run. Pass a harness and search to find its models, or a harness and model for its thinking levels.",
+        "harness_list", Target<SpawnOptions>, "List the harnesses threads can run. Pass a harness and search to find its models, or a harness and model for its thinking levels.",
             |tools, scope, args| {
                 let Target { environment, input } = decode(args)?;
-                tools.spawn_options(scope.thread, environment.as_deref(), input)
-                    .await
+                tools.spawn_options(scope.thread, environment.as_deref(), input).await
             };
-        "thread_list", Target<FindThreads>, PEER_TOOL [ListThreads], "List threads, the ones that matter most first. Filter by project or shelf.",
+        "thread_list", Target<FindThreads>, "List threads, the ones that matter most first. Filter by project or shelf.",
             |tools, _, args| {
                 let Target { environment, input } = decode(args)?;
                 tools.threads(environment.as_deref(), input).await
             };
-        "thread_read", Target<ReadEntries>, PEER_TOOL [ListEntries], "Read a thread's transcript, newest page first. Long texts and tool outputs are shortened; pass entry to read one whole, or before for earlier ones.",
+        "thread_read", Target<ReadEntries>, "Read a thread's transcript, newest page first. Long texts and tool outputs are shortened; pass entry to read one whole, or before for earlier ones.",
             |tools, _, args| {
                 let Target { environment, input } = decode(args)?;
                 tools.read(environment.as_deref(), input).await
             };
-        "delegate_task", DelegateInput, AGENT [DelegateTask], "Delegate a self-contained task to a new child thread, which sees only what you write in text. Pass placement.worktree {\"mode\":\"new\"} to isolate its changes, thread to give a child of yours another task, or environment to run it elsewhere. The result arrives as a new input here, so end your turn instead of polling unless you must wait.",
-            |tools, scope, args| { tools.delegate_task(scope, decode(args)?).await };
-        "task_list", Empty, AGENT [ListTasks], "List the tasks this thread delegated, without their results.",
+        "delegate_task", Delegate, "Delegate a self-contained task to a new child thread, which sees only what you write in text. Pass placement.worktree {\"mode\":\"new\"} to isolate its changes, thread to give a child of yours another task, or environment to run it elsewhere. The result arrives as a new input here once the child has finished, so end your turn instead of waiting unless you must.",
+            |tools, scope, args| {
+                let task = tools.tasks.delegate(scope.thread, decode::<Delegate>(args)?.into()).await?;
+                let link = task.thread.map(|thread| (thread, task.environment.as_str()));
+                output(&task, link)
+            };
+        "task_list", Empty, "List the tasks this thread delegated, with their status and results.",
             |tools, scope, args| {
                 let _: Empty = decode(args)?;
-                let tasks = tools.tasks.list(Some(scope.thread)).await?;
-                output(&views::tasks(tasks), None)
+                output(&views::tasks(tools.tasks.list(Some(scope.thread)).await?), None)
             };
-        "task_status", TaskStatus, AGENT [TaskStatusRequest], "Read one of this thread's tasks with its result. Set wait to wait up to 45 seconds for it to end; when timedOut is set, call again.",
-            |tools, scope, args| { tools.task_status(scope, decode(args)?).await };
-        "task_cancel", TaskKey, AGENT [CancelTask], "Cancel one of this thread's tasks and everything delegated from it. An unreachable task stays until it can be told.",
+        "task_cancel", TaskKey, "Cancel one of this thread's tasks: its child stops, with everything it delegated. Its result arrives as an input here.",
             |tools, scope, args| {
                 let TaskKey { task } = decode(args)?;
-                let task = tools.tasks.cancel(&task, Some(scope.thread)).await?;
-                let result = TaskResult { task };
-                let link = result
-                    .task
-                    .thread
-                    .map(|thread| (thread, result.task.environment.as_str()));
-                output(&result, link)
+                let task = tools.tasks.cancel(task, Some(scope.thread)).await?;
+                let link = task.thread.map(|thread| (thread, task.environment.as_str()));
+                output(&task, link)
             };
-        "task_delete", TaskKey, AGENT [DeleteTask], "Remove one of this thread's finished tasks from its list. The child thread stays.",
+        "thread_answer", Target<ChildAnswer>, "Answer a question a thread you delegated is waiting on, listed under requests in its thread_state. Give a question its fields or a decline.",
             |tools, scope, args| {
-                let TaskKey { task } = decode(args)?;
-                tools.tasks.delete(&task, Some(scope.thread)).await?;
-                output(&views::Deleted { deleted: task }, None)
-            };
-        "task_clear", Empty, AGENT [ClearTasks], "Remove all of this thread's finished tasks from its list.",
-            |tools, scope, args| {
-                let _: Empty = decode(args)?;
-                let count = tools.tasks.clear(scope.thread).await?;
-                output(&Cleared { count }, None)
-            };
-        "thread_answer", ChildAnswer, AGENT [AnswerRequest], "Answer a question a thread you delegated is waiting on, listed under requests in its thread_state. Give a question its fields or a decline.",
-            |tools, scope, args| {
-                let ChildAnswer {
-                    thread,
-                    request,
-                    answer,
-                } = decode(args)?;
-                let input = AnswerRequest {
-                    thread,
-                    request,
-                    answer,
+                let Target { environment, input: ChildAnswer { thread, request, answer } } = decode(args)?;
+                let environment = environment.unwrap_or_else(|| tools.peers.local.clone());
+                let input = AnswerRequest { thread, request, answer, on_behalf_of: Some(scope.thread) };
+                let request = if environment == tools.peers.local {
+                    tools.workspace.answer(input, AnsweredBy::Agent(scope.thread), None).await?
+                } else {
+                    tools.peers.call(&environment, &input, Duration::ZERO).await?
                 };
-                let request = tools
-                    .workspace
-                    .answer(input, AnsweredBy::Agent(scope.thread))
-                    .await?;
-                output(&request, Some((thread, tools.peers.local.as_str())))
+                output(&request, Some((thread, environment.as_str())))
             };
     }
 }
@@ -237,38 +203,6 @@ impl Tools {
         }
     }
 
-    async fn delegate_task(
-        &self,
-        scope: ToolScope,
-        input: DelegateInput,
-    ) -> Result<ToolResult, Error> {
-        let key = CallCtx::tool(MethodScope::AGENT).principal.key();
-        let task = self
-            .tasks
-            .delegate(&key, scope.thread, Some(scope.run), input)
-            .await?;
-        let result = TaskResult { task };
-        let link = result
-            .task
-            .thread
-            .map(|thread| (thread, result.task.environment.as_str()));
-        output(&result, link)
-    }
-
-    async fn task_status(&self, scope: ToolScope, input: TaskStatus) -> Result<ToolResult, Error> {
-        let timeout = input.timeout_ms.unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
-        let result = self
-            .tasks
-            .status(&input.task, Some(scope.thread), input.wait, Some(timeout))
-            .await?;
-        let environment = result.task.environment.clone();
-        let link = result
-            .task
-            .thread
-            .map(|thread| (thread, environment.as_str()));
-        output(&views::task(result.task, result.timed_out), link)
-    }
-
     fn dispatch<'a, M, T>(
         &'a self,
         environment: &'a str,
@@ -281,11 +215,9 @@ impl Tools {
         Arc<Workspace>: Handler<M>,
     {
         Box::pin(async move {
-            let ctx = CallCtx::tool(MethodScope::PEER_TOOL);
             if environment == self.peers.local {
-                rpc::invoke::<M>(&self.workspace, &ctx, || Ok(input.into())).await
+                rpc::invoke::<M>(&self.workspace, &CallCtx::tool(), || Ok(input.into())).await
             } else {
-                ctx.authorize::<M>()?;
                 self.peers.call::<M>(environment, &input.into(), wait).await
             }
         })
@@ -612,12 +544,41 @@ struct TaskKey {
     task: TaskId,
 }
 
+/// What `delegate_task` takes.
 #[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-struct TaskStatus {
-    task: TaskId,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Delegate {
+    /// What the child should do. It sees nothing else of this thread.
+    #[schemars(length(min = 1))]
+    text: String,
+    /// A short name for the task and its thread. Defaults to the start of
+    /// text.
+    #[schemars(length(min = 1, max = 200))]
+    title: Option<String>,
+    /// Environment ID from `environment_list`. Omit for this one.
+    environment: Option<String>,
+    /// Where a new child runs. Omit to run where this thread does.
     #[serde(default)]
-    wait: bool,
-    #[schemars(range(max = 45_000))]
-    timeout_ms: Option<u64>,
+    placement: viz_protocol::Placement,
+    /// A child of this thread to give the task to instead of a new one.
+    thread: Option<ThreadId>,
+    /// Ids of this thread's attachments to hand the child.
+    #[serde(default)]
+    attachments: Vec<String>,
+    /// Idempotency key: a retry with the same id returns the same task.
+    request_id: Option<IdempotencyKey>,
+}
+
+impl From<Delegate> for DelegateInput {
+    fn from(input: Delegate) -> Self {
+        Self {
+            environment: input.environment,
+            placement: input.placement,
+            thread: input.thread,
+            text: input.text,
+            attachments: input.attachments,
+            request_id: input.request_id,
+            title: input.title,
+        }
+    }
 }

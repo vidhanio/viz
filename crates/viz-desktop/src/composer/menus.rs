@@ -515,7 +515,7 @@ fn thread_mention_row(
         } => {
             let (color, word, variant) = match status {
                 TaskStatus::Running => (t.delegated, "Running", BadgeVariant::Accent),
-                TaskStatus::Queued => (t.warning, "Queued", BadgeVariant::Subtle),
+                TaskStatus::Pending => (t.warning, "Queued", BadgeVariant::Subtle),
                 TaskStatus::Completed => (t.success, "Done", BadgeVariant::Neutral),
                 TaskStatus::Failed => (t.danger, "Failed", BadgeVariant::Subtle),
                 TaskStatus::Cancelled => (t.faint, "Stopped", BadgeVariant::Subtle),

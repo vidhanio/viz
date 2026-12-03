@@ -217,10 +217,6 @@ impl Desktop {
             self.project_push(view, String::new(), tx);
             return;
         }
-        if command == PaletteCommand::Promote {
-            self.project_promote(tx);
-            return;
-        }
         self.palette_close(Some(tx));
         let thread = self
             .model
@@ -233,8 +229,7 @@ impl Desktop {
             | PaletteCommand::Projects
             | PaletteCommand::Settings
             | PaletteCommand::Import
-            | PaletteCommand::Environments
-            | PaletteCommand::Promote => {}
+            | PaletteCommand::Environments => {}
             PaletteCommand::NewThread => self.sidebar_new_thread(tx),
             PaletteCommand::Scratch => self.sidebar_new_thread_in(None, None, tx),
             PaletteCommand::Sidebar => self.sidebar_toggle_pane(tx),

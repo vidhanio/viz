@@ -402,7 +402,6 @@ fn sample_task(id: u128, parent: u64, thread: u64, status: TaskStatus, title: &s
         parent: ThreadId::from_u128(u128::from(parent)),
         environment: "local".into(),
         thread: Some(ThreadId::from_u128(u128::from(thread))),
-        run: None,
         status,
         reachable: true,
         title: title.into(),

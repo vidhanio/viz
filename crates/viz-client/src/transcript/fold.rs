@@ -665,9 +665,16 @@ impl Transcript {
                 user.full = None;
                 true
             }
-            (TimelineItem::TaskResult(existing), EntryData::TaskResult { task, text }) => {
+            (
+                TimelineItem::TaskResult(existing),
+                EntryData::TaskResult {
+                    task,
+                    text,
+                    outcome,
+                },
+            ) => {
                 let key = existing.key.clone();
-                *existing = TaskResultRow::parse(key, Some(id), None, task, &text);
+                *existing = TaskResultRow::new(key, Some(id), None, task, &text, outcome);
                 true
             }
             _ => false,
@@ -723,14 +730,19 @@ impl Transcript {
                 self.start(*id, false);
                 false
             }
-            EntryData::TaskResult { task, text } => {
+            EntryData::TaskResult {
+                task,
+                text,
+                outcome,
+            } => {
                 self.message_rows.insert(*id, format!("e{id}"));
-                let index = self.push_item(TimelineItem::TaskResult(TaskResultRow::parse(
+                let index = self.push_item(TimelineItem::TaskResult(TaskResultRow::new(
                     format!("e{id}"),
                     Some(*id),
                     *full,
                     *task,
                     text,
+                    outcome.clone(),
                 )));
                 self.entry_indices.insert(*id, index);
                 self.start(*id, false);

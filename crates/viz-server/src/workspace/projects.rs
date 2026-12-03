@@ -2,12 +2,11 @@
 
 use std::{path::Path, sync::Arc};
 
-use toasty::Json;
-use viz_protocol::{Patch, ProjectId, ProjectSettingsPatch, ThreadId};
+use viz_protocol::{Patch, ProjectSettingsPatch, ThreadId};
 
 use super::{
     Workspace,
-    store::{self, StoredProject, StoredThread},
+    store::{self, StoredProject},
 };
 use crate::{error::Error, wire::Project, workspace::decisions::projects};
 
@@ -29,40 +28,26 @@ impl Workspace {
                 .unwrap_or(&path)
                 .to_owned()
         });
-        let path_for_tx = path.clone();
+        let ws = Arc::clone(self);
         let project = self
-            .write_and_publish(
-                move |tx| {
-                    Box::pin(async move {
-                        let current = StoredProject::filter_by_path(&path_for_tx)
-                            .first()
-                            .exec(tx)
-                            .await?;
-                        let project = if let Some(mut project) = current {
-                            let settings = projects::edit(
-                                project.settings.0.clone(),
-                                ProjectSettingsPatch {
-                                    archived: Some(false),
-                                    ..ProjectSettingsPatch::default()
-                                },
-                            )?;
-                            project.update().settings(Json(settings)).exec(tx).await?;
-                            project
-                        } else {
-                            StoredProject::create()
-                                .id(ProjectId::new().as_uuid().as_bytes().to_vec())
-                                .path(path_for_tx)
-                                .name(name)
-                                .created_at(store::now())
-                                .settings(Json(viz_protocol::ProjectSettings::default()))
-                                .exec(tx)
-                                .await?
-                        };
-                        project.into_project_row()
-                    })
-                },
-                move |ws, _| ws.project_changed(path),
-            )
+            .db
+            .write(move |tx| {
+                let project = if let Some(mut project) = StoredProject::find(tx, &path)? {
+                    project.settings = projects::edit(
+                        project.settings,
+                        ProjectSettingsPatch {
+                            archived: Some(false),
+                            ..ProjectSettingsPatch::default()
+                        },
+                    )?;
+                    project.save(tx)?;
+                    project
+                } else {
+                    StoredProject::insert(tx, &path, &name)?
+                };
+                tx.after(move || ws.project_changed(path));
+                Ok(project.into_project_row())
+            })
             .await?;
         Ok(store::project_at(project).await)
     }
@@ -92,58 +77,41 @@ impl Workspace {
             dirs.sort_unstable();
             dirs.dedup();
         }
-        let path_owned = path.to_owned();
-        let path_for_tx = path_owned.clone();
-        self.write_and_publish(
-            move |tx| {
-                Box::pin(async move {
-                    let mut project = StoredProject::require(tx, &path_for_tx).await?;
-                    let settings = projects::edit(project.settings.0.clone(), changes)?;
-                    let name = name.unwrap_or_else(|| project.name.clone());
-                    project
-                        .update()
-                        .name(name)
-                        .settings(Json(settings))
-                        .exec(tx)
-                        .await?;
-                    Ok(())
-                })
-            },
-            move |ws, ()| ws.project_changed(path_owned),
-        )
-        .await
+        let path = path.to_owned();
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                let mut project = StoredProject::require(tx, &path)?;
+                project.settings = projects::edit(project.settings, changes)?;
+                if let Some(name) = name {
+                    project.name = name;
+                }
+                project.save(tx)?;
+                tx.after(move || ws.project_changed(path));
+                Ok(())
+            })
+            .await
     }
 
     pub(super) async fn remove_project(self: &Arc<Self>, project: &str) -> Result<(), Error> {
-        let project_owned = project.to_owned();
-        let project_for_tx = project_owned.clone();
-        self.write_and_publish(
-            move |tx| {
-                Box::pin(async move {
-                    let project = StoredProject::require(tx, &project_for_tx).await?;
-                    let fields = StoredThread::fields();
-                    let ids = StoredThread::filter(fields.project().eq(Some(project_for_tx)))
-                        .select(fields.id())
-                        .exec(tx)
-                        .await?;
-                    project.delete().exec(tx).await?;
-                    ids.into_iter()
-                        .map(|id| {
-                            Ok(ThreadId::from_uuid(
-                                uuid::Uuid::from_slice(&id).map_err(Error::corrupt)?,
-                            ))
-                        })
-                        .collect()
-                })
-            },
-            move |ws, threads: &Vec<ThreadId>| {
-                ws.project_removed(project_owned);
-                for &thread in threads {
-                    ws.relist(thread);
-                }
-            },
-        )
-        .await?;
-        Ok(())
+        let project = project.to_owned();
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                StoredProject::require(tx, &project)?;
+                let threads = tx
+                    .prepare("SELECT id FROM threads WHERE project = ?1")?
+                    .query_map([&project], |row| row.get::<_, ThreadId>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                tx.execute("DELETE FROM projects WHERE path = ?1", [&project])?;
+                tx.after(move || {
+                    ws.project_removed(project);
+                    for thread in threads {
+                        ws.relist(thread);
+                    }
+                });
+                Ok(())
+            })
+            .await
     }
 }

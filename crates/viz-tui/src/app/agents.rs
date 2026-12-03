@@ -341,7 +341,7 @@ fn task_standing(task: &Task, thread: Option<&ThreadSummary>) -> Standing {
         return Standing::Unreachable;
     }
     match task.status {
-        TaskStatus::Queued => Standing::Queued,
+        TaskStatus::Pending => Standing::Queued,
         TaskStatus::Running => thread.and_then(waiting).unwrap_or(Standing::Working),
         TaskStatus::Completed => Standing::Done,
         TaskStatus::Failed => Standing::Failed,
@@ -403,7 +403,6 @@ mod tests {
             parent,
             environment: "local".into(),
             thread: None,
-            run: None,
             status,
             reachable: true,
             title: title.into(),

@@ -253,7 +253,6 @@ pub(super) fn entities(s: &mut Desktop) {
         parent: THREAD,
         environment: "local".into(),
         thread: Some(other_thread),
-        run: None,
         title: "Audit markdown CRLF line endings".into(),
         status: TaskStatus::Completed,
         reachable: true,

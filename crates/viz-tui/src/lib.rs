@@ -41,7 +41,7 @@ use viz_client::{
         ClientInfo, ClientKind, CreateProject, EntryAnchor, EntryData, EntryId, GitFailure,
         HarnessOptions, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
         ListHarnesses, ListWorktrees, Method, Prompt, PromptRef, ReadGitDiff, RemoveQueuedInput,
-        ResumeThread, SearchFiles, SearchThreads, StopThread, ThreadId, limits,
+        SearchFiles, SearchThreads, StopThread, ThreadId, limits,
     },
 };
 
@@ -665,7 +665,7 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
             entry,
             data: hydrate(content, thread, entry).await,
         }),
-        Job::Resume(thread) => done(&client, &ResumeThread { thread }).await,
+        Job::Resume(resume) => done(&client, &resume).await,
         Job::Triage(triage) => done(&client, &triage).await,
         Job::Delete(delete) => done(&client, &delete).await,
         Job::Move(move_thread) => client.request(&move_thread).await.map(Outcome::Moved),
@@ -807,7 +807,7 @@ async fn send_job(
     stage_attachments(content, attachments, Some(&mut prompt)).await?;
     let send = viz_client::protocol::SendInput {
         thread,
-        prompt,
+        prompt: Some(prompt),
         request_id: None,
     };
     done(client, &send).await

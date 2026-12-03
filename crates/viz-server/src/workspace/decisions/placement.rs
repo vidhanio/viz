@@ -25,10 +25,6 @@ pub(crate) struct Checkout {
 pub(crate) enum Rejection {
     #[error("a worktree requires a project")]
     NoProject,
-    #[error("the thread does not have a projectless scratch directory")]
-    NotScratch,
-    #[error("project name must not be empty")]
-    EmptyProjectName,
     #[error("{0} is not a worktree viz created")]
     Unmanaged(String),
     #[error("thread {user} still runs in {path}")]
@@ -226,47 +222,4 @@ fn slug(text: &str, fallback: &str) -> String {
 #[must_use]
 pub(crate) fn scratch_name(date: &str, title: &str, suffix: &str) -> String {
     format!("{date}-{}-{suffix}", slug(title, "thread"))
-}
-
-/// Decide whether a checkout may be registered in place as a project.
-#[derive(Debug)]
-pub(crate) struct ScratchPromotion;
-
-impl ScratchPromotion {
-    /// Return the destination already used by the thread.
-    ///
-    /// # Errors
-    /// Refuses threads that already have a project or do not own a scratch
-    /// directory.
-    pub(crate) fn decide(
-        root: &std::path::Path,
-        checkout: &Checkout,
-        project: Option<&str>,
-    ) -> Result<String, Rejection> {
-        if project.is_some()
-            || checkout.worktree.is_some()
-            || std::path::Path::new(&checkout.cwd).parent() != Some(root)
-        {
-            return Err(Rejection::NotScratch);
-        }
-        Ok(checkout.cwd.clone())
-    }
-
-    /// Choose the explicit name, or use the thread title when available.
-    ///
-    /// # Errors
-    /// Rejects an explicitly blank display name.
-    pub(crate) fn name(requested: Option<String>, title: String) -> Result<String, Rejection> {
-        if let Some(name) = requested {
-            if name.trim().is_empty() {
-                return Err(Rejection::EmptyProjectName);
-            }
-            return Ok(name);
-        }
-        if title.trim().is_empty() {
-            Ok("Scratch project".to_owned())
-        } else {
-            Ok(title)
-        }
-    }
 }

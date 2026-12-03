@@ -13,10 +13,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use toasty::{Executor, Json, Model};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use viz_protocol::{HarnessIcon, HarnessStatus, ThreadId};
 
-use super::{Workspace, sessions::StoredCatalog, store};
+use super::{
+    Workspace,
+    sessions::{load_catalog, load_commands, save_catalog},
+    store,
+};
 use crate::{
     acp,
     error::Error,
@@ -39,34 +43,16 @@ impl Workspace {
         let names: Vec<String> = self.harnesses.keys().cloned().collect();
         let stored = self
             .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    {
-                        let mut rows = Vec::with_capacity(names.len());
-                        for name in names {
-                            let catalog = StoredCatalog::filter_by_name(&name)
-                                .first()
-                                .exec(tx)
-                                .await?;
-                            let (catalog, commands) = catalog.map_or_else(
-                                || (None, Vec::new()),
-                                |row| {
-                                    (
-                                        Some(row.data.0),
-                                        row.commands.map_or_else(Vec::new, |commands| commands.0),
-                                    )
-                                },
-                            );
-                            let status = StoredHarnessStatus::filter_by_name(&name)
-                                .first()
-                                .exec(tx)
-                                .await?
-                                .map(|row| (row.status.0, row.checked_at));
-                            rows.push((name, catalog, status, commands));
-                        }
-                        Ok(rows)
-                    }
-                })
+            .read(move |db| {
+                names
+                    .into_iter()
+                    .map(|name| {
+                        let catalog = load_catalog(db, &name)?;
+                        let commands = load_commands(db, &name)?;
+                        let status = load_status(db, &name)?;
+                        Ok((name, catalog, status, commands))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
             })
             .await?;
         let mut harnesses = Vec::with_capacity(stored.len());
@@ -133,7 +119,7 @@ impl Workspace {
         let name_owned = name.to_owned();
         let stored = self
             .db
-            .orm_read(move |db| Box::pin(async move { StoredCatalog::load(db, &name_owned).await }))
+            .read(move |db| load_catalog(db, &name_owned))
             .await?;
         let checked = acp::refresh(
             &self.harness_processes,
@@ -144,21 +130,19 @@ impl Workspace {
         .await;
         let name_owned = name.to_owned();
         self.db
-            .orm_write_tx(move |tx| {
-                Box::pin(async move {
-                    let status = match checked {
-                        Ok(catalog) => {
-                            StoredCatalog::save(tx, &name_owned, catalog).await?;
-                            HarnessStatus::Ready
-                        }
-                        Err(error) => {
-                            acp::availability(&error).unwrap_or_else(|| HarnessStatus::Failed {
-                                message: error.to_string(),
-                            })
-                        }
-                    };
-                    save_status(tx, &name_owned, status).await
-                })
+            .write(move |tx| {
+                let status = match checked {
+                    Ok(catalog) => {
+                        save_catalog(tx, &name_owned, &catalog)?;
+                        HarnessStatus::Ready
+                    }
+                    Err(error) => {
+                        acp::availability(&error).unwrap_or_else(|| HarnessStatus::Failed {
+                            message: error.to_string(),
+                        })
+                    }
+                };
+                save_status(tx, &name_owned, &status)
             })
             .await?;
         self.harnesses_changed();
@@ -170,19 +154,16 @@ impl Workspace {
         let Error::Harness(error) = error else {
             return;
         };
-        let name = match self
+        let Ok(name) = self
             .db
-            .orm_read(move |db| {
-                Box::pin(async move {
-                    store::StoredThread::require(db, thread)
-                        .await?
-                        .into_binding()
-                })
+            .read(move |db| {
+                Ok(store::StoredThread::require(db, thread)?
+                    .into_binding()
+                    .harness)
             })
             .await
-        {
-            Ok(binding) => binding.harness,
-            Err(_) => return,
+        else {
+            return;
         };
         let Some(
             status @ (HarnessStatus::NotInstalled { .. }
@@ -195,7 +176,7 @@ impl Workspace {
         let name_for_write = name.clone();
         if let Err(error) = self
             .db
-            .orm_write(async move |mut db| save_status(&mut db, &name_for_write, status).await)
+            .write(move |tx| save_status(tx, &name_for_write, &status))
             .await
         {
             tracing::warn!(harness = %name, %error, "recording an ACP harness status");
@@ -214,7 +195,7 @@ impl Workspace {
         let name_owned = name.to_owned();
         let stored = self
             .db
-            .orm_read(move |db| Box::pin(async move { StoredCatalog::load(db, &name_owned).await }))
+            .read(move |db| load_catalog(db, &name_owned))
             .await?;
         let (options, updated) = acp::catalog(
             &self.harness_processes,
@@ -227,9 +208,7 @@ impl Workspace {
         if let Some(updated) = updated {
             let name_owned = name.to_owned();
             self.db
-                .orm_write_tx(move |tx| {
-                    Box::pin(async move { StoredCatalog::save(tx, &name_owned, updated).await })
-                })
+                .write(move |tx| save_catalog(tx, &name_owned, &updated))
                 .await?;
         }
         Ok(options)
@@ -252,25 +231,24 @@ fn icon(command: &str) -> HarnessIcon {
     }
 }
 
-#[derive(Debug, Model)]
-#[table = "harness_status"]
-pub(super) struct StoredHarnessStatus {
-    #[key]
-    name: String,
-    #[column(type = text)]
-    status: Json<HarnessStatus>,
-    checked_at: i64,
+/// The last check of a harness. A status this version cannot read counts as
+/// unchecked, so the harness is checked again.
+fn load_status(db: &Connection, name: &str) -> Result<Option<(HarnessStatus, i64)>, Error> {
+    Ok(db
+        .prepare_cached("SELECT status, checked_at FROM harness_status WHERE name = ?1")?
+        .query_row([name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .optional()?
+        .and_then(|(status, at)| Some((serde_json::from_str(&status).ok()?, at))))
 }
 
-async fn save_status(
-    db: &mut dyn Executor,
-    name: &str,
-    status: HarnessStatus,
-) -> Result<(), Error> {
-    StoredHarnessStatus::upsert_by_name(name)
-        .status(Json(status))
-        .checked_at(store::now())
-        .exec(db)
-        .await?;
+fn save_status(db: &Connection, name: &str, status: &HarnessStatus) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO harness_status (name, status, checked_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (name) DO UPDATE SET status = excluded.status,
+            checked_at = excluded.checked_at",
+        params![name, store::json(status)?, store::now()],
+    )?;
     Ok(())
 }

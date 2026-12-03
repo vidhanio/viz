@@ -10,13 +10,12 @@ const RECENT_LIMIT: usize = 12;
 const CHAT_LIMIT: usize = 24;
 
 /// All local commands in palette display order.
-pub const PALETTE_COMMANDS: [PaletteCommand; 15] = [
+pub const PALETTE_COMMANDS: [PaletteCommand; 14] = [
     PaletteCommand::NewThread,
     PaletteCommand::AddProject,
     PaletteCommand::Projects,
     PaletteCommand::Settings,
     PaletteCommand::Import,
-    PaletteCommand::Promote,
     PaletteCommand::Environments,
     PaletteCommand::Scratch,
     PaletteCommand::Sidebar,
@@ -39,7 +38,6 @@ impl PaletteCommand {
             Self::Projects => "Browse projects",
             Self::Settings => "Project settings",
             Self::Import => "Import harness session",
-            Self::Promote => "Turn scratch thread into project",
             Self::Environments => "Switch environment",
             Self::Scratch => "New thread without a project",
             Self::Sidebar => "Toggle sidebar",
@@ -95,7 +93,6 @@ impl PaletteCommand {
             Self::Settings => model.project().is_some(),
             Self::Projects => model.cache().has_projects(),
             Self::Import => !model.harnesses().is_empty(),
-            Self::Promote => thread.is_some_and(|thread| thread.project.is_none()),
             Self::Environments => model.connection.environments.len() > 1,
             Self::Settle => open.is_some_and(|thread| thread.shelf != Shelf::Working),
             Self::Read | Self::Archive | Self::Delete => open.is_some(),

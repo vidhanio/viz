@@ -30,7 +30,7 @@ pub fn has_timeline_status(m: &crate::model::Model) -> bool {
         return true;
     }
     if m.tasks().iter().any(|task| {
-        task.parent == selected && matches!(task.status, TaskStatus::Running | TaskStatus::Queued)
+        task.parent == selected && matches!(task.status, TaskStatus::Running | TaskStatus::Pending)
     }) {
         return true;
     }
@@ -127,7 +127,7 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
         .iter()
         .filter(|task| {
             task.parent == selected
-                && matches!(task.status, TaskStatus::Running | TaskStatus::Queued)
+                && matches!(task.status, TaskStatus::Running | TaskStatus::Pending)
         })
         .collect();
     let first = *active.first()?;

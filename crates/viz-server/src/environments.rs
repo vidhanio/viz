@@ -27,12 +27,9 @@ use crate::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
-/// Concurrent short control RPCs and content uploads per peer.
-const MAX_PEER_CONCURRENCY: usize = 8;
-/// Concurrent long-poll progress requests per peer. Kept separate from
-/// [`MAX_PEER_CONCURRENCY`] so `8 + 24 = 32` stays within the server's
-/// `MAX_CONTROL_REQUESTS` while long-polls never block short control calls.
-const MAX_LONG_POLL_CONCURRENCY: usize = 24;
+/// Concurrent requests to one peer, within its server's limit on a
+/// connection's outstanding requests.
+const MAX_PEER_CONCURRENCY: usize = 24;
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Backoff retries (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`, ~61s total) before
@@ -48,16 +45,8 @@ pub(crate) enum LinkState {
     Disconnected,
     Connecting,
     Connected(Client),
-    Reconnecting {
-        #[expect(dead_code, reason = "retained for structured state diagnostics")]
-        attempt: u32,
-        #[expect(dead_code, reason = "retained for structured state diagnostics")]
-        next_retry: Instant,
-    },
-    Stalled {
-        error: String,
-        since: Instant,
-    },
+    Reconnecting,
+    Stalled { error: String, since: Instant },
 }
 
 impl LinkState {
@@ -81,7 +70,6 @@ pub(crate) struct Peer {
     probe: Arc<Notify>,
     content: Arc<Mutex<Option<ContentClient>>>,
     permits: Semaphore,
-    long_poll_permits: Semaphore,
 }
 
 #[derive(Debug)]
@@ -106,7 +94,6 @@ impl Peers {
                         probe: Arc::new(Notify::new()),
                         content: Arc::new(Mutex::new(None)),
                         permits: Semaphore::new(MAX_PEER_CONCURRENCY),
-                        long_poll_permits: Semaphore::new(MAX_LONG_POLL_CONCURRENCY),
                     },
                 )
             })
@@ -151,25 +138,11 @@ impl Peers {
                 .is_some_and(|peer| peer.state.borrow().is_connected())
     }
 
-    /// Subscribes to a remote peer's [`LinkState`] watch channel.
-    pub(crate) fn subscribe(&self, id: &str) -> Option<watch::Receiver<LinkState>> {
-        self.get(id).map(|peer| peer.state.subscribe())
-    }
-
     /// Explicitly wakes a remote peer link (e.g. for a new delegation or
     /// successful proxy connect), bypassing backoff and stall cooldowns.
     pub(crate) fn wake(&self, id: &str) {
         if let Some(peer) = self.get(id) {
             peer.wake.notify_one();
-        }
-    }
-
-    /// Closes the current control link for `id` so its owning actor reconnects.
-    pub(crate) fn disconnect(&self, id: &str) {
-        if let Some(peer) = self.get(id)
-            && let Some(client) = peer.state.borrow().client()
-        {
-            client.close();
         }
     }
 
@@ -193,7 +166,7 @@ impl Peers {
                 }
                 LinkState::Connecting
                 | LinkState::Connected(_)
-                | LinkState::Reconnecting { .. }
+                | LinkState::Reconnecting
                 | LinkState::Stalled { .. } => {}
             }
             list.push(Environment {
@@ -209,8 +182,9 @@ impl Peers {
         list
     }
 
-    /// Calls a short control RPC on peer `id`, waking a disconnected or stalled
-    /// link once for direct operator/tool requests.
+    /// Calls `params` on peer `id`, connecting its link if it is down, and
+    /// allowing `extra_wait` beyond the usual timeout for a request that waits
+    /// on purpose.
     pub(crate) async fn call<M: Method>(
         &self,
         id: &str,
@@ -225,50 +199,6 @@ impl Peers {
             .map_err(|error| Self::finish_error(id, error.into()))?;
         let reply = async {
             let client = peer.control(true).await?;
-            execute_rpc(&client, params, RPC_TIMEOUT + extra_wait).await
-        }
-        .await;
-        Self::finish(id, reply)
-    }
-
-    /// Calls a peer RPC using the current link without waking a stalled peer,
-    /// used by background task supervision so stalled peers are never hammered.
-    pub(crate) async fn call_if_connected<M: Method>(
-        &self,
-        id: &str,
-        params: &M,
-        extra_wait: Duration,
-    ) -> Result<M::Response, Error> {
-        let peer = self.require(id)?;
-        let _permit = peer
-            .permits
-            .acquire()
-            .await
-            .map_err(|error| Self::finish_error(id, error.into()))?;
-        let reply = async {
-            let client = peer.control(false).await?;
-            execute_rpc(&client, params, RPC_TIMEOUT + extra_wait).await
-        }
-        .await;
-        Self::finish(id, reply)
-    }
-
-    /// Calls a long-polling progress RPC on peer `id` using a dedicated permit
-    /// pool so long-polls never starve short control RPCs.
-    pub(crate) async fn call_long_poll<M: Method>(
-        &self,
-        id: &str,
-        params: &M,
-        extra_wait: Duration,
-    ) -> Result<M::Response, Error> {
-        let peer = self.require(id)?;
-        let _permit = peer
-            .long_poll_permits
-            .acquire()
-            .await
-            .map_err(|error| Self::finish_error(id, error.into()))?;
-        let reply = async {
-            let client = peer.control(false).await?;
             execute_rpc(&client, params, RPC_TIMEOUT + extra_wait).await
         }
         .await;
@@ -435,13 +365,12 @@ impl Peer {
                 match state {
                     LinkState::Connected(client) if !client.is_closed() => return Ok(client),
                     LinkState::Stalled { error, .. } => return Err(PeerRpcError::Stalled(error)),
-                    LinkState::Reconnecting { .. } if connecting => {
+                    LinkState::Reconnecting if connecting => {
                         return Err(PeerRpcError::Unavailable);
                     }
                     LinkState::Connecting => connecting = true,
-                    LinkState::Disconnected
-                    | LinkState::Reconnecting { .. }
-                    | LinkState::Connected(_) => {}
+                    LinkState::Disconnected | LinkState::Reconnecting | LinkState::Connected(_) => {
+                    }
                 }
             }
         })
@@ -574,7 +503,7 @@ impl PeerLink {
                         }
                         LinkState::Connecting
                         | LinkState::Connected(_)
-                        | LinkState::Reconnecting { .. } => false,
+                        | LinkState::Reconnecting => false,
                     };
                     if allowed {
                         *attempts = 0;
@@ -614,10 +543,7 @@ impl PeerLink {
             %error,
             "scheduling peer reconnect"
         );
-        self.state.send_replace(LinkState::Reconnecting {
-            attempt: *attempts,
-            next_retry,
-        });
+        self.state.send_replace(LinkState::Reconnecting);
         tokio::select! {
             biased;
             () = stop.cancelled() => false,

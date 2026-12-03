@@ -11,7 +11,6 @@ use super::{
     Workspace, attachments,
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
-    sql,
     store::{Handoff, PreparedEntry, Publisher, StoredThread},
     worker::{Driver, Turn},
 };
@@ -20,7 +19,7 @@ use crate::{
         Outcome, Output, Prompt, Session, SessionSnapshot, StopReason, Transcript, stop_reason_name,
     },
     error::Error,
-    wire::{RunId, RunStatus, ToolCallStatus},
+    wire::{NewEntry, RunId, RunStatus, ToolCallStatus},
     workspace::decisions::{
         handoff::{self, Reason},
         runs::{self as decisions, Settlement, Signals, Stop, TurnEnd},
@@ -175,9 +174,7 @@ impl Workspace {
     }
 
     async fn has_queued_runs(&self, thread: ThreadId) -> Result<bool, Error> {
-        self.db
-            .orm_read(move |db| Box::pin(async move { runs::has_queue(db, thread).await }))
-            .await
+        self.db.read(move |db| runs::has_queue(db, thread)).await
     }
 
     /// Claims a run only while its checkout can be occupied.
@@ -187,24 +184,26 @@ impl Workspace {
         driver: &Arc<Driver>,
     ) -> Result<Option<(Turn, viz_protocol::EntryId, super::git::Occupancy)>, Error> {
         let root = self.turn_root(thread).await?;
-        let driver_for_write = Arc::clone(driver);
+        let writer = Arc::clone(driver);
         let reservations = Arc::clone(&self.reservations);
-        self.db
-            .orm_write(async move |mut db| {
-                if driver_for_write.lifetime.is_cancelled() {
+        let begun = self
+            .db
+            .write(move |tx| {
+                if writer.lifetime.is_cancelled() {
                     return Ok(None);
                 }
                 let Some(occupancy) = reservations.occupy(root.as_deref()) else {
                     return Ok(None);
                 };
-                let (run, entry) = sql::orm_transaction(&mut db, async |tx| {
-                    runs::begin_unprompted(tx, thread).await
-                })
-                .await?;
-                let turn = driver_for_write.begin(run);
+                let (run, entry) = runs::begin_unprompted(tx, thread)?;
+                let turn = writer.begin(run);
                 Ok(Some((turn, entry, occupancy)))
             })
-            .await
+            .await;
+        if begun.is_err() {
+            driver.end();
+        }
+        begun
     }
 
     /// Settle the turn's run unless something else already has. Either way
@@ -217,59 +216,39 @@ impl Workspace {
         end: Result<TurnEnd, Error>,
     ) -> Result<(), Error> {
         let run = turn.run;
+        let signals = Signals {
+            closing: self.closing.is_cancelled(),
+            stopped: driver.stopping(run),
+            steered: turn.steer.is_cancelled(),
+        };
+        let settlement = decisions::settle(
+            signals,
+            end.map_err(|error| format!("{:#}", anyhow::Error::new(error))),
+        );
+        let prepared =
+            PreparedEntry::stage(&self.blobs, &NewEntry::Run(settlement.end.clone())).await?;
         let driver = Arc::clone(driver);
-        let closing = self.closing.clone();
-        let steered = turn.steer.clone();
         let requests = Arc::clone(&self.requests);
         let updates = Arc::clone(&self.updates);
-        let blobs = self.blobs.clone();
-        let environment = self.environment.clone();
         let ws = Arc::clone(self);
         self.db
-            .orm_write(async move |mut db| {
-                if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
+            .write(move |tx| {
+                // Settled already, by a stop or recovery: only the turn's
+                // bookkeeping is left.
+                let current = runs::status(tx, thread, run)? == Some(RunStatus::Running);
+                if current {
+                    let watched = updates.is_watched(thread);
+                    runs::settle(tx, thread, run, settlement, &prepared, watched)?;
+                }
+                tx.after(move || {
+                    drop(prepared);
                     driver.end();
                     requests.release_run(run);
                     let _ = updates.live(thread, None);
-                    return Ok(());
-                }
-                let signals = Signals {
-                    closing: closing.is_cancelled(),
-                    stopped: driver.stopping(run),
-                    steered: steered.is_cancelled(),
-                };
-                let settlement = decisions::settle(
-                    signals,
-                    end.map_err(|error| format!("{:#}", anyhow::Error::new(error))),
-                );
-                let prepared = PreparedEntry::stage(
-                    &blobs,
-                    &crate::wire::NewEntry::Run(settlement.end.clone()),
-                )
-                .await?;
-                let result = sql::orm_transaction(&mut db, async |tx| {
-                    runs::settle(
-                        tx,
-                        &environment,
-                        thread,
-                        run,
-                        settlement,
-                        &prepared,
-                        updates.is_watched(thread),
-                    )
-                    .await
-                })
-                .await;
-                attachments::release_failed_adoption(
-                    &mut db,
-                    prepared.blob_id().as_slice(),
-                    result,
-                )
-                .await?;
-                driver.end();
-                requests.release_run(run);
-                let _ = updates.live(thread, None);
-                ws.settled(thread);
+                    if current {
+                        ws.settled(thread);
+                    }
+                });
                 Ok(())
             })
             .await
@@ -287,56 +266,34 @@ impl Workspace {
         run: RunId,
         error: &Error,
     ) {
-        let driver = Arc::clone(driver);
-        let requests = Arc::clone(&self.requests);
         let message = format!("settling the run failed: {error}");
-        let updates = Arc::clone(&self.updates);
-        let environment = self.environment.clone();
-        let ws = Arc::clone(self);
-        let failed = self
+        let watched = self.updates.is_watched(thread);
+        let settled = self
             .db
-            .orm_write(async move |mut db| {
-                let settled = async {
-                    if runs::status(&mut db, thread, run).await? != Some(RunStatus::Running) {
-                        return Ok::<_, Error>(());
-                    }
-                    let settlement = Settlement::orphaned();
-                    let prepared =
-                        PreparedEntry::inline(&crate::wire::NewEntry::Run(settlement.end.clone()))?;
-                    sql::orm_transaction(&mut db, async |tx| {
-                        runs::settle(
-                            tx,
-                            &environment,
-                            thread,
-                            run,
-                            settlement,
-                            &prepared,
-                            updates.is_watched(thread),
-                        )
-                        .await
-                    })
-                    .await
+            .write(move |tx| {
+                if runs::status(tx, thread, run)? != Some(RunStatus::Running) {
+                    return Ok(());
                 }
-                .await;
-                let outcome = match settled {
-                    Ok(()) => Ok(()),
-                    Err(settling) => {
-                        tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
-                        runs::mark_failed(&mut db, run, message).await
-                    }
-                };
-                driver.end();
-                requests.release_run(run);
-                let _ = updates.live(thread, None);
-                if outcome.is_ok() {
-                    ws.settled(thread);
-                    ws.relist(thread);
-                }
-                outcome
+                let settlement = Settlement::orphaned();
+                let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
+                runs::settle(tx, thread, run, settlement, &prepared, watched)
             })
             .await;
-        if let Err(error) = failed {
-            tracing::error!(%thread, %run, %error, "could not fail an unsettled run");
+        let outcome = match settled {
+            Ok(()) => Ok(()),
+            Err(settling) => {
+                tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
+                self.db
+                    .write(move |tx| runs::mark_failed(tx, run, &message))
+                    .await
+            }
+        };
+        driver.end();
+        self.requests.release_run(run);
+        let _ = self.updates.live(thread, None);
+        match outcome {
+            Ok(()) => self.settled(thread),
+            Err(error) => tracing::error!(%thread, %run, %error, "could not fail an unsettled run"),
         }
     }
 
@@ -354,17 +311,15 @@ impl Workspace {
         let prompt = claim.prompt;
         let (cwd, handoff, saved) = self
             .db
-            .orm_snapshot(move |tx| {
-                Box::pin(async move {
-                    let binding = StoredThread::require(tx, thread).await?.into_binding()?;
-                    let handoff = match &binding.session.handoff {
-                        None => None,
-                        Some(from) => {
-                            Some(handoff_note(tx, thread, &binding.checkout.cwd, from).await?)
-                        }
-                    };
-                    Ok((binding.checkout.cwd, handoff, binding.session))
-                })
+            .read(move |db| {
+                let binding = StoredThread::require(db, thread)?.into_binding();
+                let handoff = binding
+                    .session
+                    .handoff
+                    .as_ref()
+                    .map(|from| handoff_note(db, thread, &binding.checkout.cwd, from))
+                    .transpose()?;
+                Ok((binding.checkout.cwd, handoff, binding.session))
             })
             .await?;
         let id = session.id().to_owned();
@@ -401,6 +356,9 @@ impl Workspace {
         outcome.map_err(Error::from)
     }
 
+    /// Commits a turn's new transcript entries and session state, and shows
+    /// its live tail to watchers. Output from a run the worker has moved past
+    /// is dropped.
     async fn publish(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -410,78 +368,52 @@ impl Workspace {
         mut live: Option<viz_acp::LiveTurn>,
         snapshot: Option<SessionSnapshot>,
     ) -> Result<Vec<(String, ToolCallStatus)>, Error> {
+        let current = move |ws: &Self| {
+            ws.workers
+                .get(thread)
+                .is_some_and(|driver| driver.is_current(run))
+        };
+        if !current(self) {
+            return Ok(Vec::new());
+        }
         let extracted = attachments::extract_media_blobs(self, &mut entries, live.as_mut()).await?;
+        let mut publisher = Publisher::default();
+        let mut prepared = Vec::with_capacity(entries.len());
+        for entry in entries {
+            prepared.push(
+                publisher
+                    .prepare(self, Some(thread), session, entry)
+                    .await?,
+            );
+        }
         let session = session.to_owned();
-        let workers = Arc::clone(&self.workers);
-        let updates = Arc::clone(&self.updates);
-        let blobs = self.blobs.clone();
         let ws = Arc::clone(self);
         self.db
-            .orm_write(async move |mut db| {
-                let current = workers
-                    .get(thread)
-                    .is_some_and(|driver| driver.is_current(run));
-                let mut patches = Vec::new();
-                if !current {
-                    let staged: Vec<_> = extracted
-                        .iter()
-                        .map(attachments::ExtractedMedia::blob_id)
-                        .collect();
-                    attachments::release_unadopted(&mut db, &staged).await;
-                    return Ok(patches);
+            .write(move |tx| {
+                if !current(&ws) {
+                    return Ok(Vec::new());
                 }
-                let persisted = !entries.is_empty() || snapshot.is_some();
-                let relist = if persisted || !extracted.is_empty() {
-                    let mut publisher = Publisher::default();
-                    let mut prepared = Vec::with_capacity(entries.len());
-                    let result = async {
-                        for entry in entries {
-                            prepared.push(
-                                publisher
-                                    .prepare(&mut db, &blobs, Some(thread), &session, entry)
-                                    .await?,
-                            );
-                        }
-                        sql::orm_transaction(&mut db, async |tx| {
-                            attachments::link_media_blobs(tx, thread, &extracted).await?;
-                            let relist = if let Some(snapshot) = snapshot {
-                                persist_snapshot(tx, thread, snapshot, None).await?
-                            } else {
-                                false
-                            };
-                            for entry in &prepared {
-                                if let Some(patch) = entry.publish(tx, thread, &session).await? {
-                                    patches.push(patch);
-                                }
-                            }
-                            Ok(relist)
-                        })
-                        .await
-                    }
-                    .await;
-                    let staged: Vec<_> = extracted
-                        .iter()
-                        .map(attachments::ExtractedMedia::blob_id)
-                        .chain(
-                            prepared
-                                .iter()
-                                .flat_map(super::store::Publication::blob_ids)
-                                .flatten(),
-                        )
-                        .collect();
-                    attachments::release_failed_adoption(&mut db, &staged, result).await?
-                } else {
-                    false
+                let persisted = !prepared.is_empty() || snapshot.is_some();
+                attachments::link_media_blobs(tx, thread, &extracted)?;
+                let relist = match snapshot {
+                    Some(snapshot) => persist_snapshot(tx, thread, snapshot, None)?,
+                    None => false,
                 };
-                drop(extracted);
-                let delta = updates.live(thread, live);
-                if relist {
-                    ws.relist(thread);
-                } else if persisted {
-                    ws.changed(Some(thread));
-                } else if let Some(delta) = delta {
-                    ws.live_delta(thread, delta);
+                let mut patches = Vec::new();
+                for entry in &prepared {
+                    patches.extend(entry.publish(tx, thread, &session)?);
                 }
+                tx.after(move || {
+                    drop((prepared, extracted));
+                    let delta = ws.updates.live(thread, live);
+                    if relist {
+                        ws.relist(thread);
+                    } else if persisted {
+                        ws.changed(Some(thread));
+                    } else if let Some(delta) = delta {
+                        ws.live_delta(thread, delta);
+                    }
+                });
                 Ok(patches)
             })
             .await
@@ -508,13 +440,13 @@ pub(super) fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, Error
 }
 
 /// Load the durable turns for the first prompt after a move.
-async fn handoff_note(
-    db: &mut dyn toasty::Executor,
+fn handoff_note(
+    db: &rusqlite::Connection,
     thread: ThreadId,
     cwd: &str,
     handoff: &Handoff,
 ) -> Result<String, Error> {
-    let turns = runs::replay_prompts(db, thread, true).await?;
+    let turns = runs::replay_prompts(db, thread, true)?;
     let reason = match handoff {
         Handoff::Moved { from } => Reason::Moved { from, to: cwd },
         Handoff::Reopened => Reason::Reopened,

@@ -42,7 +42,14 @@ impl App {
             Builtin::Cancel => self.open_cancel(),
             Builtin::Continue => match self.thread {
                 Some(_) if self.working() => self.flash("A turn is already running"),
-                Some(thread) => self.effects.push(Effect::Job(Job::Resume(thread))),
+                Some(thread) => {
+                    self.effects
+                        .push(Effect::Job(Job::Resume(viz_client::protocol::SendInput {
+                            thread,
+                            prompt: None,
+                            request_id: None,
+                        })));
+                }
                 None => self.flash("Nothing to continue yet"),
             },
             Builtin::Copy => match self.last_answer.clone() {
@@ -202,7 +209,7 @@ impl App {
         match self.thread {
             Some(thread) => self.effects.push(Effect::Job(Job::Retitle(UpdateThread {
                 thread,
-                title: Some(title.to_owned()),
+                title: Patch::Set(title.to_owned()),
                 project: Patch::Keep,
             }))),
             None => self.settings.title = Some(title.to_owned()),

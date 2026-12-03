@@ -95,12 +95,16 @@ fn body(
             vec![Line::styled(label, theme::dim())]
         }
         TimelineItem::TaskResult(result) => {
+            let heading = result.outcome.as_ref().map_or_else(
+                || format!("Result of {}", result.task.short()),
+                |outcome| format!("{} {}", outcome.title, present::task_status(outcome.status)),
+            );
             let mut lines = vec![Line::from(vec![
                 Span::styled("◆ ", theme::accent()),
-                Span::styled(format!("Result of {}", result.task.short()), theme::bold()),
+                Span::styled(heading, theme::bold()),
             ])];
             lines.extend(indent(markdown::render(
-                &result.raw,
+                &result.detail,
                 Style::new(),
                 width.saturating_sub(2).max(1),
             )));

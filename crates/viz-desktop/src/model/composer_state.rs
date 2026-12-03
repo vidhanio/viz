@@ -271,7 +271,6 @@ pub enum PaletteCommand {
     Projects,
     Settings,
     Import,
-    Promote,
     Environments,
     Scratch,
     /// Show or hide the sidebar.

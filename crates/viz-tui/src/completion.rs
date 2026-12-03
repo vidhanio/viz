@@ -601,7 +601,6 @@ mod tests {
                     title: "Audit auth".into(),
                     environment: "local".into(),
                     thread: Some(t2),
-                    run: None,
                     status: TaskStatus::Running,
                     reachable: true,
                     result: None,
