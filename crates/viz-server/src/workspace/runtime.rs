@@ -1,10 +1,10 @@
-//! ACP effect interpreter for claimed prompts and autonomous continuations.
+//! ACP effect interpreter for claimed prompts and the harness's autonomous
+//! turns, which share one turn loop in `viz-acp`.
 //! The worker supplies the active turn and session; the interpreter commits
 //! outputs and settlement before publishing any workspace change.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use tokio::time::{Instant, sleep_until};
 use viz_protocol::ThreadId;
 
 use super::{
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     acp::{
-        Outcome, Output, Prompt, Session, SessionSnapshot, StopReason, Transcript, stop_reason_name,
+        Follow, Outcome, Output, Prompt, Session, SessionSnapshot, StopReason, stop_reason_name,
     },
     error::Error,
     wire::{NewEntry, RunId, RunStatus, ToolCallStatus},
@@ -27,53 +27,14 @@ use crate::{
     },
 };
 
-/// ACP sends no stop signal for idle output. Allow four seconds between
-/// updates once the continuation has no live tools.
-const CONTINUATION_QUIET: Duration = Duration::from_secs(4);
-
-/// A busy continuation must return control even if its tools never finish.
-const CONTINUATION_TOOLS: Duration = Duration::from_secs(120);
-
-enum ContinuationEnd {
-    Quiet,
-    Cancelled,
-    ToolDeadline,
-    TransportLost,
-}
-
-impl ContinuationEnd {
-    fn stop(self) -> Result<Stop, Error> {
-        match self {
-            Self::Quiet => Ok(Stop::Finished),
-            Self::Cancelled => Ok(Stop::Cancelled),
-            Self::ToolDeadline => {
-                Err(viz_acp::Error::Timeout("autonomous continuation tools".to_owned()).into())
-            }
-            Self::TransportLost => Err(viz_acp::Error::Closed(
-                "transport lost during autonomous continuation".to_owned(),
-            )
-            .into()),
-        }
-    }
-}
-
-fn update_open_patches(open: &mut HashSet<String>, patches: Vec<(String, ToolCallStatus)>) {
-    for (id, status) in patches {
-        if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) {
-            open.insert(id);
-        } else {
-            open.remove(&id);
-        }
-    }
-}
-
 impl Workspace {
-    /// Persist buffered autonomous output before claiming queued input. While
-    /// a continuation is running, queued input takes priority once open tools
-    /// finish. Content racing the next prompt is folded into that prompt's
+    /// Saves output the harness sent on its own as a turn of its own, before
+    /// queued input is claimed. It runs through the same loop as a prompt
+    /// ([`Session::follow`]); queued input steers it, ending it once no tools
+    /// are open. Content racing the next prompt is folded into that prompt's
     /// transcript, with patches still applied to the original tool entries.
-    /// The harness acts on its own, so the continuation occupies its checkout
-    /// only when the worktree is not being removed.
+    /// The harness acts on its own, so the turn occupies its checkout only
+    /// when the worktree is not being removed.
     pub(super) async fn continue_idle(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -87,86 +48,35 @@ impl Workspace {
             return Ok(());
         };
         let run = turn.run;
-        let cancel = &turn.cancel;
-        let mut transcript = Transcript::new(entry.to_string()).with_usage(session.latest_usage());
-        let result = driver
-            .interpret(&turn, async {
-                let mut pending = session.idle_updates();
-                let mut open_patches = HashSet::new();
-                let mut tool_deadline = None;
-                let end = 'continuation: loop {
-                    let entries = transcript.apply(std::mem::take(&mut pending));
-                    let patches = self
-                        .publish(
-                            thread,
-                            run,
-                            session.id(),
-                            entries,
-                            Some(transcript.live()),
-                            session.take_snapshot(),
-                        )
-                        .await?;
-                    update_open_patches(&mut open_patches, patches);
-                    let idle = !transcript.has_open_tools() && open_patches.is_empty();
-                    let deadline = if idle {
-                        tool_deadline = None;
-                        Instant::now() + CONTINUATION_QUIET
-                    } else {
-                        *tool_deadline.get_or_insert_with(|| Instant::now() + CONTINUATION_TOOLS)
-                    };
-                    loop {
-                        if cancel.is_cancelled() {
-                            break 'continuation ContinuationEnd::Cancelled;
-                        }
-                        if !session.is_alive() {
-                            pending = session.idle_updates();
-                            if pending.is_empty() {
-                                break 'continuation ContinuationEnd::TransportLost;
-                            }
-                            break;
-                        }
-                        if idle && self.has_queued_runs(thread).await? {
-                            break 'continuation ContinuationEnd::Quiet;
-                        }
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => break 'continuation ContinuationEnd::Cancelled,
-                            () = sleep_until(deadline) => {
-                                break 'continuation if idle {
-                                    ContinuationEnd::Quiet
-                                } else {
-                                    ContinuationEnd::ToolDeadline
-                                };
-                            }
-                            update = session.next_idle_update() => {
-                                pending = update.into_iter().collect();
-                                pending.extend(session.idle_updates());
-                                if pending.is_empty() {
-                                    break 'continuation ContinuationEnd::TransportLost;
-                                }
-                                break;
-                            }
-                            () = driver.queued.notified() => {},
-                        }
-                    }
-                };
-                if !matches!(end, ContinuationEnd::Quiet) {
-                    session.disconnect().await;
-                }
-                self.publish(thread, run, session.id(), transcript.finish(), None, None)
-                    .await?;
-                Ok::<_, Error>(end.stop().map(|stop| TurnEnd {
-                    answer: transcript.answer().to_owned(),
-                    stop,
-                    reason: None,
-                    usage: None,
-                }))
-            })
+        // Input queued before the run began never steered it.
+        if self.has_queued_runs(thread).await? {
+            turn.steer.cancel();
+        }
+        let id = session.id();
+        let outcome = driver
+            .interpret(
+                &turn,
+                // The turn loop is large; keep it off the worker's stack.
+                Box::pin(session.follow(
+                    Follow {
+                        turn: entry.to_string(),
+                        cancel: turn.cancel.clone(),
+                        steer: turn.steer.clone(),
+                    },
+                    |entries, live, snapshot| {
+                        self.publish(thread, run, id, entries, live, snapshot)
+                    },
+                )),
+            )
             .await;
-        let result = match result {
-            Ok(end) => self.finish(thread, driver, &turn, end).await,
-            Err(error) => Err(error),
-        };
+        let result = self
+            .finish(
+                thread,
+                driver,
+                &turn,
+                turn_end(outcome.map_err(Error::from)),
+            )
+            .await;
         if let Err(error) = &result {
             self.abandon(thread, driver, run, error).await;
         }
@@ -356,10 +266,8 @@ impl Workspace {
                     cancel: turn.cancel.clone(),
                     steer: turn.steer.clone(),
                 },
-                |entries, live, snapshot| async move {
+                |entries, live, snapshot| {
                     self.publish(thread, claim.id, id, entries, live, snapshot)
-                        .await
-                        .map(drop)
                 },
             )
             .await;

@@ -64,7 +64,7 @@ pub use options::{Catalog, Desired, Selection};
 pub use probe::{catalog, refresh};
 pub use process::Harnesses;
 pub use prompt::{StoredAttachment, build_prompt};
-pub use session::{Outcome, Prompt, Session, SessionSnapshot, stop_reason_name};
+pub use session::{Follow, Outcome, Patched, Prompt, Session, SessionSnapshot, stop_reason_name};
 pub use settings::{Command, Skill};
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};

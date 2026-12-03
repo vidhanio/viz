@@ -17,7 +17,7 @@ use viz_client::{
     core::Change,
     driver::Driver,
     protocol::{
-        ContentVariant, DeleteThread, EntryAnchor, EntryData, IdempotencyKey, LaunchThread,
+        Body, ContentVariant, DeleteThread, EntryAnchor, EntryData, IdempotencyKey, LaunchThread,
         ListEntries, ListThreads, Prompt, PromptRef, ReadThreadState, RemoveQueuedInput,
         RunErrorKind, RunState, SendInput, StopScope, StopThread, ThreadId, WaitThread,
     },
@@ -460,6 +460,55 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("queue test timed out")?
+}
+
+/// Output the harness sends after its turn ended is saved as a turn of its
+/// own, through the same loop as a prompt: a tool call it reports there gets
+/// its terminal's output, which an autonomous turn used to drop.
+#[tokio::test]
+async fn autonomous_output_fills_terminal_output() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let answer = complete(&client, thread, "background").await?;
+        ensure!(
+            answer == "echo: background",
+            "the prompt answered {answer:?}"
+        );
+        loop {
+            let page = client
+                .request(&ListEntries {
+                    thread,
+                    anchor: EntryAnchor::Latest,
+                    limit: Some(50),
+                })
+                .await?;
+            let output = page.entries.iter().find_map(|entry| match &entry.data {
+                EntryData::Transcript(entry) => match &entry.body {
+                    Body::Tool(call) if call.id == "fixture-background" => call
+                        .terminals
+                        .first()
+                        .map(|terminal| terminal.output.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if output
+                .as_deref()
+                .is_some_and(|output| output.contains("from-terminal"))
+            {
+                return Ok(());
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("the autonomous tool call never showed its terminal output")?
 }
 
 /// Interrupting a turn holds the queue; the next input runs merged with it.

@@ -16,6 +16,8 @@ class AuthRequired(Exception):
 
 
 system_prompt = ""
+# Run after the current response is sent, as output with no prompt running.
+after_response = []
 
 
 def dispatch(method, params):
@@ -64,6 +66,8 @@ def dispatch(method, params):
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
             run_tools(params["sessionId"])
+        if prompt == "background":
+            background(params["sessionId"])
         if prompt.startswith("hold "):
             hold(prompt.removeprefix("hold "))
         send(
@@ -132,6 +136,44 @@ def run_tools(session_id):
         )
 
 
+def call(method, params, request_id):
+    """Sends a request to viz and returns its result. The fixture reads
+    stdin in order, so nothing else may be in flight."""
+    send({"id": request_id, "method": method, "params": params})
+    reply = json.loads(next(sys.stdin))
+    if reply.get("id") != request_id:
+        raise ValueError(f"expected the response to {method}")
+    return reply["result"]
+
+
+def background(session_id):
+    """Runs a command in a viz terminal during the turn, then reports it as a
+    tool call after the turn ended, the way a background task finishes."""
+    terminal = call(
+        "terminal/create",
+        {"sessionId": session_id, "command": "echo", "args": ["from-terminal"]},
+        "fixture-terminal",
+    )["terminalId"]
+    call(
+        "terminal/wait_for_exit",
+        {"sessionId": session_id, "terminalId": terminal},
+        "fixture-terminal-exit",
+    )
+    after_response.append(
+        lambda: update(
+            session_id,
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "fixture-background",
+                "title": "echo from-terminal",
+                "kind": "execute",
+                "status": "completed",
+                "content": [{"type": "terminal", "terminalId": terminal}],
+            },
+        )
+    )
+
+
 def hold(path):
     """Blocks like a long command that ignores cancellation: writes
     `<path>.started`, then waits until the test creates `path`."""
@@ -197,3 +239,5 @@ for line in sys.stdin:
         send({"id": request["id"], "error": {"code": -32601, "message": str(error)}})
     else:
         send({"id": request["id"], "result": result})
+    while after_response:
+        after_response.pop(0)()

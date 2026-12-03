@@ -1,21 +1,28 @@
 //! Drives a prompt and publishes its batched and final transcript updates.
 
-use std::{future::Future, mem, sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    future::{Future, Ready},
+    mem,
+    pin::Pin,
+    sync::Arc,
+    time::Instant,
+};
 
 use tokio::time::sleep_until;
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{ContextUsage, TurnTokens, TurnUsage, UsageCost};
+use viz_protocol::{ContextUsage, ToolCallStatus, TurnTokens, TurnUsage, UsageCost};
 
 use super::{
     Session, SessionSnapshot,
-    state::{UPDATE_CAPACITY, UpdateSender, lock, update_channel},
+    state::{UPDATE_CAPACITY, UpdateReceiver, UpdateSender, lock, update_channel},
 };
 use crate::{
     Body, Client, Error, LiveTurn, ObservedUpdate, Output, StoredAttachment, ToolCall, Transcript,
     error::Result,
     prompt::{build_prompt, load_attachments},
     schema::{ContentBlock, PromptRequest, PromptResponse, StopReason},
-    turn::{Action, Signal, Turn},
+    turn::{Action, IdleEnd, Signal, Turn},
 };
 
 /// One prompt turn's input.
@@ -47,6 +54,41 @@ pub struct Outcome {
     pub usage: Option<TurnUsage>,
 }
 
+/// The calls a turn's tool reports patched, with their status afterwards.
+/// A turn can report on a tool an earlier turn opened, which only the store
+/// that applied the report knows is still running.
+pub type Patched = Vec<(String, ToolCallStatus)>;
+
+/// An idle turn's input: output the harness sends with no prompt running.
+#[derive(Debug)]
+pub struct Follow {
+    /// The live turn's identity; text run keys extend it.
+    pub turn: String,
+    /// Cancelling ends the turn and stops the harness, which has no prompt
+    /// to cancel.
+    pub cancel: CancellationToken,
+    /// Input is waiting: the turn ends once no tools are open.
+    pub steer: CancellationToken,
+}
+
+/// How [`Session::run_turn`] ended, and what the end of the turn published.
+struct Ran {
+    ended: Ended,
+    /// `session/cancel` was sent.
+    cancelling: bool,
+    saw_update: bool,
+    /// The final publish, which runs even after the turn failed.
+    published: Result<()>,
+}
+
+enum Ended {
+    /// The harness answered the prompt, or failed to.
+    Answer(Result<PromptResponse>),
+    Idle(IdleEnd),
+    /// A publish failed, or a cancelled prompt did not settle in time.
+    Failed(Error),
+}
+
 impl Session {
     /// Runs one prompt turn. `updates` receives the entries the turn commits,
     /// in order, with the live tail that follows them and a snapshot when
@@ -55,9 +97,6 @@ impl Session {
     /// the end of the turn even after an earlier call failed. ACP prompts have
     /// no idempotency key, so a turn is never retried.
     ///
-    /// Sends a prompt and streams its updates until the turn settles, fails, or
-    /// is cancelled/steered.
-    ///
     /// # Errors
     ///
     /// When the turn fails, the harness closes, or `updates` fails; the session
@@ -65,7 +104,7 @@ impl Session {
     pub async fn prompt<F, Fut, E>(&mut self, input: Prompt<'_>, mut updates: F) -> Result<Outcome>
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
+        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
         if !self.is_alive() {
@@ -107,7 +146,7 @@ impl Session {
         }
         self.broken = true;
         self.instructions = None;
-        let (outcome, settled) = match self.drive_turn(input, blocks, &mut updates).await {
+        let (outcome, settled) = match self.prompt_turn(input, blocks, &mut updates).await {
             Err(Error::FrameTooLarge) => {
                 self.broken = self.agent.is_closed();
                 return Err(Error::FrameTooLarge);
@@ -118,11 +157,60 @@ impl Session {
         Ok(outcome)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the turn owns its ordered update and response handling"
-    )]
-    async fn drive_turn<F, Fut, E>(
+    /// Follows output the harness sends with no prompt running, as one turn:
+    /// the same fold, batching, terminal output, and publishing as
+    /// [`Self::prompt`], ending once the harness goes quiet. Works on a
+    /// session whose transport has closed, to save what it buffered.
+    ///
+    /// # Errors
+    ///
+    /// When tools stay open too long or the harness closes (the harness is
+    /// then stopped), or when `updates` fails.
+    pub async fn follow<F, Fut, E>(&self, input: Follow, mut updates: F) -> Result<Outcome>
+    where
+        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
+        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let pending = self.idle_updates();
+        let turn = Turn::idle(Instant::now(), !pending.is_empty());
+        let mut transcript = Transcript::new(input.turn).with_usage(self.latest_usage());
+        let ran = self
+            .run_turn(
+                turn,
+                &mut transcript,
+                &self.idle,
+                pending,
+                None::<Pin<&mut Ready<Result<PromptResponse>>>>,
+                (&input.cancel, &input.steer),
+                &mut updates,
+            )
+            .await;
+        let stop_reason = match ran.ended {
+            Ended::Idle(IdleEnd::Quiet) => Ok(StopReason::EndTurn),
+            Ended::Idle(IdleEnd::Cancelled) => Ok(StopReason::Cancelled),
+            Ended::Idle(IdleEnd::ToolDeadline) => {
+                Err(Error::Timeout("autonomous turn tools".to_owned()))
+            }
+            Ended::Idle(IdleEnd::TransportLost) => Err(Error::Closed(
+                "the harness closed during an autonomous turn".to_owned(),
+            )),
+            Ended::Failed(error) => Err(error),
+            Ended::Answer(_) => unreachable!("an idle turn has no prompt to answer"),
+        };
+        if !matches!(stop_reason, Ok(StopReason::EndTurn)) {
+            self.disconnect().await;
+        }
+        let stop_reason = stop_reason?;
+        ran.published?;
+        Ok(Outcome {
+            answer: transcript.answer().to_owned(),
+            stop_reason,
+            usage: None,
+        })
+    }
+
+    async fn prompt_turn<F, Fut, E>(
         &mut self,
         input: Prompt<'_>,
         blocks: Vec<ContentBlock>,
@@ -130,12 +218,12 @@ impl Session {
     ) -> Result<(Outcome, bool)>
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
+        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
         let mut transcript = Transcript::new(input.turn).with_usage(self.latest_usage());
         let (sender, receiver) = update_channel();
-        let mut pending = self.begin_prompt(sender);
+        let pending = self.begin_prompt(sender);
         let state = Arc::clone(&self.state);
         let response = self.agent.prompt_with_boundary(
             PromptRequest::new(self.id.clone(), blocks),
@@ -144,63 +232,30 @@ impl Session {
             },
         );
         tokio::pin!(response);
-
         let mut guard = ActivePrompt {
             agent: &self.agent,
             id: &self.id,
             settled: false,
         };
-        let mut turn = Turn::new(Instant::now(), !pending.is_empty());
-        let mut saw_update = false;
-        let result = loop {
-            let signal = tokio::select! {
-                biased;
-                result = &mut response => {
-                    guard.settled = true;
-                    break result;
-                }
-                () = input.cancel.cancelled(), if !turn.cancelling() => Signal::Cancel,
-                () = wait_until(turn.cancel_deadline()) => Signal::CancelExpired,
-                () = input.steer.cancelled(), if turn.accepts_steer() => Signal::Steer,
-                () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
-                Some(update) = receiver.recv() => {
-                    saw_update = true;
-                    pending.push(update);
-                    if pending.len() >= UPDATE_CAPACITY {
-                        Signal::BatchReady
-                    } else {
-                        Signal::Update
-                    }
-                }
-            };
-            match turn.advance(signal, Instant::now()) {
-                Action::Wait => {}
-                Action::Cancel => {
-                    let _ = self.agent.cancel(&self.id).await;
-                }
-                Action::Timeout => break Err(Error::CancelTimeout),
-                Action::Publish => {
-                    let before_drain = pending.len();
-                    receiver.drain(&mut pending);
-                    saw_update |= pending.len() > before_drain;
-                    if !pending.is_empty() {
-                        let entries = transcript.apply(mem::take(&mut pending));
-                        let publishing = self.publish_batch(entries, transcript.live(), updates);
-                        if let Err(error) = self
-                            .publish_during_turn(publishing, &input.cancel, &mut turn)
-                            .await
-                        {
-                            break Err(error);
-                        }
-                    }
-                    if matches!(
-                        turn.after_publish(transcript.has_open_tools(), Instant::now()),
-                        Action::Cancel
-                    ) {
-                        let _ = self.agent.cancel(&self.id).await;
-                    }
-                }
+        let turn = Turn::prompt(Instant::now(), !pending.is_empty());
+        let ran = self
+            .run_turn(
+                turn,
+                &mut transcript,
+                &receiver,
+                pending,
+                Some(response.as_mut()),
+                (&input.cancel, &input.steer),
+                updates,
+            )
+            .await;
+        let result = match ran.ended {
+            Ended::Answer(result) => {
+                guard.settled = true;
+                result
             }
+            Ended::Failed(error) => Err(error),
+            Ended::Idle(_) => unreachable!("a prompt turn ends with its answer"),
         };
         let settled = guard.settled;
         drop(guard);
@@ -209,23 +264,15 @@ impl Session {
             state.turn = None;
             state.turn_usage.take()
         };
-        let before_drain = pending.len();
-        receiver.drain(&mut pending);
-        self.prompted |= saw_update || pending.len() > before_drain || result.is_ok();
-        let mut entries = transcript.apply(pending);
-        entries.extend(transcript.finish());
-        self.fill_terminals(&mut entries);
-        let published = updates(entries, None, self.take_snapshot())
-            .await
-            .map_err(|error| Error::Publish(Box::new(error)));
+        self.prompted |= ran.saw_update || result.is_ok();
         let response = match result {
             Ok(response) => response,
-            Err(Error::CancelTimeout | Error::Closed(_)) if turn.cancelling() => {
+            Err(Error::CancelTimeout | Error::Closed(_)) if ran.cancelling => {
                 PromptResponse::new(StopReason::Cancelled)
             }
             Err(error) => return Err(crate::failure::classify(error, transcript.last_prose())),
         };
-        published?;
+        ran.published?;
         Ok((
             Outcome {
                 answer: transcript.answer().to_owned(),
@@ -236,6 +283,100 @@ impl Session {
         ))
     }
 
+    /// The one turn loop. Folds `source`'s updates into `transcript` and
+    /// publishes them in batches, with terminal output filled in, until the
+    /// prompt's `response` arrives or, for an idle turn (no `response`), the
+    /// [`Turn`] decides it is over. Then it publishes what is left.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the loop's inputs differ only in where prompt and idle turns get them"
+    )]
+    async fn run_turn<F, Fut, E, R>(
+        &self,
+        mut turn: Turn,
+        transcript: &mut Transcript,
+        source: &UpdateReceiver,
+        mut pending: Vec<ObservedUpdate>,
+        mut response: Option<Pin<&mut R>>,
+        (cancel, steer): (&CancellationToken, &CancellationToken),
+        updates: &mut F,
+    ) -> Ran
+    where
+        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
+        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
+        E: std::error::Error + Send + Sync + 'static,
+        R: Future<Output = Result<PromptResponse>>,
+    {
+        let idle = response.is_none();
+        let mut open = OpenTools::default();
+        let mut saw_update = false;
+        let ended = loop {
+            let signal = tokio::select! {
+                biased;
+                result = answer(&mut response) => break Ended::Answer(result),
+                () = cancel.cancelled(), if !turn.cancelling() => Signal::Cancel,
+                () = wait_until(turn.cancel_deadline()) => Signal::CancelExpired,
+                () = steer.cancelled(), if turn.accepts_steer() => Signal::Steer,
+                () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
+                () = wait_until(turn.idle_deadline()) => Signal::IdleExpired,
+                Some(update) = source.recv() => {
+                    saw_update = true;
+                    pending.push(update);
+                    if pending.len() >= UPDATE_CAPACITY {
+                        Signal::BatchReady
+                    } else {
+                        Signal::Update
+                    }
+                }
+                _ = self.agent.closed(), if idle => Signal::Closed,
+            };
+            let action = match turn.advance(signal, Instant::now()) {
+                Action::Publish => {
+                    let before = pending.len();
+                    source.drain(&mut pending);
+                    saw_update |= pending.len() > before;
+                    if !pending.is_empty() {
+                        let entries = transcript.apply(mem::take(&mut pending));
+                        let publishing = self.publish_batch(entries, transcript.live(), updates);
+                        match self
+                            .publish_during_turn(publishing, cancel, &mut turn, idle)
+                            .await
+                        {
+                            Ok(patched) => open.update(patched),
+                            Err(error) => break Ended::Failed(error),
+                        }
+                    }
+                    turn.after_publish(transcript.has_open_tools() || open.any(), Instant::now())
+                }
+                action => action,
+            };
+            match action {
+                Action::Wait | Action::Publish => {}
+                Action::Cancel => {
+                    let _ = self.agent.cancel(&self.id).await;
+                }
+                Action::Timeout => break Ended::Failed(Error::CancelTimeout),
+                Action::End(end) => break Ended::Idle(end),
+            }
+        };
+        let before = pending.len();
+        source.drain(&mut pending);
+        saw_update |= pending.len() > before;
+        let mut entries = transcript.apply(pending);
+        entries.extend(transcript.finish());
+        self.fill_terminals(&mut entries);
+        let published = updates(entries, None, self.take_snapshot())
+            .await
+            .map(drop)
+            .map_err(|error| Error::Publish(Box::new(error)));
+        Ran {
+            ended,
+            cancelling: turn.cancelling(),
+            saw_update,
+            published,
+        }
+    }
+
     fn publish_batch<Fut, E>(
         &self,
         mut entries: Vec<Output>,
@@ -243,28 +384,30 @@ impl Session {
         updates: &mut impl FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut,
     ) -> Fut
     where
-        Fut: Future<Output = std::result::Result<(), E>>,
+        Fut: Future<Output = std::result::Result<Patched, E>>,
     {
         self.fill_terminals(&mut entries);
         self.fill_live_terminals(&mut live);
         updates(entries, Some(live), self.take_snapshot())
     }
 
-    /// Keep the publication ordered while delivering cancellation to the
-    /// harness.
+    /// Keeps the publication ordered while delivering a prompt's cancellation
+    /// to the harness. An idle turn has no prompt to cancel; its loop ends
+    /// on the cancellation instead.
     async fn publish_during_turn<E>(
         &self,
-        publishing: impl Future<Output = std::result::Result<(), E>>,
+        publishing: impl Future<Output = std::result::Result<Patched, E>>,
         cancel: &CancellationToken,
         turn: &mut Turn,
-    ) -> Result<()>
+        idle: bool,
+    ) -> Result<Patched>
     where
         E: std::error::Error + Send + Sync + 'static,
     {
         tokio::pin!(publishing);
         let result = tokio::select! {
             biased;
-            () = cancel.cancelled(), if !turn.cancelling() => {
+            () = cancel.cancelled(), if !idle && !turn.cancelling() => {
                 let _ = turn.advance(Signal::Cancel, Instant::now());
                 let _ = self.agent.cancel(&self.id).await;
                 publishing.await
@@ -334,6 +477,34 @@ impl Drop for ActivePrompt<'_> {
         if !self.settled {
             self.agent.try_cancel(self.id);
         }
+    }
+}
+
+/// Tool calls from earlier turns that this turn's reports left open.
+#[derive(Debug, Default)]
+struct OpenTools(HashSet<String>);
+
+impl OpenTools {
+    fn update(&mut self, patched: Patched) {
+        for (id, status) in patched {
+            if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) {
+                self.0.insert(id);
+            } else {
+                self.0.remove(&id);
+            }
+        }
+    }
+
+    fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+/// The prompt's answer, or never for an idle turn.
+async fn answer<R: Future + Unpin>(response: &mut Option<R>) -> R::Output {
+    match response {
+        Some(response) => response.await,
+        None => std::future::pending().await,
     }
 }
 

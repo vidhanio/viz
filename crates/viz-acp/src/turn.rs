@@ -1,4 +1,9 @@
 //! Pure turn control. The async driver supplies clock readings and tool state.
+//!
+//! A prompt turn ends when the harness answers its `session/prompt`. An idle
+//! turn, which follows output the harness sends on its own, has no answer to
+//! wait for: ACP sends no stop signal for it, so it ends once the harness has
+//! been quiet for a while with no tools open, or when someone queues input.
 
 use std::time::{Duration, Instant};
 
@@ -6,12 +11,19 @@ use std::time::{Duration, Instant};
 const BATCH: Duration = Duration::from_millis(75);
 /// A cancelled prompt must settle before the session can be reused.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// An idle turn with no open tools ends after this long without updates.
+const QUIET: Duration = Duration::from_secs(4);
+/// An idle turn must return control even if its tools never finish.
+const TOOLS: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy)]
 pub enum Phase {
     Running,
+    /// Input is waiting: end the turn once no tools are open.
     Steering,
-    Cancelling { deadline: Instant },
+    Cancelling {
+        deadline: Instant,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -21,27 +33,66 @@ pub enum Signal {
     Steer,
     Cancel,
     CancelExpired,
+    /// The idle turn's deadline passed.
+    IdleExpired,
+    /// The harness's transport closed during an idle turn.
+    Closed,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Wait,
     Publish,
+    /// Send `session/cancel` to the harness.
     Cancel,
     Timeout,
+    /// End an idle turn.
+    End(IdleEnd),
+}
+
+/// How an idle turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleEnd {
+    /// The harness went quiet, or input is waiting and no tools are open.
+    Quiet,
+    Cancelled,
+    /// Tools stayed open past [`TOOLS`].
+    ToolDeadline,
+    TransportLost,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Idle {
+    tools_open: bool,
+    deadline: Instant,
 }
 
 #[derive(Debug)]
 pub struct Turn {
     phase: Phase,
     batch: Option<Instant>,
+    /// Present for an idle turn.
+    idle: Option<Idle>,
 }
 
 impl Turn {
-    pub fn new(now: Instant, has_updates: bool) -> Self {
+    /// A prompt turn, which ends when the harness answers.
+    pub fn prompt(now: Instant, has_updates: bool) -> Self {
         Self {
             phase: Phase::Running,
             batch: has_updates.then(|| now + BATCH),
+            idle: None,
+        }
+    }
+
+    /// An idle turn over output the harness sent on its own.
+    pub fn idle(now: Instant, has_updates: bool) -> Self {
+        Self {
+            idle: Some(Idle {
+                tools_open: false,
+                deadline: now + QUIET,
+            }),
+            ..Self::prompt(now, has_updates)
         }
     }
 
@@ -54,6 +105,10 @@ impl Turn {
             Phase::Cancelling { deadline } => Some(deadline),
             Phase::Running | Phase::Steering => None,
         }
+    }
+
+    pub fn idle_deadline(&self) -> Option<Instant> {
+        self.idle.map(|idle| idle.deadline)
     }
 
     pub const fn accepts_steer(&self) -> bool {
@@ -79,20 +134,44 @@ impl Turn {
                 self.batch = None;
                 Action::Publish
             }
+            // No prompt is running for the harness to cancel.
+            Signal::Cancel if self.idle.is_some() => Action::End(IdleEnd::Cancelled),
             Signal::Cancel => {
                 self.cancel(now);
                 Action::Cancel
             }
             Signal::CancelExpired => Action::Timeout,
+            Signal::IdleExpired => match self.idle {
+                Some(Idle {
+                    tools_open: true, ..
+                }) => Action::End(IdleEnd::ToolDeadline),
+                Some(_) => Action::End(IdleEnd::Quiet),
+                None => Action::Wait,
+            },
+            Signal::Closed => Action::End(IdleEnd::TransportLost),
         }
     }
 
+    /// Called after every publish with whether any tool call is still open,
+    /// including ones from earlier turns that this turn reported on.
     pub fn after_publish(&mut self, has_open_tools: bool, now: Instant) -> Action {
-        if matches!(self.phase, Phase::Steering) && !has_open_tools {
-            self.cancel(now);
-            Action::Cancel
-        } else {
-            Action::Wait
+        if let Some(idle) = &mut self.idle {
+            idle.deadline = match (has_open_tools, idle.tools_open) {
+                (true, true) => idle.deadline,
+                (true, false) => now + TOOLS,
+                (false, _) => now + QUIET,
+            };
+            idle.tools_open = has_open_tools;
+        }
+        match self.phase {
+            Phase::Steering if !has_open_tools && self.idle.is_some() => {
+                Action::End(IdleEnd::Quiet)
+            }
+            Phase::Steering if !has_open_tools => {
+                self.cancel(now);
+                Action::Cancel
+            }
+            _ => Action::Wait,
         }
     }
 
@@ -100,5 +179,57 @@ impl Turn {
         self.phase = Phase::Cancelling {
             deadline: now + CANCEL_GRACE,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An idle turn waits out its tools, longer than its quiet period, and
+    /// times out only if they stay open.
+    #[test]
+    fn an_idle_turn_waits_for_open_tools_then_gives_up() {
+        let start = Instant::now();
+        let mut turn = Turn::idle(start, true);
+        assert_eq!(turn.idle_deadline(), Some(start + QUIET));
+
+        let later = start + Duration::from_secs(1);
+        turn.after_publish(true, later);
+        assert_eq!(turn.idle_deadline(), Some(later + TOOLS));
+        // Reports from tools still open do not push the deadline back.
+        turn.after_publish(true, later + Duration::from_secs(60));
+        assert_eq!(turn.idle_deadline(), Some(later + TOOLS));
+        assert_eq!(
+            turn.advance(Signal::IdleExpired, later + TOOLS),
+            Action::End(IdleEnd::ToolDeadline)
+        );
+
+        let done = later + Duration::from_secs(90);
+        turn.after_publish(false, done);
+        assert_eq!(turn.idle_deadline(), Some(done + QUIET));
+        assert_eq!(
+            turn.advance(Signal::IdleExpired, done + QUIET),
+            Action::End(IdleEnd::Quiet)
+        );
+    }
+
+    /// Queued input ends an idle turn only once its tools close, where a
+    /// prompt turn would cancel the harness instead.
+    #[test]
+    fn queued_input_yields_after_tools_close() {
+        let now = Instant::now();
+        let mut idle = Turn::idle(now, false);
+        assert_eq!(idle.advance(Signal::Steer, now), Action::Publish);
+        assert_eq!(idle.after_publish(true, now), Action::Wait);
+        assert_eq!(idle.after_publish(false, now), Action::End(IdleEnd::Quiet));
+
+        let mut prompt = Turn::prompt(now, false);
+        assert_eq!(prompt.advance(Signal::Steer, now), Action::Publish);
+        assert_eq!(prompt.after_publish(false, now), Action::Cancel);
+        assert_eq!(
+            Turn::idle(now, false).advance(Signal::Cancel, now),
+            Action::End(IdleEnd::Cancelled)
+        );
     }
 }
