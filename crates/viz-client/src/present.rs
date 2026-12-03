@@ -625,6 +625,20 @@ pub const fn task_status(status: viz_protocol::TaskStatus) -> &'static str {
     }
 }
 
+/// `error` and its sources, outermost first, joined with `: `: the one-line
+/// form of an error chain for status lines and logs.
+#[must_use]
+pub fn report(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        text.push_str(": ");
+        text.push_str(&error.to_string());
+        source = error.source();
+    }
+    text
+}
+
 /// Formats elapsed or completed duration concisely (`"5s"`, `"2m 14s"`,
 /// `"22m"`, `"1h 4m"`).
 #[must_use]

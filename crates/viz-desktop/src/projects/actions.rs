@@ -527,7 +527,7 @@ fn edit_setting(project: String, field: &Field, value: &str) -> Result<ProjectRe
 async fn execute_project_request(
     client: &viz_client::Client,
     command: ProjectRequest,
-) -> anyhow::Result<ProjectReply> {
+) -> Result<ProjectReply, viz_client::Error> {
     let reply = match command {
         ProjectRequest::Browse(args) => ProjectReply::Folders(client.request(&args).await?),
         ProjectRequest::Sessions(args) => ProjectReply::Sessions(client.request(&args).await?),

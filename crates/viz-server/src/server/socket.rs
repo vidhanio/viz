@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -25,7 +24,12 @@ use viz_protocol::{
     WorkspaceSnapshot,
 };
 
-use super::{Route, Server, parse_request, route, session};
+use super::{
+    Route, Server, parse_request, route,
+    session::{self, SessionError},
+};
+
+type Result<T, E = SessionError> = std::result::Result<T, E>;
 use crate::{
     error::{Error, RequestError},
     rpc::{CallCtx, Principal, SessionHandler},
@@ -148,7 +152,7 @@ async fn read_hello(socket: &mut WebSocket, server: &Server) -> Result<Option<Me
     tokio::select! {
         () = server.stop.cancelled() => Ok(None),
         message = timeout(session::HELLO_TIMEOUT, read) => {
-            message.context("WebSocket hello deadline elapsed")?
+            message.map_err(|_| SessionError::Deadline("hello"))?
         }
     }
 }
@@ -244,7 +248,7 @@ async fn send_note(outgoing: &mpsc::Sender<Message>, value: Notification) -> Res
     outgoing
         .send(notification(value)?)
         .await
-        .context("client disconnected")
+        .map_err(SessionError::from)
 }
 
 async fn refresh_watch(
@@ -426,8 +430,8 @@ async fn control_requests(
                         let (done, finished) = oneshot::channel();
                         watch_commands.send(WatchCommand {
                             id: request.id.into_owned(), call, raw, done,
-                        }).await.context("workspace notifier stopped")?;
-                        finished.await?;
+                        }).await.map_err(|_| SessionError::NotifierStopped)?;
+                        finished.await.map_err(|_| SessionError::NotifierStopped)?;
                     }
                     Some(Route::Checkout(call)) => {
                         let result = call(&mut checkout, ctx, raw_params(&request)).await;
@@ -860,16 +864,39 @@ async fn client_call(
     Ok(())
 }
 
+/// Why a peer did not accept a proxied hello.
+#[derive(Debug, thiserror::Error)]
+enum PeerHelloError {
+    #[error("unknown environment {0}")]
+    UnknownEnvironment(String),
+    #[error(transparent)]
+    Dial(#[from] viz_client::Error),
+    #[error("encoding the hello")]
+    Encode(#[from] serde_json::Error),
+    #[error("sending the hello to the peer")]
+    Send(#[source] SessionError),
+    #[error("the peer did not answer hello in time")]
+    Timeout,
+    #[error("the peer closed before hello")]
+    Closed,
+    #[error("the peer returned the wrong request ID")]
+    WrongId,
+    #[error("the peer rejected hello: {0}")]
+    Rejected(String),
+    #[error("the peer is environment {actual}, not {expected}")]
+    EnvironmentChanged { expected: String, actual: String },
+}
+
 async fn connect_peer(
     server: &Server,
     environment: &str,
     id: &Id<'_>,
     params: &HelloParams,
-) -> Result<(viz_client::Socket, Hello)> {
+) -> Result<(viz_client::Socket, Hello), PeerHelloError> {
     let peer = server
         .peers
         .get(environment)
-        .context("unknown environment")?;
+        .ok_or_else(|| PeerHelloError::UnknownEnvironment(environment.to_owned()))?;
     let mut link = viz_client::dial(
         &peer.endpoint,
         Some(viz_client::PeerIdentity {
@@ -891,18 +918,28 @@ async fn connect_peer(
         ),
         &server.stop,
     )
-    .await?;
+    .await
+    .map_err(PeerHelloError::Send)?;
     let response = timeout(session::HELLO_TIMEOUT, link.next())
-        .await?
-        .context("peer closed before hello")??;
+        .await
+        .map_err(|_| PeerHelloError::Timeout)?
+        .ok_or(PeerHelloError::Closed)?
+        .map_err(|error| PeerHelloError::Send(error.into()))?;
     let bytes = response.into_data();
     let result: viz_protocol::rpc::Response<'_, Hello> = serde_json::from_slice(&bytes)?;
-    ensure!(result.id == *id, "peer returned the wrong request ID");
+    if result.id != *id {
+        return Err(PeerHelloError::WrongId);
+    }
     let reply = result
         .payload
         .into_result()
-        .map_err(|error| anyhow::anyhow!("peer rejected hello: {}", error.message))?;
-    ensure!(reply.environment == environment, "peer environment changed");
+        .map_err(|error| PeerHelloError::Rejected(error.message))?;
+    if reply.environment != environment {
+        return Err(PeerHelloError::EnvironmentChanged {
+            expected: environment.to_owned(),
+            actual: reply.environment,
+        });
+    }
     Ok((link, reply))
 }
 
@@ -922,14 +959,11 @@ async fn proxy(
     let (link, response) = match connected {
         Ok(pair) => pair,
         Err(error) => {
-            let detail = error.to_string();
-            let response = if error
-                .downcast_ref::<viz_client::Error>()
-                .is_some_and(viz_client::Error::is_permanent)
-            {
-                Error::invalid(detail)
-            } else {
-                Error::unavailable(detail)
+            let detail = viz_client::present::report(&error);
+            let response = match &error {
+                PeerHelloError::UnknownEnvironment(_) => Error::invalid(detail),
+                PeerHelloError::Dial(error) if error.is_permanent() => Error::invalid(detail),
+                _ => Error::unavailable(detail),
             };
             session::send_hello(
                 &mut socket,
@@ -981,7 +1015,7 @@ async fn proxy(
                             to_peer.send(PeerMessage::Text(text.as_str().into())).await?;
                         }
                     }
-                    Ok::<(), anyhow::Error>(())
+                    Ok::<(), SessionError>(())
                 };
                 tokio::select! {
                     result = upstream => result,
@@ -1005,7 +1039,7 @@ async fn forward<T, M>(
         outgoing
             .send(message(frame))
             .await
-            .map_err(|_| anyhow::anyhow!("proxy send queue closed"))?;
+            .map_err(|_| SessionError::Disconnected)?;
     }
     Ok(())
 }

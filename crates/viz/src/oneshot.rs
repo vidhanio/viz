@@ -5,20 +5,22 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context as _, bail};
 use viz_client::{
     Driver, Endpoint, placement,
     protocol::{
-        CreateProject, LaunchThread, ListProjects, ListThreads, Placement, Prompt, ReadThreadState,
-        RunId, RunState, SendInput, ThreadId, WaitThread,
+        CreateProject, LaunchThread, ListProjects, ListThreads, Placement, Prompt, SendInput,
+        ThreadId,
     },
 };
 
-pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Result<()> {
+use crate::error::{Error, Result};
+
+pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> Result<()> {
     let path = viz_config::config_path(explicit)?;
-    let exists = path
-        .try_exists()
-        .with_context(|| format!("checking {}", path.display()))?;
+    let exists = path.try_exists().map_err(|source| Error::Check {
+        path: path.clone(),
+        source,
+    })?;
     let mut out = io::stdout().lock();
     writeln!(
         out,
@@ -44,7 +46,7 @@ pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> anyhow::Res
     Ok(())
 }
 
-pub async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
+pub async fn status(endpoint: &Endpoint) -> Result<()> {
     let driver = Driver::connect(endpoint, None).await?;
     let hello = driver.hello();
     writeln!(
@@ -59,7 +61,7 @@ pub async fn status(endpoint: &Endpoint) -> anyhow::Result<()> {
 
 /// Sends `text` to a thread, launching one for this directory when none is
 /// given, and prints the answer.
-pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::Result<()> {
+pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> Result<()> {
     let client = Driver::connect(endpoint, None).await?;
     let same_host = client.same_host();
     let projects = client.request(&ListProjects {}).await?.projects;
@@ -73,10 +75,7 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::
         Some(thread) => Some(thread),
         None if target.resume_latest => {
             let threads = client.request(&ListThreads::default()).await?.threads;
-            Some(
-                placement::latest(&threads, project.as_deref())
-                    .context("no earlier thread here")?,
-            )
+            Some(placement::latest(&threads, project.as_deref()).ok_or(Error::NoEarlierThread)?)
         }
         None => None,
     };
@@ -115,12 +114,11 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> anyhow::
                 ..LaunchThread::default()
             })
             .await?;
-        (
-            launched.thread,
-            launched.run.context("the thread started without a run")?,
-        )
+        (launched.thread, launched.run.ok_or(Error::NoRun)?)
     };
-    wait(&client, thread, run).await
+    let answer = crate::cli::wait_run(&client, thread, Some(run)).await?;
+    writeln!(io::stdout().lock(), "{answer}")?;
+    Ok(())
 }
 
 /// Which thread [`send`] talks to.
@@ -130,39 +128,4 @@ pub struct Target {
     pub resume_latest: bool,
     pub settings: viz_client::placement::LaunchSettings,
     pub cwd: std::path::PathBuf,
-}
-
-async fn wait(client: &Driver, thread: ThreadId, run: RunId) -> anyhow::Result<()> {
-    loop {
-        let result = client
-            .request(&WaitThread {
-                thread,
-                run: Some(run),
-                timeout_ms: Some(1_000),
-            })
-            .await?;
-        if result.timed_out {
-            let state = client.request(&ReadThreadState { thread }).await?.state;
-            if state.requests.iter().any(|request| request.run == run) {
-                bail!("run {run} is waiting for an answer. Run `viz --thread {thread}` to respond");
-            }
-            continue;
-        }
-        let run = result.run.context("run no longer exists")?;
-        match run.state {
-            RunState::Completed { answer } => {
-                if let Some(answer) = answer {
-                    writeln!(io::stdout().lock(), "{answer}")?;
-                    return Ok(());
-                }
-                bail!("run completed without an answer");
-            }
-            RunState::Failed { error } => bail!("{}", error.as_deref().unwrap_or("run failed")),
-            RunState::Interrupted { error } => {
-                bail!("{}", error.as_deref().unwrap_or("run was interrupted"))
-            }
-            RunState::Cancelled => bail!("run was cancelled"),
-            RunState::Queued | RunState::Running => bail!("wait returned before the run finished"),
-        }
-    }
 }

@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand};
 use clap_complete::ArgValueCandidates;
 use serde::Serialize;
@@ -24,7 +23,10 @@ use viz_client::{
     },
 };
 
-use crate::complete;
+use crate::{
+    complete,
+    error::{AnswerError, Error, Result, RunError},
+};
 
 /// The thread an agent runs for, set in its harness's environment.
 pub const THREAD_ENV: &str = "VIZ_THREAD";
@@ -115,8 +117,8 @@ pub struct Spawn {
     #[arg(long)]
     wait: bool,
     /// Idempotency key: a retry with the same key returns the same task.
-    #[arg(long)]
-    key: Option<String>,
+    #[arg(long, value_parser = |key: &str| IdempotencyKey::try_from(key.to_owned()))]
+    key: Option<IdempotencyKey>,
 }
 
 /// `viz thread`: any thread on this environment.
@@ -201,7 +203,7 @@ fn parse_field(text: &str) -> Result<(String, String), String> {
 }
 
 /// `viz agent …`
-pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> anyhow::Result<()> {
+pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Result<()> {
     match command {
         AgentCommand::Spawn(spawn) => self::spawn(client, spawn, out).await,
         AgentCommand::List(parent) => {
@@ -264,7 +266,7 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> anyho
             let task = find_task(client, task).await?;
             let question = task_question(client, &task)
                 .await?
-                .with_context(|| format!("task {} is not waiting on a question", task.id))?;
+                .ok_or(Error::TaskHasNoQuestion(task.id))?;
             let answered = client
                 .request(&AnswerTask {
                     task: task.id,
@@ -281,17 +283,12 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> anyho
     }
 }
 
-async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> anyhow::Result<()> {
-    let parent = spawn
-        .parent
-        .parent
-        .context("no delegating thread: pass --parent, or run this from an agent viz started")?;
+async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> Result<()> {
+    let parent = spawn.parent.parent.ok_or(Error::NoParent)?;
     let (thread, environment) = match spawn.to {
         Some(id) => {
             let task = find_task(client, id).await?;
-            let thread = task
-                .thread
-                .with_context(|| format!("task {id} has not started a thread yet"))?;
+            let thread = task.thread.ok_or(Error::NotStarted(id))?;
             (Some(thread), Some(task.environment))
         }
         None => (None, spawn.env),
@@ -314,11 +311,7 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> anyhow::Result<()>
             },
             thread,
             attachments: Vec::new(),
-            request_id: spawn
-                .key
-                .map(IdempotencyKey::try_from)
-                .transpose()
-                .map_err(|error| anyhow::anyhow!("{error}"))?,
+            request_id: spawn.key,
         })
         .await?;
     let task = if spawn.wait {
@@ -352,7 +345,7 @@ struct Shown<'a> {
 }
 
 /// `viz thread …`
-pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> anyhow::Result<()> {
+pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> Result<()> {
     match command {
         ThreadCommand::List {
             archived,
@@ -439,7 +432,7 @@ async fn list_threads(
     project: Option<String>,
     limit: usize,
     out: Output,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let mut threads = client
         .request(&ListThreads {
             archived: Some(archived),
@@ -471,7 +464,7 @@ async fn list_threads(
 }
 
 /// `viz harness list`, `viz env list`, `viz project list`.
-pub async fn list(client: &Driver, what: ListWhat, out: Output) -> anyhow::Result<()> {
+pub async fn list(client: &Driver, what: ListWhat, out: Output) -> Result<()> {
     match what {
         ListWhat::Harnesses => {
             let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
@@ -531,7 +524,7 @@ impl Output {
         self,
         value: &T,
         text: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         let mut out = io::stdout().lock();
         if self.json {
             serde_json::to_writer_pretty(&mut out, value)?;
@@ -543,20 +536,20 @@ impl Output {
     }
 }
 
-async fn find_task(client: &Driver, id: TaskId) -> anyhow::Result<Task> {
+async fn find_task(client: &Driver, id: TaskId) -> Result<Task> {
     client
         .request(&ListTasks { parent: None })
         .await?
         .tasks
         .into_iter()
         .find(|task| task.id == id)
-        .with_context(|| format!("no task {id}"))
+        .ok_or(Error::NoTask(id))
 }
 
 /// Polls `id` until it settles, or its child asks a question. Tasks settle
 /// through the delegating server's driver, which already follows the child,
 /// so a poll costs one local read, plus one for the question while running.
-async fn wait_task(client: &Driver, id: TaskId, timeout: Option<Duration>) -> anyhow::Result<Task> {
+async fn wait_task(client: &Driver, id: TaskId, timeout: Option<Duration>) -> Result<Task> {
     let started = tokio::time::Instant::now();
     loop {
         let task = find_task(client, id).await?;
@@ -564,24 +557,25 @@ async fn wait_task(client: &Driver, id: TaskId, timeout: Option<Duration>) -> an
             return Ok(task);
         }
         if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
-            bail!("task {id} is still {}", task_status(task.status));
+            return Err(Error::StillRunning {
+                task: id,
+                status: task.status,
+            });
         }
         if let Some(question) = task_question(client, &task).await? {
-            let RequestBody::Question { message, .. } = &question.body;
-            bail!(
-                "task {id} is waiting on a question: {message}\nAnswer it with `viz agent answer {id} <answer>`"
-            );
+            let RequestBody::Question { message, .. } = question.body;
+            return Err(Error::TaskAsks { task: id, message });
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
 /// Waits for `run`, or the thread's current turn, and returns its answer.
-async fn wait_run(
+pub async fn wait_run(
     client: &Driver,
     thread: ThreadId,
     run: Option<viz_client::protocol::RunId>,
-) -> anyhow::Result<String> {
+) -> Result<String> {
     loop {
         let result = client
             .request(&WaitThread {
@@ -592,30 +586,24 @@ async fn wait_run(
             .await?;
         if result.timed_out {
             if let Some(question) = pending_question(client, thread).await? {
-                let RequestBody::Question { message, .. } = &question.body;
-                bail!(
-                    "thread {thread} is waiting on a question: {message}\nAnswer it with `viz thread answer {thread} <answer>`"
-                );
+                let RequestBody::Question { message, .. } = question.body;
+                return Err(Error::ThreadAsks { thread, message });
             }
             continue;
         }
-        let Some(run) = result.run else {
-            bail!("thread {thread} has no turn to wait for");
-        };
+        let run = result.run.ok_or(Error::NoTurn(thread))?;
         return match run.state {
             RunState::Completed { answer } => Ok(answer.unwrap_or_default()),
-            RunState::Failed { error } => bail!("{}", error.as_deref().unwrap_or("run failed")),
-            RunState::Interrupted { error } => {
-                bail!("{}", error.as_deref().unwrap_or("run was interrupted"))
-            }
-            RunState::Cancelled => bail!("run was cancelled"),
-            RunState::Queued | RunState::Running => bail!("wait returned before the run finished"),
+            RunState::Failed { error } => Err(RunError::Failed(error).into()),
+            RunState::Interrupted { error } => Err(RunError::Interrupted(error).into()),
+            RunState::Cancelled => Err(RunError::Cancelled.into()),
+            RunState::Queued | RunState::Running => Err(RunError::Unfinished.into()),
         };
     }
 }
 
 /// The question a running task's child is waiting on, wherever it runs.
-async fn task_question(client: &Driver, task: &Task) -> anyhow::Result<Option<RunRequest>> {
+async fn task_question(client: &Driver, task: &Task) -> Result<Option<RunRequest>> {
     if task.thread.is_none() || task.status != TaskStatus::Running {
         return Ok(None);
     }
@@ -625,7 +613,7 @@ async fn task_question(client: &Driver, task: &Task) -> anyhow::Result<Option<Ru
         .question)
 }
 
-async fn pending_question(client: &Driver, thread: ThreadId) -> anyhow::Result<Option<RunRequest>> {
+async fn pending_question(client: &Driver, thread: ThreadId) -> Result<Option<RunRequest>> {
     let state = client.request(&ReadThreadState { thread }).await?.state;
     Ok(pending(&state.requests).next().cloned())
 }
@@ -641,10 +629,10 @@ async fn answer_thread(
     thread: ThreadId,
     args: AnswerArgs,
     out: Output,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let question = pending_question(client, thread)
         .await?
-        .with_context(|| format!("thread {thread} is not waiting on a question"))?;
+        .ok_or(Error::ThreadHasNoQuestion(thread))?;
     let answer = build_answer(&question, args)?;
     let request: HarnessRequestId = question.id;
     let answered = client
@@ -660,7 +648,7 @@ async fn answer_thread(
     out.print(&answered, |w| writeln!(w, "answered"))
 }
 
-fn build_answer(question: &RunRequest, args: AnswerArgs) -> anyhow::Result<RequestAnswer> {
+fn build_answer(question: &RunRequest, args: AnswerArgs) -> Result<RequestAnswer, AnswerError> {
     if args.decline {
         return Ok(RequestAnswer::Decline);
     }
@@ -670,10 +658,7 @@ fn build_answer(question: &RunRequest, args: AnswerArgs) -> anyhow::Result<Reque
     let text = args.text.join(" ");
     if !text.trim().is_empty() {
         let [field] = fields.as_slice() else {
-            bail!(
-                "this question has {} fields; answer each with --field name=value",
-                fields.len()
-            );
+            return Err(AnswerError::NotOneField(fields.len()));
         };
         given.push((field.name.to_owned(), text));
     }
@@ -682,15 +667,16 @@ fn build_answer(question: &RunRequest, args: AnswerArgs) -> anyhow::Result<Reque
         let field = fields
             .iter()
             .find(|field| field.name == name)
-            .with_context(|| format!("the question has no field {name}"))?;
-        let value: FormValue = field
-            .parse_text(text)
-            .with_context(|| format!("field {name}"))?;
+            .ok_or_else(|| AnswerError::NoField(name.clone()))?;
+        let value: FormValue = match field.parse_text(text) {
+            Ok(value) => value,
+            Err(source) => return Err(AnswerError::Field { name, source }),
+        };
         values.insert(name, value);
     }
     for field in &fields {
         if field.required && !values.contains_key(field.name) {
-            bail!("field {} is required", field.name);
+            return Err(AnswerError::Required(field.name.to_owned()));
         }
     }
     Ok(RequestAnswer::Accept { fields: values })

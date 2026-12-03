@@ -7,9 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use viz_client::Endpoint;
+use viz_client::{Endpoint, ResolveEndpointError};
 use viz_config::{Component, Connection, Paths, default_socket, validate_socket_path};
 
 #[derive(Debug)]
@@ -24,6 +23,50 @@ pub(crate) struct Config {
 }
 
 pub(crate) use viz_acp::HarnessConfig;
+
+/// Why the `[server]` configuration cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error(transparent)]
+    File(#[from] viz_config::Error),
+    #[error("invalid environment ID {0:?}")]
+    EnvironmentId(String),
+    #[error("invalid harness ID {0:?}")]
+    HarnessId(String),
+    #[error("harness {0:?} has an empty display name")]
+    HarnessName(String),
+    #[error("harness {0:?} has no executable")]
+    HarnessCommand(String),
+    #[error("unconfigured default harness {0:?}")]
+    DefaultHarness(String),
+    #[error("invalid peer environment ID {0:?}")]
+    PeerId(String),
+    #[error("peer {0} requires ssh")]
+    PeerSsh(String),
+    #[error("invalid connection for peer {name}")]
+    PeerConnection {
+        name: String,
+        #[source]
+        source: ResolveEndpointError,
+    },
+    #[error("HOME is unset, so the server has no default working directory")]
+    NoHome,
+    #[error("resolving working directory {path}")]
+    WorkingDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("server working directory {0} is not a directory")]
+    NotADirectory(PathBuf),
+}
+
+type Result<T, E = ConfigError> = std::result::Result<T, E>;
+
+/// Returns `error` unless `condition` holds.
+fn check(condition: bool, error: impl FnOnce() -> ConfigError) -> Result<()> {
+    if condition { Ok(()) } else { Err(error()) }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -47,35 +90,30 @@ struct PeerFile {
 impl Config {
     pub(crate) fn load(explicit: Option<&Path>) -> Result<Self> {
         let paths = Paths::from_env()?;
-        let server: Server = Component::Server
-            .load(explicit)
-            .context("invalid server configuration")?;
+        let server: Server = Component::Server.load(explicit)?;
         let environment = server.environment.unwrap_or_else(|| String::from("local"));
-        ensure!(
-            valid_name(&environment),
-            "invalid environment ID {environment:?}"
-        );
+        check(valid_name(&environment), || {
+            ConfigError::EnvironmentId(environment.clone())
+        })?;
         let socket = resolve_socket(server.socket)?;
         for (id, harness) in &server.harnesses {
-            ensure!(valid_name(id), "invalid harness ID {id:?}");
-            ensure!(
+            check(valid_name(id), || ConfigError::HarnessId(id.clone()))?;
+            check(
                 harness
                     .name
                     .as_ref()
                     .is_none_or(|name| !name.trim().is_empty()),
-                "harness {id:?} has an empty display name"
-            );
-            ensure!(
-                !harness.command.is_empty(),
-                "harness {id:?} has no executable"
-            );
+                || ConfigError::HarnessName(id.clone()),
+            )?;
+            check(!harness.command.is_empty(), || {
+                ConfigError::HarnessCommand(id.clone())
+            })?;
         }
         let default_harness = match server.default_harness {
             Some(name) => {
-                ensure!(
-                    server.harnesses.contains_key(&name),
-                    "unconfigured default harness {name:?}"
-                );
+                check(server.harnesses.contains_key(&name), || {
+                    ConfigError::DefaultHarness(name.clone())
+                })?;
                 Some(name)
             }
             None if server.harnesses.len() == 1 => server.harnesses.keys().next().cloned(),
@@ -121,17 +159,19 @@ fn load_peers(
 ) -> Result<BTreeMap<String, Endpoint>> {
     let mut environments = BTreeMap::new();
     for (name, peer) in raw {
-        ensure!(
-            valid_name(&name) && name != local_env,
-            "invalid peer environment ID {name:?}"
-        );
-        ensure!(peer.ssh.is_some(), "peer {name} requires ssh");
+        check(valid_name(&name) && name != local_env, || {
+            ConfigError::PeerId(name.clone())
+        })?;
+        check(peer.ssh.is_some(), || ConfigError::PeerSsh(name.clone()))?;
         let endpoint = Endpoint::from_connection(&Connection {
             ssh: peer.ssh,
             command: peer.command,
             ..Connection::default()
         })
-        .with_context(|| format!("invalid connection for peer {name}"))?;
+        .map_err(|source| ConfigError::PeerConnection {
+            name: name.clone(),
+            source,
+        })?;
         environments.insert(name, endpoint);
     }
     Ok(environments)
@@ -147,17 +187,15 @@ pub(crate) fn valid_name(name: &str) -> bool {
 }
 
 fn working_directory(configured: Option<PathBuf>) -> Result<PathBuf> {
-    let cwd = configured.map_or_else(
-        || {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .context("HOME is unset")
-        },
-        Ok,
-    )?;
+    let cwd = match configured {
+        Some(cwd) => cwd,
+        None => env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or(ConfigError::NoHome)?,
+    };
     let cwd = cwd
         .canonicalize()
-        .with_context(|| format!("resolving working directory {}", cwd.display()))?;
-    ensure!(cwd.is_dir(), "server working directory is not a directory");
+        .map_err(|source| ConfigError::WorkingDirectory { path: cwd, source })?;
+    check(cwd.is_dir(), || ConfigError::NotADirectory(cwd.clone()))?;
     Ok(cwd)
 }

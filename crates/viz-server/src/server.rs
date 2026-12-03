@@ -6,7 +6,6 @@ mod socket;
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
 use axum::{
     Extension, Router,
     extract::{Request as HttpRequest, State, WebSocketUpgrade},
@@ -99,7 +98,11 @@ impl Server {
         }
     }
 
-    pub(crate) async fn run(self: &Arc<Self>, config: &Config, unix: UnixListener) -> Result<()> {
+    pub(crate) async fn run(
+        self: &Arc<Self>,
+        config: &Config,
+        unix: UnixListener,
+    ) -> Result<(), crate::Failure> {
         let router = Router::new()
             .route(RPC_PATH, get(upgrade))
             .layer(middleware::from_fn_with_state(Arc::clone(self), guard))
@@ -113,7 +116,7 @@ impl Server {
         axum::serve(unix, router)
             .with_graceful_shutdown(self.stop.clone().cancelled_owned())
             .await
-            .context("serving viz Unix RPC")
+            .map_err(crate::Failure::Serve)
     }
 
     async fn call(

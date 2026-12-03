@@ -3,6 +3,7 @@
 
 mod cli;
 mod complete;
+mod error;
 mod oneshot;
 
 use std::{
@@ -11,7 +12,6 @@ use std::{
     process::ExitCode,
 };
 
-use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
 use clap_complete::ArgValueCandidates;
 use viz_client::{
@@ -19,6 +19,8 @@ use viz_client::{
     protocol::{ThreadId, WorktreeTarget},
 };
 use viz_config::Component;
+
+use crate::error::{Error, Result};
 
 /// The server socket a harness viz started should use.
 const SOCKET_ENV: &str = "VIZ_SOCKET";
@@ -200,21 +202,16 @@ struct SendArgs {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
-        {
-            ExitCode::SUCCESS
-        }
+        // A reader that stopped early, like `head`, is not a failure.
+        Err(Error::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error:?}");
+            eprintln!("Error: {}", viz_client::present::report(&error));
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> anyhow::Result<()> {
+fn run() -> Result<()> {
     complete::handle();
     let cli = Cli::parse();
     let config = cli.config.as_deref();
@@ -230,14 +227,16 @@ fn run() -> anyhow::Result<()> {
         Command::Server { command } => match command.unwrap_or(ServerCommand::Serve) {
             ServerCommand::Serve => {
                 logging("viz_server=info");
-                viz_server::serve(config)
+                Ok(viz_server::serve(config)?)
             }
-            ServerCommand::Stdio => viz_server::stdio(config),
+            ServerCommand::Stdio => Ok(viz_server::stdio(config)?),
             ServerCommand::Schema { output } => {
                 let schema = viz_server::schema()?;
                 if let Some(output) = output {
-                    std::fs::write(&output, schema)
-                        .with_context(|| format!("writing {}", output.display()))
+                    std::fs::write(&output, schema).map_err(|source| Error::Write {
+                        path: output,
+                        source,
+                    })
                 } else {
                     print!("{schema}");
                     Ok(())
@@ -286,8 +285,8 @@ fn run() -> anyhow::Result<()> {
 /// Connects to the server and runs one command against it.
 fn client(
     config: Option<&Path>,
-    command: impl AsyncFnOnce(&viz_client::Driver) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    command: impl AsyncFnOnce(&viz_client::Driver) -> Result<()>,
+) -> Result<()> {
     logging("viz_client=warn");
     let endpoint = endpoint(config)?;
     client_runtime()?.block_on(async {
@@ -296,9 +295,9 @@ fn client(
     })
 }
 
-fn tui(config: Option<&Path>, args: TuiArgs) -> anyhow::Result<()> {
+fn tui(config: Option<&Path>, args: TuiArgs) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        bail!("the TUI needs a terminal; use `viz send` to send a prompt from a script");
+        return Err(Error::NotATerminal);
     }
     // The TUI owns the screen; diagnostics would corrupt it unless redirected.
     if !io::stderr().is_terminal() {
@@ -313,17 +312,17 @@ fn tui(config: Option<&Path>, args: TuiArgs) -> anyhow::Result<()> {
         resume_latest,
         pick: args.resume,
         prompt: (!prompt.trim().is_empty()).then_some(prompt),
-        cwd: std::env::current_dir().context("reading the current directory")?,
+        cwd: current_dir()?,
     };
-    client_runtime()?.block_on(viz_tui::run(start))
+    Ok(client_runtime()?.block_on(viz_tui::run(start))?)
 }
 
-fn send(config: Option<&Path>, args: SendArgs) -> anyhow::Result<()> {
+fn send(config: Option<&Path>, args: SendArgs) -> Result<()> {
     let mut text = String::new();
     if !io::stdin().is_terminal() {
         io::stdin()
             .read_to_string(&mut text)
-            .context("reading stdin")?;
+            .map_err(|source| Error::Read("stdin", source))?;
     }
     let prompt = args.prompt.join(" ");
     if !prompt.trim().is_empty() {
@@ -333,7 +332,7 @@ fn send(config: Option<&Path>, args: SendArgs) -> anyhow::Result<()> {
         text.push_str(&prompt);
     }
     if text.trim().is_empty() {
-        bail!("nothing to send");
+        return Err(Error::NothingToSend);
     }
     let endpoint = endpoint(config)?;
     let (settings, thread, resume_latest) = args.thread.split();
@@ -341,7 +340,7 @@ fn send(config: Option<&Path>, args: SendArgs) -> anyhow::Result<()> {
         settings,
         thread,
         resume_latest,
-        cwd: std::env::current_dir().context("reading the current directory")?,
+        cwd: current_dir()?,
     };
     client_runtime()?.block_on(oneshot::send(&endpoint, target, text))
 }
@@ -349,7 +348,7 @@ fn send(config: Option<&Path>, args: SendArgs) -> anyhow::Result<()> {
 /// The server connection: `$VIZ_SOCKET` inside a harness viz started, so an
 /// agent reaches the server running it, and otherwise the shared `[client]`
 /// table.
-fn endpoint(config: Option<&Path>) -> anyhow::Result<Endpoint> {
+fn endpoint(config: Option<&Path>) -> Result<Endpoint> {
     if config.is_none()
         && let Some(path) = std::env::var_os(SOCKET_ENV)
     {
@@ -360,11 +359,15 @@ fn endpoint(config: Option<&Path>) -> anyhow::Result<Endpoint> {
 }
 
 /// A single-threaded runtime for clients, which wait on one connection.
-fn client_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+fn client_runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .context("starting Tokio")
+        .map_err(Error::Runtime)
+}
+
+fn current_dir() -> Result<PathBuf> {
+    std::env::current_dir().map_err(|source| Error::Read("the current directory", source))
 }
 
 /// Writes diagnostics to stderr, filtered by `RUST_LOG` or `default`.

@@ -7036,6 +7036,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing-subscriber",
  "uuid",
@@ -7108,7 +7109,6 @@ name = "viz-desktop"
 version = "0.1.0"
 dependencies = [
  "anstyle-parse",
- "anyhow",
  "bytes",
  "fontique",
  "jiff 1.0.2",
@@ -7169,7 +7169,6 @@ dependencies = [
 name = "viz-server"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -7207,7 +7206,6 @@ dependencies = [
 name = "viz-tui"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.23.1",
  "bytes",
  "crossterm",
@@ -7223,6 +7221,7 @@ dependencies = [
  "similar",
  "tempfile",
  "terminal-colorsaurus",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tui-markdown",

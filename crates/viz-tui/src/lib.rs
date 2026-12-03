@@ -27,7 +27,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Context as _;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt as _;
 use ratatui::text::Line;
@@ -72,13 +71,43 @@ pub struct Start {
     pub cwd: PathBuf,
 }
 
+/// Why the TUI stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum TuiError {
+    #[error(transparent)]
+    Connect(#[from] Error),
+    #[error("{0}")]
+    Fatal(String),
+    #[error("driving the terminal")]
+    Terminal(#[from] std::io::Error),
+}
+
+/// Why the external editor could not edit a prompt.
+#[derive(Debug, thiserror::Error)]
+enum EditorError {
+    #[error("writing the prompt to a temporary file")]
+    Temp(#[source] std::io::Error),
+    #[error("can't parse the editor command {0:?}")]
+    Command(String),
+    #[error("driving the terminal")]
+    Terminal(#[source] std::io::Error),
+    #[error("running {program}")]
+    Run {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("reading the edited prompt")]
+    Read(#[source] std::io::Error),
+}
+
 /// Connects, then runs the TUI until the user quits.
 ///
 /// # Errors
 ///
 /// Returns an error if the first connection fails or the terminal cannot be
 /// driven.
-pub async fn run(start: Start) -> anyhow::Result<()> {
+pub async fn run(start: Start) -> Result<(), TuiError> {
     let (send_event, mut events) = mpsc::unbounded_channel();
     let handle = SessionHandle::start(start.endpoint, start.thread, move |event| {
         let _ = send_event.send(event);
@@ -160,12 +189,12 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
 
 async fn initial_connection(
     events: &mut mpsc::UnboundedReceiver<SessionEvent>,
-) -> anyhow::Result<SessionEvent> {
+) -> Result<SessionEvent, TuiError> {
     while let Some(event) = events.recv().await {
         match event {
             SessionEvent::Connected { .. } => return Ok(event),
             SessionEvent::Disconnected { error, .. } => return Err(error.into()),
-            SessionEvent::Fatal(detail) => anyhow::bail!("{detail}"),
+            SessionEvent::Fatal(detail) => return Err(TuiError::Fatal(detail)),
             _ => {}
         }
     }
@@ -183,7 +212,7 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
-    async fn run(mut self) -> anyhow::Result<()> {
+    async fn run(mut self) -> Result<(), TuiError> {
         let (outcomes_tx, mut outcomes) = mpsc::unbounded_channel();
         let mut events = EventStream::new();
         let mut tick = tokio::time::interval(TICK);
@@ -209,7 +238,7 @@ impl Session<'_> {
                         Ok(None) => {}
                         Err(error) => self.app.on_outcome(Outcome::Failed {
                             action: "open the editor",
-                            error: format!("{error:#}"),
+                            error: viz_client::present::report(&error),
                         }),
                     }
                     continue;
@@ -363,12 +392,13 @@ impl Session<'_> {
     /// Edits `text` in `$VISUAL` or `$EDITOR` (default `vi`), returning the
     /// result, or `None` if the editor failed. The connection keeps running
     /// while the editor is open.
-    async fn edit(&mut self, text: &str) -> anyhow::Result<Option<String>> {
+    async fn edit(&mut self, text: &str) -> Result<Option<String>, EditorError> {
         let mut file = tempfile::Builder::new()
             .prefix("viz-prompt-")
             .suffix(".md")
-            .tempfile()?;
-        std::io::Write::write_all(&mut file, text.as_bytes())?;
+            .tempfile()
+            .map_err(EditorError::Temp)?;
+        std::io::Write::write_all(&mut file, text.as_bytes()).map_err(EditorError::Temp)?;
         let editor = ["VISUAL", "EDITOR"]
             .into_iter()
             .filter_map(std::env::var_os)
@@ -377,22 +407,24 @@ impl Session<'_> {
             .unwrap_or_else(|| "vi".to_owned());
         let mut words = shlex::split(&editor)
             .filter(|words| !words.is_empty())
-            .with_context(|| format!("can't parse the editor command {editor:?}"))?;
+            .ok_or_else(|| EditorError::Command(editor.clone()))?;
         let program = words.remove(0);
-        self.terminal.suspend()?;
+        self.terminal.suspend().map_err(EditorError::Terminal)?;
         let status = tokio::process::Command::new(&program)
             .args(words)
             .arg(file.path())
             .status()
             .await;
-        self.terminal.resume()?;
+        self.terminal.resume().map_err(EditorError::Terminal)?;
         if !status
-            .with_context(|| format!("running {program}"))?
+            .map_err(|source| EditorError::Run { program, source })?
             .success()
         {
             return Ok(None);
         }
-        let mut edited = tokio::fs::read_to_string(file.path()).await?;
+        let mut edited = tokio::fs::read_to_string(file.path())
+            .await
+            .map_err(EditorError::Read)?;
         if edited.ends_with('\n') {
             edited.pop();
         }

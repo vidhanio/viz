@@ -11,13 +11,75 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
 use sd_notify::NotifyState;
-use tokio::{
-    net::UnixListener,
-    signal::unix::{SignalKind, signal},
-};
+use tokio::{net::UnixListener, signal::unix::SignalKind};
 use tokio_util::sync::CancellationToken;
+
+/// Why the server cannot take its listening socket or talk to the service
+/// manager.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error("viz accepts at most one Unix activation listener, not {0}")]
+    ActivationCount(usize),
+    #[error("adopting the systemd Unix listener")]
+    Adopt(#[source] std::io::Error),
+    #[error(transparent)]
+    SocketPath(#[from] viz_config::Error),
+    #[error("Unix socket path {0} has no parent directory")]
+    NoParent(PathBuf),
+    #[error("creating socket directory {path}")]
+    CreateDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("inspecting {path}")]
+    Inspect {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("socket directory {0} must be a real directory, not a symlink")]
+    SymlinkDirectory(PathBuf),
+    #[error("setting permissions on {path}")]
+    Permissions {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("refusing to replace non-socket path {0}")]
+    NotASocket(PathBuf),
+    #[error("Unix socket {0} is already active; is another viz server running?")]
+    InUse(PathBuf),
+    #[error("probing existing Unix socket {path}")]
+    Probe {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("removing stale Unix socket {path}")]
+    RemoveStale {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("binding Unix socket {path}")]
+    Bind {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("notifying the service manager")]
+    Notify(#[source] std::io::Error),
+    #[error("installing the {signal} handler")]
+    Signal {
+        signal: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+type Result<T, E = DaemonError> = std::result::Result<T, E>;
 
 /// Removes a server-bound Unix socket path when the listener shuts down.
 pub(crate) struct SocketGuard(Option<PathBuf>);
@@ -34,18 +96,17 @@ impl Drop for SocketGuard {
 pub(crate) fn activated_listener() -> Result<Option<StdUnixListener>> {
     let mut activation = listenfd::ListenFd::from_env();
     let count = activation.len();
-    ensure!(
-        count <= 1,
-        "viz accepts at most one Unix activation listener"
-    );
+    if count > 1 {
+        return Err(DaemonError::ActivationCount(count));
+    }
     if count == 0 {
         return Ok(None);
     }
     let listener = activation
         .take_unix_listener(0)
-        .context("adopting systemd Unix listener")?;
+        .map_err(DaemonError::Adopt)?;
     if let Some(listener) = &listener {
-        listener.set_nonblocking(true)?;
+        listener.set_nonblocking(true).map_err(DaemonError::Adopt)?;
     }
     Ok(listener)
 }
@@ -58,35 +119,39 @@ pub(crate) fn unix_listener(
     activated: Option<StdUnixListener>,
 ) -> Result<(UnixListener, SocketGuard)> {
     if let Some(listener) = activated {
-        let listener =
-            UnixListener::from_std(listener).context("adopting systemd Unix listener")?;
+        let listener = UnixListener::from_std(listener).map_err(DaemonError::Adopt)?;
         return Ok((listener, SocketGuard(None)));
     }
     viz_config::validate_socket_path(path)?;
     let parent = path
         .parent()
-        .context("Unix socket path has no parent directory")?;
+        .ok_or_else(|| DaemonError::NoParent(path.to_owned()))?;
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(parent)
-        .with_context(|| format!("creating socket directory {}", parent.display()))?;
-    let parent_meta = fs::symlink_metadata(parent)
-        .with_context(|| format!("inspecting socket directory {}", parent.display()))?;
-    ensure!(
-        parent_meta.file_type().is_dir(),
-        "socket directory {} must be a real directory, not a symlink",
-        parent.display()
-    );
-    fs::set_permissions(parent, Permissions::from_mode(0o700))
-        .with_context(|| format!("securing socket directory {}", parent.display()))?;
+        .map_err(|source| DaemonError::CreateDirectory {
+            path: parent.to_owned(),
+            source,
+        })?;
+    let parent_meta = fs::symlink_metadata(parent).map_err(|source| DaemonError::Inspect {
+        path: parent.to_owned(),
+        source,
+    })?;
+    if !parent_meta.file_type().is_dir() {
+        return Err(DaemonError::SymlinkDirectory(parent.to_owned()));
+    }
+    fs::set_permissions(parent, Permissions::from_mode(0o700)).map_err(|source| {
+        DaemonError::Permissions {
+            path: parent.to_owned(),
+            source,
+        }
+    })?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            ensure!(
-                meta.file_type().is_socket(),
-                "refusing to replace non-socket path {}",
-                path.display()
-            );
+            if !meta.file_type().is_socket() {
+                return Err(DaemonError::NotASocket(path.to_owned()));
+            }
             match StdUnixStream::connect(path) {
                 Err(error)
                     if matches!(
@@ -94,39 +159,52 @@ pub(crate) fn unix_listener(
                         ErrorKind::ConnectionRefused | ErrorKind::NotFound
                     ) =>
                 {
-                    fs::remove_file(path).with_context(|| {
-                        format!("removing stale Unix socket {}", path.display())
+                    fs::remove_file(path).map_err(|source| DaemonError::RemoveStale {
+                        path: path.to_owned(),
+                        source,
                     })?;
                 }
-                Ok(_) => bail!("Unix socket {} is already active", path.display()),
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("probing existing Unix socket {}", path.display())
+                Ok(_) => return Err(DaemonError::InUse(path.to_owned())),
+                Err(source) => {
+                    return Err(DaemonError::Probe {
+                        path: path.to_owned(),
+                        source,
                     });
                 }
             }
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("inspecting Unix socket {}", path.display()));
+        Err(source) => {
+            return Err(DaemonError::Inspect {
+                path: path.to_owned(),
+                source,
+            });
         }
     }
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("binding Unix socket {}", path.display()))?;
-    fs::set_permissions(path, Permissions::from_mode(0o600))
-        .with_context(|| format!("setting permissions on Unix socket {}", path.display()))?;
+    let listener = UnixListener::bind(path).map_err(|source| DaemonError::Bind {
+        path: path.to_owned(),
+        source,
+    })?;
+    fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(|source| {
+        DaemonError::Permissions {
+            path: path.to_owned(),
+            source,
+        }
+    })?;
     Ok((listener, SocketGuard(Some(path.to_owned()))))
 }
 
 pub(crate) fn ready(status: &str) -> Result<()> {
     sd_notify::notify(&[NotifyState::Ready, NotifyState::Status(status)])
-        .context("notifying the service manager of readiness")
+        .map_err(DaemonError::Notify)
 }
 
 pub(crate) fn shutdown_signals(stop: CancellationToken) -> Result<tokio::task::JoinHandle<()>> {
-    let mut terminate = signal(SignalKind::terminate()).context("installing SIGTERM listener")?;
-    let mut interrupt = signal(SignalKind::interrupt()).context("installing SIGINT listener")?;
+    let handler = |kind, signal: &'static str| {
+        tokio::signal::unix::signal(kind).map_err(|source| DaemonError::Signal { signal, source })
+    };
+    let mut terminate = handler(SignalKind::terminate(), "SIGTERM")?;
+    let mut interrupt = handler(SignalKind::interrupt(), "SIGINT")?;
     Ok(tokio::spawn(async move {
         tokio::select! {
             _ = interrupt.recv() => {},

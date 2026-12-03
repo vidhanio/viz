@@ -22,13 +22,42 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context as _, bail};
-
 /// The database file inside a state directory.
 const DATABASE: &str = "workspace.sqlite3";
 
 /// Folders whose contents the database owns and reconciliation deletes.
 const MANAGED: [&str; 3] = ["blobs/sha256", "attachments", "scratch"];
+
+/// Why a state directory cannot be claimed.
+#[derive(Debug, thiserror::Error)]
+pub enum StateDirError {
+    #[error("opening {path}")]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("another viz server is using {0}; stop it before starting this one")]
+    Busy(PathBuf),
+    #[error("locking {path}")]
+    Lock {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("checking {path}")]
+    Check {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "{database} is missing but {managed} still holds files; refusing to create an empty \
+         database that would delete them. Restore the database, or move the directory aside \
+         to start over."
+    )]
+    MissingDatabase { database: PathBuf, managed: PathBuf },
+}
 
 /// A claimed state directory. Dropping it releases the lock.
 #[derive(Debug)]
@@ -46,36 +75,34 @@ impl StateDir {
     /// # Errors
     /// Fails if another process holds the directory, or if the database is
     /// missing while managed files remain.
-    pub(super) fn claim(dir: &Path) -> anyhow::Result<Self> {
+    pub(super) fn claim(dir: &Path) -> Result<Self, StateDirError> {
         let path = dir.join(".lock");
         let lock = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
+            .map_err(|source| StateDirError::Open {
+                path: path.clone(),
+                source,
+            })?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => bail!(
-                "another viz server is using {}; stop it before starting this one",
-                dir.display()
-            ),
-            Err(TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("locking {}", path.display()));
-            }
+            Err(TryLockError::WouldBlock) => return Err(StateDirError::Busy(dir.to_owned())),
+            Err(TryLockError::Error(source)) => return Err(StateDirError::Lock { path, source }),
         }
         let database = dir.join(DATABASE);
         let fresh = !database
             .try_exists()
-            .with_context(|| format!("checking {}", database.display()))?;
+            .map_err(|source| StateDirError::Check {
+                path: database.clone(),
+                source,
+            })?;
         if fresh && let Some(managed) = MANAGED.iter().find(|name| has_entries(&dir.join(name))) {
-            bail!(
-                "{} is missing but {} still holds files; refusing to create an empty \
-                 database that would delete them. Restore the database, or move the \
-                 directory aside to start over.",
-                database.display(),
-                dir.join(managed).display(),
-            );
+            return Err(StateDirError::MissingDatabase {
+                database,
+                managed: dir.join(managed),
+            });
         }
         Ok(Self {
             _lock: lock,

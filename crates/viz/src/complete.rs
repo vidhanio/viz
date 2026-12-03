@@ -12,6 +12,7 @@ use clap_complete::{
     CompletionCandidate,
     env::{Bash, CompleteEnv, Elvish, EnvCompleter, Fish, Powershell, Shells, Zsh},
 };
+use serde::{Deserialize, Serialize};
 use viz_client::{
     Driver,
     protocol::{ListEnvironments, ListHarnesses, ListProjects, ListTasks, ListThreads},
@@ -135,7 +136,7 @@ fn candidate(value: impl Into<OsString>, help: &str) -> CompletionCandidate {
 /// Runs `request` against the configured server, offering nothing when it is
 /// unreachable or slow: a completion must never hang the shell.
 fn query(
-    request: impl AsyncFnOnce(&Driver) -> anyhow::Result<Vec<CompletionCandidate>>,
+    request: impl AsyncFnOnce(&Driver) -> Result<Vec<CompletionCandidate>, viz_client::Error>,
 ) -> Vec<CompletionCandidate> {
     let Ok(endpoint) = crate::endpoint(None) else {
         return Vec::new();
@@ -209,25 +210,24 @@ $env.config.completions.external.completer = do {{
         let records: Vec<_> = completions
             .iter()
             .filter(|candidate| !candidate.is_hide_set())
-            .map(|candidate| {
-                let mut record = serde_json::Map::new();
-                record.insert(
-                    "value".into(),
-                    candidate.get_value().to_string_lossy().into(),
-                );
-                if let Some(help) = candidate.get_help() {
-                    let help = help.to_string();
-                    record.insert(
-                        "description".into(),
-                        help.lines().next().unwrap_or_default().into(),
-                    );
-                }
-                serde_json::Value::Object(record)
+            .map(|candidate| Record {
+                value: candidate.get_value().to_string_lossy().into_owned(),
+                description: candidate
+                    .get_help()
+                    .and_then(|help| help.to_string().lines().next().map(str::to_owned)),
             })
             .collect();
         serde_json::to_writer(&mut *buf, &records)?;
         writeln!(buf)
     }
+}
+
+/// One completion, in the record shape nushell's external completers return.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 /// A nushell string literal.
@@ -252,11 +252,12 @@ mod tests {
                 &mut out,
             )
             .unwrap();
-        let records: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(records[0]["value"], "spawn");
+        let records: Vec<Record> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(records[0].value, "spawn");
         assert!(
-            records[0]["description"]
-                .as_str()
+            records[0]
+                .description
+                .as_deref()
                 .is_some_and(|text| !text.is_empty())
         );
     }

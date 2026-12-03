@@ -7,17 +7,19 @@ use std::{
     task::{Context as TaskContext, Poll},
 };
 
-use anyhow::{Context as _, Result};
 use tokio::{
     io::{self as tokio_io, AsyncWrite, Stdout},
     net::UnixStream,
     sync::Notify,
 };
 
-pub async fn bridge(path: &Path) -> Result<()> {
+pub async fn bridge(path: &Path) -> Result<(), crate::Failure> {
     let mut socket = UnixStream::connect(path)
         .await
-        .with_context(|| format!("connecting to server socket {}", path.display()))?;
+        .map_err(|source| crate::Failure::Connect {
+            path: path.to_owned(),
+            source,
+        })?;
     let finished = Notify::new();
     let mut stdio = tokio_io::join(
         tokio_io::stdin(),
@@ -28,7 +30,7 @@ pub async fn bridge(path: &Path) -> Result<()> {
     );
     tokio::select! {
         result = tokio_io::copy_bidirectional(&mut stdio, &mut socket) => {
-            result.context("bridging server socket")?;
+            result.map_err(crate::Failure::Bridge)?;
         }
         () = finished.notified() => {}
     }

@@ -127,10 +127,15 @@ pub(crate) fn blob_path(root: &Path, blob_id: &str) -> Result<PathBuf, Error> {
 
 impl BlobStore {
     /// Opens or creates the private (`0700`) blob root under `workspace_dir`.
-    pub(crate) fn open(workspace_dir: &Path, leases: Arc<ResourceLeases>) -> anyhow::Result<Self> {
+    pub(crate) fn open(
+        workspace_dir: &Path,
+        leases: Arc<ResourceLeases>,
+    ) -> Result<Self, super::OpenError> {
         let root = workspace_dir.join("blobs");
-        ensure_private_dir(&root)?;
-        ensure_private_dir(&root.join("uploads"))?;
+        for dir in [root.clone(), root.join("uploads")] {
+            ensure_private_dir(&dir)
+                .map_err(|source| super::OpenError::CreateDirectory { path: dir, source })?;
+        }
         Ok(Self { root, leases })
     }
 

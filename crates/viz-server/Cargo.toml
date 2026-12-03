@@ -12,7 +12,6 @@ viz-client.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }
 rusqlite_migration.workspace = true
 jiff.workspace = true
-anyhow.workspace = true
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 bytes.workspace = true

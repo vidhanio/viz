@@ -14,7 +14,7 @@ default = ["desktop"]
 desktop = ["dep:viz-desktop"]
 
 [dependencies]
-anyhow.workspace = true
+thiserror.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -28,6 +28,7 @@ viz-server.workspace = true
 viz-tui.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -24,7 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::{RwLock, RwLockReadGuard};
 use viz_protocol::ThreadId;
@@ -225,6 +224,26 @@ fn live_workspace_paths(db: &Connection) -> Result<(HashSet<String>, HashSet<Pat
     Ok((live_threads, live_paths))
 }
 
+/// A blob directory that could not be read while sweeping.
+#[derive(Debug, thiserror::Error)]
+#[error("reading {path}")]
+pub struct SweepError {
+    pub path: PathBuf,
+    #[source]
+    pub source: io::Error,
+}
+
+/// Why startup reconciliation stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum ReconcileError {
+    #[error("reading what the database references")]
+    Read(#[source] Error),
+    #[error(transparent)]
+    Sweep(#[from] SweepError),
+    #[error("the startup sweep panicked")]
+    Panicked(#[source] tokio::task::JoinError),
+}
+
 /// Startup reconciliation, before serving traffic: removes leftover temp
 /// files, blob files with no row, materialized attachment directories of
 /// deleted threads, and scratch directories no thread or project uses.
@@ -232,24 +251,25 @@ pub(super) async fn reconcile_startup(
     dir: &Path,
     blobs_root: &Path,
     db: &Database,
-) -> anyhow::Result<()> {
+) -> Result<(), ReconcileError> {
     let (known, live_threads, live_paths) = db
         .read(|db| {
             let (live_threads, live_paths) = live_workspace_paths(db)?;
             Ok((known_blobs(db)?, live_threads, live_paths))
         })
-        .await?;
+        .await
+        .map_err(ReconcileError::Read)?;
     let dir = dir.to_owned();
     let blobs_root = blobs_root.to_owned();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
         reconcile_blob_dir(&blobs_root.join("sha256"), &known, None)?;
         sweep_upload_temps(&blobs_root.join("uploads"));
         sweep_attachment_dirs(&dir.join("attachments"), &live_threads);
         sweep_scratch_dirs(&dir.join("scratch"), &live_paths);
         Ok(())
     })
-    .await??;
-    Ok(())
+    .await
+    .map_err(ReconcileError::Panicked)?
 }
 
 impl Workspace {
@@ -312,7 +332,7 @@ impl Workspace {
         })
         .await
         .map_err(|error| Error::unavailable(format!("blob collector failed: {error}")))?
-        .map_err(|error| Error::unavailable(format!("{error:#}")))
+        .map_err(Error::from)
     }
 
     /// Resumes explicit worktree removals left pending by interruption.
@@ -445,21 +465,24 @@ fn reconcile_blob_dir(
     sha_dir: &Path,
     known: &HashSet<String>,
     active: Option<&HashSet<String>>,
-) -> anyhow::Result<()> {
+) -> Result<(), SweepError> {
+    let failed = |path: &Path| {
+        let path = path.to_owned();
+        move |source| SweepError { path, source }
+    };
     let entries = match fs::read_dir(sha_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", sha_dir.display()));
-        }
+        Err(source) => return Err(failed(sha_dir)(source)),
     };
     for shard in entries {
-        let shard = shard?;
-        if !shard.file_type()?.is_dir() {
+        let shard = shard.map_err(failed(sha_dir))?;
+        let shard_path = shard.path();
+        if !shard.file_type().map_err(failed(&shard_path))?.is_dir() {
             continue;
         }
-        for entry in fs::read_dir(shard.path())? {
-            let entry = entry?;
+        for entry in fs::read_dir(&shard_path).map_err(failed(&shard_path))? {
+            let entry = entry.map_err(failed(&shard_path))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;

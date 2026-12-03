@@ -24,7 +24,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, bail};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use rusqlite_migration::{M, Migrations};
@@ -82,13 +81,54 @@ impl std::fmt::Debug for Database {
     }
 }
 
+/// Why the workspace database cannot be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum DatabaseError {
+    #[error("opening {path}")]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("migrating {path}")]
+    Migrate {
+        path: PathBuf,
+        #[source]
+        source: MigrateError,
+    },
+    #[error("starting the SQLite writer")]
+    Writer(#[source] std::io::Error),
+}
+
+/// Why a database cannot be brought to the current schema.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrateError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Migration(#[from] rusqlite_migration::Error),
+    #[error(
+        "the database is at Toasty migration {0}, older than viz's oldest supported schema (28)"
+    )]
+    TooOld(i64),
+}
+
 impl Database {
     /// Opens the database at `path`, creating and migrating it as needed, and
     /// starts the writer thread. Blocks on SQLite.
-    pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
-        let mut writer = connect(path, false)?;
-        migrate(&mut writer).with_context(|| format!("migrating {}", path.display()))?;
-        writer.pragma_update(None, "foreign_keys", true)?;
+    pub(crate) fn open(path: &Path) -> Result<Self, DatabaseError> {
+        let opening = |source| DatabaseError::Open {
+            path: path.to_owned(),
+            source,
+        };
+        let mut writer = connect(path, false).map_err(opening)?;
+        migrate(&mut writer).map_err(|source| DatabaseError::Migrate {
+            path: path.to_owned(),
+            source,
+        })?;
+        writer
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(opening)?;
         let (jobs, inbox) = mpsc::channel::<Job>();
         let thread = thread::Builder::new()
             .name("viz-sqlite".into())
@@ -97,7 +137,7 @@ impl Database {
                     job(&mut writer);
                 }
             })
-            .context("starting the SQLite writer")?;
+            .map_err(DatabaseError::Writer)?;
         Ok(Self {
             writer: Mutex::new(Some(jobs)),
             thread: Mutex::new(Some(thread)),
@@ -230,7 +270,7 @@ fn migrations() -> Migrations<'static> {
 }
 
 /// Brings the database at `connection` to the current schema.
-fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
+fn migrate(connection: &mut Connection) -> Result<(), MigrateError> {
     connection.pragma_update(None, "foreign_keys", false)?;
     adopt_toasty(connection)?;
     migrations().to_latest(connection)?;
@@ -240,7 +280,7 @@ fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
 /// Moves a database Toasty created onto `user_version`. Toasty's last two
 /// migrations left it at [`migrations`]'s baseline; the last one, which only
 /// dropped fork records, is applied here if missing.
-fn adopt_toasty(connection: &mut Connection) -> anyhow::Result<()> {
+fn adopt_toasty(connection: &mut Connection) -> Result<(), MigrateError> {
     let toasty: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__toasty_migrations')",
         [],
@@ -263,7 +303,7 @@ fn adopt_toasty(connection: &mut Connection) -> anyhow::Result<()> {
              SET session = json_set(session, '$.handoff', json_object('kind', 'reopened'))
              WHERE json_extract(session, '$.handoff.kind') = 'forked';",
         )?,
-        _ => bail!("the workspace database predates viz's oldest supported schema"),
+        latest => return Err(MigrateError::TooOld(latest)),
     }
     tx.execute_batch("DROP TABLE __toasty_migrations; PRAGMA user_version = 1;")?;
     tx.commit()?;

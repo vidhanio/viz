@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Workspace, reconcile::ScratchPermit, store};
+use super::{OpenError, Workspace, canonical, reconcile::ScratchPermit, store};
 use crate::{error::Error, workspace::decisions::placement};
 
 /// A private scratch directory provisioned before inserting a projectless
@@ -34,18 +34,25 @@ pub(super) async fn discard_unused(scratch: Option<PreparedScratch>, used: bool)
 
 /// Creates the scratch root in the state directory, which must lie outside
 /// Git so a scratch thread never runs inside someone's repository.
-pub(super) async fn root(state: &Path, cancel: &CancellationToken) -> anyhow::Result<PathBuf> {
+pub(super) async fn root(state: &Path, cancel: &CancellationToken) -> Result<PathBuf, OpenError> {
     match viz_git::Repository::discover(state, cancel).await {
         Err(viz_git::Error::NotRepository) => {}
-        Ok(_) => anyhow::bail!(
-            "the state directory {} must be outside Git, where scratch threads run",
-            state.display()
-        ),
-        Err(error) => return Err(error.into()),
+        Ok(_) => return Err(OpenError::StateInGit(state.to_owned())),
+        Err(source) => {
+            return Err(OpenError::Git {
+                path: state.to_owned(),
+                source,
+            });
+        }
     }
     let root = state.join("scratch");
-    tokio::fs::create_dir_all(&root).await?;
-    Ok(tokio::fs::canonicalize(&root).await?)
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(|source| OpenError::CreateDirectory {
+            path: root.clone(),
+            source,
+        })?;
+    canonical(&root).await
 }
 
 impl Workspace {

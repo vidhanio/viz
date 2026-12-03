@@ -69,6 +69,8 @@ pub(crate) enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
+    Sweep(#[from] crate::workspace::SweepError),
+    #[error(transparent)]
     Git(#[from] viz_git::Error),
     /// A harness operation failed.
     #[error(transparent)]
@@ -140,6 +142,7 @@ impl Error {
             | Self::Corrupt(_)
             | Self::Json(_)
             | Self::Io(_)
+            | Self::Sweep(_)
             | Self::Harness(_) => Kind::Internal,
         }
     }

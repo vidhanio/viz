@@ -2,7 +2,6 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::Result;
 use axum::extract::ws::Message;
 use bytes::Bytes;
 use tokio::{sync::mpsc, task::JoinSet};
@@ -11,7 +10,9 @@ use viz_protocol::{
     encode_content_frame, limits,
 };
 
-use super::Server;
+use super::{Server, session::SessionError};
+
+type Result<T, E = SessionError> = std::result::Result<T, E>;
 use crate::{error::Error, rpc::CallCtx, wire::error_code};
 
 const MAX_CONTENT_REQUESTS: usize = 8;

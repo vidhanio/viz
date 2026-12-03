@@ -38,7 +38,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Context as _;
 use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, RunId, ThreadId};
@@ -46,6 +45,7 @@ use viz_protocol::{EntryId, RunId, ThreadId};
 pub(crate) use self::{
     blobs::StagedUpload,
     notifications::{Change, EntityChange, LiveUpdate, WatchLease},
+    reconcile::SweepError,
     tasks::{Delegation, Outcome, StoredTask},
 };
 use self::{
@@ -104,16 +104,64 @@ impl std::fmt::Debug for Workspace {
     }
 }
 
+/// Why the workspace cannot be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("creating {path}")]
+    CreateDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("resolving {path}")]
+    Resolve {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    StateDir(#[from] state_dir::StateDirError),
+    #[error(transparent)]
+    Database(#[from] db::DatabaseError),
+    #[error("the state directory {0} must be outside Git, where scratch threads run")]
+    StateInGit(PathBuf),
+    #[error("checking whether {path} is in a Git repository")]
+    Git {
+        path: PathBuf,
+        #[source]
+        source: viz_git::Error,
+    },
+    #[error(transparent)]
+    Reconcile(#[from] reconcile::ReconcileError),
+    #[error("recovering interrupted runs")]
+    Recover(#[source] Error),
+    #[error("a blocking startup step panicked")]
+    Panicked(#[from] tokio::task::JoinError),
+}
+
+/// `path`, resolved, for startup.
+async fn canonical(path: &Path) -> Result<PathBuf, OpenError> {
+    tokio::fs::canonicalize(path)
+        .await
+        .map_err(|source| OpenError::Resolve {
+            path: path.to_owned(),
+            source,
+        })
+}
+
 impl Workspace {
-    pub(crate) async fn open(config: &Config) -> anyhow::Result<Arc<Self>> {
+    pub(crate) async fn open(config: &Config) -> Result<Arc<Self>, OpenError> {
         let dir = config.state_dir.join(&config.environment);
         tokio::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
             .await
-            .with_context(|| format!("creating workspace directory {}", dir.display()))?;
-        let dir = tokio::fs::canonicalize(&dir).await?;
+            .map_err(|source| OpenError::CreateDirectory {
+                path: dir.clone(),
+                source,
+            })?;
+        let dir = canonical(&dir).await?;
         let state = {
             let dir = dir.clone();
             tokio::task::spawn_blocking(move || state_dir::StateDir::claim(&dir)).await??
@@ -121,8 +169,11 @@ impl Workspace {
         let worktrees = dir.join("worktrees");
         tokio::fs::create_dir_all(&worktrees)
             .await
-            .with_context(|| format!("creating worktree directory {}", worktrees.display()))?;
-        let worktrees = tokio::fs::canonicalize(&worktrees).await?;
+            .map_err(|source| OpenError::CreateDirectory {
+                path: worktrees.clone(),
+                source,
+            })?;
+        let worktrees = canonical(&worktrees).await?;
         let cwd = tokio::fs::canonicalize(&config.cwd)
             .await
             .unwrap_or_else(|_| config.cwd.clone());
@@ -131,9 +182,12 @@ impl Workspace {
         let path = state.database().to_owned();
         let (db, identity) = tokio::task::spawn_blocking(move || {
             let db = Database::open(&path)?;
-            let identity = state_dir::DbIdentity::of(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            anyhow::Ok((db, identity))
+            let identity =
+                state_dir::DbIdentity::of(&path).map_err(|source| OpenError::Resolve {
+                    path: path.clone(),
+                    source,
+                })?;
+            Ok::<_, OpenError>((db, identity))
         })
         .await??;
         let closing = CancellationToken::new();
@@ -141,7 +195,9 @@ impl Workspace {
         if !state.is_fresh() {
             reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
         }
-        db.write(|tx| runs::recover(tx)).await?;
+        db.write(|tx| runs::recover(tx))
+            .await
+            .map_err(OpenError::Recover)?;
         Ok(Arc::new(Self {
             db,
             state,

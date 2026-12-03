@@ -229,7 +229,7 @@ impl Workspace {
                     _ => viz_protocol::RunErrorKind::General,
                 };
                 RunFailure {
-                    message: format!("{:#}", anyhow::Error::new(error)),
+                    message: viz_client::present::report(&error),
                     kind,
                 }
             }),

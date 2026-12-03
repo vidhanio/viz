@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -18,6 +17,41 @@ const OUTGOING_FRAME_CAPACITY: usize = 32;
 const OUTGOING_BULK_CAPACITY: usize = 8;
 pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Why a client session, or one leg of a proxy, ended.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SessionError {
+    #[error("the server stopped during hello")]
+    Stopped,
+    #[error("the WebSocket {0} deadline elapsed")]
+    Deadline(&'static str),
+    #[error(transparent)]
+    Socket(#[from] axum::Error),
+    #[error(transparent)]
+    Peer(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("unexpected raw peer frame")]
+    RawFrame,
+    #[error("the {0} input queue is full or closed")]
+    QueueFull(&'static str),
+    #[error("the other end of the session went away")]
+    Disconnected,
+    #[error("the workspace notifier stopped")]
+    NotifierStopped,
+    #[error("encoding a message")]
+    Encode(#[from] serde_json::Error),
+    #[error("encoding a content frame")]
+    Frame(#[from] viz_protocol::ContentFrameError),
+    #[error(transparent)]
+    Workspace(#[from] crate::error::Error),
+}
+
+impl<T> From<mpsc::error::SendError<T>> for SessionError {
+    fn from(_: mpsc::error::SendError<T>) -> Self {
+        Self::Disconnected
+    }
+}
+
+type Result<T, E = SessionError> = std::result::Result<T, E>;
+
 pub(super) async fn send_hello<S, M>(
     socket: &mut S,
     message: M,
@@ -25,12 +59,12 @@ pub(super) async fn send_hello<S, M>(
 ) -> Result<()>
 where
     S: Sink<M> + Unpin,
-    S::Error: Into<anyhow::Error>,
+    S::Error: Into<SessionError>,
 {
     tokio::select! {
-        () = stop.cancelled() => anyhow::bail!("server stopped during hello"),
+        () = stop.cancelled() => Err(SessionError::Stopped),
         result = timeout(SOCKET_WRITE_TIMEOUT, socket.send(message)) => {
-            result?.map_err(Into::into)
+            result.map_err(|_| SessionError::Deadline("hello"))?.map_err(Into::into)
         }
     }
 }
@@ -67,7 +101,7 @@ pub(super) async fn run_split<S, M, R>(
 ) -> Result<()>
 where
     S: Sink<M> + Unpin,
-    S::Error: Into<anyhow::Error>,
+    S::Error: Into<SessionError>,
     R: Stream + Unpin,
     R::Item: IntoFrame,
 {
@@ -105,7 +139,7 @@ impl IntoFrame
             PeerFrame::Close(_) => Message::Close(None),
             PeerFrame::Ping(bytes) => Message::Ping(bytes),
             PeerFrame::Pong(bytes) => Message::Pong(bytes),
-            PeerFrame::Frame(_) => anyhow::bail!("unexpected raw peer frame"),
+            PeerFrame::Frame(_) => return Err(SessionError::RawFrame),
         })
     }
 }
@@ -122,7 +156,7 @@ where
 {
     while let Some(frame) = timeout(SOCKET_IDLE_TIMEOUT, read.next())
         .await
-        .context("WebSocket receive deadline elapsed")?
+        .map_err(|_| SessionError::Deadline("receive"))?
     {
         match frame.into_frame()? {
             Message::Close(_) => break,
@@ -130,10 +164,10 @@ where
             Message::Pong(_) => {}
             Message::Text(text) => incoming
                 .try_send(text)
-                .context("RPC input queue full or closed")?,
+                .map_err(|_| SessionError::QueueFull("RPC"))?,
             Message::Binary(bytes) => binary
                 .try_send(bytes)
-                .context("content input queue full or closed")?,
+                .map_err(|_| SessionError::QueueFull("content"))?,
         }
     }
     Ok(())
@@ -148,7 +182,7 @@ async fn write_frames<S, M>(
 ) -> Result<()>
 where
     S: Sink<M> + Unpin,
-    S::Error: Into<anyhow::Error>,
+    S::Error: Into<SessionError>,
 {
     let mut timer = interval_at(Instant::now() + SOCKET_PING_INTERVAL, SOCKET_PING_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -173,7 +207,7 @@ where
             }
         })
         .await
-        .context("WebSocket write deadline elapsed")?
+        .map_err(|_| SessionError::Deadline("write"))?
         .map_err(Into::into)?;
     }
 }
