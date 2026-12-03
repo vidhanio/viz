@@ -397,32 +397,27 @@ impl Desktop {
             return true;
         }
         let harnesses = self.model.harnesses().to_vec();
-        let project_default = self
+        let project = self
             .model
             .selection
             .new_thread()
             .and_then(|draft| draft.project.as_deref())
             .and_then(|path| self.model.cache().project(path))
-            .and_then(|project| project.settings.default_harness.clone());
+            .cloned();
         let Some(draft) = self.model.ensure_editable_launch() else {
             return false;
         };
-        if crate::state::shell::resolve_harness(
+        let launching = viz_client::placement::launch_harness(
             draft.harness.as_deref(),
-            project_default.as_deref(),
+            project.as_ref(),
             &harnesses,
-        )
-        .is_none_or(|h| h.id != row.harness)
-        {
+        );
+        if launching.is_none_or(|harness| harness.id != row.harness) {
             draft.harness = Some(row.harness.clone());
             draft.options.clear();
         }
         draft.options.insert(id.clone(), chosen);
-        let Some(harness) = crate::state::shell::resolve_harness(
-            draft.harness.as_deref(),
-            project_default.as_deref(),
-            &harnesses,
-        ) else {
+        let Some(harness) = harnesses.iter().find(|harness| harness.id == row.harness) else {
             return true;
         };
         let (stale, fetch) = match ModelPicker::new(OptionTarget::Draft(draft), &harness.options) {

@@ -460,21 +460,23 @@ impl App {
             .find(|request| matches!(request.state, RequestState::Pending))
     }
 
-    /// The harness a new thread would use.
+    /// The open thread's harness, or the one a new thread would launch with.
     pub fn harness(&self) -> Option<&Harness> {
-        let id = self
-            .state
-            .as_ref()
-            .map(|state| state.harness.as_str())
-            .or(self.settings.harness.as_deref());
-        id.map_or_else(
-            || {
-                self.harnesses
-                    .iter()
-                    .find(|harness| harness.default)
-                    .or_else(|| self.harnesses.first())
-            },
-            |id| self.harnesses.iter().find(|harness| harness.id == id),
+        if let Some(state) = &self.state {
+            return self
+                .harnesses
+                .iter()
+                .find(|harness| harness.id == state.harness);
+        }
+        let project = self
+            .settings
+            .project
+            .as_deref()
+            .and_then(|path| self.workspace.as_ref()?.project(path));
+        viz_client::placement::launch_harness(
+            self.settings.harness.as_deref(),
+            project,
+            &self.harnesses,
         )
     }
 

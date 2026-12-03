@@ -521,17 +521,18 @@ impl Model {
             })
     }
 
-    /// Resolves the effective harness for a launch draft or the Home composer:
-    /// explicit draft choice (when configured) -> project default harness
-    /// (when configured) -> server default -> first configured harness.
+    /// The harness a launch draft or the Home composer would start, as
+    /// [`viz_client::placement::launch_harness`] resolves it.
     #[must_use]
     pub fn resolve_launch_harness(&self, draft: Option<&NewThread>) -> Option<&Harness> {
-        let chosen = draft.and_then(|thread| thread.harness.as_deref());
-        let project_default = draft
+        let project = draft
             .and_then(|thread| thread.project.as_deref())
-            .and_then(|path| self.cache().project(path))
-            .and_then(|project| project.settings.default_harness.as_deref());
-        shell::resolve_harness(chosen, project_default, self.harnesses())
+            .and_then(|path| self.cache().project(path));
+        viz_client::placement::launch_harness(
+            draft.and_then(|thread| thread.harness.as_deref()),
+            project,
+            self.harnesses(),
+        )
     }
 
     /// Whether any non-archived thread in the active environment is unread.

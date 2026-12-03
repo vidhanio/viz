@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use viz_client::protocol::{
-    DraftId, EntryId, Environment, Harness, OptionValue, Project, ThreadId, WorktreeTarget,
+    DraftId, EntryId, Environment, OptionValue, Project, ThreadId, WorktreeTarget,
 };
 
 use super::{
@@ -259,22 +259,6 @@ impl NewThread {
         self.worktree = None;
         self.remote_base = false;
     }
-}
-
-/// Resolves the active harness from `runners`: explicit `chosen` id first,
-/// then `project_default`, then the server-marked default harness, then the
-/// first configured harness.
-#[must_use]
-pub fn resolve_harness<'a>(
-    chosen: Option<&str>,
-    project_default: Option<&str>,
-    runners: &'a [Harness],
-) -> Option<&'a Harness> {
-    chosen
-        .and_then(|id| runners.iter().find(|runner| runner.id == id))
-        .or_else(|| project_default.and_then(|id| runners.iter().find(|runner| runner.id == id)))
-        .or_else(|| runners.iter().find(|runner| runner.default))
-        .or_else(|| runners.first())
 }
 
 /// Destination currently presented in the main pane.

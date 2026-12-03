@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use viz_protocol::{OptionValue, Project, ThreadId, ThreadSummary, WorktreeTarget};
+use viz_protocol::{Harness, OptionValue, Project, ThreadId, ThreadSummary, WorktreeTarget};
 
 /// Choices for a thread that has not been launched yet.
 #[derive(Debug, Clone, Default)]
@@ -22,6 +22,25 @@ pub struct LaunchSettings {
     pub worktree: Option<WorktreeTarget>,
     /// Other harness options by id.
     pub options: BTreeMap<String, OptionValue>,
+}
+
+/// The harness a new thread launches with, as the server chooses it.
+///
+/// The explicit choice wins, then the project's default, then the server's
+/// default (the only harness when just one is configured). `None` when none
+/// applies: the server refuses that launch, so the user must choose.
+#[must_use]
+pub fn launch_harness<'a>(
+    chosen: Option<&str>,
+    project: Option<&Project>,
+    harnesses: &'a [Harness],
+) -> Option<&'a Harness> {
+    chosen
+        .or_else(|| project?.settings.default_harness.as_deref())
+        .map_or_else(
+            || harnesses.iter().find(|harness| harness.default),
+            |id| harnesses.iter().find(|harness| harness.id == id),
+        )
 }
 
 /// Chooses the project for new threads and whether it must be registered.
