@@ -418,8 +418,8 @@ pub fn active_model_value<'a>(
 #[cfg(test)]
 mod tests {
     use viz_client::protocol::{
-        DependentChoice, DependentOption, HarnessIcon, HarnessStatus, Lifecycle, OptionChoice,
-        OptionKind, Shelf, Task, TaskStatus, ThreadStatus, ThreadSummary, WorkspaceSnapshot,
+        DependentChoice, DependentOption, HarnessIcon, Lifecycle, OptionChoice, OptionKind, Shelf,
+        Task, TaskStatus, ThreadStatus, ThreadSummary, WorkspaceSnapshot,
     };
 
     use super::*;
@@ -430,8 +430,6 @@ mod tests {
             name: "Claude Code".into(),
             icon: HarnessIcon::Claude,
             default: true,
-            status: HarnessStatus::Ready,
-            checked_at: None,
             options: vec![ConfigOption {
                 id: "model".into(),
                 name: "Model".into(),

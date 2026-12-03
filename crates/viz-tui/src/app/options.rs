@@ -10,9 +10,9 @@ use viz_client::{
     present,
     protocol::{
         Attention, ConfigOption, ConfigureThread, DeleteThread, DependentChoice, DependentOption,
-        EnvironmentStatus, GitBranch, Harness, HarnessSession, HarnessStatus, ImportSession,
-        MoveThread, OptionChoice, OptionKind, OptionValue, RemoveWorktree, SearchHit, Shelf,
-        ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
+        EnvironmentStatus, GitBranch, Harness, HarnessSession, ImportSession, MoveThread,
+        OptionChoice, OptionKind, OptionValue, RemoveWorktree, SearchHit, Shelf, ThreadStatus,
+        ThreadSummary, Worktree, WorktreeTarget,
     },
 };
 
@@ -363,16 +363,11 @@ impl App {
                     } else {
                         display.to_owned()
                     };
-                    let detail = [
-                        choice.group.clone(),
-                        choice.description.clone(),
-                        (!matches!(harness.status, HarnessStatus::Ready))
-                            .then(|| status_label(&harness.status)),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" · ");
+                    let detail = [choice.group.clone(), choice.description.clone()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
                     items.push(Item {
                         label,
                         detail,
@@ -386,14 +381,11 @@ impl App {
                     });
                 }
             } else {
-                let detail = [
-                    Some(status_label(&harness.status)),
-                    harness.default.then(|| "default".to_owned()),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
+                let detail = if harness.default {
+                    "default".to_owned()
+                } else {
+                    String::new()
+                };
                 items.push(Item {
                     label: harness.name.clone(),
                     detail,
@@ -762,7 +754,7 @@ impl App {
             .iter()
             .map(|harness| Item {
                 label: harness.name.clone(),
-                detail: status_label(&harness.status),
+                detail: String::new(),
                 preview: None,
                 current: current == Some(harness.id.as_str()),
                 value: Choice::ImportHarness(harness.id.clone()),
@@ -1361,20 +1353,6 @@ fn value_name(option: &ConfigOption) -> String {
             .iter()
             .find(|choice| choice.value == *value)
             .map_or_else(|| value.clone(), |choice| choice.name.clone()),
-    }
-}
-
-fn status_label(status: &HarnessStatus) -> String {
-    match status {
-        HarnessStatus::Ready => "ready".to_owned(),
-        HarnessStatus::Unchecked => "not checked yet".to_owned(),
-        HarnessStatus::NotInstalled { .. } => "not installed".to_owned(),
-        HarnessStatus::SignedOut { .. } => "signed out".to_owned(),
-        HarnessStatus::LimitReached { reset, .. } => reset.as_ref().map_or_else(
-            || "limit reached".to_owned(),
-            |reset| format!("limit reached, {reset}"),
-        ),
-        HarnessStatus::Failed { message } => message.clone(),
     }
 }
 

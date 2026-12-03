@@ -8,7 +8,7 @@ use viz_client::protocol::{ConfigOption, OptionChoice};
 
 use super::{
     Catalog, Model, ModelMenuState, ModelRef, PickerScope, RailTab, catalogs, choice_group,
-    filter::FuzzyRanker, model_name, picker_scope, provider_name, status_usable,
+    filter::FuzzyRanker, model_name, picker_scope, provider_name,
 };
 
 /// Groups longer than this fold behind "Show more" while browsing.
@@ -147,7 +147,7 @@ pub fn picker_list<'a>(model: &'a Model) -> Option<PickerList<'a>> {
         ModelRow {
             selected: selected.as_ref() == Some(&model),
             favorite: favorites.contains(&model.favorite_key()),
-            disabled: (scope.locked && !catalog.own) || !status_usable(catalog.status),
+            disabled: scope.locked && !catalog.own,
             harness_name: catalog.name,
             label: model_name(choice),
             tag: None,
@@ -184,7 +184,7 @@ pub fn picker_list<'a>(model: &'a Model) -> Option<PickerList<'a>> {
     {
         match catalog.model_option() {
             Some(option) => grouped(catalog, option, state, &row, &mut items),
-            None if catalog.options.is_empty() && status_usable(catalog.status) => {
+            None if catalog.options.is_empty() => {
                 empty = Some(ListEmpty::Loading);
             }
             None => empty = Some(ListEmpty::NoModels),

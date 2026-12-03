@@ -8,12 +8,9 @@ use rune::{Align, El, TextEdit, col, icon, row, text};
 use super::{FIELD, HEADER_HEIGHT, MODEL_LIST};
 use crate::{
     app::Desktop,
-    state::{
-        ListEmpty, ListItem, ModelRow, PickerColumn, PickerList, RailTab, status_note,
-        status_usable,
-    },
+    state::{ListEmpty, ListItem, ModelRow, PickerColumn, PickerList, RailTab},
     theme::{ICON, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S20, S24, S28, S32, Theme},
-    ui::{self, Tone},
+    ui,
 };
 
 /// Ring target for rows when the keyboard is in another column: a key no
@@ -64,9 +61,6 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
         .px(S8)
         .py(S6)
         .instant_changes();
-    if let Some(banner) = banner(list, t) {
-        content = content.child(banner.mb(S6));
-    }
     let favorites = !list.searching && list.tab == RailTab::Favorites;
     let mut index = 0;
     for item in &list.items {
@@ -108,30 +102,6 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
             content,
             t,
         ))
-}
-
-fn banner(list: &PickerList<'_>, t: &Theme) -> Option<El> {
-    let RailTab::Harness(id) = &list.tab else {
-        return None;
-    };
-    if list.searching {
-        return None;
-    }
-    let catalog = list.catalog(id)?;
-    let (title, detail) = status_note(catalog.status)?;
-    let tone = if status_usable(catalog.status) {
-        Tone::Warning
-    } else {
-        Tone::Danger
-    };
-    Some(
-        rune_kit::Card::new()
-            .accent(tone.color(t))
-            .title(title, Some(tone.glyph()))
-            .description(detail)
-            .build(&t.k)
-            .key(format!("model-status-{id}")),
-    )
 }
 
 fn model_row(

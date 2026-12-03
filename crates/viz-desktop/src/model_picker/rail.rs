@@ -10,7 +10,7 @@ use super::FIELD;
 use crate::{
     app::Desktop,
     motion,
-    state::{Catalog, PickerColumn, PickerList, RailTab, status_note, status_usable},
+    state::{PickerColumn, PickerList, RailTab},
     theme::{HAIRLINE, MODEL_PICKER_RAIL_WIDTH, RADIUS_CONTROL, RADIUS_PILL, S2, S4, S20, Theme},
     ui,
 };
@@ -22,14 +22,13 @@ const PILL_W: f32 = 3.0;
 const PILL_H: f32 = S20;
 /// Resting opacity of an inactive, usable harness.
 const REST: f32 = 0.72;
-/// Opacity of a harness that cannot run.
+/// Opacity of a harness locked out of the scope.
 const UNUSABLE: f32 = 0.40;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabState {
     Active,
     Idle,
-    Unusable,
     Locked,
 }
 
@@ -78,8 +77,6 @@ pub(super) fn rail(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
         let tab = RailTab::Harness(catalog.id.to_owned());
         let state = if locked_out {
             TabState::Locked
-        } else if !status_usable(catalog.status) {
-            TabState::Unusable
         } else if list.tab == tab {
             TabState::Active
         } else {
@@ -89,7 +86,7 @@ pub(super) fn rail(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
         let label = if locked_out {
             format!("{} — Start a new thread to use", catalog.name)
         } else {
-            tooltip(catalog)
+            catalog.name.to_owned()
         };
         rail = rail.child(button(
             tab,
@@ -103,14 +100,6 @@ pub(super) fn rail(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
         ));
     }
     rail
-}
-
-fn tooltip(catalog: &Catalog<'_>) -> String {
-    match status_note(catalog.status) {
-        Some((title, detail)) if detail.is_empty() => format!("{} — {title}", catalog.name),
-        Some((title, detail)) => format!("{} — {title}: {detail}", catalog.name),
-        None => catalog.name.to_owned(),
-    }
 }
 
 #[expect(
@@ -130,7 +119,7 @@ fn button(
     let active = state == TabState::Active;
     let selectable = state != TabState::Locked;
     let opacity = match state {
-        TabState::Locked | TabState::Unusable => UNUSABLE,
+        TabState::Locked => UNUSABLE,
         TabState::Active => 1.0,
         TabState::Idle => REST,
     };

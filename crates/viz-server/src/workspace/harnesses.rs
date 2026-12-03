@@ -1,20 +1,20 @@
-//! The harness catalogue: what each configured harness offers and whether it
-//! can run threads.
+//! The harness catalogue: what each configured harness offers.
 //!
-//! The list answers from what the last check stored. Checks run in the
-//! background, one at a time per harness, when a harness was never checked or
-//! its result is old; a turn that fails because the user is signed out or out
-//! of usage records that at once. Each change is announced, so clients list
-//! harnesses again.
+//! The list answers from the stored catalogue. A refresh runs in the
+//! background, one at a time per harness, when a catalogue was never fetched
+//! or is an hour old; a failed refresh is retried after five minutes. Each
+//! refresh is announced, so clients list harnesses again. Whether a harness
+//! can run is not tracked: a turn that fails says why in its own transcript.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, params};
-use viz_protocol::{HarnessIcon, HarnessStatus, ThreadId};
+use rusqlite::params;
+use viz_protocol::HarnessIcon;
 
 use super::{
     Workspace,
@@ -27,17 +27,18 @@ use crate::{
     wire::{ConfigOption, Harness},
 };
 
-/// How long a check stands, in milliseconds: a working harness is checked
-/// hourly, one with a problem every five minutes.
-const READY_FOR: i64 = 60 * 60 * 1000;
-const PROBLEM_FOR: i64 = 5 * 60 * 1000;
+/// How long a fetched catalogue stands, in milliseconds.
+const FRESH_FOR: i64 = 60 * 60 * 1000;
+/// How long to wait before retrying a failed refresh.
+const RETRY_AFTER: Duration = Duration::from_mins(5);
 
-/// Harnesses with a check under way.
+/// Refreshes under way, and when each harness's last refresh failed.
 #[derive(Default)]
-pub(super) struct Checks(Mutex<HashSet<String>>);
+pub(super) struct Checks(Mutex<HashMap<String, Option<Instant>>>);
 
 impl Workspace {
-    /// Every configured harness as last checked. Starts checks for the stale.
+    /// Every configured harness's stored catalogue. Starts refreshes for the
+    /// stale.
     pub(super) async fn list_harnesses(self: &Arc<Self>) -> Result<Vec<Harness>, Error> {
         let now = store::now();
         let names = store::json(&self.harnesses.keys().collect::<Vec<_>>())?;
@@ -45,39 +46,31 @@ impl Workspace {
             .db
             .read(move |db| {
                 let mut query = db.prepare_cached(
-                    "SELECT names.value, catalogs.data, catalogs.commands, states.status, states.checked_at
+                    "SELECT names.value, catalogs.data, catalogs.commands, catalogs.checked_at
                      FROM json_each(?1) AS names
-                     LEFT JOIN harness_catalogs AS catalogs ON catalogs.name = names.value
-                     LEFT JOIN harness_status AS states ON states.name = names.value",
+                     LEFT JOIN harness_catalogs AS catalogs ON catalogs.name = names.value",
                 )?;
-                Ok(query.query_map([names], |row| {
-                    let catalog = row.get::<_, Option<String>>(1)?
-                        .and_then(|data| serde_json::from_str::<viz_acp::Catalog>(&data).ok());
-                    let commands = row.get::<_, Option<String>>(2)?
-                        .and_then(|data| serde_json::from_str(&data).ok())
-                        .unwrap_or_default();
-                    let status = row.get::<_, Option<String>>(3)?
-                        .and_then(|data| serde_json::from_str(&data).ok());
-                    let checked_at = row.get::<_, Option<i64>>(4)?;
-                    Ok((row.get::<_, String>(0)?, catalog, status.zip(checked_at), commands))
-                })?.collect::<rusqlite::Result<Vec<_>>>()?)
+                Ok(query
+                    .query_map([names], |row| {
+                        let catalog = row
+                            .get::<_, Option<String>>(1)?
+                            .and_then(|data| serde_json::from_str::<viz_acp::Catalog>(&data).ok());
+                        let commands = row
+                            .get::<_, Option<String>>(2)?
+                            .and_then(|data| serde_json::from_str(&data).ok())
+                            .unwrap_or_default();
+                        let checked_at = row.get::<_, Option<i64>>(3)?;
+                        Ok((row.get::<_, String>(0)?, catalog, checked_at, commands))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await?;
         let mut harnesses = Vec::with_capacity(stored.len());
-        for (name, catalog, saved_status, commands) in stored {
+        for (name, catalog, checked_at, commands) in stored {
             let Some(config) = self.harnesses.get(&name) else {
                 continue;
             };
-            let (status, checked_at) = saved_status
-                .map_or((HarnessStatus::Unchecked, None), |(status, at)| {
-                    (status, Some(at))
-                });
-            let stale_after = if status == HarnessStatus::Ready {
-                READY_FOR
-            } else {
-                PROBLEM_FOR
-            };
-            if checked_at.is_none_or(|at| now - at > stale_after) {
+            if checked_at.is_none_or(|at| now - at > FRESH_FOR) {
                 self.check(&name);
             }
             let options = catalog.map_or_else(Vec::new, |catalog| catalog.options(config, None));
@@ -86,8 +79,6 @@ impl Workspace {
                 default: self.default_harness.as_deref() == Some(name.as_str()),
                 icon: icon(&config.command),
                 id: name,
-                status,
-                checked_at,
                 options,
                 commands,
             });
@@ -96,100 +87,62 @@ impl Workspace {
         Ok(harnesses)
     }
 
-    /// Checks a harness in the background unless a check is under way.
+    /// Refreshes a harness's catalogue in the background unless one is under
+    /// way or the last one failed recently.
     fn check(self: &Arc<Self>, name: &str) {
-        if !self
-            .checks
-            .0
-            .lock()
-            .expect("workspace lock poisoned")
-            .insert(name.to_owned())
         {
-            return;
+            let mut checks = self.checks.0.lock().expect("workspace lock poisoned");
+            match checks.get(name) {
+                Some(None) => return,
+                Some(Some(failed)) if failed.elapsed() < RETRY_AFTER => return,
+                _ => {}
+            }
+            checks.insert(name.to_owned(), None);
         }
         let workspace = Arc::clone(self);
         let name = name.to_owned();
         self.jobs.spawn(async move {
-            if let Err(error) = workspace.run_check(&name).await {
-                tracing::warn!(harness = %name, %error, "checking an ACP harness");
+            let result = workspace.run_check(&name).await;
+            let mut checks = workspace.checks.0.lock().expect("workspace lock poisoned");
+            match result {
+                Ok(()) => {
+                    checks.remove(&name);
+                }
+                Err(error) => {
+                    tracing::warn!(harness = %name, %error, "refreshing an ACP harness catalogue");
+                    checks.insert(name, Some(Instant::now()));
+                }
             }
-            workspace
-                .checks
-                .0
-                .lock()
-                .expect("workspace lock poisoned")
-                .remove(&name);
         });
     }
 
-    async fn run_check(&self, name: &str) -> Result<(), Error> {
+    async fn run_check(self: &Arc<Self>, name: &str) -> Result<(), Error> {
         let (_, config) = self.harness(Some(name))?;
         let name_owned = name.to_owned();
         let stored = self
             .db
             .read(move |db| load_catalog(db, &name_owned))
             .await?;
-        let checked = acp::refresh(
+        let catalog = acp::refresh(
             &self.harness_processes,
             config,
             self.default_cwd(),
             stored.as_ref(),
         )
-        .await;
-        let name_owned = name.to_owned();
+        .await?;
+        let name = name.to_owned();
+        let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
-                let status = match checked {
-                    Ok(catalog) => {
-                        save_catalog(tx, &name_owned, &catalog)?;
-                        HarnessStatus::Ready
-                    }
-                    Err(error) => {
-                        acp::availability(&error).unwrap_or_else(|| HarnessStatus::Failed {
-                            message: error.to_string(),
-                        })
-                    }
-                };
-                save_status(tx, &name_owned, &status)
-            })
-            .await?;
-        self.harnesses_changed();
-        Ok(())
-    }
-
-    /// Records what a thread's failed turn says about its harness.
-    pub(super) async fn harness_failed(&self, thread: ThreadId, error: &Error) {
-        let Error::Harness(error) = error else {
-            return;
-        };
-        let Ok(name) = self
-            .db
-            .read(move |db| {
-                Ok(store::StoredThread::require(db, thread)?
-                    .into_binding()
-                    .harness)
+                save_catalog(tx, &name, &catalog)?;
+                tx.execute(
+                    "UPDATE harness_catalogs SET checked_at = ?2 WHERE name = ?1",
+                    params![name, store::now()],
+                )?;
+                tx.after(move || ws.harnesses_changed());
+                Ok(())
             })
             .await
-        else {
-            return;
-        };
-        let Some(
-            status @ (HarnessStatus::NotInstalled { .. }
-            | HarnessStatus::SignedOut { .. }
-            | HarnessStatus::LimitReached { .. }),
-        ) = acp::availability(error)
-        else {
-            return;
-        };
-        let name_for_write = name.clone();
-        if let Err(error) = self
-            .db
-            .write(move |tx| save_status(tx, &name_for_write, &status))
-            .await
-        {
-            tracing::warn!(harness = %name, %error, "recording an ACP harness status");
-        }
-        self.harnesses_changed();
     }
 
     /// The options a new thread with `model` starts with, learning them from
@@ -237,14 +190,4 @@ fn icon(command: &str) -> HarnessIcon {
         name if name.starts_with("pi") => HarnessIcon::Pi,
         _ => HarnessIcon::Acp,
     }
-}
-
-fn save_status(db: &Connection, name: &str, status: &HarnessStatus) -> Result<(), Error> {
-    db.execute(
-        "INSERT INTO harness_status (name, status, checked_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT (name) DO UPDATE SET status = excluded.status,
-            checked_at = excluded.checked_at",
-        params![name, store::json(status)?, store::now()],
-    )?;
-    Ok(())
 }

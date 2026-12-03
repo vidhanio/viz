@@ -3,7 +3,7 @@
 use agent_client_protocol::ErrorCode;
 use serde_json::Value;
 use thiserror::Error;
-use viz_protocol::HarnessStatus;
+use viz_protocol::RunErrorKind;
 
 use crate::Error;
 
@@ -70,34 +70,19 @@ fn protocol_failure(source: &agent_client_protocol::Error, prose: &str) -> TurnF
     }
 }
 
-/// What an error says about whether the harness can run threads: `None`
-/// when it says nothing, as for a cancelled or refused request.
+/// The kind of run failure `error` is, for the run's end entry.
 #[must_use]
-pub fn availability(error: &Error) -> Option<HarnessStatus> {
+pub fn run_error_kind(error: &Error) -> RunErrorKind {
     let failure = match error {
-        Error::Spawn { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
-            return Some(HarnessStatus::NotInstalled {
-                message: error.to_string(),
-            });
-        }
         Error::Turn(failure) => failure.clone(),
         Error::Protocol { source, .. } => protocol_failure(source, ""),
-        Error::Spawn { .. } | Error::Closed(_) | Error::Timeout(_) | Error::Version(_) => {
-            return Some(HarnessStatus::Failed {
-                message: error.to_string(),
-            });
-        }
-        _ => return None,
+        _ => return RunErrorKind::General,
     };
-    Some(match failure {
-        TurnFailure::UsageLimit { message, reset } => {
-            HarnessStatus::LimitReached { message, reset }
-        }
-        TurnFailure::Authentication(message) => HarnessStatus::SignedOut { message },
-        TurnFailure::HarnessCrash(message) | TurnFailure::Protocol(message) => {
-            HarnessStatus::Failed { message }
-        }
-    })
+    match failure {
+        TurnFailure::UsageLimit { .. } => RunErrorKind::UsageLimit,
+        TurnFailure::Authentication(_) => RunErrorKind::Auth,
+        TurnFailure::HarnessCrash(_) | TurnFailure::Protocol(_) => RunErrorKind::General,
+    }
 }
 
 fn error_detail(data: &Value) -> Option<&str> {

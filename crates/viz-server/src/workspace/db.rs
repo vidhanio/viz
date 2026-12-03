@@ -222,6 +222,9 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0001_baseline.sql")),
         M::up(include_str!("../../migrations/0002_tasks_and_runs.sql")).foreign_key_check(),
         M::up(include_str!("../../migrations/0003_queue_held.sql")),
+        M::up(include_str!(
+            "../../migrations/0004_harness_catalog_checks.sql"
+        )),
     ])
 }
 

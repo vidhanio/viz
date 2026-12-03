@@ -57,7 +57,7 @@ pub use self::{
     model_list::{ListEmpty, ListItem, ModelRow, PickerList, picker_list},
     model_menu::{
         Catalog, ModelMenuState, ModelRef, PickerColumn, PickerScope, RailTab, catalogs,
-        picker_scope, status_note, status_usable,
+        picker_scope,
     },
     model_options::{
         EffortColumn, EffortLevel, ExtraNav, ExtraOption, PickerNav, context_badge, effort_column,

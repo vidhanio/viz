@@ -5,9 +5,9 @@
 
 use rune::TextEdit;
 use viz_client::protocol::{
-    Attention, Harness, HarnessStatus, Lifecycle, Project, ProjectIcon, ProjectId, ProjectSettings,
-    Shelf, Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary,
-    ThreadWorktree, WorktreeTarget,
+    Attention, Harness, Lifecycle, Project, ProjectIcon, ProjectId, ProjectSettings, Shelf,
+    Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary, ThreadWorktree,
+    WorktreeTarget,
 };
 
 use super::{
@@ -336,8 +336,6 @@ fn seed_triage_workspace(m: &mut Model) {
         id: "claude".into(),
         name: "Claude Code".into(),
         icon: viz_client::protocol::HarnessIcon::Claude,
-        status: HarnessStatus::Ready,
-        checked_at: None,
         default: true,
         options: Vec::new(),
         commands: Vec::new(),

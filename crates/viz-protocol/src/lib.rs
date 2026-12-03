@@ -31,8 +31,8 @@ mod transcript;
 mod uri;
 
 pub use catalog::{
-    ContextUsage, Harness, HarnessIcon, HarnessSession, HarnessSessions, HarnessStatus,
-    ImportSession, ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
+    ContextUsage, Harness, HarnessIcon, HarnessSession, HarnessSessions, ImportSession,
+    ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
     CancelTask, Environment, EnvironmentList, EnvironmentStatus, ListEnvironments, Notification,

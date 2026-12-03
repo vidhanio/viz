@@ -1795,7 +1795,7 @@ pub mod tests {
 
     #[test]
     fn merged_harness_model_picker_fetches_and_merges_pre_launch_options() {
-        use viz_client::protocol::{HarnessIcon, HarnessStatus, OptionChoice, OptionKind};
+        use viz_client::protocol::{HarnessIcon, OptionChoice, OptionKind};
 
         let mut app = app();
         app.harnesses = vec![Harness {
@@ -1803,8 +1803,6 @@ pub mod tests {
             name: "Claude Code".into(),
             icon: HarnessIcon::Claude,
             default: true,
-            status: HarnessStatus::Ready,
-            checked_at: None,
             options: vec![ConfigOption {
                 id: "model".into(),
                 name: "Model".into(),

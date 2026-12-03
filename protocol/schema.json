@@ -5596,18 +5596,6 @@
                 "description": "Which mark to show for this harness.",
                 "$ref": "#/$defs/HarnessIcon"
               },
-              "status": {
-                "description": "Whether it can run threads, as of `checked_at`.",
-                "$ref": "#/$defs/HarnessStatus"
-              },
-              "checkedAt": {
-                "description": "Unix milliseconds of the last check; `None` before the first.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
               "options": {
                 "description": "Session options advertised the last time the runner reported them:\nmodels with their groups and each model's thinking levels, then other\noptions such as speed.",
                 "type": "array",
@@ -5628,7 +5616,6 @@
               "name",
               "default",
               "icon",
-              "status",
               "options",
               "commands"
             ]
@@ -5643,110 +5630,6 @@
               "omp",
               "pi",
               "acp"
-            ]
-          },
-          "HarnessStatus": {
-            "description": "Whether a harness can run threads. A check runs in the background; the\nlist answers from what the last one found.",
-            "oneOf": [
-              {
-                "description": "Not checked yet.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "unchecked"
-                  }
-                },
-                "required": [
-                  "state"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "ready"
-                  }
-                },
-                "required": [
-                  "state"
-                ]
-              },
-              {
-                "description": "Its command is not on the server's `PATH`.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "not_installed"
-                  },
-                  "message": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "state",
-                  "message"
-                ]
-              },
-              {
-                "description": "It needs the user to sign in.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "signed_out"
-                  },
-                  "message": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "state",
-                  "message"
-                ]
-              },
-              {
-                "description": "Its provider refuses work until the limit resets.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "limit_reached"
-                  },
-                  "message": {
-                    "type": "string"
-                  },
-                  "reset": {
-                    "description": "The harness's own reset hint, such as `resets 8pm\n(America/Toronto)`.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "state",
-                  "message"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "failed"
-                  },
-                  "message": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "state",
-                  "message"
-                ]
-              }
             ]
           },
           "ConfigOption": {

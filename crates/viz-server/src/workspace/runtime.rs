@@ -225,14 +225,9 @@ impl Workspace {
         let settlement = decisions::settle(
             signals,
             end.map_err(|error| {
-                use viz_protocol::{HarnessStatus, RunErrorKind};
                 let kind = match &error {
-                    Error::Harness(error) => match viz_acp::availability(error) {
-                        Some(HarnessStatus::LimitReached { .. }) => RunErrorKind::UsageLimit,
-                        Some(HarnessStatus::SignedOut { .. }) => RunErrorKind::Auth,
-                        _ => RunErrorKind::General,
-                    },
-                    _ => RunErrorKind::General,
+                    Error::Harness(error) => viz_acp::run_error_kind(error),
+                    _ => viz_protocol::RunErrorKind::General,
                 };
                 RunFailure {
                     message: format!("{:#}", anyhow::Error::new(error)),

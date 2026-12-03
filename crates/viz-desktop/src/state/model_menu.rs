@@ -11,11 +11,9 @@
 
 use std::collections::BTreeSet;
 
-use viz_client::protocol::{ConfigOption, Harness, HarnessStatus, OptionKind};
+use viz_client::protocol::{ConfigOption, Harness, OptionKind};
 
 use super::{Model, ModelPicker, OptionRole, OptionTarget};
-
-static READY: HarnessStatus = HarnessStatus::Ready;
 
 /// A tab in the picker's harness rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,33 +192,6 @@ pub fn rail_harnesses(harnesses: &[Harness]) -> Vec<&Harness> {
     ordered
 }
 
-/// Whether a harness in `status` can start work.
-#[must_use]
-pub const fn status_usable(status: &HarnessStatus) -> bool {
-    matches!(
-        status,
-        HarnessStatus::Unchecked | HarnessStatus::Ready | HarnessStatus::LimitReached { .. }
-    )
-}
-
-/// A short title and detail explaining a harness status that needs attention.
-#[must_use]
-pub fn status_note(status: &HarnessStatus) -> Option<(&'static str, String)> {
-    match status {
-        HarnessStatus::Unchecked | HarnessStatus::Ready => None,
-        HarnessStatus::NotInstalled { message } => Some(("Not installed", message.clone())),
-        HarnessStatus::SignedOut { message } => Some(("Signed out", message.clone())),
-        HarnessStatus::LimitReached { message, reset } => Some((
-            "Usage limit reached",
-            reset.as_ref().map_or_else(
-                || message.clone(),
-                |reset| format!("{} ({reset})", message.trim_end_matches('.')),
-            ),
-        )),
-        HarnessStatus::Failed { message } => Some(("Unavailable", message.clone())),
-    }
-}
-
 /// One harness's models as the picker sees them.
 #[derive(Debug, Clone, Copy)]
 pub struct Catalog<'a> {
@@ -228,8 +199,6 @@ pub struct Catalog<'a> {
     pub id: &'a str,
     /// Display name.
     pub name: &'a str,
-    /// Last checked status.
-    pub status: &'a HarnessStatus,
     /// Options: the scope's for its own harness, else the catalog's.
     pub options: &'a [ConfigOption],
     /// Whether this is the scope's harness.
@@ -257,7 +226,6 @@ pub fn catalogs<'a>(model: &'a Model, scope: &PickerScope<'a>) -> Vec<Catalog<'a
             Catalog {
                 id: &harness.id,
                 name: &harness.name,
-                status: &harness.status,
                 options: if own { scope.options } else { &harness.options },
                 own,
             }
@@ -269,7 +237,6 @@ pub fn catalogs<'a>(model: &'a Model, scope: &PickerScope<'a>) -> Vec<Catalog<'a
             Catalog {
                 id: scope.harness,
                 name: scope.harness_name(),
-                status: &READY,
                 options: scope.options,
                 own: true,
             },

@@ -4,8 +4,7 @@
 //! submenu, and unusable harnesses.
 
 use viz_client::protocol::{
-    ConfigOption, DependentChoice, DependentOption, Harness, HarnessStatus, OptionChoice,
-    OptionKind, OptionValue,
+    ConfigOption, DependentChoice, DependentOption, Harness, OptionChoice, OptionKind, OptionValue,
 };
 
 use super::{
@@ -205,8 +204,6 @@ fn harness(id: &str, name: &str, default: bool, options: Vec<ConfigOption>) -> H
         name: name.into(),
         default,
         icon,
-        status: HarnessStatus::Ready,
-        checked_at: None,
         options,
         commands: Vec::new(),
     }
@@ -215,15 +212,8 @@ fn harness(id: &str, name: &str, default: bool, options: Vec<ConfigOption>) -> H
 fn harnesses() -> Vec<Harness> {
     let claude = harness("claude", "Claude Code", true, claude_options());
     let codex = harness("codex", "Codex", false, codex_options());
-    let mut agy = harness("agy", "Google Antigravity", false, Vec::new());
-    agy.status = HarnessStatus::SignedOut {
-        message: "Run `agy login` on the server.".into(),
-    };
-    let mut pi = harness("pi", "Pi", false, Vec::new());
-    pi.status = HarnessStatus::LimitReached {
-        message: "Usage limit reached.".into(),
-        reset: Some("resets 8pm (America/Toronto)".into()),
-    };
+    let agy = harness("agy", "Google Antigravity", false, Vec::new());
+    let pi = harness("pi", "Pi", false, Vec::new());
     vec![
         codex,
         claude,

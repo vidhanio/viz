@@ -5,8 +5,8 @@
 
 use viz_client::protocol::{
     CommandSource, ConfigOption, DependentChoice, DependentOption, Environment, EnvironmentStatus,
-    FileSearchKind, FileSearchMatch, Harness, HarnessStatus, OptionChoice, OptionKind, OptionValue,
-    Project, ProjectSettings, SlashCommand, Task, TaskId, TaskStatus, ThreadId, WorktreeTarget,
+    FileSearchKind, FileSearchMatch, Harness, OptionChoice, OptionKind, OptionValue, Project,
+    ProjectSettings, SlashCommand, Task, TaskId, TaskStatus, ThreadId, WorktreeTarget,
 };
 
 use super::{
@@ -42,8 +42,6 @@ fn seed_home_harnesses(s: &mut Desktop) {
         name: "Claude Code".into(),
         default: true,
         icon: viz_client::protocol::HarnessIcon::Claude,
-        status: HarnessStatus::Ready,
-        checked_at: None,
         options: options(),
         commands: vec![
             SlashCommand {
@@ -361,8 +359,6 @@ pub(super) fn composer_caret(s: &mut Desktop) {
             name: "Claude Code".into(),
             default: true,
             icon: viz_client::protocol::HarnessIcon::Claude,
-            status: HarnessStatus::Ready,
-            checked_at: None,
             options: vec![make_model_opt(
                 "claude-opus-4-7",
                 &[
@@ -388,8 +384,6 @@ pub(super) fn composer_caret(s: &mut Desktop) {
             name: "Codex".into(),
             default: false,
             icon: viz_client::protocol::HarnessIcon::Codex,
-            status: HarnessStatus::Ready,
-            checked_at: None,
             options: vec![make_model_opt(
                 "gpt-5.4",
                 &[

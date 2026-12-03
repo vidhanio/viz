@@ -24,8 +24,6 @@ pub(super) fn new_agent(s: &mut Desktop) {
     s.model.cache_mut().harnesses = vec![
         Harness {
             icon: viz_client::protocol::HarnessIcon::Omp,
-            status: viz_client::protocol::HarnessStatus::Ready,
-            checked_at: None,
             commands: Vec::new(),
             id: "omp".into(),
             name: "Oh My Pi".into(),
@@ -34,8 +32,6 @@ pub(super) fn new_agent(s: &mut Desktop) {
         },
         Harness {
             icon: viz_client::protocol::HarnessIcon::Codex,
-            status: viz_client::protocol::HarnessStatus::Ready,
-            checked_at: None,
             commands: Vec::new(),
             id: "codex".into(),
             name: "Codex".into(),
@@ -44,8 +40,6 @@ pub(super) fn new_agent(s: &mut Desktop) {
         },
         Harness {
             icon: viz_client::protocol::HarnessIcon::Gemini,
-            status: viz_client::protocol::HarnessStatus::Ready,
-            checked_at: None,
             commands: Vec::new(),
             id: "agy".into(),
             name: "Google Antigravity".into(),
