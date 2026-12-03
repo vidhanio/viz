@@ -41,7 +41,7 @@ pub(super) async fn requests(
                 let (request, payload) = match decode_content_frame_offset::<ContentRequest>(&bytes) {
                     Ok((req, payload_start)) => (req, bytes.slice(payload_start..)),
                     Err(error) => {
-                        send_error(&outgoing, 0, &Error::invalid(error.to_string())).await?;
+                        send_error(&outgoing, 0, &Error::from(error)).await?;
                         continue;
                     }
                 };
@@ -73,7 +73,7 @@ pub(super) async fn requests(
                 let outgoing = outgoing.clone();
                 jobs.spawn(async move {
                     if let Err(error) = handle_request(&server, &outgoing, request).await {
-                        tracing::debug!(%error, "content request ended");
+                        tracing::debug!(error = &error as &dyn std::error::Error, "content request ended");
                     }
                 });
             }
@@ -257,7 +257,10 @@ async fn queue_upload(
     let outgoing = outgoing.clone();
     jobs.spawn(async move {
         if let Err(error) = run_upload(&server, &principal, &outgoing, upload, op, receiver).await {
-            tracing::debug!(%error, "content upload ended");
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "content upload ended"
+            );
         }
     });
     if append {
@@ -450,7 +453,7 @@ async fn send_error(outgoing: &mpsc::Sender<Message>, id: u64, error: &Error) ->
         &ContentResponse::Error {
             id,
             code: error_code(error),
-            message: error.to_string(),
+            message: viz_client::present::report(error),
         },
         &[],
     )

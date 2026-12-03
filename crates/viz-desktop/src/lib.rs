@@ -364,7 +364,7 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
             }
             Err(error) => {
                 let _ = theme::install(&DesktopConfig::default().theme, scene_theme.as_deref());
-                let detail = error.to_string();
+                let detail = viz_client::present::report(&error);
                 (Some(detail.clone()), Err(detail))
             }
         }

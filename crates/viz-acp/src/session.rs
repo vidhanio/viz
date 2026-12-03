@@ -150,7 +150,7 @@ impl Session {
             )
             .await
         {
-            tracing::debug!(%error, session = %self.id, "closing an ACP session");
+            tracing::debug!(error = &error as &dyn std::error::Error, session = %self.id, "closing an ACP session");
         }
         self.agent.close().await;
     }

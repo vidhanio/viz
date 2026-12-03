@@ -20,7 +20,7 @@ pub enum Error {
         reason: &'static str,
     },
     /// A config file could not be read.
-    #[error("reading {path}: {source}")]
+    #[error("reading {path}")]
     Read {
         /// The file or directory being read.
         path: PathBuf,

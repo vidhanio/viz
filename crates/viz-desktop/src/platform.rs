@@ -164,7 +164,9 @@ pub fn spawn_notify(
 /// Checks that `path` points to a regular file before passing its resolved
 /// path to the system handler.
 pub fn open_local_file(path: &Path) -> Result<(), String> {
-    let resolved = path.canonicalize().map_err(|error| error.to_string())?;
+    let resolved = path
+        .canonicalize()
+        .map_err(|error| viz_client::present::report(&error))?;
     if !resolved.is_file() {
         return Err("Path is not a regular file.".into());
     }
@@ -174,7 +176,9 @@ pub fn open_local_file(path: &Path) -> Result<(), String> {
 /// Checks that `path` points to a directory before opening it in the system
 /// file manager.
 pub fn open_local_dir(path: &Path) -> Result<(), String> {
-    let resolved = path.canonicalize().map_err(|error| error.to_string())?;
+    let resolved = path
+        .canonicalize()
+        .map_err(|error| viz_client::present::report(&error))?;
     if !resolved.is_dir() {
         return Err("Path is not a directory.".into());
     }
@@ -191,7 +195,7 @@ fn open_with_system(path: &Path) -> Result<(), String> {
     let status = std::process::Command::new(program)
         .arg(path)
         .status()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| viz_client::present::report(&error))?;
     if status.success() {
         Ok(())
     } else {

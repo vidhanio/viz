@@ -396,7 +396,7 @@ impl Workspace {
                         {
                             session.disconnect().await;
                             if let Err(error) = self.continue_idle(thread, driver, session).await {
-                                tracing::error!(%thread, %error, "saving idle ACP output");
+                                tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving idle ACP output");
                             } else {
                                 worker.slot.close().await;
                             }
@@ -410,7 +410,7 @@ impl Workspace {
                 changed = worker.slot.changed() => {
                     if changed {
                         if let Err(error) = self.refresh_session(thread, &worker.slot).await {
-                            tracing::error!(%thread, %error, "saving ACP session update");
+                            tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving ACP session update");
                         }
                         ready = true;
                     }
@@ -424,7 +424,7 @@ impl Workspace {
                             more
                         }
                         Err(error) => {
-                            tracing::error!(%thread, %error, "ACP scheduler failed");
+                            tracing::error!(%thread, error = &error as &dyn std::error::Error, "ACP scheduler failed");
                             if prepare {
                                 driver.prepare.store(true, Ordering::Relaxed);
                             }
@@ -439,7 +439,7 @@ impl Workspace {
                     if let Some(session) = &worker.slot.current
                         && let Err(error) = self.continue_idle(thread, driver, session).await
                     {
-                        tracing::error!(%thread, %error, "saving idle ACP output");
+                        tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving idle ACP output");
                     }
                     worker.slot.close().await;
                 },
@@ -467,7 +467,12 @@ impl Workspace {
                 if let Err(error) = &result
                     && reply.is_closed()
                 {
-                    tracing::warn!(%thread, %option, %error, "applying a deferred option");
+                    tracing::warn!(
+                        %thread,
+                        %option,
+                        error = %viz_client::present::Report(error),
+                        "applying a deferred option"
+                    );
                 }
                 let _ = reply.send(result);
             }
@@ -490,7 +495,7 @@ impl Workspace {
                 if let Some(session) = &slot.current
                     && let Err(error) = self.continue_idle(thread, driver, session).await
                 {
-                    tracing::error!(%thread, %error, "saving idle ACP output");
+                    tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving idle ACP output");
                 }
                 slot.close().await;
                 self.housekeep_now(&binding, command).await;
@@ -584,7 +589,7 @@ impl Workspace {
         if let Err(error) = result
             && !driver.lifetime.is_cancelled()
         {
-            tracing::warn!(%thread, %error, "ACP thread setup failed");
+            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "ACP thread setup failed");
             let updates = Arc::clone(&self.updates);
             let ws = Arc::clone(self);
             self.db

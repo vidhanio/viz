@@ -6,7 +6,7 @@ use crate::protocol::{HelloParams, Method as _, PROTOCOL_VERSION, rpc::ErrorCode
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Couldn't reach the server.
-    #[error("connecting to {endpoint}: {source}")]
+    #[error("connecting to {endpoint}")]
     Connect {
         /// The endpoint tried.
         endpoint: String,
@@ -34,7 +34,7 @@ pub enum Error {
         git_failure: Option<viz_protocol::GitFailure>,
     },
     /// A request's params couldn't be encoded as JSON.
-    #[error("{method}: encoding params: {source}")]
+    #[error("{method}: encoding params")]
     Encode {
         /// The method called.
         method: &'static str,
@@ -42,7 +42,7 @@ pub enum Error {
         source: serde_json::Error,
     },
     /// A response didn't match the expected shape.
-    #[error("{method}: unexpected response: {source}")]
+    #[error("{method}: unexpected response")]
     Decode {
         /// The method called.
         method: &'static str,
@@ -53,7 +53,7 @@ pub enum Error {
     #[error("{0}: content request timed out")]
     ContentTimeout(&'static str),
     /// A local content destination could not be written.
-    #[error("writing downloaded content: {0}")]
+    #[error("writing downloaded content")]
     WriteContent(#[source] std::io::Error),
     /// The connection closed.
     #[error("connection to the server closed")]

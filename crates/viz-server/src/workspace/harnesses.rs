@@ -109,7 +109,7 @@ impl Workspace {
                     checks.remove(&name);
                 }
                 Err(error) => {
-                    tracing::warn!(harness = %name, %error, "refreshing an ACP harness catalogue");
+                    tracing::warn!(harness = %name, error = &error as &dyn std::error::Error, "refreshing an ACP harness catalogue");
                     checks.insert(name, Some(Instant::now()));
                 }
             }

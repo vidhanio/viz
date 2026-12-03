@@ -214,7 +214,10 @@ pub(crate) fn shutdown_signals(stop: CancellationToken) -> Result<tokio::task::J
             NotifyState::Stopping,
             NotifyState::Status("Stopping ACP threads"),
         ]) {
-            tracing::warn!(%error, "notifying the service manager of shutdown");
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "notifying the service manager of shutdown"
+            );
         }
         stop.cancel();
     }))

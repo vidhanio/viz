@@ -16,7 +16,7 @@ pub enum Error {
     MissingPipe(String),
     #[error("ACP harness closed: {0}")]
     Closed(String),
-    #[error("ACP {method}: {source}")]
+    #[error("ACP {method}")]
     Protocol {
         method: String,
         #[source]

@@ -118,7 +118,7 @@ impl Desktop {
                             })
                             .await
                             .map(|reply| reply.hits)
-                            .map_err(|err| err.to_string())
+                            .map_err(|err| viz_client::present::report(&err))
                     },
                     move |desktop, _tx, result| {
                         if desktop.model.palette.open

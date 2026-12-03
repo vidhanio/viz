@@ -45,7 +45,11 @@ pub async fn catalog(
             match probe(harnesses, config, cwd, Some(requested), &mut catalog).await {
                 Ok(probed) => changed |= probed,
                 Err(error) if changed => {
-                    tracing::warn!(model = requested, %error, "ACP model probe failed");
+                    tracing::warn!(
+                        model = requested,
+                        error = &error as &dyn std::error::Error,
+                        "ACP model probe failed"
+                    );
                 }
                 Err(error) => return Err(error),
             }

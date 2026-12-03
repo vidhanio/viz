@@ -297,7 +297,7 @@ pub(in crate::workspace) async fn read_entry_chunk(
             .blobs
             .read_range(&blob, offset, len)
             .await
-            .map_err(|error| Error::unavailable(format!("reading entry payload: {error}")))?
+            .map_err(|error| Error::EntryPayload(Box::new(error)))?
     } else {
         let bytes = stored.data.into_bytes();
         let total = bytes.len() as u64;

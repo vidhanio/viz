@@ -351,7 +351,7 @@ impl Desktop {
                 let env = live.environment.clone();
                 let res = execute_project_request(&live.client, command)
                     .await
-                    .map_err(|err| err.to_string());
+                    .map_err(|err| viz_client::present::report(&err));
                 (env, res)
             },
             move |desktop, tx, (env, res)| {

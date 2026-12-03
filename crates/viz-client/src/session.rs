@@ -170,7 +170,10 @@ impl SessionHandle {
                     ));
                 }
                 Err(error) => {
-                    tracing::error!(%error, "could not start the connection runtime");
+                    tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        "could not start the connection runtime"
+                    );
                     on_event(SessionEvent::Fatal(format!(
                         "Couldn’t start the connection thread: {error}"
                     )));

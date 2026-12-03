@@ -290,7 +290,7 @@ async fn supervise(
                         break "the harness process exited".to_owned();
                     }
                     Err(error) => {
-                        tracing::debug!(%error, "falling back to direct harness wait");
+                        tracing::debug!(error = &error as &dyn std::error::Error, "falling back to direct harness wait");
                         fallback_wait = true;
                     }
                 },
@@ -571,7 +571,10 @@ async fn log(stream: impl AsyncRead + Unpin, label: &str) {
         let bytes = match stream.fill_buf().await {
             Ok(bytes) => bytes,
             Err(error) => {
-                tracing::debug!(%error, "reading ACP stderr");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "reading ACP stderr"
+                );
                 break;
             }
         };

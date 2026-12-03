@@ -5,10 +5,13 @@
 
 use viz_protocol::{RunId, TaskId, ThreadId};
 
-use crate::workspace::decisions::{
-    lifecycle, placement, projects, requests,
-    runs::{Busy, NotQueued},
-    threads,
+use crate::workspace::{
+    FileError,
+    decisions::{
+        lifecycle, placement, projects, requests,
+        runs::{Busy, NotQueued},
+        threads,
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -52,12 +55,12 @@ pub(crate) enum Error {
         code: viz_protocol::rpc::ErrorCode,
         message: String,
     },
-    #[error("environment {environment}: {source}")]
+    #[error("environment {environment}")]
     PeerTransport {
         environment: String,
         source: crate::environments::PeerRpcError,
     },
-    #[error("workspace database: {0}")]
+    #[error("workspace database")]
     Database(#[from] rusqlite::Error),
     #[error("workspace SQLite writer stopped")]
     WriterStopped,
@@ -70,6 +73,50 @@ pub(crate) enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Sweep(#[from] crate::workspace::SweepError),
+    /// The workspace's own files (blobs, uploads, attachments) could not be
+    /// read or written.
+    #[error("{0}")]
+    Storage(&'static str, #[source] std::io::Error),
+    /// A stored blob could not be read.
+    #[error("reading blob {blob}")]
+    Blob {
+        blob: String,
+        #[source]
+        source: FileError,
+    },
+    #[error("blob {0} is missing from disk")]
+    MissingBlob(String),
+    #[error("blob exceeds its {0}-byte limit")]
+    BlobTooLarge(u64),
+    /// An entry's spilled payload could not be read.
+    #[error("reading an entry's payload")]
+    EntryPayload(#[source] Box<Self>),
+    /// A blocking job stopped before it finished.
+    #[error("the {0} worker stopped")]
+    Worker(&'static str, #[source] tokio::task::JoinError),
+    /// A file the caller named could not be resolved or read.
+    #[error("couldn't {0}")]
+    File(&'static str, #[source] FileError),
+    #[error("cannot read directory {path}")]
+    Directory {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("not a directory: {0}")]
+    NotADirectory(std::path::PathBuf),
+    /// An image the caller supplied could not be read.
+    #[error("couldn't {0} the image")]
+    Image(&'static str, #[source] image::ImageError),
+    /// A preview could not be encoded.
+    #[error("encoding a {0} thumbnail")]
+    Thumbnail(&'static str, #[source] image::ImageError),
+    #[error("invalid parameters")]
+    Params(#[source] serde_json::Error),
+    #[error(transparent)]
+    Key(#[from] viz_protocol::InvalidKey),
+    #[error(transparent)]
+    Frame(#[from] viz_protocol::ContentFrameError),
     #[error(transparent)]
     Git(#[from] viz_git::Error),
     /// A harness operation failed.
@@ -80,15 +127,17 @@ pub(crate) enum Error {
 /// Failures of the JSON-RPC exchange itself.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RequestError {
-    #[error("{0}")]
-    Malformed(String),
-    #[error("{0}")]
-    NotARequest(String),
-    #[error("{0}")]
+    #[error("malformed JSON")]
+    Malformed(#[source] serde_json::Error),
+    #[error("not a JSON-RPC 2.0 request")]
+    NotARequest(#[source] serde_json::Error),
+    #[error("expected a JSON-RPC 2.0 request with an ID")]
+    NoId,
+    #[error("unknown method {0}")]
     UnknownMethod(String),
     #[error("call hello first")]
     HelloRequired,
-    #[error("{0}")]
+    #[error("{0} is not permitted for this session")]
     Forbidden(String),
 }
 
@@ -114,6 +163,21 @@ impl Error {
         Self::Unavailable(message.into())
     }
 
+    /// Maps a stopped blocking job, for `map_err`.
+    pub(crate) fn worker(job: &'static str) -> impl FnOnce(tokio::task::JoinError) -> Self {
+        move |source| Self::Worker(job, source)
+    }
+
+    /// Maps a failed storage operation, for `map_err`.
+    pub(crate) fn storage(operation: &'static str) -> impl FnOnce(std::io::Error) -> Self {
+        move |source| Self::Storage(operation, source)
+    }
+
+    /// Maps a failed read of a file the caller named, for `map_err`.
+    pub(crate) fn file(operation: &'static str) -> impl FnOnce(FileError) -> Self {
+        move |source| Self::File(operation, source)
+    }
+
     pub(crate) fn corrupt(message: impl std::fmt::Display) -> Self {
         Self::Corrupt(message.to_string())
     }
@@ -124,7 +188,8 @@ impl Error {
             | Self::NoRun { .. }
             | Self::NoTask(_)
             | Self::NoProject(_)
-            | Self::NotFound(_) => Kind::NotFound,
+            | Self::NotFound(_)
+            | Self::MissingBlob(_) => Kind::NotFound,
             Self::Busy(_)
             | Self::NotQueued(_)
             | Self::Thread(_)
@@ -134,8 +199,23 @@ impl Error {
             | Self::Project(_)
             | Self::Placement(_)
             | Self::Invalid(_)
-            | Self::Request(_) => Kind::Invalid,
-            Self::Unavailable(_) | Self::PeerTransport { .. } => Kind::Unavailable,
+            | Self::Request(_)
+            | Self::BlobTooLarge(_)
+            | Self::File(..)
+            | Self::Directory { .. }
+            | Self::NotADirectory(_)
+            | Self::Image(..)
+            | Self::Params(_)
+            | Self::Key(_)
+            | Self::Frame(_)
+            | Self::Harness(viz_acp::Error::InvalidOption(_)) => Kind::Invalid,
+            Self::Unavailable(_)
+            | Self::PeerTransport { .. }
+            | Self::Storage(..)
+            | Self::Blob { .. }
+            | Self::EntryPayload(_)
+            | Self::Worker(..)
+            | Self::Thumbnail(..) => Kind::Unavailable,
             Self::Peer { kind, .. } => *kind,
             Self::Database(_)
             | Self::WriterStopped

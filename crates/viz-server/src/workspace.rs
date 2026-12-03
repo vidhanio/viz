@@ -44,6 +44,7 @@ use viz_protocol::{EntryId, RunId, ThreadId};
 
 pub(crate) use self::{
     blobs::StagedUpload,
+    files::FileError,
     notifications::{Change, EntityChange, LiveUpdate, WatchLease},
     reconcile::SweepError,
     tasks::{Delegation, Outcome, StoredTask},
@@ -625,9 +626,7 @@ impl Workspace {
                     thumbs::render_if_larger(&original_mime, &raw, clamped)
                 })
                 .await
-                .map_err(|error| {
-                    Error::unavailable(format!("thumbnail worker failed: {error}"))
-                })??;
+                .map_err(Error::worker("thumbnail"))??;
                 if let Some(preview) = rendered {
                     Ok(slice_preview(&preview, offset, len))
                 } else {
@@ -648,8 +647,7 @@ impl Workspace {
         path: &str,
     ) -> Result<PathBuf, Error> {
         if Path::new(path).is_absolute() || path.starts_with('~') {
-            return files::resolve_path(None, path)
-                .map_err(|error| Error::invalid(error.to_string()));
+            return files::resolve_path(None, path).map_err(Error::file("resolve the path"));
         }
         let base = match root {
             Some(viz_protocol::FileRoot::Thread { thread }) => Some(
@@ -665,7 +663,7 @@ impl Workspace {
             None => None,
         };
         files::resolve_path(base.as_deref().map(Path::new), path)
-            .map_err(|error| Error::invalid(error.to_string()))
+            .map_err(Error::file("resolve the path"))
     }
 
     /// Reads one content-plane chunk for a regular file on the server. Mutable
@@ -681,14 +679,14 @@ impl Workspace {
     ) -> Result<(Vec<u8>, u64, String, u64), Error> {
         let resolved = self.resolve_file_path(root, path).await?;
         tokio::task::spawn_blocking(move || {
-            let mut file = files::RegularFile::open(&resolved)
-                .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
+            let mut file =
+                files::RegularFile::open(&resolved).map_err(Error::file("open the file"))?;
             let rev = file.revision();
             match variant {
                 viz_protocol::ContentVariant::Original => {
                     let (bytes, total) = file
                         .read_range(offset, len)
-                        .map_err(|error| Error::invalid(format!("couldn't read file: {error}")))?;
+                        .map_err(Error::file("read the file"))?;
                     let mime = if offset == 0 {
                         files::sniff_mime(&resolved, &bytes)
                     } else {
@@ -700,11 +698,9 @@ impl Workspace {
                 }
                 viz_protocol::ContentVariant::Preview { max_px } => {
                     let clamped = thumbs::clamp_px(max_px);
-                    let (header, total) =
-                        file.read_range(0, thumbs::HEADER_PROBE_BYTES)
-                            .map_err(|error| {
-                                Error::invalid(format!("couldn't inspect image: {error}"))
-                            })?;
+                    let (header, total) = file
+                        .read_range(0, thumbs::HEADER_PROBE_BYTES)
+                        .map_err(Error::file("inspect the image"))?;
                     let mime = files::sniff_mime(&resolved, &header);
                     if !thumbs::is_raster_image_mime(mime)
                         || thumbs::probe_dimensions(&header)
@@ -721,14 +717,14 @@ impl Workspace {
                                 rev,
                             ));
                         }
-                        let (bytes, total) = file.read_range(offset, len).map_err(|error| {
-                            Error::invalid(format!("couldn't read image: {error}"))
-                        })?;
+                        let (bytes, total) = file
+                            .read_range(offset, len)
+                            .map_err(Error::file("read the image"))?;
                         return Ok((bytes, total, mime.to_owned(), rev));
                     }
                     let raw = file
                         .read_exact_bounded(viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64)
-                        .map_err(|error| Error::invalid(format!("couldn't read image: {error}")))?;
+                        .map_err(Error::file("read the image"))?;
                     let (bytes, total, mime) = thumbs::render_if_larger(mime, &raw, clamped)?
                         .map_or_else(
                             || slice_bytes(&raw, mime.to_owned(), offset, len),
@@ -739,7 +735,7 @@ impl Workspace {
             }
         })
         .await
-        .map_err(|error| Error::unavailable(format!("file reader failed: {error}")))?
+        .map_err(Error::worker("file reader"))?
     }
 
     fn attachment_dir(&self, thread: ThreadId) -> PathBuf {

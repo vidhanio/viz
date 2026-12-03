@@ -392,7 +392,7 @@ impl PeerLink {
                         .await;
                 }
                 Ok(Err(error)) if error.is_permanent() => {
-                    let message = error.to_string();
+                    let message = viz_client::present::report(&error);
                     tracing::warn!(
                         peer = %self.id,
                         error = %message,
@@ -405,7 +405,11 @@ impl PeerLink {
                 }
                 Ok(Err(error)) => {
                     immediate = self
-                        .handle_transient_failure(&error.to_string(), &mut attempts, &stop)
+                        .handle_transient_failure(
+                            &viz_client::present::report(&error),
+                            &mut attempts,
+                            &stop,
+                        )
                         .await;
                 }
                 Err(_) => {

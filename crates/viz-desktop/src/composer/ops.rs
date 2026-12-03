@@ -561,9 +561,12 @@ impl Desktop {
                                 | viz_client::protocol::rpc::ErrorCode::METHOD_NOT_FOUND,
                             ..
                         },
-                    ) => SubmissionOutcome::Rejected(error.to_string()),
+                    ) => SubmissionOutcome::Rejected(viz_client::present::report(&error)),
                     Err(error) => {
-                        tracing::warn!(%error, "submission outcome unknown");
+                        tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "submission outcome unknown"
+                        );
                         SubmissionOutcome::Unknown
                     }
                 }
@@ -638,7 +641,7 @@ impl Desktop {
                     })
                     .await
                     .map(|reply| reply.files)
-                    .map_err(|err| err.to_string())
+                    .map_err(|err| viz_client::present::report(&err))
             },
             move |desktop, _tx, result| {
                 if desktop.model.composer.completion.request == Some(request) {

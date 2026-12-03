@@ -423,7 +423,7 @@ fn osc_5522_query(request_payload: &[u8], max_bytes: usize) -> Result<Option<Vec
     let mut stdout = io::stdout().lock();
     write!(stdout, "\x1b]5522;type=read;{encoded}\x1b\\")
         .and_then(|()| stdout.flush())
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| viz_client::present::report(&err))?;
     drop(stdout);
 
     let stdin = io::stdin();
@@ -457,7 +457,8 @@ fn osc_5522_query(request_payload: &[u8], max_bytes: usize) -> Result<Option<Vec
         if !ready {
             return Ok(None);
         }
-        let n = rustix::io::read(&stdin, &mut buf).map_err(|err| err.to_string())?;
+        let n =
+            rustix::io::read(&stdin, &mut buf).map_err(|err| viz_client::present::report(&err))?;
         if n == 0 {
             return Ok(None);
         }

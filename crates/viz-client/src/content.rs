@@ -561,7 +561,7 @@ impl Client {
         let frame = encode_content_frame(header, payload).map_err(|error| Error::Rpc {
             method,
             code: ErrorCode::INVALID_PARAMS,
-            message: error.to_string(),
+            message: crate::present::report(&error),
             git_failure: None,
         })?;
         let reply = tokio::time::timeout(std::time::Duration::from_secs(30), async {

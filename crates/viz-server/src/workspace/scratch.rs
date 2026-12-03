@@ -21,7 +21,7 @@ impl PreparedScratch {
     /// replayed an earlier request.
     pub(super) async fn discard(self) {
         if let Err(error) = tokio::fs::remove_dir(&self.path).await {
-            tracing::warn!(%error, path = %self.path.display(), "could not remove unused scratch folder");
+            tracing::warn!(error = &error as &dyn std::error::Error, path = %self.path.display(), "could not remove unused scratch folder");
         }
     }
 }

@@ -169,7 +169,7 @@ impl Desktop {
                 Err(error) => desktop.show_toast(
                     tx,
                     "Couldn’t edit the queued message",
-                    Some(error.to_string()),
+                    Some(viz_client::present::report(&error)),
                     ui::Tone::Warning,
                 ),
             },

@@ -591,7 +591,7 @@ impl Desktop {
                     desktop.show_toast(
                         tx,
                         "Request failed",
-                        Some(err.to_string()),
+                        Some(viz_client::present::report(&err)),
                         crate::ui::Tone::Danger,
                     );
                 }

@@ -86,11 +86,11 @@ pub(crate) fn render_if_larger(
     }
     let mut reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
-        .map_err(|error| Error::invalid(format!("couldn't sniff image format: {error}")))?;
+        .map_err(|error| Error::Image("identify", error.into()))?;
     reader.limits(decode_limits());
     let image = reader
         .decode()
-        .map_err(|error| Error::invalid(format!("couldn't decode image: {error}")))?;
+        .map_err(|error| Error::Image("decode", error))?;
     if image.width() <= clamped && image.height() <= clamped {
         return Ok(None);
     }
@@ -110,7 +110,7 @@ pub(crate) fn render_if_larger(
             rgba.height(),
             image::ExtendedColorType::Rgba8,
         )
-        .map_err(|error| Error::unavailable(format!("encoding png thumbnail: {error}")))?;
+        .map_err(|error| Error::Thumbnail("PNG", error))?;
         Ok(Some(RenderedPreview {
             mime: "image/png".to_owned(),
             bytes: png_bytes,
@@ -126,7 +126,7 @@ pub(crate) fn render_if_larger(
                 rgb.height(),
                 image::ExtendedColorType::Rgb8,
             )
-            .map_err(|error| Error::unavailable(format!("encoding jpeg thumbnail: {error}")))?;
+            .map_err(|error| Error::Thumbnail("JPEG", error))?;
         Ok(Some(RenderedPreview {
             mime: "image/jpeg".to_owned(),
             bytes: jpeg_bytes,

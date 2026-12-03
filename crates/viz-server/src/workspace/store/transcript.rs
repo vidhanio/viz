@@ -152,9 +152,10 @@ impl EntryPayload {
     async fn read(self, blobs: &BlobStore) -> Result<NewEntry, Error> {
         match (self.blob, self.size) {
             (Some(blob), Some(size)) => {
-                let bytes = blobs.read(&blob, size).await.map_err(|error| {
-                    Error::unavailable(format!("reading entry payload: {error}"))
-                })?;
+                let bytes = blobs
+                    .read(&blob, size)
+                    .await
+                    .map_err(|error| Error::EntryPayload(Box::new(error)))?;
                 serde_json::from_slice(&bytes).map_err(Error::corrupt)
             }
             (None, None) => from_json(&self.data),

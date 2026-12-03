@@ -275,7 +275,10 @@ impl Workspace {
         run: RunId,
         error: &Error,
     ) {
-        let message = format!("settling the run failed: {error}");
+        let message = format!(
+            "settling the run failed: {}",
+            viz_client::present::report(error)
+        );
         let watched = self.updates.is_watched(thread);
         // Each write publishes its own settlement once it commits, so a
         // cancelled caller cannot leave a settled run unannounced.
@@ -311,7 +314,7 @@ impl Workspace {
                 })
                 .await
             {
-                tracing::error!(%thread, %run, %error, "could not fail an unsettled run");
+                tracing::error!(%thread, %run, error = &error as &dyn std::error::Error, "could not fail an unsettled run");
             }
         }
         driver.end();

@@ -137,7 +137,9 @@ impl Tasks {
                 self.workspace.forget_task(id).await?;
                 return Err(error);
             }
-            Err(error) => tracing::info!(task = %id, %error, "launching a task later"),
+            Err(error) => {
+                tracing::info!(task = %id, error = &error as &dyn std::error::Error, "launching a task later");
+            }
         }
         self.spawn_driver(id);
         let task = self.workspace.task(id).await?.ok_or(Error::NoTask(id))?;
@@ -165,7 +167,10 @@ impl Tasks {
                         }
                     }
                 }
-                Err(error) => tracing::warn!(%error, "reading delegated tasks"),
+                Err(error) => tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "reading delegated tasks"
+                ),
             }
             tokio::select! {
                 () = self.shutdown.cancelled() => return,
@@ -208,7 +213,7 @@ impl Tasks {
                 Ok(true) => return,
                 Ok(false) => retry = RETRY_MIN,
                 Err(error) => {
-                    tracing::debug!(task = %id, %error, "retrying a delegated task");
+                    tracing::debug!(task = %id, error = &error as &dyn std::error::Error, "retrying a delegated task");
                     tokio::select! {
                         () = self.shutdown.cancelled() => return,
                         () = time::sleep(retry) => {},
@@ -250,7 +255,8 @@ impl Tasks {
             match self.launch(&task).await {
                 Ok(child) => self.workspace.task_launched(id, child).await?,
                 Err(error) if error.rejected() => {
-                    self.settle(id, Outcome::failed(error.to_string())).await?;
+                    self.settle(id, Outcome::failed(viz_client::present::report(&error)))
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -274,7 +280,10 @@ impl Tasks {
             Err(error) if error.rejected() => {
                 self.settle(
                     id,
-                    Outcome::failed(format!("its child thread is gone: {error}")),
+                    Outcome::failed(format!(
+                        "its child thread is gone: {}",
+                        viz_client::present::report(&error)
+                    )),
                 )
                 .await?;
             }

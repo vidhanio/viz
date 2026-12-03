@@ -118,7 +118,10 @@ pub(super) async fn run_terminal(
                 child.wait().await
             }
             Some(Err(error)) => {
-                tracing::debug!(%error, "falling back to direct terminal wait");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "falling back to direct terminal wait"
+                );
                 tokio::select! {
                     status = child.wait() => {
                         group.disarm();

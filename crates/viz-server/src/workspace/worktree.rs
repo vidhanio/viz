@@ -264,7 +264,7 @@ pub(super) async fn discard(root: &Path, source: &Path, placement: &Placement) {
     }
     .await;
     if let Err(error) = result {
-        tracing::warn!(%path, %error, "rolling back worktree");
+        tracing::warn!(%path, error = &error as &dyn std::error::Error, "rolling back worktree");
     }
 }
 

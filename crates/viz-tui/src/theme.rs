@@ -95,7 +95,12 @@ pub fn detect() {
         let mut options = terminal_colorsaurus::QueryOptions::default();
         options.timeout = Duration::from_millis(200);
         let background = terminal_colorsaurus::background_color(options)
-            .inspect_err(|error| tracing::debug!(%error, "couldn't read the terminal background"))
+            .inspect_err(|error| {
+                tracing::debug!(
+                    error = error as &dyn std::error::Error,
+                    "couldn't read the terminal background"
+                );
+            })
             .ok()?;
         Some(blocks(background.scale_to_8bit()))
     });

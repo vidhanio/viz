@@ -151,7 +151,7 @@ pub(super) async fn ensure_preview(
         thumbs::render_if_larger(&mime_owned, &raw, thumbs::ATTACHMENT_PREVIEW_PX)
     })
     .await
-    .map_err(|error| Error::unavailable(format!("thumbnail worker failed: {error}")))??;
+    .map_err(Error::worker("thumbnail"))??;
     let Some(rendered) = rendered else {
         mark_preview_original(workspace, blob_id).await?;
         return Ok(None);
@@ -615,5 +615,5 @@ fn too_large() -> Error {
 }
 
 fn digest(value: String) -> Result<viz_protocol::BlobDigest, Error> {
-    viz_protocol::BlobDigest::try_from(value).map_err(|error| Error::invalid(error.to_string()))
+    Ok(viz_protocol::BlobDigest::try_from(value)?)
 }

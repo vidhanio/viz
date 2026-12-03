@@ -88,10 +88,7 @@ impl CallCtx {
         if self.scope.intersects(required) {
             Ok(())
         } else {
-            Err(
-                RequestError::Forbidden(format!("{label} is not permitted for this session"))
-                    .into(),
-            )
+            Err(RequestError::Forbidden(label.to_owned()).into())
         }
     }
 }
@@ -131,11 +128,11 @@ pub(crate) async fn session_call<C: SessionHandler<M>, M: Method>(
 }
 
 pub(crate) fn parse<T: DeserializeOwned>(raw: &str) -> Result<T, Error> {
-    serde_json::from_str(raw).map_err(|error| Error::invalid(error.to_string()))
+    serde_json::from_str(raw).map_err(Error::Params)
 }
 
 pub(crate) fn unknown(method: &str) -> Error {
-    RequestError::UnknownMethod(format!("unknown method {method}")).into()
+    RequestError::UnknownMethod(method.to_owned()).into()
 }
 
 /// Declare each procedure once, binding its canonical `viz_protocol::Method`

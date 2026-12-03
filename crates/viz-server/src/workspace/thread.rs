@@ -533,7 +533,7 @@ impl Workspace {
         if let Err(error) = tokio::fs::remove_dir_all(self.attachment_dir(thread)).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(%thread, %error, "removing materialized thread attachments");
+            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "removing materialized thread attachments");
         }
         if let Some((path, _, _reservation)) = reserved {
             self.remove_released_worktree(&path).await?;

@@ -225,7 +225,10 @@ async fn upgrade(
         .max_frame_size(viz_protocol::limits::MAX_WS_FRAME)
         .on_upgrade(move |socket| async move {
             if let Err(error) = socket::connect(socket, server, principal, delegation).await {
-                tracing::debug!(%error, "client disconnected");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "client disconnected"
+                );
             }
         })
 }
@@ -233,15 +236,13 @@ async fn upgrade(
 fn parse_request(data: &[u8]) -> Result<Request<'_>, RequestError> {
     let request: Request<'_> = serde_json::from_slice(data).map_err(|error| {
         if error.is_syntax() || error.is_eof() {
-            RequestError::Malformed(error.to_string())
+            RequestError::Malformed(error)
         } else {
-            RequestError::NotARequest(error.to_string())
+            RequestError::NotARequest(error)
         }
     })?;
     if request.id == Id::Null {
-        return Err(RequestError::NotARequest(
-            "expected a JSON-RPC 2.0 request with an ID".into(),
-        ));
+        return Err(RequestError::NoId);
     }
     Ok(request)
 }

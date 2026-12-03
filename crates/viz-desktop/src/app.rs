@@ -316,7 +316,12 @@ impl Desktop {
             if let Err(err) = res
                 && !matches!(err, viz_client::Error::Closed)
             {
-                desktop.show_toast(tx, title, Some(err.to_string()), crate::ui::Tone::Warning);
+                desktop.show_toast(
+                    tx,
+                    title,
+                    Some(viz_client::present::report(&err)),
+                    crate::ui::Tone::Warning,
+                );
             }
         });
         if !sent && let Some(tx) = tx {
@@ -842,7 +847,7 @@ impl Desktop {
                             desktop.show_toast(
                                 tx,
                                 "Couldn’t save draft change",
-                                Some(error.to_string()),
+                                Some(viz_client::present::report(&error)),
                                 crate::ui::Tone::Danger,
                             );
                         }

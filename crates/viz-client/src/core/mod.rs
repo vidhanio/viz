@@ -119,9 +119,9 @@ pub enum Status {
 impl From<&Error> for Status {
     fn from(error: &Error) -> Self {
         if matches!(error, Error::Protocol { .. }) {
-            Self::Incompatible(error.to_string())
+            Self::Incompatible(crate::present::report(&error))
         } else {
-            Self::Error(error.to_string())
+            Self::Error(crate::present::report(&error))
         }
     }
 }

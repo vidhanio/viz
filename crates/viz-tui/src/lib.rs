@@ -502,7 +502,7 @@ impl Session<'_> {
                 self.watching = previous;
                 self.app.on_outcome(Outcome::Failed {
                     action: "open the thread",
-                    error: error.to_string(),
+                    error: viz_client::present::report(&error),
                 });
                 if self.app.thread == Some(thread) {
                     if let Some(previous) = previous {
@@ -516,10 +516,14 @@ impl Session<'_> {
                 }
             }
             SessionEvent::WatchGitFailed { error, .. } => {
-                tracing::debug!(%error, "couldn't watch the checkout");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "couldn't watch the checkout"
+                );
             }
             SessionEvent::Disconnected { error, .. } => {
-                self.app.set_offline(Some(error.to_string()));
+                self.app
+                    .set_offline(Some(viz_client::present::report(&error)));
             }
             SessionEvent::Fatal(detail) => self.app.set_offline(Some(detail)),
             _ => {}
@@ -586,10 +590,10 @@ async fn hydrate(
     let bytes = client
         .get_entry(thread, payload, limit)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| viz_client::present::report(&error))?;
     serde_json::from_slice::<EntryData>(&bytes)
         .map(Box::new)
-        .map_err(|error| error.to_string())
+        .map_err(|error| viz_client::present::report(&error))
 }
 
 async fn unqueue(
@@ -692,7 +696,7 @@ async fn execute(client: Client, job: Job) -> Outcome {
     };
     result.unwrap_or_else(|error| Outcome::Failed {
         action,
-        error: error.to_string(),
+        error: viz_client::present::report(&error),
     })
 }
 
@@ -714,7 +718,7 @@ async fn write_draft(
             draft: id,
             ticket,
             action,
-            error: error.to_string(),
+            error: viz_client::present::report(&error),
         },
     }
 }

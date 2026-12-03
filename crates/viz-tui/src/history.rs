@@ -40,7 +40,10 @@ pub fn load() -> Vec<String> {
     if lines.len() > COMPACT_AFTER {
         let kept = &lines[lines.len() - KEEP..];
         if let Err(error) = rewrite(&path, kept) {
-            tracing::debug!(%error, "couldn't compact prompt history");
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "couldn't compact prompt history"
+            );
         }
         return kept.to_vec();
     }
@@ -63,7 +66,10 @@ pub fn append(prompt: &str) {
         writeln!(file, "{}", serde_json::to_string(prompt)?)
     })();
     if let Err(error) = result {
-        tracing::debug!(%error, "couldn't save prompt history");
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            "couldn't save prompt history"
+        );
     }
 }
 

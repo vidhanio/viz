@@ -97,17 +97,17 @@ pub fn save(path: &Path, prefs: &Prefs) {
         return;
     };
     if let Err(error) = fs::create_dir_all(dir) {
-        tracing::debug!(path = %dir.display(), %error, "could not create desktop state directory");
+        tracing::debug!(path = %dir.display(), error = &error as &dyn std::error::Error, "could not create desktop state directory");
         return;
     }
     let tmp = dir.join(format!(".desktop.json.tmp.{}", std::process::id()));
     let encoded = prefs.to_json();
     if let Err(error) = fs::write(&tmp, encoded) {
-        tracing::debug!(path = %tmp.display(), %error, "could not write temporary desktop prefs");
+        tracing::debug!(path = %tmp.display(), error = &error as &dyn std::error::Error, "could not write temporary desktop prefs");
         return;
     }
     if let Err(error) = fs::rename(&tmp, path) {
-        tracing::debug!(path = %path.display(), %error, "could not commit desktop prefs");
+        tracing::debug!(path = %path.display(), error = &error as &dyn std::error::Error, "could not commit desktop prefs");
         _ = fs::remove_file(&tmp);
     }
 }

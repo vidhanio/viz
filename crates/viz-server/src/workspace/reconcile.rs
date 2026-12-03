@@ -288,7 +288,10 @@ impl Workspace {
     /// orphaned attachment and scratch directories.
     pub(super) async fn reconcile_periodic(&self) {
         if let Err(error) = self.release_worktrees().await {
-            tracing::warn!(%error, "releasing deleted thread worktrees");
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "releasing deleted thread worktrees"
+            );
         }
         if !self.identity.matches(self.state.database()) {
             tracing::error!(
@@ -299,10 +302,16 @@ impl Workspace {
             return;
         }
         if let Err(error) = self.gc_blobs().await {
-            tracing::warn!(%error, "collecting unreferenced attachment blobs");
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "collecting unreferenced attachment blobs"
+            );
         }
         if let Err(error) = self.sweep_orphan_directories().await {
-            tracing::warn!(%error, "sweeping orphaned workspace directories");
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "sweeping orphaned workspace directories"
+            );
         }
     }
 
@@ -331,7 +340,7 @@ impl Workspace {
             reconcile_blob_dir(&root, &known, Some(&active))
         })
         .await
-        .map_err(|error| Error::unavailable(format!("blob collector failed: {error}")))?
+        .map_err(Error::worker("blob collector"))?
         .map_err(Error::from)
     }
 
@@ -369,11 +378,13 @@ impl Workspace {
             match reservation {
                 Ok(Some(_reservation)) => {
                     if let Err(error) = self.remove_released_worktree(&path).await {
-                        tracing::warn!(%path, %error, "removing a deleted thread's worktree");
+                        tracing::warn!(%path, error = &error as &dyn std::error::Error, "removing a deleted thread's worktree");
                     }
                 }
                 Ok(None) => {}
-                Err(error) => tracing::debug!(%path, %error, "reserving a worktree for cleanup"),
+                Err(error) => {
+                    tracing::debug!(%path, error = &error as &dyn std::error::Error, "reserving a worktree for cleanup");
+                }
             }
         }
         Ok(())
@@ -430,7 +441,7 @@ impl Workspace {
             (attachments, scratch)
         })
         .await
-        .map_err(|error| Error::unavailable(format!("orphan scan failed: {error}")))?;
+        .map_err(Error::worker("orphan scan"))?;
         if attachment_candidates.is_empty() && scratch_candidates.is_empty() {
             return Ok(());
         }
@@ -454,7 +465,7 @@ impl Workspace {
             }
         })
         .await
-        .map_err(|error| Error::unavailable(format!("orphan sweep failed: {error}")))?;
+        .map_err(Error::worker("orphan sweep"))?;
         Ok(())
     }
 }
@@ -548,6 +559,6 @@ fn remove_path(path: &Path, label: &str) {
     if let Err(error) = result
         && error.kind() != io::ErrorKind::NotFound
     {
-        tracing::warn!(path = %path.display(), %error, "removing {label}");
+        tracing::warn!(path = %path.display(), error = &error as &dyn std::error::Error, "removing {label}");
     }
 }

@@ -67,7 +67,7 @@ impl StagedUpload {
         let file = self.file.as_mut().expect("open upload");
         file.write_all(&payload)
             .await
-            .map_err(|error| Error::unavailable(format!("writing upload chunk: {error}")))?;
+            .map_err(Error::storage("writing an upload chunk"))?;
         self.hasher.update(&payload);
         self.written = next;
         Ok(next)
@@ -87,26 +87,24 @@ impl StagedUpload {
         let mut file = self.file.take().expect("open upload");
         file.flush()
             .await
-            .map_err(|error| Error::unavailable(format!("flushing upload: {error}")))?;
+            .map_err(Error::storage("flushing an upload"))?;
         drop(file);
         let blob_id = hex::encode(self.hasher.finalize_reset());
         let permit = self.leases.lease_blob(&blob_id).await;
         tokio::task::spawn_blocking(move || {
             let shard_dir = self.blobs_root.join("sha256").join(&blob_id[..2]);
             ensure_private_dir(&shard_dir)
-                .map_err(|error| Error::unavailable(format!("creating blob shard dir: {error}")))?;
+                .map_err(Error::storage("creating a blob shard directory"))?;
             let target = shard_dir.join(&blob_id);
             if !target.exists() {
                 let temp_path = self.temp_path.as_ref().expect("upload temp path");
-                fs::rename(temp_path, &target).map_err(|error| {
-                    Error::unavailable(format!("committing blob file: {error}"))
-                })?;
+                fs::rename(temp_path, &target).map_err(Error::storage("committing a blob"))?;
                 self.temp_path = None;
             }
             Ok((blob_id, self.written, permit))
         })
         .await
-        .map_err(|error| Error::unavailable(format!("upload finalizer failed: {error}")))?
+        .map_err(Error::worker("upload finalizer"))?
     }
 }
 
@@ -150,16 +148,14 @@ impl BlobStore {
         tokio::task::spawn_blocking(move || {
             let uploads_dir = blobs_root.join("uploads");
             ensure_private_dir(&uploads_dir)
-                .map_err(|error| Error::unavailable(format!("creating uploads dir: {error}")))?;
+                .map_err(Error::storage("creating the uploads directory"))?;
             let temp_path = uploads_dir.join(format!("upload-{}.tmp", Uuid::new_v4()));
             let file = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .mode(0o600)
                 .open(&temp_path)
-                .map_err(|error| {
-                    Error::unavailable(format!("opening upload temp file: {error}"))
-                })?;
+                .map_err(Error::storage("opening an upload's temporary file"))?;
             Ok(StagedUpload {
                 blobs_root,
                 leases,
@@ -170,7 +166,7 @@ impl BlobStore {
             })
         })
         .await
-        .map_err(|error| Error::unavailable(format!("upload initializer failed: {error}")))?
+        .map_err(Error::worker("upload initializer"))?
     }
 
     /// Persists `bytes` into the content-addressed store without holding any
@@ -188,8 +184,8 @@ impl BlobStore {
             Ok(permit)
         })
         .await
-        .map_err(|error| Error::unavailable(format!("blob writer failed: {error}")))?
-        .map_err(|error| Error::unavailable(format!("writing blob: {error}")))?;
+        .map_err(Error::worker("blob writer"))?
+        .map_err(Error::storage("writing a blob"))?;
         Ok((blob_id, size, permit))
     }
 
@@ -208,13 +204,8 @@ impl BlobStore {
             file.read_range(offset, len)
         })
         .await
-        .map_err(|error| Error::unavailable(format!("blob reader failed: {error}")))?
-        .map_err(|error| match error {
-            FileError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound => {
-                Error::not_found(format!("blob {blob_id} is missing from disk"))
-            }
-            other => Error::unavailable(format!("reading blob {blob_id}: {other}")),
-        })
+        .map_err(Error::worker("blob reader"))?
+        .map_err(|error| blob_error(blob_id, error))
     }
 
     /// Reads an immutable blob from disk with a strict byte ceiling, outside
@@ -226,16 +217,8 @@ impl BlobStore {
             file.read_exact_bounded(max_bytes)
         })
         .await
-        .map_err(|error| Error::unavailable(format!("blob reader failed: {error}")))?
-        .map_err(|error| match error {
-            FileError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound => {
-                Error::not_found(format!("blob {blob_id} is missing from disk"))
-            }
-            FileError::TooLarge { limit } => {
-                Error::invalid(format!("blob exceeds {limit}-byte limit"))
-            }
-            other => Error::unavailable(format!("reading blob {blob_id}: {other}")),
-        })
+        .map_err(Error::worker("blob reader"))?
+        .map_err(|error| blob_error(blob_id, error))
     }
 
     /// Materializes an isolated, read-only (`0400`) copy of `blob_id` inside
@@ -263,7 +246,21 @@ impl BlobStore {
             Ok(dest_path)
         })
         .await
-        .map_err(|error| Error::unavailable(format!("materializing blob failed: {error}")))?
-        .map_err(|error| Error::unavailable(format!("materializing attachment: {error}")))
+        .map_err(Error::worker("attachment copier"))?
+        .map_err(Error::storage("copying an attachment for the harness"))
+    }
+}
+
+/// Why reading the blob `blob` failed.
+fn blob_error(blob: &str, error: FileError) -> Error {
+    match error {
+        FileError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            Error::MissingBlob(blob.to_owned())
+        }
+        FileError::TooLarge { limit } => Error::BlobTooLarge(limit),
+        source => Error::Blob {
+            blob: blob.to_owned(),
+            source,
+        },
     }
 }

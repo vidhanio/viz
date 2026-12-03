@@ -183,7 +183,7 @@ fn apply_nonblock(_options: &mut OpenOptions) {}
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveSecretError {
     /// The secret's file could not be read.
-    #[error("resolving secret: {path}: {source}")]
+    #[error("resolving secret {path}")]
     File {
         /// The file.
         path: PathBuf,

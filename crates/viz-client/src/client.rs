@@ -199,7 +199,10 @@ fn dispatch(
                     true
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "invalid binary content frame from server");
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "invalid binary content frame from server"
+                    );
                     false
                 }
             };
@@ -209,7 +212,10 @@ fn dispatch(
     let value: Value = match serde_json::from_str(text.as_str()) {
         Ok(value) => value,
         Err(error) => {
-            tracing::warn!(%error, "server sent invalid JSON");
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "server sent invalid JSON"
+            );
             return true;
         }
     };
@@ -229,7 +235,10 @@ fn dispatch(
                     return false;
                 }
             }
-            Err(error) => tracing::debug!(%error, "ignoring unknown notification"),
+            Err(error) => tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "ignoring unknown notification"
+            ),
         }
     }
     true

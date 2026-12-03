@@ -206,10 +206,7 @@ impl Workspace {
         let desired = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::unavailable("ACP configuration cancelled")),
-            result = session.configure(option, value, &desired) => result.map_err(|error| match error {
-                viz_acp::Error::InvalidOption(_) => Error::invalid(error.to_string()),
-                other => other.into(),
-            })?,
+            result = session.configure(option, value, &desired) => result?,
         };
         self.persist_configured_session(thread, &harness, session, &desired)
             .await
@@ -297,7 +294,7 @@ impl Workspace {
                 tracing::debug!(session = %id, ?command, done, "ACP session housekeeping");
             }
             Err(error) => {
-                tracing::warn!(session = %id, ?command, %error, "ACP session housekeeping");
+                tracing::warn!(session = %id, ?command, error = &error as &dyn std::error::Error, "ACP session housekeeping");
             }
         }
     }
@@ -308,7 +305,7 @@ impl Workspace {
             return;
         };
         if let Err(error) = session.set_title(title).await {
-            tracing::warn!(%thread, %error, "naming the ACP session");
+            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "naming the ACP session");
         }
     }
 }

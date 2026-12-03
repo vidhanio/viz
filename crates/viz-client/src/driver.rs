@@ -113,7 +113,10 @@ impl Driver {
                         self.core.apply(Event::Disconnected);
                         return Err(error);
                     }
-                    tracing::debug!(%error, "releasing replaced watch subscription");
+                    tracing::debug!(
+                        error = &error as &dyn std::error::Error,
+                        "releasing replaced watch subscription"
+                    );
                 }
                 Ok(next.change)
             }

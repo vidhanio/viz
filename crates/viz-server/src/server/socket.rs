@@ -457,7 +457,7 @@ async fn control_requests(
                         let id = request.id.into_owned();
                         calls.spawn(async move {
                             if let Err(error) = client_call(&server, &ctx, id, &method, &args, &outgoing, selected).await {
-                                tracing::debug!(%error, %method, "client request ended");
+                                tracing::debug!(error = &error as &dyn std::error::Error, %method, "client request ended");
                             }
                         });
                     }
@@ -762,7 +762,7 @@ async fn watch_checkout(
                     Ok(()) => {}
                     Err(viz_git::Error::Cancelled) => break,
                     Err(error) => {
-                        tracing::warn!(%thread, %error, "checkout watcher failed, polling for Git changes");
+                        tracing::warn!(%thread, error = &error as &dyn std::error::Error, "checkout watcher failed, polling for Git changes");
                         watch = None;
                     }
                 }
@@ -802,7 +802,7 @@ async fn open_checkout_watch(
         Ok(watch) => Some(watch),
         Err(viz_git::Error::Cancelled) => None,
         Err(error) => {
-            tracing::warn!(%thread, %error, "checkout watcher unavailable, polling for Git changes");
+            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "checkout watcher unavailable, polling for Git changes");
             None
         }
     }

@@ -23,13 +23,13 @@ pub(in crate::workspace) async fn directory(path: &Path) -> Result<PathBuf, Erro
     };
     let canonical = tokio::fs::canonicalize(&path)
         .await
-        .map_err(|e| Error::invalid(format!("cannot read directory {}: {e}", path.display())))?;
+        .map_err(|source| Error::Directory {
+            path: path.clone(),
+            source,
+        })?;
     let metadata = tokio::fs::metadata(&canonical).await?;
     if !metadata.is_dir() {
-        return Err(Error::invalid(format!(
-            "not a directory: {}",
-            path.display()
-        )));
+        return Err(Error::NotADirectory(path));
     }
     Ok(canonical)
 }

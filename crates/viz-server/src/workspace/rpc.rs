@@ -212,8 +212,7 @@ impl Workspace {
             },
         );
         tokio::task::spawn_blocking(move || {
-            let mut file = RegularFile::open(&resolved)
-                .map_err(|error| Error::invalid(format!("couldn't open file: {error}")))?;
+            let mut file = RegularFile::open(&resolved).map_err(Error::file("open the file"))?;
             let size = file.len();
             let path_str = resolved.to_string_lossy().into_owned();
             let guessed = mime_guess::from_path(&resolved)
@@ -222,7 +221,7 @@ impl Workspace {
             if guessed.starts_with("image/") {
                 let (header, total) = file
                     .read_range(0, 4096)
-                    .map_err(|error| Error::invalid(format!("couldn't inspect image: {error}")))?;
+                    .map_err(Error::file("inspect the image"))?;
                 let mime = sniff_mime(&resolved, &header);
                 let body = if total > viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64 {
                     FileBody::Binary { too_large: true }
@@ -263,11 +262,11 @@ impl Workspace {
                     size,
                     body: FileBody::Binary { too_large: false },
                 }),
-                Err(error) => Err(Error::invalid(format!("couldn't read file: {error}"))),
+                Err(error) => Err(Error::File("read the file", error)),
             }
         })
         .await
-        .map_err(|error| Error::unavailable(format!("file preview worker failed: {error}")))?
+        .map_err(Error::worker("file preview"))?
     }
 }
 

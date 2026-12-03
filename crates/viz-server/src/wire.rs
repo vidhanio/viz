@@ -34,7 +34,7 @@ pub(crate) const fn error_code(error: &Error) -> ErrorCode {
         Error::Peer { code, .. } => *code,
         Error::Request(request) => match request {
             RequestError::Malformed(_) => ErrorCode::PARSE_ERROR,
-            RequestError::NotARequest(_) => ErrorCode::INVALID_REQUEST,
+            RequestError::NotARequest(_) | RequestError::NoId => ErrorCode::INVALID_REQUEST,
             RequestError::UnknownMethod(_) => ErrorCode::METHOD_NOT_FOUND,
             RequestError::HelloRequired => ErrorCode::HELLO_REQUIRED,
             RequestError::Forbidden(_) => ErrorCode::UNAUTHORIZED,
@@ -88,7 +88,7 @@ impl<'a, T> Response<'a, T> {
             id,
             result.map_err(|error| RpcError {
                 code: error_code(&error),
-                message: error.to_string(),
+                message: viz_client::present::report(&error),
                 data: git_failure(&error).and_then(|failure| serde_json::to_value(failure).ok()),
             }),
         ))

@@ -98,7 +98,7 @@ impl Workspace {
         let admitted = match self.admit(thread, body).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                tracing::error!(%thread, %error, "recording a harness request");
+                tracing::error!(%thread, error = &error as &dyn std::error::Error, "recording a harness request");
                 return;
             }
         };
@@ -118,7 +118,7 @@ impl Workspace {
             Waited::HarnessGone => {
                 self.requests.waiters().remove(&id);
                 if let Err(error) = self.withdraw_one(thread, id, Withdrawal::Harness).await {
-                    tracing::error!(%thread, %error, "withdrawing a harness request");
+                    tracing::error!(%thread, error = &error as &dyn std::error::Error, "withdrawing a harness request");
                 }
             }
             Waited::Dropped => {}
@@ -189,7 +189,7 @@ impl Workspace {
         self.jobs
             .spawn(async move { workspace.apply_answer(input, by, from).await })
             .await
-            .map_err(|error| Error::unavailable(format!("answering request: {error}")))?
+            .map_err(Error::worker("answer"))?
     }
 
     async fn apply_answer(

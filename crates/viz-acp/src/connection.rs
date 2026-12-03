@@ -419,7 +419,10 @@ async fn dispatch(
                             }
                         }
                     }
-                    Err(error) => tracing::warn!(%error, "invalid ACP notification"),
+                    Err(error) => tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "invalid ACP notification"
+                    ),
                 }
             }
         }
@@ -446,7 +449,10 @@ async fn dispatch(
                     .send(result.map_err(|source| Error::protocol(&waiter.method, source)));
             }
         }
-        Err(error) => tracing::warn!(%error, "invalid ACP JSON-RPC frame"),
+        Err(error) => tracing::warn!(
+            error = &error as &dyn std::error::Error,
+            "invalid ACP JSON-RPC frame"
+        ),
     }
 }
 
