@@ -19,7 +19,7 @@ use viz_client::{
     protocol::{
         ContentVariant, DeleteThread, EntryAnchor, EntryData, IdempotencyKey, LaunchThread,
         ListEntries, ListThreads, Prompt, PromptRef, ReadThreadState, RemoveQueuedInput,
-        RunErrorKind, RunState, SendInput, StopScope, StopThread, TaskStatus, ThreadId, WaitThread,
+        RunErrorKind, RunState, SendInput, StopScope, StopThread, ThreadId, WaitThread,
     },
 };
 
