@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
-    options::{OptionRole, category_role, model_name, option_role},
+    options::{OptionRole, model_name},
     present,
     protocol::{
         Attention, ConfigOption, ConfigureThread, DeleteThread, DependentChoice, DependentOption,
@@ -55,10 +55,10 @@ impl App {
     /// The live option of a category, or the catalog's for a new thread with
     /// the choices made so far.
     pub fn option(&self, category: &str) -> Option<ConfigOption> {
-        let wanted = category_role(Some(category));
+        let wanted = OptionRole::of(Some(category));
         let matches = |option: &ConfigOption| {
             option.category.as_deref() == Some(category)
-                || (wanted != OptionRole::Other && option_role(option) == wanted)
+                || (wanted != OptionRole::Other && option.role() == wanted)
         };
         if let Some(state) = &self.state {
             return state.options.iter().find(|opt| matches(opt)).cloned();
@@ -94,7 +94,7 @@ impl App {
         let chosen = match wanted {
             OptionRole::Model => self.settings.model.clone(),
             OptionRole::Thinking => self.settings.thinking.clone(),
-            OptionRole::Hidden | OptionRole::Other => None,
+            OptionRole::Mode | OptionRole::Other => None,
         };
         if let Some(chosen) = chosen {
             option.value = OptionValue::Select(chosen);
@@ -129,7 +129,7 @@ impl App {
         let option = harness
             .options
             .iter()
-            .find(|option| option_role(option) == OptionRole::Model)?;
+            .find(|option| option.role() == OptionRole::Model)?;
         let value = self
             .settings
             .model
@@ -163,7 +163,7 @@ impl App {
                 })));
             return;
         }
-        match (category_role(category), value) {
+        match (OptionRole::of(category), value) {
             (OptionRole::Model, OptionValue::Select(value)) => {
                 self.settings.model = Some(value);
                 self.settings.thinking = None;
@@ -194,7 +194,7 @@ impl App {
         let Some(model_opt) = harness
             .options
             .iter()
-            .find(|opt| option_role(opt) == OptionRole::Model)
+            .find(|opt| opt.role() == OptionRole::Model)
         else {
             return;
         };
@@ -224,7 +224,7 @@ impl App {
         };
         if let Some(thinking_opt) = options
             .iter()
-            .find(|opt| option_role(opt) == OptionRole::Thinking)
+            .find(|opt| opt.role() == OptionRole::Thinking)
         {
             let thinking = DependentOption {
                 id: thinking_opt.id.clone(),
@@ -244,7 +244,7 @@ impl App {
             if let Some(model_opt) = harness
                 .options
                 .iter_mut()
-                .find(|opt| option_role(opt) == OptionRole::Model)
+                .find(|opt| opt.role() == OptionRole::Model)
                 && let Some(choice) = model_opt
                     .choices
                     .iter_mut()
@@ -255,10 +255,7 @@ impl App {
         }
         // Merge any non-model/non-thinking options returned for the harness.
         for returned in options {
-            if matches!(
-                option_role(&returned),
-                OptionRole::Model | OptionRole::Thinking
-            ) {
+            if matches!(returned.role(), OptionRole::Model | OptionRole::Thinking) {
                 continue;
             }
             if let Some(existing) = harness.options.iter_mut().find(|opt| opt.id == returned.id) {
@@ -357,7 +354,7 @@ impl App {
             let model_opt = harness
                 .options
                 .iter()
-                .find(|opt| option_role(opt) == OptionRole::Model && has_choices(opt));
+                .find(|opt| opt.role() == OptionRole::Model && has_choices(opt));
             if let Some(model_opt) = model_opt {
                 for choice in &model_opt.choices {
                     let is_current = own && current_model.as_deref() == Some(choice.value.as_str());
@@ -455,7 +452,7 @@ impl App {
         let items: Vec<Item<Choice>> = self
             .options()
             .into_iter()
-            .filter(|option| option_role(option) == OptionRole::Other)
+            .filter(|option| option.role() == OptionRole::Other)
             .map(|option| Item {
                 detail: [Some(value_name(&option)), option.description.clone()]
                     .into_iter()

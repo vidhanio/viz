@@ -11,7 +11,6 @@ use crate::{
     error::Result,
     options::{
         Desired, LEGACY_MODE, Selection, defaults, model_option, reconcile, thinking_option,
-        valid_value,
     },
 };
 
@@ -96,10 +95,10 @@ impl Session {
             .iter()
             .find(|option| option.id == id)
             .ok_or_else(|| Error::Unavailable(format!("option {id}")))?;
-        if !valid_value(setting, &value) {
+        if !setting.accepts(&value) {
             return Err(Error::InvalidOption(id.to_owned()));
         }
-        let is_model = setting.category.as_deref() == Some("model");
+        let is_model = setting.role() == viz_protocol::OptionRole::Model;
         let mut desired = desired.clone();
         desired.insert(id.to_owned(), value.clone());
         self.set_option(id, &value).await?;
@@ -182,7 +181,7 @@ impl Session {
             .options
             .iter()
             .find(|option| option.id == id)
-            .is_none_or(|option| option.value == *value || !valid_value(option, value));
+            .is_none_or(|option| option.value == *value || !option.accepts(value));
         if unchanged {
             return Ok(());
         }
@@ -204,7 +203,7 @@ impl Session {
     ) -> Result<String> {
         let wanted = OptionValue::Select(value.to_owned());
         let id = find(&self.options())
-            .filter(|option| valid_value(option, &wanted))
+            .filter(|option| option.accepts(&wanted))
             .map(|option| option.id.clone())
             .ok_or_else(|| Error::Unavailable(format!("{label} {value:?}")))?;
         self.set_option(&id, &wanted).await?;

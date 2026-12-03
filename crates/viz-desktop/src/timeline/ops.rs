@@ -1130,6 +1130,7 @@ impl Desktop {
         preview_request: AttachmentRead,
     ) {
         let id_req = id.clone();
+        let id_failed = id.clone();
         let sent = self.spawn_rpc(
             move |live| async move {
                 let variant = if matches!(preview_request, AttachmentRead::Preview(_)) {
@@ -1150,7 +1151,7 @@ impl Desktop {
         if !sent {
             self.apply_thread_attachment_loaded_direct(
                 thread,
-                String::new(),
+                id_failed,
                 preview_request,
                 Err("Server disconnected".into()),
             );

@@ -116,6 +116,7 @@ impl CompletionState {
     }
 
     /// Seeds a slash-command completion state for preview scenes.
+    #[cfg(debug_assertions)]
     pub fn preview_slash(&mut self, query: &str, highlighted: usize) {
         self.reset();
         self.token = Some(CompletionToken {
@@ -127,6 +128,7 @@ impl CompletionState {
     }
 
     /// Seeds a `@` file completion state for preview scenes.
+    #[cfg(debug_assertions)]
     pub fn preview_files(&mut self, query: &str, files: Vec<FileSearchMatch>, highlighted: usize) {
         self.reset();
         self.token = Some(CompletionToken {
@@ -139,6 +141,7 @@ impl CompletionState {
     }
 
     /// Seeds a `^` model + thinking completion state for preview scenes.
+    #[cfg(debug_assertions)]
     pub fn preview_models(
         &mut self,
         query: &str,
@@ -156,6 +159,7 @@ impl CompletionState {
     }
 
     /// Seeds a `&` thread and task completion state for preview scenes.
+    #[cfg(debug_assertions)]
     pub fn preview_threads(&mut self, query: &str, highlighted: usize) {
         self.reset();
         self.token = Some(CompletionToken {
@@ -167,6 +171,7 @@ impl CompletionState {
     }
 
     /// Seeds a `$` skill completion state for preview scenes.
+    #[cfg(debug_assertions)]
     pub fn preview_skills(&mut self, query: &str, highlighted: usize) {
         self.reset();
         self.token = Some(CompletionToken {

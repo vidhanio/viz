@@ -434,11 +434,11 @@ impl Tools {
             let model = selected
                 .options
                 .iter()
-                .find(|option| option.category.as_deref() == Some("model"));
+                .find(|option| option.role() == viz_protocol::OptionRole::Model);
             let thinking = selected
                 .options
                 .iter()
-                .find(|option| option.category.as_deref() == Some("thought_level"));
+                .find(|option| option.role() == viz_protocol::OptionRole::Thinking);
             return output(
                 &SpawnSelection {
                     harness: name,
@@ -457,7 +457,7 @@ fn spawn_models(harness: &crate::wire::Harness, search: Option<&str>) -> Result<
     let model = harness
         .options
         .iter()
-        .find(|option| option.category.as_deref() == Some("model"));
+        .find(|option| option.role() == viz_protocol::OptionRole::Model);
     let search = search.map(|query| query.trim().to_lowercase());
     let mut matching = model
         .into_iter()

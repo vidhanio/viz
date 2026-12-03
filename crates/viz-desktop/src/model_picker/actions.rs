@@ -10,8 +10,8 @@ use crate::{
     app::Desktop,
     model::{
         ExtraNav, Model, ModelMenuState, ModelPicker, ModelRef, OptionRole, OptionTarget, Picker,
-        PickerColumn, PickerNav, RailTab, option_role, picker_nav, picker_scope, speed,
-        thinking_ids, unseen_model_levels,
+        PickerColumn, PickerNav, RailTab, picker_nav, picker_scope, speed, thinking_ids,
+        unseen_model_levels,
     },
 };
 
@@ -404,7 +404,7 @@ impl Desktop {
             .into_iter()
             .chain((scope.harness == row.harness).then_some(scope.options))
             .flatten()
-            .find(|option| option_role(option) == OptionRole::Model)
+            .find(|option| option.role() == OptionRole::Model)
             .map(|option| option.id.clone());
         let Some(id) = option_id else {
             return false;

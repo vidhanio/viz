@@ -41,7 +41,6 @@ use crate::{
 /// Returns an error if the configuration is invalid, the socket cannot be
 /// bound, or the state database cannot be opened.
 pub fn serve(config: Option<&Path>) -> Result<()> {
-    install_crypto();
     let config = Config::load(config)?;
     let activation = daemon::activated_listener()?;
     let host = viz_config::local_host_fingerprint();
@@ -69,7 +68,6 @@ pub fn stdio(config: Option<&Path>) -> Result<()> {
 ///
 /// Returns an error if the endpoint is missing or unreachable.
 pub fn mcp_bridge() -> Result<()> {
-    install_crypto();
     runtime()?.block_on(acp::bridge::run()).map_err(Into::into)
 }
 
@@ -95,11 +93,6 @@ pub fn schema() -> Result<String> {
     let mut json = serde_json::to_string_pretty(&schema)?;
     json.push('\n');
     Ok(json)
-}
-
-/// Selects rustls's process-wide crypto provider before any TLS use.
-fn install_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {

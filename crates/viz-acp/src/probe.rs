@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 
 use viz_protocol::{ConfigOption, OptionValue};
 
-use super::options::{Catalog, Desired, model_option, normalize, valid_value, with_legacy_modes};
+use super::options::{Catalog, Desired, model_option, normalize, with_legacy_modes};
 use crate::{
     Client, Error, HarnessConfig, Harnesses, SessionSetup, UpdateSink, client::with_agent,
     error::Result, lifecycle::method_missing,
@@ -138,7 +138,7 @@ async fn select_model(
         return Ok(changed);
     }
     let id = setting
-        .filter(|setting| valid_value(setting, &wanted))
+        .filter(|setting| setting.accepts(&wanted))
         .map(|setting| setting.id.clone())
         .ok_or_else(|| Error::Unavailable("model".to_owned()))?;
     let selected = agent.set_option(session, &id, &wanted).await?;

@@ -9,8 +9,8 @@ use super::{block, normalize, review};
 use crate::{
     receipts::{ReceiptBook, Receipts},
     schema::{
-        self, ContentBlock, Meta, ToolCallContent, ToolCallLocation, ToolCallStatus as AcpStatus,
-        ToolCallUpdate, ToolKind,
+        self, Meta, ToolCallContent, ToolCallLocation, ToolCallStatus as AcpStatus, ToolCallUpdate,
+        ToolKind,
     },
 };
 
@@ -105,9 +105,9 @@ impl ToolPatch {
 pub trait ToolReport {
     fn report(&mut self, fields: ToolFields, receipts: &mut ReceiptBook, observed_at: i64);
     fn set_status(&mut self, status: ToolCallStatus, observed_at: i64);
-    fn replace_content(&mut self, content: Vec<ToolCallContent>, receipts: &mut ReceiptBook);
+    fn replace_content(&mut self, content: Vec<ToolCallContent>);
     fn terminal(&mut self, id: &str) -> &mut Terminal;
-    fn read_meta(&mut self, meta: Meta, receipts: &mut ReceiptBook);
+    fn read_meta(&mut self, meta: Meta);
 }
 
 impl ToolReport for ToolCall {
@@ -158,10 +158,7 @@ impl ToolReport for ToolCall {
         if let Some(input) = fields.raw_input {
             self.raw_input = Some(input);
         }
-        if let Some(mut output) = fields.raw_output {
-            if let Some(link) = receipts.strip_value(&mut output, &self.id) {
-                self.viz = Some(link);
-            }
+        if let Some(output) = fields.raw_output {
             if let Some(code) = exit_code(&output) {
                 self.exit = Some(Exit {
                     code: Some(code),
@@ -171,10 +168,10 @@ impl ToolReport for ToolCall {
             self.raw_output = Some(bound_raw_output(output));
         }
         if let Some(content) = fields.content {
-            self.replace_content(content, receipts);
+            self.replace_content(content);
         }
         if let Some(meta) = fields.meta {
-            self.read_meta(meta, receipts);
+            self.read_meta(meta);
         }
         if let Some(locations) = fields.locations {
             self.locations = locations
@@ -184,6 +181,9 @@ impl ToolReport for ToolCall {
                     location: normalize::location(location.line, None),
                 })
                 .collect();
+        }
+        if self.viz.is_none() {
+            self.viz = receipts.claim(self);
         }
         review::read(self);
         if input_changed {
@@ -206,7 +206,7 @@ impl ToolReport for ToolCall {
         self.status = status;
     }
 
-    fn replace_content(&mut self, content: Vec<ToolCallContent>, receipts: &mut ReceiptBook) {
+    fn replace_content(&mut self, content: Vec<ToolCallContent>) {
         self.content.clear();
         for item in content {
             let item = match item {
@@ -215,17 +215,9 @@ impl ToolReport for ToolCall {
                     diff.old_text,
                     diff.new_text,
                 )),
-                ToolCallContent::Content(content) => match content.content {
-                    ContentBlock::Text(mut text) => {
-                        let (stripped, link) = receipts.strip(&text.text, &self.id);
-                        if link.is_some() {
-                            self.viz = link;
-                        }
-                        text.text = stripped;
-                        ToolContent::Block(Box::new(block(ContentBlock::Text(text))))
-                    }
-                    content => ToolContent::Block(Box::new(block(content))),
-                },
+                ToolCallContent::Content(content) => {
+                    ToolContent::Block(Box::new(block(content.content)))
+                }
                 ToolCallContent::Terminal(terminal) => {
                     self.terminal(&terminal.terminal_id.0);
                     ToolContent::Terminal(terminal.terminal_id.0.to_string())
@@ -260,7 +252,7 @@ impl ToolReport for ToolCall {
     /// Keeps `meta`, reading the caller of a subagent's call and the terminal
     /// stream that harnesses send there (`terminal_output` for a shown
     /// terminal, `terminal_output_delta` for other commands).
-    fn read_meta(&mut self, mut meta: Meta, receipts: &mut ReceiptBook) {
+    fn read_meta(&mut self, mut meta: Meta) {
         let parent = meta
             .get("claudeCode")
             .and_then(|meta| meta.get("parentToolUseId"))
@@ -277,13 +269,9 @@ impl ToolReport for ToolCall {
             let Some(data) = chunk.get("data").and_then(Value::as_str) else {
                 continue;
             };
-            let (data, link) = receipts.strip(data, &self.id);
-            if link.is_some() {
-                self.viz = link;
-            }
             if let Some(id) = terminal_id(&chunk) {
                 let terminal = self.terminal(id);
-                terminal.output.push_str(&data);
+                terminal.output.push_str(data);
                 terminal.truncated |= retain_tail(&mut terminal.output, TOOL_OUTPUT_BYTES);
             }
         }

@@ -9,7 +9,7 @@ use viz_client::protocol::{ConfigOption, OptionChoice, OptionKind, OptionValue};
 
 use super::{
     Model, ModelLevels, ModelMenuState, ModelRef, OptionRole, PickerList, PickerScope, RailTab,
-    option_role, picker_list,
+    picker_list,
 };
 
 /// One reasoning effort level of the previewed model.
@@ -105,7 +105,7 @@ fn catalog_default_thinking<'a>(
     );
     is_default.then(|| {
         catalog.options.iter().find(|option| {
-            option_role(option) == OptionRole::Thinking && option.kind == OptionKind::Select
+            option.role() == OptionRole::Thinking && option.kind == OptionKind::Select
         })
     })?
 }
@@ -169,7 +169,7 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
         scope
             .options
             .iter()
-            .filter(|option| option_role(option) == OptionRole::Other && !is_speed(option))
+            .filter(|option| option.role() == OptionRole::Other && !is_speed(option))
             .map(|option| match (option.kind, scope.target.value(option)) {
                 (OptionKind::Boolean, value) => ExtraOption::Toggle {
                     option,

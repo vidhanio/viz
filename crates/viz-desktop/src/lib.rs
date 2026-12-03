@@ -35,6 +35,7 @@ mod platform;
 mod prefs;
 mod projects;
 mod requests;
+#[cfg(debug_assertions)]
 mod scenes;
 mod shell;
 mod sidebar;
@@ -380,8 +381,9 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
         min_size: Some((720.0, 480.0)),
         fonts: &[],
         families: theme::families(),
+        #[cfg(debug_assertions)]
         scenes: scenes::SCENES,
-        setup: Some(|s, waker| {
+        setup: Some(|s: &mut Desktop, waker| {
             s.widgets.images = Some(ImageCache::new(waker));
         }),
         on_key: Some(on_key),

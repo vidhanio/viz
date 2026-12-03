@@ -65,7 +65,7 @@ pub use self::{
     },
     palette::{PaletteRow, palette_rows},
     picker::{
-        ModelLevels, ModelPicker, OptionRole, OptionTarget, choice_group, model_name, option_role,
+        ModelLevels, ModelPicker, OptionRole, OptionTarget, choice_group, model_name,
         provider_name, sentence_label, thinking_ids, thinking_label, unseen_model_levels,
     },
     prefs::Prefs,
@@ -260,6 +260,7 @@ impl Model {
 
     /// Clears recorded fold overrides for `thread` in the active environment,
     /// bumping [`TimelineState::fold_rev`].
+    #[cfg(debug_assertions)]
     pub fn clear_folds(&mut self, thread: Option<ThreadId>) {
         match thread {
             Some(id) => {

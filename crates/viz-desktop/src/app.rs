@@ -537,6 +537,7 @@ impl Desktop {
 
     /// Synchronizes all Rune widget controllers from [`Self::model`] after a
     /// headless scene populates fixture state directly.
+    #[cfg(debug_assertions)]
     pub fn sync_widgets_from_model(&mut self) {
         self.sync_open_thread_media();
         crate::requests::sync(self);

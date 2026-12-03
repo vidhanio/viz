@@ -207,6 +207,68 @@ pub struct ConfigOption {
     pub choices: Vec<OptionChoice>,
 }
 
+/// What an option controls, from its ACP category. viz-acp writes canonical
+/// categories (`model`, `thought_level`, `mode`); the aliases cover catalogs
+/// recorded before that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionRole {
+    Model,
+    /// Reasoning effort.
+    Thinking,
+    /// The runner's mode or permission policy, which viz shows but never sets
+    /// from config.
+    Mode,
+    Other,
+}
+
+impl OptionRole {
+    /// The role of an option in ACP category `category`.
+    #[must_use]
+    pub fn of(category: Option<&str>) -> Self {
+        match category {
+            Some("model") => Self::Model,
+            Some("thought_level" | "thinking" | "effort") => Self::Thinking,
+            Some("mode" | "permission" | "permissions") => Self::Mode,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl ConfigOption {
+    /// What this option controls.
+    #[must_use]
+    pub fn role(&self) -> OptionRole {
+        OptionRole::of(self.category.as_deref())
+    }
+
+    /// Whether `value` suits this option: one of its choices, or any boolean
+    /// for a boolean option.
+    #[must_use]
+    pub fn accepts(&self, value: &OptionValue) -> bool {
+        match (self.kind, value) {
+            (OptionKind::Boolean, OptionValue::Boolean(_)) => true,
+            (OptionKind::Select, OptionValue::Select(value)) => {
+                self.choices.iter().any(|choice| choice.value == *value)
+            }
+            _ => false,
+        }
+    }
+
+    /// The display name of the selected choice, else its raw value.
+    #[must_use]
+    pub fn selected_label(&self) -> Option<&str> {
+        let OptionValue::Select(value) = &self.value else {
+            return None;
+        };
+        Some(
+            self.choices
+                .iter()
+                .find(|choice| &choice.value == value)
+                .map_or(value.as_str(), |choice| choice.name.as_str()),
+        )
+    }
+}
+
 /// A slash command offered by the ACP session.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct SlashCommand {

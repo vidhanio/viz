@@ -273,7 +273,7 @@ fn tool_body(tool: &ToolCall, status: ToolBadge, expanded: bool) -> Vec<Line<'st
         };
         lines.extend(preview(output, limit, expanded, output_style));
     }
-    if let Some(exit) = &tool.exit
+    if let Some(exit) = tool.exit_status()
         && exit.code.is_some_and(|code| code != 0)
     {
         lines.push(Line::styled(

@@ -37,13 +37,7 @@ pub(super) fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool
     let trimmed_output = output.trim();
     let output_is_json = trimmed_output.starts_with(['{', '['])
         && serde_json::from_str::<serde_json::Value>(trimmed_output).is_ok();
-    let exit = record.exit.as_ref().or_else(|| {
-        record
-            .terminals
-            .iter()
-            .rev()
-            .find_map(|terminal| terminal.exit.as_ref())
-    });
+    let exit = record.exit_status();
     let exit_code = exit
         .and_then(|exit| exit.code)
         .and_then(|code| i32::try_from(code).ok());

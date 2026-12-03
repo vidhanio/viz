@@ -1441,9 +1441,7 @@ impl App {
         if self.editor.text().trim().is_empty() && self.attachments.is_empty() {
             return;
         }
-        if self.attachments.is_empty()
-            && let Some((command, args)) = commands::parse(self.editor.text().trim())
-        {
+        if let Some((command, args)) = commands::parse(self.editor.text().trim()) {
             let args = args.to_owned();
             let text = self.editor.submit();
             self.effects.push(Effect::Remember(text));

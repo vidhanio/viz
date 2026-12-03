@@ -23,10 +23,9 @@ use crate::{
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
         ElicitationMode, ElicitationScope, MessageMcpRequest, PermissionOptionId,
-        PermissionOptionKind, PlanCapabilities, PromptSuggestionsCapabilities,
-        RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-        SelectedPermissionOutcome, SessionConfigOptionsCapabilities, SessionId,
-        SubagentCapabilities,
+        PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOptionsCapabilities,
+        SessionId,
     },
 };
 
@@ -51,11 +50,9 @@ impl ClientEvents {
         let caps = ClientCapabilities::new()
             .terminal(self.terminals == TerminalAccess::Local)
             .plan(PlanCapabilities::new())
-            .subagents(SubagentCapabilities::new())
             .session(
                 ClientSessionCapabilities::new()
                     .compaction(CompactionCapabilities::new())
-                    .prompt_suggestions(PromptSuggestionsCapabilities::new())
                     .config_options(
                         SessionConfigOptionsCapabilities::new()
                             .boolean(BooleanConfigOptionCapabilities::new()),

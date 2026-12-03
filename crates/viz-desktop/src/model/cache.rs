@@ -104,6 +104,7 @@ impl EnvState {
     }
 
     /// Appends a project at the end of the display order (for scene fixtures).
+    #[cfg(debug_assertions)]
     pub fn push_project(&mut self, project: Project) {
         self.workspace.push_project(project);
     }
@@ -131,6 +132,7 @@ impl EnvState {
     }
 
     /// Removes all cached projects.
+    #[cfg(debug_assertions)]
     pub fn clear_projects(&mut self) {
         self.workspace.clear_projects();
     }
@@ -208,11 +210,13 @@ impl EnvState {
     }
 
     /// Retains only thread summaries matching `predicate`.
+    #[cfg(debug_assertions)]
     pub fn retain_threads(&mut self, predicate: impl FnMut(&ThreadSummary) -> bool) {
         self.workspace.retain_threads(predicate);
     }
 
     /// Clears all cached thread summaries.
+    #[cfg(debug_assertions)]
     pub fn clear_threads(&mut self) {
         self.workspace.clear_threads();
     }
@@ -224,6 +228,7 @@ impl EnvState {
     }
 
     /// Mutable lookup for a thread summary by id.
+    #[cfg(debug_assertions)]
     pub fn summary_mut(&mut self, id: ThreadId) -> Option<&mut ThreadSummary> {
         self.workspace.summary_mut(id)
     }
@@ -240,6 +245,7 @@ impl EnvState {
     }
 
     /// Clears any cached open transcript.
+    #[cfg(debug_assertions)]
     pub fn clear_open_thread(&mut self) {
         self.open_thread = None;
     }

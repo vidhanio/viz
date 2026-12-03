@@ -448,6 +448,7 @@ async fn call_tool(inner: &Inner, grant: &Grant, request: CallToolRequestParams)
     };
     let name = request.name.into_owned();
     let args = Value::Object(request.arguments.unwrap_or_default());
+    let issued_args = args.clone();
     let scope = ToolScope {
         thread: grant.thread,
         run,
@@ -465,10 +466,8 @@ async fn call_tool(inner: &Inner, grant: &Grant, request: CallToolRequestParams)
         }) => (text, child, child_environment, false),
         Err(message) => (message, None, None, true),
     };
-    let blocks = vec![
-        ContentBlock::text(text),
-        ContentBlock::text(receipts.issue(&name, child, child_environment)),
-    ];
+    receipts.issue(&name, issued_args, child, child_environment);
+    let blocks = vec![ContentBlock::text(text)];
     if failed {
         CallToolResult::error(blocks)
     } else {

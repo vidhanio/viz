@@ -9,7 +9,8 @@ use agent_client_protocol::v1::schema::{
 };
 use serde::{Deserialize, Serialize};
 use viz_protocol::{
-    ConfigOption, DependentChoice, DependentOption, OptionChoice, OptionKind, OptionValue,
+    ConfigOption, DependentChoice, DependentOption, OptionChoice, OptionKind, OptionRole,
+    OptionValue,
 };
 
 use crate::config::HarnessConfig;
@@ -20,9 +21,6 @@ pub type Desired = BTreeMap<String, OptionValue>;
 const MODEL: &str = "model";
 const THOUGHT_LEVEL: &str = "thought_level";
 
-fn category_matches(category: Option<&str>, expected: &str) -> bool {
-    category == Some(expected) || (expected == THOUGHT_LEVEL && category == Some("thinking"))
-}
 /// The category of a runner's own mode selector, which viz shows but never sets
 /// from config.
 const MODE: &str = "mode";
@@ -70,17 +68,15 @@ impl Catalog {
         );
         let template: Vec<ConfigOption> = options
             .iter()
-            .filter(|option| {
-                profile.is_none() || !category_matches(option.category.as_deref(), THOUGHT_LEVEL)
-            })
+            .filter(|option| profile.is_none() || option.role() != OptionRole::Thinking)
             .map(|option| {
                 let baseline = previous
                     .and_then(|catalog| catalog.options.iter().find(|known| known.id == option.id))
                     .map(|known| &known.value)
-                    .filter(|value| valid_value(option, value))
+                    .filter(|value| option.accepts(value))
                     .or_else(|| opened.get(&option.id));
                 match baseline {
-                    Some(value) if option.value != *value && valid_value(option, value) => {
+                    Some(value) if option.value != *value && option.accepts(value) => {
                         ConfigOption {
                             value: value.clone(),
                             ..option.clone()
@@ -115,7 +111,7 @@ impl Catalog {
     #[must_use]
     pub fn offers(&self, model: &str) -> bool {
         model_option(&self.options)
-            .is_some_and(|option| valid_value(option, &OptionValue::Select(model.to_owned())))
+            .is_some_and(|option| option.accepts(&OptionValue::Select(model.to_owned())))
     }
 
     /// Whether a session has reported `model`'s thinking levels.
@@ -134,7 +130,7 @@ impl Catalog {
             .or(config.model.as_deref())
             .map(|value| OptionValue::Select(value.to_owned()));
         let value = match (model, requested) {
-            (Some(model), Some(requested)) if valid_value(model, &requested) => Some(requested),
+            (Some(model), Some(requested)) if model.accepts(&requested) => Some(requested),
             (model, _) => model.map(|model| model.value.clone()),
         };
         let profile = match &value {
@@ -147,9 +143,7 @@ impl Catalog {
         let mut options: Vec<ConfigOption> = self
             .options
             .iter()
-            .filter(|option| {
-                profile.is_none() || !category_matches(option.category.as_deref(), THOUGHT_LEVEL)
-            })
+            .filter(|option| profile.is_none() || option.role() != OptionRole::Thinking)
             .map(|option| match &value {
                 Some(value) if Some(option.id.as_str()) == model_id => ConfigOption {
                     value: value.clone(),
@@ -194,41 +188,30 @@ impl Catalog {
 pub fn model_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
     options
         .iter()
-        .find(|option| option.category.as_deref() == Some(MODEL))
+        .find(|option| option.role() == OptionRole::Model)
 }
 
 pub fn thinking_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
-    options.iter().find(|option| {
-        category_matches(option.category.as_deref(), THOUGHT_LEVEL)
-            && option.kind == OptionKind::Select
-    })
-}
-
-pub fn valid_value(option: &ConfigOption, value: &OptionValue) -> bool {
-    match (option.kind, value) {
-        (OptionKind::Boolean, OptionValue::Boolean(_)) => true,
-        (OptionKind::Select, OptionValue::Select(value)) => {
-            option.choices.iter().any(|choice| choice.value == *value)
-        }
-        _ => false,
-    }
+    options
+        .iter()
+        .find(|option| option.role() == OptionRole::Thinking && option.kind == OptionKind::Select)
 }
 
 /// The configured `model` and `effort`, by the option each applies to, when
 /// that option offers it.
 pub fn defaults(config: &HarnessConfig, options: &[ConfigOption]) -> Desired {
     let mut result = Desired::new();
-    for (value, category, key) in [
-        (&config.model, MODEL, "model"),
-        (&config.effort, THOUGHT_LEVEL, "effort"),
+    for (value, role, key) in [
+        (&config.model, OptionRole::Model, "model"),
+        (&config.effort, OptionRole::Thinking, "effort"),
     ] {
         let Some(value) = value else { continue };
         let option = options
             .iter()
-            .find(|option| category_matches(option.category.as_deref(), category))
+            .find(|option| option.role() == role)
             .or_else(|| options.iter().find(|option| option.id == key));
         let value = OptionValue::Select(value.clone());
-        if let Some(option) = option.filter(|option| valid_value(option, &value)) {
+        if let Some(option) = option.filter(|option| option.accepts(&value)) {
             result.insert(option.id.clone(), value);
         }
     }
@@ -240,7 +223,7 @@ pub fn defaults(config: &HarnessConfig, options: &[ConfigOption]) -> Desired {
 pub fn reconcile(options: &[ConfigOption], requested: &Desired) -> Desired {
     options
         .iter()
-        .filter(|option| requested.contains_key(&option.id) && valid_value(option, &option.value))
+        .filter(|option| requested.contains_key(&option.id) && option.accepts(&option.value))
         .map(|option| (option.id.clone(), option.value.clone()))
         .collect()
 }
@@ -254,13 +237,13 @@ pub fn normalize(options: Vec<SessionConfigOption>) -> Vec<ConfigOption> {
         return normalized;
     };
     let duplicate = |option: &ConfigOption| {
-        option.category.as_deref() == Some(MODE)
+        option.role() == OptionRole::Mode
             && option.kind == OptionKind::Select
             && option.choices.len() == thinking.choices.len()
             && option
                 .choices
                 .iter()
-                .all(|choice| valid_value(thinking, &OptionValue::Select(choice.value.clone())))
+                .all(|choice| thinking.accepts(&OptionValue::Select(choice.value.clone())))
     };
     let keep: Vec<bool> = normalized.iter().map(|option| !duplicate(option)).collect();
     normalized
@@ -281,12 +264,11 @@ fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
                 .contains(&id.as_str())
                 .then(|| id.clone())
         })
-        .map(|category| {
-            if category == "thinking" {
-                THOUGHT_LEVEL.to_owned()
-            } else {
-                category
-            }
+        .map(|category| match OptionRole::of(Some(&category)) {
+            OptionRole::Model => MODEL.to_owned(),
+            OptionRole::Thinking => THOUGHT_LEVEL.to_owned(),
+            OptionRole::Mode => MODE.to_owned(),
+            OptionRole::Other => category,
         });
     let (kind, value, choices) = match option.kind {
         SessionConfigKind::Select(select) => {
@@ -361,7 +343,7 @@ fn choice(
                 }
             }
         }
-        Some(THOUGHT_LEVEL | "thinking") => {
+        Some(THOUGHT_LEVEL) => {
             if let Some(rest) = name
                 .strip_prefix(option)
                 .and_then(|rest| rest.strip_prefix(": "))
@@ -397,7 +379,7 @@ fn model_profile(options: &[ConfigOption], previous: &[ModelProfile]) -> Option<
         .find(|profile| profile.model == *model)
         .and_then(|profile| profile.thinking.as_ref())
         .map(|thinking| &thinking.value)
-        .filter(|value| valid_value(option, value));
+        .filter(|value| option.accepts(value));
     Some(ModelProfile {
         model: model.clone(),
         thinking: Some(DependentOption {
@@ -462,7 +444,7 @@ pub fn with_legacy_modes(
     let Some(modes) = modes else { return options };
     if modes.available_modes.is_empty()
         || options.iter().any(|option| {
-            option.category.as_deref() == Some(MODE)
+            option.role() == OptionRole::Mode
                 || (option.choices.len() == modes.available_modes.len()
                     && modes.available_modes.iter().all(|mode| {
                         option

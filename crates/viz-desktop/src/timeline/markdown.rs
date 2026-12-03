@@ -12,7 +12,7 @@ use viz_client::protocol::{EntityRef, OptionKind, TaskStatus, VizUri};
 use super::file_preview;
 use crate::{
     app::Desktop,
-    model::{Model, OptionRole, model_name, option_role, thinking_label, thread_title},
+    model::{Model, OptionRole, model_name, thinking_label, thread_title},
     theme::Theme,
 };
 
@@ -422,7 +422,7 @@ fn resolve_model_display<'a>(model: &'a Model, harness: Option<&str>, value: &'a
         if let Some(opt) = candidate
             .options
             .iter()
-            .find(|opt| option_role(opt) == OptionRole::Model && opt.kind == OptionKind::Select)
+            .find(|opt| opt.role() == OptionRole::Model && opt.kind == OptionKind::Select)
             && let Some(choice) = opt.choices.iter().find(|c| c.value == value)
         {
             return model_name(choice);

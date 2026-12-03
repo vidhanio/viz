@@ -697,11 +697,14 @@ fn ancestor_fallback(model: &Model, removed: ThreadId) -> Option<ThreadId> {
             .as_ref()
             .is_none_or(|env| Some(env) == model.connection.environment.as_ref())
     });
+    // A removed ancestor's summary is gone too, so the walk can only step past
+    // threads still in the replica; a missing one ends the chain.
     while let Some(id) = ancestor {
-        if id != removed && model.summary(id).is_some() {
+        let summary = model.summary(id)?;
+        if id != removed {
             return Some(id);
         }
-        ancestor = model.summary(id).and_then(|parent| parent.parent);
+        ancestor = summary.parent;
     }
     None
 }

@@ -305,6 +305,18 @@ impl ToolCall {
         }
     }
 
+    /// How the command ended: the harness's own report, else the last
+    /// terminal that exited.
+    #[must_use]
+    pub fn exit_status(&self) -> Option<&Exit> {
+        self.exit.as_ref().or_else(|| {
+            self.terminals
+                .iter()
+                .rev()
+                .find_map(|terminal| terminal.exit.as_ref())
+        })
+    }
+
     /// The original input as short text for generic inspection.
     #[must_use]
     pub fn input_text(&self) -> Option<String> {

@@ -90,8 +90,8 @@ pub use stream::{
 };
 pub use threads::{
     CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread, Launched,
-    ListThreads, OptionChoice, OptionKind, OptionValue, Placement, SlashCommand, ThreadList,
-    ThreadState, ThreadStatus, ThreadSummary,
+    ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement, SlashCommand,
+    ThreadList, ThreadState, ThreadStatus, ThreadSummary,
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,

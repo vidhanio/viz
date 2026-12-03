@@ -171,9 +171,31 @@ impl Desktop {
             base,
             branch: create.then_some(name),
         };
-        self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-            live.client.request(&MoveThread { thread, worktree }).await
-        });
+        let ticket = self.model.ticket();
+        let sent = self.spawn_rpc(
+            move |live| async move { live.client.request(&MoveThread { thread, worktree }).await },
+            move |desktop, tx, result| {
+                if desktop.model.git.mutation_request == Some(ticket) {
+                    desktop.model.git.mutation_request = None;
+                }
+                if let Err(error) = result
+                    && !matches!(error, viz_client::Error::Closed)
+                {
+                    desktop.show_toast(
+                        tx,
+                        "Request failed",
+                        Some(error.to_string()),
+                        crate::ui::Tone::Warning,
+                    );
+                }
+                desktop.finish_mutation(Some(tx), true);
+            },
+        );
+        if sent {
+            self.model.git.mutation_request = Some(ticket);
+        } else {
+            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
+        }
         self.finish_mutation(Some(tx), true);
     }
 

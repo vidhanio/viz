@@ -4,8 +4,7 @@
 use std::borrow::Cow;
 
 pub use viz_client::options::{
-    OptionRole, choice_group, is_xhigh, model_name, option_role, provider_name, sentence_label,
-    thinking_label,
+    OptionRole, choice_group, is_xhigh, model_name, provider_name, sentence_label, thinking_label,
 };
 use viz_client::protocol::{
     ConfigOption, DependentOption, Harness, OptionKind, OptionValue, ThreadId,
@@ -156,7 +155,7 @@ impl<'a> ModelPicker<'a> {
         let find = |wanted: OptionRole| {
             options
                 .iter()
-                .find(|option| option_role(option) == wanted && option.kind == OptionKind::Select)
+                .find(|option| option.role() == wanted && option.kind == OptionKind::Select)
         };
         let model = find(OptionRole::Model);
         let thinking = find(OptionRole::Thinking).map(ModelLevels::Current);
@@ -256,14 +255,14 @@ pub fn thinking_ids(harness: &Harness) -> Vec<String> {
     harness
         .options
         .iter()
-        .flat_map(|option| match option_role(option) {
+        .flat_map(|option| match option.role() {
             OptionRole::Thinking => vec![option.id.clone()],
             OptionRole::Model => option
                 .choices
                 .iter()
                 .filter_map(|choice| choice.thinking.as_ref().map(|levels| levels.id.clone()))
                 .collect(),
-            OptionRole::Hidden | OptionRole::Other => Vec::new(),
+            OptionRole::Mode | OptionRole::Other => Vec::new(),
         })
         .collect()
 }

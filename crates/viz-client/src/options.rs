@@ -3,37 +3,8 @@
 
 use std::borrow::Cow;
 
-use viz_protocol::{ConfigOption, OptionChoice};
-
-/// Semantic role of a runner configuration option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OptionRole {
-    /// Model selector.
-    Model,
-    /// Reasoning / thinking effort level.
-    Thinking,
-    /// Mode or permission policy hidden from general settings.
-    Hidden,
-    /// Additional runner-specific option shown under general settings.
-    Other,
-}
-
-/// Classifies an ACP option category string into its [`OptionRole`].
-#[must_use]
-pub fn category_role(category: Option<&str>) -> OptionRole {
-    match category {
-        Some("model") => OptionRole::Model,
-        Some("thought_level" | "effort") => OptionRole::Thinking,
-        Some("mode" | "permission" | "permissions") => OptionRole::Hidden,
-        _ => OptionRole::Other,
-    }
-}
-
-/// Classifies `option` by its ACP category.
-#[must_use]
-pub fn option_role(option: &ConfigOption) -> OptionRole {
-    category_role(option.category.as_deref())
-}
+use viz_protocol::OptionChoice;
+pub use viz_protocol::OptionRole;
 
 /// Sub-provider of a model choice: its group, else the prefix of a
 /// `provider/model` value.
@@ -124,18 +95,6 @@ pub fn is_xhigh(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn classifies_option_categories() {
-        assert_eq!(category_role(Some("model")), OptionRole::Model);
-        assert_eq!(category_role(Some("thought_level")), OptionRole::Thinking);
-        assert_eq!(category_role(Some("effort")), OptionRole::Thinking);
-        assert_eq!(category_role(Some("mode")), OptionRole::Hidden);
-        assert_eq!(category_role(Some("permission")), OptionRole::Hidden);
-        assert_eq!(category_role(Some("permissions")), OptionRole::Hidden);
-        assert_eq!(category_role(Some("speed")), OptionRole::Other);
-        assert_eq!(category_role(None), OptionRole::Other);
-    }
 
     #[test]
     fn formats_thinking_and_provider_labels() {

@@ -2,7 +2,7 @@
 //! fold.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     mem,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -16,9 +16,8 @@ use crate::{
     ObservedUpdate, UpdateSink,
     options::{Desired, normalize, with_legacy_modes},
     schema::{
-        AvailableCommand, AvailableCommandInput, ContentBlock, PlanId, PlanUpdateContent,
-        SessionConfigOption, SessionModeState, SessionNotification, SessionUpdate, SubagentUpdate,
-        UsageUpdate,
+        AvailableCommand, AvailableCommandInput, ContentBlock, SessionConfigOption,
+        SessionModeState, SessionNotification, SessionUpdate, UsageUpdate,
     },
     settings::Command,
 };
@@ -30,14 +29,6 @@ pub struct SessionSnapshot {
     pub options: Vec<ConfigOption>,
     /// Legacy modes reported separately from config options.
     pub modes: Option<SessionModeState>,
-    /// Current version of each ID-addressed plan.
-    pub plans: HashMap<PlanId, PlanUpdateContent>,
-    /// Last reported state of each child session.
-    pub subagents: BTreeMap<String, SubagentUpdate>,
-    /// The agent's last reported activity timestamp.
-    pub updated_at: Option<String>,
-    /// Current prompt suggestions, when the harness has supplied them.
-    pub suggestions: Option<crate::schema::PromptSuggestionsUpdate>,
     pub commands: Vec<Command>,
     /// Whether the runner takes image prompts.
     pub images: bool,
@@ -260,13 +251,9 @@ pub(super) struct State {
     opening: HashMap<String, Vec<SessionUpdate>>,
     opening_bytes: usize,
     pub(super) options: Vec<ConfigOption>,
-    plans: HashMap<PlanId, PlanUpdateContent>,
-    subagents: BTreeMap<String, SubagentUpdate>,
-    updated_at: Option<String>,
     opened: Option<Desired>,
     pub(super) modes: Option<SessionModeState>,
     mode_update: Option<crate::schema::SessionModeId>,
-    suggestions: Option<crate::schema::PromptSuggestionsUpdate>,
     commands: Vec<Command>,
     usage: Option<UsageUpdate>,
     pub(super) turn_usage: Option<UsageUpdate>,
@@ -317,10 +304,6 @@ impl Session {
             options: options_with_mode(&state),
             commands: state.commands.clone(),
             modes: state.modes.clone(),
-            plans: state.plans.clone(),
-            subagents: state.subagents.clone(),
-            updated_at: state.updated_at.clone(),
-            suggestions: state.suggestions.clone(),
             images: self.agent.capabilities().image,
             usage: state.usage.clone(),
             title: state.title.clone(),
@@ -479,17 +462,14 @@ const fn classify(update: &SessionUpdate) -> (bool, TurnDelivery) {
         | SessionUpdate::ToolCall(_)
         | SessionUpdate::ToolCallUpdate(_)
         | SessionUpdate::Plan(_)
+        | SessionUpdate::PlanUpdate(_)
         | SessionUpdate::CompactionUpdate(_)
         | SessionUpdate::CompactionSummaryChunk(_) => (false, TurnDelivery::ActiveOrIdle),
-        SessionUpdate::PlanUpdate(_) => (true, TurnDelivery::ActiveOrIdle),
         SessionUpdate::UsageUpdate(_) => (true, TurnDelivery::ActiveTurnOnly),
         SessionUpdate::ConfigOptionUpdate(_)
         | SessionUpdate::AvailableCommandsUpdate(_)
         | SessionUpdate::SessionInfoUpdate(_)
-        | SessionUpdate::CurrentModeUpdate(_)
-        | SessionUpdate::PromptSuggestionsUpdate(_)
-        | SessionUpdate::PlanRemoved(_)
-        | SessionUpdate::SubagentUpdate(_) => (true, TurnDelivery::None),
+        | SessionUpdate::CurrentModeUpdate(_) => (true, TurnDelivery::None),
         _ => (false, TurnDelivery::None),
     }
 }
@@ -508,8 +488,9 @@ impl State {
                 self.commands = update.available_commands.into_iter().map(command).collect();
             }
             SessionUpdate::SessionInfoUpdate(update) => {
+                let before = self.title.clone();
                 patch(&mut self.title, update.title);
-                patch(&mut self.updated_at, update.updated_at);
+                return self.title != before;
             }
             SessionUpdate::CurrentModeUpdate(update) => {
                 if let Some(modes) = &mut self.modes {
@@ -518,27 +499,11 @@ impl State {
                     self.mode_update = Some(update.current_mode_id);
                 }
             }
-            SessionUpdate::PromptSuggestionsUpdate(update) => self.suggestions = Some(update),
             SessionUpdate::UsageUpdate(update) => {
                 if self.turn.is_some() {
                     self.turn_usage = Some(update.clone());
                 }
                 self.usage = Some(update);
-            }
-            SessionUpdate::PlanUpdate(update) => {
-                let id = match &update.plan {
-                    PlanUpdateContent::Items(plan) => &plan.plan_id,
-                    PlanUpdateContent::Markdown(plan) => &plan.plan_id,
-                    _ => return false,
-                };
-                self.plans.insert(id.clone(), update.plan);
-            }
-            SessionUpdate::PlanRemoved(update) => {
-                return self.plans.remove(&update.plan_id).is_some();
-            }
-            SessionUpdate::SubagentUpdate(update) => {
-                self.subagents
-                    .insert(update.session_id.0.to_string(), update);
             }
             _ => return false,
         }

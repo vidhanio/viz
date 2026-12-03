@@ -327,7 +327,9 @@ impl Workspace {
                     .saved_session()?
                     .options;
                 if !options.is_empty()
-                    && !crate::workspace::decisions::options::offers(&options, &option, &value)
+                    && !options
+                        .iter()
+                        .any(|known| known.id == option && known.accepts(&value))
                 {
                     return Err(Error::invalid(format!("invalid value for option {option}")));
                 }

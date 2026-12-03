@@ -11,7 +11,7 @@ pub use viz_client::completion::ModelThinkingChoice as ThinkingChoice;
 use viz_client::{
     completion::{HarnessModels, ThreadMentionKind, rank_models, rank_threads_and_tasks},
     core::DraftAttachment,
-    options::{OptionRole, option_role},
+    options::OptionRole,
     protocol::{
         ConfigOption, FileSearchKind, FileSearchMatch, Harness, OptionValue, Prompt,
         PromptAttachment, PromptRef, SlashCommand, ThreadId,
@@ -407,7 +407,7 @@ pub fn active_model_value<'a>(
     override_model.or_else(|| {
         options
             .iter()
-            .find(|opt| option_role(opt) == OptionRole::Model)
+            .find(|opt| opt.role() == OptionRole::Model)
             .and_then(|opt| match &opt.value {
                 OptionValue::Select(value) => Some(value.as_str()),
                 OptionValue::Boolean(_) => None,

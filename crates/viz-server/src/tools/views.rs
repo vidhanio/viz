@@ -257,7 +257,7 @@ fn tool(record: &ToolCall, output: usize) -> String {
     for diff in record.diffs().take(12) {
         let _ = write!(text, "\nchanged {}", diff.path);
     }
-    if let Some(shown) = record.output_text() {
+    if let Some(shown) = record.full_output_text() {
         text.push('\n');
         text.push_str(&bounded(&shown, output));
     }

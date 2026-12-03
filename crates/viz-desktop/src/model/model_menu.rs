@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 use viz_client::protocol::{ConfigOption, Harness, HarnessStatus, OptionKind};
 
-use super::{Model, ModelPicker, OptionRole, OptionTarget, option_role};
+use super::{Model, ModelPicker, OptionRole, OptionTarget};
 
 static READY: HarnessStatus = HarnessStatus::Ready;
 
@@ -240,9 +240,9 @@ impl<'a> Catalog<'a> {
     /// The harness's model selector.
     #[must_use]
     pub fn model_option(&self) -> Option<&'a ConfigOption> {
-        self.options.iter().find(|option| {
-            option_role(option) == OptionRole::Model && option.kind == OptionKind::Select
-        })
+        self.options
+            .iter()
+            .find(|option| option.role() == OptionRole::Model && option.kind == OptionKind::Select)
     }
 }
 

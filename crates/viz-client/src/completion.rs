@@ -9,9 +9,7 @@ use viz_protocol::{
 
 use crate::{
     filter::FuzzyRanker,
-    options::{
-        OptionRole, choice_group, is_xhigh, model_name, option_role, provider_name, thinking_label,
-    },
+    options::{OptionRole, choice_group, is_xhigh, model_name, provider_name, thinking_label},
     workspace::WorkspaceReplica,
 };
 
@@ -360,14 +358,14 @@ fn collect_harness_models(
     let Some(model_opt) = harness
         .options
         .iter()
-        .find(|opt| option_role(opt) == OptionRole::Model && opt.kind == OptionKind::Select)
+        .find(|opt| opt.role() == OptionRole::Model && opt.kind == OptionKind::Select)
     else {
         return;
     };
     let shared_thinking = harness
         .options
         .iter()
-        .find(|opt| option_role(opt) == OptionRole::Thinking && opt.kind == OptionKind::Select)
+        .find(|opt| opt.role() == OptionRole::Thinking && opt.kind == OptionKind::Select)
         .filter(|opt| opt.choices.len() > 1);
     let current_harness_model = match &model_opt.value {
         OptionValue::Select(value) => Some(value.as_str()),

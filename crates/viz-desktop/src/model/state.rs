@@ -407,6 +407,7 @@ impl ContextMenu {
 
     /// Creates a context menu with `submenu` expanded for scene previews.
     #[must_use]
+    #[cfg(debug_assertions)]
     pub const fn preview(
         target: ContextMenuTarget,
         x: f32,

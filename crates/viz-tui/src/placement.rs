@@ -46,7 +46,9 @@ pub fn resolve(
         return (Some(project.path.clone()), false);
     }
     let root = git_root(&cwd).unwrap_or(cwd);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
     if root.parent().is_none() || home.is_some_and(|home| home == root) {
         return (None, false);
     }
