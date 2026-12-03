@@ -1,23 +1,17 @@
-//! Dedicated content-plane WebSocket client carrying pull-based binary chunks
-//! and thumbnails separately from the control-plane RPC connection.
+//! Pull-based binary chunks for workspace files, attachments, and entries.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesOrdered};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{
-    BlobInfo, ClientInfo, ConnectionChannel, ContentRequest, ContentResponse, ContentVariant,
-    EntryId, FileRoot, HelloParams, PROTOCOL_RANGE, ThreadId, decode_content_frame_offset,
+    BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, ThreadId,
     encode_content_frame, limits, rpc::ErrorCode,
 };
 
-use crate::{Endpoint, Error, PeerIdentity, Result, transport::Transport};
-const OUTGOING_CAPACITY: usize = 64;
+use crate::{Client, Error, Result, client::Reply};
 const PULL_PIPELINE: usize = 4;
 
 /// A downloaded attachment or workspace file fetched over the content plane.
@@ -32,114 +26,14 @@ pub struct DownloadedContent {
     pub total_size: u64,
 }
 
-/// Dedicated bulk-content WebSocket handle. Cheap to clone; pull requests may
-/// run concurrently without blocking control-plane RPCs.
-#[derive(Debug, Clone)]
-pub struct ContentClient {
-    transport: Transport<(ContentResponse, Bytes)>,
-    next_upload: Arc<AtomicU64>,
-    reads: Arc<tokio::sync::Semaphore>,
-}
-
-impl ContentClient {
-    /// Connects a dedicated content-plane WebSocket to `endpoint`, performing
-    /// the standard `hello` handshake with [`ConnectionChannel::Content`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Connect`], [`Error::Rpc`], or [`Error::Protocol`] if
-    /// connecting or handshaking fails.
-    pub async fn connect(
-        endpoint: &Endpoint,
-        info: ClientInfo,
-        environment: Option<String>,
-    ) -> Result<Self> {
-        Self::connect_with_peer(endpoint, info, environment, None).await
-    }
-
-    /// Connects a persistent content channel scoped to peer uploads.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::connect`].
-    pub async fn connect_peer(
-        endpoint: &Endpoint,
-        info: ClientInfo,
-        peer: PeerIdentity<'_>,
-    ) -> Result<Self> {
-        Self::connect_with_peer(
-            endpoint,
-            info,
-            Some(peer.destination.to_owned()),
-            Some(peer),
-        )
-        .await
-    }
-
-    async fn connect_with_peer(
-        endpoint: &Endpoint,
-        info: ClientInfo,
-        environment: Option<String>,
-        peer: Option<PeerIdentity<'_>>,
-    ) -> Result<Self> {
-        let (transport, _) = Transport::connect(
-            endpoint,
-            HelloParams {
-                supported: PROTOCOL_RANGE,
-                client: info,
-                environment,
-                channel: ConnectionChannel::Content,
-            },
-            peer,
-            limits::MAX_CONTENT_FRAME_BYTES,
-            OUTGOING_CAPACITY,
-            |message, pending| {
-                let Message::Binary(bytes) = message else {
-                    return true;
-                };
-                match decode_content_frame_offset::<ContentResponse>(&bytes) {
-                    Ok((response, start)) => {
-                        pending.resolve(&response.id(), (response, bytes.slice(start..)));
-                        true
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "invalid binary content frame from server");
-                        false
-                    }
-                }
-            },
-        )
-        .await?;
-        Ok(Self {
-            transport,
-            next_upload: Arc::new(AtomicU64::new(1)),
-            reads: Arc::new(tokio::sync::Semaphore::new(6)),
-        })
-    }
-
-    /// Whether this connection has disconnected.
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        self.transport.is_closed()
-    }
-
-    /// Waits until this content connection disconnects.
-    pub async fn closed(&self) {
-        self.transport.closed().await;
-    }
-
-    /// Closes this content WebSocket and fails any in-flight transfers.
-    pub fn close(&self) {
-        self.transport.close();
-    }
-
+impl Client {
     /// Pulls a thread-owned attachment (or its server-rendered preview
     /// thumbnail) in 256 KiB binary chunks up to `max_bytes`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
-    /// content socket disconnects.
+    /// connection closes.
     pub async fn get_attachment(
         &self,
         thread: ThreadId,
@@ -164,7 +58,7 @@ impl ContentClient {
     /// # Errors
     ///
     /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
-    /// content socket disconnects.
+    /// connection closes.
     pub async fn get_file(
         &self,
         root: Option<FileRoot>,
@@ -225,7 +119,7 @@ impl ContentClient {
     /// # Errors
     ///
     /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
-    /// content socket disconnects.
+    /// connection closes.
     pub async fn get_entry(
         &self,
         thread: ThreadId,
@@ -352,7 +246,7 @@ impl ContentClient {
     /// # Errors
     ///
     /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
-    /// content socket disconnects.
+    /// connection closes.
     pub async fn stage_blob(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
         let guard = self.stream_upload_chunks(bytes).await?;
         let id = self.transport.next_id();
@@ -368,7 +262,7 @@ impl ContentClient {
     }
 
     async fn stream_upload_chunks(&self, bytes: &[u8]) -> Result<UploadGuard<'_>> {
-        let upload = self.next_upload.fetch_add(1, Ordering::Relaxed);
+        let upload = self.transfers.next_upload.fetch_add(1, Ordering::Relaxed);
         let mut guard = UploadGuard::new(self, upload);
         let mut offset = 0usize;
         while offset < bytes.len() {
@@ -644,13 +538,17 @@ impl ContentClient {
             message: error.to_string(),
             git_failure: None,
         })?;
-        let (response, payload) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let _permit = match header {
                 ContentRequest::GetAttachment { .. }
                 | ContentRequest::GetFile { .. }
-                | ContentRequest::GetEntry { .. } => {
-                    Some(self.reads.acquire().await.map_err(|_| Error::Closed)?)
-                }
+                | ContentRequest::GetEntry { .. } => Some(
+                    self.transfers
+                        .reads
+                        .acquire()
+                        .await
+                        .map_err(|_| Error::Closed)?,
+                ),
                 _ => None,
             };
             self.transport
@@ -659,6 +557,10 @@ impl ContentClient {
         })
         .await
         .map_err(|_| Error::ContentTimeout(method))??;
+        let Reply::Content(response, payload) = reply else {
+            self.close();
+            return Err(Error::Closed);
+        };
         match response {
             ContentResponse::Error { code, message, .. } => Err(Error::Rpc {
                 method,
@@ -675,13 +577,13 @@ impl ContentClient {
 /// is cancelled or fails before its `UploadStage` frame is sent,
 /// preventing leaked server temp files and upload-slot exhaustion.
 struct UploadGuard<'a> {
-    client: &'a ContentClient,
+    client: &'a Client,
     upload: u64,
     armed: bool,
 }
 
 impl<'a> UploadGuard<'a> {
-    const fn new(client: &'a ContentClient, upload: u64) -> Self {
+    const fn new(client: &'a Client, upload: u64) -> Self {
         Self {
             client,
             upload,

@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
+use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::{
     sync::{Notify, mpsc},
@@ -12,8 +13,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use viz_client::{SOCKET_IDLE_TIMEOUT, SOCKET_PING_INTERVAL, SOCKET_WRITE_TIMEOUT};
 
-const INCOMING_FRAME_CAPACITY: usize = 32;
+const INCOMING_FRAME_CAPACITY: usize = 64;
 const OUTGOING_FRAME_CAPACITY: usize = 32;
+const OUTGOING_BULK_CAPACITY: usize = 8;
 pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn send_hello<S, M>(
@@ -33,10 +35,15 @@ where
     }
 }
 
+pub(super) struct Incoming {
+    pub(super) control: mpsc::Receiver<Utf8Bytes>,
+    pub(super) content: mpsc::Receiver<Bytes>,
+}
+
 pub(super) async fn run(
     socket: WebSocket,
     stop: &CancellationToken,
-    process: impl AsyncFnOnce(mpsc::Receiver<Message>, mpsc::Sender<Message>) -> Result<()>,
+    process: impl AsyncFnOnce(Incoming, mpsc::Sender<Message>, mpsc::Sender<Message>) -> Result<()>,
 ) -> Result<()> {
     let (write, read) = socket.split();
     run_split(
@@ -56,7 +63,7 @@ pub(super) async fn run_split<S, M, R>(
     read: R,
     ping: impl Fn() -> M,
     stop: &CancellationToken,
-    process: impl AsyncFnOnce(mpsc::Receiver<Message>, mpsc::Sender<M>) -> Result<()>,
+    process: impl AsyncFnOnce(Incoming, mpsc::Sender<M>, mpsc::Sender<M>) -> Result<()>,
 ) -> Result<()>
 where
     S: Sink<M> + Unpin,
@@ -64,14 +71,16 @@ where
     R: Stream + Unpin,
     R::Item: IntoFrame,
 {
-    let (incoming, frames) = mpsc::channel(INCOMING_FRAME_CAPACITY);
+    let (incoming, control) = mpsc::channel(INCOMING_FRAME_CAPACITY);
+    let (binary, content_frames) = mpsc::channel(INCOMING_FRAME_CAPACITY);
     let (outgoing, messages) = mpsc::channel(OUTGOING_FRAME_CAPACITY);
+    let (content, chunks) = mpsc::channel(OUTGOING_BULK_CAPACITY);
     let flush = Notify::new();
     tokio::select! {
         () = stop.cancelled() => Ok(()),
-        result = read_frames(read, incoming, &flush) => result,
-        result = write_frames(write, messages, ping, &flush) => result,
-        result = process(frames, outgoing) => result,
+        result = read_frames(read, incoming, binary, &flush) => result,
+        result = write_frames(write, messages, chunks, ping, &flush) => result,
+        result = process(Incoming { control, content: content_frames }, outgoing, content) => result,
     }
 }
 
@@ -101,7 +110,12 @@ impl IntoFrame
     }
 }
 
-async fn read_frames<R>(mut read: R, incoming: mpsc::Sender<Message>, flush: &Notify) -> Result<()>
+async fn read_frames<R>(
+    mut read: R,
+    incoming: mpsc::Sender<Utf8Bytes>,
+    binary: mpsc::Sender<Bytes>,
+    flush: &Notify,
+) -> Result<()>
 where
     R: Stream + Unpin,
     R::Item: IntoFrame,
@@ -114,11 +128,12 @@ where
             Message::Close(_) => break,
             Message::Ping(_) => flush.notify_one(),
             Message::Pong(_) => {}
-            frame => {
-                if incoming.send(frame).await.is_err() {
-                    break;
-                }
-            }
+            Message::Text(text) => incoming
+                .try_send(text)
+                .context("RPC input queue full or closed")?,
+            Message::Binary(bytes) => binary
+                .try_send(bytes)
+                .context("content input queue full or closed")?,
         }
     }
     Ok(())
@@ -127,6 +142,7 @@ where
 async fn write_frames<S, M>(
     mut write: S,
     mut messages: mpsc::Receiver<M>,
+    mut chunks: mpsc::Receiver<M>,
     ping: impl Fn() -> M,
     flush: &Notify,
 ) -> Result<()>
@@ -138,9 +154,14 @@ where
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let frame = tokio::select! {
+            biased;
             _ = timer.tick() => Some(ping()),
             () = flush.notified() => None,
             frame = messages.recv() => {
+                let Some(frame) = frame else { return Ok(()); };
+                Some(frame)
+            }
+            frame = chunks.recv() => {
                 let Some(frame) = frame else { return Ok(()); };
                 Some(frame)
             }

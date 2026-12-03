@@ -1,11 +1,7 @@
 //! Dedicated binary content-plane WebSocket framing (`[u8 version][u32 BE
 //! header_len][JSON header][payload]`).
 //!
-//! Content connections upgrade on `/v2/rpc` with the same `hello` handshake and
-//! authenticated principal, setting [`ConnectionChannel::Content`]. Separating
-//! bulk transfers onto their own stream prevents large downloads or uploads
-//! from blocking control-plane RPCs such as cancellation or permission replies,
-//! while reusing the existing peer WebSocket proxy transparently.
+//! Binary frames share the authenticated WebSocket with JSON-RPC text frames.
 
 use std::fmt;
 
@@ -16,27 +12,6 @@ use crate::{BlobInfo, EntryId, FileRoot, ThreadId, limits};
 
 /// Current binary content-plane envelope version.
 pub const CONTENT_PROTOCOL_VERSION: u8 = 1;
-
-/// Which traffic class a WebSocket carries after `hello`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ConnectionChannel {
-    /// Control plane: JSON-RPC requests, responses, and incremental watch
-    /// notifications.
-    #[default]
-    Control,
-    /// Bulk content plane: pull-based binary chunked blob/file transfers and
-    /// server-rendered image thumbnails.
-    Content,
-}
-
-impl ConnectionChannel {
-    /// Returns whether this channel is the default [`Self::Control`] lane.
-    #[must_use]
-    pub const fn is_control(&self) -> bool {
-        matches!(self, Self::Control)
-    }
-}
 
 /// Requested representation of a stored attachment or workspace image file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

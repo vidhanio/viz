@@ -20,9 +20,9 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    ConnectionChannel, Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, TaskId,
-    ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace,
-    WorkspaceChange, WorkspaceSnapshot,
+    Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, TaskId, ThreadChange,
+    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, WorkspaceChange,
+    WorkspaceSnapshot,
 };
 
 use super::{Route, Server, parse_request, route, session};
@@ -132,10 +132,7 @@ pub(super) async fn connect(
     } else {
         CallCtx::websocket(principal, params.client)
     };
-    match params.channel {
-        ConnectionChannel::Control => local_session(socket, server, ctx).await,
-        ConnectionChannel::Content => super::content::session(socket, server, ctx).await,
-    }
+    local_session(socket, server, ctx).await
 }
 
 async fn read_hello(socket: &mut WebSocket, server: &Server) -> Result<Option<Message>> {
@@ -308,11 +305,12 @@ async fn refresh_watch(
 async fn local_session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx) -> Result<()> {
     let mut calls = JoinSet::new();
     let mut git_jobs = JoinSet::new();
-    let result = session::run(socket, &server.stop, async |read, outgoing| {
+    let result = session::run(socket, &server.stop, async |read, outgoing, content| {
         let (watch_commands, commands) = mpsc::channel(1);
         tokio::select! {
-            result = control_requests(read, &server, &ctx, &outgoing, watch_commands, &mut calls, &mut git_jobs) => result,
+            result = control_requests(read.control, &server, &ctx, &outgoing, watch_commands, &mut calls, &mut git_jobs) => result,
             result = notify_workspace(&server, &ctx, &outgoing, commands) => result,
+            result = super::content::requests(read.content, content, &server, &ctx) => result,
         }
     }).await;
     tokio::join!(calls.shutdown(), git_jobs.shutdown());
@@ -401,7 +399,7 @@ async fn notify_workspace(
 }
 
 async fn control_requests(
-    mut read: mpsc::Receiver<Message>,
+    mut read: mpsc::Receiver<axum::extract::ws::Utf8Bytes>,
     server: &Arc<Server>,
     ctx: &CallCtx,
     outgoing: &mpsc::Sender<Message>,
@@ -425,8 +423,7 @@ async fn control_requests(
             _ = calls.join_next(), if !calls.is_empty() => {},
             frame = read.recv() => {
                 let Some(frame) = frame else { break; };
-                let frame = frame.into_data();
-                let request = match parse_request(&frame) {
+                let request = match parse_request(frame.as_bytes()) {
                     Ok(request) => request,
                     Err(error) => {
                         outgoing.send(json_message(&Response::<Value>::new(Id::Null, Err(error.into())))?).await?;
@@ -883,10 +880,6 @@ async fn connect_peer(
         .peers
         .get(environment)
         .context("unknown environment")?;
-    let frame_limit = match params.channel {
-        ConnectionChannel::Control => viz_protocol::limits::MAX_WS_FRAME,
-        ConnectionChannel::Content => viz_protocol::limits::MAX_CONTENT_FRAME_BYTES,
-    };
     let mut link = viz_client::dial(
         &peer.endpoint,
         Some(viz_client::PeerIdentity {
@@ -894,7 +887,6 @@ async fn connect_peer(
             destination: environment,
             delegation: false,
         }),
-        frame_limit,
     )
     .await?;
     session::send_hello(
@@ -962,7 +954,6 @@ async fn proxy(
             return Ok(());
         }
     };
-    let channel = params.channel;
     let compatible = response.protocol.is_some();
     if compatible && !server.peers.reachable(environment) {
         server.peers.wake(environment);
@@ -977,22 +968,16 @@ async fn proxy(
         return Ok(());
     }
     let (peer_write, peer_read) = link.split();
-    session::run(socket, &server.stop, async |mut from_client, to_client| {
+    session::run(socket, &server.stop, async |mut from_client, to_client, content_to_client| {
         session::run_split(
             peer_write,
             peer_read,
             || PeerMessage::Ping(bytes::Bytes::new()),
             &server.stop,
-            async |mut from_peer, to_peer| {
+            async |from_peer, to_peer, content_to_peer| {
                 let upstream = async {
-                    while let Some(frame) = from_client.recv().await {
-                        let bytes = match &frame {
-                            Message::Text(text) => text.as_bytes(),
-                            Message::Binary(bytes) => bytes,
-                            _ => unreachable!("socket reader forwards data frames only"),
-                        };
-                        if channel == ConnectionChannel::Control
-                            && let Ok(request) = parse_request(bytes)
+                    while let Some(text) = from_client.control.recv().await {
+                        if let Ok(request) = parse_request(text.as_bytes())
                             && request.method == ListEnvironments::NAME
                         {
                             let result = server
@@ -1007,29 +992,34 @@ async fn proxy(
                                 .send(json_message(&Response::new(request.id, result))?)
                                 .await?;
                         } else {
-                            let frame = match frame {
-                                Message::Text(text) => PeerMessage::Text(text.as_str().into()),
-                                Message::Binary(bytes) => PeerMessage::Binary(bytes),
-                                _ => unreachable!("socket reader forwards data frames only"),
-                            };
-                            to_peer.send(frame).await?;
+                            to_peer.send(PeerMessage::Text(text.as_str().into())).await?;
                         }
-                    }
-                    Ok::<(), anyhow::Error>(())
-                };
-                let downstream = async {
-                    while let Some(frame) = from_peer.recv().await {
-                        to_client.send(frame).await?;
                     }
                     Ok::<(), anyhow::Error>(())
                 };
                 tokio::select! {
                     result = upstream => result,
-                    result = downstream => result,
+                    result = forward(from_client.content, content_to_peer, PeerMessage::Binary) => result,
+                    result = forward(from_peer.control, to_client.clone(), Message::Text) => result,
+                    result = forward(from_peer.content, content_to_client, Message::Binary) => result,
                 }
             },
         )
         .await
     })
     .await
+}
+
+async fn forward<T, M>(
+    mut incoming: mpsc::Receiver<T>,
+    outgoing: mpsc::Sender<M>,
+    message: impl Fn(T) -> M,
+) -> Result<()> {
+    while let Some(frame) = incoming.recv().await {
+        outgoing
+            .send(message(frame))
+            .await
+            .map_err(|_| anyhow::anyhow!("proxy send queue closed"))?;
+    }
+    Ok(())
 }

@@ -34,7 +34,7 @@ use futures_util::StreamExt as _;
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
-    Client, ContentClient, Driver, Endpoint, Error, Reconnect,
+    Client, Driver, Endpoint, Error, Reconnect,
     core::{Change, DraftAttachment},
     driver::{Incoming, RestoredWatches},
     protocol::{
@@ -87,8 +87,7 @@ fn client_info() -> ClientInfo {
 /// Returns an error if the first connection fails or the terminal cannot be
 /// driven.
 pub async fn run(start: Start) -> anyhow::Result<()> {
-    let (mut driver, bulk) =
-        Driver::connect_with_content(&start.endpoint, client_info(), None).await?;
+    let mut driver = Driver::connect(&start.endpoint, client_info(), None).await?;
     let restored = driver.restore_watches(start.thread).await?;
     let same_host = driver.same_host();
     let mut settings = start.settings;
@@ -144,7 +143,6 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
         app: &mut app,
         terminal: &mut terminal,
         driver: Some(driver),
-        content: Some(bulk),
         reconnect: Reconnect::new(start.endpoint, client_info()),
     }
     .run()
@@ -158,8 +156,6 @@ struct Session<'a> {
     app: &'a mut App,
     terminal: &'a mut Terminal,
     driver: Option<Driver>,
-    /// The bulk channel for full entries, connected alongside `driver`.
-    content: Option<ContentClient>,
     reconnect: Reconnect,
 }
 
@@ -293,10 +289,9 @@ impl Session<'_> {
             Effect::Job(job) => match &self.driver {
                 Some(driver) => {
                     let client = driver.requests();
-                    let content = self.content.clone();
                     let outcomes = outcomes.clone();
                     tokio::spawn(async move {
-                        let _ = outcomes.send(execute(client, content, job).await);
+                        let _ = outcomes.send(execute(client, job).await);
                     });
                 }
                 None => self
@@ -313,7 +308,7 @@ impl Session<'_> {
         let (Some(job), Some(driver)) = (self.app.draft_job(), &self.driver) else {
             return;
         };
-        let save = execute(driver.requests(), self.content.clone(), job);
+        let save = execute(driver.requests(), job);
         if let Ok(Outcome::Failed { error, .. } | Outcome::DraftFailed { error, .. }) =
             tokio::time::timeout(Duration::from_secs(2), save).await
         {
@@ -411,14 +406,12 @@ impl Session<'_> {
     fn lost(&mut self, error: &Error) {
         tracing::debug!(%error, "connection lost");
         self.driver = None;
-        self.content = None;
         self.reconnect.lost(error);
         self.app.set_offline(Some(error.to_string()));
     }
 
     async fn switch_environment(&mut self, environment: String) {
         self.driver = None;
-        self.content = None;
         self.reconnect.select_environment(environment.clone());
         self.app
             .reset_for_environment(&environment, false, None, false);
@@ -426,7 +419,7 @@ impl Session<'_> {
     }
 
     async fn reconnect(&mut self) {
-        let (mut driver, content) = match self.reconnect.connect().await {
+        let mut driver = match self.reconnect.connect().await {
             Ok(connection) => connection,
             Err(error) => {
                 self.reconnect.failed(&error);
@@ -457,7 +450,6 @@ impl Session<'_> {
                     self.app.on_change(Change::ThreadSnapshot { thread, state });
                 }
                 self.driver = Some(driver);
-                self.content = Some(content);
                 if let Some(thread) = restored
                     && let Some(driver) = &mut self.driver
                     && let Ok(Some(change)) = driver.watch_git(thread).await
@@ -517,7 +509,7 @@ const fn job_action(job: &Job) -> &'static str {
 /// Uploads pending attachments on the content channel and replaces their local
 /// placeholder ids in `prompt.refs` with the server's content digests.
 async fn stage_attachments(
-    content: Option<&ContentClient>,
+    client: &Client,
     attachments: &[DraftAttachment],
     prompt: Option<&mut Prompt>,
 ) -> Result<(), Error> {
@@ -527,9 +519,8 @@ async fn stage_attachments(
     let Some(prompt) = prompt else {
         return Ok(());
     };
-    let content = content.ok_or(Error::Closed)?;
     for att in attachments {
-        let info = content.stage_blob(&att.name, &att.mime, &att.bytes).await?;
+        let info = client.stage_blob(&att.name, &att.mime, &att.bytes).await?;
         let placeholder = att.id.to_string();
         let digest = info.reference.blob.to_string();
         for reference in &mut prompt.refs {
@@ -561,13 +552,12 @@ const fn failure(job: &Job, error: String) -> Outcome {
 
 /// Reads an entry's full stored JSON over the content channel.
 async fn hydrate(
-    content: Option<ContentClient>,
+    client: &Client,
     thread: ThreadId,
     payload: EntryId,
 ) -> Result<Box<EntryData>, String> {
-    let content = content.ok_or("the content channel is not connected")?;
     let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
-    let bytes = content
+    let bytes = client
         .get_entry(thread, payload, limit)
         .await
         .map_err(|error| error.to_string())?;
@@ -590,19 +580,19 @@ async fn unqueue(
     })
 }
 
-async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Outcome {
+async fn execute(client: Client, job: Job) -> Outcome {
     let action = job_action(&job);
     let result = match job {
         Job::Launch {
             launch,
             register,
             attachments,
-        } => launch_job(&client, content.as_ref(), *launch, register, &attachments).await,
+        } => launch_job(&client, *launch, register, &attachments).await,
         Job::Send {
             thread,
             prompt,
             attachments,
-        } => send_job(&client, content.as_ref(), thread, prompt, &attachments).await,
+        } => send_job(&client, thread, prompt, &attachments).await,
         Job::Stop(thread) => done(&client, &StopThread { thread, run: None }).await,
         Job::Answer(answer) => done(&client, &answer).await,
         Job::Configure(configure) => done(&client, &configure).await,
@@ -663,7 +653,7 @@ async fn execute(client: Client, content: Option<ContentClient>, job: Job) -> Ou
         Job::Hydrate { thread, entry } => Ok(Outcome::Hydrated {
             thread,
             entry,
-            data: hydrate(content, thread, entry).await,
+            data: hydrate(&client, thread, entry).await,
         }),
         Job::Resume(resume) => done(&client, &resume).await,
         Job::Triage(triage) => done(&client, &triage).await,
@@ -784,12 +774,11 @@ async fn search_threads(client: &Client, query: String) -> Result<Outcome, Error
 
 async fn launch_job(
     client: &Client,
-    content: Option<&ContentClient>,
     mut launch: viz_client::protocol::LaunchThread,
     register: Option<String>,
     attachments: &[DraftAttachment],
 ) -> Result<Outcome, Error> {
-    stage_attachments(content, attachments, launch.prompt.as_mut()).await?;
+    stage_attachments(client, attachments, launch.prompt.as_mut()).await?;
     if let Some(path) = register {
         let project = client.request(&CreateProject { path, name: None }).await?;
         launch.placement.project = Some(project.project.path);
@@ -799,12 +788,11 @@ async fn launch_job(
 
 async fn send_job(
     client: &Client,
-    content: Option<&ContentClient>,
     thread: ThreadId,
     mut prompt: Prompt,
     attachments: &[DraftAttachment],
 ) -> Result<Outcome, Error> {
-    stage_attachments(content, attachments, Some(&mut prompt)).await?;
+    stage_attachments(client, attachments, Some(&mut prompt)).await?;
     let send = viz_client::protocol::SendInput {
         thread,
         prompt: Some(prompt),

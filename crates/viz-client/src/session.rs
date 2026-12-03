@@ -1,7 +1,7 @@
 //! Managed background connection and watch loop for interactive clients.
 //!
 //! [`SessionHandle`] runs [`Reconnect`] and [`Driver`] on a dedicated Tokio
-//! thread, keeps the current live [`Client`] and [`ContentClient`] accessible
+//! thread, keeps the current live [`Client`] accessible
 //! for direct RPCs, and pushes sequenced [`SessionEvent`] updates to a caller
 //! callback (such as a GUI `AppHandle`).
 
@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 
 use crate::{
-    Client, ContentClient, Driver, Endpoint, Error, Reconnect,
+    Client, Driver, Endpoint, Error, Reconnect,
     core::{Change, SessionId, Ticket},
     protocol::{
         ClientInfo, Environment, Harness, Hello, ListEnvironments, ListHarnesses, Snapshot,
@@ -23,7 +23,6 @@ use crate::{
 pub struct LiveConnection {
     pub session: SessionId,
     pub client: Client,
-    pub content: ContentClient,
     pub same_host: bool,
     pub environment: String,
 }
@@ -286,13 +285,12 @@ async fn run_loop(
             return;
         };
         let (error, was_connected) = match dialed {
-            Ok((driver, content)) => {
+            Ok(driver) => {
                 next_id = next_id.wrapping_add(1).max(1);
                 let session_id = SessionId(next_id);
                 match drive_session(
                     session_id,
                     driver,
-                    content,
                     &mut rx,
                     &live,
                     &mut selected,
@@ -365,7 +363,7 @@ async fn dial(
     reconnect: &mut Reconnect,
     rx: &mut mpsc::UnboundedReceiver<Control>,
     selected: &mut Option<ThreadId>,
-) -> Option<crate::Result<(Driver, ContentClient)>> {
+) -> Option<crate::Result<Driver>> {
     loop {
         let switched = {
             let connect = reconnect.connect();
@@ -389,14 +387,9 @@ async fn dial(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal session driver loop carries connection channels and state"
-)]
 async fn drive_session(
     session_id: SessionId,
     mut driver: Driver,
-    content: ContentClient,
     rx: &mut mpsc::UnboundedReceiver<Control>,
     live: &RwLock<Option<LiveConnection>>,
     selected: &mut Option<ThreadId>,
@@ -417,13 +410,11 @@ async fn drive_session(
     };
     *selected = restored.thread.as_ref().map(|(id, _)| *id);
 
-    let content_watch = content.clone();
     set_live(
         live,
         Some(LiveConnection {
             session: session_id,
             client,
-            content,
             same_host,
             environment: hello.environment.clone(),
         }),
@@ -445,7 +436,6 @@ async fn drive_session(
 
     loop {
         tokio::select! {
-            () = content_watch.closed() => return Ended::Lost(Error::Closed),
             incoming = driver.recv() => {
                 let Some(incoming) = incoming else {
                     return Ended::Lost(Error::Closed);

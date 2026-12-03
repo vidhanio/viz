@@ -1,19 +1,19 @@
-//! The connection: JSON-RPC requests out, responses and notifications in, over
-//! one WebSocket driven by a background task.
+//! JSON-RPC and binary transfers on one WebSocket.
 
+use std::sync::{Arc, atomic::AtomicU64};
+
+use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::Message;
-use viz_protocol::rpc::Response;
+use viz_protocol::{ContentResponse, decode_content_frame_offset, rpc::Response};
 
 use crate::{
     Endpoint, Error, PeerIdentity, Result,
-    protocol::{ClientInfo, Hello, HelloParams, Method, Notification, PROTOCOL_RANGE, limits},
+    protocol::{ClientInfo, Hello, HelloParams, Method, Notification, PROTOCOL_RANGE},
     transport::{self, Pending, RpcReply, Transport},
 };
 
-/// Bounded outgoing WebSocket request queue capacity.
-const OUTGOING_CAPACITY: usize = 256;
 /// Bounded incoming notification queue capacity before triggering a reconnect
 /// resync.
 const NOTIFICATION_CAPACITY: usize = 1024;
@@ -21,7 +21,20 @@ const NOTIFICATION_CAPACITY: usize = 1024;
 /// A connected client. Cheap to clone; calls may run concurrently.
 #[derive(Debug, Clone)]
 pub struct Client {
-    transport: Transport<RpcReply>,
+    pub(super) transport: Transport<Reply>,
+    pub(super) transfers: Arc<Transfers>,
+}
+
+#[derive(Debug)]
+pub struct Transfers {
+    pub(super) next_upload: AtomicU64,
+    pub(super) reads: Semaphore,
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    Rpc(RpcReply),
+    Content(ContentResponse, Bytes),
 }
 
 /// A fresh connection: the client, its notifications, and the server's `hello`
@@ -66,7 +79,7 @@ impl Client {
         Self::connect_with_peer(endpoint, info, environment, None).await
     }
 
-    /// Connects a persistent control channel scoped to peer requests.
+    /// Connects a persistent connection scoped to peer requests.
     ///
     /// # Errors
     ///
@@ -100,15 +113,18 @@ impl Client {
                 supported: PROTOCOL_RANGE,
                 client: info,
                 environment,
-                channel: viz_protocol::ConnectionChannel::Control,
             },
             peer,
-            limits::MAX_WS_FRAME,
-            OUTGOING_CAPACITY,
             move |message, pending| dispatch(message, pending, notify_tx.as_ref()),
         )
         .await?;
-        let client = Self { transport };
+        let client = Self {
+            transport,
+            transfers: Arc::new(Transfers {
+                next_upload: AtomicU64::new(1),
+                reads: Semaphore::new(6),
+            }),
+        };
         tracing::debug!(%endpoint, environment = %hello.environment, "connected to viz server");
         // The first lookup reads the machine id (or spawns a helper on macOS
         // and Windows); later calls hit the process-wide cache.
@@ -168,7 +184,12 @@ impl Client {
         let reply = self
             .transport
             .call(id, transport::request(id, params)?)
-            .await?
+            .await?;
+        let Reply::Rpc(reply) = reply else {
+            self.close();
+            return Err(Error::Closed);
+        };
+        let reply = reply
             .map_err(|source| Error::Decode { method, source })?
             .map_err(|error| transport::rpc_error(method, error))?;
         serde_json::from_value(reply).map_err(|source| Error::Decode { method, source })
@@ -178,11 +199,27 @@ impl Client {
 /// Routes each parsed frame to its call or the bounded notification queue.
 fn dispatch(
     message: Message,
-    pending: &Pending<u64, RpcReply>,
+    pending: &Pending<u64, Reply>,
     notifications: Option<&mpsc::Sender<Notification>>,
 ) -> bool {
-    let Message::Text(text) = message else {
-        return true;
+    let text = match message {
+        Message::Text(text) => text,
+        Message::Binary(bytes) => {
+            return match decode_content_frame_offset::<ContentResponse>(&bytes) {
+                Ok((response, start)) => {
+                    pending.resolve(
+                        &response.id(),
+                        Reply::Content(response, bytes.slice(start..)),
+                    );
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "invalid binary content frame from server");
+                    false
+                }
+            };
+        }
+        _ => return true,
     };
     let value: Value = match serde_json::from_str(text.as_str()) {
         Ok(value) => value,
@@ -194,7 +231,7 @@ fn dispatch(
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
         let reply = serde_json::from_value::<Response<'_, Value>>(value)
             .map(|reply| reply.payload.into_result());
-        pending.resolve(&id, reply);
+        pending.resolve(&id, Reply::Rpc(reply));
     } else if let Some(notifications) = notifications
         && value.get("method").is_some()
     {

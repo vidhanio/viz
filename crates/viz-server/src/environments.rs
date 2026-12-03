@@ -1,8 +1,8 @@
-//! Owning authenticated control and content links between environments.
+//! Owning authenticated control and links between environments.
 //!
 //! Each configured remote peer is owned by a single [`PeerLink`] background
 //! actor tied to server shutdown. Callers observe its [`LinkState`] over a
-//! `watch` channel and never open competing control connections. Failed dials
+//! `watch` channel and reuse the live connection. Failed dials
 //! back off exponentially with jitter (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`)
 //! and transition to a terminal [`LinkState::Stalled`] state after sustained
 //! failures or immediately on permanent SSH/auth/protocol/environment errors so
@@ -11,11 +11,11 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{Mutex, Notify, Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_client::{Client, ContentClient, Endpoint, PeerIdentity};
+use viz_client::{Client, Endpoint, PeerIdentity};
 use viz_protocol::{ClientInfo, ClientKind, Method};
 
 use crate::{
@@ -39,7 +39,7 @@ const MAX_BACKOFF_RETRIES: u32 = 6;
 /// `ListEnvironments` probe wakes the link for a fresh reconnect cycle.
 const STALLED_PROBE_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// Lifecycle of a single remote peer's owning control link.
+/// Lifecycle of a single remote peer's owning link.
 #[derive(Debug, Clone)]
 pub(crate) enum LinkState {
     Disconnected,
@@ -68,7 +68,6 @@ pub(crate) struct Peer {
     state: watch::Sender<LinkState>,
     wake: Arc<Notify>,
     probe: Arc<Notify>,
-    content: Arc<Mutex<Option<ContentClient>>>,
     permits: Semaphore,
 }
 
@@ -92,7 +91,6 @@ impl Peers {
                         state,
                         wake: Arc::new(Notify::new()),
                         probe: Arc::new(Notify::new()),
-                        content: Arc::new(Mutex::new(None)),
                         permits: Semaphore::new(MAX_PEER_CONCURRENCY),
                     },
                 )
@@ -116,7 +114,6 @@ impl Peers {
                 state: peer.state.clone(),
                 wake: Arc::clone(&peer.wake),
                 probe: Arc::clone(&peer.probe),
-                content: Arc::clone(&peer.content),
             };
             let stop = stop.clone();
             tracker.spawn(async move {
@@ -198,14 +195,14 @@ impl Peers {
             .await
             .map_err(|error| Self::finish_error(id, error.into()))?;
         let reply = async {
-            let client = peer.control(true).await?;
+            let client = peer.connect(true).await?;
             execute_rpc(&client, params, RPC_TIMEOUT + extra_wait).await
         }
         .await;
         Self::finish(id, reply)
     }
 
-    /// Stages a raw blob over the peer's content link before a task claims it.
+    /// Stages a raw blob over the peer's link before a task claims it.
     pub(crate) async fn push_blob(&self, id: &str, sha: &str, bytes: Vec<u8>) -> Result<(), Error> {
         let peer = self.require(id)?;
         let _permit = peer
@@ -214,8 +211,7 @@ impl Peers {
             .await
             .map_err(|error| Self::finish_error(id, error.into()))?;
         let reply = async {
-            let _ = peer.control(false).await?;
-            let client = peer.content(self.identity(id)).await?;
+            let client = peer.connect(false).await?;
             match timeout(
                 UPLOAD_TIMEOUT,
                 client.stage_blob(sha, "application/octet-stream", &bytes),
@@ -223,10 +219,7 @@ impl Peers {
             .await
             {
                 Ok(result) => Ok::<_, PeerRpcError>(result?),
-                Err(error) => {
-                    client.close();
-                    Err(error.into())
-                }
+                Err(error) => Err(error.into()),
             }
         }
         .await;
@@ -252,8 +245,7 @@ impl Peers {
             .await
             .map_err(|error| Self::finish_error(id, error.into()))?;
         let reply = async {
-            let _ = peer.control(true).await?;
-            let client = peer.content(self.identity(id)).await?;
+            let client = peer.connect(true).await?;
             timeout(
                 RPC_TIMEOUT,
                 client.get_entry(thread, entry, viz_protocol::limits::ATTACHMENT_TOTAL_BYTES),
@@ -273,14 +265,6 @@ impl Peers {
     fn require(&self, id: &str) -> Result<&Peer, Error> {
         self.get(id)
             .ok_or_else(|| Error::unavailable(format!("unknown environment {id}")))
-    }
-
-    fn identity<'a>(&'a self, destination: &'a str) -> PeerIdentity<'a> {
-        PeerIdentity {
-            source: &self.local,
-            destination,
-            delegation: true,
-        }
     }
 
     fn finish<T>(id: &str, result: Result<T, PeerRpcError>) -> Result<T, Error> {
@@ -337,7 +321,7 @@ pub(crate) enum PeerRpcError {
 }
 
 impl Peer {
-    async fn control(&self, wake_if_needed: bool) -> Result<Client, PeerRpcError> {
+    async fn connect(&self, wake_if_needed: bool) -> Result<Client, PeerRpcError> {
         let mut rx = self.state.subscribe();
         let mut connecting = {
             let current = rx.borrow_and_update().clone();
@@ -380,24 +364,9 @@ impl Peer {
             Err(elapsed) => Err(elapsed.into()),
         }
     }
-
-    async fn content(&self, identity: PeerIdentity<'_>) -> Result<ContentClient, PeerRpcError> {
-        let mut link = self.content.lock().await;
-        if let Some(client) = link.as_ref().filter(|client| !client.is_closed()) {
-            return Ok(client.clone());
-        }
-        let client = timeout(
-            CONNECT_TIMEOUT,
-            ContentClient::connect_peer(&self.endpoint, peer_info(), identity),
-        )
-        .await??;
-        *link = Some(client.clone());
-        drop(link);
-        Ok(client)
-    }
 }
 
-/// Owning background actor for one remote peer's control link.
+/// Owning background actor for one remote peer's link.
 struct PeerLink {
     local: String,
     id: String,
@@ -405,7 +374,6 @@ struct PeerLink {
     state: watch::Sender<LinkState>,
     wake: Arc<Notify>,
     probe: Arc<Notify>,
-    content: Arc<Mutex<Option<ContentClient>>>,
 }
 
 impl PeerLink {
@@ -438,7 +406,7 @@ impl PeerLink {
             match connected {
                 Ok(Ok(client)) => {
                     attempts = 0;
-                    tracing::info!(peer = %self.id, "peer control link connected");
+                    tracing::info!(peer = %self.id, "peer link connected");
                     self.state
                         .send_replace(LinkState::Connected(client.clone()));
                     tokio::select! {
@@ -449,19 +417,17 @@ impl PeerLink {
                         }
                         () = client.closed() => {}
                     }
-                    self.close_content().await;
-                    tracing::warn!(peer = %self.id, "peer control link closed");
+                    tracing::warn!(peer = %self.id, "peer link closed");
                     immediate = self
                         .handle_transient_failure("connection closed", &mut attempts, &stop)
                         .await;
                 }
                 Ok(Err(error)) if error.is_permanent() => {
-                    self.close_content().await;
                     let message = error.to_string();
                     tracing::warn!(
                         peer = %self.id,
                         error = %message,
-                        "peer control link stalled on permanent error"
+                        "peer link stalled on permanent error"
                     );
                     self.state.send_replace(LinkState::Stalled {
                         error: message,
@@ -469,20 +435,17 @@ impl PeerLink {
                     });
                 }
                 Ok(Err(error)) => {
-                    self.close_content().await;
                     immediate = self
                         .handle_transient_failure(&error.to_string(), &mut attempts, &stop)
                         .await;
                 }
                 Err(_) => {
-                    self.close_content().await;
                     immediate = self
                         .handle_transient_failure("connect timed out", &mut attempts, &stop)
                         .await;
                 }
             }
         }
-        self.close_content().await;
         self.state.send_replace(LinkState::Disconnected);
     }
 
@@ -526,7 +489,7 @@ impl PeerLink {
                 peer = %self.id,
                 attempts = *attempts,
                 %error,
-                "peer control link stalled after sustained failures"
+                "peer link stalled after sustained failures"
             );
             self.state.send_replace(LinkState::Stalled {
                 error: error.to_owned(),
@@ -552,13 +515,6 @@ impl PeerLink {
                 true
             }
             () = sleep_until(next_retry) => true,
-        }
-    }
-
-    async fn close_content(&self) {
-        let client = self.content.lock().await.take();
-        if let Some(client) = client {
-            client.close();
         }
     }
 }

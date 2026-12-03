@@ -5,7 +5,7 @@ use std::{mem, time::Duration};
 
 use rune::{TextEdit, Tx};
 use viz_client::{
-    ContentClient, Error,
+    Client, Error,
     protocol::{
         FileRoot, LaunchThread, Prompt, PromptRef, SearchFiles, SendInput, StopThread, ThreadId,
     },
@@ -538,7 +538,7 @@ impl Desktop {
                         Submission::Launch(mut params) => {
                             params.request_id = Some(key_req.id.clone());
                             if let Some(prompt) = &mut params.prompt {
-                                stage_into_prompt(&live.content, &attachments, prompt).await?;
+                                stage_into_prompt(&live.client, &attachments, prompt).await?;
                             }
                             live.client
                                 .request(params.as_ref())
@@ -548,7 +548,7 @@ impl Desktop {
                         Submission::Send(mut input) => {
                             input.request_id = Some(key_req.id.clone());
                             if let Some(prompt) = &mut input.prompt {
-                                stage_into_prompt(&live.content, &attachments, prompt).await?;
+                                stage_into_prompt(&live.client, &attachments, prompt).await?;
                             }
                             live.client
                                 .request(&input)
@@ -864,7 +864,7 @@ fn thread_prompt_history(model: &Model, thread: ThreadId) -> Vec<Prompt> {
 }
 
 async fn stage_into_prompt(
-    content: &ContentClient,
+    content: &Client,
     attachments: &[DraftAttachment],
     prompt: &mut Prompt,
 ) -> viz_client::Result<()> {

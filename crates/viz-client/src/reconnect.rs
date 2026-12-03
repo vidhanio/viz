@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until};
 
-use crate::{ContentClient, Driver, Endpoint, Error, Result, protocol::ClientInfo};
+use crate::{Driver, Endpoint, Error, Result, protocol::ClientInfo};
 
 const INITIAL_DELAY: Duration = Duration::from_secs(3);
 const MAX_DELAY: Duration = Duration::from_secs(60);
@@ -14,7 +14,7 @@ const MAX_DELAY: Duration = Duration::from_secs(60);
 /// redialed every [`INITIAL_DELAY`] forever.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 
-/// Reopens both channels for the last selected environment.
+/// Reconnects to the last selected environment.
 #[derive(Debug)]
 pub struct Reconnect {
     endpoint: Endpoint,
@@ -96,15 +96,11 @@ impl Reconnect {
     ///
     /// # Errors
     ///
-    /// Returns the connection or handshake error for either channel.
-    pub async fn connect(&mut self) -> Result<(Driver, ContentClient)> {
-        let connection = Driver::connect_with_content(
-            &self.endpoint,
-            self.info.clone(),
-            self.environment.clone(),
-        )
-        .await?;
-        self.environment = Some(connection.0.hello().environment.clone());
+    /// Returns connection or handshake errors.
+    pub async fn connect(&mut self) -> Result<Driver> {
+        let connection =
+            Driver::connect(&self.endpoint, self.info.clone(), self.environment.clone()).await?;
+        self.environment = Some(connection.hello().environment.clone());
         self.connected_at = Some(Instant::now());
         Ok(connection)
     }

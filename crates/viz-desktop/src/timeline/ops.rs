@@ -5,7 +5,7 @@ use std::{mem, ops::Range, path::PathBuf};
 
 use rune::Tx;
 use viz_client::{
-    ContentClient,
+    Client,
     protocol::{
         CancelTask, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
         FileContent, FileRoot, LineWindow, ListEntries, ReadFile, SendInput, TaskId, ThreadId,
@@ -540,7 +540,7 @@ impl Desktop {
             return;
         };
         let sent = self.spawn_rpc(
-            move |live| async move { save_file(&live.content, root, &path).await },
+            move |live| async move { save_file(&live.client, root, &path).await },
             move |desktop, tx, res| {
                 if let Err(detail) = res {
                     desktop.show_toast(
@@ -854,7 +854,7 @@ impl Desktop {
 
     fn spawn_read_entry(&mut self, ticket: Ticket, thread: ThreadId, key: String, entry: EntryId) {
         let sent = self.spawn_rpc(
-            move |live| async move { fetch_entry(&live.content, thread, entry).await },
+            move |live| async move { fetch_entry(&live.client, thread, entry).await },
             move |desktop, tx, result| {
                 if desktop
                     .model
@@ -987,7 +987,7 @@ impl Desktop {
                     .map_err(|error| error.to_string())?;
                 if matches!(file.body, FileBody::Image {}) {
                     let payload = live
-                        .content
+                        .client
                         .get_file(
                             root,
                             &file.path,
@@ -1115,7 +1115,7 @@ impl Desktop {
                 } else {
                     ContentVariant::Preview { max_px: 1024 }
                 };
-                live.content
+                live.client
                     .get_attachment(thread, &id_req, variant, limits::ATTACHMENT_TOTAL_BYTES)
                     .await
                     .map(|payload| (payload.mime, payload.bytes))
@@ -1336,11 +1336,7 @@ fn lookup_attachment_meta(model: &Model, thread: ThreadId, id: &str) -> (String,
     (id.to_owned(), "application/octet-stream".into())
 }
 
-async fn save_file(
-    content: &ContentClient,
-    root: Option<FileRoot>,
-    path: &str,
-) -> Result<(), String> {
+async fn save_file(content: &Client, root: Option<FileRoot>, path: &str) -> Result<(), String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
     let destination = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
@@ -1370,7 +1366,7 @@ async fn save_file(
 }
 
 async fn fetch_entry(
-    content: &ContentClient,
+    content: &Client,
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<Box<EntryData>, String> {

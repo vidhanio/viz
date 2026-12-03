@@ -13,12 +13,13 @@ use tokio::{
     time,
 };
 use viz_client::{
-    ContentClient, Endpoint, Reconnect,
+    Endpoint, Reconnect,
     core::Change,
     driver::Driver,
     protocol::{
-        ClientInfo, ClientKind, DeleteThread, IdempotencyKey, LaunchThread, ListThreads, Prompt,
-        ReadThreadState, RemoveQueuedInput, RunState, SendInput, ThreadId, WaitThread,
+        ClientInfo, ClientKind, ContentVariant, DeleteThread, IdempotencyKey, LaunchThread,
+        ListThreads, Prompt, PromptRef, ReadThreadState, RemoveQueuedInput, RunState, SendInput,
+        ThreadId, WaitThread,
     },
 };
 
@@ -87,8 +88,8 @@ fn client_info() -> ClientInfo {
     }
 }
 
-/// Retries until the daemon accepts both channels, failing if it exits first.
-async fn connect(server: &mut Child, reconnect: &mut Reconnect) -> Result<(Driver, ContentClient)> {
+/// Retries until the daemon accepts connections, failing if it exits first.
+async fn connect(server: &mut Child, reconnect: &mut Reconnect) -> Result<Driver> {
     loop {
         if let Ok(connection) = reconnect.connect().await {
             return Ok(connection);
@@ -153,11 +154,46 @@ async fn prompt_replay_and_approval() -> Result<()> {
             );
         }
         let client = replay_prompt(client, endpoint, info, launched.thread).await?;
-        permissions_auto_approve(&client, launched.thread).await
+        permissions_auto_approve(&client, launched.thread).await?;
+        transfer_attachment(&client, launched.thread).await
     })
     .await;
     stop(&mut server).await?;
     result.context("ACP smoke test timed out")?
+}
+
+/// A multi-chunk upload and download can overlap ordinary RPCs.
+async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
+    let client = driver.requests();
+    let list = ListThreads::default();
+    let bytes = b"attachment data\n".repeat(40_000);
+    let (blob, _) = tokio::try_join!(
+        client.stage_blob("fixture.txt", "text/plain", &bytes),
+        driver.request(&list),
+    )?;
+    let id = blob.reference.blob.to_string();
+    let mut prompt = Prompt::new("with attachment");
+    prompt.append_reference(
+        "fixture.txt",
+        PromptRef::Attachment {
+            id: id.clone(),
+            name: "fixture.txt".into(),
+            mime: "text/plain".into(),
+        },
+    );
+    driver
+        .request(&SendInput {
+            thread,
+            prompt: Some(prompt),
+            request_id: None,
+        })
+        .await?;
+    let (download, _) = tokio::try_join!(
+        client.get_attachment(thread, &id, ContentVariant::Original, bytes.len()),
+        driver.request(&list),
+    )?;
+    ensure!(download.bytes == bytes, "the attachment changed in transit");
+    Ok(())
 }
 
 /// Input sent while a turn is stuck in a long command waits in the thread's
@@ -170,7 +206,7 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
 
     let result = time::timeout(Duration::from_secs(30), async {
         let mut reconnect = Reconnect::new(daemon.endpoint(), client_info());
-        let (client, _content) = connect(&mut server, &mut reconnect).await?;
+        let client = connect(&mut server, &mut reconnect).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
@@ -280,7 +316,7 @@ async fn wait_answer(
     }
 }
 
-/// A terminating daemon closes both channels, and a restart over the same
+/// A terminating daemon closes the connection, and a restart over the same
 /// state restores the selected thread or falls back when it was deleted.
 #[tokio::test]
 async fn daemon_restart_restores_selection() -> Result<()> {
@@ -289,7 +325,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
 
     let result = time::timeout(Duration::from_secs(30), async {
         let mut reconnect = Reconnect::new(daemon.endpoint(), client_info());
-        let (mut client, content) = connect(&mut server, &mut reconnect).await?;
+        let mut client = connect(&mut server, &mut reconnect).await?;
         let selected = client.request(&LaunchThread::default()).await?.thread;
         let deleted = client.request(&LaunchThread::default()).await?.thread;
         ensure!(
@@ -312,20 +348,16 @@ async fn daemon_restart_restores_selection() -> Result<()> {
             .context("connecting did not record the environment")?
             .to_owned();
 
-        terminate(&mut server, &mut client, &content).await?;
+        terminate(&mut server, &mut client).await?;
         drop(client);
 
         server = daemon.spawn()?;
-        let (mut client, content) = connect(&mut server, &mut reconnect).await?;
+        let mut client = connect(&mut server, &mut reconnect).await?;
         ensure!(
             reconnect.environment() == Some(environment.as_str()),
             "reconnect changed the environment across the restart"
         );
         restore_after_restart(&mut client, selected, deleted).await?;
-        ensure!(
-            !content.is_closed(),
-            "the restored content channel closed unexpectedly"
-        );
         // The fixture cannot reload sessions, so the server must prime a new
         // one with the transcript it persisted before the restart.
         let answer = complete(&client, selected, "again").await?;
@@ -340,8 +372,8 @@ async fn daemon_restart_restores_selection() -> Result<()> {
     result.context("daemon restart test timed out")?
 }
 
-/// Sends SIGTERM and waits for both channels to observe the shutdown.
-async fn terminate(server: &mut Child, client: &mut Driver, content: &ContentClient) -> Result<()> {
+/// Sends SIGTERM and waits for the connection to close.
+async fn terminate(server: &mut Child, client: &mut Driver) -> Result<()> {
     let pid = server.id().context("viz server has no pid")?;
     let status = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -350,10 +382,8 @@ async fn terminate(server: &mut Child, client: &mut Driver, content: &ContentCli
         .context("signalling the viz server")?;
     ensure!(status.success(), "kill -TERM failed: {status}");
     // Updates published before shutdown may still be queued; the outer
-    // timeout fails the test if the control channel never closes.
+    // timeout fails the test if the connection never closes.
     while client.recv().await.is_some() {}
-    content.closed().await;
-    ensure!(content.is_closed(), "the content channel stayed open");
     let exit = server.wait().await?;
     ensure!(
         exit.success(),
@@ -361,7 +391,7 @@ async fn terminate(server: &mut Child, client: &mut Driver, content: &ContentCli
     );
     ensure!(
         client.request(&ListThreads::default()).await.is_err(),
-        "requests succeeded on a closed control channel"
+        "requests succeeded on a closed connection"
     );
     Ok(())
 }
@@ -439,7 +469,7 @@ async fn replay_prompt(
     drop(client);
 
     let mut reconnect = Reconnect::new(endpoint, info);
-    let (mut client, content) = reconnect.connect().await?;
+    let mut client = reconnect.connect().await?;
     let watches = client.restore_watches(Some(thread)).await?;
     ensure!(
         watches
@@ -451,7 +481,6 @@ async fn replay_prompt(
             && matches!(watches.thread, Some((id, _)) if id == thread),
         "reconnect did not restore the workspace and selected thread"
     );
-    content.close();
     let replayed = client.request(&input).await?;
     ensure!(sent.run == replayed.run, "retry created a second run");
     let outcome = client

@@ -40,8 +40,8 @@ pub use connections::{
     Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
 };
 pub use content::{
-    CONTENT_PROTOCOL_VERSION, ConnectionChannel, ContentFrameError, ContentRequest,
-    ContentResponse, ContentVariant, decode_content_frame_offset, encode_content_frame,
+    CONTENT_PROTOCOL_VERSION, ContentFrameError, ContentRequest, ContentResponse, ContentVariant,
+    decode_content_frame_offset, encode_content_frame,
 };
 pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftTarget, SaveDraft};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
@@ -99,7 +99,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// The range implemented by this build.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {
@@ -340,9 +340,6 @@ pub struct HelloParams {
     pub client: ClientInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
-    /// Traffic class for this WebSocket connection (defaults to control).
-    #[serde(default, skip_serializing_if = "ConnectionChannel::is_control")]
-    pub channel: ConnectionChannel,
 }
 
 /// `hello` result.

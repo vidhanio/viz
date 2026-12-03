@@ -1,7 +1,7 @@
 //! Tokio execution of transport commands emitted by the pure client core.
 
 use crate::{
-    Client, Connection, ContentClient, Endpoint, Result,
+    Client, Connection, Endpoint, Result,
     core::{Change, Command, Core, Event},
     protocol::{
         ClientInfo, Hello, Method, Notification, Snapshot, ThreadId, ThreadSnapshot,
@@ -84,23 +84,6 @@ impl Driver {
     #[must_use]
     pub fn requests(&self) -> Client {
         self.connection.client.clone()
-    }
-
-    /// Opens both channels against the same environment.
-    ///
-    /// # Errors
-    ///
-    /// Returns the connection or handshake error for either channel.
-    pub async fn connect_with_content(
-        endpoint: &Endpoint,
-        info: ClientInfo,
-        environment: Option<String>,
-    ) -> Result<(Self, ContentClient)> {
-        let driver = Self::connect(endpoint, info.clone(), environment).await?;
-        let content =
-            ContentClient::connect(endpoint, info, Some(driver.hello().environment.clone()))
-                .await?;
-        Ok((driver, content))
     }
 
     /// Executes a typed one-off method on the current session.

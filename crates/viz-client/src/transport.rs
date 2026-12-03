@@ -64,18 +64,14 @@ pub struct PeerIdentity<'a> {
 /// # Errors
 ///
 /// Returns an error if the remote does not accept the WebSocket upgrade.
-pub async fn dial(
-    endpoint: &Endpoint,
-    peer: Option<PeerIdentity<'_>>,
-    frame_limit: usize,
-) -> Result<Socket> {
+pub async fn dial(endpoint: &Endpoint, peer: Option<PeerIdentity<'_>>) -> Result<Socket> {
     let connect_error = |source: Box<dyn std::error::Error + Send + Sync>| Error::Connect {
         endpoint: endpoint.to_string(),
         source,
     };
     let config = WebSocketConfig::default()
-        .max_message_size(Some(frame_limit))
-        .max_frame_size(Some(frame_limit));
+        .max_message_size(Some(viz_protocol::limits::MAX_WS_FRAME))
+        .max_frame_size(Some(viz_protocol::limits::MAX_WS_FRAME));
     let mut ssh = None;
     let mut request = format!("ws://localhost{RPC_PATH}")
         .into_client_request()
@@ -192,6 +188,7 @@ async fn exchange_hello(ws: &mut Socket, params: &HelloParams) -> Result<Hello> 
 #[derive(Debug)]
 pub struct Transport<V> {
     outgoing: mpsc::Sender<Message>,
+    bulk: mpsc::Sender<Message>,
     pending: Arc<Pending<u64, V>>,
     next: Arc<AtomicU64>,
     cancel: CancellationToken,
@@ -201,6 +198,7 @@ impl<V> Clone for Transport<V> {
     fn clone(&self) -> Self {
         Self {
             outgoing: self.outgoing.clone(),
+            bulk: self.bulk.clone(),
             pending: Arc::clone(&self.pending),
             next: Arc::clone(&self.next),
             cancel: self.cancel.clone(),
@@ -213,11 +211,9 @@ impl<V: Send + 'static> Transport<V> {
         endpoint: &Endpoint,
         params: HelloParams,
         peer: Option<PeerIdentity<'_>>,
-        frame_limit: usize,
-        capacity: usize,
         mut dispatch: impl FnMut(Message, &Pending<u64, V>) -> bool + Send + 'static,
     ) -> Result<(Self, Hello)> {
-        let mut ws = dial(endpoint, peer, frame_limit).await?;
+        let mut ws = dial(endpoint, peer).await?;
         let hello = exchange_hello(&mut ws, &params).await?;
         if let Some(peer) = peer
             && hello.environment != peer.destination
@@ -235,7 +231,8 @@ impl<V: Send + 'static> Transport<V> {
         }
         let pending = Arc::new(Pending(Mutex::new(Some(HashMap::new()))));
         let calls = Arc::clone(&pending);
-        let (outgoing, mut rx) = mpsc::channel::<Message>(capacity);
+        let (outgoing, mut rx) = mpsc::channel::<Message>(256);
+        let (bulk, mut chunks) = mpsc::channel::<Message>(16);
         let (mut sink, mut stream) = ws.split();
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
@@ -262,10 +259,15 @@ impl<V: Send + 'static> Transport<V> {
                 timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
                     let message = tokio::select! {
+                        biased;
                         _ = timer.tick() => Some(Message::Ping(bytes::Bytes::new())),
                         () = flush.notified() => None,
                         outgoing = rx.recv() => {
                             let Some(message) = outgoing else { break };
+                            Some(message)
+                        }
+                        frame = chunks.recv() => {
+                            let Some(message) = frame else { break };
                             Some(message)
                         }
                     };
@@ -295,6 +297,7 @@ impl<V: Send + 'static> Transport<V> {
         Ok((
             Self {
                 outgoing,
+                bulk,
                 pending,
                 next: Arc::new(AtomicU64::new(1)),
                 cancel,
@@ -337,7 +340,7 @@ impl<V: Send + 'static> Transport<V> {
             pending: &self.pending,
             key: id,
         };
-        self.outgoing
+        self.lane(&message)
             .send(message)
             .await
             .map_err(|_| Error::Closed)?;
@@ -354,18 +357,27 @@ impl<V: Send + 'static> Transport<V> {
     }
 
     /// Best-effort fire-and-forget frame dispatch used by RAII cleanup guards
-    /// such as [`crate::ContentClient`]'s upload abort.
+    /// such as an upload abort.
     pub fn send_fire_and_forget(&self, message: Message) {
         if self.is_closed() {
             return;
         }
-        if let Err(mpsc::error::TrySendError::Full(message)) = self.outgoing.try_send(message)
+        let lane = self.lane(&message);
+        if let Err(mpsc::error::TrySendError::Full(message)) = lane.try_send(message)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let outgoing = self.outgoing.clone();
+            let outgoing = lane.clone();
             handle.spawn(async move {
                 let _ = outgoing.send(message).await;
             });
+        }
+    }
+
+    fn lane(&self, message: &Message) -> &mpsc::Sender<Message> {
+        if message.is_binary() {
+            &self.bulk
+        } else {
+            &self.outgoing
         }
     }
 }

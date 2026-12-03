@@ -26,7 +26,7 @@ pub use viz_protocol as protocol;
 
 pub use crate::{
     client::{Client, Connection},
-    content::{ContentClient, DownloadedContent},
+    content::DownloadedContent,
     driver::Driver,
     endpoint::{Endpoint, ResolveEndpointError},
     error::{Error, Result},

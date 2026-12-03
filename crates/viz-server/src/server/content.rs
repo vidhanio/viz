@@ -1,14 +1,9 @@
-//! Dedicated binary content-plane WebSocket session
-//! (`ConnectionChannel::Content`).
-//!
-//! Handles pull-based 256 KiB chunk reads for attachments and workspace
-//! files, plus disk-streamed binary uploads without contending with
-//! the JSON-RPC control socket or buffering 20 MiB uploads in RAM.
+//! Pull-based binary transfers multiplexed with workspace RPCs.
 
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::Message;
 use bytes::Bytes;
 use tokio::{sync::mpsc, task::JoinSet};
 use viz_protocol::{
@@ -16,88 +11,74 @@ use viz_protocol::{
     encode_content_frame, limits,
 };
 
-use super::{Server, session};
+use super::Server;
 use crate::{error::Error, rpc::CallCtx, wire::error_code};
 
 const MAX_CONTENT_REQUESTS: usize = 8;
 const UPLOAD_QUEUE_CAPACITY: usize = 8;
 const MAX_CONCURRENT_UPLOADS: usize = 4;
 
-/// Runs a content-plane WebSocket session after the `hello` handshake.
-pub(super) async fn session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx) -> Result<()> {
+/// Receives only binary frames. The separate queue keeps disk and upload
+/// backpressure away from workspace operations and subscriptions.
+pub(super) async fn requests(
+    mut read: mpsc::Receiver<Bytes>,
+    outgoing: mpsc::Sender<Message>,
+    server: &Arc<Server>,
+    ctx: &CallCtx,
+) -> Result<()> {
     let mut upload_jobs = JoinSet::new();
     let mut jobs = JoinSet::new();
-    let result = session::run(socket, &server.stop, async |mut read, outgoing| {
-        let mut uploads: HashMap<u64, mpsc::Sender<UploadOp>> = HashMap::new();
-        loop {
-            tokio::select! {
-                _ = jobs.join_next(), if !jobs.is_empty() => {},
-                _ = upload_jobs.join_next(), if !upload_jobs.is_empty() => {
-                    uploads.retain(|_, sender| !sender.is_closed());
-                },
-                frame = read.recv() => {
-                    let Some(frame) = frame else { break };
-                    match frame {
-                        Message::Binary(bytes) => {
-                            let (request, payload) = match decode_content_frame_offset::<ContentRequest>(&bytes) {
-                                Ok((req, payload_start)) => (req, bytes.slice(payload_start..)),
-                                Err(error) => {
-                                    send_error(&outgoing, 0, &Error::invalid(error.to_string())).await?;
-                                    continue;
-                                }
-                            };
-                            let (scope, method) = request_scope(&request);
-                            if let Err(error) = ctx.require(scope, method) {
-                                send_error(&outgoing, request.id(), &error).await?;
-                                continue;
-                            }
-                            let request = match UploadOp::from_request(request, payload) {
-                                Ok((upload, op)) => {
-                                    queue_upload(
-                                        &mut uploads, &mut upload_jobs, &server, &ctx, &outgoing,
-                                        upload, op,
-                                    ).await?;
-                                    continue;
-                                }
-                                Err(request) => request,
-                            };
-                            while jobs.try_join_next().is_some() {}
-                            if jobs.len() >= MAX_CONTENT_REQUESTS {
-                                send_error(
-                                    &outgoing,
-                                    request.id(),
-                                    &Error::unavailable("too many content requests in flight"),
-                                )
-                                .await?;
-                                continue;
-                            }
-                            let server = Arc::clone(&server);
-                            let outgoing = outgoing.clone();
-                            jobs.spawn(async move {
-                                if let Err(error) =
-                                    handle_request(&server, &outgoing, request).await
-                                {
-                                    tracing::debug!(%error, "content request ended");
-                                }
-                            });
-                        }
-                        Message::Text(_) => {
-                            send_error(
-                                &outgoing,
-                                0,
-                                &Error::invalid("content channel accepts binary frames only"),
-                            )
-                            .await?;
-                        }
-                        _ => unreachable!("socket reader forwards data frames only"),
+    let mut uploads: HashMap<u64, mpsc::Sender<UploadOp>> = HashMap::new();
+    loop {
+        tokio::select! {
+            _ = jobs.join_next(), if !jobs.is_empty() => {},
+            _ = upload_jobs.join_next(), if !upload_jobs.is_empty() => {
+                uploads.retain(|_, sender| !sender.is_closed());
+            },
+            frame = read.recv() => {
+                let Some(bytes) = frame else { break };
+                let (request, payload) = match decode_content_frame_offset::<ContentRequest>(&bytes) {
+                    Ok((req, payload_start)) => (req, bytes.slice(payload_start..)),
+                    Err(error) => {
+                        send_error(&outgoing, 0, &Error::invalid(error.to_string())).await?;
+                        continue;
                     }
+                };
+                let (scope, method) = request_scope(&request);
+                if let Err(error) = ctx.require(scope, method) {
+                    send_error(&outgoing, request.id(), &error).await?;
+                    continue;
                 }
+                let request = match UploadOp::from_request(request, payload) {
+                    Ok((upload, op)) => {
+                        queue_upload(
+                            &mut uploads, &mut upload_jobs, server, ctx, &outgoing, upload, op,
+                        ).await?;
+                        continue;
+                    }
+                    Err(request) => request,
+                };
+                while jobs.try_join_next().is_some() {}
+                if jobs.len() >= MAX_CONTENT_REQUESTS {
+                    send_error(
+                        &outgoing,
+                        request.id(),
+                        &Error::unavailable("too many content requests in flight"),
+                    )
+                    .await?;
+                    continue;
+                }
+                let server = Arc::clone(server);
+                let outgoing = outgoing.clone();
+                jobs.spawn(async move {
+                    if let Err(error) = handle_request(&server, &outgoing, request).await {
+                        tracing::debug!(%error, "content request ended");
+                    }
+                });
             }
         }
-        Ok(())
-    }).await;
-    tokio::join!(jobs.shutdown(), upload_jobs.shutdown());
-    result
+    }
+    Ok(())
 }
 
 const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) {
