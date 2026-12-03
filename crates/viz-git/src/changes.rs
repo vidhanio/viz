@@ -3,11 +3,11 @@
 
 use std::{
     collections::HashSet,
-    fmt::Write as _,
     io,
     path::{Path, PathBuf},
 };
 
+pub use gix::diff::blob::unified_diff::{DiffLineKind, HunkHeader};
 use gix::{
     ObjectId,
     bstr::{BStr, BString, ByteSlice},
@@ -17,7 +17,7 @@ use gix::{
             self, Platform, ResourceKind, UnifiedDiff,
             pipeline::{Mode, WorktreeRoots},
             platform::prepare_diff::Operation,
-            unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader},
+            unified_diff::{ConsumeHunk, ContextSize},
         },
         index::ChangeRef,
     },
@@ -67,14 +67,34 @@ pub struct Changes {
     pub incomplete: bool,
 }
 
-/// Unified patches of the staged and unstaged changes, cut off at a byte
-/// budget shared between them.
+/// Staged and unstaged diffs share one response budget.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Patches {
-    pub staged: String,
-    pub unstaged: String,
-    /// Some of the patch text is missing: the budget ran out.
+pub struct Diff {
+    pub staged: Vec<FileDiff>,
+    pub unstaged: Vec<FileDiff>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub file: ChangedFile,
+    pub old_mode: Option<u16>,
+    pub new_mode: Option<u16>,
+    pub content: DiffContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffContent {
+    Text(Vec<Hunk>),
+    Binary,
+    Submodule,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    pub header: HunkHeader,
+    pub lines: Vec<(DiffLineKind, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,68 +145,95 @@ impl Repository {
         .await
     }
 
-    /// Renders staged (HEAD vs index) and unstaged (index vs working tree,
-    /// including untracked files) changes as unified patches of at most
-    /// `max_bytes` together. Files over the per-file size limit show as
-    /// binary.
-    ///
+    /// Collects staged and unstaged hunks within a shared response budget.
     /// # Errors
     /// Returns an error when the repository cannot be read.
-    pub async fn patches(
-        &self,
-        max_bytes: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Patches, Error> {
+    pub async fn diff(&self, max_bytes: usize, cancel: &CancellationToken) -> Result<Diff, Error> {
         self.read(cancel, move |repo, cancel| {
             let deltas = Deltas::read(repo, cancel)?;
             let mut caches = Caches::new(repo)?;
             let mut budget = max_bytes;
-            let mut staged = String::new();
-            let mut unstaged = String::new();
-            let complete = write_patches(
+            let (staged, staged_complete) = collect_diffs(
                 repo,
                 &deltas.staged,
                 &mut caches.staged,
-                &mut PatchWriter {
-                    out: &mut staged,
-                    budget: &mut budget,
-                },
-                cancel,
-            )? && write_patches(
-                repo,
-                &deltas.unstaged,
-                &mut caches.unstaged,
-                &mut PatchWriter {
-                    out: &mut unstaged,
-                    budget: &mut budget,
-                },
+                &mut budget,
                 cancel,
             )?;
-            Ok(Patches {
+            let (unstaged, unstaged_complete) = if staged_complete {
+                collect_diffs(
+                    repo,
+                    &deltas.unstaged,
+                    &mut caches.unstaged,
+                    &mut budget,
+                    cancel,
+                )?
+            } else {
+                (Vec::new(), false)
+            };
+            Ok(Diff {
                 staged,
                 unstaged,
-                truncated: !complete,
+                truncated: !unstaged_complete,
             })
         })
         .await
     }
 }
 
-/// Writes `deltas` as patches; returns `false` once `out` runs out of room.
-fn write_patches(
+/// A stopped response retains only whole hunks and marks the last file partial.
+fn collect_diffs(
     repo: &gix::Repository,
     deltas: &[Delta],
     cache: &mut Platform,
-    out: &mut PatchWriter<'_>,
+    budget: &mut usize,
     cancel: &Cancel,
-) -> Result<bool, Error> {
+) -> Result<(Vec<FileDiff>, bool), Error> {
+    let mut files = Vec::new();
     for delta in deltas {
         cancel.check()?;
-        if !delta.patch(repo, cache, out)? {
-            return Ok(false);
+        // Upper bound for JSON keys, modes, stats, and separators plus both
+        // paths.
+        let cost = 192
+            + [&delta.old, &delta.new]
+                .into_iter()
+                .flatten()
+                .map(|side| escaped_len(&side.path.to_str_lossy()))
+                .sum::<usize>();
+        let Some(left) = budget.checked_sub(cost) else {
+            return Ok((files, false));
+        };
+        *budget = left;
+        let mut hunks = Vec::new();
+        let result = delta.diff(
+            repo,
+            cache,
+            Some(HunkCollector {
+                hunks: &mut hunks,
+                budget,
+            }),
+        )?;
+        let stats = match result {
+            Some(LineDiff::Text(stats)) => Some(stats),
+            _ => None,
+        };
+        let content = match result {
+            Some(LineDiff::Binary) => DiffContent::Binary,
+            Some(LineDiff::Submodule) => DiffContent::Submodule,
+            Some(LineDiff::Unavailable) => DiffContent::Unavailable,
+            Some(LineDiff::Text(_)) | None => DiffContent::Text(hunks),
+        };
+        files.push(FileDiff {
+            file: delta.changed_file(result.is_none(), stats),
+            old_mode: delta.old.as_ref().map(|side| side.mode as u16),
+            new_mode: delta.new.as_ref().map(|side| side.mode as u16),
+            content,
+        });
+        if result.is_none() {
+            return Ok((files, false));
         }
     }
-    Ok(true)
+    Ok((files, true))
 }
 
 /// Where one side of a change is read from.
@@ -565,8 +612,8 @@ enum LineDiff {
     Text(LineStats),
     /// Binary or over the size limit.
     Binary,
-    /// A submodule commit, or nothing to compare.
-    None,
+    Submodule,
+    Unavailable,
 }
 
 impl Delta {
@@ -583,14 +630,17 @@ impl Delta {
         &self,
         repo: &gix::Repository,
         cache: &mut Platform,
-        out: Option<&mut PatchWriter<'_>>,
+        out: Option<HunkCollector<'_>>,
     ) -> Result<Option<LineDiff>, Error> {
         let submodule = |side: &Option<Side>| {
             side.as_ref()
                 .is_some_and(|side| side.mode == EntryKind::Commit)
         };
-        if self.kind == FileKind::Conflicted || submodule(&self.old) || submodule(&self.new) {
-            return Ok(Some(LineDiff::None));
+        if self.kind == FileKind::Conflicted {
+            return Ok(Some(LineDiff::Unavailable));
+        }
+        if submodule(&self.old) || submodule(&self.new) {
+            return Ok(Some(LineDiff::Submodule));
         }
         let path = self.path().to_owned();
         for (side, kind) in [
@@ -615,7 +665,8 @@ impl Delta {
         }
         let result = match cache.prepare_diff()?.operation {
             Operation::InternalDiff { algorithm, change } => {
-                let input = change.patch_input();
+                let (old, new) = change.patch_data();
+                let input = blob::InternedInput::new(old, new);
                 let diff = blob::Diff::compute(algorithm, &input);
                 let stats = LineStats {
                     added: diff.count_additions() as usize,
@@ -642,146 +693,44 @@ impl Delta {
             Operation::SourceOrDestinationIsBinary | Operation::ExternalCommand { .. } => {
                 Some(LineDiff::Binary)
             }
-            Operation::NeitherExists => Some(LineDiff::None),
+            Operation::NeitherExists => Some(LineDiff::Unavailable),
         };
         cache.clear_resource_cache_keep_allocation();
         Ok(result)
     }
 
-    /// Writes this change as a Git-style patch. Returns `false` when `out`
-    /// ran out of room.
-    fn patch(
-        &self,
-        repo: &gix::Repository,
-        cache: &mut Platform,
-        out: &mut PatchWriter<'_>,
-    ) -> Result<bool, Error> {
-        let path = self.path();
-        let old = self.old.as_ref().map_or(path, |side| side.path.as_ref());
-        let new = self.new.as_ref().map_or(path, |side| side.path.as_ref());
-        let mut header = format!("diff --git a/{old} b/{new}\n");
-        match (&self.old, &self.new) {
-            (None, Some(side)) => {
-                let _ = writeln!(header, "new file mode {}", octal(side.mode));
-            }
-            (Some(side), None) => {
-                let _ = writeln!(header, "deleted file mode {}", octal(side.mode));
-            }
-            (Some(before), Some(after)) => {
-                if before.mode != after.mode {
-                    let _ = writeln!(
-                        header,
-                        "old mode {}\nnew mode {}",
-                        octal(before.mode),
-                        octal(after.mode)
-                    );
-                }
-                if before.path != after.path {
-                    let verb = if self.kind == FileKind::Copied {
-                        "copy"
-                    } else {
-                        "rename"
-                    };
-                    let _ = writeln!(header, "{verb} from {old}\n{verb} to {new}");
-                }
-            }
-            (None, None) => {}
-        }
-        if self.kind == FileKind::Conflicted {
-            header += "* Unmerged path\n";
-            return Ok(out.push(&header));
-        }
-        let files = format!(
-            "--- {}\n+++ {}\n",
-            self.old
-                .as_ref()
-                .map_or_else(|| "/dev/null".into(), |_| format!("a/{old}")),
-            self.new
-                .as_ref()
-                .map_or_else(|| "/dev/null".into(), |_| format!("b/{new}")),
-        );
-        if !out.push(&header) {
-            return Ok(false);
-        }
-        // The file lines only appear when there are hunks, as with Git.
-        let mut hunks = String::new();
-        let mut room = out.budget.saturating_sub(files.len());
-        let diff = self.diff(
-            repo,
-            cache,
-            Some(&mut PatchWriter {
-                out: &mut hunks,
-                budget: &mut room,
-            }),
-        )?;
-        match diff {
-            // The hunks that fit were kept within the room left after the
-            // file lines.
-            None => {
-                out.push(&files);
-                out.push(&hunks);
-                Ok(false)
-            }
-            Some(LineDiff::Binary) => {
-                let left = self
-                    .old
-                    .as_ref()
-                    .map_or_else(|| "/dev/null".into(), |_| format!("a/{old}"));
-                let right = self
-                    .new
-                    .as_ref()
-                    .map_or_else(|| "/dev/null".into(), |_| format!("b/{new}"));
-                Ok(out.push(&format!("Binary files {left} and {right} differ\n")))
-            }
-            Some(LineDiff::Text(_)) if !hunks.is_empty() => {
-                Ok(out.push(&files) && out.push(&hunks))
-            }
-            Some(_) => Ok(true),
+    fn changed_file(&self, incomplete: bool, stats: Option<LineStats>) -> ChangedFile {
+        let path = |side: &Option<Side>| {
+            side.as_ref()
+                .map(|side| PathBuf::from(path_bytes(&side.path)))
+        };
+        ChangedFile {
+            old_path: path(&self.old),
+            new_path: path(&self.new),
+            kind: self.kind,
+            incomplete,
+            stats,
         }
     }
 }
 
-/// Git's octal notation for a tree entry's mode.
-const fn octal(kind: EntryKind) -> &'static str {
-    match kind {
-        EntryKind::Tree => "040000",
-        EntryKind::Blob => "100644",
-        EntryKind::BlobExecutable => "100755",
-        EntryKind::Link => "120000",
-        EntryKind::Commit => "160000",
-    }
+/// Length of the JSON string content, including escapes for control bytes.
+fn escaped_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 8 | 12 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
-/// Appends patch text while it fits in a byte budget.
-struct PatchWriter<'a> {
-    out: &'a mut String,
+struct HunkCollector<'a> {
+    hunks: &'a mut Vec<Hunk>,
     budget: &'a mut usize,
 }
 
-impl PatchWriter<'_> {
-    /// Appends `text` if it fits.
-    fn push(&mut self, text: &str) -> bool {
-        if text.len() > *self.budget {
-            *self.budget = 0;
-            return false;
-        }
-        *self.budget -= text.len();
-        self.out.push_str(text);
-        true
-    }
-}
-
-/// Git's form of one side of a hunk range: the line count is left out when it
-/// is one, and an empty side starts before its first line.
-fn range(start: u32, len: u32) -> String {
-    match len {
-        0 => format!("{},0", start.saturating_sub(1)),
-        1 => start.to_string(),
-        len => format!("{start},{len}"),
-    }
-}
-
-impl ConsumeHunk for &mut PatchWriter<'_> {
+impl ConsumeHunk for HunkCollector<'_> {
     type Out = ();
 
     fn consume_hunk(
@@ -789,29 +738,25 @@ impl ConsumeHunk for &mut PatchWriter<'_> {
         header: HunkHeader,
         lines: &[(DiffLineKind, &[u8])],
     ) -> io::Result<()> {
-        let full = || io::Error::from(io::ErrorKind::StorageFull);
-        let header = format!(
-            "@@ -{} +{} @@\n",
-            range(header.before_hunk_start, header.before_hunk_len),
-            range(header.after_hunk_start, header.after_hunk_len)
-        );
-        if !self.push(&header) {
-            return Err(full());
-        }
-        let mut line = String::new();
+        // Reserve the keys and ranges and the kind, quotes, and separators of
+        // every line.
+        let mut remaining = self
+            .budget
+            .checked_sub(112)
+            .ok_or(io::ErrorKind::StorageFull)?;
+        let mut collected = Vec::new();
         for (kind, text) in lines {
-            line.clear();
-            line.push(match kind {
-                DiffLineKind::Context => ' ',
-                DiffLineKind::Add => '+',
-                DiffLineKind::Remove => '-',
-            });
-            line.push_str(&text.to_str_lossy());
-            line.push('\n');
-            if !self.push(&line) {
-                return Err(full());
-            }
+            let text = text.to_str_lossy();
+            remaining = remaining
+                .checked_sub(16 + escaped_len(&text))
+                .ok_or(io::ErrorKind::StorageFull)?;
+            collected.push((*kind, text.into_owned()));
         }
+        *self.budget = remaining;
+        self.hunks.push(Hunk {
+            header,
+            lines: collected,
+        });
         Ok(())
     }
 
@@ -878,21 +823,13 @@ impl SummaryBudget {
                         self.stats.removed += stats.removed;
                         Some(stats)
                     }
-                    Some(LineDiff::Binary | LineDiff::None) | None => Some(LineStats::default()),
+                    Some(LineDiff::Binary | LineDiff::Submodule | LineDiff::Unavailable) | None => {
+                        Some(LineStats::default())
+                    }
                 }
             };
             self.incomplete |= limited;
-            let path = |side: &Option<Side>| {
-                side.as_ref()
-                    .map(|side| PathBuf::from(path_bytes(&side.path)))
-            };
-            files.push(ChangedFile {
-                old_path: path(&delta.old),
-                new_path: path(&delta.new),
-                kind: delta.kind,
-                incomplete: limited,
-                stats,
-            });
+            files.push(delta.changed_file(limited, stats));
         }
         Ok(files)
     }
@@ -934,7 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn patches_split_staged_and_unstaged_within_budget() {
+    async fn diff_keeps_complete_hunks_within_budget() {
         let dir = tempdir().expect("tempdir");
         init_repo(dir.path());
         fs::write(dir.path().join("a.txt"), "one\n").expect("write a");
@@ -947,16 +884,29 @@ mod tests {
         let repo = Repository::discover(dir.path(), &cancel)
             .await
             .expect("discover");
-        let patches = repo.patches(64 * 1024, &cancel).await.expect("patches");
-        assert!(!patches.truncated);
-        assert!(patches.staged.contains("diff --git a/a.txt b/a.txt"));
-        assert!(patches.staged.contains("\n+two\n"));
-        assert!(patches.unstaged.contains("b/b.txt"));
-        assert!(patches.unstaged.contains("\n+new\n"));
+        let diff = repo.diff(64 * 1024, &cancel).await.expect("diff");
+        assert!(!diff.truncated);
+        let DiffContent::Text(staged) = &diff.staged[0].content else {
+            panic!("expected staged text diff");
+        };
+        let DiffContent::Text(unstaged) = &diff.unstaged[0].content else {
+            panic!("expected unstaged text diff");
+        };
+        assert_eq!(
+            staged[0].lines,
+            [
+                (DiffLineKind::Context, "one\n".into()),
+                (DiffLineKind::Add, "two\n".into())
+            ]
+        );
+        assert_eq!(unstaged[0].lines, [(DiffLineKind::Add, "new\n".into())]);
+        assert_eq!(unstaged[0].header.before_hunk_len, 0);
 
-        let cut = repo.patches(40, &cancel).await.expect("patches");
+        let cut = repo.diff(337, &cancel).await.expect("diff");
         assert!(cut.truncated);
-        assert!(cut.staged.len() + cut.unstaged.len() <= 40);
+        assert_eq!(cut.unstaged, []);
+        assert!(cut.staged[0].file.incomplete);
+        assert_eq!(cut.staged[0].content, DiffContent::Text(Vec::new()));
     }
 
     #[tokio::test]

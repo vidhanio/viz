@@ -5300,7 +5300,7 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "ReadGitDiff",
-        "description": "`git.diff` params: the unified patches of a thread's checkout.",
+        "description": "`git.diff` params: the changes in a thread's checkout.",
         "type": "object",
         "properties": {
           "thread": {
@@ -5321,19 +5321,25 @@
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "GitDiff",
-        "description": "`git.diff` result. Patches are cut off at\n[`crate::limits::GIT_DIFF_BYTES`] together; files over 1 MiB show as\nbinary.",
+        "description": "`git.diff` result, bounded across both lists by\n[`crate::limits::GIT_DIFF_BYTES`].",
         "type": "object",
         "properties": {
           "staged": {
             "description": "HEAD against the index.",
-            "type": "string"
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/GitFileDiff"
+            }
           },
           "unstaged": {
             "description": "The index against the working tree, including untracked files.",
-            "type": "string"
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/GitFileDiff"
+            }
           },
           "truncated": {
-            "description": "The byte limit cut the patches short.",
+            "description": "The budget cut the diff short between files or hunks.",
             "type": "boolean"
           }
         },
@@ -5341,7 +5347,231 @@
           "staged",
           "unstaged",
           "truncated"
-        ]
+        ],
+        "$defs": {
+          "GitFileDiff": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "$ref": "#/$defs/GitChangesFile"
+              },
+              "old_mode": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "new_mode": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint16",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "content": {
+                "$ref": "#/$defs/GitDiffContent"
+              }
+            },
+            "required": [
+              "file",
+              "content"
+            ]
+          },
+          "GitChangesFile": {
+            "type": "object",
+            "properties": {
+              "oldPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "newPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/GitFileKind"
+              },
+              "incomplete": {
+                "type": "boolean"
+              },
+              "stats": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GitLineStats"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "incomplete"
+            ]
+          },
+          "GitFileKind": {
+            "type": "string",
+            "enum": [
+              "added",
+              "deleted",
+              "modified",
+              "renamed",
+              "copied",
+              "type_changed",
+              "conflicted",
+              "untracked",
+              "other"
+            ]
+          },
+          "GitLineStats": {
+            "type": "object",
+            "properties": {
+              "added": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
+              "removed": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "added",
+              "removed"
+            ]
+          },
+          "GitDiffContent": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "text"
+                  },
+                  "hunks": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/GitHunk"
+                    }
+                  }
+                },
+                "required": [
+                  "type",
+                  "hunks"
+                ]
+              },
+              {
+                "description": "Binary or above the per-file size limit.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "binary"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "submodule"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "No text diff is available, for example on an unmerged path.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "unavailable"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            ]
+          },
+          "GitHunk": {
+            "type": "object",
+            "properties": {
+              "old_start": {
+                "description": "The starts are 1-based. An empty side has length zero.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "old_len": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "new_start": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "new_len": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "lines": {
+                "description": "Text retains its line terminator, including an unterminated final line.",
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/GitDiffLineKind"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              }
+            },
+            "required": [
+              "old_start",
+              "old_len",
+              "new_start",
+              "new_len",
+              "lines"
+            ]
+          },
+          "GitDiffLineKind": {
+            "type": "string",
+            "enum": [
+              "context",
+              "add",
+              "remove"
+            ]
+          }
+        }
       }
     },
     "project.remove": {

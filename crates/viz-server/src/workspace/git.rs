@@ -8,12 +8,25 @@ use std::{
 };
 
 use viz_git::Repository;
-use viz_protocol::{GitChanges, GitChangesFile, GitFileKind, GitLineStats, GitStatus, ThreadId};
+use viz_protocol::{
+    GitChanges, GitChangesFile, GitDiff, GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind,
+    GitHunk, GitLineStats, GitStatus, ThreadId, limits,
+};
 
 use super::{Workspace, store, worker::Workers};
 use crate::error::Error;
 
 impl Workspace {
+    pub(super) async fn git_diff(&self, thread: ThreadId) -> Result<GitDiff, Error> {
+        let repo = self.git_repository(thread).await?;
+        let diff = repo.diff(limits::GIT_DIFF_BYTES, &self.closing).await?;
+        Ok(GitDiff {
+            staged: diff.staged.into_iter().map(wire_diff).collect(),
+            unstaged: diff.unstaged.into_iter().map(wire_diff).collect(),
+            truncated: diff.truncated,
+        })
+    }
+
     pub(crate) async fn git_repository(&self, thread: ThreadId) -> Result<Repository, Error> {
         let cwd = self
             .db
@@ -190,6 +203,45 @@ fn wire_changes(diff: viz_git::Changes) -> GitChanges {
         incomplete: diff.incomplete,
         staged: diff.staged.into_iter().map(wire_file).collect(),
         unstaged: diff.unstaged.into_iter().map(wire_file).collect(),
+    }
+}
+
+fn wire_diff(diff: viz_git::FileDiff) -> GitFileDiff {
+    let content = match diff.content {
+        viz_git::DiffContent::Text(hunks) => {
+            GitDiffContent::Text(hunks.into_iter().map(wire_hunk).collect())
+        }
+        viz_git::DiffContent::Binary => GitDiffContent::Binary,
+        viz_git::DiffContent::Submodule => GitDiffContent::Submodule,
+        viz_git::DiffContent::Unavailable => GitDiffContent::Unavailable,
+    };
+    GitFileDiff {
+        file: wire_file(diff.file),
+        old_mode: diff.old_mode,
+        new_mode: diff.new_mode,
+        content,
+    }
+}
+
+fn wire_hunk(hunk: viz_git::Hunk) -> GitHunk {
+    use viz_git::DiffLineKind;
+    GitHunk {
+        old_start: hunk.header.before_hunk_start,
+        old_len: hunk.header.before_hunk_len,
+        new_start: hunk.header.after_hunk_start,
+        new_len: hunk.header.after_hunk_len,
+        lines: hunk
+            .lines
+            .into_iter()
+            .map(|(kind, text)| {
+                let kind = match kind {
+                    DiffLineKind::Context => GitDiffLineKind::Context,
+                    DiffLineKind::Add => GitDiffLineKind::Add,
+                    DiffLineKind::Remove => GitDiffLineKind::Remove,
+                };
+                (kind, text)
+            })
+            .collect(),
     }
 }
 

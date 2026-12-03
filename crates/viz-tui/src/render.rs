@@ -377,28 +377,22 @@ fn diff_lines(diff: &ToolDiff, limit: usize, expanded: bool) -> Vec<Line<'static
     lines
 }
 
-/// A unified patch from `git diff`, colored by line kind.
-pub fn patch(text: &str) -> Vec<Line<'static>> {
-    text.lines()
-        .map(|line| {
-            let style = if line.starts_with("diff --git") {
-                theme::bold()
-            } else if line.starts_with("@@") {
-                theme::accent()
-            } else if line.starts_with("+++") || line.starts_with("---") {
-                theme::dim()
-            } else if line.starts_with('+') {
-                theme::added()
-            } else if line.starts_with('-') {
-                theme::removed()
-            } else if line.starts_with(' ') {
-                Style::new()
-            } else {
-                theme::dim()
-            };
-            Line::styled(format!("  {}", line.replace('\t', "    ")), style)
-        })
-        .collect()
+/// A unified patch colored using the diff's line kinds.
+pub fn patch(file: &viz_client::protocol::GitFileDiff) -> impl Iterator<Item = Line<'static>> {
+    use viz_client::{git::PatchLineKind, protocol::GitDiffLineKind};
+
+    viz_client::git::patch_lines(file).into_iter().map(|line| {
+        let style = match line.kind {
+            PatchLineKind::File => theme::bold(),
+            PatchLineKind::Metadata => theme::dim(),
+            PatchLineKind::Hunk => theme::accent(),
+            PatchLineKind::Text(GitDiffLineKind::Add) => theme::added(),
+            PatchLineKind::Text(GitDiffLineKind::Remove) => theme::removed(),
+            PatchLineKind::Text(GitDiffLineKind::Context) => Style::new(),
+        };
+        let text = line.text.strip_suffix('\r').unwrap_or(&line.text);
+        Line::styled(format!("  {}", text.replace('\t', "    ")), style)
+    })
 }
 
 fn plan_lines(content: &PlanContent, width: u16) -> Vec<Line<'static>> {

@@ -190,7 +190,7 @@ impl App {
                 lines.push(Line::default());
             }
             lines.push(Line::styled(format!("  {heading}"), theme::bold()));
-            lines.extend(render::patch(patch));
+            lines.extend(patch.iter().flat_map(render::patch));
         }
         if diff.truncated {
             lines.push(Line::styled(

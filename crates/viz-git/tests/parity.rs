@@ -11,7 +11,8 @@ use std::{
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use viz_git::{
-    Error, FileKind, LineStats, PathKind, Repository, WorktreeRemoval, fast_head_branch, find_files,
+    DiffContent, DiffLineKind, Error, FileDiff, FileKind, LineStats, PathKind, Repository,
+    WorktreeRemoval, fast_head_branch, find_files,
 };
 
 fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -143,7 +144,7 @@ async fn discover_regular_subdir_linked_bare_and_non_repo() {
 }
 
 #[tokio::test]
-async fn changes_and_patches_match_git_across_renames_binary_and_mode() {
+async fn changes_and_hunks_match_git_across_renames_binary_and_mode() {
     let cancel = CancellationToken::new();
     let dir = tempdir().expect("tempdir");
     init_repo(dir.path());
@@ -234,19 +235,62 @@ async fn changes_and_patches_match_git_across_renames_binary_and_mode() {
                 })
     }));
 
-    let patches = repo.patches(64 * 1024, &cancel).await.expect("patches");
-    assert!(!patches.truncated);
-    assert!(patches.staged.contains("rename from rename_me.txt"));
-    assert!(patches.staged.contains("rename to renamed.txt"));
-    assert!(
-        patches
-            .staged
-            .contains("Binary files /dev/null and b/bin.dat differ")
+    let diff = repo.diff(64 * 1024, &cancel).await.expect("diff");
+    assert!(!diff.truncated);
+    assert_diff_parity(
+        dir.path(),
+        &diff,
+        (git_staged_add, git_staged_rem),
+        (git_unstaged_add, git_unstaged_rem),
     );
+    assert!(diff.staged.iter().any(|file| {
+        file.file.new_path.as_deref() == Some(Path::new("bin.dat"))
+            && file.content == DiffContent::Binary
+    }));
     #[cfg(unix)]
-    {
-        assert!(patches.unstaged.contains("old mode 100644"));
-        assert!(patches.unstaged.contains("new mode 100755"));
+    assert!(diff.unstaged.iter().any(|file| {
+        file.file.new_path.as_deref() == Some(Path::new("script.sh"))
+            && file.old_mode == Some(0o100_644)
+            && file.new_mode == Some(0o100_755)
+    }));
+}
+
+fn assert_diff_parity(
+    path: &Path,
+    diff: &viz_git::Diff,
+    staged: (usize, usize),
+    unstaged: (usize, usize),
+) {
+    let hunk_counts = |files: &[FileDiff]| {
+        files
+            .iter()
+            .filter(|diff| diff.file.kind != FileKind::Untracked)
+            .filter_map(|diff| match &diff.content {
+                DiffContent::Text(hunks) => Some(hunks),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|hunk| &hunk.lines)
+            .fold((0, 0), |(added, removed), (kind, _)| match kind {
+                DiffLineKind::Add => (added + 1, removed),
+                DiffLineKind::Remove => (added, removed + 1),
+                DiffLineKind::Context => (added, removed),
+            })
+    };
+    assert_eq!(hunk_counts(&diff.staged), staged);
+    assert_eq!(hunk_counts(&diff.unstaged), unstaged);
+    for (flags, files) in [
+        (&["diff", "--name-only", "--cached"][..], &diff.staged),
+        (&["diff", "--name-only"][..], &diff.unstaged),
+    ] {
+        let expected = git(path, flags);
+        let paths: BTreeSet<_> = files
+            .iter()
+            .filter(|diff| diff.file.kind != FileKind::Untracked)
+            .filter_map(|diff| diff.file.new_path.as_ref().or(diff.file.old_path.as_ref()))
+            .map(PathBuf::as_path)
+            .collect();
+        assert_eq!(paths, expected.lines().map(Path::new).collect());
     }
 }
 
@@ -292,8 +336,9 @@ async fn merge_conflict_appears_only_in_unstaged_and_blocks_clean_check() {
     );
     assert_eq!(changes.unstaged[0].stats, None);
 
-    let patches = repo.patches(64 * 1024, &cancel).await.expect("patches");
-    assert!(patches.unstaged.contains("* Unmerged path"));
+    let diff = repo.diff(64 * 1024, &cancel).await.expect("diff");
+    assert_eq!(diff.unstaged[0].file.kind, FileKind::Conflicted);
+    assert_eq!(diff.unstaged[0].content, DiffContent::Unavailable);
 }
 
 #[tokio::test]

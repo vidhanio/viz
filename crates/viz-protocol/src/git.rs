@@ -18,23 +18,60 @@ pub struct UnwatchGit {
     pub thread: ThreadId,
 }
 
-/// `git.diff` params: the unified patches of a thread's checkout.
+/// `git.diff` params: the changes in a thread's checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadGitDiff {
     pub thread: ThreadId,
 }
 
-/// `git.diff` result. Patches are cut off at
-/// [`crate::limits::GIT_DIFF_BYTES`] together; files over 1 MiB show as
-/// binary.
+/// `git.diff` result, bounded across both lists by
+/// [`crate::limits::GIT_DIFF_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitDiff {
     /// HEAD against the index.
-    pub staged: String,
+    pub staged: Vec<GitFileDiff>,
     /// The index against the working tree, including untracked files.
-    pub unstaged: String,
-    /// The byte limit cut the patches short.
+    pub unstaged: Vec<GitFileDiff>,
+    /// The budget cut the diff short between files or hunks.
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitFileDiff {
+    pub file: GitChangesFile,
+    pub old_mode: Option<u16>,
+    pub new_mode: Option<u16>,
+    pub content: GitDiffContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "hunks", rename_all = "snake_case")]
+pub enum GitDiffContent {
+    Text(Vec<GitHunk>),
+    /// Binary or above the per-file size limit.
+    Binary,
+    Submodule,
+    /// No text diff is available, for example on an unmerged path.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitHunk {
+    /// The starts are 1-based. An empty side has length zero.
+    pub old_start: u32,
+    pub old_len: u32,
+    pub new_start: u32,
+    pub new_len: u32,
+    /// Text retains its line terminator, including an unterminated final line.
+    pub lines: Vec<(GitDiffLineKind, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffLineKind {
+    Context,
+    Add,
+    Remove,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

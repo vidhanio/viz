@@ -13,6 +13,7 @@ pub mod driver;
 mod endpoint;
 mod error;
 pub mod filter;
+pub mod git;
 pub mod links;
 pub mod markdown;
 pub mod options;

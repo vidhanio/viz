@@ -4,8 +4,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, ConfigureThread, CreateProject, DeleteDraft,
-    DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, GitDiff, HarnessList,
-    HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
+    DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, HarnessList, HarnessOptions,
+    HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
     ProjectList, ProjectResult, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
     RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits, SearchThreads,
@@ -111,15 +111,7 @@ handlers! {
             Ok(BranchList { branches, next, default: all.default })
         }
         ReadGitDiff, |workspace, ReadGitDiff { thread }| {
-            let repo = workspace.git_repository(thread).await?;
-            let patches = repo
-                .patches(viz_protocol::limits::GIT_DIFF_BYTES, &workspace.closing)
-                .await?;
-            Ok(GitDiff {
-                staged: patches.staged,
-                unstaged: patches.unstaged,
-                truncated: patches.truncated,
-            })
+            workspace.git_diff(thread).await
         }
         ListWorktrees, |workspace, ListWorktrees { project }| {
             workspace.list_worktrees(&project).await

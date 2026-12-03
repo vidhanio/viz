@@ -54,8 +54,8 @@ pub const TOOL_TEXT_WIRE_BYTES: usize = 16 * KIB;
 /// entries automatically over the content plane without asking.
 pub const AUTO_HYDRATE_ENTRY_BYTES: u64 = MIB as u64;
 
-/// Patch text returned by `git.diff`, leaving room in a page for JSON escaping.
-pub const GIT_DIFF_BYTES: usize = PAGE_WIRE_BYTES / 2;
+/// Encoded diff payload returned by `git.diff`.
+pub const GIT_DIFF_BYTES: usize = PAGE_WIRE_BYTES;
 
 /// Maximum UTF-8 bytes returned inline for a text file preview (`512 KiB`).
 pub const PREVIEW_TEXT_BYTES: usize = 512 * KIB;
