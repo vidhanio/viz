@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand};
+use clap_complete::ArgValueCandidates;
 use serde::Serialize;
 use viz_client::{
     Driver,
@@ -21,6 +22,8 @@ use viz_client::{
         TaskId, TaskStatus, ThreadId, WaitThread, WorktreeTarget, question_fields,
     },
 };
+
+use crate::complete;
 
 /// The thread an agent runs for, set in its harness's environment.
 pub const THREAD_ENV: &str = "VIZ_THREAD";
@@ -42,9 +45,13 @@ pub enum AgentCommand {
     /// List the subagents a thread started.
     List(Parent),
     /// Show a subagent, its result, and any question it is waiting on.
-    Show { task: TaskId },
+    Show {
+        #[arg(add = ArgValueCandidates::new(complete::tasks))]
+        task: TaskId,
+    },
     /// Wait for a subagent to finish and print its result.
     Wait {
+        #[arg(add = ArgValueCandidates::new(complete::tasks))]
         task: TaskId,
         /// Give up after this many seconds.
         #[arg(long)]
@@ -52,18 +59,22 @@ pub enum AgentCommand {
     },
     /// Answer the question a subagent is waiting on.
     Answer {
+        #[arg(add = ArgValueCandidates::new(complete::tasks))]
         task: TaskId,
         #[command(flatten)]
         answer: AnswerArgs,
     },
     /// Stop a subagent and everything it started.
-    Cancel { task: TaskId },
+    Cancel {
+        #[arg(add = ArgValueCandidates::new(complete::tasks))]
+        task: TaskId,
+    },
 }
 
 #[derive(Debug, Args)]
 pub struct Parent {
     /// The delegating thread. Defaults to `$VIZ_THREAD`.
-    #[arg(long, env = THREAD_ENV)]
+    #[arg(long, env = THREAD_ENV, add = ArgValueCandidates::new(complete::threads))]
     parent: Option<ThreadId>,
 }
 
@@ -78,22 +89,26 @@ pub struct Spawn {
     #[arg(long)]
     title: Option<String>,
     /// Give the task to this existing subagent instead of starting one.
-    #[arg(long, conflicts_with_all = ["worktree", "harness", "model", "env"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["worktree", "harness", "model", "env"],
+        add = ArgValueCandidates::new(complete::tasks)
+    )]
     to: Option<TaskId>,
     /// Run in a new Git worktree, isolating its changes.
     #[arg(short, long)]
     worktree: bool,
     /// Harness to run.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(complete::harnesses))]
     harness: Option<String>,
     /// Model to use.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(complete::models))]
     model: Option<String>,
     /// Thinking level.
     #[arg(long)]
     thinking: Option<String>,
     /// Environment to run in.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(complete::environments))]
     env: Option<String>,
     /// Wait for the result and print it.
     #[arg(long)]
@@ -112,16 +127,20 @@ pub enum ThreadCommand {
         #[arg(long)]
         archived: bool,
         /// Only threads in this project path.
-        #[arg(long)]
+        #[arg(long, add = ArgValueCandidates::new(complete::project_paths))]
         project: Option<String>,
         /// At most this many.
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
     /// Show a thread's status and any question it is waiting on.
-    Show { thread: ThreadId },
+    Show {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
+    },
     /// Print a thread's recent conversation.
     Read {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// At most this many entries.
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -132,6 +151,7 @@ pub enum ThreadCommand {
     },
     /// Send a message, queued behind any current turn.
     Send {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         #[arg(required = true)]
         text: Vec<String>,
@@ -140,9 +160,13 @@ pub enum ThreadCommand {
         wait: bool,
     },
     /// Wait for a thread's current turn and print its answer.
-    Wait { thread: ThreadId },
+    Wait {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
+    },
     /// Stop the current turn. Queued messages stay until the next one.
     Stop {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// Also drop queued messages.
         #[arg(long)]
@@ -150,6 +174,7 @@ pub enum ThreadCommand {
     },
     /// Answer the question a thread is waiting on.
     Answer {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         #[command(flatten)]
         answer: AnswerArgs,

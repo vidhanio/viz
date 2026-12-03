@@ -2,6 +2,7 @@
 //! commands, behind one binary.
 
 mod cli;
+mod complete;
 mod oneshot;
 
 use std::{
@@ -12,6 +13,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
+use clap_complete::ArgValueCandidates;
 use viz_client::{
     Endpoint,
     protocol::{ThreadId, WorktreeTarget},
@@ -122,21 +124,21 @@ struct ThreadArgs {
     resume_latest: bool,
 
     /// Open this thread (`thr_…`).
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(complete::threads))]
     thread: Option<ThreadId>,
 
     /// Run new threads in this registered project (path, name, or id), or
     /// register this directory. Defaults to the project containing the
     /// current directory.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(complete::projects))]
     project: Option<String>,
 
     /// Harness for new threads.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(complete::harnesses))]
     harness: Option<String>,
 
     /// Model for new threads.
-    #[arg(long)]
+    #[arg(long, add = ArgValueCandidates::new(complete::models))]
     model: Option<String>,
 
     /// Thinking level for new threads.
@@ -213,6 +215,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> anyhow::Result<()> {
+    complete::handle();
     let cli = Cli::parse();
     let config = cli.config.as_deref();
     match cli

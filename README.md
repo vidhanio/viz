@@ -51,6 +51,7 @@ Status: early.
 - **Desktop** (Rune): sidebar of threads grouped into shelves with filters, hover cards, and context menus; a timeline with work log, diff cards, plan cards, and file previews; a composer with completions, attachments, and branch and model pickers; a command palette with thread, project, and message search; project settings; details docked beside the conversation; light and dark base16 themes (including custom ones); and reduced-motion support. Headless scene rendering allows visual verification.
 - **Terminal**: see below.
 - **CLI**: `viz send` pipes a prompt and stdin to a thread and prints the answer; `viz agent` delegates to and manages subagents; `viz thread list | show | read | send | wait | stop | answer` works with any thread; `viz harness | env | project list` show the catalog; `viz status` and `viz config` show connection details. Every command takes `--json`.
+- **Shell completions** for bash, zsh, fish, elvish, PowerShell, and nushell complete thread, subagent, harness, model, environment, and project ids live from the server. The Nix package installs them; elsewhere, load the output of `COMPLETE=<shell> viz` (for example `source <(COMPLETE=bash viz)`, or save `COMPLETE=nushell viz` into nushell's autoload directory).
 - Clients keep a disposable replica rebuilt from the server, and reconnect with backoff and replay after a dropped connection or server restart.
 
 ### Server and operations

@@ -1,0 +1,263 @@
+//! Shell completions. Every shell calls back into `viz` (`COMPLETE=<shell>
+//! viz -- <words>`), so ids of threads, subagents, harnesses, environments,
+//! and projects come live from the server.
+//!
+//! Print a shell's registration with `COMPLETE=<shell> viz`: bash, zsh, fish,
+//! elvish, and powershell come from clap; nushell is [`Nushell`] below.
+
+use std::{ffi::OsString, io, path::Path, time::Duration};
+
+use clap::CommandFactory as _;
+use clap_complete::{
+    CompletionCandidate,
+    env::{Bash, CompleteEnv, Elvish, EnvCompleter, Fish, Powershell, Shells, Zsh},
+};
+use viz_client::{
+    Driver,
+    protocol::{ListEnvironments, ListHarnesses, ListProjects, ListTasks, ListThreads},
+};
+
+use crate::{Cli, cli::THREAD_ENV};
+
+/// How long a completion waits for the server before offering nothing.
+const SERVER_TIMEOUT: Duration = Duration::from_millis(800);
+
+const SHELLS: Shells<'static> = Shells(&[&Bash, &Elvish, &Fish, &Nushell, &Powershell, &Zsh]);
+
+/// Answers a completion request and exits, when the shell made one.
+pub fn handle() {
+    CompleteEnv::with_factory(Cli::command)
+        .shells(SHELLS)
+        // By name, so the shell finds the same wrapper it runs.
+        .bin("viz")
+        .completer("viz")
+        .complete();
+}
+
+/// Threads, newest first, described by their titles.
+pub fn threads() -> Vec<CompletionCandidate> {
+    query(async |client| {
+        let threads = client.request(&ListThreads::default()).await?.threads;
+        Ok(threads
+            .into_iter()
+            .map(|thread| candidate(thread.id.to_string(), &thread.title))
+            .collect())
+    })
+}
+
+/// The current agent's subagents, or every task outside an agent.
+pub fn tasks() -> Vec<CompletionCandidate> {
+    let parent = std::env::var(THREAD_ENV)
+        .ok()
+        .and_then(|id| id.parse().ok());
+    query(async |client| {
+        let tasks = client.request(&ListTasks { parent }).await?.tasks;
+        Ok(tasks
+            .into_iter()
+            .map(|task| candidate(task.id.to_string(), &task.title))
+            .collect())
+    })
+}
+
+pub fn harnesses() -> Vec<CompletionCandidate> {
+    query(async |client| {
+        let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
+        Ok(harnesses
+            .into_iter()
+            .map(|harness| candidate(harness.id, &harness.name))
+            .collect())
+    })
+}
+
+/// Model choices offered by any harness.
+pub fn models() -> Vec<CompletionCandidate> {
+    query(async |client| {
+        let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
+        let mut models: Vec<_> = harnesses
+            .iter()
+            .flat_map(|harness| {
+                harness
+                    .options
+                    .iter()
+                    .filter(|option| {
+                        option.id == "model" || option.category.as_deref() == Some("model")
+                    })
+                    .flat_map(move |option| {
+                        option.choices.iter().map(move |choice| {
+                            candidate(
+                                choice.value.clone(),
+                                &format!("{} ({})", choice.name, harness.name),
+                            )
+                        })
+                    })
+            })
+            .collect();
+        models.dedup_by(|a, b| a.get_value() == b.get_value());
+        Ok(models)
+    })
+}
+
+pub fn environments() -> Vec<CompletionCandidate> {
+    query(async |client| {
+        let environments = client.request(&ListEnvironments {}).await?.environments;
+        Ok(environments
+            .into_iter()
+            .map(|environment| CompletionCandidate::new(environment.id))
+            .collect())
+    })
+}
+
+pub fn projects() -> Vec<CompletionCandidate> {
+    query(async |client| {
+        let projects = client.request(&ListProjects {}).await?.projects;
+        Ok(projects
+            .into_iter()
+            .map(|project| candidate(project.name, &project.path))
+            .collect())
+    })
+}
+
+/// Project directories, described by their names.
+pub fn project_paths() -> Vec<CompletionCandidate> {
+    query(async |client| {
+        let projects = client.request(&ListProjects {}).await?.projects;
+        Ok(projects
+            .into_iter()
+            .map(|project| candidate(project.path, &project.name))
+            .collect())
+    })
+}
+
+fn candidate(value: impl Into<OsString>, help: &str) -> CompletionCandidate {
+    CompletionCandidate::new(value).help((!help.is_empty()).then(|| help.to_owned().into()))
+}
+
+/// Runs `request` against the configured server, offering nothing when it is
+/// unreachable or slow: a completion must never hang the shell.
+fn query(
+    request: impl AsyncFnOnce(&Driver) -> anyhow::Result<Vec<CompletionCandidate>>,
+) -> Vec<CompletionCandidate> {
+    let Ok(endpoint) = crate::endpoint(None) else {
+        return Vec::new();
+    };
+    let Ok(runtime) = crate::client_runtime() else {
+        return Vec::new();
+    };
+    runtime
+        .block_on(async {
+            tokio::time::timeout(SERVER_TIMEOUT, async {
+                let client = Driver::connect(&endpoint, None).await?;
+                request(&client).await
+            })
+            .await
+        })
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+/// Nushell, which has one global external completer: the registration wraps
+/// whichever completer is already set and answers only for `viz`.
+pub struct Nushell;
+
+impl EnvCompleter for Nushell {
+    fn name(&self) -> &'static str {
+        "nushell"
+    }
+
+    fn is(&self, name: &str) -> bool {
+        matches!(name, "nushell" | "nu")
+    }
+
+    fn write_registration(
+        &self,
+        var: &str,
+        _name: &str,
+        bin: &str,
+        completer: &str,
+        buf: &mut dyn io::Write,
+    ) -> io::Result<()> {
+        let bin = nu_string(bin);
+        let completer = nu_string(completer);
+        write!(
+            buf,
+            r#"# Completions for viz. Chains onto any external completer set before it.
+$env.config.completions.external.enable = true
+$env.config.completions.external.completer = do {{
+    let previous = $env.config.completions.external.completer?
+    {{|spans|
+        if ($spans | is-not-empty) and (($spans | first | path basename) == {bin}) {{
+            with-env {{ {var}: "nushell" }} {{ ^{completer} -- ...$spans }} | from json
+        }} else if $previous != null {{
+            do $previous $spans
+        }}
+    }}
+}}
+"#
+        )
+    }
+
+    fn write_complete(
+        &self,
+        cmd: &mut clap::Command,
+        args: Vec<OsString>,
+        current_dir: Option<&Path>,
+        buf: &mut dyn io::Write,
+    ) -> io::Result<()> {
+        let index = args.len() - 1;
+        let completions = clap_complete::engine::complete(cmd, args, index, current_dir)?;
+        let records: Vec<_> = completions
+            .iter()
+            .filter(|candidate| !candidate.is_hide_set())
+            .map(|candidate| {
+                let mut record = serde_json::Map::new();
+                record.insert(
+                    "value".into(),
+                    candidate.get_value().to_string_lossy().into(),
+                );
+                if let Some(help) = candidate.get_help() {
+                    let help = help.to_string();
+                    record.insert(
+                        "description".into(),
+                        help.lines().next().unwrap_or_default().into(),
+                    );
+                }
+                serde_json::Value::Object(record)
+            })
+            .collect();
+        serde_json::to_writer(&mut *buf, &records)?;
+        writeln!(buf)
+    }
+}
+
+/// A nushell string literal.
+fn nu_string(text: &str) -> String {
+    serde_json::to_string(text).expect("strings serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nushell gets JSON records for subcommands and flags, from the same
+    /// command tree the other shells use.
+    #[test]
+    fn nushell_completes_subcommands_as_records() {
+        let mut out = Vec::new();
+        Nushell
+            .write_complete(
+                &mut Cli::command(),
+                ["viz", "agent", "sp"].map(OsString::from).to_vec(),
+                None,
+                &mut out,
+            )
+            .unwrap();
+        let records: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(records[0]["value"], "spawn");
+        assert!(
+            records[0]["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+    }
+}
