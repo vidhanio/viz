@@ -429,6 +429,7 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
                 kind: ClientKind::App,
                 name: "desktop".into(),
             },
+            None,
             move |event| {
                 ui.update(move |s, tx| s.on_session_event(event, tx));
             },

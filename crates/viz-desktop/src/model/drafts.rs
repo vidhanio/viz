@@ -127,16 +127,20 @@ impl Model {
         let cache = self.cache_mut();
         match draft.target {
             DraftTarget::Thread { thread } => {
-                let local = cache.drafts.remove(&thread);
-                cache.drafts.insert(thread, merged(local, &draft.prompt));
+                let local = cache.local.drafts.remove(&thread);
+                cache
+                    .local
+                    .drafts
+                    .insert(thread, merged(local, &draft.prompt));
             }
             DraftTarget::Launch(launch) => {
                 let local = cache
+                    .local
                     .launch_drafts
                     .iter()
                     .position(|waiting| waiting.thread.id == draft.id)
-                    .map(|index| cache.launch_drafts.remove(index));
-                cache.launch_drafts.push(LaunchDraft {
+                    .map(|index| cache.local.launch_drafts.remove(index));
+                cache.local.launch_drafts.push(LaunchDraft {
                     thread: new_thread_from(draft.id, *launch),
                     draft: merged(local.map(|waiting| waiting.draft), &draft.prompt),
                 });
@@ -164,8 +168,12 @@ impl Model {
             return true;
         }
         let cache = self.cache_mut();
-        cache.drafts.retain(|thread, _| thread_draft(*thread) != id);
         cache
+            .local
+            .drafts
+            .retain(|thread, _| thread_draft(*thread) != id);
+        cache
+            .local
             .launch_drafts
             .retain(|waiting| waiting.thread.id != id);
         false
@@ -174,12 +182,14 @@ impl Model {
     /// Drops acknowledged draft write fences that `rev` has moved past.
     pub fn prune_draft_writes(&mut self, rev: u64) {
         self.cache_mut()
+            .local
             .draft_writes
             .retain(|_, write| write.protects(rev));
     }
 
     fn protects_draft(&self, id: DraftId, rev: u64) -> bool {
         self.cache()
+            .local
             .draft_writes
             .get(&id)
             .is_some_and(|write| write.protects(rev))
@@ -201,8 +211,8 @@ impl Model {
                 .map(|draft| (draft.id, draft.target.clone()));
         }
         let cache = self.cache_mut();
-        let mut local_threads = std::mem::take(&mut cache.drafts);
-        let mut local_launches = std::mem::take(&mut cache.launch_drafts);
+        let mut local_threads = std::mem::take(&mut cache.local.drafts);
+        let mut local_launches = std::mem::take(&mut cache.local.launch_drafts);
         for draft in drafts {
             if self.protects_draft(draft.id, rev) {
                 continue;
@@ -225,14 +235,17 @@ impl Model {
             match draft.target {
                 DraftTarget::Thread { thread } => {
                     let local = local_threads.remove(&thread);
-                    cache.drafts.insert(thread, merged(local, &draft.prompt));
+                    cache
+                        .local
+                        .drafts
+                        .insert(thread, merged(local, &draft.prompt));
                 }
                 DraftTarget::Launch(launch) => {
                     let local = local_launches
                         .iter()
                         .position(|waiting| waiting.thread.id == draft.id)
                         .map(|index| local_launches.swap_remove(index));
-                    cache.launch_drafts.push(LaunchDraft {
+                    cache.local.launch_drafts.push(LaunchDraft {
                         thread: new_thread_from(draft.id, *launch),
                         draft: merged(local.map(|waiting| waiting.draft), &draft.prompt),
                     });
@@ -252,6 +265,7 @@ impl Model {
         let cache = self.cache_mut();
         let protects = |id| {
             cache
+                .local
                 .draft_writes
                 .get(&id)
                 .is_some_and(|write| write.protects(rev))
@@ -266,9 +280,12 @@ impl Model {
                 || !draft.draft.attachments.is_empty()
                 || draft.draft.retry_submission.is_some()
         });
-        cache.drafts.append(&mut local_threads);
-        cache.launch_drafts.append(&mut local_launches);
-        cache.draft_writes.retain(|_, write| write.protects(rev));
+        cache.local.drafts.append(&mut local_threads);
+        cache.local.launch_drafts.append(&mut local_launches);
+        cache
+            .local
+            .draft_writes
+            .retain(|_, write| write.protects(rev));
         restored
     }
 }
@@ -314,7 +331,7 @@ mod tests {
         // Local in-flight write fences remote updates until rev advances past
         // ack.
         let ticket = model.ticket();
-        model.cache_mut().draft_writes.insert(
+        model.cache_mut().local.draft_writes.insert(
             thread_draft(thread),
             DraftWrite {
                 ticket,

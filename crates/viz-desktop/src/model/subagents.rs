@@ -1,6 +1,7 @@
 //! Pure derivations for delegated tasks and subagent tool calls.
 
-use viz_client::protocol::{Task, TaskStatus, ThreadId, ThreadStatus, ThreadSummary};
+pub use viz_client::present::AgentStanding;
+use viz_client::protocol::{Task, ThreadId, ThreadSummary};
 
 use super::{Model, ToolBadge, ToolRow};
 
@@ -19,72 +20,24 @@ pub enum SubagentCall {
     Cancel,
 }
 
-/// Where a delegated subagent stands: its live task/thread status, else its
-/// tool call status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentStanding {
-    /// Actively working.
-    Working,
-    /// Queued waiting to run.
-    Queued,
-    /// Completed successfully.
-    Done,
-    /// Failed with error.
-    Failed,
-    /// Stopped / cancelled.
-    Stopped,
-    /// Peer environment unreachable.
-    Unreachable,
-}
-
-impl AgentStanding {
-    /// Maps task lifecycle and connectivity to the displayed status.
-    #[must_use]
-    pub const fn from_task(task: &Task) -> Self {
-        if !task.reachable {
-            return Self::Unreachable;
-        }
-        match task.status {
-            TaskStatus::Running => Self::Working,
-            TaskStatus::Pending => Self::Queued,
-            TaskStatus::Completed => Self::Done,
-            TaskStatus::Failed => Self::Failed,
-            TaskStatus::Cancelled => Self::Stopped,
-        }
+/// Uses the task or local child when available, falling back to the tool row.
+#[must_use]
+pub fn agent_standing(model: &Model, tool: &ToolRow, task: Option<&Task>) -> AgentStanding {
+    let child = local_child(model, tool, task);
+    if let Some(task) = task {
+        return AgentStanding::for_task(task, child);
     }
-
-    /// Derives the standing of a subagent call from its task or tool state.
-    #[must_use]
-    pub fn of(model: &Model, tool: &ToolRow, task: Option<&Task>) -> Self {
-        if let Some(task) = task {
-            return Self::from_task(task);
-        }
-        let status = local_child(model, tool, None).map(|thread| thread.status);
-        match (status, tool.status) {
-            (Some(ThreadStatus::Working), _) | (None, ToolBadge::Running) => Self::Working,
-            (Some(ThreadStatus::Failed), _) | (None, ToolBadge::Failed) => Self::Failed,
-            (None, ToolBadge::Abandoned) => Self::Stopped,
-            (None, ToolBadge::Pending) => Self::Queued,
-            (None, ToolBadge::Done)
-                if tool.record.viz.as_ref().and_then(|viz| viz.child).is_none() =>
-            {
-                Self::Queued
-            }
-            _ => Self::Done,
-        }
+    if let Some(child) = child {
+        return AgentStanding::for_thread(child);
     }
-
-    /// Capitalized status word for a single subagent card.
-    #[must_use]
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Working => "Running",
-            Self::Queued => "Queued",
-            Self::Done => "Done",
-            Self::Failed => "Failed",
-            Self::Stopped => "Stopped",
-            Self::Unreachable => "Unreachable",
+    match tool.status {
+        ToolBadge::Running => AgentStanding::Working,
+        ToolBadge::Failed => AgentStanding::Failed,
+        ToolBadge::Abandoned => AgentStanding::Stopped,
+        ToolBadge::Done if tool.record.viz.as_ref().and_then(|viz| viz.child).is_some() => {
+            AgentStanding::Done
         }
+        ToolBadge::Pending | ToolBadge::Done => AgentStanding::Queued,
     }
 }
 

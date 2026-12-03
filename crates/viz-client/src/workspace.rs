@@ -237,6 +237,22 @@ impl WorkspaceReplica {
         self.thread_order.iter().filter_map(|id| self.summary(*id))
     }
 
+    /// Visible child threads whose parent belongs to this environment.
+    pub fn children<'a>(
+        &'a self,
+        parent: ThreadId,
+        environment: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a ThreadSummary> {
+        self.threads().filter(move |child| {
+            child.parent == Some(parent)
+                && child
+                    .parent_environment
+                    .as_deref()
+                    .is_none_or(|origin| Some(origin) == environment)
+                && !child.lifecycle.archived
+        })
+    }
+
     /// Number of cached threads.
     #[must_use]
     pub fn thread_count(&self) -> usize {

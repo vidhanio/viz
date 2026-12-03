@@ -125,6 +125,7 @@ impl SessionHandle {
     pub fn spawn(
         endpoint: std::result::Result<Endpoint, String>,
         info: ClientInfo,
+        selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> (Self, std::sync::mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -151,6 +152,7 @@ impl SessionHandle {
                         rx,
                         live_bg,
                         first_tx,
+                        selected,
                         on_event.as_ref(),
                     ));
                 }
@@ -262,6 +264,7 @@ async fn run_loop(
     mut rx: mpsc::UnboundedReceiver<Control>,
     live: Arc<RwLock<Option<LiveConnection>>>,
     first_tx: std::sync::mpsc::Sender<()>,
+    mut selected: Option<ThreadId>,
     on_event: &(dyn Fn(SessionEvent) + Send + Sync),
 ) {
     let mut first = Some(first_tx);
@@ -276,7 +279,6 @@ async fn run_loop(
     };
     on_event(SessionEvent::Endpoint(endpoint.to_string()));
 
-    let mut selected: Option<ThreadId> = None;
     let mut next_id = 0_u64;
     let mut reconnect = Reconnect::new(endpoint, info);
 
@@ -525,7 +527,7 @@ async fn handle_control(
             }
         }
         Control::WatchGit(thread, generation) => {
-            if git_watched.is_some_and(|(watched, _)| watched == thread) {
+            if *git_watched == Some((thread, generation)) {
                 return None;
             }
             *git_watched = Some((thread, generation));

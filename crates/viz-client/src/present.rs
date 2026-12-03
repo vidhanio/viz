@@ -456,6 +456,89 @@ pub fn format_line_range(location: Location) -> Option<String> {
     )
 }
 
+/// Status of a visible delegated task or child thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStanding {
+    Queued,
+    Working,
+    Question,
+    Done,
+    Failed,
+    Stopped,
+    Unreachable,
+}
+
+impl AgentStanding {
+    #[must_use]
+    pub fn for_task(
+        task: &viz_protocol::Task,
+        child: Option<&viz_protocol::ThreadSummary>,
+    ) -> Self {
+        use viz_protocol::TaskStatus;
+        if !task.reachable {
+            return Self::Unreachable;
+        }
+        match task.status {
+            TaskStatus::Pending => Self::Queued,
+            TaskStatus::Running if child.is_some_and(Self::has_question) => Self::Question,
+            TaskStatus::Running => Self::Working,
+            TaskStatus::Completed => Self::Done,
+            TaskStatus::Failed => Self::Failed,
+            TaskStatus::Cancelled => Self::Stopped,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_thread(child: &viz_protocol::ThreadSummary) -> Self {
+        use viz_protocol::ThreadStatus;
+        if Self::has_question(child) {
+            return Self::Question;
+        }
+        match child.status {
+            ThreadStatus::Working => Self::Working,
+            ThreadStatus::Failed => Self::Failed,
+            ThreadStatus::Idle => Self::Done,
+        }
+    }
+
+    #[must_use]
+    pub const fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Working | Self::Question)
+    }
+
+    #[must_use]
+    pub const fn label(self, sentence_case: bool) -> &'static str {
+        match (self, sentence_case) {
+            (Self::Queued, true) => "Queued",
+            (Self::Working, true) => "Running",
+            (Self::Question, true) => "Question",
+            (Self::Done, true) => "Done",
+            (Self::Failed, true) => "Failed",
+            (Self::Stopped, true) => "Stopped",
+            (Self::Unreachable, true) => "Unreachable",
+            (Self::Queued, false) => "queued",
+            (Self::Working, false) => "working",
+            (Self::Question, false) => "has a question",
+            (Self::Done, false) => "done",
+            (Self::Failed, false) => "failed",
+            (Self::Stopped, false) => "stopped",
+            (Self::Unreachable, false) => "unreachable",
+        }
+    }
+
+    const fn has_question(thread: &viz_protocol::ThreadSummary) -> bool {
+        matches!(thread.attention, Some(viz_protocol::Attention::Question))
+    }
+}
+
+#[must_use]
+pub fn task_preview(task: &viz_protocol::Task) -> Option<&str> {
+    task.error
+        .as_deref()
+        .or(task.result.as_deref())
+        .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+}
+
 /// How a task's status reads after its title: "Audit auth completed".
 #[must_use]
 pub const fn task_status(status: viz_protocol::TaskStatus) -> &'static str {

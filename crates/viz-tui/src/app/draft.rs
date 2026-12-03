@@ -102,11 +102,8 @@ impl App {
     pub(super) fn clear_launch_draft(&mut self) {
         if let Some(DraftSlot::Launch(id)) = self.draft.slot.take() {
             if !self.draft.synced.trim().is_empty() {
-                let ticket = self.record_draft_write(id);
-                self.effects.push(Effect::Job(Job::DeleteDraft {
-                    ticket,
-                    delete: DeleteDraft { draft: id },
-                }));
+                let job = self.record_draft_write(id, None);
+                self.effects.push(Effect::Job(job));
             }
             self.draft.reset_slot();
         }
@@ -137,36 +134,33 @@ impl App {
                 })),
             ),
         };
-        let ticket = self.record_draft_write(id);
-        let job = if text.trim().is_empty() {
-            Job::DeleteDraft {
-                ticket,
-                delete: DeleteDraft { draft: id },
-            }
-        } else {
-            Job::SaveDraft {
-                ticket,
-                save: Box::new(SaveDraft {
-                    draft: Draft {
-                        id,
-                        target,
-                        prompt: Prompt::new(text.clone()),
-                        updated_at: now_ms(),
-                    },
-                }),
-            }
-        };
+        let draft = (!text.trim().is_empty()).then(|| Draft {
+            id,
+            target,
+            prompt: Prompt::new(text.clone()),
+            updated_at: now_ms(),
+        });
+        let job = self.record_draft_write(id, draft);
         self.draft.synced = text;
         Some(job)
     }
 
     /// Records the server revision that acknowledged our draft write.
     pub(super) fn on_draft_synced(&mut self, draft: DraftId, ticket: Ticket, rev: u64) {
-        if let Some(write) = self.draft.writes.get_mut(&draft)
-            && write.ticket == ticket
-        {
-            write.ack = Some(rev);
+        if let Some(write) = self.draft.writes.get_mut(&draft) {
+            write.acknowledge(ticket, rev);
         }
+    }
+
+    /// Replays unacknowledged editor changes once a new connection is ready.
+    pub(crate) fn retry_draft_writes(&mut self) {
+        self.draft.writes.retain(|_, write| write.ack.is_none());
+        self.effects.extend(
+            self.draft
+                .writes
+                .iter()
+                .map(|(&id, write)| Effect::Job(write_job(id, write))),
+        );
     }
 
     /// Releases the write fence after a failed draft save/delete and flashes
@@ -347,17 +341,11 @@ impl App {
         }
     }
 
-    fn record_draft_write(&mut self, id: DraftId) -> Ticket {
-        let ticket = self.draft.next_ticket();
-        self.draft.writes.insert(
-            id,
-            DraftWrite {
-                ticket,
-                draft: None,
-                ack: None,
-            },
-        );
-        ticket
+    fn record_draft_write(&mut self, id: DraftId, draft: Option<Draft>) -> Job {
+        let write = DraftWrite::pending(self.draft.next_ticket(), draft);
+        let job = write_job(id, &write);
+        self.draft.writes.insert(id, write);
+        job
     }
 
     fn has_local_pending(&self, id: DraftId, rev: u64) -> bool {
@@ -386,6 +374,21 @@ fn now_ms() -> i64 {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+fn write_job(id: DraftId, write: &DraftWrite) -> Job {
+    write.draft.as_ref().map_or_else(
+        || Job::DeleteDraft {
+            ticket: write.ticket,
+            delete: DeleteDraft { draft: id },
+        },
+        |draft| Job::SaveDraft {
+            ticket: write.ticket,
+            save: Box::new(SaveDraft {
+                draft: draft.clone(),
+            }),
+        },
+    )
 }
 
 #[cfg(test)]

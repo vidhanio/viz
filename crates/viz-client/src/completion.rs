@@ -9,9 +9,100 @@ use viz_protocol::{
 
 use crate::{
     filter::FuzzyRanker,
-    options::{OptionRole, choice_group, is_xhigh, model_name, provider_name, thinking_label},
+    options::{OptionRole, choice_group, model_name, provider_name},
     workspace::WorkspaceReplica,
 };
+
+/// Which completion sigil starts the token at the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    /// Leading `/command`.
+    Slash,
+    /// `@file` mention.
+    File,
+    /// `$skill` mention.
+    Skill,
+    /// `^model[:thinking]` mention.
+    Model,
+    /// `&thread` or `&task` mention.
+    Thread,
+}
+
+impl CompletionKind {
+    #[must_use]
+    pub const fn sigil(self) -> char {
+        match self {
+            Self::Slash => '/',
+            Self::File => '@',
+            Self::Skill => '$',
+            Self::Model => '^',
+            Self::Thread => '&',
+        }
+    }
+}
+
+/// Active completion token at the editor cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionToken<'a> {
+    pub trigger: CompletionKind,
+    pub range: std::ops::Range<usize>,
+    pub query: &'a str,
+}
+
+/// Finds the editable token around a UTF-8 caret, using its prefix as the
+/// query and its whole word as the replacement range.
+#[must_use]
+pub fn token_at(text: &str, caret: usize) -> Option<CompletionToken<'_>> {
+    let before = text.get(..caret)?;
+    let after = text.get(caret..)?;
+    let prefix = before.rsplit(char::is_whitespace).next()?;
+    let start = before.len() - prefix.len();
+    let end = caret + after.find(char::is_whitespace).unwrap_or(after.len());
+    let word = &text[start..end];
+    let mut chars = prefix.chars();
+    let sigil = chars.next()?;
+    let trigger = match sigil {
+        '/' if !word[1..].contains('/') => CompletionKind::Slash,
+        '@' if !word.starts_with("@\"") => CompletionKind::File,
+        '$' if !word[1..].starts_with(|ch: char| ch.is_numeric() || is_currency_symbol(ch)) => {
+            CompletionKind::Skill
+        }
+        '^' => CompletionKind::Model,
+        '&' => CompletionKind::Thread,
+        _ => return None,
+    };
+    Some(CompletionToken {
+        trigger,
+        range: start..end,
+        query: chars.as_str(),
+    })
+}
+
+const fn is_currency_symbol(c: char) -> bool {
+    matches!(
+        c,
+        '$' | '\u{a2}'..='\u{a5}'
+            | '\u{58f}'
+            | '\u{60b}'
+            | '\u{7fe}'..='\u{7ff}'
+            | '\u{9f2}'..='\u{9f3}'
+            | '\u{9fb}'
+            | '\u{af1}'
+            | '\u{bf9}'
+            | '\u{e3f}'
+            | '\u{17db}'
+            | '\u{20a0}'..='\u{20c0}'
+            | '\u{a838}'
+            | '\u{fdfc}'
+            | '\u{fe69}'
+            | '\u{ff04}'
+            | '\u{ffe0}'..='\u{ffe1}'
+            | '\u{ffe5}'..='\u{ffe6}'
+            | '\u{11fdd}'..='\u{11fe0}'
+            | '\u{1e2ff}'
+            | '\u{1ecb0}'
+    )
+}
 
 /// One selectable reasoning / thinking level offered by a model in `^`
 /// completion.
@@ -473,7 +564,12 @@ fn resolve_thinking_levels(
             .iter()
             .map(|level| ModelThinkingChoice {
                 value: level.value.clone(),
-                label: clean_thinking_choice(&dependent.name, &level.value, &level.name),
+                label: crate::options::thinking_choice_label(
+                    &dependent.name,
+                    &level.value,
+                    &level.name,
+                )
+                .into_owned(),
             })
             .collect();
     }
@@ -488,22 +584,10 @@ fn resolve_thinking_levels(
         .iter()
         .map(|level| ModelThinkingChoice {
             value: level.value.clone(),
-            label: clean_thinking_choice(&shared.name, &level.value, &level.name),
+            label: crate::options::thinking_choice_label(&shared.name, &level.value, &level.name)
+                .into_owned(),
         })
         .collect()
-}
-
-fn clean_thinking_choice(option_name: &str, value: &str, name: &str) -> String {
-    let trimmed = name
-        .split_once(':')
-        .filter(|(prefix, _)| prefix.trim().eq_ignore_ascii_case(option_name))
-        .map_or(name, |(_, rest)| rest)
-        .trim();
-    if is_xhigh(value) || trimmed.is_empty() {
-        thinking_label(value).into_owned()
-    } else {
-        thinking_label(trimmed).into_owned()
-    }
 }
 
 /// Ranks `&` references spanning non-archived threads and delegated tasks in

@@ -2,9 +2,7 @@
 //! [`Desktop`].
 
 use rune::Tx;
-use viz_client::protocol::{
-    ConfigOption, ConfigureThread, Harness, HarnessOptions, ListHarnesses, OptionValue,
-};
+use viz_client::protocol::{ConfigureThread, Harness, HarnessOptions, ListHarnesses, OptionValue};
 
 use crate::{
     app::Desktop,
@@ -57,35 +55,8 @@ pub enum PickerKey {
 /// Refreshes harness metadata while keeping profiles learned by model-specific
 /// requests.
 pub fn refresh_harnesses(model: &mut Model, mut harnesses: Vec<Harness>) {
-    for runner in &mut harnesses {
-        if let Some(previous) = model.harnesses().iter().find(|old| old.id == runner.id) {
-            retain_model_effort(&mut runner.options, &previous.options);
-        }
-    }
+    viz_client::options::retain_harness_effort(&mut harnesses, model.harnesses());
     model.cache_mut().harnesses = harnesses;
-}
-
-/// Fills absent model effort profiles without changing the catalog's selected
-/// defaults or the draft's explicit option overrides.
-fn retain_model_effort(target: &mut [ConfigOption], source: &[ConfigOption]) {
-    for option in target {
-        let Some(previous) = source.iter().find(|previous| previous.id == option.id) else {
-            continue;
-        };
-        for choice in option
-            .choices
-            .iter_mut()
-            .filter(|choice| choice.thinking.is_none())
-        {
-            if let Some(prior) = previous
-                .choices
-                .iter()
-                .find(|prior| prior.value == choice.value)
-            {
-                choice.thinking.clone_from(&prior.thinking);
-            }
-        }
-    }
 }
 
 impl Desktop {
@@ -610,7 +581,7 @@ impl Desktop {
                             .iter_mut()
                             .find(|runner| runner.id == harness)
                         {
-                            retain_model_effort(&mut runner.options, &options);
+                            viz_client::options::retain_model_effort(&mut runner.options, &options);
                         }
                     }
                     Err(error) => desktop.show_toast(

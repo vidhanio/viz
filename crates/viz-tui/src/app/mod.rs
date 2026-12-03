@@ -420,7 +420,7 @@ impl App {
             reset_screen: false,
             draft: draft::DraftSync::default(),
             control: Vec::new(),
-            effects: vec![Effect::Job(Job::Harnesses), Effect::Job(Job::Environments)],
+            effects: Vec::new(),
             launching: false,
             pending_prompt: None,
             quit_armed: None,
@@ -606,8 +606,6 @@ impl App {
             format!("── environment: {environment} ──"),
             theme::dim(),
         ));
-        self.effects.push(Effect::Job(Job::Harnesses));
-        self.effects.push(Effect::Job(Job::Environments));
     }
 
     pub fn on_outcome(&mut self, outcome: Outcome) {
@@ -639,7 +637,8 @@ impl App {
                     self.show_patches(&diff);
                 }
             }
-            Outcome::Harnesses(harnesses) => {
+            Outcome::Harnesses(mut harnesses) => {
+                viz_client::options::retain_harness_effort(&mut harnesses, &self.harnesses);
                 self.harnesses = harnesses;
                 self.maybe_fetch_harness_options();
             }
@@ -1350,7 +1349,7 @@ impl App {
         let trigger = token.trigger;
         let range = token.range;
         let query = token.query.to_owned();
-        if trigger != Trigger::Command
+        if trigger != Trigger::Slash
             && self
                 .editor_outline()
                 .in_code(self.editor.text(), self.editor.cursor())
@@ -1359,14 +1358,14 @@ impl App {
             return;
         }
         match trigger {
-            Trigger::Command => {
+            Trigger::Slash => {
                 let items = completion::match_commands(&query, self.commands());
                 let prev_selected = self
                     .completion
                     .as_ref()
-                    .filter(|c| c.trigger == Trigger::Command)
+                    .filter(|c| c.trigger == Trigger::Slash)
                     .map_or(0, |c| c.selected);
-                self.completion = Completion::new(Trigger::Command, range, items).map(|mut c| {
+                self.completion = Completion::new(Trigger::Slash, range, items).map(|mut c| {
                     c.selected = prev_selected.min(c.items.len().saturating_sub(1));
                     c
                 });
@@ -1861,7 +1860,7 @@ pub mod tests {
         )));
 
         // Merging returned pre-launch thinking options makes
-        // `option("thought_level")` available.
+        // the thinking option available.
         app.on_outcome(Outcome::HarnessOptions {
             harness: "claude".into(),
             model: "opus".into(),
@@ -1881,7 +1880,11 @@ pub mod tests {
                 }],
             }],
         });
-        assert_eq!(app.current_value("thought_level").as_deref(), Some("High"));
+        assert_eq!(
+            app.current_value(viz_client::protocol::OptionRole::Thinking)
+                .as_deref(),
+            Some("High")
+        );
     }
 
     #[test]

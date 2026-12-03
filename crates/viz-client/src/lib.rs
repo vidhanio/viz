@@ -18,6 +18,7 @@ pub mod links;
 pub mod markdown;
 pub mod options;
 pub mod present;
+pub mod question;
 mod reconnect;
 pub mod session;
 pub mod transcript;

@@ -54,12 +54,8 @@ pub(super) struct ImportBrowser {
 impl App {
     /// The live option of a category, or the catalog's for a new thread with
     /// the choices made so far.
-    pub fn option(&self, category: &str) -> Option<ConfigOption> {
-        let wanted = OptionRole::of(Some(category));
-        let matches = |option: &ConfigOption| {
-            option.category.as_deref() == Some(category)
-                || (wanted != OptionRole::Other && option.role() == wanted)
-        };
+    pub fn option(&self, wanted: OptionRole) -> Option<ConfigOption> {
+        let matches = |option: &ConfigOption| option.role() == wanted;
         if let Some(state) = &self.state {
             return state.options.iter().find(|opt| matches(opt)).cloned();
         }
@@ -70,7 +66,7 @@ impl App {
                 id: dependent.id,
                 name: dependent.name,
                 description: dependent.description,
-                category: Some(category.to_owned()),
+                category: Some("thought_level".to_owned()),
                 kind: OptionKind::Select,
                 value: self
                     .settings
@@ -146,8 +142,8 @@ impl App {
     }
 
     /// The display name of an option's current value.
-    pub fn current_value(&self, category: &str) -> Option<String> {
-        self.option(category).map(|option| value_name(&option))
+    pub fn current_value(&self, role: OptionRole) -> Option<String> {
+        self.option(role).map(|option| value_name(&option))
     }
 
     /// Sets an option on the thread, or remembers it for the next launch. A
@@ -222,6 +218,7 @@ impl App {
         let Some(harness) = self.harnesses.iter_mut().find(|h| h.id == harness_id) else {
             return;
         };
+        viz_client::options::retain_model_effort(&mut harness.options, &options);
         if let Some(thinking_opt) = options
             .iter()
             .find(|opt| opt.role() == OptionRole::Thinking)
@@ -266,9 +263,9 @@ impl App {
         }
     }
 
-    pub(super) fn cycle(&mut self, category: &str, label: &str) {
+    fn cycle(&mut self, role: OptionRole, label: &str) {
         let Some(option) = self
-            .option(category)
+            .option(role)
             .filter(|option| !option.choices.is_empty())
         else {
             self.flash(format!("This harness has no {label} to choose"));
@@ -292,18 +289,18 @@ impl App {
     }
 
     pub(super) fn cycle_thinking(&mut self) {
-        self.cycle("thought_level", "thinking levels");
+        self.cycle(OptionRole::Thinking, "thinking levels");
     }
 
     pub(super) fn cycle_model(&mut self) {
-        self.cycle("model", "models");
+        self.cycle(OptionRole::Model, "models");
     }
 
     /// Unified Harness & Model picker before launch, or the thread's own model
     /// picker once launched.
     pub(super) fn open_models(&mut self) {
         if self.thread.is_some() {
-            match self.option("model").filter(has_choices) {
+            match self.option(OptionRole::Model).filter(has_choices) {
                 Some(option) => {
                     let title = self.harness().map_or_else(
                         || "Model".to_owned(),
@@ -339,10 +336,12 @@ impl App {
 
     fn harness_model_items(&self, tab: usize) -> Vec<Item<Choice>> {
         let current_harness = self.harness().map(|h| h.id.as_str());
-        let current_model = self.option("model").and_then(|opt| match opt.value {
-            OptionValue::Select(val) => Some(val),
-            OptionValue::Boolean(_) => None,
-        });
+        let current_model = self
+            .option(OptionRole::Model)
+            .and_then(|opt| match opt.value {
+                OptionValue::Select(val) => Some(val),
+                OptionValue::Boolean(_) => None,
+            });
         let harnesses: Vec<&Harness> = if tab == 0 {
             self.harnesses.iter().collect()
         } else {
@@ -441,7 +440,7 @@ impl App {
     }
 
     pub(super) fn open_thinking(&mut self) {
-        match self.option("thought_level").filter(has_choices) {
+        match self.option(OptionRole::Thinking).filter(has_choices) {
             Some(option) => self.pick = Some(choices_picker("Thinking", option)),
             None => self.flash("This model has no thinking levels"),
         }

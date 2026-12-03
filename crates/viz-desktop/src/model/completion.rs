@@ -2,8 +2,6 @@
 //! for `@` files, `^` models & thinking levels, `&` threads & tasks, `/`
 //! commands and `$` skills.
 
-use std::ops::Range;
-
 pub use viz_client::completion::{ModelEntry, SkillEntry, ThreadMentionEntry, ThreadMentionKind};
 use viz_client::protocol::{FileSearchKind, FileSearchMatch, PromptRef, SlashCommand};
 
@@ -80,72 +78,24 @@ pub fn completion_token_at(
     {
         return None;
     }
-    let before = text.get(..cursor.focus)?;
-    let word = before.rsplit(char::is_whitespace).next()?;
-    let start = before.len() - word.len();
-    if pills.iter().any(|pill| ranges_overlap(&pill.range, start)) {
-        return None;
-    }
-    let after = text.get(cursor.focus..)?;
-    let whitespace_end = cursor.focus + after.find(char::is_whitespace).unwrap_or(after.len());
-    let next_pill_start = pills
+    let end = pills
         .iter()
         .filter(|pill| pill.range.start >= cursor.focus)
         .map(|pill| pill.range.start)
-        .min();
-    let end = next_pill_start.map_or(whitespace_end, |pill_start| whitespace_end.min(pill_start));
-    let mut chars = word.chars();
-    let trigger = chars.next()?;
-    let query = chars.as_str();
-    let kind = match trigger {
-        '/' if !query.contains('/') => CompletionKind::Slash,
-        '@' if !word.starts_with("@\"") => CompletionKind::File,
-        '^' => CompletionKind::Model,
-        '&' => CompletionKind::Thread,
-        '$' if !query.starts_with(|c: char| c.is_numeric() || is_currency_symbol(c)) => {
-            CompletionKind::Skill
-        }
-        _ => return None,
-    };
+        .min()
+        .unwrap_or(text.len());
+    let token = viz_client::completion::token_at(text.get(..end)?, cursor.focus)?;
+    if pills
+        .iter()
+        .any(|pill| pill.range.contains(&token.range.start))
+    {
+        return None;
+    }
     Some(CompletionToken {
-        kind,
-        range: start..end,
-        query: query.to_owned(),
+        kind: token.trigger,
+        range: token.range,
+        query: token.query.to_owned(),
     })
-}
-
-/// Whether `c` is in Unicode general category `Sc` (currency symbol).
-///
-/// The desktop has no Unicode property tables in its dependency graph; this
-/// list is the complete `Sc` set as of Unicode 15.1.
-const fn is_currency_symbol(c: char) -> bool {
-    matches!(
-        c,
-        '$' | '\u{a2}'..='\u{a5}'
-            | '\u{58f}'
-            | '\u{60b}'
-            | '\u{7fe}'..='\u{7ff}'
-            | '\u{9f2}'..='\u{9f3}'
-            | '\u{9fb}'
-            | '\u{af1}'
-            | '\u{bf9}'
-            | '\u{e3f}'
-            | '\u{17db}'
-            | '\u{20a0}'..='\u{20c0}'
-            | '\u{a838}'
-            | '\u{fdfc}'
-            | '\u{fe69}'
-            | '\u{ff04}'
-            | '\u{ffe0}'..='\u{ffe1}'
-            | '\u{ffe5}'..='\u{ffe6}'
-            | '\u{11fdd}'..='\u{11fe0}'
-            | '\u{1e2ff}'
-            | '\u{1ecb0}'
-    )
-}
-
-const fn ranges_overlap(pill: &Range<usize>, token_start: usize) -> bool {
-    token_start >= pill.start && token_start < pill.end
 }
 
 /// Commands advertised by the active thread or draft harness.

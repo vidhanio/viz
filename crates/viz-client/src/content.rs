@@ -7,11 +7,11 @@ use futures_util::{StreamExt, stream::FuturesOrdered};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{
-    BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, ThreadId,
-    encode_content_frame, limits, rpc::ErrorCode,
+    BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, Prompt,
+    PromptRef, ThreadId, encode_content_frame, limits, rpc::ErrorCode,
 };
 
-use crate::{Client, Error, Result, client::Reply};
+use crate::{Client, Error, Result, client::Reply, core::DraftAttachment};
 const PULL_PIPELINE: usize = 4;
 
 /// A downloaded attachment or workspace file fetched over the content plane.
@@ -27,6 +27,32 @@ pub struct DownloadedContent {
 }
 
 impl Client {
+    /// Replaces referenced local attachment ids with digests of staged blobs.
+    /// # Errors
+    /// Returns a transport error or the server's rejection of a stage.
+    pub async fn stage_prompt_attachments(
+        &self,
+        attachments: &[DraftAttachment],
+        prompt: &mut Prompt,
+    ) -> Result<()> {
+        for file in attachments {
+            let local_id = file.id.to_string();
+            let mut matching = prompt.refs.iter_mut().filter_map(|target| match target {
+                PromptRef::Attachment { id, .. } if *id == local_id => Some(id),
+                _ => None,
+            });
+            if let Some(first) = matching.next() {
+                let info = self.stage_blob(&file.name, &file.mime, &file.bytes).await?;
+                let blob = info.reference.blob.to_string();
+                first.clone_from(&blob);
+                for id in matching {
+                    id.clone_from(&blob);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pulls a thread-owned attachment (or its server-rendered preview
     /// thumbnail) in 256 KiB binary chunks up to `max_bytes`.
     ///

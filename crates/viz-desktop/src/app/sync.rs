@@ -297,9 +297,10 @@ impl Desktop {
         self.model.connection.status = Status::Connected {
             version: payload.version,
         };
-        self.model.connection.environment = Some(payload.environment);
+        self.model.set_workspace_environment(payload.environment);
         self.model
             .cache_mut()
+            .local
             .draft_writes
             .retain(|_, write| write.ack.is_none());
         self.model.connection.environments = payload.environments;
@@ -392,6 +393,7 @@ impl Desktop {
     ) {
         self.model
             .cache_mut()
+            .local
             .draft_writes
             .retain(|_, write| write.protects(rev));
         let mut selected_removed = false;
@@ -409,7 +411,6 @@ impl Desktop {
                         fallback = ancestor_fallback(&self.model, thread);
                     }
                     self.model.cache_mut().remove_thread(thread);
-                    self.model.cache_mut().drafts.remove(&thread);
                     self.model
                         .cache_mut()
                         .workspace
@@ -635,6 +636,7 @@ impl Desktop {
         let pending: Vec<_> = self
             .model
             .cache()
+            .local
             .draft_writes
             .iter()
             .filter(|(_, write)| write.ack.is_none())

@@ -208,6 +208,7 @@ impl Desktop {
         let mut restored = self
             .model
             .cache_mut()
+            .local
             .drafts
             .remove(&thread)
             .unwrap_or_default();
@@ -264,6 +265,7 @@ impl Desktop {
         let Some(index) = self
             .model
             .cache()
+            .local
             .launch_drafts
             .iter()
             .position(|waiting| waiting.thread.id == id)
@@ -272,7 +274,7 @@ impl Desktop {
         };
         let LaunchDraft {
             thread, mut draft, ..
-        } = self.model.cache_mut().launch_drafts.remove(index);
+        } = self.model.cache_mut().local.launch_drafts.remove(index);
         self.model.selection.switch = PaneSwitch::Fade;
         self.clear_selection();
         if let Some(session) = self.session() {
@@ -304,6 +306,7 @@ impl Desktop {
         } else {
             self.model
                 .cache_mut()
+                .local
                 .launch_drafts
                 .retain(|waiting| waiting.thread.id != id);
         }
@@ -336,16 +339,20 @@ impl Desktop {
                         .attachment_reads
                         .contains(&crate::model::AttachmentTarget::Draft(thread.id)) =>
             {
-                self.model.cache_mut().launch_drafts.push(LaunchDraft {
-                    thread: *thread,
-                    draft,
-                });
+                self.model
+                    .cache_mut()
+                    .local
+                    .launch_drafts
+                    .push(LaunchDraft {
+                        thread: *thread,
+                        draft,
+                    });
             }
             ActiveTarget::Thread(thread) => {
                 if draft.is_empty() {
-                    self.model.cache_mut().drafts.remove(&thread);
+                    self.model.cache_mut().local.drafts.remove(&thread);
                 } else {
-                    self.model.cache_mut().drafts.insert(thread, draft);
+                    self.model.cache_mut().local.drafts.insert(thread, draft);
                 }
             }
             _ => {}
@@ -408,9 +415,7 @@ impl Desktop {
                         self.save_draft_prompt(thread.id, target, prompt);
                     }
                     self.model
-                        .envs
-                        .entry(environment)
-                        .or_default()
+                        .environment_view_mut(environment)
                         .launch_drafts
                         .push(LaunchDraft {
                             thread: *thread,
@@ -426,9 +431,7 @@ impl Desktop {
             SubmissionTarget::Thread(thread) => {
                 let saved = self
                     .model
-                    .envs
-                    .entry(environment)
-                    .or_default()
+                    .environment_view_mut(environment)
                     .drafts
                     .entry(thread)
                     .or_default();
@@ -477,14 +480,12 @@ impl Desktop {
         self.abort_draft_writes();
         self.model.connection.reset_session(SessionId(0));
         self.model.connection.status = Status::Connecting;
-        self.model.connection.environment = Some(environment.clone());
+        self.model.set_workspace_environment(environment.clone());
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
         self.model.selection.switch = PaneSwitch::Cut;
         self.model.selection.watch = WatchPhase::Closed;
         self.model.selection.back.clear();
         self.model.selection.forward.clear();
-        self.model.cache_mut().workspace.edits.clear();
-        self.model.cache_mut().clear_server_data();
         self.model.timeline.file_preview = None;
         self.model.sidebar.dismiss_overlays();
         self.model.palette = crate::model::PaletteState::default();

@@ -5,7 +5,7 @@ use std::{mem, time::Duration};
 
 use rune::{TextEdit, Tx};
 use viz_client::{
-    Client, Error,
+    Error,
     protocol::{
         FileRoot, LaunchThread, Prompt, PromptRef, SearchFiles, SendInput, StopThread, ThreadId,
     },
@@ -538,7 +538,9 @@ impl Desktop {
                         Submission::Launch(mut params) => {
                             params.request_id = Some(key_req.id.clone());
                             if let Some(prompt) = &mut params.prompt {
-                                stage_into_prompt(&live.client, &attachments, prompt).await?;
+                                live.client
+                                    .stage_prompt_attachments(&attachments, prompt)
+                                    .await?;
                             }
                             live.client
                                 .request(params.as_ref())
@@ -548,7 +550,9 @@ impl Desktop {
                         Submission::Send(mut input) => {
                             input.request_id = Some(key_req.id.clone());
                             if let Some(prompt) = &mut input.prompt {
-                                stage_into_prompt(&live.client, &attachments, prompt).await?;
+                                live.client
+                                    .stage_prompt_attachments(&attachments, prompt)
+                                    .await?;
                             }
                             live.client
                                 .request(&input)
@@ -739,7 +743,6 @@ impl Desktop {
         &mut self,
         target: AttachmentTarget,
     ) -> Option<(bool, &mut crate::model::DraftData)> {
-        let env = self.model.active_env_key().to_owned();
         match target {
             AttachmentTarget::Draft(id) => {
                 if self
@@ -752,6 +755,7 @@ impl Desktop {
                 } else {
                     self.model
                         .cache_mut()
+                        .local
                         .launch_drafts
                         .iter_mut()
                         .find(|waiting| waiting.thread.id == id)
@@ -763,13 +767,7 @@ impl Desktop {
             }
             AttachmentTarget::Thread(id) => Some((
                 false,
-                self.model
-                    .envs
-                    .entry(env)
-                    .or_default()
-                    .drafts
-                    .entry(id)
-                    .or_default(),
+                self.model.cache_mut().local.drafts.entry(id).or_default(),
             )),
         }
     }
@@ -826,6 +824,7 @@ impl Desktop {
         if let AttachmentTarget::Draft(id) = target {
             self.model
                 .cache_mut()
+                .local
                 .launch_drafts
                 .retain(|waiting| waiting.thread.id != id || !waiting.draft.is_empty());
         }
@@ -853,7 +852,7 @@ fn thread_prompt_history(model: &Model, thread: ThreadId) -> Vec<Prompt> {
         })
         .collect();
     let committed = history.len();
-    if let Some(local) = model.cache().prompt_history.get(&thread) {
+    if let Some(local) = model.cache().local.prompt_history.get(&thread) {
         for prompt in local {
             if !history[..committed].contains(prompt) && history.last() != Some(prompt) {
                 history.push(prompt.clone());
@@ -861,31 +860,6 @@ fn thread_prompt_history(model: &Model, thread: ThreadId) -> Vec<Prompt> {
         }
     }
     history
-}
-
-async fn stage_into_prompt(
-    content: &Client,
-    attachments: &[DraftAttachment],
-    prompt: &mut Prompt,
-) -> viz_client::Result<()> {
-    for file in attachments {
-        let local_id = file.id.to_string();
-        let mut matching = prompt.refs.iter_mut().filter_map(|target| match target {
-            PromptRef::Attachment { id, .. } if *id == local_id => Some(id),
-            _ => None,
-        });
-        if let Some(first) = matching.next() {
-            let info = content
-                .stage_blob(&file.name, &file.mime, &file.bytes)
-                .await?;
-            let blob = info.reference.blob.to_string();
-            first.clone_from(&blob);
-            for id in matching {
-                id.clone_from(&blob);
-            }
-        }
-    }
-    Ok(())
 }
 
 fn clamp_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {

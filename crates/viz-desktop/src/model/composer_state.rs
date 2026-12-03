@@ -11,20 +11,7 @@ pub const PROMPT_CHAR_LIMIT: usize = 200_000;
 /// Soft character threshold showing a non-blocking length caution badge.
 pub const PROMPT_WARN_LIMIT: usize = 160_000;
 
-/// Kind of inline composer completion trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompletionKind {
-    /// `/command` completion (built-in actions + ACP harness commands).
-    Slash,
-    /// `@` workspace file and directory completion.
-    File,
-    /// `^` harness, model, and optional thinking-level completion.
-    Model,
-    /// `&` thread and delegated task completion.
-    Thread,
-    /// `$` skill completion (ignoring numeric currency like `$100`).
-    Skill,
-}
+pub use viz_client::completion::CompletionKind;
 
 /// Parsed inline completion token at the composer caret.
 #[derive(Debug, Clone, PartialEq, Eq)]

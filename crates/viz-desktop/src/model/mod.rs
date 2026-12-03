@@ -40,7 +40,7 @@ use viz_client::protocol::{
 };
 
 pub use self::{
-    cache::{Checkouts, EnvState, HistoryWindow, OpenThread},
+    cache::{Checkouts, EnvState, EnvironmentView, HistoryWindow, OpenThread},
     completion::{
         BuiltinCommand, CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
         ThreadMentionKind, completion_choice_at, completion_count, completion_model_choice,
@@ -83,8 +83,8 @@ pub use self::{
         SidebarEdit, SidebarState, Status, WINDOW_SIZE,
     },
     subagents::{
-        AgentStanding, SubagentCall, child_link, delegated_task, local_child, spawned_subagent,
-        subagent_call, subagent_title,
+        AgentStanding, SubagentCall, agent_standing, child_link, delegated_task, local_child,
+        spawned_subagent, subagent_call, subagent_title,
     },
     timeline::{
         EntryAction, FilePreview, FilePreviewBody, PreviewFile, PreviewLines, TimelineState,
@@ -130,9 +130,8 @@ pub struct Model {
         std::collections::HashMap<submission::SubmissionKey, submission::PendingSubmission>,
     /// Connection status, endpoint, active session, and environment roster.
     pub connection: ConnectionState,
-    /// Per-environment server workspace state, drafts, folds, and prompt
-    /// history keyed by environment id.
-    pub envs: BTreeMap<String, EnvState>,
+    cache: EnvState,
+    inactive_views: BTreeMap<String, EnvironmentView>,
     /// Active thread or draft and back/forward history.
     pub selection: SelectionState,
     /// Shell slot visibility, pane widths, and window width.
@@ -165,7 +164,8 @@ impl Model {
             ticket: Ticket::default(),
             submissions: std::collections::HashMap::new(),
             connection: ConnectionState::default(),
-            envs: BTreeMap::new(),
+            cache: EnvState::default(),
+            inactive_views: BTreeMap::new(),
             selection: SelectionState::default(),
             panels: PanelsState::default(),
             sidebar: SidebarState::default(),
@@ -186,7 +186,7 @@ impl Model {
         self.ticket.next()
     }
 
-    /// Active environment key used to index [`Self::envs`].
+    /// Identity used for local editor state and pending submissions.
     #[must_use]
     pub fn active_env_key(&self) -> &str {
         self.connection
@@ -224,7 +224,7 @@ impl Model {
             .selection
             .selected()
             .map_or(Some(&self.timeline.draft_folds), |id| {
-                self.cache().folds.get(&id)
+                self.cache().local.folds.get(&id)
             });
         folds
             .and_then(|folds| folds.get(key).copied())
@@ -237,12 +237,12 @@ impl Model {
     pub fn set_fold(&mut self, thread: Option<ThreadId>, key: String, open: bool) {
         if let Some(id) = thread {
             let cache = self.cache_mut();
-            if !cache.folds.contains_key(&id) {
-                while cache.folds.len() >= cache::MAX_FOLD_THREADS {
-                    cache.folds.pop_first();
+            if !cache.local.folds.contains_key(&id) {
+                while cache.local.folds.len() >= cache::MAX_FOLD_THREADS {
+                    cache.local.folds.pop_first();
                 }
             }
-            let map = cache.folds.entry(id).or_default();
+            let map = cache.local.folds.entry(id).or_default();
             if !map.contains_key(&key) && map.len() >= cache::MAX_FOLDS_PER_THREAD {
                 map.clear();
             }
@@ -264,7 +264,7 @@ impl Model {
     pub fn clear_folds(&mut self, thread: Option<ThreadId>) {
         match thread {
             Some(id) => {
-                self.cache_mut().folds.remove(&id);
+                self.cache_mut().local.folds.remove(&id);
             }
             None => self.timeline.draft_folds.clear(),
         }
@@ -273,18 +273,35 @@ impl Model {
 
     /// Active environment's state.
     #[must_use]
-    pub fn cache(&self) -> &EnvState {
-        static EMPTY: OnceLock<EnvState> = OnceLock::new();
-        self.envs
-            .get(self.active_env_key())
-            .unwrap_or_else(|| EMPTY.get_or_init(EnvState::default))
+    pub const fn cache(&self) -> &EnvState {
+        &self.cache
     }
 
-    /// Mutable reference to the active environment's state, creating it if
-    /// absent.
-    pub fn cache_mut(&mut self) -> &mut EnvState {
-        let key = self.active_env_key().to_owned();
-        self.envs.entry(key).or_default()
+    pub const fn cache_mut(&mut self) -> &mut EnvState {
+        &mut self.cache
+    }
+
+    pub(crate) fn environment_view_mut(&mut self, environment: String) -> &mut EnvironmentView {
+        if self.active_env_key() == environment {
+            &mut self.cache.local
+        } else {
+            self.inactive_views.entry(environment).or_default()
+        }
+    }
+
+    /// Drops the old replica when leaving an environment, keeping its editor
+    /// state.
+    pub(crate) fn set_workspace_environment(&mut self, environment: String) {
+        let previous = self.active_env_key();
+        if previous != environment {
+            let previous = previous.to_owned();
+            let local = self.inactive_views.remove(&environment).unwrap_or_default();
+            self.inactive_views
+                .insert(previous, std::mem::take(&mut self.cache.local));
+            self.cache = EnvState::default();
+            self.cache.local = local;
+        }
+        self.connection.environment = Some(environment);
     }
 
     /// Whether the client is connected to a server.

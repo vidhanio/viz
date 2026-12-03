@@ -5,13 +5,16 @@ use std::{collections::HashSet, time::Duration};
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{IconButtonVariant, Placement};
-use viz_client::protocol::{Attention, TaskId, ThreadId, ThreadStatus, ThreadSummary};
+use viz_client::{
+    present::task_preview,
+    protocol::{Attention, TaskId, ThreadId, ThreadSummary},
+};
 
 use super::collapsible_section;
 use crate::{
     app::Desktop,
     model::{
-        AgentStanding, TimelineItem, child_link, delegated_task, first_non_empty_line, local_child,
+        AgentStanding, TimelineItem, agent_standing, child_link, delegated_task, local_child,
         spawned_subagent, subagent_title, thread_title,
     },
     theme::{S4, S8, S12, Size, Theme},
@@ -64,21 +67,19 @@ pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>)
         } else {
             title
         };
-        let standing = AgentStanding::of(m, tool, task);
-        if matches!(standing, AgentStanding::Working | AgentStanding::Queued) {
+        let standing = agent_standing(m, tool, task);
+        if standing.active() {
             active_count += 1;
         }
         let target = child_link(tool, task)
             .filter(|_| task.is_none_or(|task| task.reachable))
             .map(|(thread, env)| (thread, env.map(str::to_owned)));
-        let cancel_task = task
-            .filter(|_| matches!(standing, AgentStanding::Working | AgentStanding::Queued))
-            .map(|task| task.id);
+        let cancel_task = task.filter(|_| standing.active()).map(|task| task.id);
         let item = SubagentRow {
             key: format!("details-{id}-{}", tool.key),
             title,
             standing,
-            subtitle: task_preview(task),
+            subtitle: task.and_then(task_preview),
             target,
             child,
             environment: child_link(tool, task).and_then(|(_, env)| env),
@@ -98,26 +99,26 @@ pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>)
         {
             continue;
         }
-        let standing = AgentStanding::from_task(task);
-        if matches!(standing, AgentStanding::Working | AgentStanding::Queued) {
+        let child = task
+            .thread
+            .filter(|_| is_local(Some(&task.environment)))
+            .and_then(|thread| m.summary(thread));
+        let standing = AgentStanding::for_task(task, child);
+        if standing.active() {
             active_count += 1;
         }
         let target = task
             .thread
             .filter(|_| task.reachable)
             .map(|thread| (thread, Some(task.environment.clone())));
-        let cancel_task =
-            matches!(standing, AgentStanding::Working | AgentStanding::Queued).then_some(task.id);
+        let cancel_task = standing.active().then_some(task.id);
         let row = SubagentRow {
             key: format!("details-{id}-task-{}", task.id),
             title: &task.title,
             standing,
-            subtitle: task_preview(Some(task)),
+            subtitle: task_preview(task),
             target,
-            child: task
-                .thread
-                .filter(|_| is_local(Some(&task.environment)))
-                .and_then(|thread| m.summary(thread)),
+            child,
             environment: Some(&task.environment),
             cancel_task,
         }
@@ -125,20 +126,14 @@ pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>)
         rows.push(row);
     }
 
-    for child in m.cache().threads().filter(|child| {
-        child.parent == Some(id)
-            && is_local(child.parent_environment.as_deref())
-            && !local_threads.contains(&child.id)
-            && !child.lifecycle.archived
-    }) {
-        let standing = match child.status {
-            ThreadStatus::Working => {
-                active_count += 1;
-                AgentStanding::Working
-            }
-            ThreadStatus::Failed => AgentStanding::Failed,
-            ThreadStatus::Idle => AgentStanding::Done,
-        };
+    for child in m
+        .cache()
+        .workspace
+        .children(id, m.connection.environment.as_deref())
+        .filter(|child| !local_threads.contains(&child.id))
+    {
+        let standing = AgentStanding::for_thread(child);
+        active_count += usize::from(standing.active());
         rows.push(
             SubagentRow {
                 key: format!("details-{id}-thread-{}", child.id),
@@ -203,12 +198,12 @@ impl SubagentRow<'_> {
             return ("Waiting", t.info, true);
         }
         let ink = match self.standing {
-            AgentStanding::Working => t.accent,
+            AgentStanding::Working | AgentStanding::Question => t.accent,
             AgentStanding::Failed => t.danger,
             AgentStanding::Done => t.success,
             AgentStanding::Queued | AgentStanding::Stopped | AgentStanding::Unreachable => t.muted,
         };
-        (self.standing.word(), ink, false)
+        (self.standing.label(true), ink, false)
     }
 
     fn subtitle_text(&self, s: &Desktop) -> Option<String> {
@@ -340,12 +335,4 @@ impl SubagentRow<'_> {
             layer,
         )
     }
-}
-
-fn task_preview(task: Option<&viz_client::protocol::Task>) -> Option<&str> {
-    let task = task?;
-    task.error
-        .as_deref()
-        .or(task.result.as_deref())
-        .and_then(first_non_empty_line)
 }

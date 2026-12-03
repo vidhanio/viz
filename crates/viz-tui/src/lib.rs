@@ -34,14 +34,13 @@ use futures_util::StreamExt as _;
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
-    Client, Driver, Endpoint, Error, Reconnect,
-    core::{Change, DraftAttachment},
-    driver::{Incoming, RestoredWatches},
+    Client, Endpoint, Error, SessionEvent, SessionHandle,
+    core::{Change, DraftAttachment, SessionId, Ticket},
     protocol::{
         ClientInfo, ClientKind, CreateProject, EntryAnchor, EntryData, EntryId, GitFailure,
         HarnessOptions, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
-        ListHarnesses, ListWorktrees, Method, Prompt, PromptRef, ReadGitDiff, RemoveQueuedInput,
-        SearchFiles, SearchThreads, StopThread, ThreadId, limits,
+        ListHarnesses, ListWorktrees, Method, Prompt, ReadGitDiff, RemoveQueuedInput, SearchFiles,
+        SearchThreads, StopThread, ThreadId, limits,
     },
 };
 
@@ -87,12 +86,30 @@ fn client_info() -> ClientInfo {
 /// Returns an error if the first connection fails or the terminal cannot be
 /// driven.
 pub async fn run(start: Start) -> anyhow::Result<()> {
-    let mut driver = Driver::connect(&start.endpoint, client_info(), None).await?;
-    let restored = driver.restore_watches(start.thread).await?;
-    let same_host = driver.same_host();
+    let (send_event, mut events) = mpsc::unbounded_channel();
+    let (handle, _) = SessionHandle::spawn(
+        Ok(start.endpoint),
+        client_info(),
+        start.thread,
+        move |event| {
+            let _ = send_event.send(event);
+        },
+    );
+    let SessionEvent::Connected {
+        session,
+        hello,
+        same_host,
+        environments,
+        harnesses,
+        workspace,
+        thread: watched,
+    } = initial_connection(&mut events).await?
+    else {
+        unreachable!("initial connection returned an unrelated event")
+    };
     let mut settings = start.settings;
     let (project, register) = placement::resolve(
-        &restored.workspace.state.projects,
+        &workspace.state.projects,
         &start.cwd,
         settings.project.as_deref(),
         same_host,
@@ -102,12 +119,7 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
     let thread = start.thread.or_else(|| {
         start
             .resume_latest
-            .then(|| {
-                placement::latest(
-                    &restored.workspace.state.threads,
-                    settings.project.as_deref(),
-                )
-            })
+            .then(|| placement::latest(&workspace.state.threads, settings.project.as_deref()))
             .flatten()
     });
     let context = Context {
@@ -116,12 +128,12 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
             .nodename()
             .to_string_lossy()
             .into_owned(),
-        environment: driver.hello().environment.clone(),
+        environment: hello.environment,
         cwd: start.cwd,
     };
     let mut app = App::new(context, settings);
     app.editor.load_history(history::load());
-    app.on_change(Change::WorkspaceSnapshot(restored.workspace));
+    app.on_change(Change::WorkspaceSnapshot(workspace));
     if start.resume_latest && thread.is_none() {
         app.say(Line::styled(
             "No earlier thread here; starting a new one",
@@ -129,7 +141,10 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
         ));
     }
     app.open(thread, start.pick);
-    if let Some((thread, state)) = restored.thread {
+    app.on_outcome(Outcome::Harnesses(harnesses));
+    app.on_outcome(Outcome::Environments(environments));
+    let watching = watched.as_ref().map(|(thread, _)| *thread);
+    if let Some((thread, state)) = watched {
         app.on_change(Change::ThreadSnapshot { thread, state });
     }
     if let Some(prompt) = start.prompt {
@@ -142,8 +157,11 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
     let result = Session {
         app: &mut app,
         terminal: &mut terminal,
-        driver: Some(driver),
-        reconnect: Reconnect::new(start.endpoint, client_info()),
+        handle,
+        events,
+        active: Some(session),
+        watching,
+        generation: Ticket::default(),
     }
     .run()
     .await;
@@ -152,11 +170,28 @@ pub async fn run(start: Start) -> anyhow::Result<()> {
     result
 }
 
+async fn initial_connection(
+    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+) -> anyhow::Result<SessionEvent> {
+    while let Some(event) = events.recv().await {
+        match event {
+            SessionEvent::Connected { .. } => return Ok(event),
+            SessionEvent::Disconnected { error, .. } => return Err(error.into()),
+            SessionEvent::Fatal(detail) => anyhow::bail!("{detail}"),
+            _ => {}
+        }
+    }
+    Err(Error::Closed.into())
+}
+
 struct Session<'a> {
     app: &'a mut App,
     terminal: &'a mut Terminal,
-    driver: Option<Driver>,
-    reconnect: Reconnect,
+    handle: SessionHandle,
+    events: mpsc::UnboundedReceiver<SessionEvent>,
+    active: Option<SessionId>,
+    watching: Option<ThreadId>,
+    generation: Ticket,
 }
 
 impl Session<'_> {
@@ -213,7 +248,6 @@ impl Session<'_> {
                 drawn = Instant::now();
                 dirty = false;
             }
-            let offline = self.driver.is_none();
             let animating = self.app.animating();
             tokio::select! {
                 event = events.next() => match event {
@@ -221,11 +255,16 @@ impl Session<'_> {
                     Some(Err(error)) => return Err(error.into()),
                     None => return Ok(()),
                 },
-                incoming = recv(self.driver.as_mut()) => self.incoming(incoming).await,
-                Some(outcome) = outcomes.recv() => self.app.on_outcome(outcome),
+                incoming = self.events.recv() => {
+                    self.session_event(incoming.ok_or(Error::Closed)?);
+                }
+                Some((session, outcome)) = outcomes.recv() => {
+                    if self.active == Some(session) {
+                        self.app.on_outcome(outcome);
+                    }
+                }
                 _ = tick.tick(), if animating => self.app.frame = self.app.frame.wrapping_add(1),
                 () = tokio::time::sleep(FRAME.saturating_sub(drawn.elapsed())), if dirty => {}
-                () = self.reconnect.wait(), if offline => self.reconnect().await,
                 () = sleep_until(self.app.draft_due()) => self.app.flush_draft(),
             }
             dirty = true;
@@ -264,36 +303,46 @@ impl Session<'_> {
     }
 
     /// Executes one effect; returns whether to quit.
-    async fn effect(&mut self, effect: Effect, outcomes: &mpsc::UnboundedSender<Outcome>) -> bool {
+    async fn effect(
+        &mut self,
+        effect: Effect,
+        outcomes: &mpsc::UnboundedSender<(SessionId, Outcome)>,
+    ) -> bool {
         match effect {
             Effect::Quit => {
                 self.save_draft_before_quit().await;
                 return true;
             }
-            Effect::Watch(thread) => self.watch(thread).await,
+            Effect::Watch(thread) => self.watch(thread),
             Effect::Unwatch => {
-                if let Some(driver) = &mut self.driver {
-                    let released = match driver.unwatch_thread().await {
-                        Ok(()) => driver.unwatch_git().await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = released {
-                        self.failed("release the thread", &error);
-                    }
-                }
+                self.watching = None;
+                let _ = self.generation.next();
+                self.handle.unwatch_thread();
+                self.handle.unwatch_git();
             }
             Effect::Remember(text) => history::append(&text),
             // Handled by the run loop, which owns the input stream.
             Effect::Edit(_) | Effect::PasteClipboard => {}
-            Effect::SwitchEnvironment(environment) => self.switch_environment(environment).await,
-            Effect::Job(job) => match &self.driver {
-                Some(driver) => {
-                    let client = driver.requests();
+            Effect::SwitchEnvironment(environment) => {
+                self.active = None;
+                self.watching = None;
+                self.app
+                    .reset_for_environment(&environment, false, None, false);
+                self.handle.switch_environment(environment, None);
+            }
+            Effect::Job(job) => match self
+                .handle
+                .live()
+                .filter(|live| self.active == Some(live.session))
+            {
+                Some(live) => {
                     let outcomes = outcomes.clone();
                     tokio::spawn(async move {
-                        let _ = outcomes.send(execute(client, job).await);
+                        let outcome = execute(live.client, job).await;
+                        let _ = outcomes.send((live.session, outcome));
                     });
                 }
+                None if matches!(job, Job::SaveDraft { .. } | Job::DeleteDraft { .. }) => {}
                 None => self
                     .app
                     .on_outcome(failure(&job, "not connected".to_owned())),
@@ -305,36 +354,21 @@ impl Session<'_> {
     /// Saves the editor's text as the thread's draft, giving up after a moment
     /// so quitting never hangs on a slow connection.
     async fn save_draft_before_quit(&mut self) {
-        let (Some(job), Some(driver)) = (self.app.draft_job(), &self.driver) else {
+        let Some(live) = self
+            .handle
+            .live()
+            .filter(|live| self.active == Some(live.session))
+        else {
             return;
         };
-        let save = execute(driver.requests(), job);
+        let Some(job) = self.app.draft_job() else {
+            return;
+        };
+        let save = execute(live.client, job);
         if let Ok(Outcome::Failed { error, .. } | Outcome::DraftFailed { error, .. }) =
             tokio::time::timeout(Duration::from_secs(2), save).await
         {
             tracing::warn!(%error, "couldn't save the draft before quitting");
-        }
-    }
-
-    /// Watches a thread and its checkout. A checkout watch that fails, such
-    /// as outside Git, leaves the footer without a change summary.
-    async fn watch(&mut self, thread: ThreadId) {
-        let Some(driver) = &mut self.driver else {
-            return;
-        };
-        match driver.watch_thread(thread).await {
-            Ok(Some(change)) => self.app.on_change(change),
-            Ok(None) => {}
-            Err(error) => return self.failed("open the thread", &error),
-        }
-        let Some(driver) = &mut self.driver else {
-            return;
-        };
-        match driver.watch_git(thread).await {
-            Ok(Some(change)) => self.app.on_change(change),
-            Ok(None) => {}
-            Err(Error::Closed) => self.lost(&Error::Closed),
-            Err(error) => tracing::debug!(%error, "couldn't watch the checkout"),
         }
     }
 
@@ -377,63 +411,30 @@ impl Session<'_> {
         Ok(Some(edited))
     }
 
-    fn failed(&mut self, action: &'static str, error: &Error) {
-        if matches!(error, Error::Closed) {
-            self.lost(error);
-        } else {
-            self.app.on_outcome(Outcome::Failed {
-                action,
-                error: error.to_string(),
-            });
+    fn watch(&mut self, thread: ThreadId) {
+        if self.watching != Some(thread) {
+            self.watching = Some(thread);
+            self.handle.watch_thread(thread, self.generation.next());
         }
+        self.handle.watch_git(thread, self.generation);
     }
 
-    async fn incoming(&mut self, incoming: Option<Incoming>) {
-        let Some(driver) = &mut self.driver else {
-            return;
-        };
-        let Some(incoming) = incoming else {
-            self.lost(&Error::Closed);
-            return;
-        };
-        match driver.accept(incoming).await {
-            Ok(Some(change)) => self.app.on_change(change),
-            Ok(None) => {}
-            Err(error) => self.lost(&error),
-        }
-    }
-
-    fn lost(&mut self, error: &Error) {
-        tracing::debug!(%error, "connection lost");
-        self.driver = None;
-        self.reconnect.lost(error);
-        self.app.set_offline(Some(error.to_string()));
-    }
-
-    async fn switch_environment(&mut self, environment: String) {
-        self.driver = None;
-        self.reconnect.select_environment(environment.clone());
-        self.app
-            .reset_for_environment(&environment, false, None, false);
-        self.reconnect().await;
-    }
-
-    async fn reconnect(&mut self) {
-        let mut driver = match self.reconnect.connect().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                self.reconnect.failed(&error);
-                self.app.set_offline(Some(error.to_string()));
-                return;
-            }
-        };
-        let same_host = driver.same_host();
-        let environment = driver.hello().environment.clone();
-        match driver.restore_watches(self.app.thread).await {
-            Ok(RestoredWatches { workspace, thread }) => {
+    fn session_event(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::Connected {
+                session,
+                hello,
+                same_host,
+                environments,
+                harnesses,
+                workspace,
+                thread,
+            } if self.app.ctx.environment == hello.environment => {
+                self.active = Some(session);
                 self.app.set_offline(None);
-                self.app.ctx.environment = environment;
                 self.app.ctx.same_host = same_host;
+                self.watching = thread.as_ref().map(|(thread, _)| *thread);
+                self.generation = Ticket::default();
                 if self.app.thread.is_none() && self.app.settings.project.is_none() {
                     let (project, register) = placement::resolve(
                         &workspace.state.projects,
@@ -444,32 +445,65 @@ impl Session<'_> {
                     self.app.settings.project = project;
                     self.app.settings.register = register;
                 }
+                self.app.retry_draft_writes();
                 self.app.on_change(Change::WorkspaceSnapshot(workspace));
-                let restored = thread.as_ref().map(|(thread, _)| *thread);
+                self.app.on_outcome(Outcome::Harnesses(harnesses));
+                self.app.on_outcome(Outcome::Environments(environments));
                 if let Some((thread, state)) = thread {
                     self.app.on_change(Change::ThreadSnapshot { thread, state });
                 }
-                self.driver = Some(driver);
-                if let Some(thread) = restored
-                    && let Some(driver) = &mut self.driver
-                    && let Ok(Some(change)) = driver.watch_git(thread).await
-                {
+                if let Some(selected) = self.app.thread {
+                    self.watch(selected);
+                } else if self.watching.is_some() {
+                    self.watching = None;
+                    self.handle.unwatch_thread();
+                }
+            }
+            SessionEvent::Change {
+                session,
+                generation,
+                change,
+            } if self.active == Some(session) => {
+                let scoped = matches!(
+                    change,
+                    Change::Git { .. } | Change::Thread { .. } | Change::ThreadSnapshot { .. }
+                );
+                if !scoped || generation == self.generation {
                     self.app.on_change(change);
                 }
             }
-            Err(error) => {
-                self.reconnect.failed(&error);
+            SessionEvent::WatchThreadFailed {
+                session,
+                thread,
+                previous,
+                generation,
+                error,
+            } if self.active == Some(session) && generation == self.generation => {
+                self.watching = previous;
+                self.app.on_outcome(Outcome::Failed {
+                    action: "open the thread",
+                    error: error.to_string(),
+                });
+                if self.app.thread == Some(thread) {
+                    if let Some(previous) = previous {
+                        // The view discarded its old transcript, so request it
+                        // again.
+                        self.watching = None;
+                        self.app.open(Some(previous), false);
+                    } else {
+                        self.app.start_new("── new thread ──");
+                    }
+                }
+            }
+            SessionEvent::WatchGitFailed { error, .. } => {
+                tracing::debug!(%error, "couldn't watch the checkout");
+            }
+            SessionEvent::Disconnected { error, .. } => {
                 self.app.set_offline(Some(error.to_string()));
             }
+            SessionEvent::Fatal(detail) => self.app.set_offline(Some(detail)),
+            _ => {}
         }
-    }
-}
-
-/// Pulls the next notification, or waits forever while offline.
-async fn recv(driver: Option<&mut Driver>) -> Option<Incoming> {
-    match driver {
-        Some(driver) => driver.recv().await,
-        None => std::future::pending().await,
     }
 }
 
@@ -504,34 +538,6 @@ const fn job_action(job: &Job) -> &'static str {
         Job::History { .. } => "load earlier history",
         Job::Hydrate { .. } => "fetch the full entry",
     }
-}
-
-/// Uploads pending attachments on the content channel and replaces their local
-/// placeholder ids in `prompt.refs` with the server's content digests.
-async fn stage_attachments(
-    client: &Client,
-    attachments: &[DraftAttachment],
-    prompt: Option<&mut Prompt>,
-) -> Result<(), Error> {
-    if attachments.is_empty() {
-        return Ok(());
-    }
-    let Some(prompt) = prompt else {
-        return Ok(());
-    };
-    for att in attachments {
-        let info = client.stage_blob(&att.name, &att.mime, &att.bytes).await?;
-        let placeholder = att.id.to_string();
-        let digest = info.reference.blob.to_string();
-        for reference in &mut prompt.refs {
-            if let PromptRef::Attachment { id, .. } = reference
-                && *id == placeholder
-            {
-                id.clone_from(&digest);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The outcome of a job that could not run. A failed fetch still reports back,
@@ -612,36 +618,17 @@ async fn execute(client: Client, job: Job) -> Outcome {
             generation,
         } => search_files(&client, root, query, generation).await,
         Job::SaveDraft { ticket, save } => {
-            let draft = save.draft.id;
-            return match client.request_revisioned(save.as_ref()).await {
-                Ok(reply) => Outcome::DraftSynced {
-                    draft,
-                    ticket,
-                    rev: reply.rev,
-                },
-                Err(error) => Outcome::DraftFailed {
-                    draft,
-                    ticket,
-                    action: "save the draft",
-                    error: error.to_string(),
-                },
-            };
+            return write_draft(
+                &client,
+                save.draft.id,
+                ticket,
+                Some(save.draft),
+                "save the draft",
+            )
+            .await;
         }
         Job::DeleteDraft { ticket, delete } => {
-            let draft = delete.draft;
-            return match client.request_revisioned(&delete).await {
-                Ok(reply) => Outcome::DraftSynced {
-                    draft,
-                    ticket,
-                    rev: reply.rev,
-                },
-                Err(error) => Outcome::DraftFailed {
-                    draft,
-                    ticket,
-                    action: "discard the draft",
-                    error: error.to_string(),
-                },
-            };
+            return write_draft(&client, delete.draft, ticket, None, "discard the draft").await;
         }
         Job::Unqueue { thread, run, edit } => unqueue(&client, thread, run, edit).await,
         Job::Diff(thread) => client
@@ -678,6 +665,29 @@ async fn execute(client: Client, job: Job) -> Outcome {
         action,
         error: error.to_string(),
     })
+}
+
+async fn write_draft(
+    client: &Client,
+    id: viz_client::protocol::DraftId,
+    ticket: Ticket,
+    draft: Option<viz_client::protocol::Draft>,
+    action: &'static str,
+) -> Outcome {
+    match client.write_draft(id, draft).await {
+        Ok(rev) => Outcome::DraftSynced {
+            draft: id,
+            ticket,
+            rev,
+        },
+        Err(Error::Closed) => Outcome::Done,
+        Err(error) => Outcome::DraftFailed {
+            draft: id,
+            ticket,
+            action,
+            error: error.to_string(),
+        },
+    }
 }
 
 async fn harness_options(
@@ -778,7 +788,9 @@ async fn launch_job(
     register: Option<String>,
     attachments: &[DraftAttachment],
 ) -> Result<Outcome, Error> {
-    stage_attachments(client, attachments, launch.prompt.as_mut()).await?;
+    if let Some(prompt) = launch.prompt.as_mut() {
+        client.stage_prompt_attachments(attachments, prompt).await?;
+    }
     if let Some(path) = register {
         let project = client.request(&CreateProject { path, name: None }).await?;
         launch.placement.project = Some(project.project.path);
@@ -792,7 +804,9 @@ async fn send_job(
     mut prompt: Prompt,
     attachments: &[DraftAttachment],
 ) -> Result<Outcome, Error> {
-    stage_attachments(client, attachments, Some(&mut prompt)).await?;
+    client
+        .stage_prompt_attachments(attachments, &mut prompt)
+        .await?;
     let send = viz_client::protocol::SendInput {
         thread,
         prompt: Some(prompt),

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 pub use viz_client::options::{
-    OptionRole, choice_group, is_xhigh, model_name, provider_name, sentence_label, thinking_label,
+    OptionRole, choice_group, model_name, provider_name, sentence_label, thinking_label,
 };
 use viz_client::protocol::{
     ConfigOption, DependentOption, Harness, OptionKind, OptionValue, ThreadId,
@@ -102,16 +102,7 @@ impl<'a> ModelLevels<'a> {
     /// Cleans a runner choice label, stripping redundant option-name prefixes.
     #[must_use]
     pub fn choice_label(self, value: &'a str, name: &'a str) -> Cow<'a, str> {
-        let name = name
-            .split_once(':')
-            .filter(|(prefix, _)| prefix.trim().eq_ignore_ascii_case(self.name()))
-            .map_or(name, |(_, rest)| rest)
-            .trim();
-        if is_xhigh(value) || name.is_empty() {
-            thinking_label(value)
-        } else {
-            thinking_label(name)
-        }
+        viz_client::options::thinking_choice_label(self.name(), value, name)
     }
 
     /// Selected level: draft's override when valid for this model, else the

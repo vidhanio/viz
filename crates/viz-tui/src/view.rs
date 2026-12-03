@@ -60,7 +60,7 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
                 .is_some_and(|(request, answering)| {
                     request_choices(request, answering.field).is_none()
                 });
-        let thinking = app.current_value("thought_level");
+        let thinking = app.current_value(viz_client::protocol::OptionRole::Thinking);
         bottom.extend(queued(app, width));
         bottom.extend(attachments_strip(app, width));
         bottom.push(rule(width, theme::thinking_level(thinking.as_deref())));
@@ -139,7 +139,7 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
     let agents = app.agents();
     let waiting: Vec<&Agent> = agents
         .iter()
-        .filter(|agent| matches!(agent.standing, Standing::Waiting(_)))
+        .filter(|agent| agent.standing == Standing::Question)
         .collect();
     let running: Vec<&Agent> = agents
         .iter()
@@ -534,8 +534,8 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
             child.then(|| "subagent (/parent)".to_owned()),
             env,
             harness,
-            app.current_value("model"),
-            app.current_value("thought_level"),
+            app.current_value(viz_client::protocol::OptionRole::Model),
+            app.current_value(viz_client::protocol::OptionRole::Thinking),
         ]
         .into_iter()
         .flatten()

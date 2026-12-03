@@ -1,9 +1,12 @@
 //! Answering a harness's permission requests and questions.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use viz_client::protocol::{
-    AnswerRequest, FieldKind, FormValue, RequestAnswer, RequestBody, RunRequest, ThreadId,
-    question_fields,
+use viz_client::{
+    protocol::{
+        AnswerRequest, FieldKind, FormValue, RequestAnswer, RequestBody, RunRequest, ThreadId,
+        question_fields,
+    },
+    question::{parse_field_text, validate_answer},
 };
 
 use super::{App, Effect, Job};
@@ -107,25 +110,21 @@ impl App {
         let Some(field) = fields.get(answering.field) else {
             return;
         };
-        let value = match (value, text) {
-            (Some(value), _) => Ok(value),
-            (None, Some(text)) if text.trim().is_empty() && !field.required => {
-                answering.field += 1;
-                Err(None)
-            }
-            (None, Some(text)) => field
-                .parse_text(text)
-                .map_err(|error| Some(error.to_string())),
-            (None, None) => Err(None),
-        };
+        let value = text
+            .map_or(Ok(value), |text| parse_field_text(field, text))
+            .and_then(|value| {
+                validate_answer(field, value.as_ref())?;
+                Ok(value)
+            });
         match value {
-            Ok(value) if field.accepts(&value) => {
-                answering.values.insert(field.name.to_owned(), value);
+            Ok(value) => {
+                if let Some(value) = value {
+                    answering.values.insert(field.name.to_owned(), value);
+                }
                 answering.field += 1;
                 answering.error = None;
             }
-            Ok(_) => answering.error = Some("That answer isn’t allowed".to_owned()),
-            Err(error) => answering.error = error,
+            Err(error) => answering.error = Some(error.to_string()),
         }
         answering.selected = 0;
         answering.chosen.clear();

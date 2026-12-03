@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ratatui::text::{Line, Span};
-use viz_client::protocol::{
-    Attention, CancelTask, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary,
+pub use viz_client::present::AgentStanding as Standing;
+use viz_client::{
+    present::task_preview,
+    protocol::{CancelTask, TaskId, ThreadId},
 };
 
 use super::{App, Choice, Effect, Job};
@@ -15,46 +17,13 @@ use crate::{
     theme,
 };
 
-/// Where a subagent stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Standing {
-    Queued,
-    Working,
-    /// Its thread waits on an approval or an answer.
-    Waiting(osc::Blocked),
-    Done,
-    Failed,
-    Stopped,
-    /// Its environment cannot be reached.
-    Unreachable,
-}
-
-impl Standing {
-    /// Whether it may still change on its own.
-    pub const fn active(self) -> bool {
-        matches!(self, Self::Queued | Self::Working | Self::Waiting(_))
-    }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Working => "working",
-            Self::Waiting(osc::Blocked::Question) => "has a question",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Stopped => "stopped",
-            Self::Unreachable => "unreachable",
-        }
-    }
-
-    const fn report(self) -> osc::State {
-        match self {
-            Self::Queued | Self::Working => osc::State::Working,
-            Self::Waiting(kind) => osc::State::Blocked(kind),
-            Self::Done => osc::State::Done,
-            Self::Failed | Self::Unreachable => osc::State::Error,
-            Self::Stopped => osc::State::Idle,
-        }
+const fn report(standing: Standing) -> osc::State {
+    match standing {
+        Standing::Queued | Standing::Working => osc::State::Working,
+        Standing::Question => osc::State::Blocked(osc::Blocked::Question),
+        Standing::Done => osc::State::Done,
+        Standing::Failed | Standing::Unreachable => osc::State::Error,
+        Standing::Stopped => osc::State::Idle,
     }
 }
 
@@ -97,32 +66,22 @@ impl App {
                 Agent {
                     key: record_id(task.id.as_uuid().as_u128()),
                     title: task.title.clone(),
-                    standing: task_standing(task, thread.and_then(summary)),
+                    standing: Standing::for_task(task, thread.and_then(summary)),
                     thread,
                     task: Some(task.id),
                     environment: (!local).then(|| task.environment.clone()),
-                    outcome: task
-                        .error
-                        .as_deref()
-                        .or(task.result.as_deref())
-                        .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
-                        .map(str::to_owned),
+                    outcome: task_preview(task).map(str::to_owned),
                 }
             })
             .collect();
         agents.extend(
             workspace
-                .threads()
-                .filter(|child| {
-                    child.parent == Some(id)
-                        && here(child.parent_environment.as_deref())
-                        && !child.lifecycle.archived
-                        && !covered.contains(&child.id)
-                })
+                .children(id, Some(&self.ctx.environment))
+                .filter(|child| !covered.contains(&child.id))
                 .map(|child| Agent {
                     key: record_id(child.id.as_uuid().as_u128()),
                     title: child.title.clone(),
-                    standing: thread_standing(child),
+                    standing: Standing::for_thread(child),
                     thread: Some(child.id),
                     task: None,
                     environment: None,
@@ -150,7 +109,7 @@ impl App {
             .into_iter()
             .map(|agent| {
                 let detail = [
-                    Some(agent.standing.label().to_owned()),
+                    Some(agent.standing.label(false).to_owned()),
                     agent
                         .environment
                         .as_ref()
@@ -189,7 +148,7 @@ impl App {
             .filter(|agent| agent.standing.active())
             .filter_map(|agent| {
                 Some(Item {
-                    detail: agent.standing.label().to_owned(),
+                    detail: agent.standing.label(false).to_owned(),
                     label: agent.title,
                     preview: None,
                     current: false,
@@ -226,11 +185,11 @@ impl App {
         else {
             return;
         };
-        let standing = task_standing(&task, None);
+        let standing = Standing::for_task(&task, None);
         let meta = if task.environment == self.ctx.environment {
-            format!("  {}", standing.label())
+            format!("  {}", standing.label(false))
         } else {
-            format!("  {} · on {}", standing.label(), task.environment)
+            format!("  {} · on {}", standing.label(false), task.environment)
         };
         let mut lines = vec![Line::from(vec![
             Span::styled("◆ ", theme::accent()),
@@ -280,7 +239,7 @@ impl App {
         let agents = self.agents();
         let mut next: BTreeMap<String, osc::State> = BTreeMap::new();
         for agent in &agents {
-            let state = agent.standing.report();
+            let state = report(agent.standing);
             let previous = self.reported_agents.get(&agent.key).copied();
             if !agent.standing.active() && previous.is_none() {
                 continue;
@@ -336,37 +295,12 @@ fn record_id(uuid: u128) -> String {
     format!("{uuid:032x}")
 }
 
-fn task_standing(task: &Task, thread: Option<&ThreadSummary>) -> Standing {
-    if !task.reachable {
-        return Standing::Unreachable;
-    }
-    match task.status {
-        TaskStatus::Pending => Standing::Queued,
-        TaskStatus::Running => thread.and_then(waiting).unwrap_or(Standing::Working),
-        TaskStatus::Completed => Standing::Done,
-        TaskStatus::Failed => Standing::Failed,
-        TaskStatus::Cancelled => Standing::Stopped,
-    }
-}
-
-fn thread_standing(thread: &ThreadSummary) -> Standing {
-    waiting(thread).unwrap_or(match thread.status {
-        ThreadStatus::Working => Standing::Working,
-        ThreadStatus::Failed => Standing::Failed,
-        ThreadStatus::Idle => Standing::Done,
-    })
-}
-
-const fn waiting(thread: &ThreadSummary) -> Option<Standing> {
-    match thread.attention {
-        Some(Attention::Question) => Some(Standing::Waiting(osc::Blocked::Question)),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use viz_client::protocol::{Lifecycle, Shelf, WorkspaceSnapshot};
+    use viz_client::protocol::{
+        Attention, Lifecycle, Shelf, Task, TaskStatus, ThreadStatus, ThreadSummary,
+        WorkspaceSnapshot,
+    };
 
     use super::*;
     use crate::{
@@ -469,10 +403,7 @@ mod tests {
         let agents = app.agents();
         assert_eq!(agents.len(), 4);
         assert_eq!(agents[0].title, "Lint");
-        assert_eq!(
-            agents[0].standing,
-            Standing::Waiting(osc::Blocked::Question)
-        );
+        assert_eq!(agents[0].standing, Standing::Question);
         assert_eq!(agents[0].thread, Some(child_covered));
         assert_eq!(agents[1].title, "Prior lint");
         assert_eq!(

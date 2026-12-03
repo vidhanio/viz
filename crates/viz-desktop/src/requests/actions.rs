@@ -1,9 +1,11 @@
 //! Direct harness request form and RPC methods on [`Desktop`].
 
 use rune::Tx;
-use viz_client::protocol::{
-    AnswerRequest, FormParseError, FormValue, HarnessRequestId, RequestAnswer, RequestBody,
-    question_fields,
+use viz_client::{
+    protocol::{
+        AnswerRequest, FormValue, HarnessRequestId, RequestAnswer, RequestBody, question_fields,
+    },
+    question::{parse_field_text, validate_answer},
 };
 
 use crate::{app::Desktop, model::requests::pending};
@@ -83,9 +85,7 @@ impl Desktop {
                 } else {
                     form.raw_inputs.insert(field.name.to_owned(), text.clone());
                 }
-                if text.trim().is_empty() {
-                    form.fields.remove(field.name);
-                } else if let Ok(value) = field.parse_text(text) {
+                if let Ok(Some(value)) = parse_field_text(field, text) {
                     form.fields.insert(field.name.to_owned(), value);
                 } else {
                     form.fields.remove(field.name);
@@ -161,36 +161,21 @@ impl Desktop {
                 } else {
                     form.raw_inputs.insert(name.to_owned(), text.clone());
                 }
-                if text.trim().is_empty() {
-                    form.fields.remove(name);
-                } else {
-                    match field.parse_text(text) {
-                        Ok(value) => {
-                            form.fields.insert(name.to_owned(), value);
-                        }
-                        Err(error) => {
-                            form.fields.remove(name);
-                            form.error = Some(
-                                match error {
-                                    FormParseError::InvalidInteger => "Enter a whole number.",
-                                    FormParseError::InvalidNumber => "Enter a number.",
-                                    FormParseError::SelectionRequired => "Select an offered value.",
-                                }
-                                .into(),
-                            );
-                            self.finish_mutation(Some(tx), true);
-                            return;
-                        }
+                form.fields.remove(name);
+                match parse_field_text(field, text) {
+                    Ok(Some(value)) => {
+                        form.fields.insert(name.to_owned(), value);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        form.error = Some(error.to_string());
+                        self.finish_mutation(Some(tx), true);
+                        return;
                     }
                 }
             }
-            if advance
-                && field.required
-                && form.fields.get(name).is_none_or(
-                    |value| matches!(value, FormValue::Choices(values) if values.is_empty()),
-                )
-            {
-                form.error = Some("This field is required.".into());
+            if advance && let Err(error) = validate_answer(field, form.fields.get(name)) {
+                form.error = Some(error.to_string());
                 self.finish_mutation(Some(tx), true);
                 return;
             }

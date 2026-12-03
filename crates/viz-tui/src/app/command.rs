@@ -86,7 +86,7 @@ impl App {
 
     /// Leaves the current thread for a new one, launched with the next prompt.
     /// The settings chosen for new threads stay.
-    pub(super) fn start_new(&mut self, label: &str) {
+    pub(crate) fn start_new(&mut self, label: &str) {
         self.leave_draft();
         if self.thread.take().is_some() {
             self.effects.push(Effect::Unwatch);
@@ -284,7 +284,7 @@ impl App {
         } else if let Some(project) = &self.settings.project {
             rows.push(("project", project.clone()));
         }
-        if let Some(model) = self.current_value("model") {
+        if let Some(model) = self.current_value(viz_client::protocol::OptionRole::Model) {
             rows.push(("model", model));
         }
         if let Some(cost) = &self.cost {

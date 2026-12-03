@@ -28,40 +28,7 @@ pub struct Editor {
     pastes: Vec<String>,
 }
 
-/// Which completion sigil starts the token at the cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trigger {
-    /// Leading `/command`.
-    Command,
-    /// `@file` mention.
-    File,
-    /// `$skill` mention.
-    Skill,
-    /// `^model[:thinking]` mention.
-    Model,
-    /// `&thread` or `&task` mention.
-    Thread,
-}
-
-impl Trigger {
-    pub const fn sigil(self) -> char {
-        match self {
-            Self::Command => '/',
-            Self::File => '@',
-            Self::Skill => '$',
-            Self::Model => '^',
-            Self::Thread => '&',
-        }
-    }
-}
-
-/// Active completion token at the editor cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Token<'a> {
-    pub trigger: Trigger,
-    pub range: Range<usize>,
-    pub query: &'a str,
-}
+pub use viz_client::completion::{CompletionKind as Trigger, CompletionToken as Token};
 
 /// The editor wrapped to a width.
 #[derive(Debug, PartialEq, Eq)]
@@ -300,35 +267,12 @@ impl Editor {
     /// Suppresses filesystem paths (`/usr/bin`), quoted `@"` tokens, and
     /// currency amounts (`$100`, `$€`) so literal text isn't hijacked.
     pub fn completion_token(&self) -> Option<Token<'_>> {
-        let before = &self.text[..self.cursor];
-        let start = before.rfind(char::is_whitespace).map_or(0, |at| {
-            at + before[at..].chars().next().map_or(1, char::len_utf8)
-        });
-        let end = self.text[self.cursor..]
-            .find(char::is_whitespace)
-            .map_or(self.text.len(), |at| self.cursor + at);
-        let word = &self.text[start..end];
-        let mut chars = word.chars();
-        let sigil = chars.next()?;
-        if self.cursor < start + sigil.len_utf8() {
+        let mut token = viz_client::completion::token_at(&self.text, self.cursor)?;
+        if token.trigger == Trigger::Slash && token.range.start != 0 {
             return None;
         }
-        let query = chars.as_str();
-        let trigger = match sigil {
-            '/' if start == 0 && !query.contains('/') => Trigger::Command,
-            '@' if !word.starts_with("@\"") => Trigger::File,
-            '$' if !query.starts_with(|ch: char| ch.is_numeric() || is_currency_symbol(ch)) => {
-                Trigger::Skill
-            }
-            '^' => Trigger::Model,
-            '&' => Trigger::Thread,
-            _ => return None,
-        };
-        Some(Token {
-            trigger,
-            range: start..end,
-            query,
-        })
+        token.query = &self.text[token.range.start + 1..token.range.end];
+        Some(token)
     }
 
     /// Wraps the text to `width` display columns.
@@ -440,34 +384,6 @@ const fn is_separator(ch: char) -> bool {
     )
 }
 
-/// Unicode general category `Sc` (currency symbols), so `$€` or `$£` doesn't
-/// trigger skill completion.
-const fn is_currency_symbol(ch: char) -> bool {
-    matches!(
-        ch,
-        '$' | '\u{a2}'..='\u{a5}'
-            | '\u{58f}'
-            | '\u{60b}'
-            | '\u{7fe}'..='\u{7ff}'
-            | '\u{9f2}'..='\u{9f3}'
-            | '\u{9fb}'
-            | '\u{af1}'
-            | '\u{bf9}'
-            | '\u{e3f}'
-            | '\u{17db}'
-            | '\u{20a0}'..='\u{20c0}'
-            | '\u{a838}'
-            | '\u{fdfc}'
-            | '\u{fe69}'
-            | '\u{ff04}'
-            | '\u{ffe0}'..='\u{ffe1}'
-            | '\u{ffe5}'..='\u{ffe6}'
-            | '\u{11fdd}'..='\u{11fe0}'
-            | '\u{1e2ff}'
-            | '\u{1ecb0}'
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,7 +460,7 @@ mod tests {
         assert_eq!(
             editor("/mod").completion_token(),
             Some(Token {
-                trigger: Trigger::Command,
+                trigger: Trigger::Slash,
                 range: 0..4,
                 query: "mod",
             })

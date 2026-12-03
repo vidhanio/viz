@@ -1,6 +1,5 @@
-//! Per-environment state: [`viz_client::workspace::WorkspaceReplica`] plus
-//! desktop-owned per-environment drafts, folds, open transcript, and prompt
-//! history.
+//! One workspace replica and local editor state retained across environment
+//! changes.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -64,7 +63,7 @@ pub(super) const MAX_HISTORY_THREADS: usize = 64;
 /// Maximum sent prompts retained per thread.
 pub(super) const MAX_HISTORY_PER_THREAD: usize = 50;
 
-/// Consolidated server-synchronized and client-local state for one environment.
+/// Disposable server-synchronized state for the active environment.
 #[derive(Debug, Clone, Default)]
 pub struct EnvState {
     /// Indexed server workspace replica (`projects`, `threads`, `tasks`,
@@ -76,6 +75,13 @@ pub struct EnvState {
     pub checkouts: BTreeMap<String, AsyncSlot<Checkouts>>,
     /// Configured ACP harnesses advertised by this environment.
     pub harnesses: Vec<Harness>,
+    /// Editor state carried across connections to this environment.
+    pub local: EnvironmentView,
+}
+
+/// Desktop-local state, including unsaved editor data and outstanding writes.
+#[derive(Debug, Clone, Default)]
+pub struct EnvironmentView {
     /// Waiting composer drafts keyed by thread id.
     pub drafts: BTreeMap<ThreadId, DraftData>,
     pub draft_writes: HashMap<viz_client::protocol::DraftId, super::drafts::DraftWrite>,
@@ -88,16 +94,6 @@ pub struct EnvState {
 }
 
 impl EnvState {
-    /// Clears server-synchronized data when resetting or switching environments
-    /// while preserving drafts (until the server's list replaces them), fold
-    /// overrides, and prompt history.
-    pub fn clear_server_data(&mut self) {
-        self.workspace.clear();
-        self.open_thread = None;
-        self.checkouts.clear();
-        self.harnesses.clear();
-    }
-
     /// Replaces the cached projects while preserving caller order.
     pub fn set_projects(&mut self, projects: Vec<Project>) {
         self.workspace.set_projects(projects);
@@ -157,9 +153,9 @@ impl EnvState {
     /// Removes one thread summary and any desktop-local state for it.
     pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
         let removed = self.workspace.remove_thread(id)?;
-        self.folds.remove(&id);
-        self.prompt_history.remove(&id);
-        self.drafts.remove(&id);
+        self.local.folds.remove(&id);
+        self.local.prompt_history.remove(&id);
+        self.local.drafts.remove(&id);
         if self
             .open_thread
             .as_ref()
@@ -184,12 +180,12 @@ impl EnvState {
     /// Appends `prompt` to `thread`'s recall history while enforcing per-thread
     /// and total-thread bounds.
     pub fn push_prompt_history(&mut self, thread: ThreadId, prompt: viz_client::protocol::Prompt) {
-        if !self.prompt_history.contains_key(&thread) {
-            while self.prompt_history.len() >= MAX_HISTORY_THREADS {
-                self.prompt_history.pop_first();
+        if !self.local.prompt_history.contains_key(&thread) {
+            while self.local.prompt_history.len() >= MAX_HISTORY_THREADS {
+                self.local.prompt_history.pop_first();
             }
         }
-        let history = self.prompt_history.entry(thread).or_default();
+        let history = self.local.prompt_history.entry(thread).or_default();
         if history.last() != Some(&prompt) {
             history.push(prompt);
             if history.len() > MAX_HISTORY_PER_THREAD {

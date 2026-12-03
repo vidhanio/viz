@@ -773,13 +773,9 @@ impl Desktop {
         delay: std::time::Duration,
     ) {
         let ticket = self.model.ticket();
-        self.model.cache_mut().draft_writes.insert(
+        self.model.cache_mut().local.draft_writes.insert(
             id,
-            crate::model::drafts::DraftWrite {
-                ticket,
-                draft: draft.clone(),
-                ack: None,
-            },
+            crate::model::drafts::DraftWrite::pending(ticket, draft.clone()),
         );
         if self.model.connected() {
             self.spawn_write_draft(id, ticket, draft, delay);
@@ -819,32 +815,27 @@ impl Desktop {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let res = if let Some(draft) = draft {
-                live.client
-                    .request_revisioned(&viz_client::protocol::SaveDraft { draft })
-                    .await
-            } else {
-                live.client
-                    .request_revisioned(&viz_client::protocol::DeleteDraft { draft: id })
-                    .await
-            };
+            let res = live.client.write_draft(id, draft).await;
             ui.update(move |desktop, tx| {
                 if desktop.model.connection.live.id != session_id {
                     return;
                 }
                 match res {
-                    Ok(reply) => {
-                        if let Some(write) = desktop.model.cache_mut().draft_writes.get_mut(&id)
-                            && write.ticket == ticket
+                    Ok(rev) => {
+                        if desktop
+                            .model
+                            .cache_mut()
+                            .local
+                            .draft_writes
+                            .get_mut(&id)
+                            .is_some_and(|write| write.acknowledge(ticket, rev))
                         {
-                            write.ack = Some(reply.rev);
-                            write.draft = None;
                             desktop.draft_write_tasks.remove(&id);
                         }
                     }
                     Err(viz_client::Error::Closed) => {}
                     Err(error) => {
-                        let writes = &mut desktop.model.cache_mut().draft_writes;
+                        let writes = &mut desktop.model.cache_mut().local.draft_writes;
                         if writes.get(&id).is_some_and(|write| write.ticket == ticket) {
                             writes.remove(&id);
                             desktop.draft_write_tasks.remove(&id);
