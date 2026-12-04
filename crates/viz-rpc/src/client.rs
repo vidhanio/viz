@@ -10,7 +10,7 @@ use viz_protocol::{ContentResponse, decode_content_frame_offset, rpc::Response};
 
 use crate::{
     Endpoint, Error, PeerIdentity, Result,
-    protocol::{Hello, HelloParams, Method, Notification, PROTOCOL_VERSION},
+    protocol::{Hello, Method, Notification},
     transport::{self, Pending, RpcReply, Transport},
 };
 
@@ -37,15 +37,15 @@ pub enum Reply {
     Content(ContentResponse, Bytes),
 }
 
-/// A fresh connection: the client, its notifications, and the server's `hello`
-/// answer.
+/// A fresh connection: the client, its notifications, and the serving
+/// environment from the upgrade.
 #[derive(Debug)]
 pub struct Connection {
     /// Handle for calls.
     pub client: Client,
     /// Notifications pushed by the server. Ends when the connection closes.
     pub notifications: mpsc::Receiver<Notification>,
-    /// The `hello` result.
+    /// The serving environment, from the upgrade response.
     pub hello: Hello,
     /// Whether the server shares this process's machine, so workspace paths in
     /// its replies name files on the local filesystem. False when either side
@@ -60,8 +60,9 @@ const _: () = {
 };
 
 impl Client {
-    /// Connects and says `hello`. The connection's I/O runs on a task spawned
-    /// onto the current Tokio runtime.
+    /// Connects to `environment`, this server's own when `None` or a peer it
+    /// proxies to otherwise. The connection's I/O runs on a task spawned onto
+    /// the current Tokio runtime.
     ///
     /// # Errors
     ///
@@ -71,7 +72,7 @@ impl Client {
     /// # Panics
     ///
     /// Panics if called outside a Tokio runtime.
-    pub async fn connect(endpoint: &Endpoint, environment: Option<String>) -> Result<Connection> {
+    pub async fn connect(endpoint: &Endpoint, environment: Option<&str>) -> Result<Connection> {
         Self::connect_with_peer(endpoint, environment, None).await
     }
 
@@ -80,29 +81,28 @@ impl Client {
     /// # Errors
     ///
     /// As [`Self::connect`].
-    pub async fn connect_peer(endpoint: &Endpoint, peer: PeerIdentity<'_>) -> Result<Self> {
-        Self::connect_with_peer(endpoint, Some(peer.destination.to_owned()), Some(peer))
+    pub async fn connect_peer(
+        endpoint: &Endpoint,
+        destination: &str,
+        peer: PeerIdentity<'_>,
+    ) -> Result<Self> {
+        Self::connect_with_peer(endpoint, Some(destination), Some(peer))
             .await
             .map(|connection| connection.client)
     }
 
     async fn connect_with_peer(
         endpoint: &Endpoint,
-        environment: Option<String>,
+        environment: Option<&str>,
         peer: Option<PeerIdentity<'_>>,
     ) -> Result<Connection> {
         let (notify_tx, notifications) = mpsc::channel(NOTIFICATION_CAPACITY);
         let notify_tx = peer.is_none().then_some(notify_tx);
-        let (transport, hello) = Transport::connect(
-            endpoint,
-            HelloParams {
-                protocol: PROTOCOL_VERSION,
-                environment,
-            },
-            peer,
-            move |message, pending| dispatch(message, pending, notify_tx.as_ref()),
-        )
-        .await?;
+        let (transport, hello) =
+            Transport::connect(endpoint, environment, peer, move |message, pending| {
+                dispatch(message, pending, notify_tx.as_ref())
+            })
+            .await?;
         let client = Self {
             transport,
             transfers: Arc::new(Transfers {

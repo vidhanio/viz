@@ -9,18 +9,19 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
     process::{Child, Command},
     time,
 };
 use viz_client::{
-    Endpoint, Reconnect,
+    Client, Endpoint, Error, PeerIdentity, Reconnect,
     core::Change,
     driver::Driver,
     protocol::{
         Body, ContentVariant, DeleteThread, EntryAnchor, EntryData, IdempotencyKey, ImportSession,
-        LaunchThread, ListEntries, ListHarnessSessions, ListThreads, Prompt, PromptRef,
-        ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState, SendInput, StopScope,
-        StopThread, ThreadId, WaitThread,
+        LaunchThread, ListEntries, ListHarnessSessions, ListThreads, PROTOCOL_VERSION, Prompt,
+        PromptRef, RPC_PATH, ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState, SendInput,
+        StopScope, StopThread, ThreadId, WaitThread, upgrade,
     },
 };
 
@@ -180,6 +181,68 @@ async fn prompt_replay_and_approval() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("ACP smoke test timed out")?
+}
+
+/// The WebSocket upgrade is the whole handshake: the server describes itself
+/// on the `101`, and refuses before any session a client that speaks another
+/// protocol, names an unknown environment, or is a peer asking to be proxied.
+#[tokio::test]
+async fn the_upgrade_is_the_handshake() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &mut Reconnect::new(endpoint.clone())).await?;
+        let hello = client.hello();
+        ensure!(
+            hello.environment == "smoke" && hello.protocol == PROTOCOL_VERSION,
+            "unexpected identity {hello:?}"
+        );
+
+        let unknown = Driver::connect(&endpoint, Some("nowhere")).await;
+        ensure!(
+            matches!(&unknown, Err(error @ Error::Rejected { status: 404, .. }) if error.is_permanent()),
+            "an unknown environment was not refused: {unknown:?}"
+        );
+
+        let peer = PeerIdentity {
+            source: "laptop",
+            delegation: true,
+        };
+        let proxied = Client::connect_peer(&endpoint, "elsewhere", peer).await;
+        ensure!(
+            matches!(&proxied, Err(Error::Environment { expected, actual }) if expected == "elsewhere" && actual == "smoke"),
+            "a peer was proxied: {proxied:?}"
+        );
+
+        let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
+        let request = format!(
+            "GET {RPC_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}: {}\r\n\r\n",
+            upgrade::PROTOCOL,
+            PROTOCOL_VERSION + 1,
+        );
+        stream.write_all(request.as_bytes()).await?;
+        // The connection stays open after the refusal; its headers suffice.
+        let mut response = Vec::new();
+        let mut chunk = [0; 1024];
+        while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await?;
+            ensure!(read > 0, "the server closed before answering the upgrade");
+            response.extend_from_slice(&chunk[..read]);
+        }
+        let response = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        ensure!(
+            response.starts_with("http/1.1 400")
+                && response.contains(&format!("{}: {PROTOCOL_VERSION}", upgrade::PROTOCOL)),
+            "another protocol was not refused at the upgrade: {response}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("handshake test timed out")?
 }
 
 /// A multi-chunk upload and download can overlap ordinary RPCs.

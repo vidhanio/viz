@@ -96,7 +96,7 @@ impl Reconnect {
     ///
     /// Returns connection or handshake errors.
     pub async fn connect(&mut self) -> Result<Driver> {
-        let connection = Driver::connect(&self.endpoint, self.environment.clone()).await?;
+        let connection = Driver::connect(&self.endpoint, self.environment.as_deref()).await?;
         self.environment = Some(connection.hello().environment.clone());
         self.connected_at = Some(Instant::now());
         Ok(connection)

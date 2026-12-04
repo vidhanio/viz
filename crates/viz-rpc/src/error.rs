@@ -1,6 +1,6 @@
 //! Errors talking to the server.
 
-use crate::protocol::{HelloParams, Method as _, PROTOCOL_VERSION, rpc::ErrorCode};
+use crate::protocol::PROTOCOL_VERSION;
 
 /// Errors talking to the server.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +67,17 @@ pub enum Error {
         /// Environment reported by the server.
         actual: String,
     },
+    /// The server refused the WebSocket upgrade.
+    #[error("the server refused the connection ({status}): {message}")]
+    Rejected {
+        /// HTTP status: `4xx` when retrying cannot help, `5xx` when it may.
+        status: u16,
+        /// The server's reason.
+        message: String,
+    },
+    /// The upgrade response lacks a header every viz server sends.
+    #[error("the server did not send {0}; it may run an older viz")]
+    Upgrade(&'static str),
     /// The server speaks another protocol version.
     #[error("server supports protocol {server}, this client supports {PROTOCOL_VERSION}")]
     Protocol {
@@ -81,10 +92,8 @@ impl Error {
     pub fn is_permanent(&self) -> bool {
         match self {
             Self::Ssh { permanent, .. } => *permanent,
-            Self::Protocol { .. } | Self::Environment { .. } => true,
-            Self::Rpc { method, code, .. } => {
-                *method == HelloParams::NAME && *code == ErrorCode::INVALID_PARAMS
-            }
+            Self::Protocol { .. } | Self::Environment { .. } | Self::Upgrade(_) => true,
+            Self::Rejected { status, .. } => (400..500).contains(status),
             _ => false,
         }
     }

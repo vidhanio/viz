@@ -48,7 +48,7 @@ pub enum WorkspaceChange {
     Resync,
 }
 
-/// Notifications pushed after hello.
+/// Notifications the server pushes on a session.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "method", content = "params")]
 pub enum Notification {

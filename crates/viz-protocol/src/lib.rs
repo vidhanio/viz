@@ -79,7 +79,6 @@ pub use requests::{
     RemoveProject, RemoveQueuedInput, RemoveWorktree, SearchFiles, SendInput, Sent, StopScope,
     StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
     Delta, GitSnapshot, Snapshot, StreamId, ThreadChange, ThreadSnapshot, WatchWorkspace,
@@ -101,24 +100,47 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
+
+/// Headers of the WebSocket upgrade, which is the whole handshake: once it
+/// succeeds the socket carries only RPC traffic.
+///
+/// A request names the protocol it speaks and, optionally, the environment
+/// it wants; a peer adds its own identity. A `101` answers with the serving
+/// environment's [`Hello`]. A rejection is an HTTP error whose body explains
+/// it: `4xx` when retrying cannot help, `5xx` when it may. A protocol
+/// mismatch carries the server's [`PROTOCOL`](upgrade::PROTOCOL) header.
+pub mod upgrade {
+    /// Request: the client's protocol version. Response: the server's.
+    pub const PROTOCOL: &str = "x-viz-protocol";
+    /// Request: the environment to reach; this server when absent, or a
+    /// peer the server proxies to. Response: the environment reached.
+    pub const ENVIRONMENT: &str = "x-viz-environment";
+    /// Request: the calling peer environment.
+    pub const PEER: &str = "x-viz-peer";
+    /// Request: the calling peer delegates (peer scope), rather than proxying
+    /// its user (operator scope).
+    pub const PEER_RPC: &str = "x-viz-peer-rpc";
+    /// Response: the server's version.
+    pub const VERSION: &str = "x-viz-version";
+    /// Response: identity of the machine serving workspace paths.
+    pub const HOST: &str = "x-viz-host";
+}
 
 /// Which authenticated callers may invoke a protocol method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethodScope(u8);
 
 impl MethodScope {
-    /// The connection handshake (`hello`).
-    pub const HANDSHAKE: Self = Self(1 << 0);
     /// A client of this environment: the desktop, the terminal, `viz send`,
     /// and the agents of this environment's threads through their tools.
-    pub const OPERATOR: Self = Self(1 << 1);
+    pub const OPERATOR: Self = Self(1 << 0);
     /// Another environment, delegating to this one or reading its threads on
     /// behalf of its agents.
-    pub const PEER: Self = Self(1 << 2);
+    pub const PEER: Self = Self(1 << 1);
 
     /// Combines two scopes.
     #[must_use]
@@ -135,15 +157,11 @@ impl MethodScope {
     /// Scope labels written into `protocol/schema.json`.
     #[must_use]
     pub fn names(self) -> Vec<&'static str> {
-        [
-            (Self::HANDSHAKE, "handshake"),
-            (Self::OPERATOR, "operator"),
-            (Self::PEER, "peer"),
-        ]
-        .into_iter()
-        .filter(|(scope, _)| self.intersects(*scope))
-        .map(|(_, name)| name)
-        .collect()
+        [(Self::OPERATOR, "operator"), (Self::PEER, "peer")]
+            .into_iter()
+            .filter(|(scope, _)| self.intersects(*scope))
+            .map(|(_, name)| name)
+            .collect()
     }
 }
 
@@ -239,7 +257,6 @@ macro_rules! methods {
 macro_rules! with_methods {
     ($callback:ident) => {
         $callback! {
-            handshake $crate::HelloParams => "hello", Hello, MethodScope::HANDSHAKE;
             server $crate::ListEnvironments => "environments.list", EnvironmentList, OP;
             tasks $crate::CancelTask => "task.cancel", Task, OP;
             tasks $crate::DelegateTask => "task.delegate", Task, OP;
@@ -289,17 +306,8 @@ macro_rules! with_methods {
 
 with_methods!(methods);
 
-/// `hello` params: the first request on a connection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct HelloParams {
-    /// Protocol version spoken by the client.
-    pub protocol: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment: Option<String>,
-}
-
-/// `hello` result.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+/// The serving environment, as the upgrade response describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
     /// Protocol version spoken by the server.
     pub protocol: u32,

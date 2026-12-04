@@ -58,14 +58,6 @@ impl CallCtx {
         }
     }
 
-    /// Initial hello has its own capability before a session exists.
-    pub(crate) const fn handshake(principal: Principal) -> Self {
-        Self {
-            principal,
-            scope: MethodScope::HANDSHAKE,
-        }
-    }
-
     pub(crate) fn authorize<M: Method>(&self) -> Result<(), Error> {
         self.require(M::SCOPE, M::NAME)
     }

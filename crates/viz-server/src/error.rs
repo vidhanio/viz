@@ -135,8 +135,6 @@ pub(crate) enum RequestError {
     NoId,
     #[error("unknown method {0}")]
     UnknownMethod(String),
-    #[error("call hello first")]
-    HelloRequired,
     #[error("{0} is not permitted for this session")]
     Forbidden(String),
 }

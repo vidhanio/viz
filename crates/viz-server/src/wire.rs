@@ -6,10 +6,10 @@ pub(crate) use viz_acp::StoredAttachment;
 use viz_protocol::rpc::{ErrorCode, Response as JsonResponse, RpcError};
 pub(crate) use viz_protocol::{
     AttachmentCapabilities, ConfigOption, ContextUsage as Usage, Entry, EntryData as NewEntry,
-    EntryId, EntryPage, Environment, EnvironmentStatus, Harness, Hello, HelloParams, LiveTurn,
-    Notification, OptionValue, PROTOCOL_VERSION, Project, PromptAttachment, Run, RunId, RunKind,
-    RunStatus, SearchHit, SlashCommand as Command, ThreadId, ThreadState, ThreadSummary,
-    ThreadWorktree, ToolCallStatus, WaitResult,
+    EntryId, EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn, Notification,
+    OptionValue, PROTOCOL_VERSION, Project, PromptAttachment, Run, RunId, RunKind, RunStatus,
+    SearchHit, SlashCommand as Command, ThreadId, ThreadState, ThreadSummary, ThreadWorktree,
+    ToolCallStatus, WaitResult,
     rpc::{Id, IncomingRequest as Request},
 };
 
@@ -36,7 +36,6 @@ pub(crate) const fn error_code(error: &Error) -> ErrorCode {
             RequestError::Malformed(_) => ErrorCode::PARSE_ERROR,
             RequestError::NotARequest(_) | RequestError::NoId => ErrorCode::INVALID_REQUEST,
             RequestError::UnknownMethod(_) => ErrorCode::METHOD_NOT_FOUND,
-            RequestError::HelloRequired => ErrorCode::HELLO_REQUIRED,
             RequestError::Forbidden(_) => ErrorCode::UNAUTHORIZED,
         },
         error => match error.kind() {

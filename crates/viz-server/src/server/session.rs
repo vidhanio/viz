@@ -1,7 +1,5 @@
 //! Scoped WebSocket pumps for local sessions and both legs of a proxy.
 
-use std::time::Duration;
-
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -15,13 +13,10 @@ use viz_rpc::{SOCKET_IDLE_TIMEOUT, SOCKET_PING_INTERVAL, SOCKET_WRITE_TIMEOUT};
 const INCOMING_FRAME_CAPACITY: usize = 64;
 const OUTGOING_FRAME_CAPACITY: usize = 32;
 const OUTGOING_BULK_CAPACITY: usize = 8;
-pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why a client session, or one leg of a proxy, ended.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SessionError {
-    #[error("the server stopped during hello")]
-    Stopped,
     #[error("the WebSocket {0} deadline elapsed")]
     Deadline(&'static str),
     #[error(transparent)]
@@ -51,23 +46,6 @@ impl<T> From<mpsc::error::SendError<T>> for SessionError {
 }
 
 type Result<T, E = SessionError> = std::result::Result<T, E>;
-
-pub(super) async fn send_hello<S, M>(
-    socket: &mut S,
-    message: M,
-    stop: &CancellationToken,
-) -> Result<()>
-where
-    S: Sink<M> + Unpin,
-    S::Error: Into<SessionError>,
-{
-    tokio::select! {
-        () = stop.cancelled() => Err(SessionError::Stopped),
-        result = timeout(SOCKET_WRITE_TIMEOUT, socket.send(message)) => {
-            result.map_err(|_| SessionError::Deadline("hello"))?.map_err(Into::into)
-        }
-    }
-}
 
 pub(super) struct Incoming {
     pub(super) control: mpsc::Receiver<Utf8Bytes>,

@@ -1,77 +1,7 @@
 {
-  "protocol": 14,
+  "protocol": 15,
   "contentProtocol": 1,
   "methods": {
-    "hello": {
-      "scopes": [
-        "handshake"
-      ],
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "HelloParams",
-        "description": "`hello` params: the first request on a connection.",
-        "type": "object",
-        "properties": {
-          "protocol": {
-            "description": "Protocol version spoken by the client.",
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
-          },
-          "environment": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "protocol"
-        ]
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Hello",
-        "description": "`hello` result.",
-        "type": "object",
-        "properties": {
-          "protocol": {
-            "description": "Protocol version spoken by the server.",
-            "type": "integer",
-            "format": "uint32",
-            "minimum": 0
-          },
-          "version": {
-            "description": "Server version.",
-            "type": "string"
-          },
-          "environment": {
-            "description": "The selected environment.",
-            "type": "string"
-          },
-          "host": {
-            "description": "Identity of the machine serving workspace paths.",
-            "$ref": "#/$defs/HostId"
-          }
-        },
-        "required": [
-          "protocol",
-          "version",
-          "environment",
-          "host"
-        ],
-        "$defs": {
-          "HostId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "not": {
-              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
-            }
-          }
-        }
-      }
-    },
     "environments.list": {
       "scopes": [
         "operator"
@@ -14703,7 +14633,7 @@
   "notification": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Notification",
-    "description": "Notifications pushed after hello.",
+    "description": "Notifications the server pushes on a session.",
     "oneOf": [
       {
         "type": "object",

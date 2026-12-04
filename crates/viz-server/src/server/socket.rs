@@ -1,4 +1,4 @@
-//! WebSocket hello, peer proxying, and incremental watches.
+//! WebSocket sessions, peer proxying, and incremental watches.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,21 +7,27 @@ use std::{
     time::Duration,
 };
 
-use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use axum::{
+    extract::{
+        WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::StatusCode,
+    response::Response as HttpResponse,
+};
+use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
-    time::timeout,
 };
 use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, TaskId, ThreadChange,
     ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, WorkspaceChange,
-    WorkspaceSnapshot,
+    WorkspaceSnapshot, upgrade,
 };
 
 use super::{
@@ -31,131 +37,15 @@ use super::{
 
 type Result<T, E = SessionError> = std::result::Result<T, E>;
 use crate::{
-    error::{Error, RequestError},
+    error::Error,
     rpc::{CallCtx, Principal, SessionHandler},
-    wire::{
-        EntryId, Hello, HelloParams, Id, Notification, Response, ThreadId, ThreadState, raw_params,
-    },
+    wire::{EntryId, Id, Notification, Response, ThreadId, ThreadState, raw_params},
     workspace::{Change, EntityChange, LiveUpdate, WatchLease},
 };
 
 const PAGE: usize = 500;
 const MAX_CONTROL_REQUESTS: usize = 32;
 const MAX_CHECKOUT_WATCHES: usize = 32;
-
-pub(super) async fn connect(
-    mut socket: WebSocket,
-    server: Arc<Server>,
-    principal: Principal,
-    delegation: bool,
-) -> Result<()> {
-    let Some(message) = read_hello(&mut socket, &server).await? else {
-        return Ok(());
-    };
-    let message = message.into_data();
-    let (request, hello) = match parse_request(&message) {
-        Ok(request) => {
-            if let Some(Route::Handshake(hello)) = route(request.method_name()) {
-                (request, hello)
-            } else {
-                session::send_hello(
-                    &mut socket,
-                    json_message(&Response::<Value>::new(
-                        request.id,
-                        Err(RequestError::HelloRequired.into()),
-                    ))?,
-                    &server.stop,
-                )
-                .await?;
-                return Ok(());
-            }
-        }
-        Err(error) => {
-            session::send_hello(
-                &mut socket,
-                json_message(&Response::<Value>::new(Id::Null, Err(error.into())))?,
-                &server.stop,
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-    let handshake = CallCtx::handshake(principal.clone());
-    let mut params = match handshake.params::<HelloParams>(raw_params(&request)) {
-        Ok(pair) => pair,
-        Err(error) => {
-            session::send_hello(
-                &mut socket,
-                json_message(&Response::<Value>::new(request.id, Err(error)))?,
-                &server.stop,
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-    let hello = hello(&server, &handshake, params.clone()).await?;
-    if hello.protocol != params.protocol {
-        session::send_hello(
-            &mut socket,
-            json_message(&Response::new(request.id, Ok(hello)))?,
-            &server.stop,
-        )
-        .await?;
-        return Ok(());
-    }
-    if let Some(environment) = params
-        .environment
-        .take()
-        .filter(|id| *id != server.environment)
-    {
-        if matches!(principal, Principal::Peer(_)) {
-            session::send_hello(
-                &mut socket,
-                json_message(&Response::<Value>::new(
-                    request.id,
-                    Err(Error::invalid(
-                        "peer connections cannot proxy to another environment",
-                    )),
-                ))?,
-                &server.stop,
-            )
-            .await?;
-            return Ok(());
-        }
-        return proxy(socket, &server, &environment, request.id, params, principal).await;
-    }
-    session::send_hello(
-        &mut socket,
-        json_message(&Response::new(request.id, Ok(hello)))?,
-        &server.stop,
-    )
-    .await?;
-    let ctx = if delegation {
-        CallCtx::peer(principal)
-    } else {
-        CallCtx::operator(principal)
-    };
-    local_session(socket, server, ctx).await
-}
-
-async fn read_hello(socket: &mut WebSocket, server: &Server) -> Result<Option<Message>> {
-    let read = async {
-        loop {
-            match socket.next().await.transpose()? {
-                Some(Message::Ping(_)) => socket.flush().await?,
-                Some(Message::Pong(_)) => {}
-                Some(Message::Close(_)) | None => return Ok(None),
-                message => return Ok(message),
-            }
-        }
-    };
-    tokio::select! {
-        () = server.stop.cancelled() => Ok(None),
-        message = timeout(session::HELLO_TIMEOUT, read) => {
-            message.map_err(|_| SessionError::Deadline("hello"))?
-        }
-    }
-}
 
 #[derive(Serialize)]
 struct NotificationFrame {
@@ -300,7 +190,11 @@ async fn refresh_watch(
     Ok(())
 }
 
-async fn local_session(socket: WebSocket, server: Arc<Server>, ctx: CallCtx) -> Result<()> {
+pub(super) async fn local_session(
+    socket: WebSocket,
+    server: Arc<Server>,
+    ctx: CallCtx,
+) -> Result<()> {
     let mut calls = JoinSet::new();
     let mut git_jobs = JoinSet::new();
     let result = session::run(socket, &server.stop, async |read, outgoing, content| {
@@ -441,9 +335,6 @@ async fn control_requests(
                             let handle = git_jobs.spawn(watch_checkout(Arc::clone(server), outgoing.clone(), job));
                             checkout.watches.insert(thread, handle);
                         }
-                    }
-                    Some(Route::Handshake(_)) => {
-                        outgoing.send(json_message(&Response::<Value>::new(request.id, Err(Error::invalid("hello already sent"))))?).await?;
                     }
                     _ if calls.len() >= MAX_CONTROL_REQUESTS => {
                         outgoing.send(json_message(&Response::<Value>::new(request.id, Err(Error::unavailable("too many requests in flight"))))?).await?;
@@ -864,129 +755,75 @@ async fn client_call(
     Ok(())
 }
 
-/// Why a peer did not accept a proxied hello.
-#[derive(Debug, thiserror::Error)]
-enum PeerHelloError {
-    #[error("unknown environment {0}")]
-    UnknownEnvironment(String),
-    #[error(transparent)]
-    Dial(#[from] viz_rpc::Error),
-    #[error("encoding the hello")]
-    Encode(#[from] serde_json::Error),
-    #[error("sending the hello to the peer")]
-    Send(#[source] SessionError),
-    #[error("the peer did not answer hello in time")]
-    Timeout,
-    #[error("the peer closed before hello")]
-    Closed,
-    #[error("the peer returned the wrong request ID")]
-    WrongId,
-    #[error("the peer rejected hello: {0}")]
-    Rejected(String),
-    #[error("the peer is environment {actual}, not {expected}")]
-    EnvironmentChanged { expected: String, actual: String },
+/// Proxies a user to peer `environment`: dials it before answering the
+/// upgrade, so a failure is the upgrade's error, then forwards frames both
+/// ways. The `101` describes the peer, as a direct connection would.
+pub(super) async fn proxy(
+    server: Arc<Server>,
+    ws: WebSocketUpgrade,
+    environment: String,
+    principal: Principal,
+) -> HttpResponse {
+    let Some(peer) = server.peers.get(&environment) else {
+        return super::refuse(
+            StatusCode::NOT_FOUND,
+            &[],
+            format!("unknown environment {environment}"),
+        );
+    };
+    let identity = viz_rpc::PeerIdentity {
+        source: &server.peers.local,
+        delegation: false,
+    };
+    let dialed = tokio::select! {
+        () = server.stop.cancelled() => {
+            return super::refuse(StatusCode::SERVICE_UNAVAILABLE, &[], "the server is stopping".into());
+        }
+        dialed = viz_rpc::dial(&peer.endpoint, Some(&environment), Some(identity)) => dialed,
+    };
+    let (link, hello) = match dialed {
+        Ok(pair) => pair,
+        Err(error) => {
+            // Relay what the caller needs to classify the failure as if it
+            // had dialed the peer itself.
+            let headers = match &error {
+                viz_rpc::Error::Protocol { server } => {
+                    vec![(upgrade::PROTOCOL, server.to_string())]
+                }
+                viz_rpc::Error::Environment { actual, .. } => {
+                    vec![(upgrade::ENVIRONMENT, actual.clone())]
+                }
+                _ => Vec::new(),
+            };
+            let status = if error.is_permanent() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            return super::refuse(status, &headers, viz_rpc::report(&error));
+        }
+    };
+    if !server.peers.reachable(&environment) {
+        server.peers.wake(&environment);
+    }
+    let response = ws.on_upgrade(move |socket| async move {
+        if let Err(error) = forward_peer(socket, link, &server, principal).await {
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "proxied client disconnected"
+            );
+        }
+    });
+    super::with_hello(response, &hello)
 }
 
-async fn connect_peer(
+async fn forward_peer(
+    socket: WebSocket,
+    link: viz_rpc::Socket,
     server: &Server,
-    environment: &str,
-    id: &Id<'_>,
-    params: &HelloParams,
-) -> Result<(viz_rpc::Socket, Hello), PeerHelloError> {
-    let peer = server
-        .peers
-        .get(environment)
-        .ok_or_else(|| PeerHelloError::UnknownEnvironment(environment.to_owned()))?;
-    let mut link = viz_rpc::dial(
-        &peer.endpoint,
-        Some(viz_rpc::PeerIdentity {
-            source: &server.peers.local,
-            destination: environment,
-            delegation: false,
-        }),
-    )
-    .await?;
-    session::send_hello(
-        &mut link,
-        PeerMessage::Text(
-            serde_json::to_string(&viz_protocol::rpc::Request::new(
-                id.clone(),
-                HelloParams::NAME,
-                params,
-            ))?
-            .into(),
-        ),
-        &server.stop,
-    )
-    .await
-    .map_err(PeerHelloError::Send)?;
-    let response = timeout(session::HELLO_TIMEOUT, link.next())
-        .await
-        .map_err(|_| PeerHelloError::Timeout)?
-        .ok_or(PeerHelloError::Closed)?
-        .map_err(|error| PeerHelloError::Send(error.into()))?;
-    let bytes = response.into_data();
-    let result: viz_protocol::rpc::Response<'_, Hello> = serde_json::from_slice(&bytes)?;
-    if result.id != *id {
-        return Err(PeerHelloError::WrongId);
-    }
-    let reply = result
-        .payload
-        .into_result()
-        .map_err(|error| PeerHelloError::Rejected(error.message))?;
-    if reply.environment != environment {
-        return Err(PeerHelloError::EnvironmentChanged {
-            expected: environment.to_owned(),
-            actual: reply.environment,
-        });
-    }
-    Ok((link, reply))
-}
-
-async fn proxy(
-    mut socket: WebSocket,
-    server: &Server,
-    environment: &str,
-    id: Id<'_>,
-    params: HelloParams,
     principal: Principal,
 ) -> Result<()> {
     let ctx = CallCtx::operator(principal);
-    let connected = tokio::select! {
-        () = server.stop.cancelled() => return Ok(()),
-        result = connect_peer(server, environment, &id, &params) => result,
-    };
-    let (link, response) = match connected {
-        Ok(pair) => pair,
-        Err(error) => {
-            let detail = viz_rpc::report(&error);
-            let response = match &error {
-                PeerHelloError::UnknownEnvironment(_) => Error::invalid(detail),
-                PeerHelloError::Dial(error) if error.is_permanent() => Error::invalid(detail),
-                _ => Error::unavailable(detail),
-            };
-            session::send_hello(
-                &mut socket,
-                json_message(&Response::<Value>::new(id, Err(response)))?,
-                &server.stop,
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-    let compatible = response.protocol == params.protocol;
-    if compatible && !server.peers.reachable(environment) {
-        server.peers.wake(environment);
-    }
-    session::send_hello(
-        &mut socket,
-        json_message(&Response::new(id, Ok(response)))?,
-        &server.stop,
-    )
-    .await?;
-    if !compatible {
-        return Ok(());
-    }
     let (peer_write, peer_read) = link.split();
     session::run(socket, &server.stop, async |mut from_client, to_client, content_to_client| {
         session::run_split(

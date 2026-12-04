@@ -1,4 +1,4 @@
-//! Shared WebSocket dialing, handshake, and request correlation.
+//! Shared WebSocket dialing, the upgrade handshake, and request correlation.
 
 use std::{
     collections::HashMap,
@@ -22,13 +22,18 @@ use tokio::{
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
+        Error as WsError, Message,
+        client::IntoClientRequest,
+        handshake::client::Response as UpgradeResponse,
+        http::{HeaderMap, HeaderValue},
+        protocol::WebSocketConfig,
     },
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Hello, HelloParams, Method, RPC_PATH,
-    rpc::{Id, Request, Response, RpcError},
+    Hello, HostId, Method, PROTOCOL_VERSION, RPC_PATH,
+    rpc::{Id, Request, RpcError},
+    upgrade,
 };
 
 use crate::{Endpoint, Error, Result, ssh::SshStream};
@@ -52,19 +57,23 @@ pub type Socket = WebSocketStream<Box<dyn Io>>;
 pub struct PeerIdentity<'a> {
     /// Environment initiating the connection.
     pub source: &'a str,
-    /// Environment receiving the connection.
-    pub destination: &'a str,
     /// Selects the peer RPC scope instead of the operator gateway.
     pub delegation: bool,
 }
 
-/// Upgrades a viz connection, optionally targeting a peer and asserting the
-/// source environment on local and SSH transports.
+/// Upgrades a viz connection to `environment` (the server's own when
+/// `None`), optionally as a peer, and returns the serving environment's
+/// [`Hello`] from the upgrade response. The upgrade is the whole handshake.
 ///
 /// # Errors
 ///
-/// Returns an error if the remote does not accept the WebSocket upgrade.
-pub async fn dial(endpoint: &Endpoint, peer: Option<PeerIdentity<'_>>) -> Result<Socket> {
+/// Returns an error if the remote does not accept the WebSocket upgrade,
+/// speaks another protocol, or is another environment.
+pub async fn dial(
+    endpoint: &Endpoint,
+    environment: Option<&str>,
+    peer: Option<PeerIdentity<'_>>,
+) -> Result<(Socket, Hello)> {
     let connect_error = |source: Box<dyn std::error::Error + Send + Sync>| Error::Connect {
         endpoint: endpoint.to_string(),
         source,
@@ -76,6 +85,23 @@ pub async fn dial(endpoint: &Endpoint, peer: Option<PeerIdentity<'_>>) -> Result
     let mut request = format!("ws://localhost{RPC_PATH}")
         .into_client_request()
         .map_err(|error| connect_error(error.into()))?;
+    let headers = request.headers_mut();
+    headers.insert(upgrade::PROTOCOL, HeaderValue::from(PROTOCOL_VERSION));
+    if let Some(environment) = environment {
+        headers.insert(
+            upgrade::ENVIRONMENT,
+            HeaderValue::from_str(environment).map_err(|error| connect_error(error.into()))?,
+        );
+    }
+    if let Some(PeerIdentity { source, delegation }) = peer {
+        if delegation {
+            headers.insert(upgrade::PEER_RPC, HeaderValue::from_static("1"));
+        }
+        headers.insert(
+            upgrade::PEER,
+            HeaderValue::from_str(source).map_err(|error| connect_error(error.into()))?,
+        );
+    }
     let stream: Box<dyn Io> = match endpoint {
         Endpoint::Unix { path } => {
             let stream = UnixStream::connect(path)
@@ -92,29 +118,15 @@ pub async fn dial(endpoint: &Endpoint, peer: Option<PeerIdentity<'_>>) -> Result
             Box::new(stream)
         }
     };
-    if let Some(PeerIdentity {
-        source,
-        destination,
-        delegation,
-    }) = peer
-    {
-        let headers = request.headers_mut();
-        headers.insert(
-            "x-viz-environment",
-            HeaderValue::from_str(destination).map_err(|error| connect_error(error.into()))?,
-        );
-        if delegation {
-            headers.insert("x-viz-peer-rpc", HeaderValue::from_static("1"));
-        }
-        headers.insert(
-            "x-viz-peer",
-            HeaderValue::from_str(source).map_err(|error| connect_error(error.into()))?,
-        );
-    }
     let upgrading = tokio_tungstenite::client_async_with_config(request, stream, Some(config));
     let result = tokio::time::timeout(Duration::from_secs(15), upgrading).await;
     match (result, ssh) {
-        (Ok(Ok((socket, _))), _) => Ok(socket),
+        (Ok(Ok((socket, response))), _) => {
+            let hello = hello(response.headers(), environment)?;
+            Ok((socket, hello))
+        }
+        // The server answered: its reason holds whatever the transport.
+        (Ok(Err(WsError::Http(response))), _) => Err(rejected(&response, environment)),
         (Ok(Err(error)), Some((destination, process))) => {
             Err(process.upgrade_error(destination, error).await)
         }
@@ -124,6 +136,72 @@ pub async fn dial(endpoint: &Endpoint, peer: Option<PeerIdentity<'_>>) -> Result
             permanent: false,
         }),
         (Err(error), None) => Err(connect_error(error.into())),
+    }
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// The serving environment from a `101` response, checked against what was
+/// asked for.
+fn hello(headers: &HeaderMap, expected: Option<&str>) -> Result<Hello> {
+    let protocol = header(headers, upgrade::PROTOCOL)
+        .and_then(|value| value.parse().ok())
+        .ok_or(Error::Upgrade(upgrade::PROTOCOL))?;
+    if protocol != PROTOCOL_VERSION {
+        return Err(Error::Protocol { server: protocol });
+    }
+    let environment = header(headers, upgrade::ENVIRONMENT)
+        .ok_or(Error::Upgrade(upgrade::ENVIRONMENT))?
+        .to_owned();
+    if let Some(expected) = expected
+        && expected != environment
+    {
+        return Err(Error::Environment {
+            expected: expected.to_owned(),
+            actual: environment,
+        });
+    }
+    Ok(Hello {
+        protocol,
+        version: header(headers, upgrade::VERSION)
+            .ok_or(Error::Upgrade(upgrade::VERSION))?
+            .to_owned(),
+        environment,
+        host: header(headers, upgrade::HOST)
+            .and_then(|value| HostId::try_from(value.to_owned()).ok())
+            .ok_or(Error::Upgrade(upgrade::HOST))?,
+    })
+}
+
+/// Why the server refused the upgrade.
+fn rejected(response: &UpgradeResponse, expected: Option<&str>) -> Error {
+    let headers = response.headers();
+    if let Some(server) = header(headers, upgrade::PROTOCOL).and_then(|value| value.parse().ok())
+        && server != PROTOCOL_VERSION
+    {
+        return Error::Protocol { server };
+    }
+    if let (Some(expected), Some(actual)) = (expected, header(headers, upgrade::ENVIRONMENT))
+        && expected != actual
+    {
+        return Error::Environment {
+            expected: expected.to_owned(),
+            actual: actual.to_owned(),
+        };
+    }
+    let status = response.status();
+    let message = response
+        .body()
+        .as_deref()
+        .map(String::from_utf8_lossy)
+        .map(|body| body.trim().to_owned())
+        .filter(|body| !body.is_empty())
+        .unwrap_or_else(|| status.to_string());
+    Error::Rejected {
+        status: status.as_u16(),
+        message,
     }
 }
 
@@ -145,43 +223,6 @@ pub fn rpc_error(method: &'static str, error: RpcError) -> Error {
             .data
             .and_then(|data| serde_json::from_value(data).ok()),
     }
-}
-
-async fn exchange_hello(ws: &mut Socket, params: &HelloParams) -> Result<Hello> {
-    timeout(SOCKET_WRITE_TIMEOUT, ws.send(request(0, params)?))
-        .await
-        .map_err(|_| Error::Closed)?
-        .map_err(|_| Error::Closed)?;
-    timeout(SOCKET_IDLE_TIMEOUT, async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let reply: Response<'_, Hello> =
-                        serde_json::from_str(text.as_str()).map_err(|source| Error::Decode {
-                            method: HelloParams::NAME,
-                            source,
-                        })?;
-                    if reply.id != Id::Number(0) {
-                        return Err(Error::Decode {
-                            method: HelloParams::NAME,
-                            source: serde_json::Error::io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "hello response ID mismatch",
-                            )),
-                        });
-                    }
-                    break reply
-                        .payload
-                        .into_result()
-                        .map_err(|error| rpc_error(HelloParams::NAME, error));
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                _ => return Err(Error::Closed),
-            }
-        }
-    })
-    .await
-    .map_err(|_| Error::Closed)?
 }
 
 /// Correlates frames with callers and wakes them on disconnect.
@@ -209,25 +250,11 @@ impl<V> Clone for Transport<V> {
 impl<V: Send + 'static> Transport<V> {
     pub async fn connect(
         endpoint: &Endpoint,
-        params: HelloParams,
+        environment: Option<&str>,
         peer: Option<PeerIdentity<'_>>,
         mut dispatch: impl FnMut(Message, &Pending<u64, V>) -> bool + Send + 'static,
     ) -> Result<(Self, Hello)> {
-        let mut ws = dial(endpoint, peer).await?;
-        let hello = exchange_hello(&mut ws, &params).await?;
-        if let Some(peer) = peer
-            && hello.environment != peer.destination
-        {
-            return Err(Error::Environment {
-                expected: peer.destination.to_owned(),
-                actual: hello.environment,
-            });
-        }
-        if hello.protocol != params.protocol {
-            return Err(Error::Protocol {
-                server: hello.protocol,
-            });
-        }
+        let (ws, hello) = dial(endpoint, environment, peer).await?;
         let pending = Arc::new(Pending(Mutex::new(Some(HashMap::new()))));
         let calls = Arc::clone(&pending);
         let (outgoing, mut rx) = mpsc::channel::<Message>(256);

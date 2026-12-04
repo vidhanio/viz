@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::{
     Extension, Router,
     extract::{Request as HttpRequest, State, WebSocketUpgrade},
-    http::{StatusCode, header::ORIGIN},
+    http::{HeaderMap, HeaderValue, StatusCode, header::ORIGIN},
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
     routing::get,
@@ -18,7 +18,9 @@ use futures_util::future::BoxFuture;
 use serde_json::value::RawValue;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{EnvironmentList, HostId, ListEnvironments, Method, RPC_PATH};
+use viz_protocol::{
+    EnvironmentList, Hello, HostId, ListEnvironments, Method, PROTOCOL_VERSION, RPC_PATH, upgrade,
+};
 
 use crate::{
     config::Config,
@@ -26,7 +28,7 @@ use crate::{
     error::{Error, RequestError},
     rpc::{self, CallCtx, Handler, Principal, handlers},
     tasks::Tasks,
-    wire::{Hello, HelloParams, Id, Request, encode},
+    wire::{Id, Request, encode},
     workspace::Workspace,
 };
 
@@ -50,13 +52,7 @@ async fn guard(
     if headers.contains_key(ORIGIN) {
         return (StatusCode::FORBIDDEN, "browser origin rejected").into_response();
     }
-    if headers
-        .get("x-viz-environment")
-        .is_some_and(|value| value.as_bytes() != server.environment.as_bytes())
-    {
-        return (StatusCode::BAD_REQUEST, "environment identity mismatch").into_response();
-    }
-    let principal = match headers.get("x-viz-peer") {
+    let principal = match headers.get(upgrade::PEER) {
         Some(value) => match value.to_str() {
             Ok(id) if crate::config::valid_name(id) && id != server.environment => {
                 Principal::Peer(Arc::from(id))
@@ -65,7 +61,7 @@ async fn guard(
         },
         None => Principal::Local,
     };
-    let delegation = headers.contains_key("x-viz-peer-rpc");
+    let delegation = headers.contains_key(upgrade::PEER_RPC);
     if delegation && !matches!(principal, Principal::Peer(_)) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -133,16 +129,20 @@ impl Server {
     }
 }
 
+impl Server {
+    /// This environment, as a `101` describes it.
+    fn hello(&self) -> Hello {
+        Hello {
+            protocol: PROTOCOL_VERSION,
+            version: VERSION.into(),
+            environment: self.environment.clone(),
+            host: self.host.clone(),
+        }
+    }
+}
+
 handlers! {
     Server {
-        HelloParams, sync |server, _| {
-            Ok(Hello {
-                protocol: viz_protocol::PROTOCOL_VERSION,
-                version: VERSION.into(),
-                environment: server.environment.clone(),
-                host: server.host.clone(),
-            })
-        }
         ListEnvironments, sync |server, _| {
             Ok(EnvironmentList { environments: server.peers.list() })
         }
@@ -153,14 +153,10 @@ type RpcResult<'a> = BoxFuture<'a, Result<Box<RawValue>, Error>>;
 type ServiceCall<C> = for<'a> fn(&'a C, &'a CallCtx, &'a str) -> RpcResult<'a>;
 type SessionCall<C> = for<'a> fn(&'a mut C, &'a CallCtx, &'a str) -> RpcResult<'a>;
 
-type HandshakeCall =
-    for<'a> fn(&'a Server, &'a CallCtx, HelloParams) -> BoxFuture<'a, Result<Hello, Error>>;
-
 enum Route {
     Service(ServiceCall<Server>),
     Subscription(SessionCall<socket::Subscriptions>),
     Checkout(SessionCall<socket::CheckoutWatches>),
-    Handshake(HandshakeCall),
 }
 
 async fn call_service<M: Method>(
@@ -172,11 +168,6 @@ async fn call_service<M: Method>(
 }
 
 macro_rules! route_entry {
-    (handshake, $method:ty) => {
-        Route::Handshake(|server, ctx, input| {
-            Box::pin(rpc::invoke::<$method>(server, ctx, || Ok(input)))
-        })
-    };
     (server, $method:ty) => {
         Route::Service(|server, ctx, raw| Box::pin(call_service::<$method>(server, ctx, raw)))
     };
@@ -215,22 +206,90 @@ macro_rules! routes {
 
 viz_protocol::with_methods!(routes);
 
+/// The upgrade is the whole handshake: it checks the protocol, picks this
+/// environment or a peer to proxy to, and answers with the serving
+/// environment's identity, so the socket carries only RPC traffic.
 async fn upgrade(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Extension(PeerRpc(delegation)): Extension<PeerRpc>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> HttpResponse {
-    ws.max_message_size(viz_protocol::limits::MAX_WS_FRAME)
-        .max_frame_size(viz_protocol::limits::MAX_WS_FRAME)
-        .on_upgrade(move |socket| async move {
-            if let Err(error) = socket::connect(socket, server, principal, delegation).await {
-                tracing::debug!(
-                    error = &error as &dyn std::error::Error,
-                    "client disconnected"
-                );
-            }
-        })
+    let ws = ws
+        .max_message_size(viz_protocol::limits::MAX_WS_FRAME)
+        .max_frame_size(viz_protocol::limits::MAX_WS_FRAME);
+    let protocol = headers
+        .get(upgrade::PROTOCOL)
+        .and_then(|value| value.to_str().ok()?.parse::<u32>().ok());
+    if protocol != Some(PROTOCOL_VERSION) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            &[(upgrade::PROTOCOL, PROTOCOL_VERSION.to_string())],
+            format!("this server speaks protocol {PROTOCOL_VERSION}"),
+        );
+    }
+    let target = match headers.get(upgrade::ENVIRONMENT).map(HeaderValue::to_str) {
+        None => None,
+        Some(Ok(id)) if id == server.environment => None,
+        Some(Ok(id)) => Some(id.to_owned()),
+        Some(Err(_)) => {
+            return refuse(StatusCode::BAD_REQUEST, &[], "invalid environment".into());
+        }
+    };
+    if let Some(target) = target {
+        // A peer reaches only this environment; only a user is proxied.
+        if matches!(principal, Principal::Peer(_)) {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                &[(upgrade::ENVIRONMENT, server.environment.clone())],
+                format!("this is environment {}, not {target}", server.environment),
+            );
+        }
+        return socket::proxy(server, ws, target, principal).await;
+    }
+    let hello = server.hello();
+    let ctx = if delegation {
+        CallCtx::peer(principal)
+    } else {
+        CallCtx::operator(principal)
+    };
+    let response = ws.on_upgrade(move |socket| async move {
+        if let Err(error) = socket::local_session(socket, server, ctx).await {
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "client disconnected"
+            );
+        }
+    });
+    with_hello(response, &hello)
+}
+
+/// Describes the serving environment on a `101`.
+fn with_hello(mut response: HttpResponse, hello: &Hello) -> HttpResponse {
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (upgrade::PROTOCOL, hello.protocol.to_string()),
+        (upgrade::VERSION, hello.version.clone()),
+        (upgrade::ENVIRONMENT, hello.environment.clone()),
+        (upgrade::HOST, hello.host.to_string()),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.insert(name, value);
+        }
+    }
+    response
+}
+
+/// Refuses an upgrade: `4xx` when retrying cannot help, `5xx` when it may.
+fn refuse(status: StatusCode, headers: &[(&'static str, String)], reason: String) -> HttpResponse {
+    let mut response = (status, reason).into_response();
+    for (name, value) in headers {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            response.headers_mut().insert(*name, value);
+        }
+    }
+    response
 }
 
 fn parse_request(data: &[u8]) -> Result<Request<'_>, RequestError> {

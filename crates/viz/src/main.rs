@@ -57,7 +57,7 @@ enum Command {
     },
     /// Print the config file location and the effective server connection.
     Config,
-    /// Connect to the server and print its `hello`.
+    /// Connect to the server and print its identity and protocol.
     Status,
     /// Delegate to subagents and manage them. Agents viz runs use this to
     /// spawn their own subagents.

@@ -56,7 +56,7 @@ impl Driver {
     /// # Errors
     ///
     /// See [`Client::connect`].
-    pub async fn connect(endpoint: &Endpoint, environment: Option<String>) -> Result<Self> {
+    pub async fn connect(endpoint: &Endpoint, environment: Option<&str>) -> Result<Self> {
         let connection = Client::connect(endpoint, environment).await?;
         Ok(Self {
             connection,

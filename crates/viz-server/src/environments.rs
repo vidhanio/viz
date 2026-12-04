@@ -367,12 +367,11 @@ impl PeerLink {
             self.state.send_replace(LinkState::Connecting);
             let identity = PeerIdentity {
                 source: &self.local,
-                destination: &self.id,
                 delegation: true,
             };
             let dial = timeout(
                 CONNECT_TIMEOUT,
-                Client::connect_peer(&self.endpoint, identity),
+                Client::connect_peer(&self.endpoint, &self.id, identity),
             );
             let connected = tokio::select! {
                 biased;
