@@ -51,6 +51,10 @@ pub enum Error {
     NoEarlierThread,
     #[error("the thread started without a run")]
     NoRun,
+    #[error("the server refused the prompt: {0}")]
+    Rejected(String),
+    #[error("lost the connection before the server confirmed the prompt; it may still run")]
+    Unconfirmed,
 
     #[error("no delegating thread: pass --parent, or run this from an agent viz started")]
     NoParent,

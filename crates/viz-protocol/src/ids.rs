@@ -244,6 +244,12 @@ impl BlobDigest {
 }
 
 impl IdempotencyKey {
+    /// A new unique key.
+    #[must_use]
+    pub fn generate() -> Self {
+        Uuid::now_v7().into()
+    }
+
     fn is_valid(value: &str) -> bool {
         valid_bounded_key(value)
     }

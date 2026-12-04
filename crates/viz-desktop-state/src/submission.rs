@@ -1,6 +1,8 @@
 //! Composer submissions survive the connection that transports them.
 
-pub use viz_client::core::{Submission, SubmissionKey, SubmissionOutcome, fingerprint};
+pub use viz_client::core::{
+    Submission, SubmissionKey, SubmissionOutcome, fingerprint, submission_id,
+};
 use viz_client::protocol::ThreadId;
 
 use super::{AttachmentTarget, DraftData, NewThread};

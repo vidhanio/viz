@@ -6,8 +6,10 @@ use std::{
 };
 
 use viz_client::{
-    Driver, Endpoint, placement,
-    protocol::{CreateProject, ListProjects, ListThreads, Prompt, SendInput, ThreadId},
+    Driver, Endpoint,
+    core::{Submission, SubmissionOutcome},
+    placement,
+    protocol::{IdempotencyKey, ListProjects, ListThreads, Prompt, SendInput, ThreadId},
 };
 
 use crate::error::{Error, Result};
@@ -76,31 +78,31 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> Result<(
         }
         None => None,
     };
-    let (thread, run) = if let Some(thread) = thread {
-        let run = client
-            .request(&SendInput {
-                thread,
-                prompt: Some(Prompt::new(text)),
-                request_id: None,
-            })
-            .await?
-            .run;
-        (thread, run)
+    let prompt = Some(Prompt::new(text));
+    let submission = if let Some(thread) = thread {
+        Submission::Send(SendInput {
+            thread,
+            prompt,
+            request_id: None,
+        })
     } else {
-        let project = match (project, register) {
-            (Some(path), true) => Some(
-                client
-                    .request(&CreateProject { path, name: None })
-                    .await?
-                    .project
-                    .path,
-            ),
-            (project, _) => project,
-        };
-        let mut launch = target.settings.launch(Some(Prompt::new(text)));
+        let mut launch = target.settings.launch(prompt);
         launch.placement.project = project;
-        let launched = client.request(&launch).await?;
-        (launched.thread, launched.run.ok_or(Error::NoRun)?)
+        Submission::Launch {
+            launch: Box::new(launch),
+            register,
+        }
+    };
+    let (thread, run) = match submission
+        .submit(&client.requests(), IdempotencyKey::generate(), &[])
+        .await
+    {
+        SubmissionOutcome::Created(launched) => {
+            (launched.thread, launched.run.ok_or(Error::NoRun)?)
+        }
+        SubmissionOutcome::Sent(sent) => (thread.ok_or(Error::NoRun)?, sent.run),
+        SubmissionOutcome::Rejected(detail) => return Err(Error::Rejected(detail)),
+        SubmissionOutcome::Unknown => return Err(Error::Unconfirmed),
     };
     let answer = crate::cli::wait_run(&client, thread, Some(run)).await?;
     writeln!(io::stdout().lock(), "{answer}")?;

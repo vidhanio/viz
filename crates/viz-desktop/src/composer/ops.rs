@@ -5,10 +5,10 @@ use std::{mem, time::Duration};
 
 use rune::{TextEdit, Tx};
 use viz_client::{
-    Error,
     commands::Surface,
     protocol::{
-        FileRoot, Prompt, PromptRef, SearchFiles, SendInput, StopScope, StopThread, ThreadId,
+        FileRoot, Launched, Prompt, PromptRef, SearchFiles, SendInput, StopScope, StopThread,
+        ThreadId,
     },
 };
 
@@ -446,7 +446,14 @@ impl Desktop {
             params.placement.harness = harness;
             let identity = submission::fingerprint(&environment, &params);
             let target = SubmissionTarget::Launch(Box::new(thread.clone()));
-            (target, Submission::Launch(Box::new(params)), identity)
+            (
+                target,
+                Submission::Launch {
+                    launch: Box::new(params),
+                    register: false,
+                },
+                identity,
+            )
         } else if let Some(thread) = self.model.selection.selected() {
             if submitted.attachments.is_empty() {
                 self.model
@@ -467,12 +474,7 @@ impl Desktop {
         } else {
             return;
         };
-        let id = submitted
-            .retry_submission
-            .as_ref()
-            .filter(|(_, previous)| *previous == fingerprint)
-            .map_or_else(|| uuid::Uuid::new_v4().into(), |(id, _)| id.clone());
-        submitted.retry_submission = Some((id.clone(), fingerprint));
+        let id = submission::submission_id(&mut submitted.retry_submission, fingerprint);
         let key = SubmissionKey {
             environment,
             target: target.destination(),
@@ -505,67 +507,10 @@ impl Desktop {
         attachments: Vec<DraftAttachment>,
         tx: &mut Tx,
     ) {
-        let key_req = key.clone();
+        let id = key.id.clone();
         let key_done = key.clone();
         let sent = self.spawn_rpc(
-            move |live| async move {
-                let result = async {
-                    match request {
-                        Submission::Launch(mut params) => {
-                            params.request_id = Some(key_req.id.clone());
-                            if let Some(prompt) = &mut params.prompt {
-                                viz_client::core::stage_prompt_attachments(
-                                    &live.client,
-                                    &attachments,
-                                    prompt,
-                                )
-                                .await?;
-                            }
-                            live.client
-                                .request(params.as_ref())
-                                .await
-                                .map(|reply| SubmissionOutcome::Created(reply.thread))
-                        }
-                        Submission::Send(mut input) => {
-                            input.request_id = Some(key_req.id.clone());
-                            if let Some(prompt) = &mut input.prompt {
-                                viz_client::core::stage_prompt_attachments(
-                                    &live.client,
-                                    &attachments,
-                                    prompt,
-                                )
-                                .await?;
-                            }
-                            live.client
-                                .request(&input)
-                                .await
-                                .map(|_| SubmissionOutcome::Sent)
-                        }
-                    }
-                }
-                .await;
-                match result {
-                    Ok(outcome) => outcome,
-                    Err(Error::Closed) => SubmissionOutcome::Unknown,
-                    Err(
-                        error @ Error::Rpc {
-                            code:
-                                viz_client::protocol::rpc::ErrorCode::INVALID_PARAMS
-                                | viz_client::protocol::rpc::ErrorCode::NOT_FOUND
-                                | viz_client::protocol::rpc::ErrorCode::UNAUTHORIZED
-                                | viz_client::protocol::rpc::ErrorCode::METHOD_NOT_FOUND,
-                            ..
-                        },
-                    ) => SubmissionOutcome::Rejected(viz_client::report(&error)),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = &error as &dyn std::error::Error,
-                            "submission outcome unknown"
-                        );
-                        SubmissionOutcome::Unknown
-                    }
-                }
-            },
+            move |live| async move { request.submit(&live.client, id, &attachments).await },
             move |desktop, tx, outcome| desktop.finish_submission_direct(key_done, outcome, tx),
         );
         if !sent {
@@ -583,7 +528,7 @@ impl Desktop {
             return;
         };
         match outcome {
-            SubmissionOutcome::Created(thread) => {
+            SubmissionOutcome::Created(Launched { thread, .. }) => {
                 if let SubmissionTarget::Launch(draft) = pending.target {
                     self.write_draft(draft.id, None);
                     if self
@@ -608,7 +553,7 @@ impl Desktop {
                     }
                 }
             }
-            SubmissionOutcome::Sent => {}
+            SubmissionOutcome::Sent(_) => {}
             SubmissionOutcome::Rejected(detail) => {
                 pending.draft.retry_submission = None;
                 self.restore_submission_direct(key.environment, pending);

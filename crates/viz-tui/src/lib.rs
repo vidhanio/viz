@@ -33,13 +33,12 @@ use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
     Client, Endpoint, Error, SessionEvent, SessionHandle,
-    core::{Change, DraftAttachment, SessionId, Ticket},
+    core::{Change, SessionId, Ticket},
     placement,
     protocol::{
-        CreateProject, EntryAnchor, EntryData, EntryId, GitFailure, HarnessOptions, ListBranches,
-        ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListWorktrees, Method,
-        Prompt, ReadGitDiff, RemoveQueuedInput, SearchFiles, SearchThreads, StopThread, ThreadId,
-        limits,
+        EntryAnchor, EntryData, EntryId, GitFailure, HarnessOptions, ListBranches, ListEntries,
+        ListEnvironments, ListHarnessSessions, ListHarnesses, ListWorktrees, Method, ReadGitDiff,
+        RemoveQueuedInput, SearchFiles, SearchThreads, StopThread, ThreadId, limits,
     },
 };
 
@@ -540,8 +539,7 @@ impl Session<'_> {
 
 const fn job_action(job: &Job) -> &'static str {
     match job {
-        Job::Launch { .. } => "launch",
-        Job::Send { .. } => "send",
+        Job::Submit { .. } => "submit",
         Job::Stop(_) => "interrupt",
         Job::Answer(_) => "answer",
         Job::Configure(_) => "change the setting",
@@ -620,16 +618,14 @@ async fn unqueue(
 async fn execute(client: Client, job: Job) -> Outcome {
     let action = job_action(&job);
     let result = match job {
-        Job::Launch {
-            launch,
-            register,
+        Job::Submit {
+            id,
+            submission,
             attachments,
-        } => launch_job(&client, *launch, register, &attachments).await,
-        Job::Send {
-            thread,
-            prompt,
-            attachments,
-        } => send_job(&client, thread, prompt, &attachments).await,
+        } => Ok(Outcome::Submitted {
+            outcome: submission.submit(&client, id.clone(), &attachments).await,
+            id,
+        }),
         Job::Stop(thread) => {
             done(
                 &client,
@@ -826,37 +822,6 @@ async fn search_threads(client: &Client, query: String) -> Result<Outcome, Error
             query,
             hits: found.hits,
         })
-}
-
-async fn launch_job(
-    client: &Client,
-    mut launch: viz_client::protocol::LaunchThread,
-    register: Option<String>,
-    attachments: &[DraftAttachment],
-) -> Result<Outcome, Error> {
-    if let Some(prompt) = launch.prompt.as_mut() {
-        viz_client::core::stage_prompt_attachments(client, attachments, prompt).await?;
-    }
-    if let Some(path) = register {
-        let project = client.request(&CreateProject { path, name: None }).await?;
-        launch.placement.project = Some(project.project.path);
-    }
-    client.request(&launch).await.map(Outcome::Launched)
-}
-
-async fn send_job(
-    client: &Client,
-    thread: ThreadId,
-    mut prompt: Prompt,
-    attachments: &[DraftAttachment],
-) -> Result<Outcome, Error> {
-    viz_client::core::stage_prompt_attachments(client, attachments, &mut prompt).await?;
-    let send = viz_client::protocol::SendInput {
-        thread,
-        prompt: Some(prompt),
-        request_id: None,
-    };
-    done(client, &send).await
 }
 
 async fn list_all_branches(client: &Client, project: String) -> Result<Outcome, Error> {

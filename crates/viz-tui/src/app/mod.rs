@@ -5,7 +5,7 @@
 //! current thread's full transcript in memory for whole-document rendering.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -13,14 +13,17 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use viz_client::{
-    core::{Change, DraftAttachment, codec},
+    core::{
+        Change, DraftAttachment, DraftData, Submission, SubmissionOutcome, codec, fingerprint,
+        submission_id,
+    },
     protocol::{
         AnswerRequest, CancelChild, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
         EntryPage, Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff,
-        GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession, LaunchThread,
-        Launched, MoveThread, Moved, OptionValue, Prompt, PromptAttachment, PromptRef, QueuedInput,
+        GitStatus, Harness, HarnessRequestId, HarnessSession, IdempotencyKey, ImportSession,
+        Launched, MoveThread, Moved, OptionValue, PromptAttachment, PromptRef, QueuedInput,
         RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft, SearchHit,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
+        SendInput, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
         UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
@@ -89,19 +92,23 @@ pub enum Effect {
     Quit,
 }
 
+/// A prompt on its way to the server.
+#[derive(Debug)]
+struct Submitted {
+    /// The thread it was sent to; `None` for a launch.
+    thread: Option<ThreadId>,
+    draft: DraftData,
+    attachments: Vec<DraftAttachment>,
+    fingerprint: [u8; 32],
+}
+
 /// A request the run loop sends on the app's behalf.
 #[derive(Debug)]
 pub enum Job {
-    /// Registers `register` as a project if set, stages `attachments`, then
-    /// launches.
-    Launch {
-        launch: Box<LaunchThread>,
-        register: Option<String>,
-        attachments: Vec<DraftAttachment>,
-    },
-    Send {
-        thread: ThreadId,
-        prompt: Prompt,
+    /// Stages `attachments` and submits a prompt once under `id`.
+    Submit {
+        id: IdempotencyKey,
+        submission: Submission,
         attachments: Vec<DraftAttachment>,
     },
     Stop(ThreadId),
@@ -175,7 +182,11 @@ pub enum Job {
 /// A finished [`Job`].
 #[derive(Debug)]
 pub enum Outcome {
-    Launched(Launched),
+    /// How the submission under `id` ended.
+    Submitted {
+        id: IdempotencyKey,
+        outcome: SubmissionOutcome,
+    },
     Imported(Launched),
     /// The server's harness list, answering the request issued as
     /// `generation`.
@@ -364,6 +375,12 @@ pub struct App {
     effects: Vec<Effect>,
     /// A launch is in flight.
     pub launching: bool,
+    /// Prompts on their way to the server, kept to put back in the editor
+    /// when one fails.
+    submissions: HashMap<IdempotencyKey, Submitted>,
+    /// The key of a submission whose outcome is unknown, reused when the
+    /// same prompt is submitted again so the server runs it once.
+    retry: Option<(IdempotencyKey, [u8; 32])>,
     /// The submitted prompt, shown until its entry arrives.
     pub pending_prompt: Option<String>,
     quit_armed: Option<Instant>,
@@ -420,6 +437,8 @@ impl App {
             control: Vec::new(),
             effects: Vec::new(),
             launching: false,
+            submissions: HashMap::new(),
+            retry: None,
             pending_prompt: None,
             quit_armed: None,
             focused: true,
@@ -611,14 +630,7 @@ impl App {
 
     pub fn on_outcome(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Launched(launched) => {
-                self.launching = false;
-                self.settings.register = false;
-                self.clear_launch_draft();
-                self.thread = Some(launched.thread);
-                self.state = None;
-                self.effects.push(Effect::Watch(launched.thread));
-            }
+            Outcome::Submitted { id, outcome } => self.on_submitted(id, outcome),
             Outcome::Imported(launched) => {
                 self.switch_to(launched.thread, None);
                 self.flash("Imported session");
@@ -734,14 +746,6 @@ impl App {
     }
 
     fn on_failed(&mut self, action: &'static str, error: &str) {
-        if action == "launch" {
-            self.launching = false;
-            if let Some(prompt) = self.pending_prompt.take()
-                && self.editor.is_empty()
-            {
-                self.editor.set_text(prompt);
-            }
-        }
         self.say(Line::styled(
             format!("✗ Couldn’t {action}: {error}"),
             theme::error(),
@@ -1440,6 +1444,7 @@ impl App {
             return;
         }
         let draft = self.editor.submit_draft();
+        let submitted = draft.clone();
         let text = &draft.text;
         if !text.trim().is_empty() {
             self.effects.push(Effect::Remember(text.to_owned()));
@@ -1463,37 +1468,110 @@ impl App {
         } else {
             draft.text
         };
-        if let Some(thread) = self.thread {
+        let environment = &self.ctx.environment;
+        let (submission, fingerprint) = if let Some(thread) = self.thread {
             // Input to a working thread waits in its queue, which the server
             // publishes; only an idle thread's prompt shows as pending.
             if !self.working() {
                 self.pending_prompt = Some(pending_display);
             }
-            self.effects.push(Effect::Job(Job::Send {
+            let input = SendInput {
                 thread,
-                prompt,
-                attachments,
-            }));
-            self.flush_draft();
+                prompt: Some(prompt),
+                request_id: None,
+            };
+            let fingerprint = fingerprint(environment, &input);
+            (Submission::Send(input), fingerprint)
         } else {
-            self.launch(prompt, pending_display, attachments);
+            let launch = self.settings.launch(Some(prompt));
+            let fingerprint = fingerprint(environment, &(&launch, self.settings.register));
+            self.launching = true;
+            self.pending_prompt = Some(pending_display);
+            let submission = Submission::Launch {
+                launch: Box::new(launch),
+                register: self.settings.register,
+            };
+            (submission, fingerprint)
+        };
+        let id = submission_id(&mut self.retry, fingerprint);
+        self.submissions.insert(
+            id.clone(),
+            Submitted {
+                thread: self.thread,
+                draft: submitted,
+                attachments: attachments.clone(),
+                fingerprint,
+            },
+        );
+        self.effects.push(Effect::Job(Job::Submit {
+            id,
+            submission,
+            attachments,
+        }));
+        if self.thread.is_some() {
+            self.flush_draft();
         }
     }
 
-    fn launch(&mut self, prompt: Prompt, text: String, attachments: Vec<DraftAttachment>) {
-        let launch = self.settings.launch(Some(prompt));
-        let register = self
-            .settings
-            .register
-            .then(|| self.settings.project.clone())
-            .flatten();
-        self.launching = true;
-        self.pending_prompt = Some(text);
-        self.effects.push(Effect::Job(Job::Launch {
-            launch: Box::new(launch),
-            register,
-            attachments,
-        }));
+    fn on_submitted(&mut self, id: IdempotencyKey, outcome: SubmissionOutcome) {
+        let Some(submitted) = self.submissions.remove(&id) else {
+            return;
+        };
+        if submitted.thread.is_none() {
+            self.launching = false;
+        }
+        let action = if submitted.thread.is_some() {
+            "send"
+        } else {
+            "start the thread"
+        };
+        match outcome {
+            SubmissionOutcome::Created(Launched { thread, .. }) => {
+                self.retry = None;
+                self.settings.register = false;
+                self.clear_launch_draft();
+                self.thread = Some(thread);
+                self.state = None;
+                self.effects.push(Effect::Watch(thread));
+            }
+            SubmissionOutcome::Sent(_) => {
+                if self.retry.as_ref().is_some_and(|(retry, _)| *retry == id) {
+                    self.retry = None;
+                }
+            }
+            SubmissionOutcome::Rejected(error) => {
+                self.restore_submission(submitted, None);
+                self.say(Line::styled(
+                    format!("✗ Couldn’t {action}: {error}"),
+                    theme::error(),
+                ));
+            }
+            SubmissionOutcome::Unknown => {
+                self.restore_submission(submitted, Some(id));
+                self.say(Line::styled(
+                    format!(
+                        "✗ Couldn’t confirm the server got it, so it’s back in the editor. \
+                         Submit it unchanged to {action}; it won’t run twice."
+                    ),
+                    theme::error(),
+                ));
+            }
+        }
+    }
+
+    /// Puts a failed submission back in an empty editor for the thread it
+    /// was meant for. `retry` keeps its key, for an outcome that is unknown.
+    fn restore_submission(&mut self, submitted: Submitted, retry: Option<IdempotencyKey>) {
+        self.pending_prompt = None;
+        if self.thread != submitted.thread
+            || !self.editor.is_empty()
+            || !self.attachments.is_empty()
+        {
+            return;
+        }
+        self.editor.set_draft(submitted.draft);
+        self.attachments = submitted.attachments;
+        self.retry = retry.map(|id| (id, submitted.fingerprint));
     }
 
     fn stop(&mut self) {
@@ -1553,15 +1631,52 @@ pub mod tests {
         app.editor.insert("hello");
         app.submit();
         let effects = app.take_effects();
-        let Some(Effect::Job(Job::Launch {
-            launch, register, ..
+        let Some(Effect::Job(Job::Submit {
+            submission: Submission::Launch { launch, register },
+            ..
         })) = effects.last()
         else {
             panic!("expected a launch, got {effects:?}");
         };
-        assert_eq!(register.as_deref(), Some("/tmp/project"));
+        assert!(*register);
         assert_eq!(launch.placement.project.as_deref(), Some("/tmp/project"));
         assert_eq!(app.pending_prompt.as_deref(), Some("hello"));
+    }
+
+    /// A prompt whose outcome is unknown comes back to the editor, and an
+    /// unchanged resubmission reuses its key so the server runs it once.
+    #[test]
+    fn an_unknown_submission_retries_under_the_same_key() {
+        fn submitted(app: &mut App) -> IdempotencyKey {
+            app.take_effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Job(Job::Submit { id, .. }) => Some(id),
+                    _ => None,
+                })
+                .expect("a submission")
+        }
+
+        let mut app = app();
+        app.thread = Some(ThreadId::from_u128(1));
+        app.take_effects();
+        app.submit_text("hello");
+        let first = submitted(&mut app);
+        assert!(app.editor.is_empty());
+        app.on_outcome(Outcome::Submitted {
+            id: first.clone(),
+            outcome: SubmissionOutcome::Unknown,
+        });
+        assert_eq!(app.editor.text(), "hello");
+        app.submit();
+        assert_eq!(submitted(&mut app), first);
+        app.on_outcome(Outcome::Submitted {
+            id: first.clone(),
+            outcome: SubmissionOutcome::Unknown,
+        });
+        app.editor.insert(" again");
+        app.submit();
+        assert_ne!(submitted(&mut app), first);
     }
 
     #[test]

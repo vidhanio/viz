@@ -18,7 +18,9 @@ pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
 pub use draft::{DraftWrite, DraftWrites, stage_prompt_attachments, thread_draft, write_draft};
 pub use overlay::{Overlay, PendingEdit};
 pub use scope::{SessionId, ThreadWatch, WatchPhase};
-pub use submission::{AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint};
+pub use submission::{
+    AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint, submission_id,
+};
 pub use ticket::Ticket;
 use viz_protocol::{
     Delta, GitSnapshot, GitStatus, Notification, Snapshot, StreamId, ThreadChange, ThreadId,
