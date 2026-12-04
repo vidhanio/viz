@@ -456,6 +456,23 @@ impl App {
         )
     }
 
+    /// The checkout a new thread would launch in, as the server resolves the
+    /// chosen one against the registered project's default. Without a
+    /// registered project, only the explicit choice.
+    pub fn launch_checkout(&self) -> Option<WorktreeTarget> {
+        let chosen = self.settings.worktree.as_ref();
+        if self.settings.register {
+            return chosen.cloned();
+        }
+        let project = self.settings.project.as_deref();
+        project
+            .and_then(|path| self.workspace.as_ref()?.project(path))
+            .map_or_else(
+                || chosen.cloned(),
+                |project| Some(project.settings.checkout(chosen)),
+            )
+    }
+
     /// Lists the project's worktrees, or offers the two choices that need no
     /// list when the project is not registered yet.
     pub(super) fn open_worktrees(&mut self) {
@@ -482,6 +499,8 @@ impl App {
             .and_then(|state| state.worktree.as_ref())
             .map(|worktree| worktree.path.clone());
         let chosen = self.settings.worktree.as_ref();
+        let effective = self.launch_checkout();
+        let explicit_base = matches!(chosen, Some(WorktreeTarget::New { base: Some(_), .. }));
         let mut items = vec![
             Item {
                 label: "Project checkout".to_owned(),
@@ -489,7 +508,7 @@ impl App {
                 preview: None,
                 current: match launched {
                     Some(_) => current_path.is_none(),
-                    None => matches!(chosen, None | Some(WorktreeTarget::Local)),
+                    None => matches!(effective, None | Some(WorktreeTarget::Local)),
                 },
                 value: Choice::Worktree(WorktreeTarget::Local),
             },
@@ -498,7 +517,8 @@ impl App {
                 detail: "a new branch from the checkout's HEAD".to_owned(),
                 preview: None,
                 current: launched.is_none()
-                    && matches!(chosen, Some(WorktreeTarget::New { base: None, .. })),
+                    && !explicit_base
+                    && matches!(effective, Some(WorktreeTarget::New { .. })),
                 value: Choice::Worktree(WorktreeTarget::New {
                     base: None,
                     branch: None,
@@ -510,8 +530,7 @@ impl App {
                 label: "New worktree from branch…".to_owned(),
                 detail: "choose a local or remote base branch".to_owned(),
                 preview: None,
-                current: launched.is_none()
-                    && matches!(chosen, Some(WorktreeTarget::New { base: Some(_), .. })),
+                current: launched.is_none() && explicit_base,
                 value: Choice::PickBranch { project },
             });
         }
@@ -535,7 +554,7 @@ impl App {
                 preview: None,
                 current: match launched {
                     Some(_) => current_path.as_deref() == Some(worktree.path.as_str()),
-                    None => matches!(chosen, Some(WorktreeTarget::Existing { path }) if *path == worktree.path),
+                    None => matches!(&effective, Some(WorktreeTarget::Existing { path }) if *path == worktree.path),
                 },
                 value: Choice::Worktree(WorktreeTarget::Existing {
                     path: worktree.path.clone(),

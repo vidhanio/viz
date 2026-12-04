@@ -46,16 +46,22 @@ impl Workspace {
         )
     }
 
-    /// Resolves `target` in `project`'s repository. `source` is the checkout
-    /// a new worktree branches from by default, and `title` names its branch.
+    /// Resolves `target` in `project`'s repository, inheriting the project's
+    /// default checkout when it is `None`. `source` is the checkout a new
+    /// worktree branches from by default, and `title` names its branch.
     pub(super) async fn place(
         &self,
         project: &str,
         source: &Path,
-        target: &WorktreeTarget,
+        target: Option<&WorktreeTarget>,
         title: &str,
     ) -> Result<Placement, Error> {
-        match target {
+        let owned = project.to_owned();
+        let settings = self
+            .db
+            .read(move |db| Ok(store::StoredProject::require(db, &owned)?.settings))
+            .await?;
+        match settings.checkout(target) {
             WorktreeTarget::Local => Ok(Placement {
                 checkout: Checkout {
                     cwd: project.to_owned(),
@@ -63,19 +69,14 @@ impl Workspace {
                 },
                 created: None,
             }),
-            WorktreeTarget::Existing { path } => worktree::existing(source, path).await,
+            WorktreeTarget::Existing { path } => worktree::existing(source, &path).await,
             WorktreeTarget::New { base, branch } => {
-                let project = project.to_owned();
-                let preferences = self
-                    .db
-                    .read(move |db| Ok(store::StoredProject::require(db, &project)?.settings))
-                    .await?;
                 worktree::create(
                     &self.worktrees,
                     source,
-                    base.as_deref().or(preferences.base_branch.as_deref()),
+                    base.as_deref(),
                     branch.as_deref(),
-                    preferences.branch_prefix.as_deref(),
+                    settings.branch_prefix.as_deref(),
                     title,
                 )
                 .await
@@ -224,7 +225,7 @@ impl Workspace {
         self.jobs
             .spawn(async move {
                 let placement = workspace
-                    .place(&project, Path::new(&source), &args.worktree, &title)
+                    .place(&project, Path::new(&source), Some(&args.worktree), &title)
                     .await?;
                 if placement.checkout == binding.checkout {
                     return Ok(moved(placement.checkout).await);

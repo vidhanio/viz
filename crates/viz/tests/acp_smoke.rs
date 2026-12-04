@@ -18,11 +18,12 @@ use viz_client::{
     core::Change,
     driver::Driver,
     protocol::{
-        Body, ContentVariant, DeleteThread, EntryAnchor, EntryData, Harness, HarnessOptions,
-        IdempotencyKey, ImportSession, LaunchThread, ListEntries, ListHarnessSessions,
-        ListHarnesses, ListThreads, OptionRole, PROTOCOL_VERSION, Prompt, PromptRef, RPC_PATH,
-        ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState, SendInput, StopScope,
-        StopThread, ThreadId, WaitThread, upgrade,
+        Body, ContentVariant, CreateProject, DefaultCheckout, DeleteThread, EntryAnchor, EntryData,
+        Harness, HarnessOptions, IdempotencyKey, ImportSession, LaunchThread, ListEntries,
+        ListHarnessSessions, ListHarnesses, ListThreads, OptionRole, PROTOCOL_VERSION, Placement,
+        ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadThreadState, RemoveQueuedInput,
+        RunErrorKind, RunState, SendInput, StopScope, StopThread, ThreadId, UpdateProject,
+        WaitThread, WorktreeTarget, upgrade,
     },
 };
 
@@ -692,6 +693,88 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("model probe test timed out")?
+}
+
+/// A launch that leaves the checkout to inherit follows the project's default,
+/// and an explicit `Local` overrides a new-worktree default.
+#[tokio::test]
+async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let repo = daemon.root.path().join("repo");
+    fs::create_dir(&repo)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "viz"],
+        &["config", "user.email", "viz@example.invalid"],
+        &["commit", "-q", "--allow-empty", "-m", "initial"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .context("running git")?;
+        ensure!(status.success(), "git {} failed", args.join(" "));
+    }
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let project = client
+            .request(&CreateProject {
+                path: repo.to_str().context("UTF-8 path")?.to_owned(),
+                name: None,
+            })
+            .await?
+            .project
+            .path;
+        client
+            .request(&UpdateProject {
+                project: project.clone(),
+                name: None,
+                changes: Some(ProjectSettingsPatch {
+                    default_checkout: Some(DefaultCheckout::NewWorktree),
+                    ..ProjectSettingsPatch::default()
+                }),
+            })
+            .await?;
+        let launch = |worktree| LaunchThread {
+            placement: Placement {
+                project: Some(project.clone()),
+                worktree,
+                ..Placement::default()
+            },
+            ..LaunchThread::default()
+        };
+        let local = client
+            .request(&launch(Some(WorktreeTarget::Local)))
+            .await?
+            .thread;
+        let state = client
+            .request(&ReadThreadState { thread: local })
+            .await?
+            .state;
+        ensure!(
+            state.cwd == project && state.worktree.is_none(),
+            "an explicit Local launch ran in {} ({:?})",
+            state.cwd,
+            state.worktree
+        );
+        let inherited = client.request(&launch(None)).await?.thread;
+        let state = client
+            .request(&ReadThreadState { thread: inherited })
+            .await?
+            .state;
+        ensure!(
+            state.cwd != project && state.worktree.is_some(),
+            "an inheriting launch did not get a new worktree: {}",
+            state.cwd
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("checkout default test timed out")?
 }
 
 /// Interrupting a turn holds the queue; the next input runs merged with it.

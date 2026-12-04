@@ -1,9 +1,6 @@
 //! Pure project editing and launch preferences.
 
-use viz_protocol::{
-    DefaultCheckout, LaunchThread, Patch, ProjectIcon, ProjectSettings, ProjectSettingsPatch,
-    WorktreeTarget,
-};
+use viz_protocol::{LaunchThread, Patch, ProjectIcon, ProjectSettings, ProjectSettingsPatch};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Rejection {
@@ -64,7 +61,8 @@ pub(crate) fn edit(
     Ok(settings)
 }
 
-/// Apply project defaults to fields the caller omitted.
+/// Apply project defaults to the runner fields the caller omitted. The
+/// checkout is resolved where it is placed, by `ProjectSettings::checkout`.
 pub(crate) fn launch_defaults(args: &mut LaunchThread, settings: ProjectSettings) {
     if args.placement.harness.is_none() {
         args.placement.harness = settings.default_harness;
@@ -74,18 +72,5 @@ pub(crate) fn launch_defaults(args: &mut LaunchThread, settings: ProjectSettings
     }
     for (key, value) in settings.default_options {
         args.options.entry(key).or_insert(value);
-    }
-    if args.placement.worktree.is_none()
-        && settings.default_checkout == DefaultCheckout::NewWorktree
-    {
-        args.placement.worktree = Some(WorktreeTarget::New {
-            base: None,
-            branch: None,
-        });
-    }
-    if let Some(WorktreeTarget::New { base, .. }) = &mut args.placement.worktree
-        && base.is_none()
-    {
-        *base = settings.base_branch;
     }
 }

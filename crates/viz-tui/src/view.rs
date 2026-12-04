@@ -451,11 +451,7 @@ fn location(app: &App) -> Vec<Span<'static>> {
     } else {
         directory
     };
-    let pending = app
-        .settings
-        .worktree
-        .as_ref()
-        .filter(|_| app.state.is_none());
+    let pending = app.launch_checkout().filter(|_| app.state.is_none());
     let branch = app
         .git
         .as_ref()
@@ -466,7 +462,7 @@ fn location(app: &App) -> Vec<Span<'static>> {
                 .and_then(|state| state.worktree.as_ref())
                 .and_then(|worktree| worktree.branch.clone())
         })
-        .or_else(|| match pending {
+        .or_else(|| match &pending {
             Some(WorktreeTarget::New { .. }) => Some("new worktree".to_owned()),
             Some(WorktreeTarget::Existing { path }) => Some(path.clone()),
             Some(WorktreeTarget::Local) | None => None,

@@ -73,7 +73,9 @@ pub struct Placement {
     /// Registered project directory, if specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Checkout selection. Omit to use the workspace default.
+    /// Checkout selection. Omit to inherit the project's default checkout
+    /// (see `ProjectSettings::checkout`); `Local` always runs in the
+    /// project's own checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeTarget>,
     /// Configured runner. Omit to use the workspace or project default.

@@ -34,12 +34,16 @@ pub(super) fn selector(
     let sending = m.launch_sending();
     let open = m.composer.open_picker == Some(Picker::DraftBranch) && !sending;
     let checkouts = m.checkouts(&project.path);
-    let is_new_worktree =
-        draft.is_some_and(|d| matches!(d.worktree, Some(WorktreeTarget::New { .. })));
+    let checkout = project
+        .settings
+        .checkout(draft.and_then(|d| d.worktree.as_ref()));
+    let is_new_worktree = matches!(checkout, WorktreeTarget::New { .. });
     let remote_base = draft.is_some_and(|d| d.remote_base);
-    let current_ref = match draft.and_then(|d| d.worktree.as_ref()) {
-        Some(WorktreeTarget::New { base, .. }) => base.as_deref().or(project.branch.as_deref()),
-        Some(WorktreeTarget::Existing { path }) => {
+    let current_ref = match &checkout {
+        // Without a base, the server starts from the source checkout's HEAD;
+        // the project's branch is a snapshot that may no longer be HEAD.
+        WorktreeTarget::New { base, .. } => base.as_deref(),
+        WorktreeTarget::Existing { path } => {
             let name = worktree_label(checkouts, path);
             return strip_pill(
                 TRIGGER,
@@ -52,10 +56,11 @@ pub(super) fn selector(
                 t,
             );
         }
-        None | Some(WorktreeTarget::Local) => project.branch.as_deref(),
+        WorktreeTarget::Local => project.branch.as_deref(),
     };
     let label = match (is_new_worktree, current_ref) {
         (true, Some(base)) => format!("From {base}"),
+        (true, None) => "From HEAD".to_owned(),
         (false, Some(branch)) => branch.to_owned(),
         (_, None) => "Select ref".to_owned(),
     };

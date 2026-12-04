@@ -201,11 +201,15 @@ fn worktree_mode_selector(
     let sending = m.launch_sending();
     let open = m.composer.open_picker == Some(Picker::DraftCheckout) && !sending;
     let checkouts = m.checkouts(&project.path);
-    let current = draft.and_then(|d| d.worktree.as_ref());
-    let (label, glyph) = match current {
-        None | Some(WorktreeTarget::Local) => ("Current checkout".to_owned(), &ui::FOLDER),
-        Some(WorktreeTarget::New { .. }) => ("New worktree".to_owned(), &ui::GIT_BRANCH),
-        Some(WorktreeTarget::Existing { path }) => {
+    // An untouched draft shows what the server will launch: the project's
+    // default checkout.
+    let current = project
+        .settings
+        .checkout(draft.and_then(|d| d.worktree.as_ref()));
+    let (label, glyph) = match &current {
+        WorktreeTarget::Local => ("Current checkout".to_owned(), &ui::FOLDER),
+        WorktreeTarget::New { .. } => ("New worktree".to_owned(), &ui::GIT_BRANCH),
+        WorktreeTarget::Existing { path } => {
             let branch = worktree_label(checkouts, path);
             (format!("Current worktree ({branch})"), &ui::GIT_BRANCH)
         }
@@ -224,40 +228,34 @@ fn worktree_mode_selector(
     .on_press_tx(move |s: &mut Desktop, tx| {
         s.composer_toggle_checkout_picker(Picker::DraftCheckout, path.clone(), tx);
     });
-    ui::menu_items(
-        Menu::new("draft-checkout"),
-        mode_items(project, checkouts, current),
-    )
-    .trigger(trigger)
-    .open(open)
-    .placement(Placement::TopStart)
-    .min_width(MODE_POPOVER_WIDTH)
-    .on_close(close_picker)
-    .build(&t.overlay, layer)
+    ui::menu_items(Menu::new("draft-checkout"), mode_items(checkouts, &current))
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .min_width(MODE_POPOVER_WIDTH)
+        .on_close(close_picker)
+        .build(&t.overlay, layer)
 }
 
 /// The checkout menu's items: current checkout, new worktree, then each
-/// existing non-main worktree.
-fn mode_items(
-    project: &Project,
-    checkouts: Option<&Checkouts>,
-    current: Option<&WorktreeTarget>,
-) -> Vec<MenuItem> {
+/// existing non-main worktree. Choosing one records it explicitly, so a
+/// project default no longer applies.
+fn mode_items(checkouts: Option<&Checkouts>, current: &WorktreeTarget) -> Vec<MenuItem> {
     let mut items = vec![
         mode_item(
             "Current checkout",
             "Work directly in the project folder",
             &ui::FOLDER,
-            matches!(current, None | Some(WorktreeTarget::Local)),
+            matches!(current, WorktreeTarget::Local),
             WorktreeTarget::Local,
         ),
         mode_item(
             "New worktree",
             "Isolate changes on a new branch",
             &ui::GIT_BRANCH,
-            matches!(current, Some(WorktreeTarget::New { .. })),
+            matches!(current, WorktreeTarget::New { .. }),
             WorktreeTarget::New {
-                base: project.branch.clone(),
+                base: None,
                 branch: None,
             },
         ),
@@ -267,7 +265,7 @@ fn mode_items(
             let name = worktree_label(Some(checkouts), &worktree.path);
             let active = matches!(
                 current,
-                Some(WorktreeTarget::Existing { path }) if path == &worktree.path
+                WorktreeTarget::Existing { path } if path == &worktree.path
             );
             items.push(mode_item(
                 &format!("Previous worktree ({name})"),

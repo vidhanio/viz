@@ -284,7 +284,7 @@
                 ]
               },
               "worktree": {
-                "description": "Checkout selection. Omit to use the workspace default.",
+                "description": "Checkout selection. Omit to inherit the project's default checkout\n(see `ProjectSettings::checkout`); `Local` always runs in the\nproject's own checkout.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/WorktreeTarget"
@@ -340,7 +340,7 @@
                     "const": "new"
                   },
                   "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
+                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
                     "type": [
                       "string",
                       "null"
@@ -4804,7 +4804,7 @@
                     "const": "new"
                   },
                   "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
+                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
                     "type": [
                       "string",
                       "null"
@@ -4867,7 +4867,7 @@
                 ]
               },
               "worktree": {
-                "description": "Checkout selection. Omit to use the workspace default.",
+                "description": "Checkout selection. Omit to inherit the project's default checkout\n(see `ProjectSettings::checkout`); `Local` always runs in the\nproject's own checkout.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/WorktreeTarget"
@@ -7761,7 +7761,7 @@
             ]
           },
           "worktree": {
-            "description": "Checkout selection. Omit to use the workspace default.",
+            "description": "Checkout selection. Omit to inherit the project's default checkout\n(see `ProjectSettings::checkout`); `Local` always runs in the\nproject's own checkout.",
             "anyOf": [
               {
                 "$ref": "#/$defs/WorktreeTarget"
@@ -8040,7 +8040,7 @@
                     "const": "new"
                   },
                   "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
+                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
                     "type": [
                       "string",
                       "null"
@@ -11458,7 +11458,7 @@
                     "const": "new"
                   },
                   "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
+                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
                     "type": [
                       "string",
                       "null"
@@ -11508,7 +11508,7 @@
                 ]
               },
               "worktree": {
-                "description": "Checkout selection. Omit to use the workspace default.",
+                "description": "Checkout selection. Omit to inherit the project's default checkout\n(see `ProjectSettings::checkout`); `Local` always runs in the\nproject's own checkout.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/WorktreeTarget"
@@ -14642,7 +14642,7 @@
                     "const": "new"
                   },
                   "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
+                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
                     "type": [
                       "string",
                       "null"
@@ -18081,7 +18081,7 @@
                 "const": "new"
               },
               "base": {
-                "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project checkout's HEAD.",
+                "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
                 "type": [
                   "string",
                   "null"
@@ -18131,7 +18131,7 @@
             ]
           },
           "worktree": {
-            "description": "Checkout selection. Omit to use the workspace default.",
+            "description": "Checkout selection. Omit to inherit the project's default checkout\n(see `ProjectSettings::checkout`); `Local` always runs in the\nproject's own checkout.",
             "anyOf": [
               {
                 "$ref": "#/$defs/WorktreeTarget"

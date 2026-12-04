@@ -721,7 +721,7 @@ impl Desktop {
     pub fn choose_draft_worktree(&mut self, target: WorktreeTarget, tx: &mut Tx) {
         self.model.composer.open_picker = None;
         if let Some(draft) = self.model.ensure_editable_launch() {
-            draft.worktree = (target != WorktreeTarget::Local).then_some(target);
+            draft.worktree = Some(target);
         }
         tx.focus("draft", false);
         self.sync_open_draft();
@@ -734,10 +734,12 @@ impl Desktop {
             .selection
             .new_thread()
             .and_then(|draft| draft.project.clone());
-        let project_branch = project_path
+        // The project's own branch is only a snapshot, so a remote base needs
+        // an explicit or configured base to start from.
+        let configured_base = project_path
             .as_deref()
             .and_then(|path| self.model.cache().project(path))
-            .and_then(|project| project.branch.clone());
+            .and_then(|project| project.settings.base_branch.clone());
         let branches = project_path
             .as_deref()
             .and_then(|path| self.model.checkouts(path))
@@ -748,7 +750,7 @@ impl Desktop {
         };
         let want_remote = !draft.remote_base;
         if let Some(WorktreeTarget::New { base, .. }) = &mut draft.worktree
-            && let Some(current) = base.clone().or(project_branch)
+            && let Some(current) = base.clone().or(configured_base)
         {
             if want_remote {
                 let Some(remote) =

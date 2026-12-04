@@ -54,7 +54,7 @@ pub enum WorktreeTarget {
     /// A new linked worktree on a new branch.
     New {
         /// Branch, remote-tracking branch or commit to start from; defaults
-        /// to the project checkout's HEAD.
+        /// to the project's base branch, else the source checkout's HEAD.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
         /// New branch name; defaults to `viz/` and a slug of the thread title.

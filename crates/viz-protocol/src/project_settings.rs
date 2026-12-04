@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{OptionValue, Patch};
+use crate::{OptionValue, Patch, WorktreeTarget};
 
 /// Stored project preferences. Optional defaults inherit from the environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -21,6 +21,31 @@ pub struct ProjectSettings {
     pub base_branch: Option<String>,
     pub branch_prefix: Option<String>,
     pub additional_directories: Vec<String>,
+}
+
+impl ProjectSettings {
+    /// The checkout a thread in this project starts in, as the server
+    /// launches it and clients display it: `requested`, or the project's
+    /// default checkout when the caller left it to inherit (`None`). A new
+    /// worktree without a base starts from the project's base branch; with
+    /// neither, from its source checkout's HEAD.
+    #[must_use]
+    pub fn checkout(&self, requested: Option<&WorktreeTarget>) -> WorktreeTarget {
+        match requested {
+            Some(WorktreeTarget::New { base: None, branch }) => WorktreeTarget::New {
+                base: self.base_branch.clone(),
+                branch: branch.clone(),
+            },
+            Some(target) => target.clone(),
+            None => match self.default_checkout {
+                DefaultCheckout::Local => WorktreeTarget::Local,
+                DefaultCheckout::NewWorktree => WorktreeTarget::New {
+                    base: self.base_branch.clone(),
+                    branch: None,
+                },
+            },
+        }
+    }
 }
 
 /// A patch omits untouched fields. Nullable preferences use explicit set or

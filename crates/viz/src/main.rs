@@ -119,6 +119,19 @@ enum ServerCommand {
 }
 
 /// Which thread to talk to, and how to start a new one.
+/// The checkout the `--worktree` and `--local` flags ask for; neither
+/// inherits the project's default.
+fn checkout(worktree: bool, local: bool) -> Option<WorktreeTarget> {
+    if worktree {
+        Some(WorktreeTarget::New {
+            base: None,
+            branch: None,
+        })
+    } else {
+        local.then_some(WorktreeTarget::Local)
+    }
+}
+
 #[derive(Debug, Default, Args)]
 struct ThreadArgs {
     /// Continue the most recent thread in this directory's project.
@@ -150,6 +163,11 @@ struct ThreadArgs {
     /// Run new threads in a new Git worktree on a new branch.
     #[arg(short, long)]
     worktree: bool,
+
+    /// Run new threads in the project's own checkout, even when the project
+    /// defaults to new worktrees.
+    #[arg(long, conflicts_with = "worktree")]
+    local: bool,
 }
 
 impl ThreadArgs {
@@ -167,10 +185,7 @@ impl ThreadArgs {
             harness: self.harness,
             model: self.model,
             thinking: self.thinking,
-            worktree: self.worktree.then_some(WorktreeTarget::New {
-                base: None,
-                branch: None,
-            }),
+            worktree: checkout(self.worktree, self.local),
             ..viz_client::placement::LaunchSettings::default()
         };
         (settings, self.thread, self.resume_latest)

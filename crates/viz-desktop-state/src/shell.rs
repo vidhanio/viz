@@ -232,7 +232,9 @@ pub struct NewThread {
     pub id: DraftId,
     /// Chosen project path, if any.
     pub project: Option<String>,
-    /// Which checkout of a Git project to run in; `None` is the project's own.
+    /// Which checkout of a Git project to run in. `None` inherits the
+    /// project's default checkout; choosing the current checkout stores
+    /// `Some(Local)`, which overrides that default.
     pub worktree: Option<WorktreeTarget>,
     /// Whether `New worktree` bases on the remote-tracking ref.
     pub remote_base: bool,
@@ -256,7 +258,8 @@ impl NewThread {
         }
     }
 
-    /// Updates the draft's project and clears any stale worktree selection.
+    /// Updates the draft's project; its checkout inherits the new project's
+    /// default.
     pub fn set_project(&mut self, project: Option<&Project>) {
         self.project = project.map(|project| project.path.clone());
         self.worktree = None;

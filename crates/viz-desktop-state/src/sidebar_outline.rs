@@ -247,7 +247,8 @@ fn draft_preview(
         },
         str::to_owned,
     );
-    let branch = match &new_thread.worktree {
+    let checkout = project.map(|project| project.settings.checkout(new_thread.worktree.as_ref()));
+    let branch = match &checkout {
         Some(WorktreeTarget::New { branch, base }) => branch
             .clone()
             .or_else(|| base.clone())

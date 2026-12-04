@@ -111,12 +111,15 @@ impl Workspace {
                 .await?;
             crate::workspace::decisions::projects::launch_defaults(&mut args, preferences);
         }
-        let Some(target) = args.placement.worktree.clone() else {
+        // Without a project there is no checkout to choose; with one, `place`
+        // resolves an inherited (`None`) target from its settings.
+        if args.placement.project.is_none() && args.placement.worktree.is_none() {
             return self
                 .launch_in(ctx, args, None)
                 .await
                 .map(|(launched, _)| launched);
-        };
+        }
+        let target = args.placement.worktree.clone();
         let named = args.placement.project.clone();
         let (project, source) = placement::child_worktree(named.as_deref(), placed)?;
         let (project, source) = (project.to_owned(), source.to_owned());
@@ -148,7 +151,7 @@ impl Workspace {
         self.jobs
             .spawn(async move {
                 let placement = workspace
-                    .place(&project, Path::new(&source), &target, &title)
+                    .place(&project, Path::new(&source), target.as_ref(), &title)
                     .await?;
                 let result = workspace.launch_in(ctx, args, Some(&placement)).await;
                 if !matches!(result, Ok((_, true))) {

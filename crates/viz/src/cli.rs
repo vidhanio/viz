@@ -17,8 +17,7 @@ use viz_client::{
         HarnessRequestId, IdempotencyKey, ListEntries, ListEnvironments, ListHarnesses,
         ListProjects, ListTasks, ListThreads, Placement, Prompt, ReadTaskQuestion, ReadThreadState,
         RequestAnswer, RequestBody, RequestState, RunRequest, RunState, SendInput, StopScope,
-        StopThread, Task, TaskId, TaskStatus, ThreadId, WaitThread, WorktreeTarget,
-        question_fields,
+        StopThread, Task, TaskId, TaskStatus, ThreadId, WaitThread, question_fields,
     },
 };
 use viz_transcript::present::task_status;
@@ -94,13 +93,17 @@ pub struct Spawn {
     /// Give the task to this existing subagent instead of starting one.
     #[arg(
         long,
-        conflicts_with_all = ["worktree", "harness", "model", "env"],
+        conflicts_with_all = ["worktree", "local", "harness", "model", "env"],
         add = ArgValueCandidates::new(complete::tasks)
     )]
     to: Option<TaskId>,
     /// Run in a new Git worktree, isolating its changes.
     #[arg(short, long)]
     worktree: bool,
+    /// Run in the project's own checkout, rather than this thread's or the
+    /// project's default.
+    #[arg(long, conflicts_with = "worktree")]
+    local: bool,
     /// Harness to run.
     #[arg(long, add = ArgValueCandidates::new(complete::harnesses))]
     harness: Option<String>,
@@ -301,10 +304,7 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> Result<()> {
             environment,
             placement: Placement {
                 project: None,
-                worktree: spawn.worktree.then_some(WorktreeTarget::New {
-                    base: None,
-                    branch: None,
-                }),
+                worktree: crate::checkout(spawn.worktree, spawn.local),
                 harness: spawn.harness,
                 model: spawn.model,
                 thinking: spawn.thinking,
