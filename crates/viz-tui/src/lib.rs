@@ -33,7 +33,7 @@ use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
     Client, Endpoint, Error, SessionEvent, SessionHandle,
-    core::{Change, SessionId, Ticket},
+    core::{Change, SessionId, ThreadWatch, Ticket, WatchPhase},
     placement,
     protocol::{
         EntryAnchor, EntryData, EntryId, GitFailure, HarnessOptions, ListBranches, ListEntries,
@@ -163,7 +163,12 @@ pub async fn run(start: Start) -> Result<(), TuiError> {
         harnesses,
     });
     app.on_outcome(Outcome::Environments(environments));
-    let watching = watched.as_ref().map(|(thread, _)| *thread);
+    let watch = watched.as_ref().map_or(WatchPhase::Closed, |(thread, _)| {
+        WatchPhase::Live(ThreadWatch {
+            thread: *thread,
+            generation: Ticket::default(),
+        })
+    });
     if let Some((thread, state)) = watched {
         app.on_change(Change::ThreadSnapshot { thread, state });
     }
@@ -180,8 +185,8 @@ pub async fn run(start: Start) -> Result<(), TuiError> {
         handle,
         events,
         active: Some(session),
-        watching,
-        generation: Ticket::default(),
+        watch,
+        tickets: Ticket::default(),
     }
     .run()
     .await;
@@ -210,8 +215,10 @@ struct Session<'a> {
     handle: SessionHandle,
     events: mpsc::UnboundedReceiver<SessionEvent>,
     active: Option<SessionId>,
-    watching: Option<ThreadId>,
-    generation: Ticket,
+    /// The thread watch whose changes apply.
+    watch: WatchPhase,
+    /// Issues watch generations.
+    tickets: Ticket,
 }
 
 impl Session<'_> {
@@ -335,8 +342,7 @@ impl Session<'_> {
             }
             Effect::Watch(thread) => self.watch(thread),
             Effect::Unwatch => {
-                self.watching = None;
-                let _ = self.generation.next();
+                self.watch = WatchPhase::Closed;
                 self.handle.unwatch_thread();
                 self.handle.unwatch_git();
             }
@@ -345,7 +351,7 @@ impl Session<'_> {
             Effect::Edit(_) | Effect::PasteClipboard => {}
             Effect::SwitchEnvironment(environment) => {
                 self.active = None;
-                self.watching = None;
+                self.watch = WatchPhase::Closed;
                 self.app
                     .reset_for_environment(&environment, false, None, false);
                 self.handle.switch_environment(environment, None);
@@ -435,11 +441,38 @@ impl Session<'_> {
     }
 
     fn watch(&mut self, thread: ThreadId) {
-        if self.watching != Some(thread) {
-            self.watching = Some(thread);
-            self.handle.watch_thread(thread, self.generation.next());
+        let watch = match self.watch.latest() {
+            Some(watch) if watch.thread == thread => watch,
+            _ => {
+                let watch = ThreadWatch {
+                    thread,
+                    generation: self.tickets.next(),
+                };
+                self.watch.begin(watch);
+                self.handle.watch_thread(thread, watch.generation);
+                watch
+            }
+        };
+        self.handle.watch_git(thread, watch.generation);
+    }
+
+    /// Whether `change`, tagged with watch `generation`, belongs to the
+    /// current watch; a baseline for the requested watch makes it current.
+    fn is_current(&mut self, change: &Change, generation: Ticket) -> bool {
+        match change {
+            Change::ThreadSnapshot { thread, .. } | Change::Thread { thread, .. } => {
+                let baseline = matches!(change, Change::ThreadSnapshot { .. });
+                let watch = ThreadWatch {
+                    thread: *thread,
+                    generation,
+                };
+                self.watch.accept(watch, baseline)
+            }
+            Change::Git { .. } => {
+                self.watch.latest().map(|watch| watch.generation) == Some(generation)
+            }
+            Change::WorkspaceSnapshot(_) | Change::Workspace { .. } | Change::Harnesses => true,
         }
-        self.handle.watch_git(thread, self.generation);
     }
 
     fn session_event(&mut self, event: SessionEvent) {
@@ -456,8 +489,12 @@ impl Session<'_> {
                 self.active = Some(session);
                 self.app.set_offline(None);
                 self.app.ctx.same_host = same_host;
-                self.watching = thread.as_ref().map(|(thread, _)| *thread);
-                self.generation = Ticket::default();
+                self.watch = thread.as_ref().map_or(WatchPhase::Closed, |(thread, _)| {
+                    WatchPhase::Live(ThreadWatch {
+                        thread: *thread,
+                        generation: Ticket::default(),
+                    })
+                });
                 if self.app.thread.is_none() && self.app.settings.project.is_none() {
                     let (project, register) = placement::resolve(
                         &workspace.state.projects,
@@ -481,8 +518,8 @@ impl Session<'_> {
                 }
                 if let Some(selected) = self.app.thread {
                     self.watch(selected);
-                } else if self.watching.is_some() {
-                    self.watching = None;
+                } else if self.watch.latest().is_some() {
+                    self.watch = WatchPhase::Closed;
                     self.handle.unwatch_thread();
                 }
             }
@@ -491,22 +528,21 @@ impl Session<'_> {
                 generation,
                 change,
             } if self.active == Some(session) => {
-                let scoped = matches!(
-                    change,
-                    Change::Git { .. } | Change::Thread { .. } | Change::ThreadSnapshot { .. }
-                );
-                if !scoped || generation == self.generation {
+                let current = self.is_current(&change, generation);
+                if current {
                     self.app.on_change(change);
                 }
             }
             SessionEvent::WatchThreadFailed {
                 session,
                 thread,
-                previous,
                 generation,
                 error,
-            } if self.active == Some(session) && generation == self.generation => {
-                self.watching = previous;
+                ..
+            } if self.active == Some(session)
+                && self.watch.fail(ThreadWatch { thread, generation }) =>
+            {
+                let previous = self.watch.live().map(|watch| watch.thread);
                 self.app.on_outcome(Outcome::Failed {
                     action: "open the thread",
                     error: viz_client::report(&error),
@@ -515,7 +551,7 @@ impl Session<'_> {
                     if let Some(previous) = previous {
                         // The view discarded its old transcript, so request it
                         // again.
-                        self.watching = None;
+                        self.watch = WatchPhase::Closed;
                         self.app.open(Some(previous), false);
                     } else {
                         self.app.start_new("── new thread ──");

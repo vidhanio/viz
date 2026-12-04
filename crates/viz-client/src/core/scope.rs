@@ -46,6 +46,26 @@ impl WatchPhase {
         }
     }
 
+    /// The newest watch: the one requested, else the live one.
+    #[must_use]
+    pub const fn latest(self) -> Option<ThreadWatch> {
+        match self {
+            Self::Closed => None,
+            Self::Loading { requested, .. } => Some(requested),
+            Self::Live(watch) => Some(watch),
+        }
+    }
+
+    /// Whether a thread change from `watch` belongs to the live watch. The
+    /// requested watch's `baseline` makes it live, replacing its
+    /// predecessor; until then the predecessor's changes still apply.
+    pub fn accept(&mut self, watch: ThreadWatch, baseline: bool) -> bool {
+        if baseline && self.requested() == Some(watch) {
+            *self = Self::Live(watch);
+        }
+        self.live() == Some(watch)
+    }
+
     pub const fn begin(&mut self, requested: ThreadWatch) {
         *self = Self::Loading {
             requested,
@@ -59,5 +79,40 @@ impl WatchPhase {
         }
         *self = self.live().map_or(Self::Closed, Self::Live);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Ticket;
+
+    #[test]
+    fn a_replacement_takes_over_at_its_baseline() {
+        let mut tickets = Ticket::default();
+        let old = ThreadWatch {
+            thread: ThreadId::from_u128(1),
+            generation: tickets.next(),
+        };
+        let new = ThreadWatch {
+            thread: ThreadId::from_u128(2),
+            generation: tickets.next(),
+        };
+        let mut phase = WatchPhase::Live(old);
+        phase.begin(new);
+        assert!(
+            phase.accept(old, false),
+            "the predecessor applies while loading"
+        );
+        assert!(!phase.accept(new, false), "a delta precedes its baseline");
+        assert!(phase.accept(new, true));
+        assert!(
+            !phase.accept(old, false),
+            "the predecessor is stale once replaced"
+        );
+        assert!(
+            !phase.accept(old, true),
+            "a stale baseline cannot revive it"
+        );
     }
 }

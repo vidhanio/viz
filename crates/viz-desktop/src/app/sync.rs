@@ -242,12 +242,12 @@ impl Desktop {
     }
 
     fn accept_watch(&mut self, watch: ThreadWatch, baseline: bool, tx: Option<&mut Tx>) -> bool {
-        if baseline && self.model.selection.watch.requested() == Some(watch) {
-            self.model.selection.watch = WatchPhase::Live(watch);
+        let arrived = baseline && self.model.selection.watch.requested() == Some(watch);
+        let live = self.model.selection.watch.accept(watch, baseline);
+        if arrived {
             self.show_thread(watch.thread, false, tx);
         }
-        self.model.selection.watch.live() == Some(watch)
-            && self.model.selection.selected() == Some(watch.thread)
+        live && self.model.selection.selected() == Some(watch.thread)
     }
 
     fn apply_status_changed(&mut self, status: Status) {
