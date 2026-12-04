@@ -23,7 +23,7 @@ use super::{
 use crate::{
     acp::{Housekeeping, Selection},
     error::Error,
-    rpc::Principal,
+    rpc::{CallCtx, Principal},
     workspace::decisions::{placement, runs as decisions, threads, titles},
 };
 
@@ -58,13 +58,16 @@ impl Workspace {
     ///
     /// A child of a thread here that names no project runs where its parent
     /// does, and a new worktree for it branches from its parent's checkout.
+    ///
+    /// A peer delegating ([`CallCtx::delegator`]) names a parent thread on
+    /// its own side; every other caller's parent must be a thread here.
     pub(crate) async fn launch(
         self: &Arc<Self>,
-        principal: Principal,
+        ctx: CallCtx,
         mut args: LaunchThread,
     ) -> Result<Launched, Error> {
-        let parent = match (args.parent, &principal) {
-            (Some(parent), Principal::Local) => {
+        let parent = match args.parent {
+            Some(parent) if ctx.delegator().is_none() => {
                 let binding = self
                     .db
                     .read(move |db| Ok(StoredThread::require(db, parent)?.into_binding()))
@@ -91,7 +94,7 @@ impl Workspace {
                         created: None,
                     };
                     return self
-                        .launch_in(principal, args, Some(&shared))
+                        .launch_in(ctx, args, Some(&shared))
                         .await
                         .map(|(launched, _)| launched);
                 }
@@ -110,7 +113,7 @@ impl Workspace {
         }
         let Some(target) = args.placement.worktree.clone() else {
             return self
-                .launch_in(principal, args, None)
+                .launch_in(ctx, args, None)
                 .await
                 .map(|(launched, _)| launched);
         };
@@ -147,7 +150,7 @@ impl Workspace {
                 let placement = workspace
                     .place(&project, Path::new(&source), &target, &title)
                     .await?;
-                let result = workspace.launch_in(principal, args, Some(&placement)).await;
+                let result = workspace.launch_in(ctx, args, Some(&placement)).await;
                 if !matches!(result, Ok((_, true))) {
                     worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
                 }
@@ -161,7 +164,7 @@ impl Workspace {
     /// with the same ID launched (with `false`).
     async fn launch_in(
         self: &Arc<Self>,
-        principal: Principal,
+        ctx: CallCtx,
         args: LaunchThread,
         placement: Option<&Placement>,
     ) -> Result<(Launched, bool), Error> {
@@ -174,12 +177,12 @@ impl Workspace {
         } else {
             None
         };
-        self.launch_tx(principal, args, placement, scratch).await
+        self.launch_tx(ctx, args, placement, scratch).await
     }
 
     async fn launch_tx(
         self: &Arc<Self>,
-        principal: Principal,
+        ctx: CallCtx,
         args: LaunchThread,
         placement: Option<&Placement>,
         scratch: Option<scratch::PreparedScratch>,
@@ -219,10 +222,7 @@ impl Workspace {
                     }
                 };
                 // A peer delegating names its thread; a parent here must exist.
-                let parent_environment = match &principal {
-                    Principal::Peer(id) => Some(id.to_string()),
-                    Principal::Local => None,
-                };
+                let parent_environment = ctx.delegator().map(str::to_owned);
                 if let Some(parent) = args.parent
                     && parent_environment.is_none()
                 {
@@ -253,7 +253,13 @@ impl Workspace {
                         let ids: Vec<String> = prompt.attachments().map(|item| item.id).collect();
                         attachments::share_attachments(tx, parent, thread, &ids)?;
                     }
-                    attachments::claim_prompt(tx, &ws.leases, &principal.key(), thread, prompt)?;
+                    attachments::claim_prompt(
+                        tx,
+                        &ws.leases,
+                        &ctx.principal.key(),
+                        thread,
+                        prompt,
+                    )?;
                     Some(runs::enqueue(tx, thread, NewRun::new(prompt))?)
                 } else {
                     None

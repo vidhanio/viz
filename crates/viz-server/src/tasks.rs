@@ -35,7 +35,7 @@ use viz_protocol::{
 use crate::{
     environments::Peers,
     error::Error,
-    rpc::Principal,
+    rpc::{CallCtx, Principal},
     workspace::{Delegation, Outcome, StoredTask, Workspace, decisions::titles},
 };
 
@@ -351,7 +351,9 @@ impl Tasks {
             parent: Some(task.parent),
         };
         let launched = if local {
-            self.workspace.launch(Principal::Local, launch).await?
+            self.workspace
+                .launch(CallCtx::operator(Principal::Local), launch)
+                .await?
         } else {
             self.peers
                 .call(&task.environment, &launch, Duration::ZERO)

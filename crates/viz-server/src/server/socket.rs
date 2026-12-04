@@ -133,7 +133,7 @@ pub(super) async fn connect(
     let ctx = if delegation {
         CallCtx::peer(principal)
     } else {
-        CallCtx::websocket(principal)
+        CallCtx::operator(principal)
     };
     local_session(socket, server, ctx).await
 }
@@ -951,7 +951,7 @@ async fn proxy(
     params: HelloParams,
     principal: Principal,
 ) -> Result<()> {
-    let ctx = CallCtx::websocket(principal);
+    let ctx = CallCtx::operator(principal);
     let connected = tokio::select! {
         () = server.stop.cancelled() => return Ok(()),
         result = connect_peer(server, environment, &id, &params) => result,

@@ -40,8 +40,9 @@ pub(crate) struct CallCtx {
 }
 
 impl CallCtx {
-    /// Context for an authenticated WebSocket session after `hello`.
-    pub(crate) const fn websocket(principal: Principal) -> Self {
+    /// Context for an operator session: a client of this environment,
+    /// including a user whose client is proxied here through a peer.
+    pub(crate) const fn operator(principal: Principal) -> Self {
         Self {
             principal,
             scope: MethodScope::OPERATOR,
@@ -74,11 +75,19 @@ impl CallCtx {
         parse(raw)
     }
 
-    /// Peer environment ID asserted on the private Unix socket.
-    pub(crate) fn peer_id(&self) -> Option<&str> {
+    /// The environment this connection delegates for: `Some` only on a peer
+    /// link (`x-viz-peer-rpc`), which acts for one of its threads.
+    ///
+    /// A user proxied through a peer also arrives as [`Principal::Peer`], but
+    /// with operator scope: they act as themselves, so their launches are
+    /// local children and their answers are the user's. The scope, not the
+    /// principal, is the authority.
+    pub(crate) fn delegator(&self) -> Option<&str> {
         match &self.principal {
-            Principal::Peer(source) => Some(source),
-            Principal::Local => None,
+            Principal::Peer(source) if !self.scope.intersects(MethodScope::OPERATOR) => {
+                Some(source)
+            }
+            _ => None,
         }
     }
 
@@ -201,3 +210,16 @@ macro_rules! handlers {
     ($context:ty,) => {};
 }
 pub(crate) use handlers;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_peer_link_delegates() {
+        let peer = || Principal::Peer(Arc::from("laptop"));
+        assert_eq!(CallCtx::peer(peer()).delegator(), Some("laptop"));
+        assert_eq!(CallCtx::operator(peer()).delegator(), None);
+        assert_eq!(CallCtx::operator(Principal::Local).delegator(), None);
+    }
+}

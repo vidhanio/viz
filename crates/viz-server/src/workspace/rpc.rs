@@ -124,7 +124,7 @@ handlers! {
             workspace.move_thread(input).await
         }
         LaunchThread, |workspace, ctx, input| {
-            workspace.launch(ctx.principal.clone(), input).await
+            workspace.launch(ctx.clone(), input).await
         }
         SendInput, |workspace, ctx, input| {
             workspace.send(ctx.principal.clone(), input).await
@@ -167,9 +167,9 @@ handlers! {
             Ok(Empty {})
         }
         AnswerRequest, |workspace, ctx, input| {
-            // A peer answers for the thread it delegated from; a client, as
-            // the user.
-            let (by, from) = match (ctx.peer_id(), input.on_behalf_of) {
+            // A delegating peer answers for the thread it delegated from;
+            // anyone else, including a user proxied through a peer, as the user.
+            let (by, from) = match (ctx.delegator(), input.on_behalf_of) {
                 (Some(peer), Some(parent)) => {
                     (viz_protocol::AnsweredBy::Agent(parent), Some(peer.to_owned()))
                 }
