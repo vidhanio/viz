@@ -305,7 +305,8 @@ impl Desktop {
             .draft_writes
             .retain(|_, write| write.ack.is_none());
         self.model.connection.environments = payload.environments;
-        crate::model_picker::refresh_harnesses(&mut self.model, payload.harnesses);
+        let ticket = self.model.ticket();
+        crate::model_picker::refresh_harnesses(&mut self.model, ticket, payload.harnesses);
         if self.model.selection.new_thread().is_none() {
             if let Some(thread) = payload.watched {
                 self.show_thread(thread, true, tx.as_deref_mut());

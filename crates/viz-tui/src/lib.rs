@@ -158,7 +158,11 @@ pub async fn run(start: Start) -> Result<(), TuiError> {
         ));
     }
     app.open(thread, start.pick);
-    app.on_outcome(Outcome::Harnesses(harnesses));
+    let generation = app.next_harness_generation();
+    app.on_outcome(Outcome::Harnesses {
+        generation,
+        harnesses,
+    });
     app.on_outcome(Outcome::Environments(environments));
     let watching = watched.as_ref().map(|(thread, _)| *thread);
     if let Some((thread, state)) = watched {
@@ -467,7 +471,11 @@ impl Session<'_> {
                 }
                 self.app.retry_draft_writes();
                 self.app.on_change(Change::WorkspaceSnapshot(workspace));
-                self.app.on_outcome(Outcome::Harnesses(harnesses));
+                let generation = self.app.next_harness_generation();
+                self.app.on_outcome(Outcome::Harnesses {
+                    generation,
+                    harnesses,
+                });
                 self.app.on_outcome(Outcome::Environments(environments));
                 if let Some((thread, state)) = thread {
                     self.app.on_change(Change::ThreadSnapshot { thread, state });
@@ -538,7 +546,7 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Answer(_) => "answer",
         Job::Configure(_) => "change the setting",
         Job::Retitle(_) => "rename",
-        Job::Harnesses => "list harnesses",
+        Job::Harnesses { .. } => "list harnesses",
         Job::HarnessOptions { .. } => "load model options",
         Job::Environments => "list environments",
         Job::Files { .. } => "search files",
@@ -635,11 +643,20 @@ async fn execute(client: Client, job: Job) -> Outcome {
         Job::Answer(answer) => done(&client, &answer).await,
         Job::Configure(configure) => done(&client, &configure).await,
         Job::Retitle(update) => done(&client, &update).await,
-        Job::Harnesses => client
-            .request(&ListHarnesses {})
-            .await
-            .map(|list| Outcome::Harnesses(list.harnesses)),
-        Job::HarnessOptions { harness, model } => harness_options(&client, harness, model).await,
+        Job::Harnesses { generation } => {
+            client
+                .request(&ListHarnesses {})
+                .await
+                .map(|list| Outcome::Harnesses {
+                    generation,
+                    harnesses: list.harnesses,
+                })
+        }
+        Job::HarnessOptions {
+            generation,
+            harness,
+            model,
+        } => harness_options(&client, generation, harness, model).await,
         Job::Environments => client
             .request(&ListEnvironments {})
             .await
@@ -724,19 +741,16 @@ async fn write_draft(
 
 async fn harness_options(
     client: &Client,
+    generation: u64,
     harness: String,
     model: String,
 ) -> Result<Outcome, Error> {
     client
-        .request(&HarnessOptions {
-            harness: harness.clone(),
-            model: model.clone(),
-        })
+        .request(&HarnessOptions { harness, model })
         .await
         .map(|res| Outcome::HarnessOptions {
-            harness,
-            model,
-            options: res.options,
+            generation,
+            harness: res.harness,
         })
 }
 

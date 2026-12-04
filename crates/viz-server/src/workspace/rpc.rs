@@ -190,8 +190,8 @@ handlers! {
             workspace.import(input).await
         }
         HarnessOptions, |workspace, HarnessOptions { harness, model }| {
-            let options = workspace.harness_options(&harness, Some(&model)).await?;
-            Ok(HarnessOptionsResult { options })
+            let harness = workspace.probe_model(&harness, &model).await?;
+            Ok(HarnessOptionsResult { harness })
         }
     }
 }

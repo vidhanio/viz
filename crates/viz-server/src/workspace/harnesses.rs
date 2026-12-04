@@ -21,11 +21,7 @@ use super::{
     sessions::{load_catalog, save_catalog},
     store,
 };
-use crate::{
-    acp,
-    error::Error,
-    wire::{ConfigOption, Harness},
-};
+use crate::{acp, error::Error, wire::Harness};
 
 /// How long a fetched catalogue stands, in milliseconds.
 const FRESH_FOR: i64 = 60 * 60 * 1000;
@@ -40,8 +36,18 @@ impl Workspace {
     /// Every configured harness's stored catalogue. Starts refreshes for the
     /// stale.
     pub(super) async fn list_harnesses(self: &Arc<Self>) -> Result<Vec<Harness>, Error> {
+        let mut harnesses = self
+            .stored_harnesses(self.harnesses.keys().map(String::as_str).collect())
+            .await?;
+        harnesses.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Ok(harnesses)
+    }
+
+    /// The named harnesses as their stored catalogues describe them now,
+    /// skipping names that aren't configured. Starts refreshes for the stale.
+    async fn stored_harnesses(self: &Arc<Self>, names: Vec<&str>) -> Result<Vec<Harness>, Error> {
         let now = store::now();
-        let names = store::json(&self.harnesses.keys().collect::<Vec<_>>())?;
+        let names = store::json(&names)?;
         let stored = self
             .db
             .read(move |db| {
@@ -83,7 +89,6 @@ impl Workspace {
                 commands,
             });
         }
-        harnesses.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(harnesses)
     }
 
@@ -145,34 +150,46 @@ impl Workspace {
             .await
     }
 
-    /// The options a new thread with `model` starts with, learning them from
-    /// the harness when the catalogue lacks them.
-    pub(super) async fn harness_options(
-        &self,
+    /// The harness as listed once its catalogue knows `model`'s options,
+    /// learning them from the harness when the catalogue lacks them.
+    ///
+    /// The entry is read after the catalogue write, so it is the same
+    /// authoritative snapshot the next list returns; a learned profile is also
+    /// announced, so every client relists.
+    pub(super) async fn probe_model(
+        self: &Arc<Self>,
         name: &str,
-        model: Option<&str>,
-    ) -> Result<Vec<ConfigOption>, Error> {
+        model: &str,
+    ) -> Result<Harness, Error> {
         let (_, config) = self.harness(Some(name))?;
         let name_owned = name.to_owned();
         let stored = self
             .db
             .read(move |db| load_catalog(db, &name_owned))
             .await?;
-        let (options, updated) = acp::catalog(
+        let (_, updated) = acp::catalog(
             &self.harness_processes,
             config,
             self.default_cwd(),
             stored.as_ref(),
-            model,
+            Some(model),
         )
         .await?;
         if let Some(updated) = updated {
             let name_owned = name.to_owned();
+            let ws = Arc::clone(self);
             self.db
-                .write(move |tx| save_catalog(tx, &name_owned, &updated))
+                .write(move |tx| {
+                    save_catalog(tx, &name_owned, &updated)?;
+                    tx.after(move || ws.harnesses_changed());
+                    Ok(())
+                })
                 .await?;
         }
-        Ok(options)
+        self.stored_harnesses(vec![name])
+            .await?
+            .pop()
+            .ok_or_else(|| Error::not_found("harness"))
     }
 }
 

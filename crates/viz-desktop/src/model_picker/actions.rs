@@ -52,11 +52,26 @@ pub enum PickerKey {
     Char(char),
 }
 
-/// Refreshes harness metadata while keeping profiles learned by model-specific
-/// requests.
-pub fn refresh_harnesses(model: &mut Model, mut harnesses: Vec<Harness>) {
-    viz_client::options::retain_harness_effort(&mut harnesses, model.harnesses());
+/// Replaces the harness catalog with the server's list, answering `ticket`.
+pub fn refresh_harnesses(model: &mut Model, ticket: crate::state::Ticket, harnesses: Vec<Harness>) {
+    model.connection.live.harnesses_listed = ticket;
     model.cache_mut().harnesses = harnesses;
+}
+
+/// Replaces one harness with the server's entry from a model probe issued as
+/// `ticket`, unless a list requested after the probe already replaced it.
+fn replace_harness(model: &mut Model, ticket: crate::state::Ticket, harness: Harness) {
+    if ticket < model.connection.live.harnesses_listed {
+        return;
+    }
+    if let Some(entry) = model
+        .cache_mut()
+        .harnesses
+        .iter_mut()
+        .find(|entry| entry.id == harness.id)
+    {
+        *entry = harness;
+    }
 }
 
 impl Desktop {
@@ -73,7 +88,7 @@ impl Desktop {
                 }
                 desktop.model.connection.live.harness_request = None;
                 match res {
-                    Ok(reply) => refresh_harnesses(&mut desktop.model, reply.harnesses),
+                    Ok(reply) => refresh_harnesses(&mut desktop.model, ticket, reply.harnesses),
                     Err(viz_client::Error::Closed) => {}
                     Err(err) => desktop.show_toast(
                         tx,
@@ -539,7 +554,7 @@ impl Desktop {
                         model: model_req,
                     })
                     .await
-                    .map(|reply| reply.options)
+                    .map(|reply| reply.harness)
                     .map_err(|err| viz_client::report(&err));
                 (env, res)
             },
@@ -547,6 +562,7 @@ impl Desktop {
                 if desktop.model.connection.environment.as_deref() != Some(env.as_str()) {
                     return;
                 }
+                let res = res.map(|probed| replace_harness(&mut desktop.model, ticket, probed));
                 let current = desktop
                     .model
                     .composer
@@ -567,24 +583,13 @@ impl Desktop {
                     return;
                 }
                 desktop.model.composer.model_menu.loading_levels = None;
-                match res {
-                    Ok(options) => {
-                        if let Some(runner) = desktop
-                            .model
-                            .cache_mut()
-                            .harnesses
-                            .iter_mut()
-                            .find(|runner| runner.id == harness)
-                        {
-                            viz_client::options::retain_model_effort(&mut runner.options, &options);
-                        }
-                    }
-                    Err(error) => desktop.show_toast(
+                if let Err(error) = res {
+                    desktop.show_toast(
                         tx,
                         "Couldn’t load model options",
                         Some(error),
                         crate::ui::Tone::Danger,
-                    ),
+                    );
                 }
             },
         );

@@ -15,13 +15,13 @@ use ratatui::text::Line;
 use viz_client::{
     core::{Change, DraftAttachment},
     protocol::{
-        AnswerRequest, CancelTask, ConfigOption, ConfigureThread, DeleteDraft, DeleteThread,
-        EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch, FormValue,
-        GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession,
-        LaunchThread, Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptRef,
-        QueuedInput, RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft,
-        SearchHit, TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
-        TriageThread, UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
+        AnswerRequest, CancelTask, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
+        EntryPage, Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff,
+        GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession, LaunchThread,
+        Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptRef, QueuedInput,
+        RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft, SearchHit, TaskId,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
+        UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
 };
@@ -115,8 +115,13 @@ pub enum Job {
     Answer(AnswerRequest),
     Configure(ConfigureThread),
     Retitle(UpdateThread),
-    Harnesses,
+    /// Lists harnesses; `generation` orders it against model probes.
+    Harnesses {
+        generation: u64,
+    },
+    /// Learns `model`'s options; `generation` orders it against lists.
     HarnessOptions {
+        generation: u64,
         harness: String,
         model: String,
     },
@@ -172,11 +177,16 @@ pub enum Job {
 pub enum Outcome {
     Launched(Launched),
     Imported(Launched),
-    Harnesses(Vec<Harness>),
+    /// The server's harness list, answering the request issued as
+    /// `generation`.
+    Harnesses {
+        generation: u64,
+        harnesses: Vec<Harness>,
+    },
+    /// The server's entry for a probed harness, answering `generation`.
     HarnessOptions {
-        harness: String,
-        model: String,
-        options: Vec<ConfigOption>,
+        generation: u64,
+        harness: Harness,
     },
     Environments(Vec<Environment>),
     Files {
@@ -343,6 +353,11 @@ pub struct App {
     /// The watched checkout's status.
     pub git: Option<GitStatus>,
     files_generation: u64,
+    /// Issues harness list and model probe requests in order.
+    harness_generation: u64,
+    /// The request whose harness list `harnesses` holds. A probe issued
+    /// before it is older than that list and must not replace its entry.
+    harnesses_listed: u64,
     /// Bumped when `state.cwd` changes, invalidating cached tool headers.
     pub cwd_generation: u64,
     /// Force a clear and full redraw on the next frame (e.g., thread switch).
@@ -401,6 +416,8 @@ impl App {
             import: ImportBrowser::default(),
             git: None,
             files_generation: 0,
+            harness_generation: 0,
+            harnesses_listed: 0,
             cwd_generation: 0,
             reset_screen: false,
             draft: draft::DraftSync::default(),
@@ -547,7 +564,11 @@ impl App {
                 ThreadChange::Live(delta) => self.transcript.live(delta),
             },
             Change::Git { thread, status } if Some(thread) == self.thread => self.git = status,
-            Change::Harnesses => self.effects.push(Effect::Job(Job::Harnesses)),
+            Change::Harnesses => {
+                let generation = self.next_harness_generation();
+                self.effects
+                    .push(Effect::Job(Job::Harnesses { generation }));
+            }
             Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
         }
     }
@@ -624,16 +645,26 @@ impl App {
                     self.show_patches(&diff);
                 }
             }
-            Outcome::Harnesses(mut harnesses) => {
-                viz_client::options::retain_harness_effort(&mut harnesses, &self.harnesses);
-                self.harnesses = harnesses;
-                self.maybe_fetch_harness_options();
+            Outcome::Harnesses {
+                generation,
+                harnesses,
+            } => {
+                if generation > self.harnesses_listed {
+                    self.harnesses_listed = generation;
+                    self.harnesses = harnesses;
+                    self.maybe_fetch_harness_options();
+                }
             }
             Outcome::HarnessOptions {
+                generation,
                 harness,
-                model,
-                options,
-            } => self.apply_harness_options(&harness, &model, options),
+            } => {
+                if generation > self.harnesses_listed
+                    && let Some(entry) = self.harnesses.iter_mut().find(|h| h.id == harness.id)
+                {
+                    *entry = harness;
+                }
+            }
             Outcome::Environments(environments) => self.on_environments(environments),
             Outcome::Files { generation, files } => {
                 if generation == self.files_generation
@@ -1796,8 +1827,11 @@ pub mod tests {
     }
 
     #[test]
-    fn merged_harness_model_picker_fetches_and_merges_pre_launch_options() {
-        use viz_client::protocol::{HarnessIcon, OptionChoice, OptionKind};
+    fn model_probe_replaces_the_harness_unless_a_newer_list_arrived() {
+        use viz_client::protocol::{
+            ConfigOption, DependentChoice, DependentOption, HarnessIcon, OptionChoice, OptionKind,
+            OptionRole,
+        };
 
         let mut app = app();
         app.harnesses = vec![Harness {
@@ -1838,36 +1872,55 @@ pub mod tests {
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.settings.harness.as_deref(), Some("claude"));
         assert_eq!(app.settings.model.as_deref(), Some("opus"));
-        assert!(app.take_effects().iter().any(|eff| matches!(
-            eff,
-            Effect::Job(Job::HarnessOptions { harness, model })
-                if harness == "claude" && model == "opus"
-        )));
+        let probe = app
+            .take_effects()
+            .into_iter()
+            .find_map(|eff| match eff {
+                Effect::Job(Job::HarnessOptions {
+                    generation,
+                    harness,
+                    model,
+                }) if harness == "claude" && model == "opus" => Some(generation),
+                _ => None,
+            })
+            .expect("probes the model's options");
 
-        // Merging returned pre-launch thinking options makes
-        // the thinking option available.
-        app.on_outcome(Outcome::HarnessOptions {
-            harness: "claude".into(),
-            model: "opus".into(),
-            options: vec![ConfigOption {
-                id: "effort".into(),
-                name: "Effort".into(),
+        // The server's entry after the probe carries the model's levels.
+        let listed = app.harnesses[0].clone();
+        let mut probed = listed.clone();
+        probed.options[0].choices[1].thinking = Some(DependentOption {
+            id: "effort".into(),
+            name: "Effort".into(),
+            description: None,
+            value: OptionValue::Select("high".into()),
+            choices: vec![DependentChoice {
+                value: "high".into(),
+                name: "High".into(),
                 description: None,
-                category: Some("thought_level".into()),
-                kind: OptionKind::Select,
-                value: OptionValue::Select("high".into()),
-                choices: vec![OptionChoice {
-                    value: "high".into(),
-                    name: "High".into(),
-                    description: None,
-                    group: None,
-                    thinking: None,
-                }],
             }],
         });
+
+        // A list requested after the probe is newer than the probe's entry,
+        // so the late probe reply must not replace it.
+        let generation = app.next_harness_generation();
+        app.on_outcome(Outcome::Harnesses {
+            generation,
+            harnesses: vec![listed],
+        });
+        app.on_outcome(Outcome::HarnessOptions {
+            generation: probe,
+            harness: probed.clone(),
+        });
+        assert_eq!(app.current_value(OptionRole::Thinking), None);
+
+        // Otherwise the probe's entry replaces the harness.
+        let generation = app.next_harness_generation();
+        app.on_outcome(Outcome::HarnessOptions {
+            generation,
+            harness: probed,
+        });
         assert_eq!(
-            app.current_value(viz_client::protocol::OptionRole::Thinking)
-                .as_deref(),
+            app.current_value(OptionRole::Thinking).as_deref(),
             Some("High")
         );
     }

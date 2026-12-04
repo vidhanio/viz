@@ -18,10 +18,11 @@ use viz_client::{
     core::Change,
     driver::Driver,
     protocol::{
-        Body, ContentVariant, DeleteThread, EntryAnchor, EntryData, IdempotencyKey, ImportSession,
-        LaunchThread, ListEntries, ListHarnessSessions, ListThreads, PROTOCOL_VERSION, Prompt,
-        PromptRef, RPC_PATH, ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState, SendInput,
-        StopScope, StopThread, ThreadId, WaitThread, upgrade,
+        Body, ContentVariant, DeleteThread, EntryAnchor, EntryData, Harness, HarnessOptions,
+        IdempotencyKey, ImportSession, LaunchThread, ListEntries, ListHarnessSessions,
+        ListHarnesses, ListThreads, OptionRole, PROTOCOL_VERSION, Prompt, PromptRef, RPC_PATH,
+        ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState, SendInput, StopScope,
+        StopThread, ThreadId, WaitThread, upgrade,
     },
 };
 
@@ -642,6 +643,55 @@ async fn importing_a_saved_session_records_its_turns() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("import test timed out")?
+}
+
+/// Probing a model returns the harness as the server lists it afterwards, with
+/// the model's thinking levels, so a client can replace its copy outright.
+#[tokio::test]
+async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let probed = client
+            .request(&HarnessOptions {
+                harness: "echo".to_owned(),
+                model: "deep".to_owned(),
+            })
+            .await?
+            .harness;
+        let levels = |harness: &Harness| {
+            harness
+                .options
+                .iter()
+                .filter(|option| option.role() == OptionRole::Model)
+                .flat_map(|option| &option.choices)
+                .find(|choice| choice.value == "deep")
+                .and_then(|choice| choice.thinking.as_ref())
+                .map(|thinking| {
+                    thinking
+                        .choices
+                        .iter()
+                        .map(|choice| choice.value.clone())
+                        .collect::<Vec<_>>()
+                })
+        };
+        ensure!(
+            levels(&probed).as_deref() == Some(&["low".to_owned(), "high".to_owned()][..]),
+            "the probed harness lacks the model's levels: {probed:?}"
+        );
+        let listed = client.request(&ListHarnesses {}).await?.harnesses;
+        ensure!(
+            listed.iter().find(|harness| harness.id == "echo") == Some(&probed),
+            "the probe returned {probed:?}, but the list holds {listed:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("model probe test timed out")?
 }
 
 /// Interrupting a turn holds the queue; the next input runs merged with it.

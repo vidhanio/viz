@@ -6860,21 +6860,74 @@
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "HarnessOptionsResult",
-        "description": "The runner's options with the requested model selected.",
+        "description": "The runner as `harnesses.list` would return it after learning the model's\noptions. Clients replace their copy of this harness with it.",
         "type": "object",
         "properties": {
-          "options": {
-            "description": "Options available for the selected model.",
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/ConfigOption"
-            }
+          "harness": {
+            "description": "The runner's catalog entry, including the model's thinking levels.",
+            "$ref": "#/$defs/Harness"
           }
         },
         "required": [
-          "options"
+          "harness"
         ],
         "$defs": {
+          "Harness": {
+            "description": "A configured ACP runner.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "Configuration key used to select this harness.",
+                "type": "string"
+              },
+              "name": {
+                "description": "Display name shown to the user.",
+                "type": "string"
+              },
+              "default": {
+                "description": "Whether this is the server default.",
+                "type": "boolean"
+              },
+              "icon": {
+                "description": "Which mark to show for this harness.",
+                "$ref": "#/$defs/HarnessIcon"
+              },
+              "options": {
+                "description": "Session options advertised the last time the runner reported them:\nmodels with their groups and each model's thinking levels, then other\noptions such as speed.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/ConfigOption"
+                }
+              },
+              "commands": {
+                "description": "The commands and skills its latest session offered.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/SlashCommand"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "default",
+              "icon",
+              "options",
+              "commands"
+            ]
+          },
+          "HarnessIcon": {
+            "description": "Icon family representing a configured ACP runner.",
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "gemini",
+              "omp",
+              "pi",
+              "acp"
+            ]
+          },
           "ConfigOption": {
             "description": "A setting offered by the server or ACP session.\n\nRetains the flat `{ type, value, choices }` shape rather than a tagged enum\nbecause existing SQLite `harness_catalogs.data` JSON rows persist\n`Vec<ConfigOption>` directly.",
             "type": "object",
@@ -7057,6 +7110,55 @@
             "required": [
               "value",
               "name"
+            ]
+          },
+          "SlashCommand": {
+            "description": "A slash command offered by the ACP session.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "Command name without the slash.",
+                "type": "string"
+              },
+              "description": {
+                "description": "What the command does.",
+                "type": "string"
+              },
+              "hint": {
+                "description": "Optional argument hint.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "$ref": "#/$defs/CommandSource",
+                "default": "command"
+              }
+            },
+            "required": [
+              "name",
+              "description"
+            ]
+          },
+          "CommandSource": {
+            "description": "What a slash command runs.",
+            "oneOf": [
+              {
+                "description": "One of the harness's own commands, or one it does not say more about.",
+                "type": "string",
+                "const": "command"
+              },
+              {
+                "description": "A skill, for `$`.",
+                "type": "string",
+                "const": "skill"
+              },
+              {
+                "description": "A prompt from an MCP server.",
+                "type": "string",
+                "const": "mcp"
+              }
             ]
           }
         }

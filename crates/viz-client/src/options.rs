@@ -3,8 +3,8 @@
 
 use std::borrow::Cow;
 
+use viz_protocol::OptionChoice;
 pub use viz_protocol::OptionRole;
-use viz_protocol::{ConfigOption, Harness, OptionChoice};
 
 /// Sub-provider of a model choice: its group, else the prefix of a
 /// `provider/model` value.
@@ -90,40 +90,6 @@ pub fn is_xhigh(label: &str) -> bool {
     ["xhigh", "x-high", "extra-high", "extra high", "extra"]
         .iter()
         .any(|id| label.eq_ignore_ascii_case(id))
-}
-
-/// Copies known model-specific effort options that a refreshed catalog omitted.
-pub fn retain_model_effort(target: &mut [ConfigOption], source: &[ConfigOption]) {
-    for option in target
-        .iter_mut()
-        .filter(|option| option.role() == OptionRole::Model)
-    {
-        let Some(previous) = source.iter().find(|previous| previous.id == option.id) else {
-            continue;
-        };
-        for choice in option
-            .choices
-            .iter_mut()
-            .filter(|choice| choice.thinking.is_none())
-        {
-            if let Some(prior) = previous
-                .choices
-                .iter()
-                .find(|prior| prior.value == choice.value)
-            {
-                choice.thinking.clone_from(&prior.thinking);
-            }
-        }
-    }
-}
-
-/// Preserves learned model effort options while replacing the harness roster.
-pub fn retain_harness_effort(target: &mut [Harness], source: &[Harness]) {
-    for harness in target {
-        if let Some(prior) = source.iter().find(|prior| prior.id == harness.id) {
-            retain_model_effort(&mut harness.options, &prior.options);
-        }
-    }
 }
 
 /// Removes a redundant option-name prefix from a choice label.

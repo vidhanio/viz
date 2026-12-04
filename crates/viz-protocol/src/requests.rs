@@ -5,9 +5,7 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{
-    ConfigOption, Harness, OptionValue, Project, RunId, ThreadId, ThreadWorktree, WorktreeTarget,
-};
+use super::{Harness, OptionValue, Project, RunId, ThreadId, ThreadWorktree, WorktreeTarget};
 
 /// A tri-state field patch: omit to keep, `null` to clear, or a value to set.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -303,11 +301,12 @@ pub struct HarnessOptions {
     pub model: String,
 }
 
-/// The runner's options with the requested model selected.
+/// The runner as `harnesses.list` would return it after learning the model's
+/// options. Clients replace their copy of this harness with it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct HarnessOptionsResult {
-    /// Options available for the selected model.
-    pub options: Vec<ConfigOption>,
+    /// The runner's catalog entry, including the model's thinking levels.
+    pub harness: Harness,
 }
 
 /// Search a thread's working directory or a registered project for files.

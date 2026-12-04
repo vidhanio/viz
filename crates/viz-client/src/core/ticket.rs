@@ -1,6 +1,7 @@
 //! Identity for asynchronous client work.
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+/// Tickets order by issue: a later ticket compares greater.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticket(u64);
 
 impl Ticket {

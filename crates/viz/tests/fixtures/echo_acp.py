@@ -16,6 +16,8 @@ class AuthRequired(Exception):
 
 
 system_prompt = ""
+# The selected model; `deep` alone offers thinking levels.
+model = "echo"
 # A session saved before viz saw it, which `session/load` replays.
 SAVED = "saved-session"
 SAVED_TURNS = (("first saved", "first answer"), ("second saved", "second answer"))
@@ -23,8 +25,41 @@ SAVED_TURNS = (("first saved", "first answer"), ("second saved", "second answer"
 after_response = []
 
 
+def config_options():
+    options = [
+        {
+            "id": "mode",
+            "name": "Access",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "ask",
+            "options": [{"value": "ask", "name": "Ask"}],
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": model,
+            "options": [{"value": "echo", "name": "Echo"}, {"value": "deep", "name": "Deep"}],
+        },
+    ]
+    if model == "deep":
+        options.append(
+            {
+                "id": "effort",
+                "name": "Effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}],
+            }
+        )
+    return options
+
+
 def dispatch(method, params):
-    global system_prompt
+    global system_prompt, model
     if method == "initialize":
         return {
             "protocolVersion": params["protocolVersion"],
@@ -35,18 +70,9 @@ def dispatch(method, params):
             },
         }
     if method in ("session/new", "session/set_config_option"):
-        response = {
-            "configOptions": [
-                {
-                    "id": "mode",
-                    "name": "Access",
-                    "category": "mode",
-                    "type": "select",
-                    "currentValue": "ask",
-                    "options": [{"value": "ask", "name": "Ask"}],
-                }
-            ]
-        }
+        if method == "session/set_config_option" and params["configId"] == "model":
+            model = params["value"]
+        response = {"configOptions": config_options()}
         if method == "session/new":
             response["sessionId"] = "echo-session"
             system_prompt = "".join(

@@ -58,6 +58,9 @@ pub const MAX_CONCURRENT_ENTRY_FETCHES: usize = 2;
 #[derive(Debug, Clone, Default)]
 pub struct LiveSession {
     pub harness_request: Option<super::Ticket>,
+    /// The request whose harness list the cache holds. A model probe issued
+    /// before it is older than that list and must not replace its entry.
+    pub harnesses_listed: super::Ticket,
     /// Active connection session id (`SessionId(0)` when disconnected).
     pub id: SessionId,
     /// Whether the local desktop shares the active server's machine.

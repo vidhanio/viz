@@ -8,10 +8,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
     options::{OptionRole, model_name},
     protocol::{
-        Attention, ConfigOption, ConfigureThread, DeleteThread, DependentChoice, DependentOption,
-        EnvironmentStatus, GitBranch, Harness, HarnessSession, ImportSession, MoveThread,
-        OptionChoice, OptionKind, OptionValue, RemoveWorktree, SearchHit, Shelf, ThreadStatus,
-        ThreadSummary, Worktree, WorktreeTarget,
+        Attention, ConfigOption, ConfigureThread, DeleteThread, EnvironmentStatus, GitBranch,
+        Harness, HarnessSession, ImportSession, MoveThread, OptionChoice, OptionKind, OptionValue,
+        RemoveWorktree, SearchHit, Shelf, ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
     },
 };
 use viz_transcript::present;
@@ -201,66 +200,20 @@ impl App {
             .find(|choice| choice.value == model)
             .is_some_and(|choice| choice.thinking.is_some());
         if !is_default && !has_thinking {
+            let harness = harness.id.clone();
+            let generation = self.next_harness_generation();
             self.effects.push(Effect::Job(Job::HarnessOptions {
-                harness: harness.id.clone(),
+                generation,
+                harness,
                 model,
             }));
         }
     }
 
-    /// Merges newly probed pre-launch options into the cached harness catalog.
-    pub(super) fn apply_harness_options(
-        &mut self,
-        harness_id: &str,
-        model: &str,
-        options: Vec<ConfigOption>,
-    ) {
-        let Some(harness) = self.harnesses.iter_mut().find(|h| h.id == harness_id) else {
-            return;
-        };
-        viz_client::options::retain_model_effort(&mut harness.options, &options);
-        if let Some(thinking_opt) = options
-            .iter()
-            .find(|opt| opt.role() == OptionRole::Thinking)
-        {
-            let thinking = DependentOption {
-                id: thinking_opt.id.clone(),
-                name: thinking_opt.name.clone(),
-                description: thinking_opt.description.clone(),
-                value: thinking_opt.value.clone(),
-                choices: thinking_opt
-                    .choices
-                    .iter()
-                    .map(|choice| DependentChoice {
-                        value: choice.value.clone(),
-                        name: choice.name.clone(),
-                        description: choice.description.clone(),
-                    })
-                    .collect(),
-            };
-            if let Some(model_opt) = harness
-                .options
-                .iter_mut()
-                .find(|opt| opt.role() == OptionRole::Model)
-                && let Some(choice) = model_opt
-                    .choices
-                    .iter_mut()
-                    .find(|choice| choice.value == model)
-            {
-                choice.thinking = Some(thinking);
-            }
-        }
-        // Merge any non-model/non-thinking options returned for the harness.
-        for returned in options {
-            if matches!(returned.role(), OptionRole::Model | OptionRole::Thinking) {
-                continue;
-            }
-            if let Some(existing) = harness.options.iter_mut().find(|opt| opt.id == returned.id) {
-                *existing = returned;
-            } else {
-                harness.options.push(returned);
-            }
-        }
+    /// Issues the next harness request generation.
+    pub const fn next_harness_generation(&mut self) -> u64 {
+        self.harness_generation += 1;
+        self.harness_generation
     }
 
     fn cycle(&mut self, role: OptionRole, label: &str) {
