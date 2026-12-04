@@ -5,11 +5,12 @@ mod page;
 
 use rune::{El, Icon, KeyEvent, ScrollSpec, Span, Tx, col, icon, rich, row, text};
 use rune_kit::TextInput;
+use viz_client::commands::CommandId;
 
 use crate::{
     app::Desktop,
-    keymap::Chord,
-    state::{PaletteChoice, PaletteCommand, PaletteRow, PaletteSearch, palette_rows, thread_title},
+    keymap::Bind,
+    state::{PaletteChoice, PaletteRow, PaletteSearch, palette_rows, thread_title},
     theme::{ICON, PALETTE_WIDTH, S8, S16, S32, Size, Theme},
     ui::{self, NavKey},
 };
@@ -19,21 +20,23 @@ const LIST: &str = "palette-results";
 /// The result list's height: eight one-line rows.
 const LIST_HEIGHT: f32 = S32 * 8.0;
 
-const fn command_glyph(command: PaletteCommand) -> &'static Icon {
+const fn command_glyph(command: CommandId) -> &'static Icon {
     match command {
-        PaletteCommand::Projects => &ui::FOLDER,
-        PaletteCommand::Settings => &ui::SETTINGS,
-        PaletteCommand::Import | PaletteCommand::Archive => &ui::ARCHIVE,
-        PaletteCommand::AddProject => &ui::FOLDER_PLUS,
-        PaletteCommand::Environments => &ui::GLOBE,
-        PaletteCommand::Scratch => &ui::MESSAGE_SQUARE_DASHED,
-        PaletteCommand::NewThread => &ui::COMPOSE,
-        PaletteCommand::Sidebar => &ui::SIDEBAR,
-        PaletteCommand::Inspector => &ui::PANEL_RIGHT,
-        PaletteCommand::Settle => &ui::CIRCLE_CHECK,
-        PaletteCommand::Read => &ui::MAIL,
-        PaletteCommand::Delete => &ui::TRASH,
-        PaletteCommand::Stop => &ui::STOP,
+        CommandId::Projects => &ui::FOLDER,
+        CommandId::ProjectSettings | CommandId::HarnessSettings => &ui::SETTINGS,
+        CommandId::Import | CommandId::Archive => &ui::ARCHIVE,
+        CommandId::AddProject => &ui::FOLDER_PLUS,
+        CommandId::Env => &ui::GLOBE,
+        CommandId::NewScratch => &ui::MESSAGE_SQUARE_DASHED,
+        CommandId::New => &ui::COMPOSE,
+        CommandId::Model | CommandId::Thinking => &ui::CPU,
+        CommandId::Sidebar => &ui::SIDEBAR,
+        CommandId::Inspector => &ui::PANEL_RIGHT,
+        CommandId::Settle => &ui::CIRCLE_CHECK,
+        CommandId::Read => &ui::MAIL,
+        CommandId::Delete => &ui::TRASH,
+        CommandId::Stop | CommandId::Cancel => &ui::STOP,
+        _ => &ui::ZAP,
     }
 }
 
@@ -73,7 +76,10 @@ fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> E
     let m = &s.model;
     let choice = result.choice();
     let (glyph, title) = match result {
-        PaletteRow::Command(command) => (command_glyph(command), command.label(m)),
+        PaletteRow::Command(command) => (
+            command_glyph(command),
+            command.title(m.selection.selected().and_then(|id| m.summary(id))),
+        ),
         PaletteRow::Project(_, project) => (&ui::FOLDER, project.name.as_str()),
         PaletteRow::Thread(thread) => (ui::harness_icon(&thread.harness), thread_title(thread)),
         PaletteRow::Message(hit) => (&ui::SEARCH, m.title(hit.thread)),
@@ -239,13 +245,14 @@ fn query_input(s: &Desktop, label: &str) -> TextInput {
 }
 
 /// The chord bound to a palette command, when there is one.
-const fn shortcut(command: PaletteCommand) -> Option<Chord> {
+const fn shortcut(command: CommandId) -> Option<Bind> {
     match command {
-        PaletteCommand::NewThread => Some(Chord::NewThread),
-        PaletteCommand::Sidebar => Some(Chord::Sidebar),
-        PaletteCommand::Inspector => Some(Chord::Inspector),
-        PaletteCommand::Stop => Some(Chord::Stop),
-        PaletteCommand::Scratch => Some(Chord::NewThreadWithoutProject),
+        CommandId::New => Some(Bind::NewThread),
+        CommandId::Sidebar => Some(Bind::Sidebar),
+        CommandId::Inspector => Some(Bind::Inspector),
+        CommandId::Stop => Some(Bind::Stop),
+        CommandId::NewScratch => Some(Bind::NewThreadWithoutProject),
+        CommandId::Model => Some(Bind::ModelPicker),
         _ => None,
     }
 }

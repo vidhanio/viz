@@ -5,7 +5,7 @@
 //!   combobox (`home/project_picker.rs`).
 //! - **State B (Project selected)**: `"What should we build in <project>?"`
 //!   (wide single line, stacked narrow fallback) + `"or start without a
-//!   project"` sub-row ([`Chord::NewThreadWithoutProject`]).
+//!   project"` sub-row ([`Bind::NewThreadWithoutProject`]).
 //! - **State C (Zero projects configured)**: `"What should we work on?"`, `"Add
 //!   a project, or start without one."`, primary `"Add project"` + outline
 //!   `"Start without a project"`.
@@ -21,7 +21,7 @@ use viz_client::protocol::Project;
 use crate::{
     app::Desktop,
     composer,
-    keymap::Chord,
+    keymap::Bind,
     motion,
     state::Model,
     theme::{
@@ -191,7 +191,7 @@ fn state_b_hero(
         project_picker::popover(s, t, layer);
     }
 
-    let without_shortcut = Chord::NewThreadWithoutProject.label();
+    let without_shortcut = Bind::NewThreadWithoutProject.label();
     let without = row()
         .key("start-without-project")
         .role("button")

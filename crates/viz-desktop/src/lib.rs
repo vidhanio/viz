@@ -47,6 +47,7 @@ use std::{
     time::Duration,
 };
 
+use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
 use viz_client::{Endpoint, SessionHandle};
 use viz_config::Component;
@@ -120,67 +121,60 @@ const fn has_blocking_overlay(s: &Desktop) -> bool {
 }
 
 fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt {
+    if Bind::Palette.matches(ev, tx) {
         s.palette_toggle(tx);
         return true;
     }
     if s.model.palette.open {
         return false;
     }
-    if model_picker::shortcut(s, ev, tx) {
+    if Bind::ModelPicker.matches(ev, tx) && state::picker_scope(&s.model).is_some() {
+        s.model_picker_toggle(Some(tx));
         return true;
     }
     if has_blocking_overlay(s) {
         return false;
     }
-    if ev.is_command('p') && ev.mods.shift && !ev.mods.alt && home::is_active(&s.model) {
+    if Bind::HomeProjectPicker.matches(ev, tx) && home::is_active(&s.model) {
         s.toggle_home_project_picker(tx);
         return true;
     }
-    if ev.is_command('n') && ev.mods.alt && !ev.mods.shift && s.model.connected() {
+    if Bind::NewThreadWithoutProject.matches(ev, tx) && s.model.connected() {
         s.start_without_project(tx);
         return true;
     }
-    if ev.is_command('b') && ev.mods.alt && !ev.mods.shift && s.model.selection.selected().is_some()
-    {
+    if Bind::Inspector.matches(ev, tx) && s.model.selection.selected().is_some() {
         s.inspector_toggle_pane(tx);
         return true;
     }
-    if ev.mods.shift || ev.mods.alt {
-        return false;
-    }
-    if ev.is_command('b')
+    // A text selection in the draft keeps mod+b for bold.
+    if Bind::Sidebar.matches(ev, tx)
         && !(s.widgets.draft.focused && s.widgets.draft.anchor != s.widgets.draft.focus)
     {
         s.sidebar_toggle_pane(tx);
         return true;
     }
-    if ev.is_command('[') {
+    if Bind::Back.matches(ev, tx) {
         s.go_back(tx);
         return true;
     }
-    if ev.is_command(']') {
+    if Bind::Forward.matches(ev, tx) {
         s.go_forward(tx);
         return true;
     }
-    if ev.is_command('n') {
+    if Bind::NewThread.matches(ev, tx) {
         s.sidebar_new_thread(tx);
         return true;
     }
-    if ev.is_command('.') && s.model.busy() {
+    if Bind::Stop.matches(ev, tx) && s.model.busy() {
         s.composer_abort(tx);
         return true;
     }
-    for digit in 1_u8..=9 {
-        let ch = char::from(b'0' + digit);
-        if ev.is_command(ch) {
-            s.sidebar_jump_to_index(usize::from(digit - 1), crate::state::time::now_ms(), tx);
-            return true;
-        }
+    if let Some(index) = keymap::jump_digit(ev, tx) {
+        s.sidebar_jump_to_index(index, crate::state::time::now_ms(), tx);
+        return true;
     }
-    if ev.key == Key::Function(2)
-        && !ev.mods.ctrl
-        && !ev.mods.cmd
+    if Bind::Rename.matches(ev, tx)
         && s.model.sidebar.edit.is_none()
         && let Some(id) = s.model.selection.selected()
     {
@@ -188,6 +182,8 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape
+        && !ev.mods.shift
+        && !ev.mods.alt
         && (s.model.sidebar.inline_rename.is_some()
             || s.model.sidebar.filter_open
             || s.model.sidebar.info_menu

@@ -297,15 +297,17 @@ fn record_id(uuid: u128) -> String {
 
 #[cfg(test)]
 mod tests {
-    use viz_client::protocol::{
-        Attention, Lifecycle, Shelf, Task, TaskStatus, ThreadStatus, ThreadSummary,
-        WorkspaceSnapshot,
+    use viz_client::{
+        commands::CommandId,
+        protocol::{
+            Attention, Lifecycle, Shelf, Task, TaskStatus, ThreadStatus, ThreadSummary,
+            WorkspaceSnapshot,
+        },
     };
 
     use super::*;
     use crate::{
         app::{Context, Settings},
-        commands::Builtin,
         view,
     };
 
@@ -441,7 +443,7 @@ mod tests {
         app.thread = Some(parent);
 
         // /agents opens picker; picking the local child switches to it.
-        app.run(Builtin::Agents, "");
+        app.run(CommandId::Agents, "");
         let pick = app.pick.take().expect("subagents picker");
         app.chose(pick);
         assert_eq!(app.thread, Some(child));
@@ -452,13 +454,13 @@ mod tests {
         );
 
         // /parent returns to the parent thread.
-        app.run(Builtin::Parent, "");
+        app.run(CommandId::Parent, "");
         assert_eq!(app.thread, Some(parent));
         app.take_effects();
 
         // Picking the remote task describes it in the transcript.
         app.transcript.reset();
-        app.run(Builtin::Agents, "");
+        app.run(CommandId::Agents, "");
         let mut pick = app.pick.take().expect("subagents picker");
         pick.down();
         app.chose(pick);
@@ -469,7 +471,7 @@ mod tests {
         assert!(rendered.contains("timeout"));
 
         // /cancel offers only active tasks and emits CancelTask.
-        app.run(Builtin::Cancel, "");
+        app.run(CommandId::Cancel, "");
         let pick = app.pick.take().expect("cancel picker");
         app.chose(pick);
         assert!(app.take_effects().iter().any(|effect| matches!(

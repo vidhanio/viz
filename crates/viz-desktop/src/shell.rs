@@ -11,7 +11,7 @@ use rune_kit::{
 
 use crate::{
     app::Desktop,
-    keymap::Chord,
+    keymap::Bind,
     motion,
     theme::{HAIRLINE, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, Theme},
     ui,
@@ -19,7 +19,7 @@ use crate::{
 
 /// The sidebar toggle's tooltip chord; the toggle borrows it for `'static`.
 static SIDEBAR_CHORD: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| Chord::Sidebar.label());
+    std::sync::LazyLock::new(|| Bind::Sidebar.label());
 
 /// Explicit structural slots composed by the desktop window shell.
 pub struct ShellSlots {

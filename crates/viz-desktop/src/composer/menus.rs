@@ -615,7 +615,7 @@ fn slash_row(index: usize, entry: &SlashEntry, active: bool, t: &Theme) -> Popup
                             .truncate(),
                     ),
             );
-    if entry.builtin.is_some() {
+    if entry.command.is_some() {
         body = body.child(
             Badge::new("Built-in")
                 .variant(BadgeVariant::Subtle)

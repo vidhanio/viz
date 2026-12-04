@@ -12,7 +12,7 @@ use viz_transcript::present::format_tokens;
 
 use crate::{
     app::Desktop,
-    keymap::Chord,
+    keymap::Bind,
     state::TimelineItem,
     theme::{
         HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_PILL, RADIUS_SM, S2, S4, S6, S8, S12, S24, Size,
@@ -82,7 +82,7 @@ fn header(t: &Theme) -> El {
         .child(
             rune_kit::IconButton::new(&ui::CLOSE)
                 .help("Close inspector")
-                .shortcut(Chord::Inspector.label())
+                .shortcut(Bind::Inspector.label())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
                 .on_press_tx(|s: &mut Desktop, tx| s.inspector_toggle_pane(tx))

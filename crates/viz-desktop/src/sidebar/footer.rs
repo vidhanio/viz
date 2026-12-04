@@ -8,7 +8,7 @@ use viz_client::protocol::EnvironmentStatus;
 
 use crate::{
     app::Desktop,
-    keymap::Chord,
+    keymap::Bind,
     state::Status,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S12, Size, Theme},
     ui,
@@ -283,12 +283,12 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     }
     let close = |s: &mut Desktop| s.sidebar_close_info_menu();
     let shortcuts = [
-        ("Command palette", Chord::Palette),
-        ("Toggle sidebar", Chord::Sidebar),
-        ("Toggle inspector", Chord::Inspector),
-        ("New thread", Chord::NewThread),
-        ("Jump to thread", Chord::JumpToThread),
-        ("Rename thread", Chord::Rename),
+        ("Command palette", Bind::Palette),
+        ("Toggle sidebar", Bind::Sidebar),
+        ("Toggle inspector", Bind::Inspector),
+        ("New thread", Bind::NewThread),
+        ("Jump to thread", Bind::JumpToThread),
+        ("Rename thread", Bind::Rename),
     ];
     let mut body = col().w(220.0).gap(S8);
     for (label, caps) in shortcuts {

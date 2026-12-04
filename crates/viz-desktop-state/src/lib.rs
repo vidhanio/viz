@@ -42,7 +42,7 @@ use viz_client::protocol::{
 pub use self::{
     cache::{Checkouts, EnvState, EnvironmentView, HistoryWindow, OpenThread},
     completion::{
-        BuiltinCommand, CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
+        CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
         ThreadMentionKind, completion_choice_at, completion_count, completion_model_choice,
         completion_token_at, matching_commands, matching_files, matching_models,
         matching_models_counted, matching_skills, matching_threads_and_tasks,
@@ -50,7 +50,7 @@ pub use self::{
     composer_state::{
         AttachmentTarget, CompletionKind, CompletionToken, ComposerState, DraftAttachment,
         DraftCursor, DraftData, DraftPill, PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT, PaletteChoice,
-        PaletteCommand, PaletteSearch, PaletteState, Picker,
+        PaletteSearch, PaletteState, Picker,
     },
     drafts::LaunchDraft,
     home::{HomeProjectOption, draft_branch_options, home_project_options},

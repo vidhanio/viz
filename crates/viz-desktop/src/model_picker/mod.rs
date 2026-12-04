@@ -27,7 +27,7 @@ use rune_kit::{Placement, scrim};
 
 use crate::{
     app::Desktop,
-    keymap::Chord,
+    keymap::Bind,
     state::{Picker, PickerColumn, context_badge, effort_column, picker_list, picker_scope, speed},
     theme::{
         HAIRLINE, ICON_SMALL, MODEL_PICKER_BODY_HEIGHT, MODEL_PICKER_OPTIONS_WIDTH,
@@ -55,18 +55,6 @@ fn close(s: &mut Desktop) {
 #[must_use]
 pub fn is_open(s: &Desktop) -> bool {
     s.model.composer.open_picker == Some(Picker::Model)
-}
-
-/// `Cmd/Ctrl+/` toggles the picker from anywhere in the chat pane.
-pub fn shortcut(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !ev.is_command('/') || ev.mods.shift || ev.mods.alt {
-        return false;
-    }
-    if picker_scope(&s.model).is_none() {
-        return false;
-    }
-    s.model_picker_toggle(Some(tx));
-    true
 }
 
 /// The composer footer's model trigger: harness mark, model short name,
@@ -139,7 +127,7 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
                 .a11y_hidden(),
         );
     }
-    let trigger = ui::with_tooltip(trigger, "Model", Some(&Chord::ModelPicker.label()));
+    let trigger = ui::with_tooltip(trigger, "Model", Some(&Bind::ModelPicker.label()));
     if open {
         popover(s, window, t, layer);
     }

@@ -16,10 +16,9 @@ use crate::{
     app::Desktop,
     platform::{AttachmentSource, LoadedAttachments},
     state::{
-        AttachmentTarget, BuiltinCommand, CompletionChoice, CompletionKind, DraftAttachment,
-        DraftCursor, Model, NewThread, PaneSwitch, Picker, TimelineItem, Transcript,
-        completion_choice_at, completion_count, completion_model_choice, completion_token_at,
-        matching_models,
+        AttachmentTarget, CompletionChoice, CompletionKind, DraftAttachment, DraftCursor, Model,
+        NewThread, PaneSwitch, Picker, TimelineItem, Transcript, completion_choice_at,
+        completion_count, completion_model_choice, completion_token_at, matching_models,
         shell::ActiveTarget,
         step_index,
         submission::{
@@ -676,39 +675,11 @@ impl Desktop {
         let needs_space = !trailing.starts_with(char::is_whitespace);
         self.model.composer.completion.reset();
         match choice {
-            CompletionChoice::Builtin(BuiltinCommand::Model) => {
+            CompletionChoice::Command(command) => {
                 replace_draft_range(&mut self.widgets.draft, start, end, "");
                 self.update_draft_outline();
                 self.composer_draft_changed(Some(tx));
-                self.model_picker_toggle(Some(tx));
-            }
-            CompletionChoice::Builtin(BuiltinCommand::New) => {
-                replace_draft_range(&mut self.widgets.draft, start, end, "");
-                self.update_draft_outline();
-                self.model.composer.draft_dirty = true;
-                self.sync_open_draft();
-                let project = self.model.project().cloned();
-                self.prepare_draft(NewThread::new(project.as_ref()), Some(tx));
-            }
-            CompletionChoice::Builtin(BuiltinCommand::Compact) => {
-                if start == 0
-                    && end == self.widgets.draft.text.len()
-                    && self.model.selection.selected().is_some()
-                    && !self.model.busy()
-                {
-                    self.widgets.draft.replace_text("/compact");
-                    self.update_draft_outline();
-                    self.submit_composer_input(tx);
-                } else {
-                    let mut insertion = "/compact".to_owned();
-                    if needs_space {
-                        insertion.push(' ');
-                    }
-                    replace_draft_range(&mut self.widgets.draft, start, end, &insertion);
-                    self.update_draft_outline();
-                    tx.focus("draft", false);
-                    self.composer_draft_changed(Some(tx));
-                }
+                self.run_command(command, tx);
             }
             CompletionChoice::SlashText(mut cmd) => {
                 if needs_space {

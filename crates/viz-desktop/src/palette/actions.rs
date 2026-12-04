@@ -3,13 +3,16 @@
 use std::time::Duration;
 
 use rune::Tx;
-use viz_client::protocol::{SearchThreads, Shelf, StopScope, StopThread, TriageAction};
+use viz_client::{
+    commands::CommandId,
+    protocol::{SearchThreads, Shelf, StopScope, StopThread, TriageAction},
+};
 
 use crate::{
     app::Desktop,
     projects,
     state::{
-        Model, ModelMenuState, PaletteChoice, PaletteCommand, PaletteSearch,
+        Model, ModelMenuState, PaletteChoice, PaletteSearch,
         projects::{Destination, ProjectView},
         step_index,
     },
@@ -171,7 +174,9 @@ impl Desktop {
             return;
         }
         let available = match choice {
-            PaletteChoice::Command(command) => command.available(&self.model),
+            PaletteChoice::Command(command) => {
+                command.available(&crate::state::palette::command_context(&self.model))
+            }
             PaletteChoice::Project(_)
             | PaletteChoice::Thread(_)
             | PaletteChoice::Message { .. } => self.model.connected(),
@@ -191,7 +196,7 @@ impl Desktop {
                     self.project_push(ProjectView::Settings(project), String::new(), tx);
                 }
             }
-            PaletteChoice::Command(command) => self.run_palette_command(command, tx),
+            PaletteChoice::Command(command) => self.run_command(command, tx),
             PaletteChoice::Thread(id) => {
                 self.palette_close(Some(tx));
                 self.select_thread(id, Some(tx));
@@ -208,68 +213,59 @@ impl Desktop {
         }
     }
 
-    fn run_palette_command(&mut self, command: PaletteCommand, tx: &mut Tx) {
-        if command == PaletteCommand::AddProject {
+    /// Runs a viz command from the palette or the composer's `/` completion:
+    /// the desktop's one dispatcher for [`CommandId`].
+    pub(crate) fn run_command(&mut self, command: CommandId, tx: &mut Tx) {
+        if command == CommandId::AddProject {
             self.project_pick_folder(Destination::Add, tx);
             return;
         }
         if let Some(view) = command_view(&self.model, command) {
+            if !self.model.palette.open {
+                self.palette_open(tx);
+            }
             self.project_push(view, String::new(), tx);
             return;
         }
-        self.palette_close(Some(tx));
-        let thread = self
-            .model
-            .selection
-            .selected()
-            .and_then(|id| self.model.summary(id))
-            .map(|thread| (thread.id, thread.shelf, thread.lifecycle.clone()));
+        if self.model.palette.open {
+            self.palette_close(Some(tx));
+        }
         match command {
-            PaletteCommand::AddProject
-            | PaletteCommand::Projects
-            | PaletteCommand::Settings
-            | PaletteCommand::Import
-            | PaletteCommand::Environments => {}
-            PaletteCommand::NewThread => self.sidebar_new_thread(tx),
-            PaletteCommand::Scratch => self.sidebar_new_thread_in(None, None, tx),
-            PaletteCommand::Sidebar => self.sidebar_toggle_pane(tx),
-            PaletteCommand::Inspector => self.inspector_toggle_pane(tx),
-            PaletteCommand::Settle => {
-                if let Some((id, shelf, _)) = thread {
-                    let (action, undo_title) = if shelf == Shelf::Settled {
-                        (TriageAction::Reopen, None)
-                    } else {
-                        (TriageAction::Settle, Some("Thread settled"))
-                    };
-                    self.sidebar_triage(id, action, undo_title, tx);
-                }
+            CommandId::New => self.sidebar_new_thread(tx),
+            CommandId::Model => self.model_picker_toggle(Some(tx)),
+            CommandId::NewScratch => self.sidebar_new_thread_in(None, None, tx),
+            CommandId::Sidebar => self.sidebar_toggle_pane(tx),
+            CommandId::Inspector => self.inspector_toggle_pane(tx),
+            CommandId::Settle | CommandId::Read | CommandId::Archive | CommandId::Delete => {
+                self.run_thread_command(command, tx);
             }
-            PaletteCommand::Read => {
-                if let Some((id, _, lifecycle)) = thread {
-                    let action = if lifecycle.unread {
-                        TriageAction::MarkRead
-                    } else {
-                        TriageAction::MarkUnread
-                    };
-                    self.sidebar_triage(id, action, None, tx);
-                }
-            }
-            PaletteCommand::Archive => {
-                if let Some((id, _, lifecycle)) = thread {
-                    let action = if lifecycle.archived {
-                        TriageAction::Unarchive
-                    } else {
-                        TriageAction::Archive
-                    };
-                    self.sidebar_triage(id, action, None, tx);
-                }
-            }
-            PaletteCommand::Delete => {
-                if let Some((id, ..)) = thread {
-                    self.sidebar_open_delete_thread(id, tx);
-                }
-            }
-            PaletteCommand::Stop => {
+            // Opened as palette pages above, or not offered on a desktop
+            // surface.
+            CommandId::AddProject
+            | CommandId::Projects
+            | CommandId::ProjectSettings
+            | CommandId::Import
+            | CommandId::Env
+            | CommandId::Resume
+            | CommandId::Search
+            | CommandId::Thinking
+            | CommandId::HarnessSettings
+            | CommandId::Worktree
+            | CommandId::Branch
+            | CommandId::Attach
+            | CommandId::Detach
+            | CommandId::Queue
+            | CommandId::Name
+            | CommandId::Session
+            | CommandId::Diff
+            | CommandId::Agents
+            | CommandId::Parent
+            | CommandId::Cancel
+            | CommandId::Continue
+            | CommandId::Copy
+            | CommandId::Hotkeys
+            | CommandId::Quit => {}
+            CommandId::Stop => {
                 if self.model.connected()
                     && self.model.busy()
                     && let Some(id) = self.model.selection.selected()
@@ -287,20 +283,68 @@ impl Desktop {
         }
     }
 
+    /// Triage commands on the selected thread.
+    fn run_thread_command(&mut self, command: CommandId, tx: &mut Tx) {
+        let thread = self
+            .model
+            .selection
+            .selected()
+            .and_then(|id| self.model.summary(id))
+            .map(|thread| (thread.id, thread.shelf, thread.lifecycle.clone()));
+        match command {
+            CommandId::Settle => {
+                if let Some((id, shelf, _)) = thread {
+                    let (action, undo_title) = if shelf == Shelf::Settled {
+                        (TriageAction::Reopen, None)
+                    } else {
+                        (TriageAction::Settle, Some("Thread settled"))
+                    };
+                    self.sidebar_triage(id, action, undo_title, tx);
+                }
+            }
+            CommandId::Read => {
+                if let Some((id, _, lifecycle)) = thread {
+                    let action = if lifecycle.unread {
+                        TriageAction::MarkRead
+                    } else {
+                        TriageAction::MarkUnread
+                    };
+                    self.sidebar_triage(id, action, None, tx);
+                }
+            }
+            CommandId::Archive => {
+                if let Some((id, _, lifecycle)) = thread {
+                    let action = if lifecycle.archived {
+                        TriageAction::Unarchive
+                    } else {
+                        TriageAction::Archive
+                    };
+                    self.sidebar_triage(id, action, None, tx);
+                }
+            }
+            CommandId::Delete => {
+                if let Some((id, ..)) = thread {
+                    self.sidebar_open_delete_thread(id, tx);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn schedule_palette_debounce(&mut self, clock: f64, tx: &mut Tx) {
         self.model.palette.search = PaletteSearch::Debouncing(clock + SEARCH_DELAY.as_secs_f64());
         tx.wake_after(SEARCH_DELAY);
     }
 }
 
-fn command_view(model: &Model, command: PaletteCommand) -> Option<ProjectView> {
+fn command_view(model: &Model, command: CommandId) -> Option<ProjectView> {
     match command {
-        PaletteCommand::Projects => Some(ProjectView::Projects),
-        PaletteCommand::Settings => model
+        CommandId::Projects => Some(ProjectView::Projects),
+        CommandId::ProjectSettings => model
             .project()
             .map(|project| ProjectView::Settings(project.path.clone())),
-        PaletteCommand::Import => Some(ProjectView::Harnesses),
-        PaletteCommand::Environments => Some(ProjectView::Environments),
+        CommandId::Import => Some(ProjectView::Harnesses),
+        CommandId::Env => Some(ProjectView::Environments),
         _ => None,
     }
 }

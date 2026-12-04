@@ -4,43 +4,43 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
-use viz_client::protocol::{GitDiff, GitFileKind, Patch, TriageAction, TriageThread, UpdateThread};
-
-use super::{App, Effect, Job};
-use crate::{
-    commands::{self, Builtin},
-    osc, render, theme,
+use viz_client::{
+    commands::CommandId,
+    protocol::{GitDiff, GitFileKind, Patch, TriageAction, TriageThread, UpdateThread},
 };
 
+use super::{App, Effect, Job};
+use crate::{commands, osc, render, theme};
+
 impl App {
-    pub(super) fn run(&mut self, command: Builtin, args: &str) {
+    pub(super) fn run(&mut self, command: CommandId, args: &str) {
         match command {
-            Builtin::New => self.start_new("── new thread ──"),
-            Builtin::Resume => self.open_threads(),
-            Builtin::Import => self.open_import(args),
-            Builtin::Search => {
+            CommandId::New => self.start_new("── new thread ──"),
+            CommandId::Resume => self.open_threads(),
+            CommandId::Import => self.open_import(args),
+            CommandId::Search => {
                 if args.is_empty() {
                     self.flash("Usage: /search <text>");
                 } else {
                     self.effects.push(Effect::Job(Job::Search(args.to_owned())));
                 }
             }
-            Builtin::Model => self.open_models(),
-            Builtin::Thinking => self.open_thinking(),
-            Builtin::Settings => self.open_settings(),
-            Builtin::Worktree => self.open_worktrees(),
-            Builtin::Branch => self.open_branches(),
-            Builtin::Attach => self.attach_command(args),
-            Builtin::Detach => self.open_detach(),
-            Builtin::Queue => self.open_queue(),
-            Builtin::Env => self.open_environments(),
-            Builtin::Name => self.rename(args),
-            Builtin::Session => self.describe(),
-            Builtin::Diff => self.diff(),
-            Builtin::Agents => self.open_agents(),
-            Builtin::Parent => self.open_parent(),
-            Builtin::Cancel => self.open_cancel(),
-            Builtin::Continue => match self.thread {
+            CommandId::Model => self.open_models(),
+            CommandId::Thinking => self.open_thinking(),
+            CommandId::HarnessSettings => self.open_settings(),
+            CommandId::Worktree => self.open_worktrees(),
+            CommandId::Branch => self.open_branches(),
+            CommandId::Attach => self.attach_command(args),
+            CommandId::Detach => self.open_detach(),
+            CommandId::Queue => self.open_queue(),
+            CommandId::Env => self.open_environments(),
+            CommandId::Name => self.rename(args),
+            CommandId::Session => self.describe(),
+            CommandId::Diff => self.diff(),
+            CommandId::Agents => self.open_agents(),
+            CommandId::Parent => self.open_parent(),
+            CommandId::Cancel => self.open_cancel(),
+            CommandId::Continue => match self.thread {
                 Some(_) if self.working() => self.flash("A turn is already running"),
                 Some(thread) => {
                     self.effects
@@ -52,16 +52,16 @@ impl App {
                 }
                 None => self.flash("Nothing to continue yet"),
             },
-            Builtin::Copy => match self.last_answer.clone() {
+            CommandId::Copy => match self.last_answer.clone() {
                 Some(answer) => {
                     self.control.push(osc::clipboard(&answer));
                     self.flash("Copied the last answer");
                 }
                 None => self.flash("Nothing to copy yet"),
             },
-            Builtin::Stop => self.stop(),
-            Builtin::Settle => self.triage(TriageAction::Settle, "Marked done"),
-            Builtin::Archive => {
+            CommandId::Stop => self.stop(),
+            CommandId::Settle => self.triage(TriageAction::Settle, "Marked done"),
+            CommandId::Archive => {
                 if self.thread.is_some() {
                     self.triage(TriageAction::Archive, "Archived");
                     self.start_new("── archived; new thread ──");
@@ -69,8 +69,8 @@ impl App {
                     self.flash("Nothing to archive yet");
                 }
             }
-            Builtin::Delete => self.confirm_delete(),
-            Builtin::Hotkeys => {
+            CommandId::Delete => self.confirm_delete(),
+            CommandId::Hotkeys => {
                 let mut lines = vec![Line::styled("Keyboard shortcuts", theme::bold())];
                 lines.extend(commands::HOTKEYS.iter().map(|(keys, action)| {
                     Line::from(vec![
@@ -80,7 +80,15 @@ impl App {
                 }));
                 self.say_lines(lines);
             }
-            Builtin::Quit => self.effects.push(Effect::Quit),
+            CommandId::Quit => self.effects.push(Effect::Quit),
+            // Desktop-only: `commands::parse` never yields these on `TuiSlash`.
+            CommandId::NewScratch
+            | CommandId::Read
+            | CommandId::AddProject
+            | CommandId::Projects
+            | CommandId::ProjectSettings
+            | CommandId::Sidebar
+            | CommandId::Inspector => {}
         }
     }
 

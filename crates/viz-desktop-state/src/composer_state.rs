@@ -248,39 +248,11 @@ pub struct ComposerState {
     pub stop_guard_until: Option<f64>,
 }
 
-/// Local action executable from the command palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaletteCommand {
-    /// Start a new draft thread.
-    NewThread,
-    /// Add a project directory.
-    AddProject,
-    Projects,
-    Settings,
-    Import,
-    Environments,
-    Scratch,
-    /// Show or hide the sidebar.
-    Sidebar,
-    /// Show or hide the right-hand inspector pane.
-    Inspector,
-    /// Settle the selected thread, or reopen it once settled.
-    Settle,
-    /// Mark the selected thread read, or unread once read.
-    Read,
-    /// Archive or unarchive the selected thread.
-    Archive,
-    /// Confirm deleting the selected thread.
-    Delete,
-    /// Abort the active turn.
-    Stop,
-}
-
 /// Selectable row inside the command palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteChoice {
-    /// A local desktop command.
-    Command(PaletteCommand),
+    /// A viz command.
+    Command(viz_client::commands::CommandId),
     /// Open an existing thread.
     Thread(ThreadId),
     Project(usize),

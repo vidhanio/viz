@@ -5,7 +5,7 @@ use rune::{Color, El, PillStyle, el, icon, row};
 
 use crate::{
     app::Desktop,
-    keymap::Chord,
+    keymap::Bind,
     motion,
     theme::{HAIRLINE, ICON_MD, RADIUS_PILL, S2, S6, S32, Size, Theme},
     ui,
@@ -111,7 +111,7 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         .key("stop")
         .role("button")
         .label("Stop generating")
-        .help(format!("Stop generating  {}", Chord::Stop.label()))
+        .help(format!("Stop generating  {}", Bind::Stop.label()))
         .size(Size::Compact.height(), Size::Compact.height())
         .center()
         .radius(RADIUS_PILL)

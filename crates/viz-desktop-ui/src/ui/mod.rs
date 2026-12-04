@@ -49,7 +49,7 @@ pub use self::{
     },
 };
 use crate::{
-    keymap::Chord,
+    keymap::Bind,
     theme::{HAIRLINE, ICON, ICON_SMALL, READING_INSET, READING_WIDTH, Theme},
 };
 
@@ -74,7 +74,7 @@ pub enum NavKey {
 
 /// Keycaps for `chord` in an overlay surface.
 #[must_use]
-pub fn keybind(chord: Chord, t: &Theme) -> El {
+pub fn keybind(chord: Bind, t: &Theme) -> El {
     rune_kit::Keybind::new(&chord.keycaps()).build(&t.overlay)
 }
 

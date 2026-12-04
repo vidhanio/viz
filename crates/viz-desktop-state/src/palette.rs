@@ -2,96 +2,39 @@
 
 use std::cmp::Reverse;
 
-use viz_client::protocol::{Project, SearchHit, Shelf, ThreadSummary};
+use viz_client::{
+    commands::{self, CommandContext, CommandId, Surface},
+    protocol::{Project, SearchHit, ThreadSummary},
+};
 
-use super::{Model, PaletteChoice, PaletteCommand, filter::FuzzyRanker, thread_title};
+use super::{Model, PaletteChoice, filter::FuzzyRanker, thread_title};
 
 const RECENT_LIMIT: usize = 12;
 const CHAT_LIMIT: usize = 24;
 
-/// All local commands in palette display order.
-pub const PALETTE_COMMANDS: [PaletteCommand; 14] = [
-    PaletteCommand::NewThread,
-    PaletteCommand::AddProject,
-    PaletteCommand::Projects,
-    PaletteCommand::Settings,
-    PaletteCommand::Import,
-    PaletteCommand::Environments,
-    PaletteCommand::Scratch,
-    PaletteCommand::Sidebar,
-    PaletteCommand::Inspector,
-    PaletteCommand::Settle,
-    PaletteCommand::Read,
-    PaletteCommand::Archive,
-    PaletteCommand::Delete,
-    PaletteCommand::Stop,
-];
-
-impl PaletteCommand {
-    /// Contextual display label for this command.
-    #[must_use]
-    pub fn label(self, model: &Model) -> &'static str {
-        let thread = model.selection.selected().and_then(|id| model.summary(id));
-        match self {
-            Self::NewThread => "New thread",
-            Self::AddProject => "Add project",
-            Self::Projects => "Browse projects",
-            Self::Settings => "Project settings",
-            Self::Import => "Import harness session",
-            Self::Environments => "Switch environment",
-            Self::Scratch => "New thread without a project",
-            Self::Sidebar => "Toggle sidebar",
-            Self::Inspector => "Toggle inspector",
-            Self::Settle if thread.is_some_and(|thread| thread.shelf == Shelf::Settled) => {
-                "Reopen thread"
-            }
-            Self::Settle => "Settle thread",
-            Self::Read if thread.is_some_and(|thread| thread.lifecycle.unread) => {
-                "Mark thread read"
-            }
-            Self::Read => "Mark thread unread",
-            Self::Archive if thread.is_some_and(|thread| thread.lifecycle.archived) => {
-                "Unarchive thread"
-            }
-            Self::Archive => "Archive thread",
-            Self::Delete => "Delete thread",
-            Self::Stop => "Stop response",
-        }
-    }
-
-    /// Whether this command can currently execute.
-    #[must_use]
-    pub fn available(self, model: &Model) -> bool {
-        if self == Self::Sidebar {
-            return true;
-        }
-        if self == Self::Inspector {
-            return model.selection.selected().is_some();
-        }
-        if !model.connected() {
-            return false;
-        }
-        let thread = model.selection.selected().and_then(|id| model.summary(id));
-        let open = thread.filter(|_| model.selection.new_thread().is_none());
-        match self {
-            Self::NewThread => model.selection.new_thread().is_none(),
-            Self::AddProject | Self::Sidebar | Self::Inspector | Self::Scratch => true,
-            Self::Settings => model.project().is_some(),
-            Self::Projects => model.cache().has_projects(),
-            Self::Import => !model.harnesses().is_empty(),
-            Self::Environments => model.connection.environments.len() > 1,
-            Self::Settle => open.is_some_and(|thread| thread.shelf != Shelf::Working),
-            Self::Read | Self::Archive | Self::Delete => open.is_some(),
-            Self::Stop => model.selection.selected().is_some() && model.busy(),
-        }
+/// What the client reports to [`CommandId::available`].
+#[must_use]
+pub fn command_context(model: &Model) -> CommandContext<'_> {
+    let selected = model.selection.selected();
+    CommandContext {
+        connected: model.connected(),
+        selected: selected.is_some(),
+        drafting: model.selection.new_thread().is_some(),
+        thread: selected.and_then(|id| model.summary(id)),
+        busy: model.busy(),
+        project: model.project().is_some(),
+        has_projects: model.cache().has_projects(),
+        has_harnesses: !model.harnesses().is_empty(),
+        can_pick_model: super::picker_scope(model).is_some(),
+        environments: model.connection.environments.len(),
     }
 }
 
 /// One row derived for the command palette result list.
 #[derive(Debug, Clone, Copy)]
 pub enum PaletteRow<'a> {
-    /// Local command row.
-    Command(PaletteCommand),
+    /// Viz command row.
+    Command(CommandId),
     /// Existing thread row.
     Thread(&'a ThreadSummary),
     /// Transcript full-text search hit.
@@ -133,12 +76,13 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
     let actions_only = raw.starts_with('>');
     let filter = raw.strip_prefix('>').unwrap_or(raw).trim_start();
     let ranker = FuzzyRanker::new(filter, false);
-    let mut commands: Vec<_> = PALETTE_COMMANDS
-        .into_iter()
-        .filter(|command| command.available(model))
+    let cx = command_context(model);
+    let mut commands: Vec<_> = commands::on(Surface::DesktopPalette)
+        .map(|spec| spec.id)
+        .filter(|command| command.available(&cx))
         .filter_map(|command| {
             Some((
-                Reverse(ranker.score(command.label(model))?),
+                Reverse(ranker.score(command.title(cx.thread))?),
                 PaletteRow::Command(command),
             ))
         })

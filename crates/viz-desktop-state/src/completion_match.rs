@@ -3,6 +3,7 @@
 //! completion drawers.
 
 use viz_client::{
+    commands::{self, Surface},
     completion::{
         HarnessModels, ModelEntry, SkillEntry, ThreadMentionEntry, rank_files, rank_models,
         rank_skills, rank_threads_and_tasks, score_named_item,
@@ -13,7 +14,7 @@ use viz_client::{
 
 use super::{
     Model,
-    completion::{BuiltinCommand, SlashEntry, available_commands},
+    completion::{SlashEntry, available_commands},
     model_menu::rail_harnesses,
     picker_scope,
 };
@@ -31,37 +32,18 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
     let mut out = Vec::new();
     let harness_commands = available_commands(model);
     if at_start {
-        let builtins = [
-            (
-                "model",
-                "Switch response model for this thread",
-                BuiltinCommand::Model,
-            ),
-            (
-                "new",
-                "Start a new thread in the current project",
-                BuiltinCommand::New,
-            ),
-            (
-                "compact",
-                "Summarize the conversation and reduce context usage",
-                BuiltinCommand::Compact,
-            ),
-        ];
-        for (name, description, builtin) in builtins {
-            if builtin == BuiltinCommand::Model && super::picker_scope(model).is_none() {
+        let cx = super::palette::command_context(model);
+        for spec in commands::on(Surface::DesktopSlash) {
+            let Some(name) = spec.slash else { continue };
+            if !spec.id.available(&cx) {
                 continue;
             }
-            if let Some(score) = score_named_item(&ranker, name, description) {
-                let is_harness_compact = builtin == BuiltinCommand::Compact
-                    && harness_commands
-                        .iter()
-                        .any(|cmd| cmd.name.eq_ignore_ascii_case("compact"));
+            if let Some(score) = score_named_item(&ranker, name, spec.description) {
                 out.push(SlashEntry {
                     name: name.to_owned(),
-                    description: description.to_owned(),
-                    hint: None,
-                    builtin: (!is_harness_compact).then_some(builtin),
+                    description: spec.description.to_owned(),
+                    hint: spec.args.map(str::to_owned),
+                    command: Some(spec.id),
                     score: score.saturating_add(8),
                 });
             }
@@ -77,11 +59,7 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
                 (command.name.clone(), command.description.as_str())
             }
         };
-        if at_start
-            && out
-                .iter()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&display_name))
-        {
+        if at_start && commands::shadows(command, Surface::DesktopSlash) {
             continue;
         }
         if let Some(score) = score_named_item(&ranker, &display_name, desc) {
@@ -89,7 +67,7 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
                 name: display_name,
                 description: command.description.clone(),
                 hint: command.hint.clone(),
-                builtin: None,
+                command: None,
                 score,
             });
         }

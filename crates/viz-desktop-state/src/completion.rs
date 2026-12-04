@@ -3,24 +3,16 @@
 //! commands and `$` skills.
 
 pub use viz_client::completion::{ModelEntry, SkillEntry, ThreadMentionEntry, ThreadMentionKind};
-use viz_client::protocol::{FileSearchKind, FileSearchMatch, PromptRef, SlashCommand};
+use viz_client::{
+    commands::CommandId,
+    protocol::{FileSearchKind, FileSearchMatch, PromptRef, SlashCommand},
+};
 
 pub use super::completion_match::{
     matching_commands, matching_files, matching_models, matching_models_counted, matching_skills,
     matching_threads_and_tasks,
 };
 use super::{CompletionKind, CompletionToken, DraftCursor, DraftPill, Model};
-
-/// Built-in client-side slash action executed immediately on acceptance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinCommand {
-    /// Open the Model Picker.
-    Model,
-    /// Start a new thread in the current project.
-    New,
-    /// Compact or summarize the conversation.
-    Compact,
-}
 
 /// One selectable item in the `/` slash-command completion panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +23,8 @@ pub struct SlashEntry {
     pub description: String,
     /// Optional argument hint.
     pub hint: Option<String>,
-    /// Built-in desktop action, if not forwarded directly to the harness.
-    pub builtin: Option<BuiltinCommand>,
+    /// The viz command it runs, if not forwarded directly to the harness.
+    pub command: Option<CommandId>,
     /// Ranking score (higher is better).
     pub score: u32,
 }
@@ -41,8 +33,8 @@ pub struct SlashEntry {
 /// clicking a completion row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionChoice {
-    /// Execute a built-in slash command immediately.
-    Builtin(BuiltinCommand),
+    /// Run a viz command immediately.
+    Command(CommandId),
     /// Insert plain `/command ` text.
     SlashText(String),
     /// Insert an atomic `rune::Mark::Pill` replacing the trigger range.
@@ -135,9 +127,9 @@ pub fn completion_choice_at(
         CompletionKind::Slash => {
             let list = matching_commands(model, &token.query, token.range.start == 0);
             let entry = list.get(index)?;
-            Some(entry.builtin.map_or_else(
+            Some(entry.command.map_or_else(
                 || CompletionChoice::SlashText(format!("/{}", entry.name)),
-                CompletionChoice::Builtin,
+                CompletionChoice::Command,
             ))
         }
         CompletionKind::File => {

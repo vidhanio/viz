@@ -7,7 +7,7 @@ use viz_client::protocol::ThreadId;
 use crate::{
     app::{Desktop, motion_switch},
     git,
-    keymap::Chord,
+    keymap::Bind,
     motion::{Switch, TITLE_ENTER_DELAY, TRAVEL_TITLE},
     sidebar,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SM, READING_INSET, S2, S6, S8, Size, TOOLBAR_PAD, Theme},
@@ -91,7 +91,7 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
         toolbar = toolbar.trailing(
             rune_kit::IconButton::new(&ui::PANEL_RIGHT)
                 .help("Toggle inspector")
-                .shortcut(Chord::Inspector.label())
+                .shortcut(Bind::Inspector.label())
                 .variant(rune_kit::IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
                 .expanded(m.panels.inspector.open)
