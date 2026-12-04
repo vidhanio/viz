@@ -4,10 +4,12 @@
 use std::borrow::Cow;
 
 pub use viz_client::options::{
-    OptionRole, choice_group, model_name, provider_name, sentence_label, thinking_label,
+    ModelLevels, OptionRole, choice_group, model_name, provider_name, sentence_label,
+    thinking_label,
 };
-use viz_client::protocol::{
-    ConfigOption, DependentOption, Harness, OptionKind, OptionValue, ThreadId,
+use viz_client::{
+    options::select_option,
+    protocol::{ConfigOption, OptionValue, ThreadId},
 };
 
 use super::NewThread;
@@ -25,105 +27,34 @@ pub enum OptionTarget<'a> {
 }
 
 impl<'a> OptionTarget<'a> {
-    /// Effective value of `option`: draft override if present, else runner's.
+    /// Effective value of `option`: the draft's choice if any, else the
+    /// catalog's.
     #[must_use]
-    pub fn value(self, option: &'a ConfigOption) -> &'a OptionValue {
+    pub fn value(self, option: &'a ConfigOption) -> Cow<'a, OptionValue> {
         match self {
-            Self::Home | Self::Thread(_) => &option.value,
-            Self::Draft(thread) => thread.options.get(&option.id).unwrap_or(&option.value),
-        }
-    }
-}
-
-/// Thinking levels: the runner's own option for its current model, or the
-/// levels reported for another model a draft picked.
-#[derive(Debug, Clone, Copy)]
-pub enum ModelLevels<'a> {
-    /// Runner's current thinking option.
-    Current(&'a ConfigOption),
-    /// Model-dependent thinking levels cached in the catalog.
-    Model(&'a DependentOption),
-}
-
-impl<'a> ModelLevels<'a> {
-    /// Option identifier sent to `thread.configure`.
-    #[must_use]
-    pub fn id(self) -> &'a str {
-        match self {
-            Self::Current(option) => &option.id,
-            Self::Model(option) => &option.id,
+            Self::Home | Self::Thread(_) => Cow::Borrowed(&option.value),
+            Self::Draft(thread) => thread.launch.value(option),
         }
     }
 
-    /// Human-readable option name.
+    /// The thinking levels of the model this target uses.
     #[must_use]
-    pub fn name(self) -> &'a str {
+    pub fn levels(self, options: &'a [ConfigOption]) -> Option<ModelLevels<'a>> {
         match self {
-            Self::Current(option) => &option.name,
-            Self::Model(option) => &option.name,
-        }
-    }
-
-    /// Available `(value, name)` pairs.
-    pub fn choices(self) -> impl ExactSizeIterator<Item = (&'a str, &'a str)> {
-        let len = match self {
-            Self::Current(option) => option.choices.len(),
-            Self::Model(option) => option.choices.len(),
-        };
-        (0..len).map(move |index| match self {
-            Self::Current(option) => {
-                let choice = &option.choices[index];
-                (choice.value.as_str(), choice.name.as_str())
+            Self::Draft(thread) => thread.launch.levels(options),
+            Self::Home | Self::Thread(_) => {
+                select_option(options, OptionRole::Thinking).map(ModelLevels::Current)
             }
-            Self::Model(option) => {
-                let choice = &option.choices[index];
-                (choice.value.as_str(), choice.name.as_str())
-            }
-        })
+        }
     }
 
-    /// Whether `value` is offered by this level list.
+    /// The selected level within `levels`.
     #[must_use]
-    pub fn has(self, value: &str) -> bool {
-        self.choices().any(|(choice, _)| choice == value)
-    }
-
-    /// Display label for `value`.
-    #[must_use]
-    pub fn label(self, value: &'a str) -> Cow<'a, str> {
-        self.choices()
-            .find(|(choice, _)| *choice == value)
-            .map_or_else(
-                || thinking_label(value),
-                |(_, name)| self.choice_label(value, name),
-            )
-    }
-
-    /// Cleans a runner choice label, stripping redundant option-name prefixes.
-    #[must_use]
-    pub fn choice_label(self, value: &'a str, name: &'a str) -> Cow<'a, str> {
-        viz_client::options::thinking_choice_label(self.name(), value, name)
-    }
-
-    /// Selected level: draft's override when valid for this model, else the
-    /// runner's current value.
-    #[must_use]
-    pub fn value(self, target: OptionTarget<'a>) -> Option<&'a str> {
-        let own = match self {
-            Self::Current(option) => &option.value,
-            Self::Model(option) => &option.value,
-        };
-        let chosen = match target {
-            OptionTarget::Draft(thread) => thread.options.get(self.id()),
-            OptionTarget::Home | OptionTarget::Thread(_) => None,
-        };
-        [chosen, Some(own)]
-            .into_iter()
-            .flatten()
-            .find_map(|value| match value {
-                OptionValue::Select(value) if self.has(value) => Some(value.as_str()),
-                _ => None,
-            })
+    pub fn thinking(self, levels: ModelLevels<'a>) -> Option<&'a str> {
+        match self {
+            Self::Draft(thread) => thread.launch.thinking_in(levels),
+            Self::Home | Self::Thread(_) => levels.value(None),
+        }
     }
 }
 
@@ -143,26 +74,10 @@ impl<'a> ModelPicker<'a> {
     /// selector.
     #[must_use]
     pub fn new(target: OptionTarget<'a>, options: &'a [ConfigOption]) -> Option<Self> {
-        let find = |wanted: OptionRole| {
-            options
-                .iter()
-                .find(|option| option.role() == wanted && option.kind == OptionKind::Select)
-        };
-        let model = find(OptionRole::Model);
-        let thinking = find(OptionRole::Thinking).map(ModelLevels::Current);
-        let levels = match (target, model) {
-            (OptionTarget::Draft(_), Some(model)) => match target.value(model) {
-                OptionValue::Select(value) if *target.value(model) != model.value => model
-                    .choices
-                    .iter()
-                    .find(|choice| choice.value == *value)
-                    .and_then(|choice| choice.thinking.as_ref())
-                    .map(ModelLevels::Model),
-                _ => thinking,
-            },
-            _ => thinking,
-        }
-        .filter(|levels| levels.choices().len() > 1);
+        let model = select_option(options, OptionRole::Model);
+        let levels = target
+            .levels(options)
+            .filter(|levels| levels.choices().len() > 1);
         (model.is_some() || levels.is_some()).then_some(Self {
             target,
             model,
@@ -173,10 +88,15 @@ impl<'a> ModelPicker<'a> {
     /// Currently selected model wire value.
     #[must_use]
     pub fn model_value(&self) -> Option<&'a str> {
-        match self.model.map(|model| self.target.value(model)) {
-            Some(OptionValue::Select(value)) => Some(value),
-            _ => None,
+        let model = self.model?;
+        match self.target {
+            OptionTarget::Draft(thread) => thread.launch.model.as_deref(),
+            OptionTarget::Home | OptionTarget::Thread(_) => None,
         }
+        .or(match &model.value {
+            OptionValue::Select(value) => Some(value),
+            OptionValue::Boolean(_) => None,
+        })
     }
 
     /// Currently selected model display name.
@@ -195,7 +115,7 @@ impl<'a> ModelPicker<'a> {
     #[must_use]
     pub fn level_selection(&self) -> Option<(ModelLevels<'a>, Cow<'a, str>)> {
         let levels = self.levels?;
-        let value = levels.value(self.target)?;
+        let value = self.target.thinking(levels)?;
         Some((levels, levels.label(value)))
     }
 
@@ -213,47 +133,4 @@ impl<'a> ModelPicker<'a> {
             (None, None) => Cow::Borrowed("Model"),
         }
     }
-}
-
-/// Whether `harness` has not yet reported thinking levels for `value`.
-#[must_use]
-pub fn unseen_model_levels(harness: &Harness, id: &str, value: &str) -> bool {
-    harness
-        .options
-        .iter()
-        .find(|option| option.id == id)
-        .and_then(|model| model.choices.iter().find(|choice| choice.value == value))
-        .is_some_and(|choice| {
-            choice.value != harness_option_value(harness, id) && choice.thinking.is_none()
-        })
-}
-
-fn harness_option_value<'a>(harness: &'a Harness, id: &str) -> &'a str {
-    harness
-        .options
-        .iter()
-        .find(|option| option.id == id)
-        .and_then(|option| match &option.value {
-            OptionValue::Select(value) => Some(value.as_str()),
-            OptionValue::Boolean(_) => None,
-        })
-        .unwrap_or_default()
-}
-
-/// Option ids under which a draft may store thinking levels for `harness`.
-#[must_use]
-pub fn thinking_ids(harness: &Harness) -> Vec<String> {
-    harness
-        .options
-        .iter()
-        .flat_map(|option| match option.role() {
-            OptionRole::Thinking => vec![option.id.clone()],
-            OptionRole::Model => option
-                .choices
-                .iter()
-                .filter_map(|choice| choice.thinking.as_ref().map(|levels| levels.id.clone()))
-                .collect(),
-            OptionRole::Mode | OptionRole::Other => Vec::new(),
-        })
-        .collect()
 }

@@ -3,8 +3,105 @@
 
 use std::borrow::Cow;
 
-use viz_protocol::OptionChoice;
 pub use viz_protocol::OptionRole;
+use viz_protocol::{ConfigOption, DependentOption, OptionChoice, OptionKind, OptionValue};
+
+/// The select option of `role` in a harness or thread catalog.
+#[must_use]
+pub fn select_option(options: &[ConfigOption], role: OptionRole) -> Option<&ConfigOption> {
+    options
+        .iter()
+        .find(|option| option.role() == role && option.kind == OptionKind::Select)
+}
+
+/// A model's thinking levels: the catalog's own option for its current model,
+/// or the levels reported for another model.
+#[derive(Debug, Clone, Copy)]
+pub enum ModelLevels<'a> {
+    /// The catalog's thinking option.
+    Current(&'a ConfigOption),
+    /// Levels reported for a model the catalog is not currently set to.
+    Model(&'a DependentOption),
+}
+
+impl<'a> ModelLevels<'a> {
+    /// Option identifier sent to `thread.configure`.
+    #[must_use]
+    pub fn id(self) -> &'a str {
+        match self {
+            Self::Current(option) => &option.id,
+            Self::Model(option) => &option.id,
+        }
+    }
+
+    /// Human-readable option name.
+    #[must_use]
+    pub fn name(self) -> &'a str {
+        match self {
+            Self::Current(option) => &option.name,
+            Self::Model(option) => &option.name,
+        }
+    }
+
+    /// Available `(value, name)` pairs.
+    pub fn choices(self) -> impl ExactSizeIterator<Item = (&'a str, &'a str)> {
+        let len = match self {
+            Self::Current(option) => option.choices.len(),
+            Self::Model(option) => option.choices.len(),
+        };
+        (0..len).map(move |index| match self {
+            Self::Current(option) => {
+                let choice = &option.choices[index];
+                (choice.value.as_str(), choice.name.as_str())
+            }
+            Self::Model(option) => {
+                let choice = &option.choices[index];
+                (choice.value.as_str(), choice.name.as_str())
+            }
+        })
+    }
+
+    /// Whether `value` is offered by these levels.
+    #[must_use]
+    pub fn has(self, value: &str) -> bool {
+        self.choices().any(|(choice, _)| choice == value)
+    }
+
+    /// Display label for `value`.
+    #[must_use]
+    pub fn label(self, value: &'a str) -> Cow<'a, str> {
+        self.choices()
+            .find(|(choice, _)| *choice == value)
+            .map_or_else(
+                || thinking_label(value),
+                |(_, name)| self.choice_label(value, name),
+            )
+    }
+
+    /// Cleans a runner choice label, stripping redundant option-name prefixes.
+    #[must_use]
+    pub fn choice_label(self, value: &'a str, name: &'a str) -> Cow<'a, str> {
+        thinking_choice_label(self.name(), value, name)
+    }
+
+    /// The selected level: `chosen` when these levels offer it, else their
+    /// own value.
+    #[must_use]
+    pub fn value(self, chosen: Option<&'a str>) -> Option<&'a str> {
+        let own = match self {
+            Self::Current(option) => &option.value,
+            Self::Model(option) => &option.value,
+        };
+        let own = match own {
+            OptionValue::Select(value) => Some(value.as_str()),
+            OptionValue::Boolean(_) => None,
+        };
+        [chosen, own]
+            .into_iter()
+            .flatten()
+            .find(|value| self.has(value))
+    }
+}
 
 /// Sub-provider of a model choice: its group, else the prefix of a
 /// `provider/model` value.

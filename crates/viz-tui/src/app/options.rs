@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
-    options::{OptionRole, model_name},
+    options::{ModelLevels, OptionRole, model_name, select_option},
     protocol::{
         Attention, ConfigOption, ConfigureThread, DeleteThread, EnvironmentStatus, GitBranch,
         Harness, HarnessSession, ImportSession, MoveThread, OptionChoice, OptionKind, OptionValue,
@@ -54,47 +54,47 @@ impl App {
     /// The live option of a category, or the catalog's for a new thread with
     /// the choices made so far.
     pub fn option(&self, wanted: OptionRole) -> Option<ConfigOption> {
-        let matches = |option: &ConfigOption| option.role() == wanted;
         if let Some(state) = &self.state {
-            return state.options.iter().find(|opt| matches(opt)).cloned();
+            return state
+                .options
+                .iter()
+                .find(|option| option.role() == wanted)
+                .cloned();
         }
-        if wanted == OptionRole::Thinking
-            && let Some(dependent) = self.model_choice().and_then(|choice| choice.thinking)
-        {
-            return Some(ConfigOption {
-                id: dependent.id,
-                name: dependent.name,
-                description: dependent.description,
-                category: Some("thought_level".to_owned()),
-                kind: OptionKind::Select,
-                value: self
-                    .settings
-                    .thinking
-                    .clone()
-                    .map_or(dependent.value, OptionValue::Select),
-                choices: dependent
-                    .choices
-                    .into_iter()
-                    .map(|choice| OptionChoice {
-                        value: choice.value,
-                        name: choice.name,
-                        description: choice.description,
-                        group: None,
-                        thinking: None,
-                    })
-                    .collect(),
-            });
+        let harness = self.harness()?;
+        if wanted == OptionRole::Thinking {
+            return match self.settings.levels(&harness.options)? {
+                ModelLevels::Current(option) => Some(self.chosen(option)),
+                ModelLevels::Model(levels) => Some(ConfigOption {
+                    id: levels.id.clone(),
+                    name: levels.name.clone(),
+                    description: levels.description.clone(),
+                    category: Some("thought_level".to_owned()),
+                    kind: OptionKind::Select,
+                    value: self
+                        .settings
+                        .thinking
+                        .clone()
+                        .map_or_else(|| levels.value.clone(), OptionValue::Select),
+                    choices: levels
+                        .choices
+                        .iter()
+                        .map(|choice| OptionChoice {
+                            value: choice.value.clone(),
+                            name: choice.name.clone(),
+                            description: choice.description.clone(),
+                            group: None,
+                            thinking: None,
+                        })
+                        .collect(),
+                }),
+            };
         }
-        let mut option = self.options().into_iter().find(matches)?;
-        let chosen = match wanted {
-            OptionRole::Model => self.settings.model.clone(),
-            OptionRole::Thinking => self.settings.thinking.clone(),
-            OptionRole::Mode | OptionRole::Other => None,
-        };
-        if let Some(chosen) = chosen {
-            option.value = OptionValue::Select(chosen);
-        }
-        Some(option)
+        harness
+            .options
+            .iter()
+            .find(|option| option.role() == wanted)
+            .map(|option| self.chosen(option))
     }
 
     /// Every option of the current thread, or the next thread's catalog with
@@ -103,41 +103,28 @@ impl App {
         if let Some(state) = &self.state {
             return state.options.clone();
         }
-        let Some(harness) = self.harness() else {
-            return Vec::new();
-        };
-        harness
-            .options
-            .iter()
-            .cloned()
-            .map(|mut option| {
-                if let Some(value) = self.settings.options.get(&option.id) {
-                    option.value = value.clone();
-                }
-                option
-            })
-            .collect()
+        self.harness().map_or_else(Vec::new, |harness| {
+            harness
+                .options
+                .iter()
+                .map(|option| self.chosen(option))
+                .collect()
+        })
     }
 
-    pub(super) fn model_choice(&self) -> Option<OptionChoice> {
-        let harness = self.harness()?;
-        let option = harness
-            .options
-            .iter()
-            .find(|option| option.role() == OptionRole::Model)?;
-        let value = self
-            .settings
-            .model
-            .clone()
-            .or_else(|| match &option.value {
-                OptionValue::Select(value) => Some(value.clone()),
-                OptionValue::Boolean(_) => None,
-            })?;
-        option
-            .choices
-            .iter()
-            .find(|choice| choice.value == value)
-            .cloned()
+    /// `option` of the next thread's catalog with the value chosen so far.
+    fn chosen(&self, option: &ConfigOption) -> ConfigOption {
+        ConfigOption {
+            value: self.settings.value(option).into_owned(),
+            ..option.clone()
+        }
+    }
+
+    /// The next thread's harness catalog, before the choices made here.
+    fn catalog(&self) -> Vec<ConfigOption> {
+        self.harness()
+            .map(|harness| harness.options.clone())
+            .unwrap_or_default()
     }
 
     /// The display name of an option's current value.
@@ -158,60 +145,39 @@ impl App {
                 })));
             return;
         }
-        match (OptionRole::of(category), value) {
-            (OptionRole::Model, OptionValue::Select(value)) => {
+        match OptionRole::of(category) {
+            OptionRole::Model => {
                 self.draft.inherited.placement.model = None;
                 self.draft.inherited.placement.thinking = None;
-                self.settings.model = Some(value);
-                self.settings.thinking = None;
-                self.maybe_fetch_harness_options();
             }
-            (OptionRole::Thinking, OptionValue::Select(value)) => {
-                self.draft.inherited.placement.thinking = None;
-                self.settings.thinking = Some(value);
-            }
-            (_, value) => {
+            OptionRole::Thinking => self.draft.inherited.placement.thinking = None,
+            OptionRole::Mode | OptionRole::Other => {
                 self.draft.inherited.options.remove(&id);
-                self.settings.options.insert(id, value);
             }
         }
+        let catalog = self.catalog();
+        self.settings.set(&catalog, &id, value);
+        self.maybe_fetch_harness_options();
     }
 
-    /// Fetches model-dependent pre-launch options (`harnesses.options`) if the
-    /// chosen model differs from the harness's default and has no cached
-    /// thinking schema yet.
+    /// Fetches the chosen model's thinking levels before launch when the
+    /// harness has not reported them yet.
     pub(super) fn maybe_fetch_harness_options(&mut self) {
         if self.thread.is_some() {
             return;
         }
-        let Some(harness) = self.harness() else {
+        let Some((harness, model)) = self.harness().and_then(|harness| {
+            let model = self.settings.unseen_levels(harness)?;
+            Some((harness.id.clone(), model.to_owned()))
+        }) else {
             return;
         };
-        let Some(model) = self.settings.model.clone() else {
-            return;
-        };
-        let Some(model_opt) = harness
-            .options
-            .iter()
-            .find(|opt| opt.role() == OptionRole::Model)
-        else {
-            return;
-        };
-        let is_default = matches!(&model_opt.value, OptionValue::Select(val) if *val == model);
-        let has_thinking = model_opt
-            .choices
-            .iter()
-            .find(|choice| choice.value == model)
-            .is_some_and(|choice| choice.thinking.is_some());
-        if !is_default && !has_thinking {
-            let harness = harness.id.clone();
-            let generation = self.next_harness_generation();
-            self.effects.push(Effect::Job(Job::HarnessOptions {
-                generation,
-                harness,
-                model,
-            }));
-        }
+        let generation = self.next_harness_generation();
+        self.effects.push(Effect::Job(Job::HarnessOptions {
+            generation,
+            harness,
+            model,
+        }));
     }
 
     /// Issues the next harness request generation.
@@ -369,21 +335,34 @@ impl App {
         if self.thread.is_some() {
             return;
         }
-        let harness_changed = self.harness().map(|h| h.id.as_str()) != Some(harness_id.as_str());
         let harness_name = self
             .harnesses
             .iter()
             .find(|h| h.id == harness_id)
             .map_or_else(|| harness_id.clone(), |h| h.name.clone());
+        if self.harness().map(|h| h.id.as_str()) != Some(harness_id.as_str()) {
+            self.draft.inherited.options.clear();
+        }
         self.draft.inherited.placement.harness = None;
         self.draft.inherited.placement.model = None;
         self.draft.inherited.placement.thinking = None;
-        self.settings.harness = Some(harness_id);
-        self.settings.model = model;
-        self.settings.thinking = None;
-        if harness_changed {
-            self.draft.inherited.options.clear();
-            self.settings.options.clear();
+        let project = self
+            .settings
+            .project
+            .as_deref()
+            .and_then(|path| self.workspace.as_ref()?.project(path));
+        self.settings
+            .set_harness(harness_id, project, &self.harnesses);
+        let catalog = self.catalog();
+        match (model, select_option(&catalog, OptionRole::Model)) {
+            (Some(model), Some(option)) => {
+                self.settings
+                    .set(&catalog, &option.id, OptionValue::Select(model));
+            }
+            (model, _) => {
+                self.settings.model = model;
+                self.settings.thinking = None;
+            }
         }
         self.maybe_fetch_harness_options();
         match model_name {
@@ -709,7 +688,7 @@ impl App {
             WorktreeTarget::Existing { path } => format!("New threads run in {path}"),
         });
         self.draft.inherited.placement.worktree = None;
-        self.draft.inherited.remote_base = false;
+        self.settings.remote_base = false;
         self.settings.worktree = Some(target);
     }
 

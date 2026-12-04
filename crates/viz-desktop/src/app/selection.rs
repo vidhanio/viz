@@ -14,7 +14,7 @@ use crate::{
     state::{
         DraftData, LaunchDraft, NewThread, PaneSwitch, Picker, SessionId, Status,
         draft_branch_options,
-        drafts::{is_blank, launch_of, thread_draft, wire_prompt},
+        drafts::{is_blank, thread_draft, wire_prompt},
         home_project_options,
         shell::{ActiveTarget, ThreadWatch, WatchPhase},
         step_index,
@@ -411,7 +411,7 @@ impl Desktop {
                     self.restore_active_draft_direct(pending.draft);
                 } else {
                     if active {
-                        let target = DraftTarget::Launch(Box::new(launch_of(&thread)));
+                        let target = DraftTarget::Launch(Box::new(thread.launch.draft()));
                         let prompt = wire_prompt(&pending.draft);
                         self.save_draft_prompt(thread.id, target, prompt);
                     }
@@ -721,7 +721,7 @@ impl Desktop {
     pub fn choose_draft_worktree(&mut self, target: WorktreeTarget, tx: &mut Tx) {
         self.model.composer.open_picker = None;
         if let Some(draft) = self.model.ensure_editable_launch() {
-            draft.worktree = Some(target);
+            draft.launch.worktree = Some(target);
         }
         tx.focus("draft", false);
         self.sync_open_draft();
@@ -733,7 +733,7 @@ impl Desktop {
             .model
             .selection
             .new_thread()
-            .and_then(|draft| draft.project.clone());
+            .and_then(|draft| draft.launch.project.clone());
         // The project's own branch is only a snapshot, so a remote base needs
         // an explicit or configured base to start from.
         let configured_base = project_path
@@ -748,15 +748,15 @@ impl Desktop {
         let Some(draft) = self.model.editable_launch() else {
             return;
         };
-        let want_remote = !draft.remote_base;
-        if let Some(WorktreeTarget::New { base, .. }) = &mut draft.worktree
+        let want_remote = !draft.launch.remote_base;
+        if let Some(WorktreeTarget::New { base, .. }) = &mut draft.launch.worktree
             && let Some(current) = base.clone().or(configured_base)
         {
             if want_remote {
                 let Some(remote) =
                     crate::state::git::remote_branch_counterpart(&current, None, &branches)
                 else {
-                    draft.remote_base = false;
+                    draft.launch.remote_base = false;
                     self.show_toast(
                         tx,
                         format!("No remote branch for {current}"),
@@ -767,16 +767,16 @@ impl Desktop {
                     self.finish_mutation(Some(tx), false);
                     return;
                 };
-                draft.remote_base = true;
+                draft.launch.remote_base = true;
                 *base = Some(remote);
             } else {
-                draft.remote_base = false;
+                draft.launch.remote_base = false;
                 *base = Some(crate::state::git::local_branch_counterpart(
                     &current, &branches,
                 ));
             }
         } else {
-            draft.remote_base = want_remote;
+            draft.launch.remote_base = want_remote;
         }
         self.sync_open_draft();
         self.finish_mutation(Some(tx), false);
@@ -858,26 +858,26 @@ impl Desktop {
             .model
             .selection
             .new_thread()
-            .and_then(|draft| draft.project.as_deref())
+            .and_then(|draft| draft.launch.project.as_deref())
             .and_then(|path| self.model.checkouts(path))
             .map(|checkouts| checkouts.branches.clone())
             .unwrap_or_default();
         let mut toast = None;
         if let Some(draft) = self.model.editable_launch() {
-            let base = if draft.remote_base {
+            let base = if draft.launch.remote_base {
                 if let Some(remote) =
                     crate::state::git::remote_branch_counterpart(&name, upstream, &branches)
                 {
                     remote
                 } else {
-                    draft.remote_base = false;
+                    draft.launch.remote_base = false;
                     toast = Some(format!("No remote branch for {name}"));
                     name
                 }
             } else {
                 name
             };
-            draft.worktree = Some(WorktreeTarget::New {
+            draft.launch.worktree = Some(WorktreeTarget::New {
                 base: Some(base),
                 branch: None,
             });

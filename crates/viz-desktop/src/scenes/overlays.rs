@@ -191,7 +191,7 @@ pub(super) fn draft_worktree(s: &mut Desktop) {
     new_agent(s);
     seed_checkouts(&mut s.model);
     if let Some(draft) = s.model.selection.new_thread_mut() {
-        draft.worktree = Some(WorktreeTarget::New {
+        draft.launch.worktree = Some(WorktreeTarget::New {
             base: None,
             branch: None,
         });

@@ -238,7 +238,7 @@ fn on_draft(s: &mut Desktop, harness: &str) {
     seed_workspace(s);
     s.model.cache_mut().harnesses = harnesses();
     let mut draft = NewThread::new(s.model.project());
-    draft.harness = Some(harness.into());
+    draft.launch.harness = Some(harness.into());
     s.model.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(draft));
     open(s);
 }

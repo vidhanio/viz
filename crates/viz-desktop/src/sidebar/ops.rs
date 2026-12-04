@@ -56,7 +56,7 @@ impl Desktop {
             && project.git
             && project.branch.as_deref() != Some(branch.as_str())
         {
-            draft.worktree = Some(WorktreeTarget::New {
+            draft.launch.worktree = Some(WorktreeTarget::New {
                 base: Some(branch),
                 branch: None,
             });

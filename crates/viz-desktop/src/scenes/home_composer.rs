@@ -115,7 +115,7 @@ pub(super) fn home_project(s: &mut Desktop) {
     ];
     let project = s.model.cache().project("/work/workbench").cloned();
     let mut draft = NewThread::new(project.as_ref());
-    draft.worktree = Some(WorktreeTarget::New {
+    draft.launch.worktree = Some(WorktreeTarget::New {
         base: Some("main".into()),
         branch: None,
     });

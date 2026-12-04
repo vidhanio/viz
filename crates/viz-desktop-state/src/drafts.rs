@@ -9,7 +9,8 @@
 
 use viz_client::{
     core::codec,
-    protocol::{Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, PromptRef},
+    placement::LaunchSettings,
+    protocol::{Draft, DraftId, DraftLaunch, DraftTarget, Prompt, PromptRef},
 };
 
 use super::{DraftData, Model, NewThread};
@@ -43,31 +44,12 @@ pub fn is_blank(prompt: &Prompt) -> bool {
     prompt.text.trim().is_empty() && prompt.refs.is_empty()
 }
 
-/// The launch settings an unlaunched thread syncs with.
-#[must_use]
-pub fn launch_of(thread: &NewThread) -> DraftLaunch {
-    DraftLaunch {
-        placement: Placement {
-            project: thread.project.clone(),
-            worktree: thread.worktree.clone(),
-            harness: thread.harness.clone(),
-            ..Placement::default()
-        },
-        remote_base: thread.remote_base,
-        options: thread.options.clone(),
-    }
-}
-
 /// An unlaunched thread restored from its synced launch settings.
 #[must_use]
 pub fn new_thread_from(id: DraftId, launch: DraftLaunch) -> NewThread {
     NewThread {
         id,
-        project: launch.placement.project,
-        worktree: launch.placement.worktree,
-        remote_base: launch.remote_base,
-        harness: launch.placement.harness,
-        options: launch.options,
+        launch: LaunchSettings::from_draft(launch),
     }
 }
 
@@ -86,7 +68,10 @@ impl Model {
     #[must_use]
     pub fn open_draft_target(&self) -> Option<(DraftId, DraftTarget)> {
         if let Some(thread) = self.selection.new_thread() {
-            return Some((thread.id, DraftTarget::Launch(Box::new(launch_of(thread)))));
+            return Some((
+                thread.id,
+                DraftTarget::Launch(Box::new(thread.launch.draft())),
+            ));
         }
         let thread = self.selection.selected()?;
         Some((thread_draft(thread), DraftTarget::Thread { thread }))

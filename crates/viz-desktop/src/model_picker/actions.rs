@@ -7,9 +7,8 @@ use viz_client::protocol::{ConfigureThread, Harness, HarnessOptions, ListHarness
 use crate::{
     app::Desktop,
     state::{
-        ExtraNav, Model, ModelMenuState, ModelPicker, ModelRef, OptionRole, OptionTarget, Picker,
-        PickerColumn, PickerNav, RailTab, picker_nav, picker_scope, speed, thinking_ids,
-        unseen_model_levels,
+        ExtraNav, Model, ModelMenuState, ModelRef, OptionRole, OptionTarget, Picker, PickerColumn,
+        PickerNav, RailTab, picker_nav, picker_scope, speed,
     },
 };
 
@@ -416,45 +415,20 @@ impl Desktop {
             .model
             .selection
             .new_thread()
-            .and_then(|draft| draft.project.as_deref())
+            .and_then(|draft| draft.launch.project.as_deref())
             .and_then(|path| self.model.cache().project(path))
             .cloned();
         let Some(draft) = self.model.ensure_editable_launch() else {
             return false;
         };
-        let launching = viz_client::placement::launch_harness(
-            draft.harness.as_deref(),
-            project.as_ref(),
-            &harnesses,
-        );
-        if launching.is_none_or(|harness| harness.id != row.harness) {
-            draft.harness = Some(row.harness.clone());
-            draft.options.clear();
-        }
-        draft.options.insert(id.clone(), chosen);
+        draft
+            .launch
+            .set_harness(row.harness.clone(), project.as_ref(), &harnesses);
         let Some(harness) = harnesses.iter().find(|harness| harness.id == row.harness) else {
             return true;
         };
-        let (stale, fetch) = match ModelPicker::new(OptionTarget::Draft(draft), &harness.options) {
-            Some(ModelPicker {
-                levels: Some(levels),
-                ..
-            }) => {
-                let kept = matches!(
-                    draft.options.get(levels.id()),
-                    Some(OptionValue::Select(level)) if levels.has(level)
-                );
-                ((!kept).then(|| vec![levels.id().to_owned()]), false)
-            }
-            _ if unseen_model_levels(harness, &id, &row.value) => {
-                (Some(thinking_ids(harness)), true)
-            }
-            _ => (Some(thinking_ids(harness)), false),
-        };
-        for level in stale.into_iter().flatten() {
-            draft.options.remove(&level);
-        }
-        if fetch {
+        draft.launch.set(&harness.options, &id, chosen);
+        if draft.launch.unseen_levels(harness).is_some() {
             let ticket = self.model.ticket();
             self.model.composer.model_menu.loading_levels = Some((ticket, row.value.clone()));
             self.spawn_harness_options(ticket, row.harness.clone(), row.value.clone());
@@ -477,8 +451,15 @@ impl Desktop {
         if let Some(thread) = self.model.selection.selected() {
             let ticket = self.model.ticket();
             self.spawn_configure_thread(ticket, thread, option, value, tx);
-        } else if let Some(draft) = self.model.ensure_editable_launch() {
-            draft.options.insert(option, value);
+        } else {
+            let catalog = self
+                .model
+                .resolve_launch_harness(self.model.selection.new_thread())
+                .map(|harness| harness.options.clone())
+                .unwrap_or_default();
+            if let Some(draft) = self.model.ensure_editable_launch() {
+                draft.launch.set(&catalog, &option, value);
+            }
         }
     }
 

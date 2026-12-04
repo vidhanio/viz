@@ -145,7 +145,7 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
         current
             .as_ref()
             .and_then(|picker| picker.levels)
-            .map(|levels| (levels, levels.value(scope.target)))
+            .map(|levels| (levels, scope.target.thinking(levels)))
     } else {
         dependent
             .map(ModelLevels::Model)
@@ -256,7 +256,7 @@ pub fn context_badge<'a>(scope: &PickerScope<'a>) -> Option<&'a str> {
                 || option.category.as_deref() == Some("context"))
     })?;
     let first = option.choices.first()?;
-    match scope.target.value(option) {
+    match &*scope.target.value(option) {
         OptionValue::Select(value) if *value != first.value => option
             .choices
             .iter()

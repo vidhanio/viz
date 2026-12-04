@@ -67,7 +67,7 @@ pub use self::{
     palette::{PaletteRow, palette_rows},
     picker::{
         ModelLevels, ModelPicker, OptionRole, OptionTarget, choice_group, model_name,
-        provider_name, sentence_label, thinking_ids, thinking_label, unseen_model_levels,
+        provider_name, sentence_label, thinking_label,
     },
     prefs::Prefs,
     shell::{
@@ -387,7 +387,7 @@ impl Model {
     #[must_use]
     pub fn project_path(&self) -> Option<&str> {
         if let Some(thread) = self.selection.new_thread() {
-            return thread.project.as_deref();
+            return thread.launch.project.as_deref();
         }
         let id = self.selection.selected()?;
         self.summary(id).map_or_else(
@@ -508,10 +508,10 @@ impl Model {
     #[must_use]
     pub fn resolve_launch_harness(&self, draft: Option<&NewThread>) -> Option<&Harness> {
         let project = draft
-            .and_then(|thread| thread.project.as_deref())
+            .and_then(|thread| thread.launch.project.as_deref())
             .and_then(|path| self.cache().project(path));
         viz_client::placement::launch_harness(
-            draft.and_then(|thread| thread.harness.as_deref()),
+            draft.and_then(|thread| thread.launch.harness.as_deref()),
             project,
             self.harnesses(),
         )

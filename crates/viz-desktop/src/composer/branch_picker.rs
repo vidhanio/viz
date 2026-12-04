@@ -36,9 +36,9 @@ pub(super) fn selector(
     let checkouts = m.checkouts(&project.path);
     let checkout = project
         .settings
-        .checkout(draft.and_then(|d| d.worktree.as_ref()));
+        .checkout(draft.and_then(|d| d.launch.worktree.as_ref()));
     let is_new_worktree = matches!(checkout, WorktreeTarget::New { .. });
-    let remote_base = draft.is_some_and(|d| d.remote_base);
+    let remote_base = draft.is_some_and(|d| d.launch.remote_base);
     let current_ref = match &checkout {
         // Without a base, the server starts from the source checkout's HEAD;
         // the project's branch is a snapshot that may no longer be HEAD.

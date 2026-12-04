@@ -8,8 +8,7 @@ use viz_client::{
     Error,
     commands::Surface,
     protocol::{
-        FileRoot, LaunchThread, Prompt, PromptRef, SearchFiles, SendInput, StopScope, StopThread,
-        ThreadId,
+        FileRoot, Prompt, PromptRef, SearchFiles, SendInput, StopScope, StopThread, ThreadId,
     },
 };
 
@@ -443,18 +442,8 @@ impl Desktop {
                 .model
                 .resolve_launch_harness(Some(thread))
                 .map(|runner| runner.id.clone());
-            let params = LaunchThread {
-                child: None,
-                placement: viz_client::protocol::Placement {
-                    project: thread.project.clone(),
-                    worktree: thread.worktree.clone(),
-                    harness,
-                    ..viz_client::protocol::Placement::default()
-                },
-                options: thread.options.clone(),
-                prompt: Some(prompt),
-                ..LaunchThread::default()
-            };
+            let mut params = thread.launch.launch(Some(prompt));
+            params.placement.harness = harness;
             let identity = submission::fingerprint(&environment, &params);
             let target = SubmissionTarget::Launch(Box::new(thread.clone()));
             (target, Submission::Launch(Box::new(params)), identity)

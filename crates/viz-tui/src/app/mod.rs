@@ -18,9 +18,9 @@ use viz_client::{
         AnswerRequest, CancelChild, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
         EntryPage, Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff,
         GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession, LaunchThread,
-        Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptAttachment, PromptRef,
-        QueuedInput, RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft,
-        SearchHit, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
+        Launched, MoveThread, Moved, OptionValue, Prompt, PromptAttachment, PromptRef, QueuedInput,
+        RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft, SearchHit,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
         UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
@@ -579,14 +579,11 @@ impl App {
     ) {
         environment.clone_into(&mut self.ctx.environment);
         self.ctx.same_host = same_host;
-        self.settings.project = project;
-        self.settings.register = register;
-        self.settings.harness = None;
-        self.settings.model = None;
-        self.settings.thinking = None;
-        self.settings.worktree = None;
-        self.settings.title = None;
-        self.settings.options.clear();
+        self.settings = Settings {
+            project,
+            register,
+            ..Settings::default()
+        };
         self.thread = None;
         self.state = None;
         self.workspace = None;
@@ -1484,21 +1481,7 @@ impl App {
     }
 
     fn launch(&mut self, prompt: Prompt, text: String, attachments: Vec<DraftAttachment>) {
-        let launch = LaunchThread {
-            child: None,
-            title: self.settings.title.clone(),
-            prompt: Some(prompt),
-            request_id: None,
-            parent: None,
-            placement: Placement {
-                project: self.settings.project.clone(),
-                worktree: self.settings.worktree.clone(),
-                harness: self.settings.harness.clone(),
-                model: self.settings.model.clone(),
-                thinking: self.settings.thinking.clone(),
-            },
-            options: self.settings.options.clone(),
-        };
+        let launch = self.settings.launch(Some(prompt));
         let register = self
             .settings
             .register

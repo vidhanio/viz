@@ -13,8 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use viz_client::{
     core::{DraftWrite, DraftWrites, Ticket, codec, thread_draft},
     protocol::{
-        DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, SaveDraft,
-        ThreadId,
+        DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Prompt, SaveDraft, ThreadId,
     },
 };
 
@@ -116,20 +115,7 @@ impl App {
         }
         let (id, target) = match slot {
             DraftSlot::Thread(thread) => (thread_draft(thread), DraftTarget::Thread { thread }),
-            DraftSlot::Launch(id) => (
-                id,
-                DraftTarget::Launch(Box::new(DraftLaunch {
-                    placement: Placement {
-                        project: self.settings.project.clone(),
-                        worktree: self.settings.worktree.clone(),
-                        harness: self.settings.harness.clone(),
-                        model: self.settings.model.clone(),
-                        thinking: self.settings.thinking.clone(),
-                    },
-                    remote_base: self.draft.inherited.remote_base,
-                    options: self.settings.options.clone(),
-                })),
-            ),
+            DraftSlot::Launch(id) => (id, DraftTarget::Launch(Box::new(self.settings.draft()))),
         };
         let draft = (!prompt.text.trim().is_empty()).then(|| Draft {
             id,
@@ -359,7 +345,7 @@ impl App {
             &mut prior.worktree,
             placement.worktree,
         );
-        inherited.remote_base =
+        settings.remote_base =
             launch.remote_base && settings.worktree == inherited.placement.worktree;
         for (id, old) in std::mem::take(&mut inherited.options) {
             if settings.options.get(&id) == Some(&old) {
@@ -450,7 +436,7 @@ fn write_job(id: DraftId, write: &DraftWrite) -> Job {
 
 #[cfg(test)]
 mod tests {
-    use viz_client::protocol::{PromptRef, WorkspaceChange, WorkspaceSnapshot};
+    use viz_client::protocol::{Placement, PromptRef, WorkspaceChange, WorkspaceSnapshot};
 
     use super::*;
     use crate::app::{Context, Settings};

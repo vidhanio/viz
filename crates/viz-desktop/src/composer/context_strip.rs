@@ -205,7 +205,7 @@ fn worktree_mode_selector(
     // default checkout.
     let current = project
         .settings
-        .checkout(draft.and_then(|d| d.worktree.as_ref()));
+        .checkout(draft.and_then(|d| d.launch.worktree.as_ref()));
     let (label, glyph) = match &current {
         WorktreeTarget::Local => ("Current checkout".to_owned(), &ui::FOLDER),
         WorktreeTarget::New { .. } => ("New worktree".to_owned(), &ui::GIT_BRANCH),

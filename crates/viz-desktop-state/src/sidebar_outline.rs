@@ -218,7 +218,7 @@ fn derive_drafts(
     let mut drafts: Vec<_> = open
         .into_iter()
         .chain(waiting)
-        .filter(|(thread, ..)| filter.accepts(thread.project.as_deref(), known_projects))
+        .filter(|(thread, ..)| filter.accepts(thread.launch.project.as_deref(), known_projects))
         .map(|(thread, text, attachments, open)| {
             draft_preview(model, thread, text, attachments, open)
         })
@@ -236,6 +236,7 @@ fn draft_preview(
 ) -> DraftPreview {
     let cache = model.cache();
     let project = new_thread
+        .launch
         .project
         .as_deref()
         .and_then(|path| cache.project(path));
@@ -247,7 +248,11 @@ fn draft_preview(
         },
         str::to_owned,
     );
-    let checkout = project.map(|project| project.settings.checkout(new_thread.worktree.as_ref()));
+    let checkout = project.map(|project| {
+        project
+            .settings
+            .checkout(new_thread.launch.worktree.as_ref())
+    });
     let branch = match &checkout {
         Some(WorktreeTarget::New { branch, base }) => branch
             .clone()
@@ -255,7 +260,7 @@ fn draft_preview(
             .or_else(|| Some("new worktree".into())),
         Some(WorktreeTarget::Existing { path }) => cache
             .checkouts
-            .get(new_thread.project.as_deref().unwrap_or_default())
+            .get(new_thread.launch.project.as_deref().unwrap_or_default())
             .and_then(super::AsyncSlot::as_ready)
             .and_then(|c| c.worktrees.iter().find(|w| w.path == *path))
             .and_then(|w| w.branch.clone())

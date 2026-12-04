@@ -70,7 +70,7 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
     let has_project = model
         .selection
         .new_thread()
-        .is_some_and(|draft| draft.project.is_some());
+        .is_some_and(|draft| draft.launch.project.is_some());
     if (has_project && ranker.is_empty())
         || (!ranker.is_empty() && ranker.score("No project").is_some())
     {

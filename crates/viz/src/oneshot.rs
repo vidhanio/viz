@@ -7,10 +7,7 @@ use std::{
 
 use viz_client::{
     Driver, Endpoint, placement,
-    protocol::{
-        CreateProject, LaunchThread, ListProjects, ListThreads, Placement, Prompt, SendInput,
-        ThreadId,
-    },
+    protocol::{CreateProject, ListProjects, ListThreads, Prompt, SendInput, ThreadId},
 };
 
 use crate::error::{Error, Result};
@@ -100,21 +97,9 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> Result<(
             ),
             (project, _) => project,
         };
-        let launched = client
-            .request(&LaunchThread {
-                child: None,
-                title: target.settings.title,
-                prompt: Some(Prompt::new(text)),
-                placement: Placement {
-                    project,
-                    worktree: target.settings.worktree,
-                    harness: target.settings.harness,
-                    model: target.settings.model,
-                    thinking: target.settings.thinking,
-                },
-                ..LaunchThread::default()
-            })
-            .await?;
+        let mut launch = target.settings.launch(Some(Prompt::new(text)));
+        launch.placement.project = project;
+        let launched = client.request(&launch).await?;
         (launched.thread, launched.run.ok_or(Error::NoRun)?)
     };
     let answer = crate::cli::wait_run(&client, thread, Some(run)).await?;

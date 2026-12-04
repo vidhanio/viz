@@ -2,10 +2,11 @@
 //!
 //! Zero Rune types, channels, or I/O handles live here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use viz_client::protocol::{
-    DraftId, EntryId, Environment, OptionValue, Project, ThreadId, WorktreeTarget,
+use viz_client::{
+    placement::LaunchSettings,
+    protocol::{DraftId, EntryId, Environment, Project, ThreadId},
 };
 
 use super::{
@@ -218,18 +219,8 @@ impl ConnectionState {
 pub struct NewThread {
     /// The draft's id, shared with its server copy.
     pub id: DraftId,
-    /// Chosen project path, if any.
-    pub project: Option<String>,
-    /// Which checkout of a Git project to run in. `None` inherits the
-    /// project's default checkout; choosing the current checkout stores
-    /// `Some(Local)`, which overrides that default.
-    pub worktree: Option<WorktreeTarget>,
-    /// Whether `New worktree` bases on the remote-tracking ref.
-    pub remote_base: bool,
-    /// Explicitly chosen harness id; `None` uses the server default.
-    pub harness: Option<String>,
-    /// Initial ACP config option overrides.
-    pub options: BTreeMap<String, OptionValue>,
+    /// Where and how it launches.
+    pub launch: LaunchSettings,
 }
 
 impl NewThread {
@@ -238,20 +229,18 @@ impl NewThread {
     pub fn new(project: Option<&Project>) -> Self {
         Self {
             id: DraftId::new(),
-            project: project.map(|project| project.path.clone()),
-            worktree: None,
-            remote_base: false,
-            harness: None,
-            options: BTreeMap::new(),
+            launch: LaunchSettings {
+                project: project.map(|project| project.path.clone()),
+                ..LaunchSettings::default()
+            },
         }
     }
 
     /// Updates the draft's project; its checkout inherits the new project's
     /// default.
     pub fn set_project(&mut self, project: Option<&Project>) {
-        self.project = project.map(|project| project.path.clone());
-        self.worktree = None;
-        self.remote_base = false;
+        self.launch
+            .set_project(project.map(|project| project.path.clone()), false);
     }
 }
 
