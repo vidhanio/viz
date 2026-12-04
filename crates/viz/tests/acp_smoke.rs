@@ -16,16 +16,17 @@ use tokio::{
 };
 use viz_client::{
     Client, Endpoint, Error, PeerIdentity, Reconnect,
-    core::Change,
+    core::{Change, Submission, SubmissionOutcome},
     driver::Driver,
+    placement::LaunchSettings,
     protocol::{
         Body, CancelDelivery, ChildThread, ContentVariant, CreateProject, DefaultCheckout,
         DelegateThread, DeleteThread, EntryAnchor, EntryData, Harness, HarnessOptions,
         IdempotencyKey, ImportSession, LaunchThread, ListChildren, ListEntries,
-        ListHarnessSessions, ListHarnesses, ListThreads, OptionRole, PROTOCOL_VERSION, Placement,
-        ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild, ReadThreadState,
-        RemoveQueuedInput, RunErrorKind, RunState, RunStatus, SendInput, StopScope, StopThread,
-        ThreadId, UpdateProject, WaitThread, WorktreeTarget, upgrade,
+        ListHarnessSessions, ListHarnesses, ListThreads, OptionRole, OptionValue, PROTOCOL_VERSION,
+        Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild,
+        ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState, RunStatus, SendInput,
+        StopScope, StopThread, ThreadId, UpdateProject, WaitThread, WorktreeTarget, upgrade,
     },
 };
 
@@ -973,6 +974,109 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("model probe test timed out")?
+}
+
+/// A model chosen for a launch, by role or by option id, wins over the
+/// project's default model, which still applies when none is chosen.
+#[tokio::test]
+async fn a_chosen_model_overrides_the_project_default() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let dir = daemon.root.path().join("project");
+    fs::create_dir(&dir)?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let project = client
+            .request(&CreateProject {
+                path: dir.to_str().context("UTF-8 path")?.to_owned(),
+                name: None,
+            })
+            .await?
+            .project
+            .path;
+        client
+            .request(&UpdateProject {
+                project: project.clone(),
+                name: None,
+                changes: Some(ProjectSettingsPatch {
+                    default_model: Patch::Set("deep".to_owned()),
+                    ..ProjectSettingsPatch::default()
+                }),
+            })
+            .await?;
+        let echo = client
+            .request(&HarnessOptions {
+                harness: "echo".to_owned(),
+                model: "echo".to_owned(),
+            })
+            .await?
+            .harness;
+        let mut settings = LaunchSettings {
+            project: Some(project.clone()),
+            harness: Some(echo.id.clone()),
+            ..LaunchSettings::default()
+        };
+        settings.set(
+            &echo.options,
+            "model",
+            OptionValue::Select("echo".to_owned()),
+        );
+        ensure!(
+            settings.model.as_deref() == Some("echo"),
+            "a model chosen from the catalog did not launch by role: {settings:?}"
+        );
+        let unchosen = LaunchSettings {
+            project: Some(project.clone()),
+            harness: Some(echo.id.clone()),
+            ..LaunchSettings::default()
+        };
+        let by_id = LaunchSettings {
+            project: Some(project),
+            harness: Some(echo.id.clone()),
+            options: [("model".to_owned(), OptionValue::Select("echo".to_owned()))].into(),
+            ..LaunchSettings::default()
+        };
+        for (settings, expected) in [(settings, "echo"), (by_id, "echo"), (unchosen, "deep")] {
+            let submission = Submission::Launch {
+                launch: Box::new(settings.launch(Some(Prompt::new("hi")))),
+                register: false,
+            };
+            let SubmissionOutcome::Created(launched) = submission
+                .submit(&client.requests(), IdempotencyKey::generate(), &[])
+                .await
+            else {
+                bail!("the launch did not create a thread");
+            };
+            client
+                .request(&WaitThread {
+                    thread: launched.thread,
+                    run: launched.run,
+                    timeout_ms: Some(10_000),
+                })
+                .await?;
+            let state = client
+                .request(&ReadThreadState {
+                    thread: launched.thread,
+                })
+                .await?
+                .state;
+            let model = state
+                .options
+                .iter()
+                .find(|option| option.role() == OptionRole::Model)
+                .map(|option| &option.value);
+            ensure!(
+                model == Some(&OptionValue::Select(expected.to_owned())),
+                "{settings:?} launched with {model:?}, not {expected}"
+            );
+        }
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("chosen model test timed out")?
 }
 
 /// A launch that leaves the checkout to inherit follows the project's default,

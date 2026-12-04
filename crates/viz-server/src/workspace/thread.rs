@@ -118,7 +118,7 @@ impl Workspace {
                         created: None,
                     };
                     return self
-                        .launch_in(ctx, args, Some(&shared))
+                        .launch_in(ctx, args, None, Some(&shared))
                         .await
                         .map(|(launched, _)| launched);
                 }
@@ -128,18 +128,12 @@ impl Workspace {
                 placement::Place::Default => {}
             }
         }
-        if let Some(project) = args.placement.project.clone() {
-            let preferences = self
-                .db
-                .read(move |db| Ok(store::StoredProject::require(db, &project)?.settings))
-                .await?;
-            crate::workspace::decisions::projects::launch_defaults(&mut args, preferences);
-        }
+        let default_model = self.project_defaults(&mut args).await?;
         // Without a project there is no checkout to choose; with one, `place`
         // resolves an inherited (`None`) target from its settings.
         if args.placement.project.is_none() && args.placement.worktree.is_none() {
             return self
-                .launch_in(ctx, args, None)
+                .launch_in(ctx, args, default_model, None)
                 .await
                 .map(|(launched, _)| launched);
         }
@@ -177,7 +171,9 @@ impl Workspace {
                 let placement = workspace
                     .place(&project, Path::new(&source), target.as_ref(), &title)
                     .await?;
-                let result = workspace.launch_in(ctx, args, Some(&placement)).await;
+                let result = workspace
+                    .launch_in(ctx, args, default_model, Some(&placement))
+                    .await;
                 if !matches!(result, Ok((_, true))) {
                     worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
                 }
@@ -187,12 +183,29 @@ impl Workspace {
             .map_err(viz_git::Error::from)?
     }
 
+    /// Applies the named project's defaults to `args`; see
+    /// [`launch_defaults`](crate::workspace::decisions::projects::launch_defaults).
+    async fn project_defaults(&self, args: &mut LaunchThread) -> Result<Option<String>, Error> {
+        let Some(project) = args.placement.project.clone() else {
+            return Ok(None);
+        };
+        let preferences = self
+            .db
+            .read(move |db| Ok(store::StoredProject::require(db, &project)?.settings))
+            .await?;
+        Ok(crate::workspace::decisions::projects::launch_defaults(
+            args,
+            preferences,
+        ))
+    }
+
     /// Records a launched thread, or returns the thread an earlier request
     /// with the same ID launched (with `false`).
     async fn launch_in(
         self: &Arc<Self>,
         ctx: CallCtx,
         args: LaunchThread,
+        default_model: Option<String>,
         placement: Option<&Placement>,
     ) -> Result<(Launched, bool), Error> {
         let scratch = if args.placement.project.is_none() && placement.is_none() {
@@ -204,13 +217,15 @@ impl Workspace {
         } else {
             None
         };
-        self.launch_tx(ctx, args, placement, scratch).await
+        self.launch_tx(ctx, args, default_model, placement, scratch)
+            .await
     }
 
     async fn launch_tx(
         self: &Arc<Self>,
         ctx: CallCtx,
         args: LaunchThread,
+        default_model: Option<String>,
         placement: Option<&Placement>,
         scratch: Option<scratch::PreparedScratch>,
     ) -> Result<(Launched, bool), Error> {
@@ -261,6 +276,7 @@ impl Workspace {
                 let session = SavedSession {
                     desired: args.options,
                     selection: selection(args.placement.model, args.placement.thinking),
+                    default_model,
                     ..SavedSession::default()
                 };
                 let thread = store::create_thread_record(

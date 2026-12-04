@@ -16,7 +16,8 @@ use crate::{
 
 impl Session {
     /// Applies the thread's saved settings after [`Session::open`]: `desired`
-    /// values, the configured defaults for a new session, and an exact
+    /// values, the configured defaults for a new session (with
+    /// `default_model` in place of the configured model), and an exact
     /// `selection`, which fails unless the runner keeps it. Returns the
     /// settings to persist.
     ///
@@ -26,11 +27,12 @@ impl Session {
         &self,
         desired: &Desired,
         selection: Option<&Selection>,
+        default_model: Option<&str>,
     ) -> Result<Desired> {
         let mut base = if self.restored() {
             Desired::new()
         } else {
-            defaults(&self.config, &self.options())
+            defaults(&self.config, default_model, &self.options())
         };
         base.extend(
             desired
@@ -51,7 +53,7 @@ impl Session {
             self.set_option(id, value).await?;
         }
         if !self.restored() {
-            let mut with_defaults = defaults(&self.config, &self.options());
+            let mut with_defaults = defaults(&self.config, default_model, &self.options());
             with_defaults.extend(preferred);
             preferred = with_defaults;
         }

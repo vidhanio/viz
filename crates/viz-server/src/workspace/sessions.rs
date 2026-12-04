@@ -126,7 +126,11 @@ impl Workspace {
                     .await?;
             }
             let desired = running
-                .restore(&session.desired, session.selection.as_ref())
+                .restore(
+                    &session.desired,
+                    session.selection.as_ref(),
+                    session.default_model.as_deref(),
+                )
                 .await?;
             let updates = running.watch();
             self.persist_configured_session(thread, &harness, &running, &desired)

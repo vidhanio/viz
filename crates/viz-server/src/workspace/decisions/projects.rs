@@ -61,16 +61,23 @@ pub(crate) fn edit(
     Ok(settings)
 }
 
-/// Apply project defaults to the runner fields the caller omitted. The
-/// checkout is resolved where it is placed, by `ProjectSettings::checkout`.
-pub(crate) fn launch_defaults(args: &mut LaunchThread, settings: ProjectSettings) {
+/// Apply project defaults to the runner fields the caller omitted, and return
+/// the project's default model. The checkout is resolved where it is placed,
+/// by `ProjectSettings::checkout`.
+///
+/// The default model is not an exact `placement.model`: that would override a
+/// model the caller chose by option id in `options`, and fail the launch when
+/// the harness no longer offers it. It applies like the harness's configured
+/// defaults instead, below every explicit choice.
+pub(crate) fn launch_defaults(
+    args: &mut LaunchThread,
+    settings: ProjectSettings,
+) -> Option<String> {
     if args.placement.harness.is_none() {
         args.placement.harness = settings.default_harness;
-    }
-    if args.placement.model.is_none() {
-        args.placement.model = settings.default_model;
     }
     for (key, value) in settings.default_options {
         args.options.entry(key).or_insert(value);
     }
+    settings.default_model
 }

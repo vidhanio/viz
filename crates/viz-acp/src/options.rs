@@ -173,7 +173,7 @@ impl Catalog {
                     .collect(),
             });
         }
-        let preferred = defaults(config, &options);
+        let preferred = defaults(config, None, &options);
         for option in &mut options {
             if option.category.as_deref() != Some(MODEL)
                 && let Some(value) = preferred.get(&option.id)
@@ -199,18 +199,22 @@ pub fn thinking_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
 
 /// The configured `model` and `effort`, by the option each applies to, when
 /// that option offers it.
-pub fn defaults(config: &HarnessConfig, options: &[ConfigOption]) -> Desired {
+pub fn defaults(config: &HarnessConfig, model: Option<&str>, options: &[ConfigOption]) -> Desired {
     let mut result = Desired::new();
     for (value, role, key) in [
-        (&config.model, OptionRole::Model, "model"),
-        (&config.effort, OptionRole::Thinking, "effort"),
+        (
+            model.or(config.model.as_deref()),
+            OptionRole::Model,
+            "model",
+        ),
+        (config.effort.as_deref(), OptionRole::Thinking, "effort"),
     ] {
         let Some(value) = value else { continue };
         let option = options
             .iter()
             .find(|option| option.role() == role)
             .or_else(|| options.iter().find(|option| option.id == key));
-        let value = OptionValue::Select(value.clone());
+        let value = OptionValue::Select(value.to_owned());
         if let Some(option) = option.filter(|option| option.accepts(&value)) {
             result.insert(option.id.clone(), value);
         }

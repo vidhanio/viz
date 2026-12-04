@@ -50,6 +50,10 @@ pub(in crate::workspace) struct SavedSession {
     /// The harness's latest title for the session.
     pub(in crate::workspace) title: Option<String>,
     pub(in crate::workspace) selection: Option<Selection>,
+    /// The project's default model when the thread launched. A new session
+    /// applies it in place of the harness's configured model, below every
+    /// explicit choice; see `launch_defaults`.
+    pub(in crate::workspace) default_model: Option<String>,
     /// The earlier turns the next prompt must carry, and why.
     pub(in crate::workspace) handoff: Option<Handoff>,
 }
