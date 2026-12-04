@@ -79,8 +79,7 @@ pub use self::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED, UndoTriage,
     },
     sidebar_outline::{
-        DraftPreview, ProjectFilterOption, SidebarOutline, nth_visible_thread,
-        project_filter_options, sidebar_positions,
+        DraftPreview, ProjectFilterOption, SidebarOutline, project_filter_options, top_level,
     },
     subagents::{
         AgentStanding, SubagentCall, child_link, delegated_task, local_child, subagent_call,
@@ -580,16 +579,25 @@ impl Model {
         false
     }
 
-    /// Spatial travel direction for switching from `from` to `to`.
+    /// Spatial travel direction for switching from `from` to `to`, by where
+    /// their top-level threads sit in the rendered `outline`.
     #[must_use]
-    pub fn switch_direction(&self, from: ThreadId, to: ThreadId) -> PaneSwitch {
+    pub fn switch_direction(
+        &self,
+        outline: &SidebarOutline,
+        from: ThreadId,
+        to: ThreadId,
+    ) -> PaneSwitch {
         if self.descends(to, from) {
             return PaneSwitch::Into;
         }
         if self.descends(from, to) {
             return PaneSwitch::Out;
         }
-        match sidebar_positions(self, from, to) {
+        let environment = self.connection.environment.as_deref();
+        let from = top_level(self.cache(), from, environment);
+        let to = top_level(self.cache(), to, environment);
+        match outline.positions(from, to) {
             (Some(a), Some(b)) if b > a => PaneSwitch::Down,
             (Some(a), Some(b)) if b < a => PaneSwitch::Up,
             _ => PaneSwitch::Fade,

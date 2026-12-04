@@ -93,7 +93,16 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
         let mut threads: Vec<_> = model
             .cache()
             .threads()
-            .filter(|thread| !recent || !thread.lifecycle.archived)
+            // Recent threads is a list, so nested children stay under their
+            // parent there; a query searches every thread.
+            .filter(|thread| {
+                !recent
+                    || !thread.lifecycle.archived
+                        && model
+                            .cache()
+                            .workspace
+                            .is_top_level(thread, model.connection.environment.as_deref())
+            })
             .filter_map(|thread| {
                 let title = thread_title(thread);
                 let path = thread.project.as_deref().unwrap_or_default();

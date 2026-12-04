@@ -866,9 +866,8 @@ impl Desktop {
     /// Re-derives the sorted sidebar triage shelves from the current model and
     /// active composer draft.
     pub(crate) fn sync_sidebar_outline(&mut self) {
-        let now = self.model.clock_ms();
         self.widgets.sidebar_outline =
-            crate::state::SidebarOutline::with_draft(&self.model, now, &self.widgets.draft.text);
+            crate::state::SidebarOutline::with_draft(&self.model, &self.widgets.draft.text);
     }
 
     /// Rune's input-change callback observes text. An undo can also change a

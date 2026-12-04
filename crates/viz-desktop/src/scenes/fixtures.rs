@@ -64,9 +64,10 @@ pub(super) fn select_preview(m: &mut Model, thread: ThreadId) {
         m.selection.switch = if m.selection.new_thread().is_some() {
             PaneSwitch::Fade
         } else {
-            m.selection
-                .selected()
-                .map_or(PaneSwitch::Cut, |from| m.switch_direction(from, thread))
+            m.selection.selected().map_or(PaneSwitch::Cut, |from| {
+                let outline = crate::state::SidebarOutline::with_draft(m, &m.composer.draft.text);
+                m.switch_direction(&outline, from, thread)
+            })
         };
         m.selection.target = crate::state::shell::ActiveTarget::Home;
         m.selection.target = crate::state::shell::ActiveTarget::Thread(thread);

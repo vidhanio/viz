@@ -1023,7 +1023,8 @@ impl App {
         let mut threads: Vec<&ThreadSummary> = workspace
             .threads()
             .filter(|thread| {
-                if thread.parent.is_some() {
+                // Nested children are reached from their parent (`/agents`).
+                if !workspace.is_top_level(thread, Some(&self.ctx.environment)) {
                     return false;
                 }
                 match view {

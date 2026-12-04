@@ -9,9 +9,9 @@ use viz_client::protocol::{
 use crate::{
     app::Desktop,
     state::{
-        ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, Model, NewThread,
-        ProjectFilter, SETTLED_PAGE_SIZE, SidebarEdit, UndoTriage, nth_visible_thread,
-        project_filter_options, step_index, thread_title,
+        ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, NewThread, ProjectFilter,
+        SETTLED_PAGE_SIZE, SidebarEdit, UndoTriage, project_filter_options, step_index,
+        thread_title,
     },
     ui::NavKey,
 };
@@ -95,8 +95,8 @@ impl Desktop {
         self.finish_mutation(None, true);
     }
 
-    pub fn sidebar_project_filter_key(&mut self, key: NavKey, now: i64, tx: &mut Tx) {
-        let options = project_filter_options(&self.model, now);
+    pub fn sidebar_project_filter_key(&mut self, key: NavKey, tx: &mut Tx) {
+        let options = project_filter_options(&self.model);
         match key {
             NavKey::Escape => self.sidebar_close_project_filter(Some(tx)),
             NavKey::Down | NavKey::Up => {
@@ -217,20 +217,21 @@ impl Desktop {
             self.finish_mutation(Some(tx), true);
             return;
         }
-        let settled = matches!(action, TriageAction::Settle);
+        // Pick the neighbor from the order the user sees now, not from
+        // whatever the outline looks like when the reply lands.
+        let next = (matches!(action, TriageAction::Settle)
+            && self.model.selection.selected() == Some(thread))
+        .then(|| self.widgets.sidebar_outline.neighbor_of(thread));
         let sent = self.spawn_rpc(
             move |live| async move { live.client.request(&TriageThread { thread, action }).await },
             move |desktop, tx, res| match res {
                 Ok(reply) => {
-                    if settled && desktop.model.selection.selected() == Some(thread) {
-                        if let Some(next) = next_active_after_settle(
-                            &desktop.model,
-                            thread,
-                            desktop.model.clock_ms(),
-                        ) {
-                            desktop.select_thread(next, Some(tx));
-                        } else {
-                            desktop.clear_selection();
+                    if let Some(next) = next
+                        && desktop.model.selection.selected() == Some(thread)
+                    {
+                        match next.filter(|id| desktop.model.summary(*id).is_some()) {
+                            Some(next) => desktop.select_thread(next, Some(tx)),
+                            None => desktop.clear_selection(),
                         }
                     }
                     if let Some(title) = undo_title {
@@ -460,8 +461,8 @@ impl Desktop {
         self.finish_mutation(Some(tx), false);
     }
 
-    pub fn sidebar_jump_to_index(&mut self, index: usize, now: i64, tx: &mut Tx) {
-        if let Some(id) = nth_visible_thread(&self.model, index, now) {
+    pub fn sidebar_jump_to_index(&mut self, index: usize, tx: &mut Tx) {
+        if let Some(id) = self.widgets.sidebar_outline.nth_primary(index) {
             self.select_thread(id, Some(tx));
         }
     }
@@ -476,18 +477,4 @@ impl Desktop {
             self.finish_mutation(Some(tx), true);
         }
     }
-}
-
-/// Returns the next working/active thread in sidebar display order after
-/// `settling`, or the previous one if `settling` was last.
-fn next_active_after_settle(model: &Model, settling: ThreadId, now: i64) -> Option<ThreadId> {
-    let outline = crate::state::SidebarOutline::derive(model, now);
-    let visible: Vec<ThreadId> = outline.working.into_iter().chain(outline.active).collect();
-    let Some(idx) = visible.iter().position(|&id| id == settling) else {
-        return visible.first().copied();
-    };
-    visible.get(idx + 1).copied().or_else(|| {
-        idx.checked_sub(1)
-            .and_then(|prev| visible.get(prev).copied())
-    })
 }

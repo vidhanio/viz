@@ -187,7 +187,8 @@ impl Desktop {
                 .selection
                 .selected()
                 .map_or(PaneSwitch::Cut, |from| {
-                    self.model.switch_direction(from, thread)
+                    self.model
+                        .switch_direction(&self.widgets.sidebar_outline, from, thread)
                 })
         };
         if self.model.selection.switch != PaneSwitch::Cut

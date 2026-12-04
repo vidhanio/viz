@@ -237,6 +237,39 @@ impl WorkspaceReplica {
         self.thread_order.iter().filter_map(|id| self.summary(*id))
     }
 
+    /// The thread `thread` nests under: its parent, when that parent is in
+    /// this replica, belongs to this environment, and is not archived.
+    ///
+    /// This is the one visibility policy for delegated children: lists
+    /// (the desktop sidebar, the palette's recent threads, TUI `/resume`,
+    /// and project counts) show a nested child under its parent rather than
+    /// on its own, and a child whose parent is gone, archived, or elsewhere
+    /// stands on its own. Text search still finds every thread.
+    #[must_use]
+    pub fn nesting_parent(
+        &self,
+        thread: &ThreadSummary,
+        environment: Option<&str>,
+    ) -> Option<&ThreadSummary> {
+        thread
+            .parent
+            .filter(|_| {
+                thread
+                    .parent_environment
+                    .as_deref()
+                    .is_none_or(|origin| Some(origin) == environment)
+            })
+            .and_then(|parent| self.summary(parent))
+            .filter(|parent| !parent.lifecycle.archived)
+    }
+
+    /// Whether `thread` stands on its own in lists; see
+    /// [`Self::nesting_parent`].
+    #[must_use]
+    pub fn is_top_level(&self, thread: &ThreadSummary, environment: Option<&str>) -> bool {
+        self.nesting_parent(thread, environment).is_none()
+    }
+
     /// Visible child threads whose parent belongs to this environment.
     pub fn children<'a>(
         &'a self,
@@ -391,5 +424,45 @@ mod tests {
         });
         assert_eq!(replica.thread_count(), 1);
         assert!(replica.summary(ThreadId::from_u128(1)).is_none());
+    }
+
+    #[test]
+    fn children_nest_only_under_a_present_unarchived_local_parent() {
+        let child = |id, parent: u128| ThreadSummary {
+            parent: Some(ThreadId::from_u128(parent)),
+            ..thread(id, "child")
+        };
+        let mut archived = thread(2, "archived parent");
+        archived.lifecycle.archived = true;
+        let remote = ThreadSummary {
+            parent_environment: Some("remote".into()),
+            ..child(13, 1)
+        };
+        let replica = WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                drafts: Vec::new(),
+                threads: vec![
+                    thread(1, "parent"),
+                    archived,
+                    child(10, 1),
+                    child(11, 2),
+                    child(12, 99),
+                    remote,
+                ],
+                tasks: Vec::new(),
+            },
+        );
+        let top: Vec<ThreadId> = replica
+            .threads()
+            .filter(|thread| replica.is_top_level(thread, Some("local")))
+            .map(|thread| thread.id)
+            .collect();
+        let expected: Vec<ThreadId> = [1, 2, 11, 12, 13]
+            .into_iter()
+            .map(ThreadId::from_u128)
+            .collect();
+        assert_eq!(top, expected);
     }
 }

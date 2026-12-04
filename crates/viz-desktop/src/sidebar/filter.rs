@@ -24,12 +24,12 @@ const COMBOBOX_WIDTH: f32 = 248.0;
 const COMPACT_ROW: f32 = 28.0;
 
 /// Mounts the searchable project filter combobox into `layer` while open.
-pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
+pub(super) fn combobox(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     let m = &s.model;
     if !m.sidebar.filter_open {
         return;
     }
-    let options = project_filter_options(m, now);
+    let options = project_filter_options(m);
     let active_idx = m.sidebar.filter_active.min(options.len().saturating_sub(1));
     let active_key = (!options.is_empty()).then(|| ui::option_key(PROJECT_FILTER_LIST, active_idx));
 
@@ -46,9 +46,7 @@ pub(super) fn combobox(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) {
                 let query = s.widgets.project_filter_query.text.clone();
                 s.sidebar_project_filter_query(query, tx);
             })
-            .on_key(move |s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx| {
-                on_filter_key(s, ev, now, tx)
-            });
+            .on_key(move |s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx| on_filter_key(s, ev, tx));
         if s.widgets.project_filter_query.text.is_empty() {
             input
         } else {
@@ -108,7 +106,7 @@ fn close(s: &mut Desktop) {
     s.sidebar_close_project_filter(None);
 }
 
-fn on_filter_key(s: &mut Desktop, ev: &KeyEvent, now: i64, tx: &mut Tx) -> bool {
+fn on_filter_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let preedit = s.widgets.project_filter_query.preedit().is_some();
     let Some(key) = ui::nav_key(ev, preedit, tx) else {
         return false;
@@ -116,7 +114,7 @@ fn on_filter_key(s: &mut Desktop, ev: &KeyEvent, now: i64, tx: &mut Tx) -> bool 
     if key == NavKey::Enter {
         tx.instant();
     }
-    s.sidebar_project_filter_key(key, now, tx);
+    s.sidebar_project_filter_key(key, tx);
     true
 }
 

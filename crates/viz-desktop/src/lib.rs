@@ -171,7 +171,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if let Some(index) = keymap::jump_digit(ev, tx) {
-        s.sidebar_jump_to_index(index, crate::state::time::now_ms(), tx);
+        s.sidebar_jump_to_index(index, tx);
         return true;
     }
     if Bind::Rename.matches(ev, tx)

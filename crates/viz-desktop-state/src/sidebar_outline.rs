@@ -88,14 +88,14 @@ pub struct SidebarOutline {
 }
 
 impl SidebarOutline {
-    /// Derives the filtered triage shelves from `model` at timestamp `now`.
+    /// Derives the filtered triage shelves, previewing the open draft with
+    /// `text`.
+    ///
+    /// The app derives this once per mutation into its widget cache; the
+    /// sidebar renders that cache and navigation reads it, so motion,
+    /// quick-jump, and triage follow the order the user sees.
     #[must_use]
-    pub fn derive(model: &Model, now: i64) -> Self {
-        Self::with_draft(model, now, &model.composer.draft.text)
-    }
-
-    #[must_use]
-    pub fn with_draft(model: &Model, _now: i64, text: &str) -> Self {
+    pub fn with_draft(model: &Model, text: &str) -> Self {
         let cache = model.cache();
         let known_projects: HashSet<_> = cache.projects().map(|p| p.path.as_str()).collect();
         let filter = &model.sidebar.project_filter;
@@ -105,15 +105,17 @@ impl SidebarOutline {
         let mut active: Vec<&ThreadSummary> = Vec::new();
         let mut settled: Vec<&ThreadSummary> = Vec::new();
 
+        let environment = model.connection.environment.as_deref();
         for thread in cache.threads() {
+            // A nested child shows under its parent, unless it is open or the
+            // filter hides the parent.
             if open != Some(thread.id)
-                && let Some(parent) = thread.parent.and_then(|id| cache.summary(id))
-                && !parent.lifecycle.archived
-                && thread
-                    .parent_environment
-                    .as_ref()
-                    .is_none_or(|env| Some(env) == model.connection.environment.as_ref())
-                && filter.accepts(parent.project.as_deref(), &known_projects)
+                && cache
+                    .workspace
+                    .nesting_parent(thread, environment)
+                    .is_some_and(|parent| {
+                        filter.accepts(parent.project.as_deref(), &known_projects)
+                    })
             {
                 continue;
             }
@@ -148,6 +150,44 @@ impl SidebarOutline {
             active: active.into_iter().map(|t| t.id).collect(),
             settled: settled.into_iter().map(|t| t.id).collect(),
         }
+    }
+
+    /// Threads in display order: Working, Active, then Settled.
+    fn ordered(&self) -> impl Iterator<Item = ThreadId> {
+        self.working
+            .iter()
+            .chain(&self.active)
+            .chain(&self.settled)
+            .copied()
+    }
+
+    /// Where `from` and `to` sit in display order, for spatial thread-switch
+    /// motion. Both should already be [`top_level`] ids.
+    #[must_use]
+    pub fn positions(&self, from: ThreadId, to: ThreadId) -> (Option<usize>, Option<usize>) {
+        let position = |target| self.ordered().position(|id| id == target);
+        (position(from), position(to))
+    }
+
+    /// The `index`-th (0-based) Working or Active thread, for the
+    /// `mod+1`..`mod+9` quick-jump.
+    #[must_use]
+    pub fn nth_primary(&self, index: usize) -> Option<ThreadId> {
+        self.working.iter().chain(&self.active).nth(index).copied()
+    }
+
+    /// The Working or Active thread after `id`, or the one before it when
+    /// `id` is last: where selection goes when `id` is settled.
+    #[must_use]
+    pub fn neighbor_of(&self, id: ThreadId) -> Option<ThreadId> {
+        let visible: Vec<ThreadId> = self.working.iter().chain(&self.active).copied().collect();
+        let Some(index) = visible.iter().position(|&other| other == id) else {
+            return visible.first().copied();
+        };
+        visible
+            .get(index + 1)
+            .or_else(|| index.checked_sub(1).and_then(|prev| visible.get(prev)))
+            .copied()
     }
 
     /// Whether all primary shelves above Settled are empty.
@@ -237,15 +277,16 @@ fn draft_preview(
 /// projects"`, pinned projects alphabetically, other projects alphabetically,
 /// and `"No project"`.
 #[must_use]
-pub fn project_filter_options(model: &Model, _now: i64) -> Vec<ProjectFilterOption<'_>> {
+pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
     let cache = model.cache();
     let known: HashSet<_> = cache.projects().map(|p| p.path.as_str()).collect();
 
     let mut total = 0usize;
     let mut no_project = 0usize;
     let mut by_project: HashMap<&str, usize> = HashMap::new();
+    let environment = model.connection.environment.as_deref();
     for thread in cache.threads() {
-        if thread.parent.is_some() {
+        if !cache.workspace.is_top_level(thread, environment) {
             continue;
         }
         if matches!(thread.shelf, Shelf::Archived | Shelf::Settled) {
@@ -303,50 +344,4 @@ pub fn top_level(cache: &EnvState, id: ThreadId, environment: Option<&str>) -> T
         top = parent;
     }
     top
-}
-
-/// Compares where `from` and `to`'s top-level threads sit in one single-pass
-/// sidebar triage outline derivation, for spatial thread-switch motion.
-#[must_use]
-pub fn sidebar_positions(
-    model: &Model,
-    from: ThreadId,
-    to: ThreadId,
-) -> (Option<usize>, Option<usize>) {
-    let from_top = top_level(model.cache(), from, model.connection.environment.as_deref());
-    let to_top = top_level(model.cache(), to, model.connection.environment.as_deref());
-    let outline = SidebarOutline::derive(model, model.disclosure.tool_clock);
-    let mut from_pos = None;
-    let mut to_pos = None;
-    for (index, &id) in outline
-        .working
-        .iter()
-        .chain(&outline.active)
-        .chain(&outline.settled)
-        .enumerate()
-    {
-        if from_pos.is_none() && id == from_top {
-            from_pos = Some(index);
-        }
-        if to_pos.is_none() && id == to_top {
-            to_pos = Some(index);
-        }
-        if from_pos.is_some() && to_pos.is_some() {
-            break;
-        }
-    }
-    (from_pos, to_pos)
-}
-
-/// Returns the `index`-th visible primary thread (`0`-based) for
-/// `Cmd/Ctrl+1..9` quick-jump shortcuts.
-#[must_use]
-pub fn nth_visible_thread(model: &Model, index: usize, now: i64) -> Option<ThreadId> {
-    let outline = SidebarOutline::derive(model, now);
-    outline
-        .working
-        .iter()
-        .chain(&outline.active)
-        .nth(index)
-        .copied()
 }

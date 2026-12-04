@@ -37,11 +37,10 @@ pub fn sidebar(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
-    let now = s.model.clock_ms();
     let outline = &s.widgets.sidebar_outline;
 
     let titlebar = titlebar_wordmark(titlebar_inset, t);
-    let action_bar = utility_bar(s, now, t, layer);
+    let action_bar = utility_bar(s, t, layer);
     let filter_chip = active_filter_chip(s, t);
     let body = ui::scroll_viewport(
         "sidebar-scroll",
@@ -137,9 +136,9 @@ fn titlebar_wordmark(titlebar_inset: f32, t: &Theme) -> El {
 
 /// Row 2 search trigger button and right-aligned utility icon buttons
 /// (`Filter by project`, `Add project`, `New thread`).
-fn utility_bar(s: &Desktop, now: i64, t: &Theme, layer: &mut Vec<El>) -> El {
+fn utility_bar(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
-    filter::combobox(s, now, t, layer);
+    filter::combobox(s, t, layer);
 
     let add_project = rune_kit::IconButton::new(&ui::FOLDER_PLUS)
         .help("Add project")
