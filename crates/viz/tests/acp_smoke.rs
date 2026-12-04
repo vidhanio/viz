@@ -1481,3 +1481,255 @@ async fn permissions_auto_approve(client: &Driver, thread: ThreadId) -> Result<(
 fn toml_string(path: &Path) -> Result<String> {
     serde_json::to_string(path.to_str().context("fixture path must be UTF-8")?).map_err(Into::into)
 }
+
+#[tokio::test]
+async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Result<()> {
+    use viz_client::protocol::{
+        Draft, DraftId, DraftTarget, ReadDraft, SaveDraft, StreamId, WatchPage, WatchWorkspace,
+    };
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut driver = connect(&mut server, &mut reconnect).await?;
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let id = DraftId::new();
+            ids.push(id);
+            driver
+                .request(&SaveDraft {
+                    draft: Draft {
+                        id,
+                        target: DraftTarget::Launch(Box::default()),
+                        prompt: Prompt::new("D".repeat(800_000)),
+                        updated_at: index,
+                    },
+                })
+                .await?;
+        }
+        let Some(Change::WorkspaceSnapshot(directory)) = driver.watch_workspace().await? else {
+            bail!("missing directory baseline");
+        };
+        ensure!(directory.state.draft_summaries.len() == ids.len());
+        ensure!(
+            directory.state.drafts.is_empty(),
+            "draft bodies should be lazy"
+        );
+        for draft in ids {
+            let loaded = driver
+                .request(&ReadDraft { draft })
+                .await?
+                .context("draft missing")?;
+            ensure!(loaded.prompt.text.len() == 800_000);
+        }
+        let watch = WatchWorkspace {
+            stream: StreamId(42),
+            since: None,
+            next: false,
+        };
+        let WatchPage::Baseline { cursor, .. } = driver.request(&watch).await? else {
+            bail!("missing raw directory baseline");
+        };
+        drop(driver);
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+        let driver = connect(&mut server, &mut reconnect).await?;
+        ensure!(matches!(
+            driver
+                .request(&WatchWorkspace {
+                    since: Some(cursor),
+                    ..watch
+                })
+                .await?,
+            WatchPage::Reset
+        ));
+        let WatchPage::Baseline {
+            cursor: restarted, ..
+        } = driver.request(&watch).await?
+        else {
+            bail!("missing restarted directory baseline");
+        };
+        ensure!(restarted.epoch != cursor.epoch && restarted.seq >= cursor.seq);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("large directory and restart test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn a_resumed_thread_matches_fresh_history_after_a_multipage_outage() -> Result<()> {
+    use viz_client::protocol::{StreamId, Watch, WatchPage, limits};
+    use viz_transcript::Transcript;
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(40), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut driver = connect(&mut server, &mut reconnect).await?;
+        let writer = Driver::connect(&daemon.endpoint(), None).await?;
+        let release = daemon.root.path().join("journal-release");
+        let launched = writer.request(&LaunchThread {
+            prompt: Some(Prompt::new(format!("journal {}", release.display()))),
+            ..LaunchThread::default()
+        }).await?;
+        let thread = launched.thread;
+        let watch = Watch { thread, stream: StreamId(91), since: None };
+        let cursor = loop {
+            let WatchPage::Baseline { cursor, state, .. } = writer.request(&watch).await? else {
+                bail!("missing raw thread baseline");
+            };
+            if state.page.entries.iter().any(|entry| matches!(&entry.data,
+                EntryData::Transcript(entry) if matches!(&entry.body, Body::Tool(call) if call.title == "before disconnect")
+            )) {
+                break cursor;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        };
+        let Some(Change::ThreadSnapshot { state, .. }) = driver.watch_thread(thread).await? else {
+            bail!("missing initial thread baseline");
+        };
+        let mut transcript = Transcript::from_entries(&state.page.entries, state.page.before);
+        let recovery = driver.take_recovery();
+        drop(driver);
+        fs::write(&release, "")?;
+        let settled = writer.request(&WaitThread { thread, run: launched.run, timeout_ms: Some(20_000) }).await?;
+        ensure!(settled.run.is_some_and(|run| run.state.status().is_settled()));
+
+        let WatchPage::Replay { more: true, .. } = writer.request(&Watch { since: Some(cursor), ..watch }).await? else {
+            bail!("fixture did not span more than one replay page");
+        };
+        let mut resumed = Driver::connect(&daemon.endpoint(), None).await?;
+        resumed.restore_recovery(recovery);
+        let Some(Change::ThreadSnapshot { state, .. }) = resumed.watch_thread(thread).await? else {
+            bail!("missing resumed thread state");
+        };
+        ensure!(state.resumed, "thread used a replacement baseline instead of replay");
+        transcript.append(&state.page.entries);
+
+        let oldest = state.page.entries.first().context("no replay upserts")?;
+        ensure!(oldest.rev > 0, "original tool entry was not revised");
+        let mut fresh = Transcript::default();
+        let mut anchor = EntryAnchor::default();
+        let mut pages = Vec::new();
+        loop {
+            let page = writer.request(&ListEntries {
+                thread, anchor, limit: Some(limits::MAX_PAGE_LIMIT),
+            }).await?;
+            let before = page.before;
+            pages.push(page);
+            let Some(entry) = before else { break };
+            anchor = EntryAnchor::Before { entry };
+        }
+        ensure!(pages.len() > 1);
+        for page in pages.iter().rev() {
+            fresh.append(&page.entries);
+        }
+        ensure!(transcript.items.len() == fresh.items.len(), "replayed history has a gap");
+        for (resumed, fresh) in transcript.items.iter().zip(&fresh.items) {
+            ensure!(format!("{resumed:?}") == format!("{fresh:?}"), "row {} differs after replay", fresh.key());
+        }
+        Ok::<_, anyhow::Error>(())
+    }).await.context("resumable thread watch test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn overflowing_notifications_leave_replies_live_and_resume_the_stream() -> Result<()> {
+    use viz_client::protocol::{Draft, DraftId, DraftTarget, SaveDraft};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let mut driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        driver.watch_workspace().await?;
+        let id = DraftId::new();
+        // Every request has to receive its reply on the same socket whose
+        // subscriber has stopped reading. The notification inbox holds 1024.
+        for updated_at in 1..=1100 {
+            driver
+                .request(&SaveDraft {
+                    draft: Draft {
+                        id,
+                        target: DraftTarget::Launch(Box::default()),
+                        prompt: Prompt::new(format!("draft {updated_at}")),
+                        updated_at,
+                    },
+                })
+                .await?;
+        }
+        // A recovered stream provides a replacement projection assembled
+        // from replay. Queued notes from the previous stream are obsolete.
+        loop {
+            let incoming = driver
+                .recv()
+                .await
+                .context("socket closed during overflow")?;
+            if let Some(Change::WorkspaceSnapshot(snapshot)) = driver.accept(incoming).await?
+                && snapshot
+                    .state
+                    .draft_summaries
+                    .iter()
+                    .any(|draft| draft.id == id && draft.updated_at == 1100)
+            {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("notification overflow test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Result<()> {
+    use viz_client::protocol::{StreamId, WatchPage, WatchWorkspace, WorkspaceChange};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(20), async {
+        let driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let mut projects = Vec::new();
+        for index in 0..4 {
+            let path = daemon.root.path().join(format!("project-{index}"));
+            fs::create_dir(&path)?;
+            let path = path.to_str().context("non-UTF-8 fixture path")?.to_owned();
+            driver.request(&CreateProject {
+                path: path.clone(), name: Some(format!("{index}{}", "P".repeat(90_000))),
+            }).await?;
+            projects.push(path);
+        }
+        let watch = WatchWorkspace { stream: StreamId(11), since: None, next: false };
+        let WatchPage::Baseline { cursor, mut state, mut more } = driver.request(&watch).await? else {
+            bail!("missing first bootstrap page");
+        };
+        ensure!(more, "fixture should span directory pages");
+        let changed = projects.last().context("missing last project")?.clone();
+        driver.request(&UpdateProject { project: changed.clone(), name: Some("renamed".into()), changes: None }).await?;
+        while more {
+            let WatchPage::Baseline { cursor: next_cursor, state: next, more: continues } =
+                driver.request(&WatchWorkspace { next: true, ..watch }).await?
+            else {
+                bail!("missing subsequent bootstrap page");
+            };
+            ensure!(cursor == next_cursor);
+            state.extend(next);
+            more = continues;
+        }
+        ensure!(state.len() == projects.len());
+        ensure!(state.iter().any(|change| matches!(change,
+            WorkspaceChange::ProjectUpsert { project } if project.path == changed && project.name.starts_with('3')
+        )));
+        let WatchPage::Replay { changes, cursor: next, more: false } = driver.request(&WatchWorkspace { since: Some(cursor), ..watch }).await? else {
+            bail!("expected one replay page");
+        };
+        ensure!(next.seq > cursor.seq);
+        ensure!(changes.iter().any(|change| matches!(change,
+            WorkspaceChange::ProjectUpsert { project } if project.path == changed && project.name == "renamed"
+        )));
+        Ok::<_, anyhow::Error>(())
+    }).await.context("directory paging test timed out")??;
+    stop(&mut server).await
+}

@@ -335,4 +335,68 @@ mod tests {
         let mut connection = connect(&dir.path().join("db.sqlite3"), false).unwrap();
         migrate(&mut connection).unwrap();
     }
+
+    #[test]
+    fn upgrades_a_populated_database_and_resets_a_pruned_cursor() {
+        use viz_protocol::DraftId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut connection = connect(&dir.path().join("db.sqlite3"), false).unwrap();
+        migrations().to_version(&mut connection, 8).unwrap();
+        let id = DraftId::new();
+        connection
+            .execute(
+                r#"INSERT INTO drafts (id, launch, prompt, updated_at)
+             VALUES (?1, '{}', '{"text":"existing draft","refs":[]}', 1)"#,
+                [id],
+            )
+            .unwrap();
+
+        migrate(&mut connection).unwrap();
+        let journal = Journal::new("test".into(), &std::collections::BTreeMap::new());
+        journal.initialize(&connection).unwrap();
+        let baseline = journal.cursor(&connection).unwrap();
+        let original = super::super::drafts::read_draft(&connection, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.prompt.text, "existing draft");
+
+        let aborted = transact(&mut connection, &journal, |tx| {
+            tx.execute("UPDATE drafts SET updated_at = 2 WHERE id = ?1", [id])?;
+            Err::<(), _>(Error::invalid("abort this edit"))
+        });
+        assert!(aborted.is_err());
+        assert_eq!(journal.cursor(&connection).unwrap(), baseline);
+
+        transact(&mut connection, &journal, |tx| {
+            tx.execute_batch(
+                r#"WITH RECURSIVE n(i) AS (
+                     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8300
+                 )
+                 INSERT INTO drafts (id, launch, prompt, updated_at)
+                 SELECT randomblob(16), '{}', '{"text":"","refs":[]}', i FROM n;"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            journal
+                .replay(&connection, baseline, None)
+                .unwrap()
+                .is_none()
+        );
+        let recent = journal.cursor(&connection).unwrap();
+        transact(&mut connection, &journal, |tx| {
+            tx.execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+            Ok(())
+        })
+        .unwrap();
+        let (cursor, replay, more) = journal.replay(&connection, recent, None).unwrap().unwrap();
+        assert!(cursor.seq > recent.seq);
+        assert!(!more);
+        assert!(matches!(&replay[..], [
+            super::super::journal::Payload::Directory(viz_protocol::WorkspaceChange::DraftRemoved { draft })
+        ] if *draft == id));
+    }
 }

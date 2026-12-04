@@ -107,6 +107,8 @@ def dispatch(method, params):
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
             run_tools(params["sessionId"])
+        if prompt.startswith("journal "):
+            journal(params["sessionId"], prompt.removeprefix("journal "))
         if prompt == "background":
             background(params["sessionId"])
         if prompt.startswith("hold "):
@@ -175,6 +177,26 @@ def run_tools(session_id):
                 ],
             },
         )
+
+
+def journal(session_id, release):
+    """Commits a tool, waits for the subscriber to disconnect, then revises
+    that tool and produces enough committed output to span several pages."""
+    update(session_id, {
+        "sessionUpdate": "tool_call", "toolCallId": "journal-original",
+        "title": "before disconnect", "kind": "execute", "status": "completed",
+    })
+    hold(release)
+    update(session_id, {
+        "sessionUpdate": "tool_call_update", "toolCallId": "journal-original",
+        "title": "after disconnect", "status": "completed",
+    })
+    for i in range(240):
+        update(session_id, {
+            "sessionUpdate": "tool_call", "toolCallId": f"journal-{i}",
+            "title": f"entry {i}", "kind": "execute", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "x" * 12_000}}],
+        })
 
 
 def call(method, params, request_id):
