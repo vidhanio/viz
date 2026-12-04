@@ -13,15 +13,15 @@ use std::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use viz_client::{
-    core::{Change, DraftAttachment},
+    core::{Change, DraftAttachment, codec},
     protocol::{
         AnswerRequest, CancelTask, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
         EntryPage, Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff,
         GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession, LaunchThread,
-        Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptRef, QueuedInput,
-        RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft, SearchHit, TaskId,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
-        UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
+        Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptAttachment, PromptRef,
+        QueuedInput, RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft,
+        SearchHit, TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
+        TriageThread, UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
 };
@@ -42,7 +42,7 @@ pub use self::{
 use super::{
     attachments::{self, ClipboardContent},
     commands,
-    completion::{self, Action, Completion, Mention},
+    completion::{self, Action, Completion},
     editor::{Editor, Trigger},
     osc,
     picker::Picker,
@@ -339,9 +339,6 @@ pub struct App {
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
     pub options: render::Options,
-    /// Completed `@file`, `$skill`, `^model`, and `&thread`/`&task` references,
-    /// turned into prompt references on submit.
-    pub(crate) mentions: Vec<Mention>,
     /// Files or images queued to upload and attach to the next prompt.
     pub attachments: Vec<DraftAttachment>,
     /// Active filter tab in `/resume`.
@@ -409,7 +406,6 @@ impl App {
                 thinking: false,
                 tools: false,
             },
-            mentions: Vec::new(),
             attachments: Vec::new(),
             resume_view: ResumeView::Project,
             model_tab: 0,
@@ -598,7 +594,7 @@ impl App {
         self.answering = None;
         self.pick = None;
         self.completion = None;
-        self.mentions.clear();
+        self.editor.clear_references();
         self.attachments.clear();
         self.git = None;
         self.unseen = None;
@@ -1072,7 +1068,6 @@ impl App {
         }
         if !self.editor.is_empty() || !self.attachments.is_empty() {
             self.editor.clear();
-            self.mentions.clear();
             self.attachments.clear();
             self.completion = None;
             return;
@@ -1187,7 +1182,7 @@ impl App {
 
     fn editor_outline(&self) -> viz_draft_markdown::Outline {
         let text = self.editor.text();
-        let mentions = completion::mention_ranges(text, &self.mentions);
+        let mentions = self.editor.mention_ranges();
         viz_draft_markdown::Outline::parse(text, &mentions)
     }
 
@@ -1289,7 +1284,6 @@ impl App {
             return;
         };
         let range = completion.range;
-        let sigil = completion.trigger.sigil();
         let effective_thinking = item.effective_thinking(completion.thinking);
         let thinking_levels = item.thinking_levels;
         match item.action {
@@ -1301,20 +1295,11 @@ impl App {
                     self.editor.set_text(format!("/{} ", item.label));
                 }
             }
-            Action::Mention {
-                target,
-                text,
-                directory,
-            } => {
-                self.remember_mention(Mention {
-                    sigil,
-                    text,
-                    target,
-                });
-                self.editor.replace(range, &item.insert);
+            Action::Mention { target, directory } => {
+                let label = item.insert.strip_suffix(' ').unwrap_or(&item.insert);
+                self.editor
+                    .replace_with_reference(range, label, target, !directory);
                 if directory {
-                    // Keep completing inside the directory.
-                    self.editor.backspace();
                     self.refresh_completion();
                 }
             }
@@ -1333,19 +1318,9 @@ impl App {
                     model: model_value,
                     thinking: thinking.map(|level| level.value.clone()),
                 };
-                self.remember_mention(Mention {
-                    sigil: '^',
-                    text: text.clone(),
-                    target,
-                });
-                self.editor.replace(range, &format!("^{text} "));
+                self.editor
+                    .replace_with_reference(range, &format!("^{text}"), target, true);
             }
-        }
-    }
-
-    fn remember_mention(&mut self, mention: Mention) {
-        if !self.mentions.contains(&mention) {
-            self.mentions.push(mention);
         }
     }
 
@@ -1443,8 +1418,9 @@ impl App {
 
     /// Replaces the prompt with text returned from the external editor.
     pub fn edited(&mut self, text: String) {
-        self.editor.set_text(text);
+        self.editor.apply_external_edit(text);
         self.refresh_completion();
+        self.track_draft();
     }
 
     /// Submits `text` as if typed, such as a prompt given on the command line.
@@ -1470,13 +1446,21 @@ impl App {
             self.flash("Starting the thread…");
             return;
         }
-        let text = self.editor.submit();
+        let draft = self.editor.submit_draft();
+        let text = &draft.text;
         if !text.trim().is_empty() {
-            self.effects.push(Effect::Remember(text.clone()));
+            self.effects.push(Effect::Remember(text.to_owned()));
         }
         self.completion = None;
         let attachments = std::mem::take(&mut self.attachments);
-        let prompt = self.prompt(&text, &attachments);
+        let mut prompt = codec::encode(&draft);
+        for attachment in &attachments {
+            prompt.append_attachment(PromptAttachment {
+                id: attachment.id.to_string(),
+                name: attachment.name.clone(),
+                mime: attachment.mime.clone(),
+            });
+        }
         let pending_display = if text.trim().is_empty() && !attachments.is_empty() {
             attachments
                 .iter()
@@ -1484,7 +1468,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("  ")
         } else {
-            text
+            draft.text
         };
         if let Some(thread) = self.thread {
             // Input to a working thread waits in its queue, which the server
@@ -1501,13 +1485,6 @@ impl App {
         } else {
             self.launch(prompt, pending_display, attachments);
         }
-    }
-
-    /// Builds a prompt, turning completed `@file`, `$skill`, `^model`, and
-    /// `&thread`/`&task` mentions into references and attaching pending files.
-    fn prompt(&mut self, text: &str, attachments: &[DraftAttachment]) -> Prompt {
-        let mentions = std::mem::take(&mut self.mentions);
-        completion::encode_prompt(text, &mentions, attachments)
     }
 
     fn launch(&mut self, prompt: Prompt, text: String, attachments: Vec<DraftAttachment>) {
@@ -1586,48 +1563,6 @@ pub mod tests {
             },
             Settings::default(),
         )
-    }
-
-    #[test]
-    fn mentions_become_file_references() {
-        let mut app = app();
-        app.mentions.push(Mention {
-            sigil: '@',
-            text: "src/main.rs".into(),
-            target: PromptRef::File {
-                path: "src/main.rs".into(),
-                directory: false,
-            },
-        });
-        let prompt = app.prompt("fix @src/main.rs and @other", &[]);
-        assert_eq!(prompt.text, "fix [src\\/main\\.rs](ref:0) and @other");
-        assert_eq!(
-            prompt.refs,
-            [PromptRef::File {
-                path: "src/main.rs".into(),
-                directory: false
-            }]
-        );
-    }
-
-    #[test]
-    fn skills_become_skill_references() {
-        let mut app = app();
-        app.mentions.push(Mention {
-            sigil: '$',
-            text: "review".into(),
-            target: PromptRef::Skill {
-                name: "review".into(),
-            },
-        });
-        let prompt = app.prompt("$review this, costs $5", &[]);
-        assert_eq!(prompt.text, "[\\$review](ref:0) this, costs $5");
-        assert_eq!(
-            prompt.refs,
-            [PromptRef::Skill {
-                name: "review".into()
-            }]
-        );
     }
 
     #[test]

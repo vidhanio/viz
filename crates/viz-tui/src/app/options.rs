@@ -160,14 +160,18 @@ impl App {
         }
         match (OptionRole::of(category), value) {
             (OptionRole::Model, OptionValue::Select(value)) => {
+                self.draft.inherited.placement.model = None;
+                self.draft.inherited.placement.thinking = None;
                 self.settings.model = Some(value);
                 self.settings.thinking = None;
                 self.maybe_fetch_harness_options();
             }
             (OptionRole::Thinking, OptionValue::Select(value)) => {
+                self.draft.inherited.placement.thinking = None;
                 self.settings.thinking = Some(value);
             }
             (_, value) => {
+                self.draft.inherited.options.remove(&id);
                 self.settings.options.insert(id, value);
             }
         }
@@ -371,10 +375,14 @@ impl App {
             .iter()
             .find(|h| h.id == harness_id)
             .map_or_else(|| harness_id.clone(), |h| h.name.clone());
+        self.draft.inherited.placement.harness = None;
+        self.draft.inherited.placement.model = None;
+        self.draft.inherited.placement.thinking = None;
         self.settings.harness = Some(harness_id);
         self.settings.model = model;
         self.settings.thinking = None;
         if harness_changed {
+            self.draft.inherited.options.clear();
             self.settings.options.clear();
         }
         self.maybe_fetch_harness_options();
@@ -700,6 +708,8 @@ impl App {
             WorktreeTarget::New { .. } => "New threads run in a new worktree".to_owned(),
             WorktreeTarget::Existing { path } => format!("New threads run in {path}"),
         });
+        self.draft.inherited.placement.worktree = None;
+        self.draft.inherited.remote_base = false;
         self.settings.worktree = Some(target);
     }
 

@@ -96,7 +96,6 @@ impl App {
         } else {
             self.editor.set_text(format!("{text}\n\n{current}"));
         }
-        self.mentions.clear();
         self.completion = None;
         self.track_draft();
     }

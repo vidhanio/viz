@@ -3,18 +3,17 @@
 //!
 //! Fuzzy ranking and model/thread/task scoring live in
 //! [`viz_client::completion`]; this module formats suggestions for the TUI
-//! popup and encodes accepted mentions into wire [`Prompt`]s.
+//! popup.
 
 use std::ops::Range;
 
 pub use viz_client::completion::ModelThinkingChoice as ThinkingChoice;
 use viz_client::{
     completion::{HarnessModels, ThreadMentionKind, rank_models, rank_threads_and_tasks},
-    core::DraftAttachment,
     options::OptionRole,
     protocol::{
-        ConfigOption, FileSearchKind, FileSearchMatch, Harness, OptionValue, Prompt,
-        PromptAttachment, PromptRef, SlashCommand, ThreadId,
+        ConfigOption, FileSearchKind, FileSearchMatch, Harness, OptionValue, PromptRef,
+        SlashCommand, ThreadId,
     },
     workspace::WorkspaceReplica,
 };
@@ -91,8 +90,6 @@ pub enum Action {
     Command(Candidate),
     Mention {
         target: PromptRef,
-        /// Text placed after the sigil (used for matching on submit).
-        text: String,
         directory: bool,
     },
     Model {
@@ -132,15 +129,6 @@ impl Suggestion {
     }
 }
 
-/// A completed reference in the prompt: the text after its sigil and what it
-/// points to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mention {
-    pub sigil: char,
-    pub text: String,
-    pub target: PromptRef,
-}
-
 /// Builds `/` command suggestions.
 pub fn match_commands(query: &str, harness_commands: &[SlashCommand]) -> Vec<Suggestion> {
     commands::complete(query, harness_commands)
@@ -174,10 +162,9 @@ pub fn match_files(files: Vec<FileSearchMatch>) -> Vec<Suggestion> {
                 insert: format!("@{path} "),
                 action: Action::Mention {
                     target: PromptRef::File {
-                        path: clean.clone(),
+                        path: clean,
                         directory,
                     },
-                    text: clean,
                     directory,
                 },
                 thinking_levels: Vec::new(),
@@ -199,7 +186,6 @@ pub fn match_skills(query: &str, commands: &[SlashCommand]) -> Vec<Suggestion> {
                 target: PromptRef::Skill {
                     name: skill.name.clone(),
                 },
-                text: skill.name.clone(),
                 directory: false,
             },
             thinking_levels: Vec::new(),
@@ -304,7 +290,6 @@ pub fn match_threads_and_tasks(
                 insert: format!("&{} ", entry.title),
                 action: Action::Mention {
                     target,
-                    text: entry.title,
                     directory: false,
                 },
                 thinking_levels: Vec::new(),
@@ -312,142 +297,6 @@ pub fn match_threads_and_tasks(
             }
         })
         .collect()
-}
-
-/// Byte ranges of recognized `@`, `$`, `^`, and `&` mentions inside `text`.
-///
-/// Used to mask mention tokens during live Markdown parsing so underscores or
-/// punctuation in paths and identifiers do not trigger inline emphasis.
-pub fn mention_ranges(text: &str, mentions: &[Mention]) -> Vec<Range<usize>> {
-    if mentions.is_empty() || text.is_empty() {
-        return Vec::new();
-    }
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-    while let Some(rel) = text[offset..].find(['@', '$', '^', '&']) {
-        let start = offset + rel;
-        let sigil = text[start..].chars().next().unwrap_or('@');
-        let after_start = start + sigil.len_utf8();
-        let after = &text[after_start..];
-        let found = mentions
-            .iter()
-            .filter(|mention| {
-                mention.sigil == sigil
-                    && after.starts_with(mention.text.as_str())
-                    && after[mention.text.len()..]
-                        .chars()
-                        .next()
-                        .is_none_or(|ch| ch.is_whitespace() || (sigil == '@' && ch == '/'))
-            })
-            .max_by_key(|mention| mention.text.len());
-        if let Some(mention) = found {
-            let slash = sigil == '@' && after[mention.text.len()..].starts_with('/');
-            let end = after_start + mention.text.len() + usize::from(slash);
-            ranges.push(start..end);
-            offset = end;
-        } else {
-            offset = after_start;
-        }
-    }
-    ranges
-}
-
-/// Encodes `text` into a wire [`Prompt`], turning completed `@file`, `$skill`,
-/// `^model`, and `&thread`/`&task` mentions into typed references and appending
-/// inline references for any staged/pending attachments.
-pub fn encode_prompt(text: &str, mentions: &[Mention], attachments: &[DraftAttachment]) -> Prompt {
-    let mut prompt = Prompt::new(String::new());
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(['@', '$', '^', '&']) {
-        let sigil = rest[at..].chars().next().unwrap_or('@');
-        let after = &rest[at + sigil.len_utf8()..];
-        out.push_str(&rest[..at]);
-        let found = mentions
-            .iter()
-            .filter(|mention| {
-                mention.sigil == sigil
-                    && after.starts_with(mention.text.as_str())
-                    && after[mention.text.len()..]
-                        .chars()
-                        .next()
-                        .is_none_or(|ch| ch.is_whitespace() || (sigil == '@' && ch == '/'))
-            })
-            .max_by_key(|mention| mention.text.len());
-        if let Some(mention) = found {
-            let label = match sigil {
-                '$' | '^' | '&' => format!("{sigil}{}", mention.text),
-                _ => mention.text.clone(),
-            };
-            out.push_str(&prompt.reference(&label, mention.target.clone()));
-            let slash = sigil == '@' && after[mention.text.len()..].starts_with('/');
-            rest = &after[mention.text.len() + usize::from(slash)..];
-        } else {
-            out.push(sigil);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    prompt.text = out;
-    for attachment in attachments {
-        prompt.append_attachment(PromptAttachment {
-            id: attachment.id.to_string(),
-            name: attachment.name.clone(),
-            mime: attachment.mime.clone(),
-        });
-    }
-    prompt
-}
-
-/// Decodes a saved [`Prompt`] into editor text and the mentions that
-/// [`encode_prompt`] turns back into the same references.
-///
-/// Each reference's label gets its sigil in the editor (`@path`, `$skill`,
-/// `^model`, `&thread`) so the encoder finds it again. References the editor
-/// cannot type (links, environments, attachments, whose bytes stay with the
-/// client that attached them) keep only their label: an explicit, visible
-/// degradation rather than a silent one.
-pub fn decode_prompt(prompt: &Prompt) -> (String, Vec<Mention>) {
-    let draft = viz_client::core::codec::decode(prompt);
-    let mut text = String::new();
-    let mut mentions: Vec<Mention> = Vec::new();
-    let mut end = 0;
-    let mut pills: Vec<_> = draft.pills.iter().collect();
-    pills.sort_by_key(|pill| pill.range.start);
-    for pill in pills {
-        let (Some(before), Some(label)) = (
-            draft.text.get(end..pill.range.start),
-            draft.text.get(pill.range.clone()),
-        ) else {
-            continue;
-        };
-        text.push_str(before);
-        end = pill.range.end;
-        let target = &pill.reference.target;
-        let sigil = match target {
-            PromptRef::File { .. } => '@',
-            PromptRef::Skill { .. } => '$',
-            PromptRef::Model { .. } => '^',
-            PromptRef::Thread { .. } | PromptRef::Task { .. } => '&',
-            _ => {
-                text.push_str(label);
-                continue;
-            }
-        };
-        let name = label.strip_prefix(sigil).unwrap_or(label);
-        text.push(sigil);
-        text.push_str(name);
-        let mention = Mention {
-            sigil,
-            text: name.to_owned(),
-            target: target.clone(),
-        };
-        if !mentions.contains(&mention) {
-            mentions.push(mention);
-        }
-    }
-    text.push_str(draft.text.get(end..).unwrap_or_default());
-    (text, mentions)
 }
 
 /// Current selected model wire value for a harness from its options or thread.
@@ -543,59 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn encodes_all_four_mention_sigils_and_attachments() {
-        let thread = ThreadId::from_u128(42);
-        let mentions = vec![
-            Mention {
-                sigil: '@',
-                text: "src/main.rs".into(),
-                target: PromptRef::File {
-                    path: "src/main.rs".into(),
-                    directory: false,
-                },
-            },
-            Mention {
-                sigil: '$',
-                text: "review".into(),
-                target: PromptRef::Skill {
-                    name: "review".into(),
-                },
-            },
-            Mention {
-                sigil: '^',
-                text: "Opus 4.5 · High".into(),
-                target: PromptRef::Model {
-                    harness: Some("claude".into()),
-                    model: "opus".into(),
-                    thinking: Some("high".into()),
-                },
-            },
-            Mention {
-                sigil: '&',
-                text: "Fix login".into(),
-                target: PromptRef::Thread { thread },
-            },
-        ];
-        let attachment = DraftAttachment {
-            id: viz_client::core::RefId::new(),
-            name: "shot.png".into(),
-            mime: "image/png".into(),
-            bytes: bytes::Bytes::from_static(b"png"),
-        };
-        let prompt = encode_prompt(
-            "ask ^Opus 4.5 · High to $review @src/main.rs like &Fix login please",
-            &mentions,
-            &[attachment],
-        );
-        assert_eq!(prompt.refs.len(), 5);
-        assert!(matches!(prompt.refs[0], PromptRef::Model { .. }));
-        assert!(matches!(prompt.refs[1], PromptRef::Skill { .. }));
-        assert!(matches!(prompt.refs[2], PromptRef::File { .. }));
-        assert!(matches!(prompt.refs[3], PromptRef::Thread { thread: t } if t == thread));
-        assert!(matches!(prompt.refs[4], PromptRef::Attachment { .. }));
-    }
-
-    #[test]
     fn matches_threads_and_tasks() {
         let t1 = ThreadId::from_u128(1);
         let t2 = ThreadId::from_u128(2);
@@ -662,42 +458,5 @@ mod tests {
         assert_eq!(empty.len(), 2, "current thread excluded on empty query");
         let filtered = match_threads_and_tasks("auth", Some(&workspace), Some(t1));
         assert_eq!(filtered.len(), 2);
-    }
-
-    #[test]
-    fn decoded_drafts_encode_back_to_their_references() {
-        let thread = viz_client::protocol::ThreadId::from_u128(7);
-        let mentions = vec![
-            Mention {
-                sigil: '@',
-                text: "src/main.rs".into(),
-                target: PromptRef::File {
-                    path: "src/main.rs".into(),
-                    directory: false,
-                },
-            },
-            Mention {
-                sigil: '$',
-                text: "review".into(),
-                target: PromptRef::Skill {
-                    name: "review".into(),
-                },
-            },
-            Mention {
-                sigil: '&',
-                text: "Fix export".into(),
-                target: PromptRef::Thread { thread },
-            },
-        ];
-        let saved = encode_prompt(
-            "fix @src/main.rs with $review like &Fix export does",
-            &mentions,
-            &[],
-        );
-        let (text, decoded) = decode_prompt(&saved);
-        assert_eq!(text, "fix @src/main.rs with $review like &Fix export does");
-        let again = encode_prompt(&format!("{text} now"), &decoded, &[]);
-        assert_eq!(again.refs, saved.refs);
-        assert_eq!(again.text, format!("{} now", saved.text));
     }
 }

@@ -5,6 +5,10 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
+use viz_client::{
+    core::{DraftData, DraftPill, PillRef},
+    protocol::PromptRef,
+};
 
 /// Pastes with more lines than this are shown as a marker and expanded when
 /// the prompt is submitted.
@@ -15,6 +19,7 @@ const HISTORY_LIMIT: usize = 200;
 #[derive(Debug, Default)]
 pub struct Editor {
     text: String,
+    pills: Vec<DraftPill>,
     /// Byte offset, always on a grapheme boundary.
     cursor: usize,
     /// Display column kept across vertical moves.
@@ -23,7 +28,7 @@ pub struct Editor {
     /// Index into `history` while browsing it.
     browsing: Option<usize>,
     /// The unsent text saved when browsing started.
-    stash: String,
+    stash: DraftData,
     /// Bodies of collapsed pastes, by marker number minus one.
     pastes: Vec<String>,
 }
@@ -55,8 +60,72 @@ impl Editor {
     /// Replaces the text and puts the cursor at the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
+        self.pills.clear();
         self.cursor = self.text.len();
         self.goal = None;
+    }
+
+    pub fn set_draft(&mut self, draft: DraftData) {
+        if self.text != draft.text {
+            self.set_text(draft.text);
+        }
+        self.pills = draft.pills;
+        self.pastes.clear();
+        self.browsing = None;
+    }
+
+    /// Keeps references inside unchanged spans when an external editor
+    /// returns the whole buffer instead of individual edits.
+    pub fn apply_external_edit(&mut self, text: String) {
+        if self.pills.is_empty() {
+            self.set_text(text);
+            return;
+        }
+        let byte_offsets = |value: &str| {
+            value
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(value.len()))
+                .collect::<Vec<_>>()
+        };
+        let old = byte_offsets(&self.text);
+        let new = byte_offsets(&text);
+        let diff = similar::TextDiff::from_chars(&self.text, &text);
+        let edits = diff
+            .ops()
+            .iter()
+            .rev()
+            .filter(|op| op.tag() != similar::DiffTag::Equal)
+            .map(|op| {
+                let from = op.old_range();
+                let to = op.new_range();
+                (
+                    old[from.start]..old[from.end],
+                    &text[new[to.start]..new[to.end]],
+                )
+            })
+            .collect::<Vec<_>>();
+        for (range, replacement) in edits {
+            self.replace(range, replacement);
+        }
+        self.cursor = self.text.len();
+    }
+
+    pub fn draft(&self) -> DraftData {
+        DraftData {
+            text: self.text.clone(),
+            pills: self.pills.clone(),
+            ..DraftData::default()
+        }
+    }
+
+    pub fn mention_ranges(&self) -> Vec<Range<usize>> {
+        self.pills.iter().map(|pill| pill.range.clone()).collect()
+    }
+
+    pub fn clear_references(&mut self) {
+        self.pills.clear();
+        self.stash.pills.clear();
     }
 
     pub fn clear(&mut self) {
@@ -66,10 +135,7 @@ impl Editor {
     }
 
     pub fn insert(&mut self, text: &str) {
-        self.text.insert_str(self.cursor, text);
-        self.cursor += text.len();
-        self.goal = None;
-        self.browsing = None;
+        self.replace(self.cursor..self.cursor, text);
     }
 
     /// Inserts pasted text, collapsing a long paste into a marker.
@@ -87,14 +153,49 @@ impl Editor {
 
     /// Replaces a byte range, putting the cursor after the replacement.
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
-        self.text.replace_range(range.clone(), text);
-        self.cursor = range.start + text.len();
-        self.goal = None;
+        let cursor = range.start + text.len();
+        self.apply_replacement(range, text, cursor);
+    }
+
+    pub fn replace_with_reference(
+        &mut self,
+        range: Range<usize>,
+        label: &str,
+        target: PromptRef,
+        trailing_space: bool,
+    ) {
+        let start = range.start;
+        self.replace(range, label);
+        let end = self.cursor;
+        if trailing_space {
+            self.insert(" ");
+        }
+        let index = self.pills.partition_point(|pill| pill.range.start < start);
+        self.pills.insert(
+            index,
+            DraftPill {
+                range: start..end,
+                reference: PillRef::new(target),
+            },
+        );
     }
 
     /// Applies a replacement and moves the cursor to `cursor` (clamped to a
     /// valid UTF-8 boundary).
     pub fn apply_replacement(&mut self, range: Range<usize>, text: &str, cursor: usize) {
+        self.pills.retain_mut(|pill| {
+            if pill.range.end <= range.start {
+                true
+            } else if pill.range.start >= range.end {
+                // The old range ends at or before this pill, so this cannot
+                // underflow.
+                pill.range.start = pill.range.start - range.len() + text.len();
+                pill.range.end = pill.range.end - range.len() + text.len();
+                true
+            } else {
+                false
+            }
+        });
         self.text.replace_range(range, text);
         self.cursor = self.text.floor_char_boundary(cursor.min(self.text.len()));
         self.goal = None;
@@ -103,37 +204,45 @@ impl Editor {
 
     /// Takes the prompt with pastes expanded and records it in history.
     pub fn submit(&mut self) -> String {
-        let shown = std::mem::take(&mut self.text);
-        let mut text = shown.clone();
-        for (index, paste) in self.pastes.iter().enumerate().rev() {
+        self.submit_draft().text
+    }
+
+    pub fn submit_draft(&mut self) -> DraftData {
+        let remember = !self.text.trim().is_empty();
+        let pastes = std::mem::take(&mut self.pastes);
+        for (index, paste) in pastes.iter().enumerate().rev() {
             let marker_prefix = format!("[paste #{} +", index + 1);
-            if let Some(start) = text.find(&marker_prefix)
-                && let Some(len) = text[start..].find(" lines]")
+            if let Some(start) = self.text.find(&marker_prefix)
+                && let Some(len) = self.text[start..].find(" lines]")
             {
-                text.replace_range(start..start + len + " lines]".len(), paste);
+                self.replace(start..start + len + " lines]".len(), paste);
             }
         }
-        if !shown.trim().is_empty() && self.history.last() != Some(&text) {
-            self.history.push(text.clone());
+        if remember && self.history.last() != Some(&self.text) {
+            self.history.push(self.text.clone());
             if self.history.len() > HISTORY_LIMIT {
                 self.history.remove(0);
             }
         }
+        let draft = DraftData {
+            text: std::mem::take(&mut self.text),
+            pills: std::mem::take(&mut self.pills),
+            ..DraftData::default()
+        };
         self.clear();
-        text
+        draft
     }
 
     pub fn backspace(&mut self) {
         if let Some(previous) = self.previous_boundary() {
-            self.text.replace_range(previous..self.cursor, "");
-            self.cursor = previous;
+            self.replace(previous..self.cursor, "");
         }
         self.goal = None;
     }
 
     pub fn delete(&mut self) {
         if let Some(next) = self.next_boundary() {
-            self.text.replace_range(self.cursor..next, "");
+            self.replace(self.cursor..next, "");
         }
         self.goal = None;
     }
@@ -176,14 +285,13 @@ impl Editor {
 
     pub fn delete_word_back(&mut self) {
         let start = self.word_start();
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.replace(start..self.cursor, "");
         self.goal = None;
     }
 
     pub fn delete_word_forward(&mut self) {
         let end = self.word_end();
-        self.text.replace_range(self.cursor..end, "");
+        self.replace(self.cursor..end, "");
         self.goal = None;
     }
 
@@ -194,8 +302,7 @@ impl Editor {
         } else {
             start
         };
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.replace(start..self.cursor, "");
         self.goal = None;
     }
 
@@ -208,7 +315,7 @@ impl Editor {
         } else {
             end
         };
-        self.text.replace_range(self.cursor..end, "");
+        self.replace(self.cursor..end, "");
         self.goal = None;
     }
 
@@ -234,7 +341,11 @@ impl Editor {
         let index = match self.browsing {
             None if self.history.is_empty() => return,
             None => {
-                self.stash = std::mem::take(&mut self.text);
+                self.stash = DraftData {
+                    text: std::mem::take(&mut self.text),
+                    pills: std::mem::take(&mut self.pills),
+                    ..DraftData::default()
+                };
                 self.history.len() - 1
             }
             Some(0) => return,
@@ -242,6 +353,7 @@ impl Editor {
         };
         self.browsing = Some(index);
         self.text.clone_from(&self.history[index]);
+        self.pills.clear();
         self.cursor = self.text.len();
         self.goal = None;
     }
@@ -256,7 +368,9 @@ impl Editor {
             self.text.clone_from(&self.history[index + 1]);
         } else {
             self.browsing = None;
-            self.text = std::mem::take(&mut self.stash);
+            let stash = std::mem::take(&mut self.stash);
+            self.text = stash.text;
+            self.pills = stash.pills;
         }
         self.cursor = self.text.len();
         self.goal = None;

@@ -13,7 +13,6 @@ use viz_transcript::present;
 
 use super::{
     app::{Agent, App, Standing, request_choices},
-    completion,
     editor::Trigger,
     markdown,
     picker::truncate,
@@ -281,7 +280,7 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     }
     let layout = app.editor.layout(usize::from(text_width));
     let text = app.editor.text();
-    let mentions = completion::mention_ranges(text, &app.mentions);
+    let mentions = app.editor.mention_ranges();
     let outline = viz_draft_markdown::Outline::parse(text, &mentions);
     let lines = layout
         .rows

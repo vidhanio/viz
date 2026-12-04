@@ -14,14 +14,14 @@ use std::{
 };
 
 use viz_client::{
-    core::{DraftWrite, Ticket, thread_draft},
+    core::{DraftWrite, Ticket, codec, thread_draft},
     protocol::{
-        DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Placement, SaveDraft, ThreadId,
+        DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, SaveDraft,
+        ThreadId,
     },
 };
 
 use super::{App, Effect, Job};
-use crate::completion::{Mention, decode_prompt};
 
 /// Quiet time after the last edit before saving.
 const SAVE_DELAY: Duration = Duration::from_millis(350);
@@ -45,8 +45,11 @@ impl DraftSlot {
 pub(super) struct DraftSync {
     /// Which server draft the editor currently mirrors.
     slot: Option<DraftSlot>,
-    /// The text the server last received for `slot`.
-    synced: String,
+    /// Most recent accepted or attempted prompt for the slot.
+    synced: Prompt,
+    /// Values supplied by the remote launch draft. Local picker and CLI
+    /// choices take precedence when a new remote revision arrives.
+    pub(super) inherited: DraftLaunch,
     /// The last write of `synced` failed, so the server may not have it.
     failed: bool,
     /// When to save the editor's text.
@@ -64,7 +67,8 @@ impl DraftSync {
 
     fn reset_slot(&mut self) {
         self.slot = None;
-        self.synced.clear();
+        self.synced = Prompt::default();
+        self.inherited = DraftLaunch::default();
         self.failed = false;
         self.due = None;
     }
@@ -88,7 +92,7 @@ impl App {
             self.draft.slot = Some(DraftSlot::Launch(DraftId::new()));
         }
         if self.draft.slot.is_some()
-            && (self.draft.failed || self.draft_text() != self.draft.synced)
+            && (self.draft.failed || self.draft_prompt() != self.draft.synced)
         {
             self.draft.due = Some(Instant::now() + SAVE_DELAY);
         } else {
@@ -106,7 +110,7 @@ impl App {
     /// Deletes any saved pre-launch draft once the new thread has launched.
     pub(super) fn clear_launch_draft(&mut self) {
         if let Some(DraftSlot::Launch(id)) = self.draft.slot.take() {
-            if !self.draft.synced.trim().is_empty() {
+            if !self.draft.synced.text.trim().is_empty() {
                 let job = self.record_draft_write(id, None);
                 self.effects.push(Effect::Job(job));
             }
@@ -118,8 +122,8 @@ impl App {
     pub fn draft_job(&mut self) -> Option<Job> {
         self.draft.due = None;
         let slot = self.draft.slot?;
-        let text = self.draft_text();
-        if text == self.draft.synced && !self.draft.failed {
+        let prompt = self.draft_prompt();
+        if prompt == self.draft.synced && !self.draft.failed {
             return None;
         }
         let (id, target) = match slot {
@@ -134,19 +138,19 @@ impl App {
                         model: self.settings.model.clone(),
                         thinking: self.settings.thinking.clone(),
                     },
-                    remote_base: false,
+                    remote_base: self.draft.inherited.remote_base,
                     options: self.settings.options.clone(),
                 })),
             ),
         };
-        let draft = (!text.trim().is_empty()).then(|| Draft {
+        let draft = (!prompt.text.trim().is_empty()).then(|| Draft {
             id,
             target,
-            prompt: crate::completion::encode_prompt(&text, &self.mentions, &[]),
+            prompt: prompt.clone(),
             updated_at: now_ms(),
         });
         let job = self.record_draft_write(id, draft);
-        self.draft.synced = text;
+        self.draft.synced = prompt;
         self.draft.failed = false;
         Some(job)
     }
@@ -206,7 +210,6 @@ impl App {
         self.draft.reset_slot();
         if had_draft {
             self.editor.set_text("");
-            self.mentions.clear();
             self.attachments.clear();
             self.completion = None;
         }
@@ -218,17 +221,17 @@ impl App {
         if self.draft.slot == Some(DraftSlot::Thread(thread)) {
             return;
         }
-        let (saved, mentions) = self
+        let saved = self
             .workspace
             .as_ref()
             .and_then(|workspace| workspace.draft(thread_draft(thread)))
-            .map(|draft| decode_prompt(&draft.prompt))
+            .map(|draft| codec::decode(&draft.prompt))
             .unwrap_or_default();
         self.draft.slot = Some(DraftSlot::Thread(thread));
-        self.draft.synced.clone_from(&saved);
+        self.draft.synced = codec::encode(&saved);
         self.draft.due = None;
         if self.editor.is_empty() {
-            self.set_editor_draft(saved, mentions);
+            self.set_editor_draft(saved);
         } else {
             self.track_draft();
         }
@@ -254,18 +257,18 @@ impl App {
             DraftTarget::Launch(launch) => Some((**launch).clone()),
             DraftTarget::Thread { .. } => None,
         });
-        let (id, (saved, mentions)) = existing.map_or_else(
-            || (DraftId::new(), (String::new(), Vec::new())),
-            |draft| (draft.id, decode_prompt(&draft.prompt)),
+        let (id, saved) = existing.map_or_else(
+            || (DraftId::new(), codec::DraftData::default()),
+            |draft| (draft.id, codec::decode(&draft.prompt)),
         );
         if let Some(launch) = launch {
             self.adopt_launch(launch);
         }
         self.draft.slot = Some(DraftSlot::Launch(id));
-        self.draft.synced.clone_from(&saved);
+        self.draft.synced = codec::encode(&saved);
         self.draft.due = None;
         if self.editor.is_empty() && !saved.is_empty() {
-            self.set_editor_draft(saved, mentions);
+            self.set_editor_draft(saved);
         } else if !self.editor.is_empty() {
             self.track_draft();
         }
@@ -285,7 +288,7 @@ impl App {
                 .cloned()
             {
                 self.on_remote_draft_upsert(&draft, rev);
-            } else if !self.draft.synced.is_empty() {
+            } else if !self.draft.synced.text.is_empty() {
                 self.on_remote_draft_removed(id, rev);
             }
         } else if !matches!(self.draft.slot, Some(DraftSlot::Launch(_))) {
@@ -298,7 +301,7 @@ impl App {
                 .cloned()
             {
                 self.on_remote_draft_upsert(&draft, rev);
-            } else if !self.draft.synced.is_empty() {
+            } else if !self.draft.synced.text.is_empty() {
                 self.on_remote_draft_removed(id, rev);
             }
         }
@@ -322,7 +325,10 @@ impl App {
             (None, Some(DraftSlot::Launch(id)), _) if draft.id == id => true,
             (None, _, DraftTarget::Launch(launch))
                 if self.editor.is_empty()
-                    && self.draft.due.is_none()
+                    && self
+                        .draft
+                        .slot
+                        .is_none_or(|slot| !self.has_local_pending(slot.id(), rev))
                     && launch.placement.project.as_deref() == self.settings.project.as_deref() =>
             {
                 self.draft.slot = Some(DraftSlot::Launch(draft.id));
@@ -333,18 +339,21 @@ impl App {
         if !matched || self.has_local_pending(draft.id, rev) {
             return;
         }
-        let (incoming, mentions) = decode_prompt(&draft.prompt);
-        self.draft.synced.clone_from(&incoming);
-        if self.editor.text() != incoming {
-            self.set_editor_draft(incoming, mentions);
+        if let DraftTarget::Launch(launch) = &draft.target {
+            self.adopt_launch((**launch).clone());
+        }
+        let incoming = codec::decode(&draft.prompt);
+        let prompt = codec::encode(&incoming);
+        if self.draft.synced != prompt {
+            self.draft.synced = prompt;
+            self.set_editor_draft(incoming);
         }
     }
 
     /// Shows a saved draft in the editor with the mentions that keep its
     /// references.
-    fn set_editor_draft(&mut self, text: String, mentions: Vec<Mention>) {
-        self.editor.set_text(text);
-        self.mentions = mentions;
+    fn set_editor_draft(&mut self, draft: codec::DraftData) {
+        self.editor.set_draft(draft);
         self.completion = None;
     }
 
@@ -354,13 +363,35 @@ impl App {
     /// choice made here) win.
     fn adopt_launch(&mut self, launch: DraftLaunch) {
         let settings = &mut self.settings;
+        let inherited = &mut self.draft.inherited;
         let placement = launch.placement;
-        settings.harness = settings.harness.take().or(placement.harness);
-        settings.model = settings.model.take().or(placement.model);
-        settings.thinking = settings.thinking.take().or(placement.thinking);
-        settings.worktree = settings.worktree.take().or(placement.worktree);
+        let prior = &mut inherited.placement;
+        inherit(&mut settings.harness, &mut prior.harness, placement.harness);
+        inherit(&mut settings.model, &mut prior.model, placement.model);
+        inherit(
+            &mut settings.thinking,
+            &mut prior.thinking,
+            placement.thinking,
+        );
+        inherit(
+            &mut settings.worktree,
+            &mut prior.worktree,
+            placement.worktree,
+        );
+        inherited.remote_base =
+            launch.remote_base && settings.worktree == inherited.placement.worktree;
+        for (id, old) in std::mem::take(&mut inherited.options) {
+            if settings.options.get(&id) == Some(&old) {
+                settings.options.remove(&id);
+            }
+        }
         for (id, value) in launch.options {
-            settings.options.entry(id).or_insert(value);
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                settings.options.entry(id.clone())
+            {
+                slot.insert(value.clone());
+                inherited.options.insert(id, value);
+            }
         }
     }
 
@@ -373,10 +404,9 @@ impl App {
         if self.draft.slot.map(DraftSlot::id) != Some(id) || self.has_local_pending(id, rev) {
             return;
         }
-        self.draft.synced.clear();
+        self.draft.synced = Prompt::default();
         if !self.editor.is_empty() {
             self.editor.set_text("");
-            self.mentions.clear();
             self.completion = None;
         }
     }
@@ -389,8 +419,9 @@ impl App {
     }
 
     fn has_local_pending(&self, id: DraftId, rev: u64) -> bool {
-        self.draft.due.is_some()
-            || self.draft_text() != self.draft.synced
+        self.draft.failed
+            || self.draft.due.is_some()
+            || self.draft_prompt() != self.draft.synced
             || self.draft.protects(id, rev)
     }
 
@@ -398,13 +429,21 @@ impl App {
         self.editor.text().trim_start().starts_with('/')
     }
 
-    fn draft_text(&self) -> String {
-        let text = self.editor.text();
-        if text.trim_start().starts_with('/') {
-            String::new()
+    fn draft_prompt(&self) -> Prompt {
+        if self.is_slash_command() {
+            Prompt::default()
         } else {
-            text.to_owned()
+            codec::encode(&self.editor.draft())
         }
+    }
+}
+
+fn inherit<T: Clone + PartialEq>(value: &mut Option<T>, previous: &mut Option<T>, next: Option<T>) {
+    if value.is_none() || value == previous {
+        value.clone_from(&next);
+        *previous = next;
+    } else {
+        *previous = None;
     }
 }
 
@@ -433,7 +472,7 @@ fn write_job(id: DraftId, write: &DraftWrite) -> Job {
 
 #[cfg(test)]
 mod tests {
-    use viz_client::protocol::{Prompt, PromptRef, WorkspaceChange, WorkspaceSnapshot};
+    use viz_client::protocol::{PromptRef, WorkspaceChange, WorkspaceSnapshot};
 
     use super::*;
     use crate::app::{Context, Settings};
@@ -641,6 +680,73 @@ mod tests {
             app.take_effects().as_slice(),
             [Effect::Job(Job::SaveDraft { .. })]
         ));
+    }
+
+    #[test]
+    fn failed_save_keeps_local_edits_when_a_snapshot_arrives() {
+        let thread = ThreadId::from_u128(8);
+        let mut app = app_with_draft(thread, "server");
+        app.load_draft(thread);
+        app.editor.insert(" + local");
+        let Some(Job::SaveDraft { ticket, .. }) = app.draft_job() else {
+            panic!("expected a save");
+        };
+        app.on_draft_failed(thread_draft(thread), ticket, "save draft", "failed");
+        app.sync_draft_from_snapshot(2);
+        assert_eq!(app.editor.text(), "server + local");
+        let Some(Job::SaveDraft { save, .. }) = app.draft_job() else {
+            panic!("expected to retry the save");
+        };
+        assert_eq!(save.draft.prompt.text, "server + local");
+    }
+
+    #[test]
+    fn live_launch_draft_refreshes_targets_without_rebinding_literal_mentions() {
+        let mut app = crate::app::tests::app();
+        app.settings.model = Some("explicit-model".into());
+        app.load_launch_draft();
+        let id = DraftId::new();
+        let first = PromptRef::Thread {
+            thread: ThreadId::from_u128(21),
+        };
+        let second = PromptRef::Thread {
+            thread: ThreadId::from_u128(22),
+        };
+        let retargeted = PromptRef::Thread {
+            thread: ThreadId::from_u128(23),
+        };
+        let draft = |left, harness: &str| {
+            let mut prompt = Prompt::default();
+            let a = prompt.reference("&Fix export", left);
+            let b = prompt.reference("&Fix export", second.clone());
+            prompt.text = format!("{a}, {b}; literal &Fix export");
+            Draft {
+                id,
+                target: DraftTarget::Launch(Box::new(DraftLaunch {
+                    placement: Placement {
+                        harness: Some(harness.into()),
+                        model: Some("remote-model".into()),
+                        ..Placement::default()
+                    },
+                    ..DraftLaunch::default()
+                })),
+                prompt,
+                updated_at: 1,
+            }
+        };
+        app.on_remote_draft_upsert(&draft(first, "claude"), 2);
+        app.on_remote_draft_upsert(&draft(retargeted.clone(), "codex"), 3);
+        app.edited(format!("📝 {}.", app.editor.text()));
+        let Some(Job::SaveDraft { save, .. }) = app.draft_job() else {
+            panic!("expected a save");
+        };
+        assert_eq!(save.draft.prompt.refs, [retargeted, second]);
+        assert!(save.draft.prompt.text.ends_with("; literal &Fix export."));
+        let DraftTarget::Launch(launch) = &save.draft.target else {
+            panic!("expected a launch draft");
+        };
+        assert_eq!(launch.placement.harness.as_deref(), Some("codex"));
+        assert_eq!(launch.placement.model.as_deref(), Some("explicit-model"));
     }
 
     #[test]
