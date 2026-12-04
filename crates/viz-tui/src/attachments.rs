@@ -2,8 +2,7 @@
 //! Kitty OSC 5522 clipboard payloads as prompt attachments.
 
 use std::{
-    fs::{self, File},
-    io::{self, Read as _, Write as _},
+    io::{self, Write as _},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -35,66 +34,7 @@ pub enum ClipboardContent {
     Error(String),
 }
 
-/// Loads one local file as a [`DraftAttachment`] bounded by `max_bytes`.
-///
-/// # Errors
-/// Returns a user-facing error message if the file cannot be read or exceeds
-/// `max_bytes`.
-pub fn load_file(path: &Path, max_bytes: usize) -> Result<DraftAttachment, String> {
-    let display = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let metadata = fs::metadata(path).map_err(|err| format!("{display}: {err}"))?;
-    if !metadata.is_file() {
-        return Err(format!("{display}: not a regular file"));
-    }
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if metadata.len() > limit {
-        return Err(format!("{display}: exceeds attachment size limit"));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    File::open(path)
-        .map_err(|err| format!("{display}: {err}"))?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("{display}: {err}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!("{display}: exceeds attachment size limit"));
-    }
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("{display}: missing file name"))?
-        .to_string_lossy()
-        .into_owned();
-    let mime = detect_mime(path, &bytes);
-    Ok(DraftAttachment {
-        id: RefId::new(),
-        name,
-        mime,
-        bytes: Bytes::from(bytes),
-    })
-}
-
-/// Loads a batch of file paths within `remaining_bytes`, returning loaded
-/// attachments and any per-file errors.
-pub fn load_files(
-    paths: &[PathBuf],
-    mut remaining_bytes: usize,
-) -> (Vec<DraftAttachment>, Vec<String>) {
-    let mut loaded = Vec::new();
-    let mut errors = Vec::new();
-    for path in paths {
-        match load_file(path, remaining_bytes) {
-            Ok(file) => {
-                remaining_bytes = remaining_bytes.saturating_sub(file.bytes.len());
-                loaded.push(file);
-            }
-            Err(error) => errors.push(error),
-        }
-    }
-    (loaded, errors)
-}
+pub use viz_client::attachments::load_files;
 
 /// Expands a user-entered path (`~` or relative to `cwd`).
 pub fn resolve_path(raw: &str, cwd: &Path) -> PathBuf {
@@ -161,15 +101,6 @@ pub fn parse_pasted_paths(text: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
         }
     }
     None
-}
-
-fn detect_mime(path: &Path, bytes: &[u8]) -> String {
-    if let Some(kind) = infer::get(bytes) {
-        return kind.mime_type().to_owned();
-    }
-    mime_guess::from_path(path)
-        .first_or_octet_stream()
-        .to_string()
 }
 
 fn image_extension(mime: &str) -> &'static str {
@@ -580,6 +511,8 @@ fn find_osc_end(bytes: &[u8]) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::tempdir;
 
     use super::*;

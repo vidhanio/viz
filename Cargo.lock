@@ -7072,6 +7072,8 @@ name = "viz-client"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "infer",
+ "mime_guess",
  "nucleo-matcher",
  "serde",
  "serde_json",
@@ -7104,7 +7106,6 @@ version = "0.1.0"
 dependencies = [
  "anstyle-parse",
  "bytes",
- "mime_guess",
  "pulldown-cmark",
  "rfd 0.18.0",
  "rune",
@@ -7260,9 +7261,7 @@ dependencies = [
  "bytes",
  "crossterm",
  "futures-util",
- "infer",
  "jiff 1.0.2",
- "mime_guess",
  "percent-encoding",
  "ratatui",
  "rustix 1.1.6",

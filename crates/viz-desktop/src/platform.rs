@@ -1,11 +1,7 @@
 //! OS platform integration: file-dialog attachment loading, local file open,
 //! and desktop notifications.
 
-use std::{
-    fs::{self, File},
-    io::{self, Read as _},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use rune::AppHandle;
 use viz_client::protocol::{ThreadId, limits};
@@ -60,57 +56,12 @@ pub fn load_attachments(source: AttachmentSource) -> LoadedAttachments {
             };
         }
     };
-    let mut loaded = LoadedAttachments::default();
-    let mut total_size = 0usize;
-    for path in paths {
-        match read_file(&path, limits::ATTACHMENT_TOTAL_BYTES, "exceeds 20 MiB") {
-            Ok(file) if file.bytes.len() + total_size <= limits::ATTACHMENT_TOTAL_BYTES => {
-                total_size += file.bytes.len();
-                loaded.attachments.push(file);
-            }
-            Ok(file) => loaded.errors.push(format!(
-                "{}: attachments exceed the message limit",
-                file.name
-            )),
-            Err(error) => loaded.errors.push(format!(
-                "{}: {error}",
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-            )),
-        }
+    let (attachments, errors) =
+        viz_client::attachments::load_files(&paths, limits::ATTACHMENT_TOTAL_BYTES);
+    LoadedAttachments {
+        attachments,
+        errors,
     }
-    loaded
-}
-
-fn read_file(path: &Path, max_bytes: usize, too_large: &str) -> io::Result<DraftAttachment> {
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::other("not a file"));
-    }
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if metadata.len() > limit {
-        return Err(io::Error::other(too_large));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::other(too_large));
-    }
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("missing file name"))?
-        .to_string_lossy();
-    Ok(DraftAttachment {
-        id: viz_client::core::RefId::new(),
-        name: name.into_owned(),
-        mime: mime_guess::from_path(path)
-            .first_or_octet_stream()
-            .to_string(),
-        bytes: bytes.into(),
-    })
 }
 
 /// Notification id for a thread so newer updates replace older ones in the

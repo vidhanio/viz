@@ -5,6 +5,7 @@
 //! feeds results into that same state machine. Clients with an existing event
 //! loop can execute commands on their own schedule.
 
+pub mod attachments;
 pub mod commands;
 pub mod completion;
 pub mod core;
