@@ -13,7 +13,6 @@ base64.workspace = true
 bytes.workspace = true
 crossterm = { workspace = true, features = ["event-stream", "bracketed-paste"] }
 futures-util.workspace = true
-jiff.workspace = true
 percent-encoding.workspace = true
 ratatui = { workspace = true, features = ["std", "crossterm_0_29"] }
 rustix = { workspace = true, features = ["system", "event"] }

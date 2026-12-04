@@ -4,9 +4,12 @@
 use std::mem;
 
 use rune::Tx;
-use viz_client::protocol::{
-    Draft, DraftId, DraftTarget, MoveThread, Patch, ThreadId, TriageAction, TriageThread,
-    UpdateThread, WorktreeTarget,
+use viz_client::{
+    protocol::{
+        Draft, DraftId, DraftTarget, MoveThread, Patch, ThreadId, TriageAction, TriageThread,
+        UpdateThread, WorktreeTarget,
+    },
+    time::now_ms,
 };
 
 use super::Desktop;
@@ -19,7 +22,6 @@ use crate::{
         shell::{ActiveTarget, ThreadWatch, WatchPhase},
         step_index,
         submission::{PendingSubmission, SubmissionTarget},
-        time::now_ms,
     },
     ui::NavKey,
 };

@@ -4,13 +4,13 @@
 
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::ProgressCircle;
-use viz_transcript::present::{ToolAction, describe_tool, format_thought_label};
+use viz_transcript::present::{ToolAction, describe_tool, format_clock_hm, format_thought_label};
 
 use super::{file_preview, inspector, lane, subagents};
 use crate::{
     app::Desktop,
     motion,
-    state::{TimelineItem, ToolBadge, ToolRow, WorkGroup, format_clock_hm, subagent_call},
+    state::{TimelineItem, ToolBadge, ToolRow, WorkGroup, subagent_call},
     theme::{self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S16, S24, S32, Theme},
     ui,
 };

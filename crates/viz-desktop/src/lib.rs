@@ -215,7 +215,7 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         None
     };
     let tool_timer = if let Some(tick_ms) = tick_ms {
-        let now = crate::state::time::now_ms();
+        let now = viz_client::time::now_ms();
         tx.wake_after(Duration::from_millis(
             u64::try_from(tick_ms).unwrap_or(1_000),
         ));

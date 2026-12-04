@@ -247,7 +247,7 @@ impl Desktop {
         ui_slot: Arc<OnceLock<AppHandle<Self>>>,
     ) -> Self {
         let mut desktop = Self {
-            model: Model::new(crate::state::time::now_ms()),
+            model: Model::new(viz_client::time::now_ms()),
             widgets: ShellWidgets::default(),
             session_slot,
             ui_slot,
@@ -752,7 +752,7 @@ impl Desktop {
                     id,
                     target,
                     prompt,
-                    updated_at: crate::state::time::now_ms(),
+                    updated_at: viz_client::time::now_ms(),
                 }),
                 delay,
             );

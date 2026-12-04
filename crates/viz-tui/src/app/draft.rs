@@ -8,13 +8,14 @@
 //! quitting, and mirror remote server updates live when no local edit is
 //! pending. Slash commands are never saved as drafts.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use viz_client::{
     core::{DraftWrite, DraftWrites, Ticket, codec, thread_draft},
     protocol::{
         DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Prompt, SaveDraft, ThreadId,
     },
+    time::now_ms,
 };
 
 use super::{App, Effect, Job};
@@ -409,14 +410,6 @@ fn inherit<T: Clone + PartialEq>(value: &mut Option<T>, previous: &mut Option<T>
     } else {
         *previous = None;
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
 }
 
 fn write_job(id: DraftId, write: &DraftWrite) -> Job {

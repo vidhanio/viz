@@ -554,16 +554,7 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
             style,
         ));
     }
-    if let Some(cost) = &app.cost {
-        let amount = cost
-            .amount
-            .as_f64()
-            .map_or_else(|| cost.amount.to_string(), |amount| format!("{amount:.2}"));
-        let cost = if cost.currency == "USD" {
-            format!("${amount}")
-        } else {
-            format!("{amount} {}", cost.currency)
-        };
+    if let Some(cost) = app.cost.as_ref().and_then(present::format_cost) {
         if !right.is_empty() {
             right.push(Span::styled(" · ", theme::dim()));
         }

@@ -9,6 +9,7 @@ use viz_client::protocol::{
     RunStatus, Shelf, Standing, ThreadId, ThreadStatus, ThreadSummary, ThreadWorktree,
     WorktreeTarget,
 };
+use viz_transcript::present::{HOUR_MS, MINUTE_MS};
 
 use super::{
     data::now_ms,
@@ -19,7 +20,6 @@ use crate::{
     state::{
         ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, NewThread, ProjectFilter,
         SHELF_SETTLED, UndoTriage,
-        time::{HOUR_MS, MINUTE_MS},
     },
 };
 

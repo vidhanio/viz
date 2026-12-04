@@ -7261,7 +7261,6 @@ dependencies = [
  "bytes",
  "crossterm",
  "futures-util",
- "jiff 1.0.2",
  "percent-encoding",
  "ratatui",
  "rustix 1.1.6",

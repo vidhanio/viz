@@ -28,10 +28,8 @@ pub mod sidebar_outline;
 pub mod submission;
 pub use viz_client::core::{AsyncSlot, Ticket};
 pub mod subagents;
-pub mod time;
 pub mod timeline;
 pub use viz_transcript as transcript;
-pub mod turn_format;
 pub mod turns;
 
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -92,7 +90,6 @@ pub use self::{
         CompactionRow, ErrorKind, MediaRow, PlanRow, RunSummaryRow, TaskResultRow, TimelineItem,
         ToolBadge, ToolRow, Transcript, User,
     },
-    turn_format::{format_clock_hm, format_cost, format_turn_duration},
     turns::{
         MessageTarget, ProjectedTurn, TurnSegment, TurnView, WorkGroup, item_by_index,
         item_row_key, message_row, turn_items, turn_specs_from,

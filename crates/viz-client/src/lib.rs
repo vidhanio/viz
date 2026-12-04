@@ -18,6 +18,7 @@ pub mod placement;
 pub mod question;
 mod reconnect;
 pub mod session;
+pub mod time;
 pub mod workspace;
 pub use viz_protocol as protocol;
 pub use viz_rpc::{

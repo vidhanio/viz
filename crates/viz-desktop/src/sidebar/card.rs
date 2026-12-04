@@ -192,7 +192,7 @@ fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, t: &Theme) -> 
                 .child(text(label).font(t.mono_micro).color(color)),
         );
     }
-    crate::state::time::relative_age(thread.updated_at, now)
+    viz_transcript::present::relative_age(thread.updated_at, now)
         .map(|age| text(age).font(t.mono_micro).color(t.faint).a11y_hidden())
 }
 

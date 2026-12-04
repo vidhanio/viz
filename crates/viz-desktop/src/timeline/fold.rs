@@ -2,13 +2,13 @@
 //! (`"Worked for 22m ∨"`).
 
 use rune::{El, col, el, row, text};
-use viz_transcript::present::format_worked_label;
+use viz_transcript::present::{format_clock_hm, format_duration, format_worked_label};
 
 use super::lane;
 use crate::{
     app::Desktop,
     motion,
-    state::{TimelineItem, ToolBadge, TurnView, format_clock_hm, format_turn_duration},
+    state::{TimelineItem, ToolBadge, TurnView},
     theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S12, Theme},
     ui,
 };
@@ -40,7 +40,7 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
         || text(prefix).font(t.ui).color(t.muted),
         |ms| {
             let secs = (ms / 1_000).max(0);
-            let label = format_turn_duration(ms);
+            let label = format_duration(ms);
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "elapsed turn seconds stay well within exact f64 range"

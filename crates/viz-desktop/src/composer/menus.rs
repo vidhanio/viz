@@ -530,7 +530,7 @@ fn thread_mention_row(
     };
 
     let age = (now_ms > 0)
-        .then(|| crate::state::time::relative_age(entry.updated_at(), now_ms))
+        .then(|| viz_transcript::present::relative_age(entry.updated_at(), now_ms))
         .flatten();
     let mut meta = row().gap(S6).center_y();
     if let Some(sub) = subtitle {

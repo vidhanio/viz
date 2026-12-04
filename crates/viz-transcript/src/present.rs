@@ -6,6 +6,7 @@
 
 use viz_protocol::{
     CompactionStatus, FileOperation, Location, StopReason, ToolCall, ToolCallStatus, ToolPayload,
+    UsageCost,
 };
 
 /// Maximum characters kept for a single-line tool detail summary.
@@ -649,6 +650,67 @@ pub const fn delegation_status(status: viz_protocol::RunStatus) -> &'static str 
         viz_protocol::RunStatus::Failed => "failed",
         viz_protocol::RunStatus::Cancelled => "cancelled",
         viz_protocol::RunStatus::Interrupted => "interrupted",
+    }
+}
+
+pub const MINUTE_MS: i64 = 60_000;
+pub const HOUR_MS: i64 = 60 * MINUTE_MS;
+pub const DAY_MS: i64 = 24 * HOUR_MS;
+pub const WEEK_MS: i64 = 7 * DAY_MS;
+
+/// How long ago `at_ms` was, compactly (`now`, `5m`, `3h`, `2d`, `1w`);
+/// `None` for an unset time.
+#[must_use]
+pub fn relative_age(at_ms: i64, now_ms: i64) -> Option<String> {
+    if at_ms <= 0 {
+        return None;
+    }
+    let elapsed = now_ms.saturating_sub(at_ms).max(0);
+    Some(match elapsed {
+        0..MINUTE_MS => "now".to_owned(),
+        MINUTE_MS..HOUR_MS => format!("{}m", elapsed / MINUTE_MS),
+        HOUR_MS..DAY_MS => format!("{}h", elapsed / HOUR_MS),
+        DAY_MS..WEEK_MS => format!("{}d", elapsed / DAY_MS),
+        _ => format!("{}w", elapsed / WEEK_MS),
+    })
+}
+
+/// [`relative_age`] as a phrase (`just now`, `5m ago`).
+#[must_use]
+pub fn relative_ago(at_ms: i64, now_ms: i64) -> String {
+    match relative_age(at_ms, now_ms).as_deref() {
+        None | Some("now") => "just now".to_owned(),
+        Some(age) => format!("{age} ago"),
+    }
+}
+
+/// The UTC wall-clock time of `unix_ms` as `HH:MM`.
+#[must_use]
+pub fn format_clock_hm(unix_ms: i64) -> Option<String> {
+    if unix_ms <= 0 {
+        return None;
+    }
+    let day_secs = (unix_ms / 1_000).rem_euclid(86_400);
+    let hours = day_secs / 3_600;
+    let mins = (day_secs % 3_600) / 60;
+    Some(format!("{hours:02}:{mins:02}"))
+}
+
+/// A run's cost (`$0.42`, `$0.0031`, `1.20 EUR`); `None` when free or unknown.
+#[must_use]
+pub fn format_cost(cost: &UsageCost) -> Option<String> {
+    let amount = cost.amount.as_f64()?;
+    if amount <= 0.0 {
+        return None;
+    }
+    if cost.currency.eq_ignore_ascii_case("USD") {
+        if amount < 0.01 {
+            Some(format!("${amount:.4}"))
+        } else {
+            Some(format!("${amount:.2}"))
+        }
+    } else {
+        Some(format!("{amount:.2} {}", cost.currency))
     }
 }
 

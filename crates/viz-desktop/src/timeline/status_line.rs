@@ -7,10 +7,11 @@ use rune_kit::ButtonVariant;
 use viz_client::protocol::{
     Attention, RunStatus, Shelf, Standing, ThreadId, ThreadSummary, TriageAction,
 };
+use viz_transcript::present::relative_ago;
 
 use crate::{
     app::Desktop,
-    state::{Status, time},
+    state::Status,
     theme::{ICON_MD, ICON_SMALL, S4, S6, S16, S20, Size, Theme},
     ui,
 };
@@ -240,7 +241,7 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
         Shelf::Settled => {
             let label = match summary.lifecycle.standing {
                 Standing::Settled { at, .. } if at > 0 && now > 0 => {
-                    format!("Settled {}", time::relative_ago(at, now))
+                    format!("Settled {}", relative_ago(at, now))
                 }
                 _ => "Settled".to_owned(),
             };

@@ -1033,7 +1033,7 @@ impl App {
                 .then(b.updated_at.cmp(&a.updated_at))
         });
 
-        let now = jiff::Timestamp::now().as_millisecond();
+        let now = viz_client::time::now_ms();
         threads
             .into_iter()
             .map(|thread| resume_item(thread, workspace, view, now, self.thread))
@@ -1216,7 +1216,7 @@ fn resume_item(
             .flatten(),
         branch.clone(),
         Some(thread.harness_name.clone()),
-        Some(ago(now - thread.updated_at)),
+        Some(present::relative_ago(thread.updated_at, now)),
         status_text.map(str::to_owned),
     ]
     .into_iter()
@@ -1315,16 +1315,5 @@ fn value_name(option: &ConfigOption) -> String {
             .iter()
             .find(|choice| choice.value == *value)
             .map_or_else(|| value.clone(), |choice| choice.name.clone()),
-    }
-}
-
-/// A duration in milliseconds as `5m`, `3h`, or `2d` ago.
-fn ago(millis: i64) -> String {
-    let seconds = millis / 1000;
-    match seconds {
-        ..60 => "just now".to_owned(),
-        60..3600 => format!("{}m ago", seconds / 60),
-        3600..86_400 => format!("{}h ago", seconds / 3600),
-        _ => format!("{}d ago", seconds / 86_400),
     }
 }

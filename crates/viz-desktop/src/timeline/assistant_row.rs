@@ -6,11 +6,12 @@ use std::collections::HashSet;
 
 use rune::{Color, El, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle};
+use viz_transcript::present::{format_clock_hm, format_cost, format_duration};
 
 use super::user_row::copy_morph_button;
 use crate::{
     app::Desktop,
-    state::{TurnView, format_clock_hm, format_cost, format_turn_duration},
+    state::TurnView,
     theme::{
         CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6,
         S12, Size, Theme,
@@ -170,7 +171,7 @@ fn build_meta_parts(s: &Desktop, turn: &TurnView<'_>, cost: Option<String>) -> V
         }
     }
     if let Some(ms) = turn.duration_ms().filter(|&ms| ms > 0) {
-        parts.push(format_turn_duration(ms));
+        parts.push(format_duration(ms));
     }
     if let Some(cost) = cost {
         parts.push(cost);
