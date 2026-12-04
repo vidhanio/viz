@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Serialize};
 use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId};
 
-use super::{Workspace, notifications::EntityChange, store};
+use super::{Workspace, store};
 use crate::error::Error;
 
 /// What a task asks of its child, kept until the child exists.
@@ -171,7 +171,7 @@ const LATEST_CHILD: &str = "seq = (
     WHERE latest.child = delegated_runs.child
 ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)";
 
-fn read_child(db: &Connection, child: ThreadId) -> Result<Option<DelegatedRun>, Error> {
+pub(super) fn read_child(db: &Connection, child: ThreadId) -> Result<Option<DelegatedRun>, Error> {
     Ok(select(db, &format!("child = ?1 AND {LATEST_CHILD}"), [child])?.pop())
 }
 
@@ -191,21 +191,14 @@ pub(super) fn stop_delegations_of(db: &Connection, thread: ThreadId) -> Result<b
 
 /// Releases the delegations of a thread being deleted: settled ones go, and the
 /// rest stay, stopped, until their children have been told.
-pub(super) fn release_delegations_of(
-    db: &Connection,
-    thread: ThreadId,
-) -> Result<Vec<ThreadId>, Error> {
+pub(super) fn release_delegations_of(db: &Connection, thread: ThreadId) -> Result<(), Error> {
     stop_delegations_of(db, thread)?;
-    let children = db
-        .prepare_cached("SELECT DISTINCT child FROM delegated_runs WHERE parent = ?1")?
-        .query_map([thread], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
     db.execute(
         "DELETE FROM delegated_runs WHERE parent = ?1 AND status NOT IN ('pending', 'running')
              ",
         [thread],
     )?;
-    Ok(children)
+    Ok(())
 }
 
 impl Workspace {
@@ -258,7 +251,7 @@ impl Workspace {
                     ],
                 )?;
                 let task = read(tx, id)?.ok_or_else(|| Error::corrupt("task vanished"))?;
-                tx.after(move || ws.child_changed(child, parent));
+                tx.after(move || ws.relist(parent));
                 Ok((task, true))
             })
             .await
@@ -300,23 +293,27 @@ impl Workspace {
     /// Republishes the delegations delegated to `environment`, whose
     /// presentation (`ChildThread::reachable`) follows that environment's link.
     /// Their rows are untouched: reachability is never task state.
-    pub(crate) async fn link_changed(&self, environment: String) -> Result<(), Error> {
-        let ids: Vec<ThreadId> = self
-            .db
-            .read(move |db| {
-                let mut statement = db.prepare_cached(
-                    "SELECT DISTINCT child FROM delegated_runs WHERE environment = ?1",
+    pub(crate) async fn link_changed(
+        &self,
+        environment: String,
+        reachable: bool,
+    ) -> Result<(), Error> {
+        self.db
+            .write(move |tx| {
+                let link = if reachable {
+                    "INSERT OR IGNORE INTO change_links VALUES (?1)"
+                } else {
+                    "DELETE FROM change_links WHERE environment = ?1"
+                };
+                tx.execute(link, [&environment])?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO change_keys
+                 SELECT 'child', child FROM delegated_runs WHERE environment = ?1",
+                    [environment],
                 )?;
-                let ids = statement
-                    .query_map([environment], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                Ok(ids)
+                Ok(())
             })
-            .await?;
-        for id in ids {
-            self.emit_entity(EntityChange::ChildUpsert(id));
-        }
-        Ok(())
+            .await
     }
 
     /// The delegations whose parent has yet to be told how they ended.
@@ -362,10 +359,7 @@ impl Workspace {
                     params![id, launched.thread, launched.run],
                 )?;
                 tx.after(move || {
-                    if previous.child != launched.thread {
-                        ws.emit_entity(EntityChange::ChildRemoved(previous.child));
-                    }
-                    ws.child_changed(launched.thread, previous.parent);
+                    ws.relist(previous.parent);
                 });
                 Ok(())
             })
@@ -389,11 +383,11 @@ impl Workspace {
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                if let Some((parent, child)) = ended {
+                if let Some((parent, _)) = ended {
                     if !store::thread_exists(tx, parent)? {
                         tx.execute("DELETE FROM delegated_runs WHERE id = ?1", [id])?;
                     }
-                    tx.after(move || ws.child_changed(child, parent));
+                    tx.after(move || ws.relist(parent));
                 }
                 Ok(())
             })
@@ -422,7 +416,7 @@ impl Workspace {
                 )?;
                 let parent = task.parent;
                 tx.after(move || {
-                    ws.child_changed(id, parent);
+                    ws.relist(parent);
                     ws.delegations.notify_one();
                 });
                 Ok(DelegatedRun { stop: true, ..task })
@@ -438,7 +432,7 @@ impl Workspace {
             .write(move |tx| {
                 if let Some(previous) = read(tx, id)? {
                     tx.execute("DELETE FROM delegated_runs WHERE id = ?1", [id])?;
-                    tx.after(move || ws.child_changed(previous.child, previous.parent));
+                    tx.after(move || ws.relist(previous.parent));
                 }
                 Ok(())
             })
@@ -475,12 +469,5 @@ impl Workspace {
             )));
         }
         Ok(())
-    }
-
-    /// Publishes a task's change, and its parent's, which counts what it
-    /// waits on.
-    fn child_changed(&self, task: ThreadId, parent: ThreadId) {
-        self.emit_entity(EntityChange::ChildUpsert(task));
-        self.relist(parent);
     }
 }

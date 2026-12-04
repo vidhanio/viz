@@ -14,7 +14,7 @@ mod transport;
 pub use viz_protocol as protocol;
 
 pub use crate::{
-    client::{Client, Connection},
+    client::{Client, Connection, NotificationEvent, NotificationGap, Notifications},
     content::DownloadedContent,
     endpoint::{Endpoint, ResolveEndpointError},
     error::{Error, Report, Result, report},

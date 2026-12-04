@@ -1,8 +1,8 @@
 //! Project registry operations exposed by workspace RPCs.
 
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
-use viz_protocol::{Patch, ProjectSettingsPatch, ThreadId};
+use viz_protocol::{Patch, ProjectSettingsPatch};
 
 use super::{
     Workspace,
@@ -12,7 +12,7 @@ use crate::{error::Error, wire::Project, workspace::decisions::projects};
 
 impl Workspace {
     pub(super) async fn create_project(
-        self: &Arc<Self>,
+        &self,
         path: &str,
         name: Option<String>,
     ) -> Result<Project, Error> {
@@ -28,7 +28,6 @@ impl Workspace {
                 .unwrap_or(&path)
                 .to_owned()
         });
-        let ws = Arc::clone(self);
         let project = self
             .db
             .write(move |tx| {
@@ -45,7 +44,6 @@ impl Workspace {
                 } else {
                     StoredProject::insert(tx, &path, &name)?
                 };
-                tx.after(move || ws.project_changed(path));
                 Ok(project.into_project_row())
             })
             .await?;
@@ -53,7 +51,7 @@ impl Workspace {
     }
 
     pub(super) async fn update_project(
-        self: &Arc<Self>,
+        &self,
         path: &str,
         name: Option<String>,
         mut changes: ProjectSettingsPatch,
@@ -78,7 +76,6 @@ impl Workspace {
             dirs.dedup();
         }
         let path = path.to_owned();
-        let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
                 let mut project = StoredProject::require(tx, &path)?;
@@ -87,29 +84,17 @@ impl Workspace {
                     project.name = name;
                 }
                 project.save(tx)?;
-                tx.after(move || ws.project_changed(path));
                 Ok(())
             })
             .await
     }
 
-    pub(super) async fn remove_project(self: &Arc<Self>, project: &str) -> Result<(), Error> {
+    pub(super) async fn remove_project(&self, project: &str) -> Result<(), Error> {
         let project = project.to_owned();
-        let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
                 StoredProject::require(tx, &project)?;
-                let threads = tx
-                    .prepare("SELECT id FROM threads WHERE project = ?1")?
-                    .query_map([&project], |row| row.get::<_, ThreadId>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 tx.execute("DELETE FROM projects WHERE path = ?1", [&project])?;
-                tx.after(move || {
-                    ws.project_removed(project);
-                    for thread in threads {
-                        ws.relist(thread);
-                    }
-                });
                 Ok(())
             })
             .await

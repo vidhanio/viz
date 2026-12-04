@@ -11,8 +11,6 @@ use viz_protocol::{
 
 use super::{
     Workspace, attachments, delegations,
-    drafts::thread_draft_id,
-    notifications::EntityChange,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
@@ -609,18 +607,11 @@ impl Workspace {
                         params![path, token],
                     )?;
                 }
-                let removed = delegations::release_delegations_of(tx, thread)?;
-                let draft = thread_draft_id(tx, thread)?;
+                delegations::release_delegations_of(tx, thread)?;
                 tx.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
                 tx.after(move || {
                     ws.updates.remove(thread);
-                    ws.thread_removed(thread);
-                    for task in removed {
-                        ws.emit_entity(EntityChange::ChildRemoved(task));
-                    }
-                    if let Some(draft) = draft {
-                        ws.emit_entity(EntityChange::DraftRemoved(draft));
-                    }
+                    ws.settled(thread);
                     ws.delegations.notify_one();
                 });
                 Ok(binding)
@@ -637,9 +628,7 @@ impl Workspace {
         }
         if let Some((path, _, _reservation)) = reserved {
             self.remove_released_worktree(&path).await?;
-            if let Some(project) = binding.project {
-                self.project_changed(project);
-            }
+            self.journal.invalidate(&path);
         }
         Ok(())
     }

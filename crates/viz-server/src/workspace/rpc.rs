@@ -7,7 +7,7 @@ use viz_protocol::{
     DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, HarnessList,
     HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
-    ProjectList, ProjectResult, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
+    ProjectList, ProjectResult, ReadDraft, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
     RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits, SearchThreads,
     SendInput, StopThread, ThreadList, ThreadStateResult, TriageThread, UpdateProject,
     UpdateThread, WaitThread,
@@ -63,6 +63,7 @@ handlers! {
         ReadFile, |workspace, args| {
             workspace.read_file_preview(args).await
         }
+        ReadDraft, |workspace, ReadDraft { draft }| { workspace.read_draft(draft).await }
         SaveDraft, |workspace, SaveDraft { draft }| {
             workspace.save_draft(draft).await?;
             Ok(Empty {})

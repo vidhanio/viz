@@ -398,6 +398,7 @@ mod tests {
         let workspace = WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: Vec::new(),
                 threads: vec![
                     ThreadSummary {

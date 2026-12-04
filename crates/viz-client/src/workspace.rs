@@ -26,6 +26,7 @@ pub struct WorkspaceReplica {
     threads: BTreeMap<ThreadId, ThreadSummary>,
     thread_order: Vec<ThreadId>,
     drafts: BTreeMap<DraftId, Draft>,
+    draft_summaries: BTreeMap<DraftId, viz_protocol::DraftSummary>,
     delegated: Vec<ChildThread>,
     /// Optimistic client-side edits layered over server state until the server
     /// revision catches up.
@@ -57,11 +58,15 @@ impl WorkspaceReplica {
     /// Replaces server-owned collections from `snapshot` and advances
     /// [`Self::edits`] to `rev`.
     pub fn apply_snapshot(&mut self, rev: u64, snapshot: WorkspaceSnapshot) {
-        self.rev = rev;
-        self.edits.advance(rev);
+        self.advance_rev(rev);
         self.set_projects(snapshot.projects);
         self.set_threads(snapshot.threads);
         self.set_drafts(snapshot.drafts);
+        self.draft_summaries = snapshot
+            .draft_summaries
+            .into_iter()
+            .map(|draft| (draft.id, draft))
+            .collect();
         self.delegated = snapshot.delegated;
     }
 
@@ -77,10 +82,12 @@ impl WorkspaceReplica {
             WorkspaceChange::ThreadUpsert { thread } => self.upsert_thread(*thread),
             WorkspaceChange::ThreadRemoved { thread } => {
                 self.remove_thread(thread);
+                self.edits.threads.remove(&thread);
             }
             WorkspaceChange::ProjectUpsert { project } => self.upsert_project(*project),
             WorkspaceChange::ProjectRemoved { project } => {
                 self.remove_project(&project);
+                self.edits.projects.remove(&project);
             }
             WorkspaceChange::DraftUpsert { draft } => self.upsert_draft(*draft),
             WorkspaceChange::DraftRemoved { draft } => {
@@ -88,8 +95,31 @@ impl WorkspaceReplica {
             }
             WorkspaceChange::ChildUpsert { child: task } => self.upsert_child(*task),
             WorkspaceChange::ChildRemoved { thread: task } => self.remove_child(task),
+            WorkspaceChange::DraftSummaryUpsert { draft } => {
+                self.draft_summaries.insert(draft.id, *draft);
+            }
             WorkspaceChange::Resync => {}
         }
+    }
+
+    /// A copy of the authoritative directory for a newly attached view.
+    #[must_use]
+    pub fn snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            projects: self.projects().cloned().collect(),
+            drafts: self.drafts.values().cloned().collect(),
+            draft_summaries: self.draft_summaries.values().cloned().collect(),
+            threads: self.threads().cloned().collect(),
+            delegated: self.delegated.clone(),
+        }
+    }
+
+    /// Apply an ordered batch and expire local overlays covered by it.
+    pub fn apply_batch(&mut self, rev: u64, changes: impl IntoIterator<Item = WorkspaceChange>) {
+        for change in changes {
+            self.apply_change(change);
+        }
+        self.advance_rev(rev);
     }
 
     /// Clears all server-synchronized collections and optimistic edits.
@@ -101,6 +131,7 @@ impl WorkspaceReplica {
         self.threads.clear();
         self.thread_order.clear();
         self.drafts.clear();
+        self.draft_summaries.clear();
         self.delegated.clear();
     }
 
@@ -377,6 +408,7 @@ impl WorkspaceReplica {
 
     /// Removes one draft by id.
     pub fn remove_draft(&mut self, id: DraftId) -> Option<Draft> {
+        self.draft_summaries.remove(&id);
         self.drafts.remove(&id)
     }
 
@@ -469,6 +501,7 @@ mod tests {
         let mut replica = WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: vec![project("/b", "Beta")],
                 drafts: Vec::new(),
                 threads: vec![thread(1, "First")],
@@ -515,6 +548,7 @@ mod tests {
         let replica = WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: Vec::new(),
                 drafts: Vec::new(),
                 threads: vec![
@@ -557,6 +591,7 @@ mod tests {
         let replica = WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: Vec::new(),
                 drafts: Vec::new(),
                 threads: vec![

@@ -6,8 +6,8 @@ use viz_client::{
     SessionEvent,
     core::Change,
     protocol::{
-        ChildThread, Draft, Entry, EntryId, Environment, Harness, LiveDelta, Project, ThreadChange,
-        ThreadId, ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange,
+        Draft, Entry, EntryId, Environment, Harness, LiveDelta, ThreadChange, ThreadId,
+        ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
     },
 };
 
@@ -122,8 +122,6 @@ impl Desktop {
         thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
         mut tx: Option<&mut Tx>,
     ) {
-        let mut projects = workspace.state.projects;
-        projects.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
         let watched = thread.as_ref().map(|(id, _)| *id);
         self.apply_connected(
             ConnectedPayload {
@@ -134,10 +132,7 @@ impl Desktop {
                 rev: workspace.seq,
                 environments,
                 harnesses,
-                projects,
-                drafts: workspace.state.drafts,
-                threads: workspace.state.threads,
-                delegated: workspace.state.delegated,
+                workspace: workspace.state,
                 watched,
             },
             tx.as_deref_mut(),
@@ -171,14 +166,7 @@ impl Desktop {
             Change::WorkspaceSnapshot(snapshot) => {
                 if is_active_env(&self.model, &env) {
                     self.model.connection.environment.get_or_insert(env);
-                    self.apply_workspace_sync(
-                        snapshot.seq,
-                        snapshot.state.projects,
-                        snapshot.state.threads,
-                        snapshot.state.delegated,
-                        tx.as_deref_mut(),
-                    );
-                    self.restore_drafts(snapshot.state.drafts, snapshot.seq);
+                    self.apply_workspace_sync(snapshot.seq, snapshot.state, tx.as_deref_mut());
                 }
                 self.finish_mutation(tx, false);
             }
@@ -199,11 +187,11 @@ impl Desktop {
                     self.apply_thread_view(
                         thread,
                         &state.page.entries,
-                        true,
+                        !state.resumed,
                         state.page.before,
                         tx.as_deref_mut(),
                     );
-                    self.apply_thread_state(thread, state.state, tx.as_deref_mut());
+                    self.apply_thread_state(thread, state.state, true, tx.as_deref_mut());
                 }
                 self.finish_mutation(tx, false);
             }
@@ -213,15 +201,16 @@ impl Desktop {
                     return;
                 }
                 let hot = match change {
+                    ThreadChange::Reset => false,
                     ThreadChange::State(state) => {
-                        self.apply_thread_state(thread, *state, tx.as_deref_mut());
+                        self.apply_thread_state(thread, *state, false, tx.as_deref_mut());
                         false
                     }
                     ThreadChange::Live(delta) => {
                         self.apply_thread_live(thread, delta);
                         true
                     }
-                    ThreadChange::Append(entries) => {
+                    ThreadChange::Upsert(entries) => {
                         if self.model.selection.selected() == Some(thread)
                             && self.model.timeline.far_from_bottom
                         {
@@ -317,26 +306,17 @@ impl Desktop {
                 self.clear_selection();
             }
         }
-        self.apply_workspace_sync(
-            payload.rev,
-            payload.projects,
-            payload.threads,
-            payload.delegated,
-            tx,
-        );
-        self.restore_drafts(payload.drafts, payload.rev);
+        self.apply_workspace_sync(payload.rev, payload.workspace, tx);
         self.resend_pending_drafts();
     }
 
     fn apply_workspace_sync(
         &mut self,
         rev: u64,
-        projects: Vec<Project>,
-        threads: Vec<ThreadSummary>,
-        delegated: Vec<ChildThread>,
+        mut workspace: WorkspaceSnapshot,
         tx: Option<&mut Tx>,
     ) {
-        for thread in &threads {
+        for thread in &workspace.threads {
             self.maybe_notify_thread_finished(thread);
         }
         let fallback = self
@@ -344,7 +324,12 @@ impl Desktop {
             .selection
             .selected()
             .and_then(|id| self.model.summary(id))
-            .filter(|thread| !threads.iter().any(|current| current.id == thread.id))
+            .filter(|thread| {
+                !workspace
+                    .threads
+                    .iter()
+                    .any(|current| current.id == thread.id)
+            })
             .and_then(|old| {
                 let mut ancestor = old.parent.filter(|_| {
                     old.parent_environment
@@ -352,18 +337,22 @@ impl Desktop {
                         .is_none_or(|env| Some(env) == self.model.connection.environment.as_ref())
                 });
                 while let Some(id) = ancestor {
-                    if threads.iter().any(|current| current.id == id) {
+                    if workspace.threads.iter().any(|current| current.id == id) {
                         return Some(id);
                     }
                     ancestor = self.model.summary(id).and_then(|parent| parent.parent);
                 }
                 None
             });
-        let cache = self.model.cache_mut();
-        cache.workspace.advance_rev(rev);
-        cache.set_projects(projects);
-        cache.set_threads(threads);
-        cache.workspace.set_children(delegated);
+        workspace
+            .projects
+            .sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
+        let drafts = std::mem::take(&mut workspace.drafts);
+        self.model
+            .cache_mut()
+            .workspace
+            .apply_snapshot(rev, workspace);
+        self.restore_drafts(drafts, rev);
         if self.model.connected()
             && self.model.selection.new_thread().is_none()
             && self
@@ -395,34 +384,22 @@ impl Desktop {
         for change in changes {
             match change {
                 WorkspaceChange::ThreadUpsert { thread } => {
-                    let thread = *thread;
                     self.maybe_notify_thread_finished(&thread);
-                    self.model.cache_mut().upsert_thread(thread);
+                    self.model
+                        .cache_mut()
+                        .workspace
+                        .apply_change(WorkspaceChange::ThreadUpsert { thread });
                 }
                 WorkspaceChange::ThreadRemoved { thread } => {
                     if self.model.selection.selected() == Some(thread) {
                         selected_removed = true;
                         fallback = ancestor_fallback(&self.model, thread);
                     }
-                    self.model.cache_mut().remove_thread(thread);
                     self.model
                         .cache_mut()
                         .workspace
-                        .edits
-                        .threads
-                        .remove(&thread);
-                }
-                WorkspaceChange::ProjectUpsert { project } => {
-                    self.model.cache_mut().upsert_project(*project);
-                }
-                WorkspaceChange::ProjectRemoved { project } => {
-                    self.model.cache_mut().remove_project(&project);
-                    self.model
-                        .cache_mut()
-                        .workspace
-                        .edits
-                        .projects
-                        .remove(&project);
+                        .apply_change(WorkspaceChange::ThreadRemoved { thread });
+                    self.model.cache_mut().forget_thread_view(thread);
                 }
                 WorkspaceChange::DraftUpsert { draft } => {
                     if self.model.upsert_draft(*draft, rev) {
@@ -434,18 +411,10 @@ impl Desktop {
                         self.apply_remote_open_draft();
                     }
                 }
-                WorkspaceChange::ChildUpsert { child: task } => {
-                    self.model.cache_mut().upsert_child(*task);
-                }
-                WorkspaceChange::ChildRemoved { thread: task } => {
-                    self.model.cache_mut().remove_child(task);
-                }
-                WorkspaceChange::Resync => {}
+                other => self.model.cache_mut().workspace.apply_change(other),
             }
         }
-        let cache = self.model.cache_mut();
-        cache.workspace.rev = cache.workspace.rev.max(rev);
-        cache.workspace.edits.advance(rev);
+        self.model.cache_mut().workspace.advance_rev(rev);
         self.model.prune_draft_writes(rev);
         if selected_removed
             && self.model.connected()
@@ -475,6 +444,7 @@ impl Desktop {
         &mut self,
         thread: ThreadId,
         mut state: ThreadState,
+        baseline: bool,
         mut tx: Option<&mut Tx>,
     ) {
         let live = state.live.take();
@@ -500,7 +470,9 @@ impl Desktop {
                 .state
                 .as_ref()
                 .is_some_and(|prior| prior.requests != state.requests);
-        open.transcript.sync_acp(live.as_ref());
+        if baseline {
+            open.transcript.sync_acp(live.as_ref());
+        }
         open.state = Some(state);
         if deck_changed && let Some(tx) = tx {
             tx.animated();
@@ -670,10 +642,7 @@ struct ConnectedPayload {
     rev: u64,
     environments: Vec<Environment>,
     harnesses: Vec<Harness>,
-    projects: Vec<Project>,
-    drafts: Vec<Draft>,
-    threads: Vec<ThreadSummary>,
-    delegated: Vec<ChildThread>,
+    workspace: WorkspaceSnapshot,
     watched: Option<ThreadId>,
 }
 
@@ -740,6 +709,7 @@ mod tests {
                 stream: StreamId(1),
                 seq: 1,
                 state: WorkspaceSnapshot {
+                    draft_summaries: Vec::new(),
                     projects: Vec::new(),
                     drafts: Vec::new(),
                     threads: list(),
@@ -750,6 +720,7 @@ mod tests {
                 (
                     id,
                     Box::new(ThreadSnapshot {
+                        resumed: false,
                         page: EntryPage {
                             entries: Vec::new(),
                             before: None,

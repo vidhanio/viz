@@ -310,6 +310,7 @@ fn preview_page(
     let entries = (1_u64..)
         .zip(entries)
         .map(|(id, data)| Entry {
+            rev: 0,
             id: EntryId::from_u128(u128::from(id)),
             full: None,
             data,

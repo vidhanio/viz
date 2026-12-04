@@ -303,26 +303,30 @@ async fn run_loop(
 
     let mut next_id = 0_u64;
     let mut reconnect = Reconnect::new(endpoint);
+    let mut recovery = crate::core::Recovery::default();
 
     loop {
         let Some(dialed) = dial(&mut reconnect, &mut rx, &mut selected).await else {
             return;
         };
         let (error, was_connected) = match dialed {
-            Ok(driver) => {
+            Ok(mut driver) => {
+                driver.restore_recovery(std::mem::take(&mut recovery));
+                driver.enable_draft_bodies();
                 next_id = next_id.wrapping_add(1).max(1);
                 let session_id = SessionId(next_id);
-                match drive_session(
+                let ended = drive_session(
                     session_id,
-                    driver,
+                    &mut driver,
                     &mut rx,
                     &live,
                     &mut selected,
                     &mut first,
                     on_event,
                 )
-                .await
-                {
+                .await;
+                recovery = driver.take_recovery();
+                match ended {
                     Ended::Quit => {
                         set_live(&live, None);
                         return;
@@ -332,6 +336,7 @@ async fn run_loop(
                         thread,
                     } => {
                         set_live(&live, None);
+                        recovery = crate::core::Recovery::default();
                         reconnect.select_environment(environment);
                         selected = thread;
                         continue;
@@ -368,6 +373,7 @@ async fn run_loop(
                     Some(Control::UnwatchThread) => selected = None,
                     Some(Control::WatchGit(_, _) | Control::UnwatchGit) => {}
                     Some(Control::SwitchEnvironment { environment, thread }) => {
+                        recovery = crate::core::Recovery::default();
                         reconnect.select_environment(environment);
                         selected = thread;
                         break;
@@ -413,7 +419,7 @@ async fn dial(
 
 async fn drive_session(
     session_id: SessionId,
-    mut driver: Driver,
+    driver: &mut Driver,
     rx: &mut mpsc::UnboundedReceiver<Control>,
     live: &RwLock<Option<LiveConnection>>,
     selected: &mut Option<ThreadId>,
@@ -424,12 +430,15 @@ async fn drive_session(
     let same_host = driver.same_host();
     let client = driver.requests();
 
-    let (restored, harnesses, environments) = match tokio::try_join!(
-        driver.restore_watches(*selected),
+    let (harnesses, environments) = match tokio::try_join!(
         client.request(&ListHarnesses {}),
         client.request(&ListEnvironments {}),
     ) {
         Ok(tuple) => tuple,
+        Err(error) => return Ended::SetupFailed(error),
+    };
+    let restored = match driver.restore_watches(*selected).await {
+        Ok(restored) => restored,
         Err(error) => return Ended::SetupFailed(error),
     };
     *selected = restored.thread.as_ref().map(|(id, _)| *id);
@@ -486,7 +495,7 @@ async fn drive_session(
                 Some(control) => {
                     if let Some(ended) = handle_control(
                         session_id,
-                        &mut driver,
+                        driver,
                         selected,
                         &mut thread_gen,
                         &mut git_watched,

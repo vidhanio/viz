@@ -1,7 +1,7 @@
 //! WebSocket sessions, peer proxying, and incremental watches.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     future::{Future, ready},
     sync::Arc,
     time::Duration,
@@ -19,15 +19,15 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
 };
 use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, ThreadChange, ThreadSnapshot,
-    Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot,
-    upgrade,
+    Delta, Empty, JournalCursor, ListEnvironments, Method, Snapshot, StreamId, ThreadChange,
+    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace,
+    WorkspaceChange, limits, upgrade,
 };
 
 use super::{
@@ -39,155 +39,96 @@ type Result<T, E = SessionError> = std::result::Result<T, E>;
 use crate::{
     error::Error,
     rpc::{CallCtx, Principal, SessionHandler},
-    wire::{EntryId, Id, Notification, Response, ThreadId, ThreadState, raw_params},
-    workspace::{Change, EntityChange, LiveUpdate, WatchLease},
+    wire::{Id, Notification, Response, ThreadId, raw_params},
+    workspace::{
+        Change, WatchLease,
+        journal::{PAGE_BYTES, Payload},
+    },
 };
 
-const PAGE: usize = 500;
 const MAX_CONTROL_REQUESTS: usize = 32;
 const MAX_CHECKOUT_WATCHES: usize = 32;
 
 #[derive(Serialize)]
-struct NotificationFrame {
+struct NotificationFrame<'a, T> {
     jsonrpc: &'static str,
-    #[serde(flatten)]
-    notification: Notification,
-}
-
-fn notification(value: Notification) -> serde_json::Result<Message> {
-    json_message(&NotificationFrame {
-        jsonrpc: "2.0",
-        notification: value,
-    })
+    method: &'static str,
+    params: Delta<&'a T>,
 }
 
 fn json_message(value: &impl Serialize) -> serde_json::Result<Message> {
     serde_json::to_string(value).map(|text| Message::Text(text.into()))
 }
 
-struct WatchCursor {
+fn delta_frame<T: Serialize>(
+    method: &'static str,
     stream: StreamId,
+    base: u64,
     seq: u64,
-    last: Option<EntryId>,
-    state: ThreadState,
-    live_cursor: (u64, u64),
-    _lease: WatchLease,
-}
-
-impl WatchCursor {
-    const fn delta(&mut self, change: ThreadChange) -> Notification {
-        let base = self.seq;
-        self.seq += 1;
-        Notification::ThreadDelta(Delta {
-            stream: self.stream,
+    change: &T,
+) -> serde_json::Result<Message> {
+    json_message(&NotificationFrame {
+        jsonrpc: "2.0",
+        method,
+        params: Delta {
+            stream,
             base,
-            seq: self.seq,
+            seq,
             change,
-        })
-    }
-}
-
-async fn watch_thread(
-    server: &Server,
-    Watch { thread, stream }: Watch,
-) -> Result<(WatchCursor, Snapshot<ThreadSnapshot>), Error> {
-    let lease = server.workspace.open_watch(thread).await?;
-    let (page, last, state, live_cursor) = server.workspace.watch_snapshot(thread, PAGE).await?;
-    let seq = 0;
-    let snapshot = Snapshot {
-        stream,
-        seq,
-        state: ThreadSnapshot {
-            page,
-            state: state.clone(),
-        },
-    };
-    let cursor = WatchCursor {
-        stream,
-        seq,
-        last,
-        state,
-        live_cursor,
-        _lease: lease,
-    };
-    Ok((cursor, snapshot))
-}
-
-async fn watch_workspace(
-    server: &Server,
-    stream: StreamId,
-) -> Result<Snapshot<WorkspaceSnapshot>, Error> {
-    let state = server.workspace.snapshot().await?;
-    Ok(Snapshot {
-        stream,
-        seq: state.rev,
-        state: WorkspaceSnapshot {
-            projects: state.projects,
-            drafts: state.drafts,
-            threads: state.threads,
-            delegated: state
-                .delegated
-                .iter()
-                .map(|task| server.delegations.wire(task))
-                .collect(),
         },
     })
 }
 
 async fn send_note(outgoing: &mpsc::Sender<Message>, value: Notification) -> Result<()> {
+    #[derive(Serialize)]
+    struct Note {
+        jsonrpc: &'static str,
+        #[serde(flatten)]
+        notification: Notification,
+    }
     outgoing
-        .send(notification(value)?)
-        .await
-        .map_err(SessionError::from)
+        .send(json_message(&Note {
+            jsonrpc: "2.0",
+            notification: value,
+        })?)
+        .await?;
+    Ok(())
 }
 
-async fn refresh_watch(
-    server: &Server,
-    watches: &mut HashMap<ThreadId, WatchCursor>,
-    thread: ThreadId,
-    outgoing: &mpsc::Sender<Message>,
-) -> Result<()> {
-    let Some(watch) = watches.get_mut(&thread) else {
-        return Ok(());
-    };
-    loop {
-        let (entries, state) = match server
-            .workspace
-            .watch_changes(thread, watch.last, PAGE)
-            .await
-        {
-            Ok(changes) => changes,
-            Err(Error::NoThread(_)) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let last = entries.last().map(|entry| entry.id).or(watch.last);
-        let has_entries = !entries.is_empty();
-        if has_entries {
-            send_note(outgoing, watch.delta(ThreadChange::Append(entries))).await?;
+struct WatchCursor {
+    stream: StreamId,
+    seq: u64,
+}
+
+struct ThreadWatch {
+    cursor: WatchCursor,
+    live_version: u64,
+    live_revision: u64,
+    live: Option<viz_protocol::LiveTurn>,
+    _lease: WatchLease,
+}
+
+struct DirectoryPages {
+    stream: StreamId,
+    cursor: JournalCursor,
+    remaining: VecDeque<(usize, WorkspaceChange)>,
+}
+
+impl DirectoryPages {
+    fn page(&mut self) -> Vec<WorkspaceChange> {
+        let mut bytes = 0;
+        let mut result = Vec::new();
+        while let Some((size, _)) = self.remaining.front() {
+            if !result.is_empty() && bytes + size + 1 > limits::FIRST_PAGE_WIRE_BYTES {
+                break;
+            }
+            bytes += size + 1;
+            if let Some((_, change)) = self.remaining.pop_front() {
+                result.push(change);
+            }
         }
-        watch.last = last;
-        let Some((state, live_cursor)) = state else {
-            continue;
-        };
-        watch.live_cursor = live_cursor;
-        if state != watch.state {
-            let mut previous = watch.state.clone();
-            let previous_live = previous.live.take();
-            let mut next = state.clone();
-            let next_live = next.live.take();
-            let note = if previous == next {
-                let delta =
-                    viz_protocol::LiveDelta::between(previous_live.as_ref(), next_live.as_ref());
-                ThreadChange::Live(delta)
-            } else {
-                ThreadChange::State(Box::new(state.clone()))
-            };
-            send_note(outgoing, watch.delta(note)).await?;
-        }
-        watch.state = state;
-        break;
+        result
     }
-    Ok(())
 }
 
 pub(super) async fn local_session(
@@ -196,41 +137,107 @@ pub(super) async fn local_session(
     ctx: CallCtx,
 ) -> Result<()> {
     let mut calls = JoinSet::new();
-    let mut git_jobs = JoinSet::new();
-    let result = session::run(socket, &server.stop, async |read, outgoing, content| {
-        let (watch_commands, commands) = mpsc::channel(1);
+    let result = session::run(socket, &server.stop, async |read, outgoing, notes, content| {
+        let (watch_commands, commands) = mpsc::channel(MAX_CONTROL_REQUESTS);
+        let (checkout_commands, checkout) = mpsc::channel(MAX_CONTROL_REQUESTS);
         tokio::select! {
-            result = control_requests(read.control, &server, &ctx, &outgoing, watch_commands, &mut calls, &mut git_jobs) => result,
-            result = notify_workspace(&server, &ctx, &outgoing, commands) => result,
+            result = control_requests(read.control, &server, &ctx, &outgoing, watch_commands, checkout_commands, &mut calls) => result,
+            result = checkout_requests(&server, &ctx, &outgoing, &notes, checkout) => result,
+            result = notify_workspace(&server, &ctx, &outgoing, &notes, commands) => result,
             result = super::content::requests(read.content, content, &server, &ctx) => result,
         }
     }).await;
-    tokio::join!(calls.shutdown(), git_jobs.shutdown());
+    calls.shutdown().await;
     result
 }
 
-struct WatchCommand {
+struct WatchCommand<T> {
     id: Id<'static>,
-    call: super::SessionCall<Subscriptions>,
+    call: super::SessionCall<T>,
     raw: String,
-    done: oneshot::Sender<()>,
 }
 
 pub(super) struct Subscriptions {
     server: Arc<Server>,
-    watches: HashMap<ThreadId, WatchCursor>,
-    workspace: Option<(StreamId, u64)>,
+    watches: HashMap<ThreadId, ThreadWatch>,
+    workspace: Option<WatchCursor>,
+    directory: Option<DirectoryPages>,
+    observed: u64,
 }
 
 impl SessionHandler<Watch> for Subscriptions {
     async fn handle(
         &mut self,
         _: &CallCtx,
-        request: Watch,
-    ) -> Result<Snapshot<ThreadSnapshot>, Error> {
-        let (cursor, snapshot) = watch_thread(&self.server, request).await?;
-        self.watches.insert(request.thread, cursor);
-        Ok(snapshot)
+        Watch {
+            thread,
+            stream,
+            since,
+        }: Watch,
+    ) -> Result<WatchPage<ThreadSnapshot, ThreadChange>, Error> {
+        if self.watches.len() >= MAX_CONTROL_REQUESTS && !self.watches.contains_key(&thread) {
+            return Err(Error::unavailable("too many thread subscriptions"));
+        }
+        if let Some(since) = since {
+            let Some((cursor, changes, more)) =
+                self.server.workspace.replay(since, Some(thread)).await?
+            else {
+                return Ok(WatchPage::Reset);
+            };
+            let changes: Vec<_> = changes
+                .into_iter()
+                .filter_map(|record| match record {
+                    Payload::Thread(change) => Some(change),
+                    Payload::Directory(_) => None,
+                })
+                .collect();
+            if changes.contains(&ThreadChange::Reset) {
+                return Ok(WatchPage::Reset);
+            }
+            if !more {
+                self.activate_thread(thread, stream, cursor.seq).await?;
+            }
+            return Ok(WatchPage::Replay {
+                cursor,
+                changes,
+                more,
+            });
+        }
+
+        let lease = self.server.workspace.open_watch(thread).await?;
+        let (cursor, state) = self.server.workspace.watch_snapshot(thread).await?;
+        self.install_thread(thread, stream, cursor.seq, lease);
+        Ok(WatchPage::Baseline {
+            cursor,
+            state,
+            more: false,
+        })
+    }
+}
+
+impl Subscriptions {
+    async fn activate_thread(
+        &mut self,
+        thread: ThreadId,
+        stream: StreamId,
+        seq: u64,
+    ) -> Result<(), Error> {
+        let lease = self.server.workspace.open_watch(thread).await?;
+        self.install_thread(thread, stream, seq, lease);
+        Ok(())
+    }
+
+    fn install_thread(&mut self, thread: ThreadId, stream: StreamId, seq: u64, lease: WatchLease) {
+        self.watches.insert(
+            thread,
+            ThreadWatch {
+                cursor: WatchCursor { stream, seq },
+                live_version: 0,
+                live_revision: 0,
+                live: None,
+                _lease: lease,
+            },
+        );
     }
 }
 
@@ -249,11 +256,73 @@ impl SessionHandler<WatchWorkspace> for Subscriptions {
     async fn handle(
         &mut self,
         _: &CallCtx,
-        WatchWorkspace { stream }: WatchWorkspace,
-    ) -> Result<Snapshot<WorkspaceSnapshot>, Error> {
-        let snapshot = watch_workspace(&self.server, stream).await?;
-        self.workspace = Some((stream, snapshot.seq));
-        Ok(snapshot)
+        WatchWorkspace {
+            stream,
+            since,
+            next,
+        }: WatchWorkspace,
+    ) -> Result<WatchPage<Vec<WorkspaceChange>, WorkspaceChange>, Error> {
+        if !next {
+            self.workspace = None;
+            self.directory = None;
+            if let Some(since) = since {
+                let Some((cursor, changes, more)) =
+                    self.server.workspace.replay(since, None).await?
+                else {
+                    return Ok(WatchPage::Reset);
+                };
+                let changes = changes
+                    .into_iter()
+                    .filter_map(|record| match record {
+                        Payload::Directory(change) => Some(change),
+                        Payload::Thread(_) => None,
+                    })
+                    .collect();
+                if !more {
+                    self.workspace = Some(WatchCursor {
+                        stream,
+                        seq: cursor.seq,
+                    });
+                }
+                return Ok(WatchPage::Replay {
+                    cursor,
+                    changes,
+                    more,
+                });
+            }
+            let (cursor, changes) = self.server.workspace.snapshot().await?;
+            let mut remaining = VecDeque::with_capacity(changes.len());
+            for change in changes {
+                let bytes = serde_json::to_vec(&change)?.len();
+                if bytes > PAGE_BYTES {
+                    return Err(Error::unavailable("directory item exceeds the wire budget"));
+                }
+                remaining.push_back((bytes, change));
+            }
+            self.directory = Some(DirectoryPages {
+                stream,
+                cursor,
+                remaining,
+            });
+        }
+        let pages = self
+            .directory
+            .as_mut()
+            .filter(|pages| pages.stream == stream)
+            .ok_or_else(|| Error::invalid("no workspace baseline to continue"))?;
+        let cursor = pages.cursor;
+        let state = pages.page();
+        let more = !pages.remaining.is_empty();
+        if !more {
+            self.directory = None;
+            // Rows committed between pages may already have passed through
+            // the notifier, so the client finishes by replaying from here.
+        }
+        Ok(WatchPage::Baseline {
+            cursor,
+            state,
+            more,
+        })
     }
 }
 
@@ -261,26 +330,37 @@ async fn notify_workspace(
     server: &Arc<Server>,
     ctx: &CallCtx,
     outgoing: &mpsc::Sender<Message>,
-    mut commands: mpsc::Receiver<WatchCommand>,
+    notes: &mpsc::Sender<Message>,
+    mut commands: mpsc::Receiver<WatchCommand<Subscriptions>>,
 ) -> Result<()> {
     let mut workspace_events = server.workspace.subscribe();
     let mut subscriptions = Subscriptions {
         server: Arc::clone(server),
         watches: HashMap::new(),
         workspace: None,
+        directory: None,
+        observed: 0,
     };
     loop {
         tokio::select! {
             event = workspace_events.recv() => {
-                if !handle_workspace_event(event, &mut workspace_events, server, &mut subscriptions.watches, &mut subscriptions.workspace, outgoing).await? {
-                    return Ok(());
+                match event {
+                    Ok(change) => subscriptions.publish(change, notes).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => subscriptions.invalidate(notes).await?,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
                 let result = (command.call)(&mut subscriptions, ctx, &command.raw).await;
-                outgoing.send(json_message(&Response::new(command.id, result))?).await?;
-                let _ = command.done.send(());
+                let reply = json_message(&Response::new(command.id.clone(), result))?;
+                let reply = if matches!(&reply, Message::Text(text) if text.len() > limits::MAX_WS_FRAME) {
+                    json_message(&Response::<Value>::new(command.id, Err(Error::unavailable("subscription response exceeds the wire budget"))))?
+                } else {
+                    reply
+                };
+                outgoing.send(reply).await?;
+                subscriptions.refresh_previews(notes).await?;
             }
         }
     }
@@ -291,23 +371,12 @@ async fn control_requests(
     server: &Arc<Server>,
     ctx: &CallCtx,
     outgoing: &mpsc::Sender<Message>,
-    watch_commands: mpsc::Sender<WatchCommand>,
+    watch_commands: mpsc::Sender<WatchCommand<Subscriptions>>,
+    checkout_commands: mpsc::Sender<WatchCommand<CheckoutWatches>>,
     calls: &mut JoinSet<()>,
-    git_jobs: &mut JoinSet<()>,
 ) -> Result<()> {
-    let mut checkout = CheckoutWatches {
-        server: Arc::clone(server),
-        watches: HashMap::new(),
-        pending: None,
-    };
     loop {
         tokio::select! {
-            result = git_jobs.join_next_with_id(), if !git_jobs.is_empty() => {
-                if let Some(result) = result {
-                    let id = result.map_or_else(|error| error.id(), |(id, ())| id);
-                    checkout.watches.retain(|_, handle| handle.id() != id);
-                }
-            },
             _ = calls.join_next(), if !calls.is_empty() => {},
             frame = read.recv() => {
                 let Some(frame) = frame else { break; };
@@ -320,21 +389,10 @@ async fn control_requests(
                 };
                 match route(request.method_name()) {
                     Some(Route::Subscription(call)) => {
-                        let raw = raw_params(&request).to_owned();
-                        let (done, finished) = oneshot::channel();
-                        watch_commands.send(WatchCommand {
-                            id: request.id.into_owned(), call, raw, done,
-                        }).await.map_err(|_| SessionError::NotifierStopped)?;
-                        finished.await.map_err(|_| SessionError::NotifierStopped)?;
+                        queue_watch(&watch_commands, outgoing, request, call).await?;
                     }
                     Some(Route::Checkout(call)) => {
-                        let result = call(&mut checkout, ctx, raw_params(&request)).await;
-                        outgoing.send(json_message(&Response::new(request.id, result))?).await?;
-                        if let Some(job) = checkout.pending.take() {
-                            let thread = job.thread;
-                            let handle = git_jobs.spawn(watch_checkout(Arc::clone(server), outgoing.clone(), job));
-                            checkout.watches.insert(thread, handle);
-                        }
+                        queue_watch(&checkout_commands, outgoing, request, call).await?;
                     }
                     _ if calls.len() >= MAX_CONTROL_REQUESTS => {
                         outgoing.send(json_message(&Response::<Value>::new(request.id, Err(Error::unavailable("too many requests in flight"))))?).await?;
@@ -359,219 +417,246 @@ async fn control_requests(
     Ok(())
 }
 
-#[derive(Default)]
-struct EventBatch {
-    live_deltas: Vec<(ThreadId, Arc<LiveUpdate>)>,
-    dirty_watches: HashSet<ThreadId>,
-    harnesses_dirty: bool,
-    entity_span: Option<(u64, u64)>,
-    resync: bool,
-    threads: HashMap<ThreadId, bool>,
-    projects: HashMap<String, bool>,
-    drafts: HashMap<viz_protocol::DraftId, bool>,
-    delegations: HashMap<ThreadId, bool>,
+async fn queue_watch<T>(
+    commands: &mpsc::Sender<WatchCommand<T>>,
+    outgoing: &mpsc::Sender<Message>,
+    request: crate::wire::Request<'_>,
+    call: super::SessionCall<T>,
+) -> Result<()> {
+    let raw = raw_params(&request).to_owned();
+    let id = request.id.into_owned();
+    if commands
+        .try_send(WatchCommand {
+            id: id.clone(),
+            call,
+            raw,
+        })
+        .is_err()
+    {
+        outgoing
+            .send(json_message(&Response::<Value>::new(
+                id,
+                Err(Error::unavailable(
+                    "too many subscription requests in flight",
+                )),
+            ))?)
+            .await?;
+    }
+    Ok(())
 }
 
-impl EventBatch {
-    fn push(&mut self, event: Change, workspace_seq: Option<u64>) {
-        match event {
-            Change::Live { thread, update } => self.live_deltas.push((thread, update)),
-            Change::Thread(id) | Change::Settled(id) => {
-                self.dirty_watches.insert(id);
-            }
-            Change::Harnesses => self.harnesses_dirty = true,
-            Change::Entity {
-                base_rev,
-                rev,
-                change,
-            } if workspace_seq.is_some_and(|seq| seq < rev) => {
-                self.entity_span = Some(match self.entity_span {
-                    Some((min_base, max_rev)) => (min_base.min(base_rev), max_rev.max(rev)),
-                    None => (base_rev, rev),
-                });
-                match change {
-                    EntityChange::ThreadUpsert(id) => {
-                        self.threads.insert(id, true);
-                    }
-                    EntityChange::ThreadRemoved(id) => {
-                        self.threads.insert(id, false);
-                    }
-                    EntityChange::ProjectUpsert(path) => {
-                        self.projects.insert(path, true);
-                    }
-                    EntityChange::ProjectRemoved(path) => {
-                        self.projects.insert(path, false);
-                    }
-                    EntityChange::DraftUpsert(id) => {
-                        self.drafts.insert(id, true);
-                    }
-                    EntityChange::DraftRemoved(id) => {
-                        self.drafts.insert(id, false);
-                    }
-                    EntityChange::ChildUpsert(id) => {
-                        self.delegations.insert(id, true);
-                    }
-                    EntityChange::ChildRemoved(id) => {
-                        self.delegations.insert(id, false);
-                    }
-                    EntityChange::Resync => self.resync = true,
+async fn checkout_requests(
+    server: &Arc<Server>,
+    ctx: &CallCtx,
+    outgoing: &mpsc::Sender<Message>,
+    notes: &mpsc::Sender<Message>,
+    mut commands: mpsc::Receiver<WatchCommand<CheckoutWatches>>,
+) -> Result<()> {
+    let mut jobs = JoinSet::new();
+    let mut checkout = CheckoutWatches {
+        server: Arc::clone(server),
+        watches: HashMap::new(),
+        pending: None,
+    };
+    loop {
+        tokio::select! {
+            result = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                if let Some(result) = result {
+                    let id = result.map_or_else(|error: tokio::task::JoinError| error.id(), |(id, ())| id);
+                    checkout.watches.retain(|_, handle| handle.id() != id);
                 }
             }
-            Change::Entity { .. } => {}
+            command = commands.recv() => {
+                let Some(command) = command else { return Ok(()); };
+                let result = (command.call)(&mut checkout, ctx, &command.raw).await;
+                outgoing.send(json_message(&Response::new(command.id, result))?).await?;
+                if let Some(job) = checkout.pending.take() {
+                    let thread = job.thread;
+                    let handle = jobs.spawn(watch_checkout(Arc::clone(server), notes.clone(), job));
+                    checkout.watches.insert(thread, handle);
+                }
+            }
         }
-    }
-
-    fn mark_lagged(&mut self, rev: u64, watched: impl Iterator<Item = ThreadId>) {
-        self.dirty_watches.extend(watched);
-        self.harnesses_dirty = true;
-        self.resync = true;
-        self.entity_span = Some(match self.entity_span {
-            Some((min_base, max_rev)) => (min_base, max_rev.max(rev)),
-            None => (rev, rev),
-        });
     }
 }
 
-async fn handle_workspace_event(
-    event: std::result::Result<Change, broadcast::error::RecvError>,
-    workspace_events: &mut broadcast::Receiver<Change>,
-    server: &Server,
-    watches: &mut HashMap<ThreadId, WatchCursor>,
-    workspace_watch: &mut Option<(StreamId, u64)>,
-    outgoing: &mpsc::Sender<Message>,
-) -> Result<bool> {
-    let mut batch = EventBatch::default();
-    let workspace_seq = workspace_watch.map(|(_, seq)| seq);
-    match event {
-        Ok(change) => batch.push(change, workspace_seq),
-        Err(broadcast::error::RecvError::Lagged(_)) => {
-            batch.mark_lagged(server.workspace.revision(), watches.keys().copied());
-        }
-        Err(broadcast::error::RecvError::Closed) => return Ok(false),
-    }
-    for _ in 0..256 {
-        match workspace_events.try_recv() {
-            Ok(change) => batch.push(change, workspace_seq),
-            Err(broadcast::error::TryRecvError::Empty) => break,
-            Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                batch.mark_lagged(server.workspace.revision(), watches.keys().copied());
-                break;
-            }
-            Err(broadcast::error::TryRecvError::Closed) => return Ok(false),
-        }
-    }
-    for &(thread, ref update) in &batch.live_deltas {
-        if batch.dirty_watches.contains(&thread) {
-            continue;
-        }
-        if let Some(watch) = watches.get_mut(&thread) {
-            let (revision, baseline) = watch.live_cursor;
-            if update.revision <= revision {
-                continue;
-            }
-            if update.base != baseline {
-                batch.dirty_watches.insert(thread);
-                continue;
-            }
-            let delta = update.delta.clone();
-            delta.clone().apply(&mut watch.state.live);
-            watch.live_cursor = (update.revision, update.next);
-            send_note(outgoing, watch.delta(ThreadChange::Live(delta))).await?;
-        }
-    }
-    for &id in &batch.dirty_watches {
-        refresh_watch(server, watches, id, outgoing).await?;
-    }
-    if let Some((stream, current)) = workspace_watch
-        && let Some((base, seq)) = batch.entity_span
-        && seq > *current
-    {
-        let change = resolve_entity_changes(server, &batch).await?;
-        send_note(
-            outgoing,
-            Notification::WorkspaceDelta(Delta {
-                stream: *stream,
-                base,
-                seq,
-                change,
-            }),
-        )
-        .await?;
-        *current = seq;
-    }
-    if workspace_watch.is_some() && batch.harnesses_dirty {
-        send_note(outgoing, Notification::HarnessesChanged(Empty {})).await?;
-    }
-    Ok(true)
-}
-
-async fn resolve_entity_changes(
-    server: &Server,
-    batch: &EventBatch,
-) -> Result<Vec<WorkspaceChange>> {
-    if batch.resync {
-        return Ok(vec![WorkspaceChange::Resync]);
-    }
-    let mut changes =
-        Vec::with_capacity(batch.projects.len() + batch.threads.len() + batch.delegations.len());
-    for (path, present) in &batch.projects {
-        if *present {
-            match server.workspace.read_project(path).await {
-                Ok(project) => changes.push(WorkspaceChange::ProjectUpsert {
-                    project: Box::new(project),
-                }),
-                Err(Error::NoProject(_)) => changes.push(WorkspaceChange::ProjectRemoved {
-                    project: path.clone(),
-                }),
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            changes.push(WorkspaceChange::ProjectRemoved {
-                project: path.clone(),
-            });
-        }
-    }
-    for (&draft, &present) in &batch.drafts {
-        match present.then_some(draft) {
-            Some(draft) => match server.workspace.read_draft(draft).await? {
-                Some(saved) => changes.push(WorkspaceChange::DraftUpsert {
-                    draft: Box::new(saved),
-                }),
-                None => changes.push(WorkspaceChange::DraftRemoved { draft }),
+impl Subscriptions {
+    async fn publish(&mut self, change: Change, notes: &mpsc::Sender<Message>) -> Result<()> {
+        match change {
+            Change::Committed(record) => match (&record.payload, record.thread) {
+                (Payload::Directory(change), None) => {
+                    if let Some(watch) = &mut self.workspace
+                        && record.seq > watch.seq
+                    {
+                        notes
+                            .send(delta_frame(
+                                "workspace.delta",
+                                watch.stream,
+                                watch.seq,
+                                record.seq,
+                                &[change],
+                            )?)
+                            .await?;
+                        watch.seq = record.seq;
+                    }
+                }
+                (Payload::Thread(change), Some(thread)) => {
+                    if let Some(watch) = self.watches.get_mut(&thread)
+                        && record.seq > watch.cursor.seq
+                    {
+                        let cursor = &mut watch.cursor;
+                        notes
+                            .send(delta_frame(
+                                "thread.delta",
+                                cursor.stream,
+                                cursor.seq,
+                                record.seq,
+                                change,
+                            )?)
+                            .await?;
+                        cursor.seq = record.seq;
+                    }
+                }
+                _ => unreachable!("journal payload and scope disagree"),
             },
-            None => changes.push(WorkspaceChange::DraftRemoved { draft }),
-        }
-    }
-    for (&thread, &present) in &batch.threads {
-        if present {
-            match server.workspace.read_thread_summary(thread).await? {
-                Some(summary) => changes.push(WorkspaceChange::ThreadUpsert {
-                    thread: Box::new(summary),
-                }),
-                None => changes.push(WorkspaceChange::ThreadRemoved { thread }),
+            Change::Watermark(seq) => {
+                self.observed = seq;
+                if let Some(watch) = &mut self.workspace
+                    && seq > watch.seq
+                {
+                    notes
+                        .send(delta_frame(
+                            "workspace.delta",
+                            watch.stream,
+                            watch.seq,
+                            seq,
+                            &[] as &[WorkspaceChange; 0],
+                        )?)
+                        .await?;
+                    watch.seq = seq;
+                }
             }
-        } else {
-            changes.push(WorkspaceChange::ThreadRemoved { thread });
-        }
-    }
-    for (task_id, &present) in &batch.delegations {
-        if present {
-            match server.workspace.child(*task_id, None).await? {
-                Some(task) => changes.push(WorkspaceChange::ChildUpsert {
-                    child: Box::new(server.delegations.wire(&task)),
-                }),
-                None => changes.push(WorkspaceChange::ChildRemoved { thread: *task_id }),
+            Change::Live { thread, update } => {
+                if let Some(watch) = self.watches.get_mut(&thread) {
+                    if update.revision <= watch.live_revision {
+                        return Ok(());
+                    }
+                    if watch.live_version == update.base
+                        && update.committed <= self.observed.max(watch.cursor.seq)
+                    {
+                        watch.live_revision = update.revision;
+                        update.delta.clone().apply(&mut watch.live);
+                        watch.live_version = update.next;
+                        send_preview(notes, &watch.cursor, update.delta.clone()).await?;
+                    } else {
+                        self.refresh_preview(thread, notes).await?;
+                    }
+                }
             }
-        } else {
-            changes.push(WorkspaceChange::ChildRemoved { thread: *task_id });
+            Change::Thread(thread) | Change::Settled(thread) => {
+                self.refresh_preview(thread, notes).await?;
+            }
+            Change::Harnesses if self.workspace.is_some() => {
+                send_note(notes, Notification::HarnessesChanged(Empty {})).await?;
+            }
+            Change::Harnesses => {}
         }
+        Ok(())
     }
-    Ok(changes)
+
+    async fn refresh_previews(&mut self, notes: &mpsc::Sender<Message>) -> Result<()> {
+        for (&thread, watch) in &mut self.watches {
+            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_preview(
+        &mut self,
+        thread: ThreadId,
+        notes: &mpsc::Sender<Message>,
+    ) -> Result<()> {
+        if let Some(watch) = self.watches.get_mut(&thread) {
+            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
+        }
+        Ok(())
+    }
+
+    async fn invalidate_directory(&mut self, notes: &mpsc::Sender<Message>) -> Result<()> {
+        if let Some(watch) = self.workspace.take() {
+            notes
+                .send(delta_frame(
+                    "workspace.delta",
+                    watch.stream,
+                    watch.seq,
+                    watch.seq,
+                    &[WorkspaceChange::Resync],
+                )?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn invalidate(&mut self, notes: &mpsc::Sender<Message>) -> Result<()> {
+        self.invalidate_directory(notes).await?;
+        for (_, watch) in self.watches.drain() {
+            let cursor = watch.cursor;
+            notes
+                .send(delta_frame(
+                    "thread.delta",
+                    cursor.stream,
+                    cursor.seq,
+                    cursor.seq,
+                    &ThreadChange::Reset,
+                )?)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+async fn refresh_preview(
+    workspace: &crate::workspace::Workspace,
+    observed: u64,
+    thread: ThreadId,
+    watch: &mut ThreadWatch,
+    notes: &mpsc::Sender<Message>,
+) -> Result<()> {
+    let (revision, version, committed, live) = workspace.live_snapshot(thread);
+    if committed > observed.max(watch.cursor.seq) {
+        return Ok(());
+    }
+    watch.live_revision = revision;
+    if live != watch.live {
+        let delta = viz_protocol::LiveDelta::between(watch.live.as_ref(), live.as_ref());
+        watch.live = live;
+        send_preview(notes, &watch.cursor, delta).await?;
+    }
+    watch.live_version = version;
+    Ok(())
+}
+
+async fn send_preview(
+    notes: &mpsc::Sender<Message>,
+    cursor: &WatchCursor,
+    delta: viz_protocol::LiveDelta,
+) -> Result<()> {
+    notes
+        .send(delta_frame(
+            "thread.delta",
+            cursor.stream,
+            cursor.seq,
+            cursor.seq,
+            &ThreadChange::Live(delta),
+        )?)
+        .await?;
+    Ok(())
 }
 
 struct CheckoutWatch {
     thread: ThreadId,
     repo: viz_git::Repository,
+    cwd: String,
     snapshot: viz_protocol::GitSnapshot,
     changes: broadcast::Receiver<Change>,
 }
@@ -594,7 +679,7 @@ impl SessionHandler<WatchGit> for CheckoutWatches {
             return Err(Error::unavailable("too many checkout subscriptions"));
         }
         let changes = self.server.workspace.subscribe();
-        let repo = self.server.workspace.git_repository(thread).await?;
+        let (cwd, repo) = self.server.workspace.git_binding(thread).await?;
         let status = self.server.workspace.git_status(&repo).await?;
         let snapshot = Snapshot {
             stream,
@@ -607,6 +692,7 @@ impl SessionHandler<WatchGit> for CheckoutWatches {
         self.pending = Some(CheckoutWatch {
             thread,
             repo,
+            cwd,
             snapshot: snapshot.clone(),
             changes,
         });
@@ -633,6 +719,7 @@ async fn watch_checkout(
     CheckoutWatch {
         thread,
         mut repo,
+        mut cwd,
         snapshot: mut previous,
         mut changes,
     }: CheckoutWatch,
@@ -660,21 +747,29 @@ async fn watch_checkout(
             },
             event = changes.recv() => {
                 match event {
-                    Ok(Change::Thread(id) | Change::Settled(id)) if id == thread => {}
+                    Ok(Change::Committed(record)) if record.thread == Some(thread) => {
+                        match &record.payload {
+                            Payload::Thread(ThreadChange::State(state)) if state.cwd != cwd => {}
+                            Payload::Thread(ThreadChange::Reset) => {
+                                let _ = send_note(&outgoing, git_delta(&mut previous, None)).await;
+                                break;
+                            }
+                            _ => continue,
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                     _ => continue,
                 }
-                match server.workspace.git_repository(thread).await {
-                    Ok(next) if next.identity() != repo.identity() => {
+                if let Ok((path, next)) = server.workspace.git_binding(thread).await {
+                    cwd = path;
+                    if next.identity() != repo.identity() {
                         repo = next;
                         watch = open_checkout_watch(&repo, thread, &cancel).await;
                     }
-                    Ok(_) => {}
-                    Err(_) => {
-                        let _ = send_note(&outgoing, git_delta(&mut previous, None)).await;
-                        break;
-                    }
+                } else {
+                    let _ = send_note(&outgoing, git_delta(&mut previous, None)).await;
+                    break;
                 }
             }
         }
@@ -825,13 +920,13 @@ async fn forward_peer(
 ) -> Result<()> {
     let ctx = CallCtx::operator(principal);
     let (peer_write, peer_read) = link.split();
-    session::run(socket, &server.stop, async |mut from_client, to_client, content_to_client| {
+    session::run(socket, &server.stop, async |mut from_client, to_client, _notes_to_client, content_to_client| {
         session::run_split(
             peer_write,
             peer_read,
             || PeerMessage::Ping(bytes::Bytes::new()),
             &server.stop,
-            async |from_peer, to_peer, content_to_peer| {
+            async |from_peer, to_peer, _notes_to_peer, content_to_peer| {
                 let upstream = async {
                     while let Some(text) = from_client.control.recv().await {
                         if let Ok(request) = parse_request(text.as_bytes())

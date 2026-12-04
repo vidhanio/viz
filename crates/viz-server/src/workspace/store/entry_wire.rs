@@ -113,6 +113,16 @@ pub(in crate::workspace) fn live_preview(mut live: LiveTurn) -> LiveTurn {
     for entry in &mut live.entries {
         let _ = segment_preview(entry);
     }
+    let mut budget = limits::FIRST_PAGE_WIRE_BYTES;
+    live.entries.retain(|entry| {
+        let bytes = serialized_len(entry) + 1;
+        if bytes <= budget {
+            budget -= bytes;
+            true
+        } else {
+            false
+        }
+    });
     live
 }
 

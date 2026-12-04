@@ -204,9 +204,10 @@ pub(super) fn queued(s: &mut Desktop) {
         ]
         .into_iter()
         .enumerate()
-        .map(|(index, text)| viz_client::protocol::QueuedInput {
+        .map(|(index, text)| viz_client::protocol::QueuedInputSummary {
             run: viz_client::protocol::RunId::from_u128(900 + index as u128),
-            prompt: Prompt::new(text),
+            text: text.into(),
+            attachments: 0,
         })
         .collect();
     }

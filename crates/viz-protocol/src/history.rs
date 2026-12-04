@@ -105,6 +105,8 @@ pub struct EntryPage {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct Entry {
     pub id: EntryId,
+    /// Revision of this row, incremented when a tool record is replaced.
+    pub rev: u64,
     /// Full stored JSON byte size when this entry was trimmed for wire
     /// projection; retrieve the complete stored row over the content plane via
     /// `ContentRequest::GetEntry`.

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) use self::{
-    entry_wire::{live_preview, read_entry_chunk},
+    entry_wire::{live_preview, read_entry_chunk, serialized_len},
     lifecycle::lifecycle,
     projects::{
         ProjectRow, StoredProject, directory, path_text, project_at, project_rows, thread_worktree,
@@ -25,8 +25,7 @@ pub(super) use self::{
         thread_row, thread_rows, touch, updated,
     },
     transcript::{
-        PreparedEntry, Publication, Publisher, append_entry, entries, entries_after,
-        latest_entry_id, search,
+        PreparedEntry, Publication, Publisher, append_entry, changed_entry, entries, search,
     },
 };
 use crate::error::Error;

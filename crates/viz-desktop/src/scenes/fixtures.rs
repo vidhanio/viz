@@ -53,6 +53,7 @@ pub(super) fn seed_workspace(s: &mut Desktop) {
         Some((
             THREAD,
             Box::new(ThreadSnapshot {
+                resumed: false,
                 page: sample_page(&[]),
                 state: thread_state(),
             }),
@@ -94,6 +95,7 @@ fn connect(
                 stream: StreamId(1),
                 seq: 1,
                 state: WorkspaceSnapshot {
+                    draft_summaries: Vec::new(),
                     projects,
                     drafts: Vec::new(),
                     threads,

@@ -1,6 +1,9 @@
 //! JSON-RPC and binary transfers on one WebSocket.
 
-use std::sync::{Arc, atomic::AtomicU64};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, atomic::AtomicU64},
+};
 
 use bytes::Bytes;
 use serde_json::Value;
@@ -10,12 +13,11 @@ use viz_protocol::{ContentResponse, decode_content_frame_offset, rpc::Response};
 
 use crate::{
     Endpoint, Error, PeerIdentity, Result,
-    protocol::{Hello, Method, Notification},
+    protocol::{Hello, Method, Notification, StreamId},
     transport::{self, Pending, RpcReply, Transport},
 };
 
-/// Bounded incoming notification queue capacity before triggering a reconnect
-/// resync.
+/// The receive pump never waits for subscription consumers.
 const NOTIFICATION_CAPACITY: usize = 1024;
 
 /// A connected client. Cheap to clone; calls may run concurrently.
@@ -44,13 +46,83 @@ pub struct Connection {
     /// Handle for calls.
     pub client: Client,
     /// Notifications pushed by the server. Ends when the connection closes.
-    pub notifications: mpsc::Receiver<Notification>,
+    pub notifications: Notifications,
     /// The serving environment, from the upgrade response.
     pub hello: Hello,
     /// Whether the server shares this process's machine, so workspace paths in
     /// its replies name files on the local filesystem. False when either side
     /// lacks a machine identifier, since locality cannot then be established.
     pub same_host: bool,
+}
+
+/// Dropped notification identities. A pathological number of distinct stale
+/// identities can be coalesced into one invalidation.
+#[derive(Debug, Default)]
+pub struct NotificationGap {
+    streams: HashSet<StreamId>,
+    all: bool,
+    pub harnesses: bool,
+}
+
+impl NotificationGap {
+    fn record(&mut self, note: Notification) {
+        let stream = match note {
+            Notification::WorkspaceDelta(delta) => delta.stream,
+            Notification::ThreadDelta(delta) => delta.stream,
+            Notification::GitDelta(delta) => delta.stream,
+            Notification::HarnessesChanged(_) => {
+                self.harnesses = true;
+                return;
+            }
+        };
+        if !self.all {
+            self.streams.insert(stream);
+            if self.streams.len() > NOTIFICATION_CAPACITY {
+                self.streams.clear();
+                self.all = true;
+            }
+        }
+    }
+
+    /// Whether an update for this stream may have been dropped.
+    #[must_use]
+    pub fn affects(&self, stream: StreamId) -> bool {
+        self.all || self.streams.contains(&stream)
+    }
+}
+
+#[derive(Debug)]
+pub enum NotificationEvent {
+    Note(Notification),
+    Lagged(NotificationGap),
+}
+
+#[derive(Debug)]
+pub struct Notifications {
+    inbox: mpsc::Receiver<Notification>,
+    dropped: Arc<Mutex<NotificationGap>>,
+}
+
+impl Notifications {
+    /// Reads the next notification or invalidation. The queue can lag while
+    /// RPC replies continue to be routed independently.
+    pub async fn recv(&mut self) -> Option<NotificationEvent> {
+        {
+            let mut gap = self
+                .dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gap.all || gap.harnesses || !gap.streams.is_empty() {
+                return Some(NotificationEvent::Lagged(std::mem::take(&mut *gap)));
+            }
+        }
+        self.inbox.recv().await.map(NotificationEvent::Note)
+    }
+}
+
+struct NotificationSender {
+    queue: mpsc::Sender<Notification>,
+    dropped: Arc<Mutex<NotificationGap>>,
 }
 
 const _: () = {
@@ -96,8 +168,15 @@ impl Client {
         environment: Option<&str>,
         peer: Option<PeerIdentity<'_>>,
     ) -> Result<Connection> {
-        let (notify_tx, notifications) = mpsc::channel(NOTIFICATION_CAPACITY);
-        let notify_tx = peer.is_none().then_some(notify_tx);
+        let (queue, inbox) = mpsc::channel(NOTIFICATION_CAPACITY);
+        let dropped = Arc::new(Mutex::new(NotificationGap::default()));
+        let notifications = Notifications {
+            inbox,
+            dropped: Arc::clone(&dropped),
+        };
+        let notify_tx = peer
+            .is_none()
+            .then_some(NotificationSender { queue, dropped });
         let (transport, hello) =
             Transport::connect(endpoint, environment, peer, move |message, pending| {
                 dispatch(message, pending, notify_tx.as_ref())
@@ -185,7 +264,7 @@ impl Client {
 fn dispatch(
     message: Message,
     pending: &Pending<u64, Reply>,
-    notifications: Option<&mpsc::Sender<Notification>>,
+    notifications: Option<&NotificationSender>,
 ) -> bool {
     let text = match message {
         Message::Text(text) => text,
@@ -228,11 +307,14 @@ fn dispatch(
     {
         match serde_json::from_value(value) {
             Ok(notification) => {
-                if let Err(mpsc::error::TrySendError::Full(_)) =
-                    notifications.try_send(notification)
+                let mut gap = notifications
+                    .dropped
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(mpsc::error::TrySendError::Full(dropped)) =
+                    notifications.queue.try_send(notification)
                 {
-                    tracing::warn!("client notification queue overflowed; closing to resync");
-                    return false;
+                    gap.record(dropped);
                 }
             }
             Err(error) => tracing::debug!(

@@ -56,3 +56,17 @@ pub struct SaveDraft {
 pub struct DeleteDraft {
     pub draft: DraftId,
 }
+
+/// Directory metadata. The prompt is loaded separately when needed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftSummary {
+    pub id: DraftId,
+    pub thread: Option<ThreadId>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadDraft {
+    pub draft: DraftId,
+}

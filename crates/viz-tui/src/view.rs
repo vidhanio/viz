@@ -320,7 +320,7 @@ fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = queue
         .iter()
         .map(|input| {
-            let text = input.prompt.display_text().replace('\n', " ");
+            let text = input.text.replace('\n', " ");
             Line::from(vec![
                 Span::styled("  ⧗ ", theme::dim()),
                 Span::styled(truncate(&text, room), theme::dim()),

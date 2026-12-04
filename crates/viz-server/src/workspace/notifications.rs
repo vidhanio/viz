@@ -7,7 +7,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use tokio::sync::broadcast;
@@ -19,22 +22,10 @@ use crate::{
     wire::{LiveTurn, ThreadId},
 };
 
-/// One committed entity change advancing the workspace's monotonic revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EntityChange {
-    ThreadUpsert(ThreadId),
-    ThreadRemoved(ThreadId),
-    ProjectUpsert(String),
-    ProjectRemoved(String),
-    DraftUpsert(viz_protocol::DraftId),
-    DraftRemoved(viz_protocol::DraftId),
-    ChildUpsert(ThreadId),
-    ChildRemoved(ThreadId),
-    Resync,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) enum Change {
+    Committed(Arc<super::journal::Record>),
+    Watermark(u64),
     /// Live uncommitted ACP tail delta for a watched thread (zero SQLite or Git
     /// work required on delivery).
     Live {
@@ -45,12 +36,6 @@ pub(crate) enum Change {
     Thread(ThreadId),
     /// A run settled on `thread` (wakes `wait_run` and refreshes watchers).
     Settled(ThreadId),
-    /// Committed workspace directory mutation advancing `rev` from `base_rev`.
-    Entity {
-        base_rev: u64,
-        rev: u64,
-        change: EntityChange,
-    },
     Harnesses,
 }
 
@@ -59,6 +44,7 @@ pub(crate) enum Change {
 pub(crate) struct LiveUpdate {
     pub base: u64,
     pub revision: u64,
+    pub committed: u64,
     pub next: u64,
     pub delta: LiveDelta,
 }
@@ -88,7 +74,7 @@ impl Drop for WatchLease {
 struct Views {
     /// Trimmed live snapshot per thread (computed once at publish time instead
     /// of re-trimming per watcher).
-    preview_live: HashMap<ThreadId, (u64, LiveTurn)>,
+    preview_live: HashMap<ThreadId, (u64, u64, LiveTurn)>,
     live_revision: u64,
     watches: HashMap<ThreadId, usize>,
 }
@@ -96,15 +82,15 @@ struct Views {
 pub(super) struct Updates {
     changes: broadcast::Sender<Change>,
     views: Mutex<Views>,
-    rev: Mutex<u64>,
+    committed: Arc<AtomicU64>,
 }
 
-impl Default for Updates {
-    fn default() -> Self {
+impl Updates {
+    pub(super) fn new(changes: broadcast::Sender<Change>, committed: Arc<AtomicU64>) -> Self {
         Self {
-            changes: broadcast::channel(1024).0,
+            changes,
             views: Mutex::default(),
-            rev: Mutex::new(1),
+            committed,
         }
     }
 }
@@ -116,16 +102,19 @@ impl Updates {
         let preview = live.map(store::live_preview);
         let mut views = self.views.lock().expect("workspace lock poisoned");
         let prior = views.preview_live.get(&thread);
-        let base = prior.map_or(0, |(version, _)| *version);
-        let prior = prior.map(|(_, live)| live);
+        let base = prior.map_or(0, |(version, _, _)| *version);
+        let prior = prior.map(|(_, _, live)| live);
         if prior == preview.as_ref() {
             return None;
         }
         let delta = LiveDelta::between(prior, preview.as_ref());
+        let committed = self.committed.load(Ordering::Acquire);
         views.live_revision += 1;
         let revision = views.live_revision;
         let next = if let Some(preview) = preview {
-            views.preview_live.insert(thread, (revision, preview));
+            views
+                .preview_live
+                .insert(thread, (revision, committed, preview));
             revision
         } else {
             views.preview_live.remove(&thread);
@@ -135,24 +124,25 @@ impl Updates {
         Some(Arc::new(LiveUpdate {
             base,
             revision,
+            committed,
             next,
             delta,
         }))
     }
 
     pub(super) fn latest(&self, thread: ThreadId) -> Option<LiveTurn> {
-        self.live_snapshot(thread).2
+        self.live_snapshot(thread).3
     }
 
     /// Reads the source watermark, baseline identity, and live value
     /// atomically.
-    pub(super) fn live_snapshot(&self, thread: ThreadId) -> (u64, u64, Option<LiveTurn>) {
+    pub(super) fn live_snapshot(&self, thread: ThreadId) -> (u64, u64, u64, Option<LiveTurn>) {
         let views = self.views.lock().expect("thread views poisoned");
-        let (version, live) = views
-            .preview_live
-            .get(&thread)
-            .map_or((0, None), |(version, live)| (*version, Some(live.clone())));
-        (views.live_revision, version, live)
+        let (version, committed, live) = views.preview_live.get(&thread).map_or_else(
+            || (0, self.committed.load(Ordering::Acquire), None),
+            |(version, committed, live)| (*version, *committed, Some(live.clone())),
+        );
+        (views.live_revision, version, committed, live)
     }
 
     pub(super) fn remove(&self, thread: ThreadId) {
@@ -189,22 +179,11 @@ impl Workspace {
     /// it after its commit, from the writer thread, so a revision read after a
     /// write returns covers that write.
     pub(crate) fn revision(&self) -> u64 {
-        *self.updates.rev.lock().expect("workspace lock poisoned")
+        self.journal.revision()
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Change> {
         self.updates.changes.subscribe()
-    }
-
-    pub(crate) fn emit_entity(&self, change: EntityChange) {
-        let mut rev = self.updates.rev.lock().expect("workspace lock poisoned");
-        let base_rev = *rev;
-        *rev += 1;
-        let _ = self.updates.changes.send(Change::Entity {
-            base_rev,
-            rev: *rev,
-            change,
-        });
     }
 
     pub(super) fn live_delta(&self, thread: ThreadId, update: Arc<LiveUpdate>) {
@@ -214,8 +193,6 @@ impl Workspace {
     pub(super) fn changed(&self, thread: Option<ThreadId>) {
         if let Some(thread) = thread {
             let _ = self.updates.changes.send(Change::Thread(thread));
-        } else {
-            self.emit_entity(EntityChange::Resync);
         }
     }
 
@@ -224,26 +201,11 @@ impl Workspace {
     }
 
     pub(super) fn relist(&self, thread: ThreadId) {
-        let _ = self.updates.changes.send(Change::Thread(thread));
-        self.emit_entity(EntityChange::ThreadUpsert(thread));
+        self.changed(Some(thread));
     }
 
     pub(super) fn settled(&self, thread: ThreadId) {
         let _ = self.updates.changes.send(Change::Settled(thread));
-        self.emit_entity(EntityChange::ThreadUpsert(thread));
-    }
-
-    pub(super) fn thread_removed(&self, thread: ThreadId) {
-        let _ = self.updates.changes.send(Change::Settled(thread));
-        self.emit_entity(EntityChange::ThreadRemoved(thread));
-    }
-
-    pub(super) fn project_changed(&self, path: String) {
-        self.emit_entity(EntityChange::ProjectUpsert(path));
-    }
-
-    pub(super) fn project_removed(&self, path: String) {
-        self.emit_entity(EntityChange::ProjectRemoved(path));
     }
 
     /// Counts an app watching `thread`, which also reads it.

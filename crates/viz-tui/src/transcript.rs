@@ -7,7 +7,7 @@
 //! (`/diff`, `/session`, banners), eager history buffering, OSC 133 marks, and
 //! per-item wrapped ANSI row caches on top.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ratatui::text::Line;
 use viz_client::protocol::{
@@ -90,7 +90,7 @@ pub struct Transcript {
     core: ClientTranscript,
     notes: Vec<AnchoredNote>,
     caches: HashMap<String, ItemCache>,
-    requested_hydrates: HashSet<EntryId>,
+    requested_hydrates: HashMap<EntryId, u64>,
     history: History,
     /// Older pages fetched so far, oldest first. They splice once the oldest
     /// arrives so the terminal redraws its scrollback once rather than per
@@ -122,7 +122,19 @@ impl Transcript {
     /// merging new entries and tool updates without discarding hydrated
     /// payloads or interleaved TUI-local notes. The first baseline, or one
     /// arriving while older history was loading, asks for the page before it.
-    pub fn baseline(&mut self, page: EntryPage, live: Option<&LiveTurn>) -> Ingested {
+    pub fn baseline(
+        &mut self,
+        page: EntryPage,
+        live: Option<&LiveTurn>,
+        resumed: bool,
+    ) -> Ingested {
+        if !resumed {
+            self.core = ClientTranscript::default();
+            self.caches.clear();
+            self.requested_hydrates.clear();
+            self.history = History::Unknown;
+            self.older.clear();
+        }
         let mut ingested = self.append(page.entries);
         self.core.sync_acp(live);
         match self.history {
@@ -170,7 +182,7 @@ impl Transcript {
         let mut ingested = Ingested::default();
         let batch: Vec<Entry> = entries
             .into_iter()
-            .filter(|entry| !self.core.has_entry(entry.id))
+            .filter(|entry| entry.rev > 0 || !self.core.has_entry(entry.id))
             .collect();
         for entry in &batch {
             match &entry.data {
@@ -204,7 +216,10 @@ impl Transcript {
 
     fn collect_auto_hydrates(&mut self, ingested: &mut Ingested) {
         for (entry_id, size) in self.core.partial_entries() {
-            if needs_auto_hydrate(Some(size)) && self.requested_hydrates.insert(entry_id) {
+            let revision = self.core.entry_revision(entry_id).unwrap_or(0);
+            if needs_auto_hydrate(Some(size))
+                && self.requested_hydrates.insert(entry_id, revision) != Some(revision)
+            {
                 ingested.hydrate.push(HydrateRequest { entry: entry_id });
             }
         }
@@ -212,8 +227,8 @@ impl Transcript {
 
     /// Replaces a stored entry with its hydrated full content in place,
     /// returning any newly complete answer text.
-    pub fn hydrate(&mut self, entry_id: EntryId, data: EntryData) -> Option<String> {
-        if self.core.apply_loaded_entry(entry_id, data) {
+    pub fn hydrate(&mut self, entry_id: EntryId, rev: u64, data: EntryData) -> Option<String> {
+        if self.core.apply_hydration(entry_id, rev, data) {
             self.core.last_answer().map(str::to_owned)
         } else {
             None
@@ -410,6 +425,7 @@ mod tests {
 
     fn entry(n: u128, data: EntryData) -> Entry {
         Entry {
+            rev: 0,
             id: id(n),
             full: None,
             data,
@@ -532,6 +548,7 @@ mod tests {
                 Some(id(5)),
             ),
             None,
+            false,
         );
         assert_eq!(ingested.older, Some(id(5)));
 
@@ -571,7 +588,7 @@ mod tests {
         assert!(at("oldest") < at("middle"));
         assert!(at("middle") < at("newest"));
 
-        let resync = transcript.baseline(page(Vec::new(), Some(id(5))), None);
+        let resync = transcript.baseline(page(Vec::new(), Some(id(5))), None, true);
         assert!(resync.older.is_none(), "complete history is not refetched");
     }
 
@@ -583,16 +600,17 @@ mod tests {
             EntryData::Transcript(tool("t:0", 0, ToolCallStatus::Completed, Some("prefix"))),
         );
         trimmed.full = Some(2_000);
-        let ingested = transcript.baseline(page(vec![trimmed.clone()], None), None);
+        let ingested = transcript.baseline(page(vec![trimmed.clone()], None), None, false);
         assert_eq!(ingested.hydrate.len(), 1);
         transcript.push_note(vec![Line::from("local note")]);
         transcript.hydrate(
             id(1),
+            0,
             EntryData::Transcript(tool("t:0", 0, ToolCallStatus::Completed, Some("full body"))),
         );
 
         let second = entry(2, EntryData::Transcript(text("t:1", 1, "second")));
-        let resync = transcript.baseline(page(vec![trimmed, second], None), None);
+        let resync = transcript.baseline(page(vec![trimmed, second], None), None, true);
         assert!(
             resync.hydrate.is_empty(),
             "already-hydrated entry must not be re-fetched on resync"

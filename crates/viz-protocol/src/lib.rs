@@ -45,7 +45,9 @@ pub use content::{
     CONTENT_PROTOCOL_VERSION, ContentFrameError, ContentRequest, ContentResponse, ContentVariant,
     decode_content_frame_offset, encode_content_frame,
 };
-pub use drafts::{DeleteDraft, Draft, DraftLaunch, DraftTarget, SaveDraft};
+pub use drafts::{
+    DeleteDraft, Draft, DraftLaunch, DraftSummary, DraftTarget, ReadDraft, SaveDraft,
+};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField, question_fields};
@@ -61,7 +63,7 @@ pub use history::{
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
-    InvalidKey, LegacyTaskId, ProjectId, RunId, ThreadId,
+    InvalidKey, JournalEpoch, LegacyTaskId, ProjectId, RunId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, FormValue, RequestAnswer, RequestBody, RequestState, RunRequest,
@@ -82,13 +84,13 @@ pub use requests::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
-    Delta, GitSnapshot, Snapshot, StreamId, ThreadChange, ThreadSnapshot, WatchWorkspace,
-    WorkspaceSnapshot,
+    Delta, GitSnapshot, JournalCursor, Snapshot, StreamId, ThreadChange, ThreadSnapshot, WatchPage,
+    WatchWorkspace, WorkspaceSnapshot,
 };
 pub use threads::{
     CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread, Launched,
-    ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement, SlashCommand,
-    ThreadList, ThreadState, ThreadStatus, ThreadSummary,
+    ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement, QueuedInputSummary,
+    SlashCommand, ThreadList, ThreadState, ThreadStatus, ThreadSummary,
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
@@ -101,7 +103,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -275,6 +277,7 @@ macro_rules! with_methods {
             workspace $crate::StopThread => "thread.stop", Empty, OP_PEER;
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
+            workspace $crate::ReadDraft => "draft.read", Option<Draft>, OP;
             workspace $crate::SaveDraft => "draft.save", Empty, OP, revisioned;
             workspace $crate::DeleteDraft => "draft.delete", Empty, OP, revisioned;
             workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
@@ -293,8 +296,8 @@ macro_rules! with_methods {
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
             workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
             workspace $crate::RemoveQueuedInput => "thread.dequeue", QueuedInput, OP_PEER;
-            session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
-            session $crate::WatchWorkspace => "workspace.watch", Snapshot<WorkspaceSnapshot>, OP;
+            session $crate::Watch => "thread.watch", WatchPage<ThreadSnapshot, ThreadChange>, OP;
+            session $crate::WatchWorkspace => "workspace.watch", WatchPage<Vec<WorkspaceChange>, WorkspaceChange>, OP;
             session $crate::Unwatch => "thread.unwatch", Empty, OP;
             workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
             workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;

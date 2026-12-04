@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use viz_client::{
     protocol::{
-        ChildThread, EntryAnchor, EntryId, GitBranch, Harness, Project, ThreadId, ThreadState,
-        ThreadSummary, Worktree,
+        EntryAnchor, EntryId, GitBranch, Harness, Project, ThreadId, ThreadState, ThreadSummary,
+        Worktree,
     },
     workspace::WorkspaceReplica,
 };
@@ -99,11 +99,6 @@ impl EnvState {
         self.workspace.set_projects(projects);
     }
 
-    /// Removes a project and returns its prior position and value for rollback.
-    pub fn remove_project(&mut self, path: &str) -> Option<(usize, Project)> {
-        self.workspace.remove_project(path)
-    }
-
     /// Looks up a project by its absolute path.
     #[must_use]
     pub fn project(&self, path: &str) -> Option<&Project> {
@@ -126,21 +121,7 @@ impl EnvState {
         self.workspace.set_threads(threads);
     }
 
-    /// Inserts or replaces a project and keeps display order sorted by
-    /// `(name, path)`.
-    pub fn upsert_project(&mut self, project: Project) {
-        self.workspace.upsert_project(project);
-    }
-
-    /// Inserts or updates a single thread summary in place without rebuilding
-    /// the whole workspace snapshot.
-    pub fn upsert_thread(&mut self, thread: ThreadSummary) {
-        self.workspace.upsert_thread(thread);
-    }
-
-    /// Removes one thread summary and any desktop-local state for it.
-    pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
-        let removed = self.workspace.remove_thread(id)?;
+    pub fn forget_thread_view(&mut self, id: ThreadId) {
         self.local.folds.remove(&id);
         self.local.prompt_history.remove(&id);
         self.local.drafts.remove(&id);
@@ -151,7 +132,6 @@ impl EnvState {
         {
             self.open_thread = None;
         }
-        Some(removed)
     }
 
     /// Inserts a checkout slot for `project` while keeping [`Self::checkouts`]
@@ -181,16 +161,6 @@ impl EnvState {
                 history.drain(..excess);
             }
         }
-    }
-
-    /// Inserts or updates a single delegated task (newest first on insert).
-    pub fn upsert_child(&mut self, task: ChildThread) {
-        self.workspace.upsert_child(task);
-    }
-
-    /// Removes a delegated task by id.
-    pub fn remove_child(&mut self, id: ThreadId) {
-        self.workspace.remove_child(id);
     }
 
     /// Looks up a thread summary by id.

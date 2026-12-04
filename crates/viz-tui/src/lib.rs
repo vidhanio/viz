@@ -626,14 +626,14 @@ async fn hydrate(
     client: &Client,
     thread: ThreadId,
     payload: EntryId,
-) -> Result<Box<EntryData>, String> {
+) -> Result<(u64, Box<EntryData>), String> {
     let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
-    let bytes = client
-        .get_entry(thread, payload, limit)
+    let (rev, bytes) = client
+        .get_entry_revisioned(thread, payload, limit)
         .await
         .map_err(|error| viz_client::report(&error))?;
     serde_json::from_slice::<EntryData>(&bytes)
-        .map(Box::new)
+        .map(|data| (rev, Box::new(data)))
         .map_err(|error| viz_client::report(&error))
 }
 

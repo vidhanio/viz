@@ -1,13 +1,10 @@
 //! Unsent thread and launch drafts.
 
-use std::sync::Arc;
-
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{Draft, DraftId, DraftTarget, ThreadId};
 
 use super::{
     Workspace,
-    notifications::EntityChange,
     store::{self, from_json, json},
 };
 use crate::error::Error;
@@ -45,27 +42,24 @@ pub(super) fn thread_draft_id(db: &Connection, thread: ThreadId) -> Result<Optio
         .optional()?)
 }
 
+pub(super) fn read_draft(db: &Connection, draft: DraftId) -> Result<Option<Draft>, Error> {
+    db.prepare_cached("SELECT id, thread, launch, prompt, updated_at FROM drafts WHERE id = ?1")?
+        .query_row([draft], raw)
+        .optional()?
+        .map(decode)
+        .transpose()
+}
+
 impl Workspace {
     pub(crate) async fn read_draft(&self, draft: DraftId) -> Result<Option<Draft>, Error> {
-        self.db
-            .read(move |db| {
-                db.prepare_cached(
-                    "SELECT id, thread, launch, prompt, updated_at FROM drafts WHERE id = ?1",
-                )?
-                .query_row([draft], raw)
-                .optional()?
-                .map(decode)
-                .transpose()
-            })
-            .await
+        self.db.read(move |db| read_draft(db, draft)).await
     }
 
     /// Saves a draft. A thread keeps one draft, so saving another replaces it.
-    pub(crate) async fn save_draft(self: &Arc<Self>, draft: Draft) -> Result<(), Error> {
-        let ws = Arc::clone(self);
+    pub(crate) async fn save_draft(&self, draft: Draft) -> Result<(), Error> {
         self.db
             .write(move |tx| {
-                let (thread, launch, replaced) = match &draft.target {
+                let (thread, launch) = match &draft.target {
                     DraftTarget::Thread { thread } => {
                         store::require_thread(tx, *thread)?;
                         let replaced =
@@ -73,9 +67,9 @@ impl Workspace {
                         if let Some(previous) = replaced {
                             tx.execute("DELETE FROM drafts WHERE id = ?1", [previous])?;
                         }
-                        (Some(*thread), None, replaced)
+                        (Some(*thread), None)
                     }
-                    DraftTarget::Launch(launch) => (None, Some(json(launch)?), None),
+                    DraftTarget::Launch(launch) => (None, Some(json(launch)?)),
                 };
                 tx.execute(
                     "INSERT INTO drafts (id, thread, launch, prompt, updated_at)
@@ -91,35 +85,42 @@ impl Workspace {
                         draft.updated_at
                     ],
                 )?;
-                let id = draft.id;
-                tx.after(move || {
-                    if let Some(previous) = replaced {
-                        ws.emit_entity(EntityChange::DraftRemoved(previous));
-                    }
-                    ws.emit_entity(EntityChange::DraftUpsert(id));
-                });
                 Ok(())
             })
             .await
     }
 
-    pub(crate) async fn delete_draft(self: &Arc<Self>, draft: DraftId) -> Result<(), Error> {
-        let ws = Arc::clone(self);
+    pub(crate) async fn delete_draft(&self, draft: DraftId) -> Result<(), Error> {
         self.db
             .write(move |tx| {
                 tx.execute("DELETE FROM drafts WHERE id = ?1", [draft])?;
-                tx.after(move || ws.emit_entity(EntityChange::DraftRemoved(draft)));
                 Ok(())
             })
             .await
     }
 }
 
-pub(super) fn list_drafts(db: &Connection) -> Result<Vec<Draft>, Error> {
-    db.prepare_cached(
-        "SELECT id, thread, launch, prompt, updated_at FROM drafts ORDER BY updated_at DESC",
-    )?
-    .query_map([], raw)?
-    .map(|row| decode(row?))
-    .collect()
+fn summary_row(row: &Row<'_>) -> rusqlite::Result<viz_protocol::DraftSummary> {
+    Ok(viz_protocol::DraftSummary {
+        id: row.get(0)?,
+        thread: row.get(1)?,
+        updated_at: row.get(2)?,
+    })
+}
+
+pub(super) fn summaries(db: &Connection) -> Result<Vec<viz_protocol::DraftSummary>, Error> {
+    Ok(db
+        .prepare_cached("SELECT id, thread, updated_at FROM drafts ORDER BY updated_at DESC")?
+        .query_map([], summary_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn summary(
+    db: &Connection,
+    draft: DraftId,
+) -> Result<Option<viz_protocol::DraftSummary>, Error> {
+    Ok(db
+        .prepare_cached("SELECT id, thread, updated_at FROM drafts WHERE id = ?1")?
+        .query_row([draft], summary_row)
+        .optional()?)
 }

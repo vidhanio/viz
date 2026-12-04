@@ -1,13 +1,13 @@
 //! Messages waiting in the thread's queue for the running turn to stop.
 
-use viz_client::protocol::{QueuedInput, RunId, ThreadId};
+use viz_client::protocol::{QueuedInput, QueuedInputSummary, RunId, ThreadId};
 
 use super::{App, Choice, Effect, Job};
 use crate::picker::{Item, Picker};
 
 impl App {
     /// The selected thread's queued inputs, oldest first.
-    pub fn queue(&self) -> &[QueuedInput] {
+    pub fn queue(&self) -> &[QueuedInputSummary] {
         self.state
             .as_ref()
             .map_or(&[], |state| state.queue.as_slice())
@@ -21,8 +21,8 @@ impl App {
         }
         let mut items = Vec::new();
         for input in self.queue() {
-            let text = input.prompt.display_text();
-            let attachments = input.prompt.attachments().count();
+            let text = input.text.clone();
+            let attachments = input.attachments;
             if attachments == 0 {
                 items.push(Item {
                     label: text.clone(),
@@ -58,7 +58,7 @@ impl App {
             self.flash("Nothing is queued");
             return;
         };
-        if input.prompt.attachments().next().is_some() {
+        if input.attachments != 0 {
             self.flash("Attachments can't be edited here: /queue to remove it");
             return;
         }
@@ -134,7 +134,7 @@ mod tests {
             live: None,
             usage: None,
             requests: Vec::new(),
-            queue: vec![queued("first", 1), queued("second", 2)],
+            queue: vec![queued("first", 1).into(), queued("second", 2).into()],
             held: false,
         });
         app.take_effects();

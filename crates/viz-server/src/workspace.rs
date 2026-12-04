@@ -14,6 +14,7 @@ mod folders;
 mod git;
 mod harnesses;
 mod import;
+pub(crate) mod journal;
 mod notifications;
 mod projects;
 mod reconcile;
@@ -46,7 +47,7 @@ pub(crate) use self::{
     blobs::StagedUpload,
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
-    notifications::{Change, EntityChange, LiveUpdate, WatchLease},
+    notifications::{Change, WatchLease},
     reconcile::SweepError,
 };
 use self::{
@@ -56,7 +57,7 @@ use self::{
 use crate::{
     config::{Config, HarnessConfig},
     error::Error,
-    wire::{Entry, EntryPage, ThreadState, WaitResult},
+    wire::{EntryPage, ThreadState, WaitResult},
     workspace::decisions::placement::Checkout,
 };
 
@@ -64,6 +65,7 @@ pub(crate) struct Workspace {
     /// Concurrent WAL reader pool paired with a serialized synchronous SQLite
     /// writer thread.
     pub(crate) db: Database,
+    pub(crate) journal: Arc<journal::Journal>,
     /// The lock on the state directory, held for the server's lifetime.
     state: state_dir::StateDir,
     /// The database file opened at startup; cleanup refuses to run against
@@ -181,8 +183,13 @@ impl Workspace {
         let leases = Arc::new(ResourceLeases::default());
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
         let path = state.database().to_owned();
+        let journal = Arc::new(journal::Journal::new(
+            config.environment.clone(),
+            &config.harnesses,
+        ));
+        let writer_journal = Arc::clone(&journal);
         let (db, identity) = tokio::task::spawn_blocking(move || {
-            let db = Database::open(&path)?;
+            let db = Database::open(&path, writer_journal)?;
             let identity =
                 state_dir::DbIdentity::of(&path).map_err(|source| OpenError::Resolve {
                     path: path.clone(),
@@ -199,8 +206,13 @@ impl Workspace {
         db.write(|tx| runs::recover(tx))
             .await
             .map_err(OpenError::Recover)?;
+        let updates = Arc::new(Updates::new(
+            journal.updates.clone(),
+            Arc::clone(&journal.seq),
+        ));
         Ok(Arc::new(Self {
             db,
+            journal,
             state,
             identity,
             environment: config.environment.clone(),
@@ -212,7 +224,7 @@ impl Workspace {
             worktrees,
             default_harness: config.default_harness.clone(),
             harnesses: config.harnesses.clone(),
-            updates: Arc::new(Updates::default()),
+            updates,
             workers: Arc::new(Workers::default()),
             reservations: Arc::new(git::Reservations::default()),
             requests: Arc::new(Requests::default()),
@@ -241,28 +253,20 @@ impl Workspace {
         Ok(projects(rows).await)
     }
 
-    /// Everything a workspace watch starts from, read in one snapshot, and the
-    /// revision it covers.
-    pub(crate) async fn snapshot(&self) -> Result<WorkspaceState, Error> {
-        let rev = self.revision();
-        let (rows, drafts, records, delegated) = self
-            .db
-            .read(|db| {
-                Ok((
-                    store::project_rows(db)?,
-                    drafts::list_drafts(db)?,
-                    store::thread_rows(db, None, None)?,
-                    delegations::all_children(db)?,
-                ))
-            })
-            .await?;
-        Ok(WorkspaceState {
-            rev,
-            projects: projects(rows).await,
-            drafts,
-            threads: self.summaries(records).await,
-            delegated,
-        })
+    /// The frozen directory and its cursor are read in the same WAL snapshot.
+    pub(crate) async fn snapshot(
+        &self,
+    ) -> Result<
+        (
+            viz_protocol::JournalCursor,
+            Vec<viz_protocol::WorkspaceChange>,
+        ),
+        Error,
+    > {
+        let journal = Arc::clone(&self.journal);
+        self.db
+            .read(move |db| Ok((journal.cursor(db)?, journal.directory(db)?)))
+            .await
     }
 
     pub(crate) async fn read_project(&self, path: &str) -> Result<crate::wire::Project, Error> {
@@ -272,26 +276,6 @@ impl Workspace {
             .read(move |db| Ok(store::StoredProject::require(db, &path)?.into_project_row()))
             .await?;
         Ok(store::project_at(row).await)
-    }
-
-    /// Reads one thread's projected summary in `O(1)` for incremental
-    /// `workspace.delta` delivery, returning `None` if deleted.
-    pub(crate) async fn read_thread_summary(
-        &self,
-        thread: ThreadId,
-    ) -> Result<Option<crate::wire::ThreadSummary>, Error> {
-        let Some(mut record) = self
-            .db
-            .read(move |db| store::thread_row(db, thread))
-            .await?
-        else {
-            return Ok(None);
-        };
-        record.summary.harness_name = self.harness_name(&record.summary.harness).to_owned();
-        if let Some(path) = record.worktree_path {
-            record.summary.worktree = store::thread_worktree(Some(path)).await;
-        }
-        Ok(Some(record.summary))
     }
 
     pub(crate) async fn list_threads(
@@ -391,66 +375,50 @@ impl Workspace {
         store::read_entry_chunk(self, thread, entry, rev, offset, len).await
     }
 
-    /// Captures the initial transcript page, cursor head, and live baseline
-    /// together in one WAL read snapshot, resolving worktree branch metadata
-    /// outside SQLite.
     pub(crate) async fn watch_snapshot(
         &self,
         thread: ThreadId,
-        limit: usize,
-    ) -> Result<(EntryPage, Option<EntryId>, ThreadState, (u64, u64)), Error> {
-        let updates = Arc::clone(&self.updates);
-        let (page, last, mut state, worktree_path, live_cursor) = self
-            .db
+    ) -> Result<(viz_protocol::JournalCursor, viz_protocol::ThreadSnapshot), Error> {
+        let journal = Arc::clone(&self.journal);
+        self.db
             .read(move |db| {
+                let cursor = journal.cursor(db)?;
+                let state = journal.state(db, thread)?;
                 let page = store::entries(
                     db,
                     thread,
                     viz_protocol::EntryAnchor::Latest,
-                    limit,
+                    500,
                     viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
                 )?;
-                let last = store::latest_entry_id(db, thread)?;
-                let (mut state, worktree_path) = store::state_row(db, thread)?;
-                let (revision, version, live) = updates.live_snapshot(thread);
-                state.live = live;
-                Ok((page, last, state, worktree_path, (revision, version)))
+                Ok((
+                    cursor,
+                    viz_protocol::ThreadSnapshot {
+                        page,
+                        state,
+                        resumed: false,
+                    },
+                ))
             })
-            .await?;
-        state.worktree = store::thread_worktree(worktree_path).await;
-        Ok((page, last, state, live_cursor))
+            .await
     }
 
-    /// Reads the next append batch and captures its baseline once caught up,
-    /// resolving worktree branch metadata outside SQLite.
-    pub(crate) async fn watch_changes(
+    pub(crate) async fn replay(
+        &self,
+        since: viz_protocol::JournalCursor,
+        thread: Option<ThreadId>,
+    ) -> Result<Option<(viz_protocol::JournalCursor, Vec<journal::Payload>, bool)>, Error> {
+        let journal = Arc::clone(&self.journal);
+        self.db
+            .read(move |db| journal.replay(db, since, thread))
+            .await
+    }
+
+    pub(crate) fn live_snapshot(
         &self,
         thread: ThreadId,
-        after: Option<EntryId>,
-        limit: usize,
-    ) -> Result<(Vec<Entry>, Option<(ThreadState, (u64, u64))>), Error> {
-        let updates = Arc::clone(&self.updates);
-        let (entries, state) = self
-            .db
-            .read(move |db| {
-                let (entries, has_more) = store::entries_after(db, thread, after, limit)?;
-                if has_more {
-                    return Ok((entries, None));
-                }
-                let (mut state, worktree_path) = store::state_row(db, thread)?;
-                let (revision, version, live) = updates.live_snapshot(thread);
-                state.live = live;
-                Ok((entries, Some((state, worktree_path, (revision, version)))))
-            })
-            .await?;
-        let state = match state {
-            Some((mut state, worktree_path, live_cursor)) => {
-                state.worktree = store::thread_worktree(worktree_path).await;
-                Some((state, live_cursor))
-            }
-            None => None,
-        };
-        Ok((entries, state))
+    ) -> (u64, u64, u64, Option<viz_protocol::LiveTurn>) {
+        self.updates.live_snapshot(thread)
     }
 
     /// Waits for run `requested` to end, or without one for the thread to go
@@ -496,8 +464,6 @@ impl Workspace {
                     loop {
                         match changes.recv().await {
                             Ok(Change::Settled(id) | Change::Thread(id)) if id == thread => break,
-                            Ok(Change::Entity { change: EntityChange::ThreadUpsert(id), .. })
-                                if id == thread => break,
                             Ok(_) => {},
                             Err(_) => break,
                         }
@@ -784,15 +750,6 @@ impl Workspace {
     fn default_cwd(&self) -> &Path {
         &self.cwd
     }
-}
-
-/// The workspace as a watch starts from it.
-pub(crate) struct WorkspaceState {
-    pub(crate) rev: u64,
-    pub(crate) projects: Vec<crate::wire::Project>,
-    pub(crate) drafts: Vec<viz_protocol::Draft>,
-    pub(crate) threads: Vec<crate::wire::ThreadSummary>,
-    pub(crate) delegated: Vec<DelegatedRun>,
 }
 
 /// Projects with their checkouts' Git state, in the user's order.

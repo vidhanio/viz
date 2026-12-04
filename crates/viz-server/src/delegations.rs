@@ -87,7 +87,7 @@ impl Delegations {
                 continue;
             }
             reachable = now;
-            if let Err(error) = self.workspace.link_changed(environment.clone()).await {
+            if let Err(error) = self.workspace.link_changed(environment.clone(), now).await {
                 tracing::warn!(%environment, error = &error as &dyn std::error::Error, "republishing delegations after a link change");
             }
         }

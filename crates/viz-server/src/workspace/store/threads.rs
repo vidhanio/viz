@@ -445,7 +445,7 @@ pub(in crate::workspace) fn state_row(
             usage: session.usage,
             live: None,
             requests,
-            queue,
+            queue: queue.into_iter().map(Into::into).collect(),
             held,
         },
         record.worktree,

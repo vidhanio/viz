@@ -11,6 +11,7 @@ pub struct Watch {
     pub stream: StreamId,
     /// The thread.
     pub thread: ThreadId,
+    pub since: Option<crate::JournalCursor>,
 }
 
 /// `thread.unwatch` params: stop watching a thread.
@@ -26,21 +27,40 @@ pub struct Unwatch {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkspaceChange {
     /// A thread was created or its summary fields changed.
-    ThreadUpsert { thread: Box<crate::ThreadSummary> },
+    ThreadUpsert {
+        thread: Box<crate::ThreadSummary>,
+    },
     /// A thread was deleted.
-    ThreadRemoved { thread: ThreadId },
+    ThreadRemoved {
+        thread: ThreadId,
+    },
     /// A project was created or updated.
-    ProjectUpsert { project: Box<crate::Project> },
+    ProjectUpsert {
+        project: Box<crate::Project>,
+    },
     /// A project was removed.
-    ProjectRemoved { project: String },
-    /// A draft was saved.
-    DraftUpsert { draft: Box<crate::Draft> },
+    ProjectRemoved {
+        project: String,
+    },
+    DraftSummaryUpsert {
+        draft: Box<crate::DraftSummary>,
+    },
+    /// A hydrated draft was saved.
+    DraftUpsert {
+        draft: Box<crate::Draft>,
+    },
     /// A draft was discarded or sent.
-    DraftRemoved { draft: crate::DraftId },
+    DraftRemoved {
+        draft: crate::DraftId,
+    },
     /// A delegated task was created or updated.
-    ChildUpsert { child: Box<ChildThread> },
+    ChildUpsert {
+        child: Box<ChildThread>,
+    },
     /// A delegated task was dismissed or removed.
-    ChildRemoved { thread: ThreadId },
+    ChildRemoved {
+        thread: ThreadId,
+    },
     /// Broadcast lagged or a bulk change occurred; resync snapshots without
     /// closing the WebSocket.
     Resync,

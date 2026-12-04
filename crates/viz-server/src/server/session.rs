@@ -29,8 +29,6 @@ pub(crate) enum SessionError {
     QueueFull(&'static str),
     #[error("the other end of the session went away")]
     Disconnected,
-    #[error("the workspace notifier stopped")]
-    NotifierStopped,
     #[error("encoding a message")]
     Encode(#[from] serde_json::Error),
     #[error("encoding a content frame")]
@@ -55,7 +53,12 @@ pub(super) struct Incoming {
 pub(super) async fn run(
     socket: WebSocket,
     stop: &CancellationToken,
-    process: impl AsyncFnOnce(Incoming, mpsc::Sender<Message>, mpsc::Sender<Message>) -> Result<()>,
+    process: impl AsyncFnOnce(
+        Incoming,
+        mpsc::Sender<Message>,
+        mpsc::Sender<Message>,
+        mpsc::Sender<Message>,
+    ) -> Result<()>,
 ) -> Result<()> {
     let (write, read) = socket.split();
     run_split(
@@ -75,7 +78,7 @@ pub(super) async fn run_split<S, M, R>(
     read: R,
     ping: impl Fn() -> M,
     stop: &CancellationToken,
-    process: impl AsyncFnOnce(Incoming, mpsc::Sender<M>, mpsc::Sender<M>) -> Result<()>,
+    process: impl AsyncFnOnce(Incoming, mpsc::Sender<M>, mpsc::Sender<M>, mpsc::Sender<M>) -> Result<()>,
 ) -> Result<()>
 where
     S: Sink<M> + Unpin,
@@ -86,13 +89,14 @@ where
     let (incoming, control) = mpsc::channel(INCOMING_FRAME_CAPACITY);
     let (binary, content_frames) = mpsc::channel(INCOMING_FRAME_CAPACITY);
     let (outgoing, messages) = mpsc::channel(OUTGOING_FRAME_CAPACITY);
+    let (notes, notifications) = mpsc::channel(OUTGOING_FRAME_CAPACITY);
     let (content, chunks) = mpsc::channel(OUTGOING_BULK_CAPACITY);
     let flush = Notify::new();
     tokio::select! {
         () = stop.cancelled() => Ok(()),
         result = read_frames(read, incoming, binary, &flush) => result,
-        result = write_frames(write, messages, chunks, ping, &flush) => result,
-        result = process(Incoming { control, content: content_frames }, outgoing, content) => result,
+        result = write_frames(write, messages, notifications, chunks, ping, &flush) => result,
+        result = process(Incoming { control, content: content_frames }, outgoing, notes, content) => result,
     }
 }
 
@@ -154,6 +158,7 @@ where
 async fn write_frames<S, M>(
     mut write: S,
     mut messages: mpsc::Receiver<M>,
+    mut notifications: mpsc::Receiver<M>,
     mut chunks: mpsc::Receiver<M>,
     ping: impl Fn() -> M,
     flush: &Notify,
@@ -173,6 +178,7 @@ where
                 let Some(frame) = frame else { return Ok(()); };
                 Some(frame)
             }
+            Some(frame) = notifications.recv() => Some(frame),
             frame = chunks.recv() => {
                 let Some(frame) = frame else { return Ok(()); };
                 Some(frame)

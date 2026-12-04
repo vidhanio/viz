@@ -28,11 +28,19 @@ impl Workspace {
     }
 
     pub(crate) async fn git_repository(&self, thread: ThreadId) -> Result<Repository, Error> {
+        self.git_binding(thread).await.map(|(_, repo)| repo)
+    }
+
+    pub(crate) async fn git_binding(
+        &self,
+        thread: ThreadId,
+    ) -> Result<(String, Repository), Error> {
         let cwd = self
             .db
             .read(move |db| store::thread_cwd(db, thread))
             .await?;
-        Ok(Repository::discover(Path::new(&cwd), &self.closing).await?)
+        let repo = Repository::discover(Path::new(&cwd), &self.closing).await?;
+        Ok((cwd, repo))
     }
 
     pub(crate) async fn git_status(&self, repo: &Repository) -> Result<GitStatus, Error> {

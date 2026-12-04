@@ -4,7 +4,7 @@
 
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::IconButtonVariant;
-use viz_client::protocol::{QueuedInput, RemoveQueuedInput, RunId};
+use viz_client::protocol::{QueuedInputSummary, RemoveQueuedInput, RunId};
 
 use crate::{
     app::Desktop,
@@ -49,10 +49,10 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
     )
 }
 
-fn card(input: &QueuedInput, held: bool, connected: bool, t: &Theme) -> El {
+fn card(input: &QueuedInputSummary, held: bool, connected: bool, t: &Theme) -> El {
     let run = input.run;
-    let display = input.prompt.display_text();
-    let attachments = input.prompt.attachments().count();
+    let display = input.text.clone();
+    let attachments = input.attachments;
     let state = if held {
         "Held · sends with your next message"
     } else {

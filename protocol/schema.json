@@ -1,5 +1,5 @@
 {
-  "protocol": 17,
+  "protocol": 18,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -2022,7 +2022,7 @@
                 "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
                 "type": "array",
                 "items": {
-                  "$ref": "#/$defs/QueuedInput"
+                  "$ref": "#/$defs/QueuedInputSummary"
                 }
               },
               "held": {
@@ -3645,213 +3645,27 @@
               }
             ]
           },
-          "QueuedInput": {
-            "description": "A user input waiting for the thread's running turn to stop. It has no\ntranscript entry until its run starts.",
+          "QueuedInputSummary": {
+            "description": "A display preview. Dequeue returns the original prompt for editing.",
             "type": "object",
             "properties": {
               "run": {
                 "$ref": "#/$defs/RunId"
               },
-              "prompt": {
-                "$ref": "#/$defs/Prompt"
+              "text": {
+                "type": "string"
+              },
+              "attachments": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
               }
             },
             "required": [
               "run",
-              "prompt"
-            ]
-          },
-          "Prompt": {
-            "description": "Markdown with inline links into an ordered list of typed targets.",
-            "type": "object",
-            "properties": {
-              "text": {
-                "type": "string"
-              },
-              "refs": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/PromptRef"
-                }
-              }
-            },
-            "required": [
               "text",
-              "refs"
+              "attachments"
             ]
-          },
-          "PromptRef": {
-            "description": "A target addressed by a `ref:N` link.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "file"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "directory": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "type",
-                  "path",
-                  "directory"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "attachment"
-                  },
-                  "id": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "mime": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "id",
-                  "name",
-                  "mime"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "link"
-                  },
-                  "uri": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "uri",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "thread"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "thread"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "task"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/LegacyTaskId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "task"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "skill"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "environment"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "description": "A model, optionally pinned to a harness and thinking level.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "model"
-                  },
-                  "harness": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "thinking": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "model"
-                ]
-              }
-            ]
-          },
-          "LegacyTaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -4956,6 +4770,431 @@
               "local",
               "newWorktree"
             ]
+          }
+        }
+      }
+    },
+    "draft.read": {
+      "scopes": [
+        "operator"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ReadDraft",
+        "type": "object",
+        "properties": {
+          "draft": {
+            "$ref": "#/$defs/DraftId"
+          }
+        },
+        "required": [
+          "draft"
+        ],
+        "$defs": {
+          "DraftId": {
+            "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Nullable_Draft",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Draft"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "$defs": {
+          "Draft": {
+            "description": "An unsent prompt: in an existing thread's composer, or for a thread not yet\nlaunched.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/DraftId"
+              },
+              "prompt": {
+                "$ref": "#/$defs/Prompt"
+              },
+              "updatedAt": {
+                "description": "Unix milliseconds of the last edit.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "id",
+              "prompt",
+              "updatedAt"
+            ],
+            "oneOf": [
+              {
+                "description": "An existing thread; it has at most one draft.",
+                "type": "object",
+                "properties": {
+                  "for": {
+                    "type": "string",
+                    "const": "thread"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "for",
+                  "thread"
+                ]
+              },
+              {
+                "description": "A new thread, launched with these settings.",
+                "type": "object",
+                "properties": {
+                  "for": {
+                    "type": "string",
+                    "const": "launch"
+                  }
+                },
+                "$ref": "#/$defs/DraftLaunch",
+                "required": [
+                  "for"
+                ]
+              }
+            ]
+          },
+          "DraftId": {
+            "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "WorktreeTarget": {
+            "description": "Where in a project's Git repository a thread runs.",
+            "oneOf": [
+              {
+                "description": "The project's own checkout.",
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "local"
+                  }
+                },
+                "required": [
+                  "mode"
+                ]
+              },
+              {
+                "description": "A new linked worktree on a new branch.",
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "new"
+                  },
+                  "base": {
+                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "branch": {
+                    "description": "New branch name; defaults to `viz/` and a slug of the thread title.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "mode"
+                ]
+              },
+              {
+                "description": "An existing linked worktree of the project's repository.",
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "const": "existing"
+                  },
+                  "path": {
+                    "description": "Absolute path of the worktree root.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "path"
+                ]
+              }
+            ]
+          },
+          "OptionValue": {
+            "description": "Config option value, stored as a string choice or a boolean.",
+            "anyOf": [
+              {
+                "description": "A named choice.",
+                "type": "string"
+              },
+              {
+                "description": "On or off.",
+                "type": "boolean"
+              }
+            ]
+          },
+          "DraftLaunch": {
+            "description": "How a draft's new thread launches.",
+            "type": "object",
+            "properties": {
+              "project": {
+                "description": "Registered project directory, if specified.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree": {
+                "description": "Checkout selection. Omit to inherit the project's default checkout\n(see `ProjectSettings::checkout`); `Local` always runs in the\nproject's own checkout.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorktreeTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "harness": {
+                "description": "Configured runner. Omit to use the workspace or project default.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thinking": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "remoteBase": {
+                "description": "A new worktree bases on the remote-tracking ref.",
+                "type": "boolean"
+              },
+              "options": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/$defs/OptionValue"
+                }
+              }
+            }
+          },
+          "Prompt": {
+            "description": "Markdown with inline links into an ordered list of typed targets.",
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "refs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PromptRef"
+                }
+              }
+            },
+            "required": [
+              "text",
+              "refs"
+            ]
+          },
+          "PromptRef": {
+            "description": "A target addressed by a `ref:N` link.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "file"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "directory": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "type",
+                  "path",
+                  "directory"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "attachment"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "mime": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id",
+                  "name",
+                  "mime"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "link"
+                  },
+                  "uri": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "uri",
+                  "name"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "thread"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "thread"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "task"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/LegacyTaskId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "task"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "skill"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "environment"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ]
+              },
+              {
+                "description": "A model, optionally pinned to a harness and thinking level.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "model"
+                  },
+                  "harness": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "thinking": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "model"
+                ]
+              }
+            ]
+          },
+          "LegacyTaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -8950,6 +9189,16 @@
           "thread": {
             "description": "The thread.",
             "$ref": "#/$defs/ThreadId"
+          },
+          "since": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/JournalCursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -8967,38 +9216,124 @@
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "JournalCursor": {
+            "description": "A durable sequence qualified by the server epoch that issued it.",
+            "type": "object",
+            "properties": {
+              "epoch": {
+                "$ref": "#/$defs/JournalEpoch"
+              },
+              "seq": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "epoch",
+              "seq"
+            ]
+          },
+          "JournalEpoch": {
+            "description": "A journal epoch id: `epc_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^epc_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Snapshot",
-        "description": "Complete baseline for one subscription.",
-        "type": "object",
-        "properties": {
-          "stream": {
-            "$ref": "#/$defs/StreamId"
+        "title": "WatchPage",
+        "description": "A bounded response. Only the final page activates the live watch.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "baseline"
+              },
+              "cursor": {
+                "$ref": "#/$defs/JournalCursor"
+              },
+              "state": {
+                "$ref": "#/$defs/ThreadSnapshot"
+              },
+              "more": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "cursor",
+              "state",
+              "more"
+            ]
           },
-          "seq": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "replay"
+              },
+              "cursor": {
+                "$ref": "#/$defs/JournalCursor"
+              },
+              "changes": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/ThreadChange"
+                }
+              },
+              "more": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "cursor",
+              "changes",
+              "more"
+            ]
           },
-          "state": {
-            "$ref": "#/$defs/ThreadSnapshot"
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "reset"
+              }
+            },
+            "required": [
+              "kind"
+            ]
           }
-        },
-        "required": [
-          "stream",
-          "seq",
-          "state"
         ],
         "$defs": {
-          "StreamId": {
-            "description": "Client-assigned subscription identity, unique within a connection.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+          "JournalCursor": {
+            "description": "A durable sequence qualified by the server epoch that issued it.",
+            "type": "object",
+            "properties": {
+              "epoch": {
+                "$ref": "#/$defs/JournalEpoch"
+              },
+              "seq": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "epoch",
+              "seq"
+            ]
+          },
+          "JournalEpoch": {
+            "description": "A journal epoch id: `epc_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^epc_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ThreadSnapshot": {
             "description": "Initial view and runtime state of a thread, captured together.",
@@ -9009,6 +9344,10 @@
               },
               "state": {
                 "$ref": "#/$defs/ThreadState"
+              },
+              "resumed": {
+                "description": "The page contains upserts for the previously loaded window.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -9057,6 +9396,12 @@
               "id": {
                 "$ref": "#/$defs/EntryId"
               },
+              "rev": {
+                "description": "Revision of this row, incremented when a tool record is replaced.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "full": {
                 "description": "Full stored JSON byte size when this entry was trimmed for wire\nprojection; retrieve the complete stored row over the content plane via\n`ContentRequest::GetEntry`.",
                 "type": [
@@ -9068,7 +9413,8 @@
               }
             },
             "required": [
-              "id"
+              "id",
+              "rev"
             ],
             "oneOf": [
               {
@@ -10746,7 +11092,7 @@
                 "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
                 "type": "array",
                 "items": {
-                  "$ref": "#/$defs/QueuedInput"
+                  "$ref": "#/$defs/QueuedInputSummary"
                 }
               },
               "held": {
@@ -11327,20 +11673,154 @@
               }
             ]
           },
-          "QueuedInput": {
-            "description": "A user input waiting for the thread's running turn to stop. It has no\ntranscript entry until its run starts.",
+          "QueuedInputSummary": {
+            "description": "A display preview. Dequeue returns the original prompt for editing.",
             "type": "object",
             "properties": {
               "run": {
                 "$ref": "#/$defs/RunId"
               },
-              "prompt": {
-                "$ref": "#/$defs/Prompt"
+              "text": {
+                "type": "string"
+              },
+              "attachments": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
               }
             },
             "required": [
               "run",
-              "prompt"
+              "text",
+              "attachments"
+            ]
+          },
+          "ThreadChange": {
+            "description": "Changes to the thread view and runtime. Entries are committed before the\nlive tail is updated, so a consumer can replace a preview with durable text.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "upsert"
+                  },
+                  "data": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/Entry"
+                    }
+                  }
+                },
+                "required": [
+                  "kind",
+                  "data"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reset"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "state"
+                  },
+                  "data": {
+                    "$ref": "#/$defs/ThreadState"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "data"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "live"
+                  },
+                  "data": {
+                    "$ref": "#/$defs/LiveDelta"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "data"
+                ]
+              }
+            ]
+          },
+          "LiveDelta": {
+            "description": "Changes to a previously delivered live snapshot.\n\nEntries in [`Self::upsert`] replace values with matching keys,\n[`Self::append`] extends existing live text/thought segments in place, and\n[`Self::remove`] drops keys. A changed turn discards the previous tail.",
+            "type": "object",
+            "properties": {
+              "turn": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "upsert": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/TranscriptEntry"
+                }
+              },
+              "append": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/LiveTextAppend"
+                }
+              },
+              "remove": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "upsert",
+              "remove"
+            ]
+          },
+          "LiveTextAppend": {
+            "description": "Incremental suffix appended to an existing live [`Body::Text`] or\n[`Body::Thought`] segment so streaming tokens send only new bytes rather\nthan resending the accumulated prose string on every chunk.",
+            "type": "object",
+            "properties": {
+              "key": {
+                "description": "Key of the existing live [`TranscriptEntry`] to append to.",
+                "type": "string"
+              },
+              "text": {
+                "description": "Newly appended UTF-8 suffix.",
+                "type": "string"
+              },
+              "endedAt": {
+                "description": "Updated Unix millisecond timestamp of the last observed chunk, if\npresent.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              }
+            },
+            "required": [
+              "key",
+              "text"
             ]
           }
         }
@@ -11358,6 +11838,21 @@
         "properties": {
           "stream": {
             "$ref": "#/$defs/StreamId"
+          },
+          "since": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/JournalCursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next": {
+            "description": "Continue reading a frozen directory baseline on this connection.",
+            "type": "boolean",
+            "default": false
           }
         },
         "required": [
@@ -11369,73 +11864,560 @@
             "type": "integer",
             "format": "uint64",
             "minimum": 0
+          },
+          "JournalCursor": {
+            "description": "A durable sequence qualified by the server epoch that issued it.",
+            "type": "object",
+            "properties": {
+              "epoch": {
+                "$ref": "#/$defs/JournalEpoch"
+              },
+              "seq": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "epoch",
+              "seq"
+            ]
+          },
+          "JournalEpoch": {
+            "description": "A journal epoch id: `epc_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^epc_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Snapshot",
-        "description": "Complete baseline for one subscription.",
-        "type": "object",
-        "properties": {
-          "stream": {
-            "$ref": "#/$defs/StreamId"
-          },
-          "seq": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "state": {
-            "$ref": "#/$defs/WorkspaceSnapshot"
-          }
-        },
-        "required": [
-          "stream",
-          "seq",
-          "state"
-        ],
-        "$defs": {
-          "StreamId": {
-            "description": "Client-assigned subscription identity, unique within a connection.",
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
-          },
-          "WorkspaceSnapshot": {
-            "description": "Workspace collections share a single revision through one subscription.",
+        "title": "WatchPage",
+        "description": "A bounded response. Only the final page activates the live watch.",
+        "oneOf": [
+          {
             "type": "object",
             "properties": {
-              "projects": {
+              "kind": {
+                "type": "string",
+                "const": "baseline"
+              },
+              "cursor": {
+                "$ref": "#/$defs/JournalCursor"
+              },
+              "state": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/$defs/Project"
+                  "$ref": "#/$defs/WorkspaceChange"
                 }
               },
-              "drafts": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/Draft"
-                }
-              },
-              "threads": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/ThreadSummary"
-                }
-              },
-              "delegated": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/ChildThread"
-                }
+              "more": {
+                "type": "boolean"
               }
             },
             "required": [
-              "projects",
-              "drafts",
-              "threads",
-              "delegated"
+              "kind",
+              "cursor",
+              "state",
+              "more"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "replay"
+              },
+              "cursor": {
+                "$ref": "#/$defs/JournalCursor"
+              },
+              "changes": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkspaceChange"
+                }
+              },
+              "more": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "cursor",
+              "changes",
+              "more"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "reset"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        ],
+        "$defs": {
+          "JournalCursor": {
+            "description": "A durable sequence qualified by the server epoch that issued it.",
+            "type": "object",
+            "properties": {
+              "epoch": {
+                "$ref": "#/$defs/JournalEpoch"
+              },
+              "seq": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "epoch",
+              "seq"
+            ]
+          },
+          "JournalEpoch": {
+            "description": "A journal epoch id: `epc_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^epc_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "WorkspaceChange": {
+            "description": "One incremental workspace entity mutation delivered inside\n[`Notification::WorkspaceDelta`].",
+            "oneOf": [
+              {
+                "description": "A thread was created or its summary fields changed.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "thread_upsert"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadSummary"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "thread"
+                ]
+              },
+              {
+                "description": "A thread was deleted.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "thread_removed"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "thread"
+                ]
+              },
+              {
+                "description": "A project was created or updated.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "project_upsert"
+                  },
+                  "project": {
+                    "$ref": "#/$defs/Project"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "project"
+                ]
+              },
+              {
+                "description": "A project was removed.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "project_removed"
+                  },
+                  "project": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "project"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "draft_summary_upsert"
+                  },
+                  "draft": {
+                    "$ref": "#/$defs/DraftSummary"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "draft"
+                ]
+              },
+              {
+                "description": "A hydrated draft was saved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "draft_upsert"
+                  },
+                  "draft": {
+                    "$ref": "#/$defs/Draft"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "draft"
+                ]
+              },
+              {
+                "description": "A draft was discarded or sent.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "draft_removed"
+                  },
+                  "draft": {
+                    "$ref": "#/$defs/DraftId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "draft"
+                ]
+              },
+              {
+                "description": "A delegated task was created or updated.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "child_upsert"
+                  },
+                  "child": {
+                    "$ref": "#/$defs/ChildThread"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "child"
+                ]
+              },
+              {
+                "description": "A delegated task was dismissed or removed.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "child_removed"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "thread"
+                ]
+              },
+              {
+                "description": "Broadcast lagged or a bulk change occurred; resync snapshots without\nclosing the WebSocket.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "resync"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "ThreadSummary": {
+            "description": "A `threads.list` item.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "Its id.",
+                "$ref": "#/$defs/ThreadId"
+              },
+              "title": {
+                "description": "A user rename, an ACP session title, or a title from the first prompt.",
+                "type": "string"
+              },
+              "parent": {
+                "description": "For a subagent: the thread that started it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "parentEnvironment": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "description": "The project directory this thread belongs to, if any.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worktree": {
+                "description": "The project's linked Git worktree the thread runs in; `None` in the\nproject's own checkout.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadWorktree"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "harness": {
+                "description": "Configuration key of the ACP harness.",
+                "type": "string"
+              },
+              "harnessName": {
+                "description": "Display name of the ACP harness.",
+                "type": "string"
+              },
+              "status": {
+                "description": "What this thread is doing.",
+                "$ref": "#/$defs/ThreadStatus"
+              },
+              "lifecycle": {
+                "description": "Where it stands in the user's triage.",
+                "$ref": "#/$defs/Lifecycle"
+              },
+              "shelf": {
+                "description": "The part of the list it belongs in.",
+                "$ref": "#/$defs/Shelf"
+              },
+              "attention": {
+                "description": "Why it wants the user, if it does.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Attention"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "waitingOn": {
+                "description": "Delegated tasks still under way.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "lastInputAt": {
+                "description": "The user's latest input, in Unix milliseconds.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              },
+              "updatedAt": {
+                "description": "Time of the last input or turn end in Unix milliseconds; zero if\nunknown.",
+                "type": "integer",
+                "format": "int64"
+              },
+              "model": {
+                "description": "Display name of the selected model, once reported.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thinking": {
+                "description": "Display name of the selected thinking level, when the model has one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "harness",
+              "harnessName",
+              "status",
+              "lifecycle",
+              "shelf",
+              "waitingOn",
+              "updatedAt"
+            ]
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ThreadWorktree": {
+            "description": "A linked Git worktree a thread runs in.",
+            "type": "object",
+            "properties": {
+              "path": {
+                "description": "Absolute path of the worktree root.",
+                "type": "string"
+              },
+              "branch": {
+                "description": "Its current branch; `None` on a detached HEAD or once removed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          "ThreadStatus": {
+            "description": "Availability of a thread.",
+            "oneOf": [
+              {
+                "description": "Nothing is running.",
+                "type": "string",
+                "const": "idle"
+              },
+              {
+                "description": "A turn is running or waiting.",
+                "type": "string",
+                "const": "working"
+              },
+              {
+                "description": "The last turn failed.",
+                "type": "string",
+                "const": "failed"
+              }
+            ]
+          },
+          "Lifecycle": {
+            "description": "A thread's place in triage. Every change returns the lifecycle before it,\nwhich [`TriageAction::Restore`] puts back.",
+            "type": "object",
+            "properties": {
+              "standing": {
+                "$ref": "#/$defs/Standing"
+              },
+              "archived": {
+                "type": "boolean"
+              },
+              "unread": {
+                "description": "A turn settled while no app was watching, or the user marked it.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "standing",
+              "archived",
+              "unread"
+            ]
+          },
+          "Standing": {
+            "description": "Whether the user is done with a thread.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "open"
+                  }
+                },
+                "required": [
+                  "state"
+                ]
+              },
+              {
+                "description": "Done. New input or agent activity opens it again.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "settled"
+                  },
+                  "at": {
+                    "description": "Unix milliseconds.",
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "state",
+                  "at"
+                ]
+              }
+            ]
+          },
+          "Shelf": {
+            "description": "The part of the thread list a thread belongs in.",
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "active",
+                  "settled",
+                  "archived"
+                ]
+              },
+              {
+                "description": "Running, queued, or waiting for work it delegated.",
+                "type": "string",
+                "const": "working"
+              }
+            ]
+          },
+          "Attention": {
+            "description": "Why a thread wants the user.",
+            "oneOf": [
+              {
+                "description": "The agent awaits an answer.",
+                "type": "string",
+                "const": "question"
+              },
+              {
+                "description": "Its last run failed, unseen.",
+                "type": "string",
+                "const": "failure"
+              },
+              {
+                "description": "Something finished, unseen.",
+                "type": "string",
+                "const": "unread"
+              }
             ]
           },
           "Project": {
@@ -11632,6 +12614,38 @@
               "newWorktree"
             ]
           },
+          "DraftSummary": {
+            "description": "Directory metadata. The prompt is loaded separately when needed.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/DraftId"
+              },
+              "thread": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "updatedAt": {
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "id",
+              "updatedAt"
+            ]
+          },
+          "DraftId": {
+            "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "Draft": {
             "description": "An unsent prompt: in an existing thread's composer, or for a thread not yet\nlaunched.",
             "type": "object",
@@ -11686,16 +12700,6 @@
                 ]
               }
             ]
-          },
-          "DraftId": {
-            "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -12004,265 +13008,6 @@
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "ThreadSummary": {
-            "description": "A `threads.list` item.",
-            "type": "object",
-            "properties": {
-              "id": {
-                "description": "Its id.",
-                "$ref": "#/$defs/ThreadId"
-              },
-              "title": {
-                "description": "A user rename, an ACP session title, or a title from the first prompt.",
-                "type": "string"
-              },
-              "parent": {
-                "description": "For a subagent: the thread that started it.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ThreadId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "parentEnvironment": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "project": {
-                "description": "The project directory this thread belongs to, if any.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "worktree": {
-                "description": "The project's linked Git worktree the thread runs in; `None` in the\nproject's own checkout.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ThreadWorktree"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "harness": {
-                "description": "Configuration key of the ACP harness.",
-                "type": "string"
-              },
-              "harnessName": {
-                "description": "Display name of the ACP harness.",
-                "type": "string"
-              },
-              "status": {
-                "description": "What this thread is doing.",
-                "$ref": "#/$defs/ThreadStatus"
-              },
-              "lifecycle": {
-                "description": "Where it stands in the user's triage.",
-                "$ref": "#/$defs/Lifecycle"
-              },
-              "shelf": {
-                "description": "The part of the list it belongs in.",
-                "$ref": "#/$defs/Shelf"
-              },
-              "attention": {
-                "description": "Why it wants the user, if it does.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Attention"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "waitingOn": {
-                "description": "Delegated tasks still under way.",
-                "type": "integer",
-                "format": "uint32",
-                "minimum": 0
-              },
-              "lastInputAt": {
-                "description": "The user's latest input, in Unix milliseconds.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int64"
-              },
-              "updatedAt": {
-                "description": "Time of the last input or turn end in Unix milliseconds; zero if\nunknown.",
-                "type": "integer",
-                "format": "int64"
-              },
-              "model": {
-                "description": "Display name of the selected model, once reported.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "thinking": {
-                "description": "Display name of the selected thinking level, when the model has one.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "title",
-              "harness",
-              "harnessName",
-              "status",
-              "lifecycle",
-              "shelf",
-              "waitingOn",
-              "updatedAt"
-            ]
-          },
-          "ThreadWorktree": {
-            "description": "A linked Git worktree a thread runs in.",
-            "type": "object",
-            "properties": {
-              "path": {
-                "description": "Absolute path of the worktree root.",
-                "type": "string"
-              },
-              "branch": {
-                "description": "Its current branch; `None` on a detached HEAD or once removed.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "path"
-            ]
-          },
-          "ThreadStatus": {
-            "description": "Availability of a thread.",
-            "oneOf": [
-              {
-                "description": "Nothing is running.",
-                "type": "string",
-                "const": "idle"
-              },
-              {
-                "description": "A turn is running or waiting.",
-                "type": "string",
-                "const": "working"
-              },
-              {
-                "description": "The last turn failed.",
-                "type": "string",
-                "const": "failed"
-              }
-            ]
-          },
-          "Lifecycle": {
-            "description": "A thread's place in triage. Every change returns the lifecycle before it,\nwhich [`TriageAction::Restore`] puts back.",
-            "type": "object",
-            "properties": {
-              "standing": {
-                "$ref": "#/$defs/Standing"
-              },
-              "archived": {
-                "type": "boolean"
-              },
-              "unread": {
-                "description": "A turn settled while no app was watching, or the user marked it.",
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "standing",
-              "archived",
-              "unread"
-            ]
-          },
-          "Standing": {
-            "description": "Whether the user is done with a thread.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "open"
-                  }
-                },
-                "required": [
-                  "state"
-                ]
-              },
-              {
-                "description": "Done. New input or agent activity opens it again.",
-                "type": "object",
-                "properties": {
-                  "state": {
-                    "type": "string",
-                    "const": "settled"
-                  },
-                  "at": {
-                    "description": "Unix milliseconds.",
-                    "type": "integer",
-                    "format": "int64"
-                  }
-                },
-                "required": [
-                  "state",
-                  "at"
-                ]
-              }
-            ]
-          },
-          "Shelf": {
-            "description": "The part of the thread list a thread belongs in.",
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "active",
-                  "settled",
-                  "archived"
-                ]
-              },
-              {
-                "description": "Running, queued, or waiting for work it delegated.",
-                "type": "string",
-                "const": "working"
-              }
-            ]
-          },
-          "Attention": {
-            "description": "Why a thread wants the user.",
-            "oneOf": [
-              {
-                "description": "The agent awaits an answer.",
-                "type": "string",
-                "const": "question"
-              },
-              {
-                "description": "Its last run failed, unseen.",
-                "type": "string",
-                "const": "failure"
-              },
-              {
-                "description": "Something finished, unseen.",
-                "type": "string",
-                "const": "unread"
-              }
-            ]
           },
           "ChildThread": {
             "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
@@ -12640,6 +13385,12 @@
               "id": {
                 "$ref": "#/$defs/EntryId"
               },
+              "rev": {
+                "description": "Revision of this row, incremented when a tool record is replaced.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "full": {
                 "description": "Full stored JSON byte size when this entry was trimmed for wire\nprojection; retrieve the complete stored row over the content plane via\n`ContentRequest::GetEntry`.",
                 "type": [
@@ -12651,7 +13402,8 @@
               }
             },
             "required": [
-              "id"
+              "id",
+              "rev"
             ],
             "oneOf": [
               {
@@ -15105,7 +15857,7 @@
             "properties": {
               "kind": {
                 "type": "string",
-                "const": "append"
+                "const": "upsert"
               },
               "data": {
                 "type": "array",
@@ -15117,6 +15869,18 @@
             "required": [
               "kind",
               "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "reset"
+              }
+            },
+            "required": [
+              "kind"
             ]
           },
           {
@@ -15159,6 +15923,12 @@
           "id": {
             "$ref": "#/$defs/EntryId"
           },
+          "rev": {
+            "description": "Revision of this row, incremented when a tool record is replaced.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
           "full": {
             "description": "Full stored JSON byte size when this entry was trimmed for wire\nprojection; retrieve the complete stored row over the content plane via\n`ContentRequest::GetEntry`.",
             "type": [
@@ -15170,7 +15940,8 @@
           }
         },
         "required": [
-          "id"
+          "id",
+          "rev"
         ],
         "oneOf": [
           {
@@ -16848,7 +17619,7 @@
             "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
             "type": "array",
             "items": {
-              "$ref": "#/$defs/QueuedInput"
+              "$ref": "#/$defs/QueuedInputSummary"
             }
           },
           "held": {
@@ -17429,20 +18200,26 @@
           }
         ]
       },
-      "QueuedInput": {
-        "description": "A user input waiting for the thread's running turn to stop. It has no\ntranscript entry until its run starts.",
+      "QueuedInputSummary": {
+        "description": "A display preview. Dequeue returns the original prompt for editing.",
         "type": "object",
         "properties": {
           "run": {
             "$ref": "#/$defs/RunId"
           },
-          "prompt": {
-            "$ref": "#/$defs/Prompt"
+          "text": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
           }
         },
         "required": [
           "run",
-          "prompt"
+          "text",
+          "attachments"
         ]
       },
       "LiveDelta": {
@@ -17762,7 +18539,23 @@
             ]
           },
           {
-            "description": "A draft was saved.",
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "draft_summary_upsert"
+              },
+              "draft": {
+                "$ref": "#/$defs/DraftSummary"
+              }
+            },
+            "required": [
+              "kind",
+              "draft"
+            ]
+          },
+          {
+            "description": "A hydrated draft was saved.",
             "type": "object",
             "properties": {
               "kind": {
@@ -18244,6 +19037,38 @@
           "newWorktree"
         ]
       },
+      "DraftSummary": {
+        "description": "Directory metadata. The prompt is loaded separately when needed.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/DraftId"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "id",
+          "updatedAt"
+        ]
+      },
+      "DraftId": {
+        "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
       "Draft": {
         "description": "An unsent prompt: in an existing thread's composer, or for a thread not yet\nlaunched.",
         "type": "object",
@@ -18298,11 +19123,6 @@
             ]
           }
         ]
-      },
-      "DraftId": {
-        "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
-        "type": "string",
-        "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "WorktreeTarget": {
         "description": "Where in a project's Git repository a thread runs.",

@@ -894,7 +894,7 @@ impl Desktop {
         thread: ThreadId,
         key: &str,
         entry: EntryId,
-        result: Result<Box<EntryData>, String>,
+        result: Result<(u64, Box<EntryData>), String>,
         tx: &mut Tx,
     ) {
         let next =
@@ -910,7 +910,7 @@ impl Desktop {
                 })
             });
         match result {
-            Ok(loaded) => {
+            Ok((rev, loaded)) => {
                 if let Some(EntryAction::Preview(request)) = action {
                     if let Some(preview) = self
                         .widgets
@@ -940,9 +940,9 @@ impl Desktop {
                         if let Some(window) = &mut open.history {
                             window
                                 .transcript
-                                .apply_loaded_entry(entry, (*loaded).clone());
+                                .apply_hydration(entry, rev, (*loaded).clone());
                         }
-                        open.transcript.apply_loaded_entry(entry, *loaded);
+                        open.transcript.apply_hydration(entry, rev, *loaded);
                     }
                 }
             }
@@ -1379,14 +1379,14 @@ async fn fetch_entry(
     content: &Client,
     thread: ThreadId,
     entry: EntryId,
-) -> Result<Box<EntryData>, String> {
-    let bytes = content
-        .get_entry(thread, entry, limits::ATTACHMENT_TOTAL_BYTES)
+) -> Result<(u64, Box<EntryData>), String> {
+    let (rev, bytes) = content
+        .get_entry_revisioned(thread, entry, limits::ATTACHMENT_TOTAL_BYTES)
         .await
         .map_err(|error| viz_client::report(&error))?;
     tokio::task::spawn_blocking(move || {
         serde_json::from_slice::<EntryData>(&bytes)
-            .map(Box::new)
+            .map(|data| (rev, Box::new(data)))
             .map_err(|error| viz_client::report(&error))
     })
     .await

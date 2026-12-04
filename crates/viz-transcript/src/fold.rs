@@ -421,9 +421,45 @@ impl Transcript {
         let mut any = false;
         let mut mutated_existing = false;
         for entry in entries {
+            if entry.rev > 0 {
+                if self.has_entry(entry.id) {
+                    let revision = self.revisions.entry(entry.id).or_default();
+                    if *revision >= entry.rev {
+                        continue;
+                    }
+                    *revision = entry.rev;
+                    if let EntryData::Transcript(TranscriptEntry {
+                        body: Body::Tool(record),
+                        ..
+                    }) = &entry.data
+                    {
+                        self.update_tool(entry.id, entry.id, record, entry.full);
+                        if let Some(raw) =
+                            self.leading_raw.iter_mut().find(|raw| raw.id == entry.id)
+                        {
+                            *raw = entry.clone();
+                        }
+                        any = true;
+                        mutated_existing = true;
+                    }
+                    continue;
+                }
+                if self.last_entry.is_some_and(|last| entry.id < last) {
+                    let staged = self
+                        .older_upserts
+                        .entry(entry.id)
+                        .or_insert_with(|| entry.clone());
+                    if staged.rev < entry.rev {
+                        *staged = entry.clone();
+                    }
+                    continue;
+                }
+                self.revisions.insert(entry.id, entry.rev);
+            }
             if !self.seen_entries.insert(entry.id) {
                 continue;
             }
+            self.last_entry = Some(self.last_entry.map_or(entry.id, |last| last.max(entry.id)));
             any = true;
             mutated_existing |= self.fold_entry(entry);
         }
@@ -457,7 +493,20 @@ impl Transcript {
             return;
         }
         let newer_orphans = std::mem::take(&mut self.orphan_updates);
-        let mut prefix = self.build_prepend_prefix(page);
+        let projected = if self.older_upserts.is_empty() {
+            None
+        } else {
+            let mut resolved = page.clone();
+            for entry in &mut resolved.entries {
+                if let Some(replacement) = self.older_upserts.remove(&entry.id)
+                    && replacement.rev > entry.rev
+                {
+                    *entry = replacement;
+                }
+            }
+            Some(resolved)
+        };
+        let mut prefix = self.build_prepend_prefix(projected.as_ref().unwrap_or(page));
 
         if self.items.is_empty() {
             prefix.acp_partial = std::mem::take(&mut self.acp_partial);
@@ -468,6 +517,7 @@ impl Transcript {
             prefix.live_rev = self.live_rev;
             prefix.reconcile_live_after_commit();
             prefix.bump_committed_full_rev();
+            prefix.older_upserts = std::mem::take(&mut self.older_upserts);
             *self = prefix;
             self.adopt_orphans(newer_orphans);
             return;
@@ -486,6 +536,7 @@ impl Transcript {
             *idx = idx.saturating_add(shift);
         }
         self.seen_entries.extend(prefix.seen_entries);
+        self.revisions.extend(prefix.revisions);
         self.entry_indices.extend(prefix.entry_indices);
         self.message_rows.extend(prefix.message_rows);
         self.leading_raw = prefix.leading_raw;
@@ -591,6 +642,12 @@ impl Transcript {
                 self.orphan_updates.insert(target, (payload, record, full));
             }
         }
+    }
+
+    /// Applies hydration only while the projected row matches the downloaded
+    /// revision.
+    pub fn apply_hydration(&mut self, id: EntryId, rev: u64, data: EntryData) -> bool {
+        self.entry_revision(id) == Some(rev) && self.apply_loaded_entry(id, data)
     }
 
     /// Hydrates a trimmed stored entry in place after
@@ -704,7 +761,7 @@ impl Transcript {
             LeadingPrefix::TurnSeen => false,
         };
 
-        let Entry { id, full, data } = entry;
+        let Entry { id, full, data, .. } = entry;
         let mutated_existing = match data {
             EntryData::Prompt { prompt } => {
                 let steered = self.acp_turn.is_some() && !self.ended_run;
@@ -959,6 +1016,11 @@ impl Transcript {
         };
         if let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index) {
             let mut updated = project_tool(None, record, full.is_none());
+            if tool.status == ToolBadge::Abandoned
+                && matches!(updated.status, ToolBadge::Pending | ToolBadge::Running)
+            {
+                updated.status = ToolBadge::Abandoned;
+            }
             updated.key.clone_from(&tool.key);
             updated.entry = Some(payload_id);
             updated.full = full;
@@ -1110,6 +1172,7 @@ mod tests {
 
     fn entry(n: u128, data: EntryData) -> Entry {
         Entry {
+            rev: 0,
             id: id(n),
             full: None,
             data,
@@ -1301,6 +1364,7 @@ mod tests {
     #[test]
     fn deduplicates_plan_revisions_and_ignores_stale_hydration() {
         let make_plan = |entry_n: u64, label: &str, full: Option<u64>| Entry {
+            rev: 0,
             id: id(u128::from(entry_n)),
             full,
             data: EntryData::Transcript(TranscriptEntry {

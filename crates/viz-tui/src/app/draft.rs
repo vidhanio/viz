@@ -447,6 +447,7 @@ mod tests {
         app.workspace = Some(viz_client::workspace::WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: Vec::new(),
                 threads: Vec::new(),
                 delegated: Vec::new(),
@@ -505,6 +506,7 @@ mod tests {
         app.workspace = Some(viz_client::workspace::WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: Vec::new(),
                 threads: Vec::new(),
                 delegated: Vec::new(),
@@ -588,6 +590,7 @@ mod tests {
         app.workspace = Some(viz_client::workspace::WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: Vec::new(),
                 threads: Vec::new(),
                 delegated: Vec::new(),

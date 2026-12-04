@@ -213,7 +213,7 @@ pub enum Outcome {
     Hydrated {
         thread: ThreadId,
         entry: EntryId,
-        data: Result<Box<EntryData>, String>,
+        data: Result<(u64, Box<EntryData>), String>,
     },
     History {
         thread: ThreadId,
@@ -539,9 +539,8 @@ impl App {
             Change::Workspace { seq, changes } => {
                 let mut draft_events = Vec::new();
                 if let Some(workspace) = &mut self.workspace {
-                    workspace.advance_rev(seq);
-                    for change in changes {
-                        match &change {
+                    for change in &changes {
+                        match change {
                             viz_client::protocol::WorkspaceChange::DraftUpsert { draft } => {
                                 draft_events.push((draft.id, Some(draft.as_ref().clone())));
                             }
@@ -550,8 +549,8 @@ impl App {
                             }
                             _ => {}
                         }
-                        workspace.apply_change(change);
                     }
+                    workspace.apply_batch(seq, changes);
                 }
                 for (id, draft) in draft_events {
                     match draft {
@@ -563,20 +562,21 @@ impl App {
             }
             Change::ThreadSnapshot { thread, state } if Some(thread) == self.thread => {
                 let state = *state;
-                let ingested = self
-                    .transcript
-                    .baseline(state.page, state.state.live.as_ref());
+                let ingested =
+                    self.transcript
+                        .baseline(state.page, state.state.live.as_ref(), state.resumed);
                 self.set_state(state.state);
                 self.apply_ingested(ingested);
                 self.load_draft(thread);
             }
             Change::Thread { thread, change } if Some(thread) == self.thread => match change {
-                ThreadChange::Append(entries) => {
+                ThreadChange::Upsert(entries) => {
                     let ingested = self.transcript.append(entries);
                     self.apply_ingested(ingested);
                 }
                 ThreadChange::State(state) => self.set_state(*state),
                 ThreadChange::Live(delta) => self.transcript.live(delta),
+                ThreadChange::Reset => {}
             },
             Change::Git { thread, status } if Some(thread) == self.thread => self.git = status,
             Change::Harnesses => {
@@ -829,13 +829,18 @@ impl App {
 
     /// Replaces a stored entry with its full content in place, or leaves it
     /// trimmed if the fetch failed.
-    fn hydrated(&mut self, thread: ThreadId, entry: EntryId, data: Result<Box<EntryData>, String>) {
+    fn hydrated(
+        &mut self,
+        thread: ThreadId,
+        entry: EntryId,
+        data: Result<(u64, Box<EntryData>), String>,
+    ) {
         if self.thread != Some(thread) {
             return;
         }
         match data {
-            Ok(data) => {
-                if let Some(answer) = self.transcript.hydrate(entry, *data) {
+            Ok((rev, data)) => {
+                if let Some(answer) = self.transcript.hydrate(entry, rev, *data) {
                     self.last_answer = Some(answer);
                 }
             }
@@ -1717,13 +1722,15 @@ pub mod tests {
         let trimmed = EntryId::from_u128(1);
         app.on_change(Change::Thread {
             thread,
-            change: ThreadChange::Append(vec![
+            change: ThreadChange::Upsert(vec![
                 viz_client::protocol::Entry {
+                    rev: 0,
                     id: trimmed,
                     full: Some(2_000),
                     data: EntryData::Transcript(finished_tool("t:0", "first lines")),
                 },
                 viz_client::protocol::Entry {
+                    rev: 0,
                     id: EntryId::from_u128(2),
                     full: None,
                     data: EntryData::Continued,
@@ -1742,7 +1749,7 @@ pub mod tests {
         )));
 
         let full = EntryData::Transcript(finished_tool("t:0", "first lines\nthe real ending"));
-        app.hydrated(thread, trimmed, Ok(Box::new(full)));
+        app.hydrated(thread, trimmed, Ok((0, Box::new(full))));
         let text = transcript_text(&app);
         assert!(text.contains("the real ending"));
         assert!(!text.contains("shortened by the server"));
@@ -1757,7 +1764,8 @@ pub mod tests {
         let trimmed = EntryId::from_u128(1);
         app.on_change(Change::Thread {
             thread,
-            change: ThreadChange::Append(vec![viz_client::protocol::Entry {
+            change: ThreadChange::Upsert(vec![viz_client::protocol::Entry {
+                rev: 0,
                 id: trimmed,
                 full: Some(20_000),
                 data: EntryData::Transcript(finished_tool("t:0", "prefix")),
@@ -1768,7 +1776,10 @@ pub mod tests {
         app.hydrated(
             thread,
             trimmed,
-            Ok(Box::new(EntryData::Transcript(finished_tool("t:0", &big)))),
+            Ok((
+                0,
+                Box::new(EntryData::Transcript(finished_tool("t:0", &big))),
+            )),
         );
         let text = transcript_text(&app);
         assert!(
@@ -1785,7 +1796,8 @@ pub mod tests {
         let trimmed = EntryId::from_u128(1);
         app.on_change(Change::Thread {
             thread,
-            change: ThreadChange::Append(vec![viz_client::protocol::Entry {
+            change: ThreadChange::Upsert(vec![viz_client::protocol::Entry {
+                rev: 0,
                 id: trimmed,
                 full: Some(2_000),
                 data: EntryData::Transcript(finished_tool("t:0", "first lines")),
@@ -1808,8 +1820,9 @@ pub mod tests {
             .join("\n");
         app.on_change(Change::Thread {
             thread,
-            change: ThreadChange::Append(vec![
+            change: ThreadChange::Upsert(vec![
                 viz_client::protocol::Entry {
+                    rev: 0,
                     id: EntryId::from_u128(1),
                     full: None,
                     data: EntryData::Transcript(viz_client::protocol::TranscriptEntry {
@@ -1824,6 +1837,7 @@ pub mod tests {
                     }),
                 },
                 viz_client::protocol::Entry {
+                    rev: 0,
                     id: EntryId::from_u128(2),
                     full: None,
                     data: EntryData::Transcript(finished_tool("t:1", &output)),
@@ -1987,6 +2001,7 @@ pub mod tests {
         app.workspace = Some(WorkspaceReplica::from_snapshot(
             1,
             viz_client::protocol::WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
                 projects: Vec::new(),
                 threads: vec![
                     make(1, "Here", "/repo/a", Shelf::Active, false),

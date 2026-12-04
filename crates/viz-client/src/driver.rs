@@ -1,38 +1,17 @@
 //! Tokio execution of transport commands emitted by the pure client core.
 
+use std::collections::VecDeque;
+
+use viz_rpc::NotificationEvent;
+
 use crate::{
     Client, Connection, Endpoint, Result,
-    core::{Change, Command, Core, Event},
+    core::{Change, Command, Core, Event, Recovery},
     protocol::{
-        Hello, Method, Notification, Snapshot, ThreadId, ThreadSnapshot, WorkspaceSnapshot,
-        rpc::ErrorCode,
+        Hello, Method, Notification, ReadDraft, Snapshot, ThreadId, ThreadSnapshot, Watch,
+        WatchPage, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot, rpc::ErrorCode,
     },
 };
-
-/// Executes core commands using a connected transport.
-///
-/// # Errors
-///
-/// Returns the underlying request error.
-async fn execute(client: &Client, command: Command) -> Result<Option<Event>> {
-    Ok(match command {
-        Command::WatchWorkspace(request) => {
-            Some(Event::WorkspaceSnapshot(client.request(&request).await?))
-        }
-        Command::WatchThread(request) => Some(Event::ThreadSnapshot(Box::new(
-            client.request(&request).await?,
-        ))),
-        Command::UnwatchThread(request) => {
-            client.request(&request).await?;
-            None
-        }
-        Command::WatchGit(request) => Some(Event::GitSnapshot(client.request(&request).await?)),
-        Command::UnwatchGit(request) => {
-            client.request(&request).await?;
-            None
-        }
-    })
-}
 
 /// A tokio-driven, pull-based client for consumers that own their event loop.
 /// Owns the handshake and subscription cursors for one live connection.
@@ -40,6 +19,8 @@ async fn execute(client: &Client, command: Command) -> Result<Option<Event>> {
 pub struct Driver {
     connection: Connection,
     core: Core,
+    draft_bodies: bool,
+    pending: VecDeque<Event>,
 }
 
 /// Baselines for an interactive session's workspace and selected thread.
@@ -61,6 +42,8 @@ impl Driver {
         Ok(Self {
             connection,
             core: Core::default(),
+            draft_bodies: false,
+            pending: VecDeque::default(),
         })
     }
 
@@ -92,6 +75,155 @@ impl Driver {
         self.connection.client.request(params).await
     }
 
+    /// Retain accepted durable cursors and state across a connection loss.
+    pub fn take_recovery(&mut self) -> Recovery {
+        std::mem::take(&mut self.core.recovery)
+    }
+
+    /// Use a checkpoint from the last connection before restoring watches.
+    pub fn restore_recovery(&mut self, recovery: Recovery) {
+        self.core.recovery = recovery;
+    }
+
+    pub(crate) const fn enable_draft_bodies(&mut self) {
+        self.draft_bodies = true;
+    }
+
+    async fn execute(&mut self, command: Command) -> Result<Option<Event>> {
+        let client = &self.connection.client;
+        Ok(match command {
+            Command::WatchWorkspace(request) => Some(self.directory(request).await?),
+            Command::WatchThread(request) => Some(self.thread(request).await?),
+            Command::UnwatchThread(request) => {
+                client.request(&request).await?;
+                None
+            }
+            Command::WatchGit(request) => Some(Event::GitSnapshot(client.request(&request).await?)),
+            Command::UnwatchGit(request) => {
+                client.request(&request).await?;
+                None
+            }
+        })
+    }
+
+    async fn hydrate_drafts(&self, changes: &mut Vec<WorkspaceChange>) -> Result<()> {
+        if !self.draft_bodies {
+            return Ok(());
+        }
+        let summaries = changes
+            .iter()
+            .filter_map(|change| match change {
+                WorkspaceChange::DraftSummaryUpsert { draft } => Some(draft.as_ref().clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for summary in summaries {
+            if let Some(draft) = self.request(&ReadDraft { draft: summary.id }).await?
+                && draft.updated_at == summary.updated_at
+            {
+                changes.push(WorkspaceChange::DraftUpsert {
+                    draft: Box::new(draft),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn directory(&mut self, mut request: WatchWorkspace) -> Result<Event> {
+        let mut directory = request
+            .since
+            .and_then(|_| {
+                self.core
+                    .recovery
+                    .workspace
+                    .as_ref()
+                    .map(|(_, state)| state.clone())
+            })
+            .unwrap_or_default();
+        loop {
+            match self.request(&request).await? {
+                WatchPage::Reset => {
+                    directory = crate::workspace::WorkspaceReplica::default();
+                    request.since = None;
+                    request.next = false;
+                }
+                WatchPage::Baseline {
+                    cursor,
+                    mut state,
+                    more,
+                } => {
+                    self.hydrate_drafts(&mut state).await?;
+                    directory.apply_batch(cursor.seq, state);
+                    request.next = more;
+                    if !more {
+                        request.since = Some(cursor);
+                    }
+                }
+                WatchPage::Replay {
+                    cursor,
+                    mut changes,
+                    more,
+                } => {
+                    self.hydrate_drafts(&mut changes).await?;
+                    directory.apply_batch(cursor.seq, changes);
+                    if !more {
+                        let state = directory.snapshot();
+                        self.core.recovery.install_directory(cursor, directory);
+                        return Ok(Event::WorkspaceSnapshot(Snapshot {
+                            stream: request.stream,
+                            seq: cursor.seq,
+                            state,
+                        }));
+                    }
+                    request.since = Some(cursor);
+                }
+            }
+        }
+    }
+
+    async fn thread(&mut self, mut request: Watch) -> Result<Event> {
+        use crate::core::ThreadReplay;
+        let mut replay = self
+            .core
+            .recovery
+            .thread
+            .as_ref()
+            .map(|(_, _, state)| ThreadReplay::new(state.clone()));
+        loop {
+            let (cursor, state) = match self.request(&request).await? {
+                WatchPage::Reset => {
+                    request.since = None;
+                    replay = None;
+                    continue;
+                }
+                WatchPage::Baseline { cursor, state, .. } => (cursor, state),
+                WatchPage::Replay {
+                    cursor,
+                    changes,
+                    more,
+                } => {
+                    let Some(replay) = &mut replay else {
+                        return Err(crate::Error::Closed);
+                    };
+                    replay.apply(changes);
+                    if more {
+                        request.since = Some(cursor);
+                        continue;
+                    }
+                    (cursor, replay.finish())
+                }
+            };
+            self.core
+                .recovery
+                .install_thread(request.thread, cursor, &state.state);
+            return Ok(Event::ThreadSnapshot(Box::new(Snapshot {
+                stream: request.stream,
+                seq: cursor.seq,
+                state,
+            })));
+        }
+    }
+
     async fn apply(&mut self, event: Event) -> Result<Option<Change>> {
         let transition = self.core.apply(event);
         let Some(command) = transition.command else {
@@ -103,11 +235,11 @@ impl Driver {
             Command::WatchGit(request) => Some(Event::WatchGitFailed(request.stream)),
             _ => None,
         };
-        match execute(&self.connection.client, command).await {
+        match self.execute(command).await {
             Ok(Some(event)) => {
                 let mut next = self.core.apply(event);
                 if let Some(followup) = next.command.take()
-                    && let Err(error) = execute(&self.connection.client, followup).await
+                    && let Err(error) = self.execute(followup).await
                 {
                     if matches!(error, crate::Error::Closed) {
                         self.core.apply(Event::Disconnected);
@@ -204,22 +336,50 @@ impl Driver {
 
     /// Pulls one update. Dropping this future leaves the receive queue intact.
     pub async fn recv(&mut self) -> Option<Incoming> {
-        self.connection.notifications.recv().await.map(Incoming)
+        if !self.pending.is_empty() {
+            return Some(Incoming(IncomingKind::Recover));
+        }
+        self.connection
+            .notifications
+            .recv()
+            .await
+            .map(|event| Incoming(IncomingKind::Transport(event)))
     }
 
-    /// Accepts a received update, recovering its watch if there is a gap.
+    /// Accepts a received update, recovering subscriptions after a receive gap.
     ///
     /// # Errors
     ///
     /// Returns a connection or server error if recovery fails.
     pub async fn accept(&mut self, incoming: Incoming) -> Result<Option<Change>> {
-        self.apply(Event::Notification(incoming.0)).await
+        match incoming.0 {
+            IncomingKind::Transport(NotificationEvent::Note(mut note)) => {
+                if let Notification::WorkspaceDelta(delta) = &mut note {
+                    self.hydrate_drafts(&mut delta.change).await?;
+                }
+                self.apply(Event::Notification(note)).await
+            }
+            IncomingKind::Transport(NotificationEvent::Lagged(gap)) => {
+                self.pending.extend(self.core.lagged(&gap));
+                Ok(None)
+            }
+            IncomingKind::Recover => match self.pending.pop_front() {
+                Some(event) => self.apply(event).await,
+                None => Ok(None),
+            },
+        }
     }
 }
 
 /// A notification awaiting sequencing by its connection driver.
 #[derive(Debug)]
-pub struct Incoming(Notification);
+pub struct Incoming(IncomingKind);
+
+#[derive(Debug)]
+enum IncomingKind {
+    Transport(NotificationEvent),
+    Recover,
+}
 
 impl Drop for Driver {
     fn drop(&mut self) {

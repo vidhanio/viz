@@ -11,8 +11,8 @@ mod draft;
 mod overlay;
 mod scope;
 mod submission;
+mod thread_window;
 mod ticket;
-
 pub use async_slot::AsyncSlot;
 pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
 pub use draft::{DraftWrite, DraftWrites, stage_prompt_attachments, thread_draft, write_draft};
@@ -21,11 +21,12 @@ pub use scope::{SessionId, ThreadWatch, WatchPhase};
 pub use submission::{
     AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint, submission_id,
 };
+pub(crate) use thread_window::ThreadReplay;
 pub use ticket::Ticket;
 use viz_protocol::{
-    Delta, GitSnapshot, GitStatus, Notification, Snapshot, StreamId, ThreadChange, ThreadId,
-    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, WorkspaceChange,
-    WorkspaceSnapshot,
+    Delta, GitSnapshot, GitStatus, JournalCursor, Notification, Snapshot, StreamId, ThreadChange,
+    ThreadId, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace,
+    WorkspaceChange, WorkspaceSnapshot,
 };
 
 use crate::Error;
@@ -198,9 +199,57 @@ fn take_watch(
     release.map(|(thread, _)| thread)
 }
 
+/// A disconnected replica checkpoint for rebuilding transport watches.
+#[derive(Debug, Default)]
+pub struct Recovery {
+    pub(crate) workspace: Option<(JournalCursor, crate::workspace::WorkspaceReplica)>,
+    pub(crate) thread: Option<(ThreadId, JournalCursor, viz_protocol::ThreadState)>,
+}
+
+impl Recovery {
+    pub(crate) fn install_directory(
+        &mut self,
+        cursor: JournalCursor,
+        state: crate::workspace::WorkspaceReplica,
+    ) {
+        self.workspace = Some((cursor, state));
+    }
+
+    pub(crate) fn install_thread(
+        &mut self,
+        thread: ThreadId,
+        cursor: JournalCursor,
+        state: &viz_protocol::ThreadState,
+    ) {
+        self.thread = Some((thread, cursor, state.clone()));
+        if let Some((_, _, state)) = &mut self.thread {
+            state.live = None;
+        }
+    }
+
+    fn directory_delta(&mut self, seq: u64, changes: &[WorkspaceChange]) {
+        if let Some((cursor, workspace)) = &mut self.workspace {
+            cursor.seq = seq;
+            workspace.apply_batch(seq, changes.iter().cloned());
+        }
+    }
+
+    fn thread_delta(&mut self, thread: ThreadId, seq: u64, change: &ThreadChange) {
+        if let Some((id, cursor, state)) = &mut self.thread
+            && *id == thread
+        {
+            cursor.seq = seq;
+            if let ThreadChange::State(next) = change {
+                state.clone_from(next);
+            }
+        }
+    }
+}
+
 /// Tracks subscription identity and sequence within a live connection.
 #[derive(Debug, Default)]
 pub(crate) struct Core {
+    pub(crate) recovery: Recovery,
     ticket: Ticket,
     workspace: Option<Cursor>,
     pending_workspace: Option<Cursor>,
@@ -217,6 +266,7 @@ impl Core {
             Event::Disconnected => {
                 *self = Self {
                     ticket: self.ticket,
+                    recovery: std::mem::take(&mut self.recovery),
                     ..Self::default()
                 }
             }
@@ -225,6 +275,8 @@ impl Core {
                 self.pending_workspace = Some(cursor);
                 return Command::WatchWorkspace(WatchWorkspace {
                     stream: cursor.stream,
+                    since: self.recovery.workspace.as_ref().map(|(cursor, _)| *cursor),
+                    next: false,
                 })
                 .into();
             }
@@ -234,6 +286,12 @@ impl Core {
                 return Command::WatchThread(Watch {
                     thread,
                     stream: cursor.stream,
+                    since: self
+                        .recovery
+                        .thread
+                        .as_ref()
+                        .filter(|(id, _, _)| *id == thread)
+                        .map(|(_, cursor, _)| *cursor),
                 })
                 .into();
             }
@@ -261,6 +319,7 @@ impl Core {
                 rollback_watch(&mut self.git, &mut self.previous_git, stream);
             }
             Event::UnwatchThread => {
+                self.recovery.thread = None;
                 if let Some(thread) = take_watch(&mut self.thread, &mut self.previous_thread) {
                     return Command::UnwatchThread(Unwatch { thread }).into();
                 }
@@ -338,6 +397,32 @@ impl Core {
         }
     }
 
+    pub(crate) fn lagged(&self, gap: &viz_rpc::NotificationGap) -> Vec<Event> {
+        let mut events = Vec::new();
+        if self
+            .workspace
+            .is_some_and(|cursor| gap.affects(cursor.stream))
+        {
+            events.push(Event::WatchWorkspace);
+        }
+        if let Some((thread, cursor)) = self.thread
+            && gap.affects(cursor.stream)
+        {
+            events.push(Event::WatchThread(thread));
+        }
+        if let Some((thread, cursor)) = self.git
+            && gap.affects(cursor.stream)
+        {
+            events.push(Event::WatchGit(thread));
+        }
+        if gap.harnesses {
+            events.push(Event::Notification(Notification::HarnessesChanged(
+                viz_protocol::Empty {},
+            )));
+        }
+        events
+    }
+
     fn notification(&mut self, notification: Notification) -> Transition {
         match notification {
             Notification::WorkspaceDelta(delta) => {
@@ -351,6 +436,7 @@ impl Core {
                         return self.apply(Event::WatchWorkspace);
                     }
                     Some(Acceptance::Apply) => {
+                        self.recovery.directory_delta(delta.seq, &delta.change);
                         return Change::Workspace {
                             seq: delta.seq,
                             changes: delta.change,
@@ -363,7 +449,16 @@ impl Core {
             Notification::ThreadDelta(delta) => {
                 let active = self.thread.as_mut().and_then(|(thread, cursor)| {
                     let thread = *thread;
-                    match cursor.delta(&delta, false) {
+                    let outcome = match &delta.change {
+                        ThreadChange::Live(_)
+                            if cursor.stream == delta.stream && cursor.seq == Some(delta.seq) =>
+                        {
+                            Acceptance::Apply
+                        }
+                        ThreadChange::Live(_) => Acceptance::Ignore,
+                        _ => cursor.delta(&delta, delta.change == ThreadChange::Reset),
+                    };
+                    match outcome {
                         Acceptance::Ignore => None,
                         outcome => Some((thread, outcome)),
                     }
@@ -381,6 +476,7 @@ impl Core {
                     match outcome {
                         Acceptance::Resync => return self.apply(Event::WatchThread(thread)),
                         Acceptance::Apply => {
+                            self.recovery.thread_delta(thread, delta.seq, &delta.change);
                             return Change::Thread {
                                 thread,
                                 change: delta.change,

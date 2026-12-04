@@ -442,17 +442,6 @@ fn index(db: &Connection, rowid: i64, text: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(in crate::workspace) fn latest_entry_id(
-    db: &Connection,
-    thread: ThreadId,
-) -> Result<Option<EntryId>, Error> {
-    Ok(db
-        .prepare_cached("SELECT id FROM entries WHERE thread = ?1 ORDER BY id DESC LIMIT 1")?
-        .query_row([thread], |row| row.get(0))
-        .optional()?)
-}
-
-/// Which way a page reads from its anchor.
 #[derive(Clone, Copy)]
 enum Direction {
     /// Older entries, newest first.
@@ -479,7 +468,7 @@ fn visible(
     };
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     db.prepare_cached(&format!(
-        "SELECT id, data, payload_bytes FROM entries
+        "SELECT id, data, payload_bytes, rev FROM entries
          WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id {comparison} ?2)
          ORDER BY id {order} LIMIT ?3"
     ))?
@@ -488,15 +477,32 @@ fn visible(
     .collect()
 }
 
+pub(in crate::workspace) fn changed_entry(
+    db: &Connection,
+    id: EntryId,
+) -> Result<Option<(ThreadId, Entry)>, Error> {
+    db.prepare_cached("SELECT id, data, payload_bytes, rev, thread FROM entries WHERE id = ?1")?
+        .query_row([id], |row| Ok((row.get(4)?, sized_entry(row)?)))
+        .optional()?
+        .map(|(thread, entry)| {
+            let (mut entry, stored) = entry?;
+            projected_size(&mut entry, stored);
+            Ok((thread, entry))
+        })
+        .transpose()
+}
+
 fn sized_entry(row: &Row<'_>) -> rusqlite::Result<Result<(Entry, u64), Error>> {
     let id: EntryId = row.get(0)?;
     let data: String = row.get(1)?;
     let full: Option<i64> = row.get(2)?;
+    let rev = row.get::<_, i64>(3)?.cast_unsigned();
     let stored = data.len() as u64;
     Ok(from_json(&data).map(|data| {
         (
             Entry {
                 id,
+                rev,
                 full: full.map(i64::cast_unsigned),
                 data,
             },
@@ -711,29 +717,6 @@ fn page_around(
 
 /// Reads incremental entries after `after`, stopping early when either `limit`
 /// or `PAGE_WIRE_BYTES` is reached. Returns `(entries, has_more)`.
-pub(in crate::workspace) fn entries_after(
-    db: &Connection,
-    thread: ThreadId,
-    after: Option<EntryId>,
-    limit: usize,
-) -> Result<(Vec<Entry>, bool), Error> {
-    require_thread(db, thread)?;
-    let fetched = db
-        .prepare_cached(
-            "SELECT id, data, payload_bytes FROM entries
-             WHERE thread = ?1 AND (?2 IS NULL OR id > ?2) ORDER BY id LIMIT ?3",
-        )?
-        .query_map(
-            params![thread, after, i64::try_from(limit + 1).unwrap_or(i64::MAX)],
-            sized_entry,
-        )?
-        .map(|row| row?)
-        .collect::<Result<Vec<_>, Error>>()?;
-    let mut entries = Vec::with_capacity(fetched.len().min(limit));
-    let has_more = fill(fetched, limit, limits::PAGE_WIRE_BYTES, 0, &mut entries);
-    Ok((entries, has_more))
-}
-
 fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
     if entry.full.is_some() {
         serialized_len(entry)

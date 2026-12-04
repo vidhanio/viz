@@ -29,13 +29,14 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use rusqlite_migration::{M, Migrations};
 use tokio::sync::{Semaphore, oneshot};
 
+use super::journal::Journal;
 use crate::error::Error;
 
 /// Concurrent readers; WAL lets them share the file with the writer.
 const READERS: usize = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+type Job = Box<dyn FnOnce(&mut Connection, &Journal) + Send>;
 type Panic = Box<dyn Any + Send>;
 
 pub(crate) struct Database {
@@ -116,7 +117,7 @@ pub enum MigrateError {
 impl Database {
     /// Opens the database at `path`, creating and migrating it as needed, and
     /// starts the writer thread. Blocks on SQLite.
-    pub(crate) fn open(path: &Path) -> Result<Self, DatabaseError> {
+    pub(super) fn open(path: &Path, journal: Arc<Journal>) -> Result<Self, DatabaseError> {
         let opening = |source| DatabaseError::Open {
             path: path.to_owned(),
             source,
@@ -129,12 +130,13 @@ impl Database {
         writer
             .pragma_update(None, "foreign_keys", true)
             .map_err(opening)?;
+        journal.initialize(&writer).map_err(opening)?;
         let (jobs, inbox) = mpsc::channel::<Job>();
         let thread = thread::Builder::new()
             .name("viz-sqlite".into())
             .spawn(move || {
                 for job in inbox {
-                    job(&mut writer);
+                    job(&mut writer, &journal);
                 }
             })
             .map_err(DatabaseError::Writer)?;
@@ -190,8 +192,8 @@ impl Database {
         write: impl FnOnce(&mut Tx<'_>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let (reply, result) = oneshot::channel::<Result<Result<T, Error>, Panic>>();
-        let job: Job = Box::new(move |connection| {
-            let outcome = catch_unwind(AssertUnwindSafe(|| transact(connection, write)));
+        let job: Job = Box::new(move |connection, journal| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| transact(connection, journal, write)));
             let _ = reply.send(outcome);
         });
         self.writer
@@ -219,6 +221,7 @@ impl Database {
 
 fn transact<T>(
     connection: &mut Connection,
+    journal: &Journal,
     write: impl FnOnce(&mut Tx<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -227,8 +230,10 @@ fn transact<T>(
         after: Vec::new(),
     };
     let value = write(&mut tx)?;
+    let changes = journal.record(&tx)?;
     let Tx { tx, after } = tx;
     tx.commit()?;
+    journal.publish(changes);
     for hook in after {
         hook();
     }
@@ -273,6 +278,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../../migrations/0008_delegation_cancellations.sql"
         )),
+        M::up(include_str!("../../migrations/0009_change_journal.sql")),
     ])
 }
 

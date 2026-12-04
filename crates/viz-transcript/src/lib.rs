@@ -87,6 +87,9 @@ pub struct Transcript {
     /// Committed entry ids already folded into this transcript, making
     /// reconnect resync baselines idempotent without discarding hydrated data.
     pub(crate) seen_entries: HashSet<EntryId>,
+    pub(crate) revisions: HashMap<EntryId, u64>,
+    pub(crate) older_upserts: HashMap<EntryId, Entry>,
+    pub(crate) last_entry: Option<EntryId>,
     pub(crate) message_rows: BTreeMap<EntryId, String>,
     /// O(1) index from committed [`EntryId`] to its slot in [`Self::items`],
     /// eliminating linear scans on `ToolUpdate` and content-plane hydration.
@@ -137,6 +140,9 @@ impl Default for Transcript {
             next_item_rev: 1,
             before: None,
             seen_entries: HashSet::new(),
+            revisions: HashMap::new(),
+            older_upserts: HashMap::new(),
+            last_entry: None,
             message_rows: BTreeMap::new(),
             entry_indices: HashMap::new(),
             committed_turn_tools: HashSet::new(),
@@ -170,6 +176,13 @@ impl Transcript {
     #[must_use]
     pub fn item_rev(&self, index: usize) -> u64 {
         self.item_revs.get(index).copied().unwrap_or(0)
+    }
+
+    /// Stored revision of a loaded entry.
+    #[must_use]
+    pub fn entry_revision(&self, entry: EntryId) -> Option<u64> {
+        self.has_entry(entry)
+            .then(|| self.revisions.get(&entry).copied().unwrap_or(0))
     }
 
     /// Whether `entry` has already been folded into this transcript.

@@ -332,9 +332,33 @@ pub struct ThreadState {
     pub requests: Vec<crate::RunRequest>,
     /// User inputs waiting for the running turn to stop, in the order they
     /// will run.
-    pub queue: Vec<crate::QueuedInput>,
+    pub queue: Vec<QueuedInputSummary>,
     /// The queue is held after an interrupt: it runs, merged with the next
     /// input, once one is sent.
     #[serde(default)]
     pub held: bool,
+}
+
+/// A display preview. Dequeue returns the original prompt for editing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuedInputSummary {
+    pub run: RunId,
+    pub text: String,
+    pub attachments: usize,
+}
+
+impl From<crate::QueuedInput> for QueuedInputSummary {
+    fn from(input: crate::QueuedInput) -> Self {
+        let mut text = input.prompt.display_text();
+        let limit = text.floor_char_boundary(512);
+        if limit < text.len() {
+            text.truncate(limit);
+            text.push('…');
+        }
+        Self {
+            run: input.run,
+            text,
+            attachments: input.prompt.attachments().count(),
+        }
+    }
 }

@@ -126,6 +126,22 @@ impl Client {
         entry: EntryId,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
+        self.get_entry_revisioned(thread, entry, max_bytes)
+            .await
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Reads full entry bytes and the stored revision shared by every chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns any download error or a malformed reply missing its revision.
+    pub async fn get_entry_revisioned(
+        &self,
+        thread: ThreadId,
+        entry: EntryId,
+        max_bytes: usize,
+    ) -> Result<(u64, Vec<u8>)> {
         const MAX_RETRIES: usize = 3;
         for attempt in 0..MAX_RETRIES {
             match self.get_entry_once(thread, entry, max_bytes).await {
@@ -150,7 +166,7 @@ impl Client {
         thread: ThreadId,
         entry: EntryId,
         max_bytes: usize,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(u64, Vec<u8>)> {
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
         let first_id = self.transport.next_id();
         let first_req = ContentRequest::GetEntry {
@@ -197,6 +213,12 @@ impl Client {
                 });
             }
         };
+        let revision = rev.ok_or_else(|| Error::Rpc {
+            method: "content.get_entry",
+            code: ErrorCode::INTERNAL,
+            message: "entry chunk missing revision".into(),
+            git_failure: None,
+        })?;
         let reserve = usize::try_from(total_size).unwrap_or(0).min(max_bytes);
         let mut bytes = Vec::with_capacity(reserve);
         bytes.extend_from_slice(&payload);
@@ -209,7 +231,7 @@ impl Client {
                     git_failure: None,
                 });
             }
-            return Ok(bytes);
+            return Ok((revision, bytes));
         }
         if payload.is_empty() || bytes.len() as u64 >= total_size {
             return Err(Error::Rpc {
@@ -235,7 +257,7 @@ impl Client {
             },
         )
         .await?;
-        Ok(bytes)
+        Ok((revision, bytes))
     }
 
     /// Streams raw bytes in 256 KiB binary chunks and commits them into the

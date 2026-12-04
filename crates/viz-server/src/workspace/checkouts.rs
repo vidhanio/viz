@@ -188,7 +188,7 @@ impl Workspace {
                 let result = worktree::remove(&workspace.worktrees, &path, force).await;
                 drop(reservation);
                 result?;
-                workspace.changed(None);
+                workspace.journal.invalidate(&path);
                 Ok(())
             })
             .await
