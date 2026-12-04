@@ -1,6 +1,6 @@
 //! The current thread's subagents, their commands, and status reports.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use ratatui::text::{Line, Span};
 use viz_client::protocol::{CancelChild, ThreadId};
@@ -48,47 +48,23 @@ impl App {
         let (Some(id), Some(workspace)) = (self.thread, &self.workspace) else {
             return Vec::new();
         };
-        let here = |environment: Option<&str>| {
-            environment.is_none_or(|environment| environment == self.ctx.environment)
-        };
-        let summary = |thread: ThreadId| workspace.summary(thread);
-        let mut covered = HashSet::new();
-        let mut agents: Vec<Agent> = workspace
-            .delegated()
-            .iter()
-            .filter(|task| task.parent == id)
-            .map(|task| {
-                let local = here(Some(&task.environment));
-                let thread = task.open_thread().filter(|_| local && task.reachable);
-                covered.extend(thread);
-                Agent {
-                    key: record_id(task.id.as_uuid().as_u128()),
-                    title: task.title.clone(),
-                    standing: Standing::for_child(task, thread.and_then(summary)),
-                    thread,
-                    id: task.id,
-                    delegated: true,
-                    environment: (!local).then(|| task.environment.clone()),
-                    outcome: delegation_preview(task).map(str::to_owned),
-                }
+        workspace
+            .subagents(id, Some(&self.ctx.environment))
+            .into_iter()
+            .map(|child| Agent {
+                key: record_id(child.id.as_uuid().as_u128()),
+                title: child.title.to_owned(),
+                standing: Standing::for_subagent(child.delivery, child.summary),
+                thread: (child.can_open && child.environment.is_none()).then_some(child.id),
+                id: child.id,
+                delegated: child.delivery.is_some(),
+                environment: child.environment.map(str::to_owned),
+                outcome: child
+                    .delivery
+                    .and_then(delegation_preview)
+                    .map(str::to_owned),
             })
-            .collect();
-        agents.extend(
-            workspace
-                .children(id, Some(&self.ctx.environment))
-                .filter(|child| !covered.contains(&child.id))
-                .map(|child| Agent {
-                    key: record_id(child.id.as_uuid().as_u128()),
-                    title: child.title.clone(),
-                    standing: Standing::for_thread(child),
-                    thread: Some(child.id),
-                    id: child.id,
-                    delegated: false,
-                    environment: None,
-                    outcome: None,
-                }),
-        );
-        agents
+            .collect()
     }
 
     /// Subagents still running or waiting.

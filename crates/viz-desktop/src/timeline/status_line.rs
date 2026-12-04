@@ -5,7 +5,7 @@
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
 use viz_client::protocol::{
-    Attention, ChildThread, RunStatus, Shelf, Standing, ThreadId, ThreadSummary, TriageAction,
+    Attention, RunStatus, Shelf, Standing, ThreadId, ThreadSummary, TriageAction,
 };
 
 use crate::{
@@ -29,15 +29,14 @@ pub fn has_timeline_status(m: &crate::state::Model) -> bool {
     {
         return true;
     }
-    if m.delegated().iter().any(|task| {
-        task.parent == selected && matches!(task.status, RunStatus::Running | RunStatus::Queued)
-    }) {
+    if has_delegated_work(m, selected) {
         return true;
     }
     crate::state::requests::pending(m).next().is_none()
-        && m.cache().threads().any(|thread| {
-            thread.parent == Some(selected) && matches!(thread.attention, Some(Attention::Question))
-        })
+        && m.cache()
+            .workspace
+            .children(selected, m.connection.environment.as_deref())
+            .any(|thread| matches!(thread.attention, Some(Attention::Question)))
 }
 
 /// Renders the stack of active bottom-of-chat status lines for the currently
@@ -83,10 +82,9 @@ fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     }
     let waiting: Vec<&ThreadSummary> = m
         .cache()
-        .threads()
-        .filter(|thread| {
-            thread.parent == Some(selected) && matches!(thread.attention, Some(Attention::Question))
-        })
+        .workspace
+        .children(selected, m.connection.environment.as_deref())
+        .filter(|thread| matches!(thread.attention, Some(Attention::Question)))
         .collect();
     let first = *waiting.first()?;
     let title = if waiting.len() == 1 {
@@ -120,18 +118,34 @@ fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     ))
 }
 
+fn has_delegated_work(m: &crate::state::Model, selected: ThreadId) -> bool {
+    m.delegated()
+        .iter()
+        .any(|child| child.parent == selected && !child.status.is_settled())
+}
+
 fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     let m = &s.model;
-    let active: Vec<&ChildThread> = m
-        .delegated()
-        .iter()
-        .filter(|task| {
-            task.parent == selected && matches!(task.status, RunStatus::Running | RunStatus::Queued)
+    if !has_delegated_work(m, selected) {
+        return None;
+    }
+    let active: Vec<_> = m
+        .cache()
+        .workspace
+        .subagents(selected, m.connection.environment.as_deref())
+        .into_iter()
+        .filter_map(|child| {
+            child
+                .delivery
+                .filter(|delivery| {
+                    matches!(delivery.status, RunStatus::Running | RunStatus::Queued)
+                })
+                .map(|delivery| (child, delivery.status))
         })
         .collect();
-    let first = *active.first()?;
+    let (first, status) = *active.first()?;
     let title = if active.len() == 1 {
-        if first.status == RunStatus::Running {
+        if status == RunStatus::Running {
             "Subagent running".to_owned()
         } else {
             "Subagent queued".to_owned()
@@ -141,14 +155,15 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     };
     let description = active
         .iter()
-        .map(|task| task.title.as_str())
+        .map(|(child, _)| child.title)
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
     let mut actions = Vec::new();
     if active.len() == 1 {
-        if let Some(child) = first.open_thread() {
-            let env = (!m.is_local_env(&first.environment)).then(|| first.environment.clone());
+        if first.can_open {
+            let child = first.id;
+            let env = first.environment.map(str::to_owned);
             actions.push(inline_action(
                 "open-delegated-task",
                 "Open",

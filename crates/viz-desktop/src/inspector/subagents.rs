@@ -1,7 +1,7 @@
 //! Inspector subagents section: delegated tasks and local child threads with
 //! live status, attention indicators, inline stop actions, and hover previews.
 
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{IconButtonVariant, Placement};
@@ -11,7 +11,7 @@ use viz_transcript::present::delegation_preview;
 use super::collapsible_section;
 use crate::{
     app::Desktop,
-    state::{AgentStanding, thread_title},
+    state::AgentStanding,
     theme::{S4, S8, S12, Size, Theme},
     ui,
 };
@@ -22,62 +22,29 @@ const PREVIEW_WIDTH: f32 = 248.0;
 
 pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
     let m = &s.model;
-    let is_local = |environment: Option<&str>| {
-        environment.is_none_or(|env| Some(env) == m.connection.environment.as_deref())
-    };
-    let mut local_threads = HashSet::new();
     let mut rows = Vec::new();
     let mut active_count = 0usize;
-
-    for task in m.delegated().iter().filter(|task| task.parent == id) {
-        let child = task
-            .open_thread()
-            .filter(|_| is_local(Some(&task.environment)))
-            .and_then(|thread| {
-                local_threads.insert(thread);
-                m.summary(thread)
-            });
-        let standing = AgentStanding::for_child(task, child);
-        if standing.active() {
-            active_count += 1;
-        }
-        let target = task
-            .open_thread()
-            .filter(|_| task.reachable)
-            .map(|thread| (thread, Some(task.environment.clone())));
-        let cancel_subagent = standing.active().then_some(task.id);
-        let row = SubagentRow {
-            key: format!("details-{id}-thread-{}", task.id),
-            title: child.map_or(task.title.as_str(), thread_title),
-            standing,
-            subtitle: delegation_preview(task),
-            target,
-            child,
-            environment: Some(&task.environment),
-            cancel_subagent,
-        }
-        .build(s, t, layer);
-        rows.push(row);
-    }
 
     for child in m
         .cache()
         .workspace
-        .children(id, m.connection.environment.as_deref())
-        .filter(|child| !local_threads.contains(&child.id))
+        .subagents(id, m.connection.environment.as_deref())
     {
-        let standing = AgentStanding::for_thread(child);
+        let standing = AgentStanding::for_subagent(child.delivery, child.summary);
         active_count += usize::from(standing.active());
         rows.push(
             SubagentRow {
                 key: format!("details-{id}-thread-{}", child.id),
-                title: thread_title(child),
+                title: child.title,
                 standing,
-                subtitle: None,
-                target: Some((child.id, None)),
-                child: Some(child),
-                environment: None,
-                cancel_subagent: None,
+                subtitle: child.delivery.and_then(delegation_preview),
+                target: child
+                    .can_open
+                    .then(|| (child.id, child.environment.map(str::to_owned))),
+                child: child.summary,
+                environment: child.delivery.map(|delivery| delivery.environment.as_str()),
+                cancel_subagent: (standing.active() && child.delivery.is_some())
+                    .then_some(child.id),
             }
             .build(s, t, layer),
         );

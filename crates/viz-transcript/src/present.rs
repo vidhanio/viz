@@ -468,6 +468,18 @@ pub enum AgentStanding {
 }
 
 impl AgentStanding {
+    /// Standing for a child joined with its origin's delivery, if any.
+    #[must_use]
+    pub fn for_subagent(
+        delivery: Option<&viz_protocol::ChildThread>,
+        summary: Option<&viz_protocol::ThreadSummary>,
+    ) -> Self {
+        delivery.map_or_else(
+            || summary.map_or(Self::Done, Self::for_thread),
+            |delivery| Self::for_child(delivery, summary),
+        )
+    }
+
     #[must_use]
     pub fn for_child(
         task: &viz_protocol::ChildThread,

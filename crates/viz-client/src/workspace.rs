@@ -1,7 +1,8 @@
 //! Pure indexed replica of a server environment's workspace (`projects`,
-//! `threads`, `drafts`, and `tasks`) with optional optimistic client edits.
+//! `threads`, `drafts`, and delegated children) with optional optimistic client
+//! edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use viz_protocol::{
     ChildThread, Draft, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange,
@@ -13,9 +14,9 @@ use crate::core::Overlay;
 /// Indexed client replica of one environment's `workspace.watch` state.
 ///
 /// Projects and threads keep O(log n) lookup maps alongside display-order
-/// vectors, drafts are indexed by [`DraftId`], tasks keep newest-first order,
-/// and optimistic edits in [`Self::edits`] overlay server values until the
-/// server revision catches up.
+/// vectors, drafts are indexed by [`DraftId`], delegated children keep
+/// newest-first order, and optimistic edits in [`Self::edits`] overlay server
+/// values until the server revision catches up.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceReplica {
     /// Latest applied server workspace revision (`0` before first snapshot).
@@ -29,6 +30,19 @@ pub struct WorkspaceReplica {
     /// Optimistic client-side edits layered over server state until the server
     /// revision catches up.
     pub edits: Overlay,
+}
+
+/// One row per child, joined with the local owner's summary when available.
+#[derive(Debug, Clone, Copy)]
+pub struct Subagent<'a> {
+    pub id: ThreadId,
+    pub title: &'a str,
+    pub summary: Option<&'a ThreadSummary>,
+    pub delivery: Option<&'a ChildThread>,
+    /// The peer that owns this child, when it is not local.
+    pub environment: Option<&'a str>,
+    /// Whether the child has started and its owning server can be reached.
+    pub can_open: bool,
 }
 
 impl WorkspaceReplica {
@@ -286,6 +300,60 @@ impl WorkspaceReplica {
         })
     }
 
+    /// Combines the origin's delivery records with ordinary local children.
+    /// A pending or unreachable delivery remains visible without an open
+    /// target.
+    #[must_use]
+    pub fn subagents<'a>(
+        &'a self,
+        parent: ThreadId,
+        environment: Option<&'a str>,
+    ) -> Vec<Subagent<'a>> {
+        let mut seen = HashSet::new();
+        let mut rows: Vec<_> = self
+            .delegated
+            .iter()
+            .filter(|child| child.parent == parent && seen.insert(child.id))
+            .map(|child| {
+                let peer = (Some(child.environment.as_str()) != environment)
+                    .then_some(child.environment.as_str());
+                let summary = child
+                    .open_thread()
+                    .filter(|_| peer.is_none())
+                    .and_then(|id| self.summary(id));
+                let title = summary
+                    .map(|summary| summary.title.as_str())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(child.title.as_str());
+                Subagent {
+                    id: child.id,
+                    title,
+                    summary,
+                    delivery: Some(child),
+                    environment: peer,
+                    can_open: child.started && child.reachable,
+                }
+            })
+            .collect();
+        rows.extend(
+            self.children(parent, environment)
+                .filter(|child| seen.insert(child.id))
+                .map(|child| Subagent {
+                    id: child.id,
+                    title: if child.title.is_empty() {
+                        "New thread"
+                    } else {
+                        &child.title
+                    },
+                    summary: Some(child),
+                    delivery: None,
+                    environment: None,
+                    can_open: true,
+                }),
+        );
+        rows
+    }
+
     /// Number of cached threads.
     #[must_use]
     pub fn thread_count(&self) -> usize {
@@ -424,6 +492,54 @@ mod tests {
         });
         assert_eq!(replica.thread_count(), 1);
         assert!(replica.summary(ThreadId::from_u128(1)).is_none());
+    }
+
+    #[test]
+    fn subagent_view_joins_a_local_delivery_and_keeps_unreachable_peers_visible() {
+        let parent = ThreadId::from_u128(1);
+        let local = ThreadId::from_u128(2);
+        let peer = ThreadId::from_u128(3);
+        let record = |id, environment: &str, reachable| ChildThread {
+            id,
+            parent,
+            environment: environment.to_owned(),
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
+            status: viz_protocol::RunStatus::Completed,
+            reachable,
+            title: "Launch title".into(),
+            result: Some("answer".into()),
+            error: None,
+        };
+        let replica = WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                drafts: Vec::new(),
+                threads: vec![
+                    thread(1, "Parent"),
+                    ThreadSummary {
+                        parent: Some(parent),
+                        ..thread(2, "Renamed child")
+                    },
+                ],
+                delegated: vec![record(local, "local", true), record(peer, "peer", false)],
+            },
+        );
+
+        let rows = replica.subagents(parent, Some("local"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "Renamed child");
+        assert!(rows[0].summary.is_some() && rows[0].can_open);
+        assert_eq!(rows[1].environment, Some("peer"));
+        assert!(!rows[1].can_open);
+        assert_eq!(
+            rows[1]
+                .delivery
+                .and_then(|delivery| delivery.result.as_deref()),
+            Some("answer")
+        );
     }
 
     #[test]
