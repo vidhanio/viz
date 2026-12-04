@@ -42,7 +42,7 @@ use crate::{
     wire::{Id, Notification, Response, ThreadId, raw_params},
     workspace::{
         Change, WatchLease,
-        journal::{PAGE_BYTES, Payload},
+        journal::{BindingChange, PAGE_BYTES, Payload},
     },
 };
 
@@ -483,8 +483,8 @@ async fn checkout_requests(
 impl Subscriptions {
     async fn publish(&mut self, change: Change, notes: &mpsc::Sender<Message>) -> Result<()> {
         match change {
-            Change::Committed(record) => match (&record.payload, record.thread) {
-                (Payload::Directory(change), None) => {
+            Change::Committed(record) => match record.thread {
+                None => {
                     if let Some(watch) = &mut self.workspace
                         && record.seq > watch.seq
                     {
@@ -494,13 +494,13 @@ impl Subscriptions {
                                 watch.stream,
                                 watch.seq,
                                 record.seq,
-                                &[change],
+                                &[record.change.as_ref()],
                             )?)
                             .await?;
                         watch.seq = record.seq;
                     }
                 }
-                (Payload::Thread(change), Some(thread)) => {
+                Some(thread) => {
                     if let Some(watch) = self.watches.get_mut(&thread)
                         && record.seq > watch.cursor.seq
                     {
@@ -511,13 +511,12 @@ impl Subscriptions {
                                 cursor.stream,
                                 cursor.seq,
                                 record.seq,
-                                change,
+                                &record.change,
                             )?)
                             .await?;
                         cursor.seq = record.seq;
                     }
                 }
-                _ => unreachable!("journal payload and scope disagree"),
             },
             Change::Watermark(seq) => {
                 self.observed = seq;
@@ -748,9 +747,9 @@ async fn watch_checkout(
             event = changes.recv() => {
                 match event {
                     Ok(Change::Committed(record)) if record.thread == Some(thread) => {
-                        match &record.payload {
-                            Payload::Thread(ThreadChange::State(state)) if state.cwd != cwd => {}
-                            Payload::Thread(ThreadChange::Reset) => {
+                        match &record.binding {
+                            BindingChange::Directory(path) if path != &cwd => {}
+                            BindingChange::Removed => {
                                 let _ = send_note(&outgoing, git_delta(&mut previous, None)).await;
                                 break;
                             }

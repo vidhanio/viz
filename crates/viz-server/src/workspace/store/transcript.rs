@@ -286,17 +286,12 @@ impl Publisher {
                     return Ok(());
                 }
                 let title = (updated.title != record.title).then(|| updated.title.clone());
-                **record = updated.clone();
+                **record = updated;
                 let prior = *prior;
                 let revised =
                     PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone())).await?;
-                let data = NewEntry::ToolUpdate {
-                    entry: prior,
-                    record: Box::new(updated),
-                };
-                let prepared = PreparedEntry::stage(blobs, &data).await?;
                 self.staged.push(Publication {
-                    entry: Some(PublicationEntry { data, prepared }),
+                    entry: None,
                     revision: Some((prior, revised, title)),
                     patch,
                 });

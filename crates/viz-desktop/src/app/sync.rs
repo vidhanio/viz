@@ -544,6 +544,9 @@ impl Desktop {
             }
         } else {
             open.transcript.append(entries.iter());
+            if let Some(window) = &mut open.history {
+                window.transcript.revise(entries);
+            }
         }
         if self.model.selection.selected() == Some(thread) {
             self.continue_message_jump(tx);

@@ -7,10 +7,10 @@ use viz_protocol::{
     DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, HarnessList,
     HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
-    ProjectList, ProjectResult, ReadDraft, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
+    ProjectResult, ReadDraft, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
     RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits, SearchThreads,
-    SendInput, StopThread, ThreadList, ThreadStateResult, TriageThread, UpdateProject,
-    UpdateThread, WaitThread,
+    SendInput, StopThread, ThreadStateResult, TriageThread, UpdateProject, UpdateThread,
+    WaitThread,
 };
 
 use super::{
@@ -23,9 +23,7 @@ use crate::{error::Error, rpc::handlers};
 handlers! {
     Arc<Workspace> {
         ListThreads, |workspace, ListThreads { project, archived }| {
-            let rev = workspace.revision();
-            let threads = workspace.list_threads(archived, project.as_deref()).await?;
-            Ok(ThreadList { rev, threads })
+            workspace.list_threads(archived, project.as_deref()).await
         }
         ListEntries, |workspace, ListEntries { thread, anchor, limit }| {
             workspace.entries(thread, anchor, page_limit(limit, usize::from(viz_protocol::limits::MAX_PAGE_LIMIT))?).await
@@ -73,9 +71,7 @@ handlers! {
             Ok(Empty {})
         }
         ListProjects, |workspace, _| {
-            let rev = workspace.revision();
-            let projects = workspace.list_projects().await?;
-            Ok(ProjectList { rev, projects })
+            workspace.list_projects().await
         }
         CreateProject, |workspace, CreateProject { path, name }| {
             Ok(ProjectResult { project: workspace.create_project(&path, name).await? })

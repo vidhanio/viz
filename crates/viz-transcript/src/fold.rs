@@ -421,6 +421,11 @@ impl Transcript {
         let mut any = false;
         let mut mutated_existing = false;
         for entry in entries {
+            let pending = self.older_upserts.remove(&entry.id);
+            let entry = pending
+                .as_ref()
+                .filter(|pending| pending.rev > entry.rev)
+                .unwrap_or(entry);
             if entry.rev > 0 {
                 if self.has_entry(entry.id) {
                     let revision = self.revisions.entry(entry.id).or_default();
@@ -469,6 +474,24 @@ impl Transcript {
                 self.bump_committed_full_rev();
             } else {
                 self.bump_committed_append_rev();
+            }
+        }
+    }
+
+    /// Applies revisions to an independently paged window. Entries beyond the
+    /// window keep their revision until a page contains their original row.
+    pub fn revise(&mut self, entries: &[Entry]) {
+        for entry in entries.iter().filter(|entry| entry.rev > 0) {
+            if self.has_entry(entry.id) {
+                self.append(std::iter::once(entry));
+            } else {
+                let pending = self
+                    .older_upserts
+                    .entry(entry.id)
+                    .or_insert_with(|| entry.clone());
+                if pending.rev < entry.rev {
+                    *pending = entry.clone();
+                }
             }
         }
     }
@@ -1359,6 +1382,47 @@ mod tests {
         assert_eq!(tool_row.status, ToolBadge::Done);
         assert_eq!(tool_row.output, "done");
         assert_eq!(transcript.items[0].partial_entry(), Some((id(3), 2_000)));
+    }
+
+    #[test]
+    fn detached_history_uses_a_revision_received_before_its_page() {
+        let mut window = Transcript::from_entries([&entry(1, EntryData::Continued)], None);
+        let original = entry(
+            2,
+            EntryData::Transcript(tool(
+                "t:0",
+                0,
+                "call-1",
+                ToolCallStatus::InProgress,
+                Some("running"),
+            )),
+        );
+        let revised = Entry {
+            rev: 1,
+            full: Some(2_000),
+            data: EntryData::Transcript(tool(
+                "t:0",
+                0,
+                "call-1",
+                ToolCallStatus::Completed,
+                Some("done"),
+            )),
+            ..original.clone()
+        };
+
+        window.revise(&[revised]);
+        assert_eq!(
+            window.items.len(),
+            1,
+            "a detached window must not jump forward"
+        );
+        window.append([&original]);
+        assert!(!window.apply_hydration(original.id, 0, original.data));
+        let TimelineItem::Tool(tool) = &window.items[1] else {
+            panic!("expected the tool after its page loads");
+        };
+        assert_eq!(tool.status, ToolBadge::Done);
+        assert_eq!(tool.output, "done");
     }
 
     #[test]

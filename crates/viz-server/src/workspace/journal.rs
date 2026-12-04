@@ -11,7 +11,8 @@ use std::{
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::broadcast;
 use viz_protocol::{
     DraftSummary, JournalCursor, JournalEpoch, Project, ThreadChange, ThreadId, ThreadState,
@@ -25,8 +26,7 @@ const MAX_ROWS: u64 = 8192;
 const MAX_BYTES: i64 = 64 * 1024 * 1024;
 pub(crate) const PAGE_BYTES: usize = limits::MAX_WS_FRAME - 16 * limits::KIB;
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "scope", content = "change", rename_all = "snake_case")]
+#[derive(Debug)]
 pub(crate) enum Payload {
     Directory(WorkspaceChange),
     Thread(ThreadChange),
@@ -36,7 +36,15 @@ pub(crate) enum Payload {
 pub(crate) struct Record {
     pub(crate) seq: u64,
     pub(crate) thread: Option<ThreadId>,
-    pub(crate) payload: Payload,
+    pub(crate) change: Box<RawValue>,
+    pub(crate) binding: BindingChange,
+}
+
+#[derive(Debug)]
+pub(crate) enum BindingChange {
+    Unchanged,
+    Directory(String),
+    Removed,
 }
 
 type Scoped = (Option<ThreadId>, Payload);
@@ -130,7 +138,12 @@ impl Journal {
             }
             last = row.get::<_, i64>(0)?.cast_unsigned();
             used += bytes + 1;
-            changes.push(store::from_json(&row.get::<_, String>(1)?)?);
+            let json = row.get_ref(1)?.as_str().map_err(Error::corrupt)?;
+            changes.push(if thread.is_some() {
+                Payload::Thread(store::from_json(json)?)
+            } else {
+                Payload::Directory(store::from_json(json)?)
+            });
         }
         Ok(Some((cursor, changes, false)))
     }
@@ -151,18 +164,33 @@ impl Journal {
         )?;
         while let Some(row) = rows.next()? {
             for (thread, payload) in self.project_key(db, row)?.into_iter().flatten() {
-                let data = store::json(&payload)?;
-                let bytes = i64::try_from(data.len()).map_err(Error::corrupt)?;
+                let (change, binding) = match payload {
+                    Payload::Directory(change) => {
+                        (to_raw_value(&change)?, BindingChange::Unchanged)
+                    }
+                    Payload::Thread(change) => {
+                        let binding = match &change {
+                            ThreadChange::State(state) => {
+                                BindingChange::Directory(state.cwd.clone())
+                            }
+                            ThreadChange::Reset => BindingChange::Removed,
+                            _ => BindingChange::Unchanged,
+                        };
+                        (to_raw_value(&change)?, binding)
+                    }
+                };
+                let bytes = i64::try_from(change.get().len()).map_err(Error::corrupt)?;
                 total += bytes;
                 let seq = db.query_row(
                     "INSERT INTO changes (thread, payload, bytes, total_bytes) VALUES (?1, ?2, ?3, ?4)
                      RETURNING seq",
-                    params![thread, data, bytes, total], |row| row.get::<_, i64>(0).map(i64::cast_unsigned),
+                    params![thread, change.get(), bytes, total], |row| row.get::<_, i64>(0).map(i64::cast_unsigned),
                 )?;
                 records.push(Arc::new(Record {
                     seq,
                     thread,
-                    payload,
+                    change,
+                    binding,
                 }));
             }
         }
@@ -265,19 +293,19 @@ impl Journal {
 
     fn head_branch(&self, path: &str) -> CheckoutHead {
         let mut heads = self.heads.lock();
+        if let Some(head) = heads.get(path) {
+            return head.clone();
+        }
         if heads.len() >= 512 {
             heads.clear();
         }
-        heads
-            .entry(path.to_owned())
-            .or_insert_with(|| {
-                let head = viz_git::fast_head_branch(Path::new(path));
-                CheckoutHead {
-                    git: head.is_some(),
-                    branch: head.flatten(),
-                }
-            })
-            .clone()
+        let head = viz_git::fast_head_branch(Path::new(path));
+        let checkout = CheckoutHead {
+            git: head.is_some(),
+            branch: head.flatten(),
+        };
+        heads.insert(path.to_owned(), checkout.clone());
+        checkout
     }
 
     fn worktree(&self, path: Option<String>) -> Option<ThreadWorktree> {

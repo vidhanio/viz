@@ -248,9 +248,16 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) async fn list_projects(&self) -> Result<Vec<crate::wire::Project>, Error> {
-        let rows = self.db.read(store::project_rows).await?;
-        Ok(projects(rows).await)
+    pub(crate) async fn list_projects(&self) -> Result<viz_protocol::ProjectList, Error> {
+        let journal = Arc::clone(&self.journal);
+        let (rev, rows) = self
+            .db
+            .read(move |db| Ok((journal.cursor(db)?.seq, store::project_rows(db)?)))
+            .await?;
+        Ok(viz_protocol::ProjectList {
+            rev,
+            projects: projects(rows).await,
+        })
     }
 
     /// The frozen directory and its cursor are read in the same WAL snapshot.
@@ -282,13 +289,22 @@ impl Workspace {
         &self,
         archived: Option<bool>,
         project: Option<&str>,
-    ) -> Result<Vec<crate::wire::ThreadSummary>, Error> {
+    ) -> Result<viz_protocol::ThreadList, Error> {
         let project = project.map(str::to_owned);
-        let records = self
+        let journal = Arc::clone(&self.journal);
+        let (rev, records) = self
             .db
-            .read(move |db| store::thread_rows(db, archived, project.as_deref()))
+            .read(move |db| {
+                Ok((
+                    journal.cursor(db)?.seq,
+                    store::thread_rows(db, archived, project.as_deref())?,
+                ))
+            })
             .await?;
-        Ok(self.summaries(records).await)
+        Ok(viz_protocol::ThreadList {
+            rev,
+            threads: self.summaries(records).await,
+        })
     }
 
     /// Summaries for thread records, with their harness names and worktree

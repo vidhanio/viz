@@ -354,7 +354,9 @@ impl Driver {
     pub async fn accept(&mut self, incoming: Incoming) -> Result<Option<Change>> {
         match incoming.0 {
             IncomingKind::Transport(NotificationEvent::Note(mut note)) => {
-                if let Notification::WorkspaceDelta(delta) = &mut note {
+                if let Notification::WorkspaceDelta(delta) = &mut note
+                    && self.core.accepts_directory(delta)
+                {
                     self.hydrate_drafts(&mut delta.change).await?;
                 }
                 self.apply(Event::Notification(note)).await

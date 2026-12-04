@@ -397,6 +397,14 @@ impl Core {
         }
     }
 
+    pub(crate) fn accepts_directory(&self, delta: &Delta<Vec<WorkspaceChange>>) -> bool {
+        self.workspace.is_some_and(|cursor| {
+            cursor.stream == delta.stream
+                && cursor.seq == Some(delta.base)
+                && delta.seq > delta.base
+        })
+    }
+
     pub(crate) fn lagged(&self, gap: &viz_rpc::NotificationGap) -> Vec<Event> {
         let mut events = Vec::new();
         if self
