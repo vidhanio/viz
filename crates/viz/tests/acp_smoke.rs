@@ -19,13 +19,13 @@ use viz_client::{
     core::Change,
     driver::Driver,
     protocol::{
-        Body, ChildThread, ContentVariant, CreateProject, DefaultCheckout, DelegateThread,
-        DeleteThread, EntryAnchor, EntryData, Harness, HarnessOptions, IdempotencyKey,
-        ImportSession, LaunchThread, ListChildren, ListEntries, ListHarnessSessions, ListHarnesses,
-        ListThreads, OptionRole, PROTOCOL_VERSION, Placement, ProjectSettingsPatch, Prompt,
-        PromptRef, RPC_PATH, ReadChild, ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState,
-        RunStatus, SendInput, StopScope, StopThread, ThreadId, UpdateProject, WaitThread,
-        WorktreeTarget, upgrade,
+        Body, CancelDelivery, ChildThread, ContentVariant, CreateProject, DefaultCheckout,
+        DelegateThread, DeleteThread, EntryAnchor, EntryData, Harness, HarnessOptions,
+        IdempotencyKey, ImportSession, LaunchThread, ListChildren, ListEntries,
+        ListHarnessSessions, ListHarnesses, ListThreads, OptionRole, PROTOCOL_VERSION, Placement,
+        ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild, ReadThreadState,
+        RemoveQueuedInput, RunErrorKind, RunState, RunStatus, SendInput, StopScope, StopThread,
+        ThreadId, UpdateProject, WaitThread, WorktreeTarget, upgrade,
     },
 };
 
@@ -482,6 +482,171 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
     .await
     .context("remote delegation test timed out")??;
     stop(&mut server).await
+}
+
+/// The owner commits the launch but the bridge drops the reply. Cancellation
+/// must remain pending until it has reached the already-running child.
+#[tokio::test]
+async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result<()> {
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drop_launch_reply.py");
+    let dropped = origin.root.path().join("dropped");
+    let resume = origin.root.path().join("resume");
+    let release = peer.root.path().join("release");
+    let started = peer.root.path().join("release.started");
+    let bin = origin.root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let ssh = bin.join("ssh");
+    fs::write(&ssh, "#!/bin/sh\nexec python3 \"$VIZ_TEST_BRIDGE\"\n")?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let mut config = fs::read_to_string(&origin.config)?;
+    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
+    fs::write(&origin.config, config)?;
+    let paths = std::iter::once(bin)
+        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
+        .collect::<Vec<_>>();
+    let mut owner = peer.spawn()?;
+    let mut server = origin
+        .command()?
+        .env("PATH", env::join_paths(paths)?)
+        .env("VIZ_TEST_BRIDGE", fixture)
+        .env("VIZ_TEST_PEER_SOCKET", &peer.socket)
+        .env("VIZ_TEST_DROPPED", &dropped)
+        .env("VIZ_TEST_RESUME", &resume)
+        .spawn()?;
+
+    time::timeout(Duration::from_secs(35), async {
+        let peer_client = connect(&mut owner, &mut Reconnect::new(peer.endpoint())).await?;
+        let client = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let child = client
+            .request(&DelegateThread {
+                parent,
+                text: format!("hold {}", release.display()),
+                title: None,
+                environment: Some("peer".into()),
+                placement: Placement::default(),
+                thread: None,
+                attachments: Vec::new(),
+                request_id: None,
+            })
+            .await?;
+        ensure!(!child.started && child.status == RunStatus::Queued);
+        ensure!(fs::read_to_string(&dropped)? == child.id.to_string());
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        origin
+            .cli(&["agent", "cancel", &child.id.to_string()])
+            .await?;
+        // Leave the link down past one retry. The origin cannot settle yet.
+        time::sleep(Duration::from_millis(1_200)).await;
+        let pending = client
+            .request(&ReadChild {
+                thread: child.id,
+                run: None,
+            })
+            .await?;
+        ensure!(pending.status == RunStatus::Queued);
+        fs::write(&resume, "")?;
+        loop {
+            let state = client
+                .request(&ReadChild {
+                    thread: child.id,
+                    run: None,
+                })
+                .await?;
+            if state.started {
+                break;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        fs::write(&release, "")?;
+        let result = origin
+            .cli(&["agent", "wait", "--json", &child.id.to_string()])
+            .await?;
+        let cancelled: ChildThread = serde_json::from_str(&result)?;
+        ensure!(cancelled.status == RunStatus::Cancelled);
+        let run = peer_client
+            .request(&WaitThread {
+                thread: child.id,
+                run: cancelled.run,
+                timeout_ms: Some(1_000),
+            })
+            .await?;
+        ensure!(run.run.is_some_and(|run| run.state == RunState::Cancelled));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("lost launch reply test timed out")??;
+    stop(&mut server).await?;
+    stop(&mut owner).await
+}
+
+/// Cancellation can arrive before the owner executes a delayed delivery.
+#[tokio::test]
+async fn an_owner_cancellation_fences_a_late_launch_and_follow_up() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(15), async {
+        let client = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let child = ThreadId::new();
+        let key = IdempotencyKey::try_from("late-launch".to_owned())?;
+        let cancel = CancelDelivery {
+            thread: child,
+            parent,
+            request_id: key.clone(),
+        };
+        ensure!(client.request(&cancel).await?.launched.is_none());
+        let late = LaunchThread {
+            child: Some(child),
+            parent: Some(parent),
+            request_id: Some(key),
+            prompt: Some(Prompt::new("do not start")),
+            ..LaunchThread::default()
+        };
+        ensure!(client.request(&late).await.is_err());
+        ensure!(
+            client
+                .request(&ReadThreadState { thread: child })
+                .await
+                .is_err()
+        );
+
+        let child = client
+            .request(&LaunchThread {
+                parent: Some(parent),
+                ..LaunchThread::default()
+            })
+            .await?
+            .thread;
+        let key = IdempotencyKey::try_from("late-follow-up".to_owned())?;
+        let cancel = CancelDelivery {
+            thread: child,
+            parent,
+            request_id: key.clone(),
+        };
+        ensure!(client.request(&cancel).await?.launched.is_none());
+        ensure!(
+            client
+                .request(&SendInput {
+                    thread: child,
+                    request_id: Some(key),
+                    prompt: Some(Prompt::new("do not send"))
+                })
+                .await
+                .is_err()
+        );
+        // A new request can still use the thread after that delivery is fenced.
+        let run = send(&client, child, "continue normally").await?;
+        ensure!(wait_answer(&client, child, run).await? == "echo: continue normally");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("delegation fence test timed out")?
 }
 
 /// A child's question ends the parent's wait, and the parent answers it

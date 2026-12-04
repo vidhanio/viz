@@ -270,6 +270,9 @@ fn migrations() -> Migrations<'static> {
             "../../migrations/0006_proxied_parent_environment.sql"
         )),
         M::up(include_str!("../../migrations/0007_delegated_runs.sql")),
+        M::up(include_str!(
+            "../../migrations/0008_delegation_cancellations.sql"
+        )),
     ])
 }
 

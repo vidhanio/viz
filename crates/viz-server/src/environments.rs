@@ -195,18 +195,36 @@ impl Peers {
         params: &M,
         extra_wait: Duration,
     ) -> Result<M::Response, Error> {
+        let client = self
+            .call_prepared(id, params, extra_wait, async { Ok(true) })
+            .await?;
+        Ok(client.expect("unconditional peer request"))
+    }
+
+    /// Persists dispatch intent after connecting and before sending the
+    /// request.
+    pub(crate) async fn call_prepared<M: Method>(
+        &self,
+        id: &str,
+        params: &M,
+        extra_wait: Duration,
+        prepare: impl Future<Output = Result<bool, Error>> + Send,
+    ) -> Result<Option<M::Response>, Error> {
         let peer = self.require(id)?;
         let _permit = peer
             .permits
             .acquire()
             .await
             .map_err(|error| Self::finish_error(id, error.into()))?;
-        let reply = async {
-            let client = peer.connect(true).await?;
-            execute_rpc(&client, params, RPC_TIMEOUT + extra_wait).await
+        let client = Self::finish(id, peer.connect(true).await)?;
+        if !prepare.await? {
+            return Ok(None);
         }
-        .await;
-        Self::finish(id, reply)
+        Self::finish(
+            id,
+            execute_rpc(&client, params, RPC_TIMEOUT + extra_wait).await,
+        )
+        .map(Some)
     }
 
     /// Stages a raw blob over the peer's link before a task claims it.

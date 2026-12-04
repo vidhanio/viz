@@ -12,18 +12,18 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AnswerChild, AnswerRequest, AnsweredBy, CancelChild, ChildQuestion, ChildThread, ChildThreads,
-    DelegateThread, IdempotencyKey, LaunchThread, Launched, LegacyTaskId, ListChildren, Prompt,
-    PromptAttachment, ReadChild, ReadChildQuestion, ReadThreadState, RequestState, RunId,
-    RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitResult,
-    WaitThread,
+    AnswerChild, AnswerRequest, AnsweredBy, CancelChild, CancelDelivery, ChildQuestion,
+    ChildThread, ChildThreads, DelegateThread, IdempotencyKey, LaunchThread, Launched,
+    LegacyTaskId, ListChildren, Prompt, PromptAttachment, ReadChild, ReadChildQuestion,
+    ReadThreadState, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope,
+    StopThread, ThreadId, WaitResult, WaitThread,
 };
 
 use crate::{
     environments::{LinkState, Peers},
     error::Error,
     rpc::{CallCtx, Principal},
-    workspace::{DelegatedRun, Delegation, Outcome, Workspace, decisions::titles},
+    workspace::{DelegatedRun, Delegation, Dispatch, Outcome, Workspace, decisions::titles},
 };
 
 /// How often owed delegations are looked over without being woken.
@@ -156,7 +156,8 @@ impl Delegations {
     async fn begin(self: &Arc<Self>, delivery: DelegatedRun) -> Result<ChildThread, Error> {
         let id = delivery.id;
         let started = match self.launch(&delivery).await {
-            Ok(launched) => self.workspace.delegation_started(id, launched).await,
+            Ok(Some(launched)) => self.workspace.delegation_started(id, launched).await,
+            Ok(None) => Ok(()),
             Err(error) if error.rejected() => {
                 self.release(id);
                 self.workspace.forget_delegation(id).await?;
@@ -270,6 +271,15 @@ impl Delegations {
             return Ok(true);
         }
         if task.environment != self.peers.local && self.peers.get(&task.environment).is_none() {
+            if task.stop
+                && (task.dispatch == Dispatch::PossiblyReceived
+                    || task.status == RunStatus::Running)
+            {
+                return Err(Error::unavailable(format!(
+                    "cannot confirm cancellation: environment {} is no longer configured",
+                    task.environment
+                )));
+            }
             let outcome = if task.stop {
                 Outcome::of(RunStatus::Cancelled)
             } else {
@@ -283,11 +293,21 @@ impl Delegations {
         }
         if task.status == RunStatus::Queued {
             if task.stop {
-                self.settle(id, Outcome::of(RunStatus::Cancelled)).await?;
+                let committed = if task.dispatch == Dispatch::PossiblyReceived {
+                    self.cancel_delivery(&task).await?
+                } else {
+                    None
+                };
+                if let Some(launched) = committed {
+                    self.workspace.delegation_started(id, launched).await?;
+                } else {
+                    self.settle(id, Outcome::of(RunStatus::Cancelled)).await?;
+                }
                 return Ok(false);
             }
             match self.launch(&task).await {
-                Ok(child) => self.workspace.delegation_started(id, child).await?,
+                Ok(Some(child)) => self.workspace.delegation_started(id, child).await?,
+                Ok(None) => {}
                 Err(error) if error.rejected() => {
                     self.settle(id, Outcome::failed(viz_rpc::report(&error)))
                         .await?;
@@ -332,7 +352,7 @@ impl Delegations {
     }
 
     /// Launches the task's child, or gives the task to its earlier child.
-    async fn launch(&self, task: &DelegatedRun) -> Result<Launched, Error> {
+    async fn launch(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
         let input = task
             .input
             .clone()
@@ -359,13 +379,8 @@ impl Delegations {
                 mime: info.reference.mime,
             });
         }
-        let key = if task.legacy {
-            LegacyTaskId::from_u128(task.id.as_uuid().as_u128()).to_string()
-        } else {
-            task.id.to_string()
-        };
-        let key =
-            IdempotencyKey::try_from(key).map_err(|error| Error::corrupt(error.to_string()))?;
+        let key = delivery_key(task)?;
+        let prepare = || self.workspace.begin_delivery(task.id);
         if let Some(child) = input.thread {
             let send = SendInput {
                 thread: child,
@@ -373,17 +388,20 @@ impl Delegations {
                 request_id: Some(key),
             };
             let delivery = if local {
+                if !prepare().await? {
+                    return Ok(None);
+                }
                 self.workspace.require_child(task.parent, child).await?;
-                self.workspace.send(Principal::Local, send).await?
+                Some(self.workspace.send(Principal::Local, send).await?)
             } else {
                 self.peers
-                    .call(&task.environment, &send, Duration::ZERO)
+                    .call_prepared(&task.environment, &send, Duration::ZERO, prepare())
                     .await?
             };
-            return Ok(Launched {
+            return Ok(delivery.map(|delivery| Launched {
                 thread: child,
                 run: Some(delivery.run),
-            });
+            }));
         }
         let launch = LaunchThread {
             child: Some(task.child),
@@ -394,16 +412,37 @@ impl Delegations {
             options: std::collections::BTreeMap::new(),
             parent: Some(task.parent),
         };
-        let launched = if local {
+        if local {
+            if !prepare().await? {
+                return Ok(None);
+            }
             self.workspace
                 .launch(CallCtx::operator(Principal::Local), launch)
+                .await
+                .map(Some)
+        } else {
+            self.peers
+                .call_prepared(&task.environment, &launch, Duration::ZERO, prepare())
+                .await
+        }
+    }
+
+    async fn cancel_delivery(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
+        let cancel = CancelDelivery {
+            thread: task.child,
+            parent: task.parent,
+            request_id: delivery_key(task)?,
+        };
+        let reply = if task.environment == self.peers.local {
+            self.workspace
+                .cancel_delivery(CallCtx::operator(Principal::Local), cancel)
                 .await?
         } else {
             self.peers
-                .call(&task.environment, &launch, Duration::ZERO)
+                .call(&task.environment, &cancel, Duration::ZERO)
                 .await?
         };
-        Ok(launched)
+        Ok(reply.launched)
     }
 
     async fn wait(
@@ -530,6 +569,15 @@ crate::rpc::handlers! {
         }
         AnswerChild, |delegations, input| { delegations.answer(input).await }
     }
+}
+
+fn delivery_key(task: &DelegatedRun) -> Result<IdempotencyKey, Error> {
+    let key = if task.legacy {
+        LegacyTaskId::from_u128(task.id.as_uuid().as_u128()).to_string()
+    } else {
+        task.id.to_string()
+    };
+    IdempotencyKey::try_from(key).map_err(|error| Error::corrupt(error.to_string()))
 }
 
 impl Outcome {

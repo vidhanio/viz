@@ -22,6 +22,12 @@ pub(crate) struct Delegation {
     pub(crate) attachments: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dispatch {
+    Unsent,
+    PossiblyReceived,
+}
+
 /// One row of `delegated_runs`.
 #[derive(Debug, Clone)]
 pub(crate) struct DelegatedRun {
@@ -35,6 +41,7 @@ pub(crate) struct DelegatedRun {
     pub(crate) title: String,
     pub(crate) input: Option<Delegation>,
     pub(crate) started: bool,
+    pub(crate) dispatch: Dispatch,
     pub(crate) status: RunStatus,
     /// Someone asked for the task to stop.
     pub(crate) stop: bool,
@@ -72,7 +79,7 @@ impl DelegatedRun {
 
 const COLUMNS: &str = "id, parent, environment, title, input, started, status, stop, result, error, child, run, legacy,
     (SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-     WHERE previous.child = delegated_runs.child AND previous.legacy = 1)";
+     WHERE previous.child = delegated_runs.child AND previous.legacy = 1), dispatched";
 
 fn row(row: &Row<'_>) -> rusqlite::Result<(DelegatedRun, Option<String>, String, Option<String>)> {
     Ok((
@@ -87,6 +94,11 @@ fn row(row: &Row<'_>) -> rusqlite::Result<(DelegatedRun, Option<String>, String,
             title: row.get(3)?,
             input: None,
             started: row.get(5)?,
+            dispatch: if row.get(14)? {
+                Dispatch::PossiblyReceived
+            } else {
+                Dispatch::Unsent
+            },
             status: RunStatus::Queued,
             stop: row.get(7)?,
             result: row.get(8)?,
@@ -311,6 +323,19 @@ impl Workspace {
     pub(crate) async fn unfinished_delegations(&self) -> Result<Vec<DelegatedRun>, Error> {
         self.db
             .read(|db| select(db, "status IN ('pending', 'running')", []))
+            .await
+    }
+
+    /// A stop can settle without contacting the owner only before dispatch.
+    pub(crate) async fn begin_delivery(&self, id: RunId) -> Result<bool, Error> {
+        self.db
+            .write(move |tx| {
+                Ok(tx.execute(
+                    "UPDATE delegated_runs SET dispatched = 1
+                 WHERE id = ?1 AND status = 'pending' AND stop = 0",
+                    [id],
+                )? != 0)
+            })
             .await
     }
 

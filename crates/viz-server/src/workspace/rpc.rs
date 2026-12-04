@@ -3,9 +3,9 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use viz_protocol::{
-    AnswerRequest, BranchList, BrowseFolders, ConfigureThread, CreateProject, DeleteDraft,
-    DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, HarnessList, HarnessOptions,
-    HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
+    AnswerRequest, BranchList, BrowseFolders, CancelDelivery, ConfigureThread, CreateProject,
+    DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, HarnessList,
+    HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
     ProjectList, ProjectResult, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
     RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits, SearchThreads,
@@ -148,6 +148,7 @@ handlers! {
             }
             workspace.wait_run(thread, run, Duration::from_millis(timeout)).await
         }
+        CancelDelivery, |workspace, ctx, input| { workspace.cancel_delivery(ctx.clone(), input).await }
         StopThread, |workspace, StopThread { thread, scope }| {
             workspace.stop(thread, scope).await?;
             Ok(Empty {})

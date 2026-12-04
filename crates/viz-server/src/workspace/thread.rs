@@ -5,8 +5,8 @@ use std::{path::Path, sync::Arc};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use viz_protocol::{
-    LaunchThread, Launched, Patch, Prompt, RunId, SendInput, Sent, StopScope, ThreadId,
-    ThreadUpdated, UpdateThread, Withdrawal,
+    CancelDelivery, CancelledDelivery, LaunchThread, Launched, Patch, Prompt, RunId, SendInput,
+    Sent, StopScope, ThreadId, ThreadUpdated, UpdateThread, Withdrawal,
 };
 
 use super::{
@@ -40,6 +40,26 @@ fn launched(db: &Connection, request_id: Option<&str>) -> Result<Option<Launched
             })
         })
         .optional()?)
+}
+
+/// Checked inside the writer transaction so a delayed request cannot commit
+/// after the owner acknowledges the cancellation fence.
+fn require_delivery_open(
+    db: &Connection,
+    principal: &Principal,
+    child: ThreadId,
+    key: &str,
+) -> Result<(), Error> {
+    let cancelled: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM cancelled_deliveries
+         WHERE principal = ?1 AND child = ?2 AND request_id = ?3)",
+        params![principal.key(), child, key],
+        |row| row.get(0),
+    )?;
+    if cancelled {
+        return Err(Error::invalid("delegated delivery was cancelled"));
+    }
+    Ok(())
 }
 
 fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selection> {
@@ -204,6 +224,9 @@ impl Workspace {
                     .request_id
                     .as_ref()
                     .map(viz_protocol::IdempotencyKey::as_str);
+                if let (Some(child), Some(key)) = (args.child, request) {
+                    require_delivery_open(tx, &ctx.principal, child, key)?;
+                }
                 if let Some(found) = launched(tx, request)? {
                     return Ok((found, false));
                 }
@@ -306,6 +329,9 @@ impl Workspace {
                     .request_id
                     .as_ref()
                     .map(viz_protocol::IdempotencyKey::as_str);
+                if let Some(key) = request {
+                    require_delivery_open(tx, &principal, thread, key)?;
+                }
                 let previous = request
                     .map(|request| runs::by_request(tx, thread, request))
                     .transpose()?
@@ -354,6 +380,49 @@ impl Workspace {
         if let Some(driver) = self.workers.get(thread) {
             driver.signal(active, Intent::Steer);
         }
+    }
+
+    /// Fences a delivery before reporting it absent, or stops the child if
+    /// the delivery reached its owner. A lost cancellation reply is retryable.
+    pub(crate) async fn cancel_delivery(
+        self: &Arc<Self>,
+        ctx: CallCtx,
+        input: CancelDelivery,
+    ) -> Result<CancelledDelivery, Error> {
+        let launched = self
+            .db
+            .write(move |tx| {
+                let key = input.request_id.as_str();
+                let mut committed = launched(tx, Some(key))?;
+                if committed.is_none() {
+                    committed = runs::by_request(tx, input.thread, key)?.map(|run| Launched {
+                        thread: input.thread,
+                        run: Some(run),
+                    });
+                }
+                if let Some(found) = committed {
+                    let binding = StoredThread::require(tx, found.thread)?.into_binding();
+                    if binding.parent != Some(input.parent)
+                        || binding.parent_environment.as_deref() != ctx.delegator()
+                    {
+                        return Err(Error::invalid("delivery does not belong to this parent"));
+                    }
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO cancelled_deliveries (principal, child, request_id)
+                 VALUES (?1, ?2, ?3)",
+                    params![ctx.principal.key(), input.thread, key],
+                )?;
+                Ok(committed)
+            })
+            .await?;
+        if let Some(child) = launched {
+            match self.stop(child.thread, StopScope::All).await {
+                Err(Error::NoThread(_)) => return Ok(CancelledDelivery { launched: None }),
+                result => result?,
+            }
+        }
+        Ok(CancelledDelivery { launched })
     }
 
     /// Stops what `scope` covers. Returns once the stop is committed; the

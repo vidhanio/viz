@@ -35,10 +35,11 @@ pub use catalog::{
     ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    AnswerChild, CancelChild, ChildQuestion, ChildThread, ChildThreads, DelegateThread,
-    Environment, EnvironmentList, EnvironmentStatus, ListChildren, ListEnvironments, Notification,
-    ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind, RunState, RunStatus,
-    ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
+    AnswerChild, CancelChild, CancelDelivery, CancelledDelivery, ChildQuestion, ChildThread,
+    ChildThreads, DelegateThread, Environment, EnvironmentList, EnvironmentStatus, ListChildren,
+    ListEnvironments, Notification, ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind,
+    RunState, RunStatus, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch,
+    WorkspaceChange,
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ContentFrameError, ContentRequest, ContentResponse, ContentVariant,
@@ -100,7 +101,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -264,6 +265,7 @@ macro_rules! with_methods {
             delegations $crate::ReadChild => "thread.child", ChildThread, OP;
             delegations $crate::ReadChildQuestion => "thread.childQuestion", ChildQuestion, OP;
             delegations $crate::AnswerChild => "thread.answerChild", RunRequest, OP;
+            workspace $crate::CancelDelivery => "thread.cancelDelivery", CancelledDelivery, OP_PEER;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;

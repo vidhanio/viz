@@ -1,5 +1,5 @@
 {
-  "protocol": 16,
+  "protocol": 17,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -1452,6 +1452,102 @@
                 "const": "restarted"
               }
             ]
+          }
+        }
+      }
+    },
+    "thread.cancelDelivery": {
+      "scopes": [
+        "operator",
+        "peer"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CancelDelivery",
+        "description": "Fences an unacknowledged child delivery on its owning server.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "parent": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "request_id": {
+            "$ref": "#/$defs/IdempotencyKey"
+          }
+        },
+        "required": [
+          "thread",
+          "parent",
+          "request_id"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "IdempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "not": {
+              "pattern": "[\\x00-\\x1f\\x7f-\\x9f]"
+            }
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CancelledDelivery",
+        "type": "object",
+        "properties": {
+          "launched": {
+            "description": "The delivery that already committed, if any. Its child was told to stop.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Launched"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "$defs": {
+          "Launched": {
+            "description": "`thread.launch` result.",
+            "type": "object",
+            "properties": {
+              "thread": {
+                "description": "The new thread.",
+                "$ref": "#/$defs/ThreadId"
+              },
+              "run": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "thread"
+            ]
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }

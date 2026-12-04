@@ -44,7 +44,7 @@ use viz_protocol::{EntryId, RunId, ThreadId};
 
 pub(crate) use self::{
     blobs::StagedUpload,
-    delegations::{DelegatedRun, Delegation, Outcome},
+    delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
     notifications::{Change, EntityChange, LiveUpdate, WatchLease},
     reconcile::SweepError,

@@ -217,6 +217,20 @@ impl ChildThread {
     }
 }
 
+/// Fences an unacknowledged child delivery on its owning server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelDelivery {
+    pub thread: ThreadId,
+    pub parent: ThreadId,
+    pub request_id: crate::IdempotencyKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelledDelivery {
+    /// The delivery that already committed, if any. Its child was told to stop.
+    pub launched: Option<crate::Launched>,
+}
+
 /// `thread.cancelChild`: stop a delegated child and its descendants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
