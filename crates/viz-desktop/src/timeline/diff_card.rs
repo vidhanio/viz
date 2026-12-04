@@ -23,7 +23,6 @@ const DIFF_SCROLL_MAX_H: f32 = 260.0;
 /// Renders the file changes reported by a mounted tool inspector using the
 /// [`FileDiff`]s precomputed when the tool row was built or updated.
 pub fn file_diffs_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
-    let precomputed = s.widgets.timeline_rows.tool_diffs(&tool.key);
     col()
         .role("group")
         .label("File changes")
@@ -31,7 +30,7 @@ pub fn file_diffs_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
         .gap(S8)
         .children(tool.record.diffs().enumerate().map(|(index, diff)| {
             let header = diff_header(s, diff, &tool.key, index, t);
-            if let Some(file) = precomputed.and_then(|files| files.get(index)) {
+            if let Some(file) = s.widgets.timeline_rows.tool_diff(&tool.key, index, diff) {
                 diff_card(file, header, diff.skip != 0, t).key(format!("diff-{index}"))
             } else {
                 let file = projected_diff(diff);
@@ -172,16 +171,6 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    if let Some(file) = s
-                        .widgets
-                        .timeline_rows
-                        .tool_diffs(&tool_key)
-                        .and_then(|files| files.get(index))
-                        .filter(|file| file.new_path.as_deref() == Some(diff_path.as_str()))
-                    {
-                        tx.copy(file.patch());
-                        return;
-                    }
                     let transcript = s.model.transcript();
                     let diff = transcript
                         .acp_partial
@@ -195,7 +184,12 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                         })
                         .filter(|diff| diff.path == diff_path);
                     if let Some(diff) = diff {
-                        tx.copy(projected_diff(diff).patch());
+                        let text = s
+                            .widgets
+                            .timeline_rows
+                            .tool_diff(&tool_key, index, diff)
+                            .map_or_else(|| projected_diff(diff).patch(), FileDiff::patch);
+                        tx.copy(text);
                     }
                 })
                 .build(&t.k)

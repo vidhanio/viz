@@ -26,13 +26,14 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
+use viz_client::protocol::ToolDiff;
 
 use self::{user_row::StackPos, work_log::EntryDetail};
 use crate::{
     app::{Desktop, motion_switch},
     motion,
     state::{
-        ProjectedTurn, TimelineItem, ToolBadge, TurnSegment, TurnView, item_by_index, item_row_key,
+        ProjectedTurn, TimelineItem, TurnSegment, TurnView, item_by_index, item_row_key,
         turn_items, turn_specs_from,
     },
     theme::{
@@ -133,26 +134,28 @@ pub struct TimelineRows {
     has_status: bool,
     version: u64,
     index: RowIndex,
-    /// Precomputed [`FileDiff`]s for tool rows in the active transcript, keyed
-    /// by tool row key and paired with a lightweight content signature so
-    /// unchanged tool diffs are never recomputed across frames or streaming
-    /// tokens.
-    tool_diffs: HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct ToolDiffKey {
-    status: ToolBadge,
-    count: usize,
-    bytes: usize,
+    /// [`FileDiff`]s for tool rows in the active transcript, keyed by tool
+    /// row key, each paired with the wire diff it was computed from. A file
+    /// is recomputed only when its wire diff changes, compared by content:
+    /// the server revises tool entries in place, so sizes or status alone
+    /// would serve a stale diff.
+    tool_diffs: HashMap<String, Vec<(ToolDiff, FileDiff)>>,
 }
 
 impl TimelineRows {
-    /// Returns the precomputed [`FileDiff`]s for `tool_key`, if present.
-    pub(super) fn tool_diffs(&self, tool_key: &str) -> Option<&[FileDiff]> {
+    /// The [`FileDiff`] for `tool_key`'s `index`-th diff, if computed from
+    /// exactly `diff`.
+    pub(super) fn tool_diff(
+        &self,
+        tool_key: &str,
+        index: usize,
+        diff: &ToolDiff,
+    ) -> Option<&FileDiff> {
         self.tool_diffs
-            .get(tool_key)
-            .map(|(_, diffs)| diffs.as_slice())
+            .get(tool_key)?
+            .get(index)
+            .filter(|(wire, _)| wire == diff)
+            .map(|(_, file)| file)
     }
 }
 
@@ -629,60 +632,51 @@ fn push_work_entry(
     }
 }
 
-fn diff_signature(tool: &crate::state::ToolRow) -> ToolDiffKey {
-    ToolDiffKey {
-        status: tool.status,
-        count: tool.record.diffs().count(),
-        bytes: tool
-            .record
-            .diffs()
-            .map(|d| {
-                d.new_text.len() + d.old_text.as_ref().map_or(0, String::len) + d.skip as usize
-            })
-            .sum(),
-    }
+/// `tool`'s file diffs, reusing each entry of `prev` whose wire diff is
+/// unchanged.
+fn tool_file_diffs(
+    tool: &crate::state::ToolRow,
+    prev: Option<Vec<(ToolDiff, FileDiff)>>,
+) -> Vec<(ToolDiff, FileDiff)> {
+    let mut prev = prev.unwrap_or_default().into_iter();
+    tool.record
+        .diffs()
+        .map(|diff| match prev.next() {
+            Some(entry) if entry.0 == *diff => entry,
+            _ => (diff.clone(), diff_card::projected_diff(diff)),
+        })
+        .collect()
 }
 
 fn sync_tool_diffs_range(
     transcript: &crate::state::Transcript,
     start_offset: usize,
-    diffs: &mut HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
+    diffs: &mut HashMap<String, Vec<(ToolDiff, FileDiff)>>,
 ) {
     let end = transcript.displayed_history().len() + transcript.acp_partial.len();
     for (item, _) in turn_items(transcript, start_offset, end) {
         if let TimelineItem::Tool(tool) = item
             && tool.record.diffs().next().is_some()
         {
-            let sig = diff_signature(tool);
-            let unchanged = diffs
-                .get(&tool.key)
-                .is_some_and(|(prev_sig, _)| *prev_sig == sig);
-            if !unchanged {
-                let files = tool.record.diffs().map(diff_card::projected_diff).collect();
-                diffs.insert(tool.key.clone(), (sig, files));
-            }
+            let files = tool_file_diffs(tool, diffs.remove(&tool.key));
+            diffs.insert(tool.key.clone(), files);
         }
     }
 }
 
 fn rebuild_tool_diffs_all(
     transcript: &crate::state::Transcript,
-    prev: &mut HashMap<String, (ToolDiffKey, Vec<FileDiff>)>,
-) -> HashMap<String, (ToolDiffKey, Vec<FileDiff>)> {
+    prev: &mut HashMap<String, Vec<(ToolDiff, FileDiff)>>,
+) -> HashMap<String, Vec<(ToolDiff, FileDiff)>> {
     let mut next = HashMap::new();
     for item in transcript.items.iter().chain(&transcript.acp_partial) {
         if let TimelineItem::Tool(tool) = item
             && tool.record.diffs().next().is_some()
         {
-            let sig = diff_signature(tool);
-            let entry = match prev.remove(&tool.key) {
-                Some((prev_sig, files)) if prev_sig == sig => (prev_sig, files),
-                _ => (
-                    sig,
-                    tool.record.diffs().map(diff_card::projected_diff).collect(),
-                ),
-            };
-            next.insert(tool.key.clone(), entry);
+            next.insert(
+                tool.key.clone(),
+                tool_file_diffs(tool, prev.remove(&tool.key)),
+            );
         }
     }
     next
