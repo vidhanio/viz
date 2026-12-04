@@ -1,5 +1,5 @@
 {
-  "protocol": 15,
+  "protocol": 16,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -59,18 +59,18 @@
         }
       }
     },
-    "task.cancel": {
+    "thread.cancelChild": {
       "scopes": [
         "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CancelTask",
-        "description": "`task.cancel`: stop a task's child and everything it delegated.",
+        "title": "CancelChild",
+        "description": "`thread.cancelChild`: stop a delegated child and its descendants.",
         "type": "object",
         "properties": {
-          "task": {
-            "$ref": "#/$defs/TaskId"
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
           },
           "parent": {
             "description": "When given, the thread that must have delegated the task.",
@@ -86,14 +86,9 @@
         },
         "additionalProperties": false,
         "required": [
-          "task"
+          "thread"
         ],
         "$defs": {
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
@@ -103,12 +98,12 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Task",
-        "description": "A task a thread delegated, as the delegating side sees it.",
+        "title": "ChildThread",
+        "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
         "type": "object",
         "properties": {
           "id": {
-            "$ref": "#/$defs/TaskId"
+            "$ref": "#/$defs/ThreadId"
           },
           "parent": {
             "description": "The thread that delegated it.",
@@ -117,19 +112,30 @@
           "environment": {
             "type": "string"
           },
-          "thread": {
-            "description": "The child thread, once launched.",
+          "started": {
+            "description": "Whether the owner has acknowledged the launch.",
+            "type": "boolean"
+          },
+          "run": {
+            "description": "The specific run delivered to the child, once acknowledged.",
             "anyOf": [
               {
-                "$ref": "#/$defs/ThreadId"
+                "$ref": "#/$defs/RunId"
               },
               {
                 "type": "null"
               }
             ]
           },
+          "legacy_task_ids": {
+            "description": "Historical links written before subagents used thread IDs.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LegacyTaskId"
+            }
+          },
           "status": {
-            "$ref": "#/$defs/TaskStatus"
+            "$ref": "#/$defs/RunStatus"
           },
           "reachable": {
             "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
@@ -155,54 +161,49 @@
           "id",
           "parent",
           "environment",
+          "started",
           "status",
           "reachable",
           "title"
         ],
         "$defs": {
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "TaskStatus": {
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "completed",
-                  "failed",
-                  "cancelled"
-                ]
-              },
-              {
-                "description": "Waiting to be launched.",
-                "type": "string",
-                "const": "pending"
-              },
-              {
-                "description": "Its child is working.",
-                "type": "string",
-                "const": "running"
-              }
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "LegacyTaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunStatus": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted"
             ]
           }
         }
       }
     },
-    "task.delegate": {
+    "thread.delegate": {
       "scopes": [
         "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "DelegateTask",
-        "description": "`task.delegate`: give a self-contained task to a new child of `parent`, or\nto one of its existing children. The result arrives as a new input to\n`parent` once the child finishes.",
+        "title": "DelegateThread",
+        "description": "`thread.delegate`: start a child thread or send a new run to an existing\nchild. The parent can read the run's outcome through its child record.",
         "type": "object",
         "properties": {
           "parent": {
@@ -390,12 +391,12 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Task",
-        "description": "A task a thread delegated, as the delegating side sees it.",
+        "title": "ChildThread",
+        "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
         "type": "object",
         "properties": {
           "id": {
-            "$ref": "#/$defs/TaskId"
+            "$ref": "#/$defs/ThreadId"
           },
           "parent": {
             "description": "The thread that delegated it.",
@@ -404,19 +405,30 @@
           "environment": {
             "type": "string"
           },
-          "thread": {
-            "description": "The child thread, once launched.",
+          "started": {
+            "description": "Whether the owner has acknowledged the launch.",
+            "type": "boolean"
+          },
+          "run": {
+            "description": "The specific run delivered to the child, once acknowledged.",
             "anyOf": [
               {
-                "$ref": "#/$defs/ThreadId"
+                "$ref": "#/$defs/RunId"
               },
               {
                 "type": "null"
               }
             ]
           },
+          "legacy_task_ids": {
+            "description": "Historical links written before subagents used thread IDs.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LegacyTaskId"
+            }
+          },
           "status": {
-            "$ref": "#/$defs/TaskStatus"
+            "$ref": "#/$defs/RunStatus"
           },
           "reachable": {
             "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
@@ -442,54 +454,49 @@
           "id",
           "parent",
           "environment",
+          "started",
           "status",
           "reachable",
           "title"
         ],
         "$defs": {
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "TaskStatus": {
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "completed",
-                  "failed",
-                  "cancelled"
-                ]
-              },
-              {
-                "description": "Waiting to be launched.",
-                "type": "string",
-                "const": "pending"
-              },
-              {
-                "description": "Its child is working.",
-                "type": "string",
-                "const": "running"
-              }
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "LegacyTaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunStatus": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted"
             ]
           }
         }
       }
     },
-    "tasks.list": {
+    "threads.children": {
       "scopes": [
         "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "ListTasks",
-        "description": "`tasks.list`: the tasks `parent` delegated, or every task.",
+        "title": "ListChildren",
+        "description": "`threads.children`: the tasks `parent` delegated, or every task.",
         "type": "object",
         "properties": {
           "parent": {
@@ -513,27 +520,27 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "TaskList",
-        "description": "`tasks.list` result.",
+        "title": "ChildThreads",
+        "description": "`threads.children` result.",
         "type": "object",
         "properties": {
-          "tasks": {
+          "children": {
             "type": "array",
             "items": {
-              "$ref": "#/$defs/Task"
+              "$ref": "#/$defs/ChildThread"
             }
           }
         },
         "required": [
-          "tasks"
+          "children"
         ],
         "$defs": {
-          "Task": {
-            "description": "A task a thread delegated, as the delegating side sees it.",
+          "ChildThread": {
+            "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
             "type": "object",
             "properties": {
               "id": {
-                "$ref": "#/$defs/TaskId"
+                "$ref": "#/$defs/ThreadId"
               },
               "parent": {
                 "description": "The thread that delegated it.",
@@ -542,19 +549,30 @@
               "environment": {
                 "type": "string"
               },
-              "thread": {
-                "description": "The child thread, once launched.",
+              "started": {
+                "description": "Whether the owner has acknowledged the launch.",
+                "type": "boolean"
+              },
+              "run": {
+                "description": "The specific run delivered to the child, once acknowledged.",
                 "anyOf": [
                   {
-                    "$ref": "#/$defs/ThreadId"
+                    "$ref": "#/$defs/RunId"
                   },
                   {
                     "type": "null"
                   }
                 ]
               },
+              "legacy_task_ids": {
+                "description": "Historical links written before subagents used thread IDs.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/LegacyTaskId"
+                }
+              },
               "status": {
-                "$ref": "#/$defs/TaskStatus"
+                "$ref": "#/$defs/RunStatus"
               },
               "reachable": {
                 "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
@@ -580,75 +598,225 @@
               "id",
               "parent",
               "environment",
+              "started",
               "status",
               "reachable",
               "title"
             ]
-          },
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "TaskStatus": {
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "completed",
-                  "failed",
-                  "cancelled"
-                ]
-              },
-              {
-                "description": "Waiting to be launched.",
-                "type": "string",
-                "const": "pending"
-              },
-              {
-                "description": "Its child is working.",
-                "type": "string",
-                "const": "running"
-              }
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "LegacyTaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunStatus": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted"
             ]
           }
         }
       }
     },
-    "task.question": {
+    "thread.child": {
       "scopes": [
         "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "ReadTaskQuestion",
-        "description": "`task.question`: the question a task's child is waiting on, wherever it\nruns.",
+        "title": "ReadChild",
+        "description": "Reads a child on its delegating server, optionally for a specific run.",
         "type": "object",
         "properties": {
-          "task": {
-            "$ref": "#/$defs/TaskId"
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "task"
+          "thread"
         ],
         "$defs": {
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "TaskQuestion",
-        "description": "`task.question` result.",
+        "title": "ChildThread",
+        "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "parent": {
+            "description": "The thread that delegated it.",
+            "$ref": "#/$defs/ThreadId"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "started": {
+            "description": "Whether the owner has acknowledged the launch.",
+            "type": "boolean"
+          },
+          "run": {
+            "description": "The specific run delivered to the child, once acknowledged.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "legacy_task_ids": {
+            "description": "Historical links written before subagents used thread IDs.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LegacyTaskId"
+            }
+          },
+          "status": {
+            "$ref": "#/$defs/RunStatus"
+          },
+          "reachable": {
+            "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "parent",
+          "environment",
+          "started",
+          "status",
+          "reachable",
+          "title"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "LegacyTaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunStatus": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          }
+        }
+      }
+    },
+    "thread.childQuestion": {
+      "scopes": [
+        "operator"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ReadChildQuestion",
+        "description": "`thread.childQuestion`: the question a task's child is waiting on, wherever\nit runs.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ChildQuestion",
+        "description": "`thread.childQuestion` result.",
         "type": "object",
         "properties": {
           "question": {
@@ -927,18 +1095,18 @@
         }
       }
     },
-    "task.answer": {
+    "thread.answerChild": {
       "scopes": [
         "operator"
       ],
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "AnswerTask",
-        "description": "`task.answer`: answer a task's child, as the thread that delegated it.",
+        "title": "AnswerChild",
+        "description": "`thread.answerChild`: answer a task's child, as the thread that delegated\nit.",
         "type": "object",
         "properties": {
-          "task": {
-            "$ref": "#/$defs/TaskId"
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
           },
           "request": {
             "$ref": "#/$defs/HarnessRequestId"
@@ -948,15 +1116,15 @@
           }
         },
         "required": [
-          "task",
+          "thread",
           "request",
           "answer"
         ],
         "$defs": {
-          "TaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "HarnessRequestId": {
             "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
@@ -3513,7 +3681,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -3584,7 +3752,7 @@
               }
             ]
           },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -5024,7 +5192,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -5095,7 +5263,7 @@
               }
             ]
           },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -7727,6 +7895,17 @@
         "description": "`thread.launch` params.",
         "type": "object",
         "properties": {
+          "child": {
+            "description": "Preallocated identity for a delegated child. A parent and an\nidempotency key are required when supplying it.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "title": {
             "type": [
               "string",
@@ -7810,6 +7989,11 @@
           }
         },
         "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "Prompt": {
             "description": "Markdown with inline links into an ordered list of typed targets.",
             "type": "object",
@@ -7926,7 +8110,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -7997,12 +8181,7 @@
               }
             ]
           },
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -8292,7 +8471,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -8363,7 +8542,7 @@
               }
             ]
           },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -8575,7 +8754,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -8651,7 +8830,7 @@
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -8919,7 +9098,7 @@
                     "type": "object",
                     "properties": {
                       "task": {
-                        "$ref": "#/$defs/TaskId"
+                        "$ref": "#/$defs/LegacyTaskId"
                       },
                       "text": {
                         "description": "The child's answer, or why it failed. Entries recorded before\noutcomes were structured carry the whole report here instead, and\nno [`TaskOutcome`].",
@@ -9070,7 +9249,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -9146,7 +9325,7 @@
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -10366,7 +10545,7 @@
                 ]
               },
               "status": {
-                "$ref": "#/$defs/TaskStatus"
+                "$ref": "#/$defs/RunStatus"
               }
             },
             "required": [
@@ -10375,26 +10554,15 @@
               "status"
             ]
           },
-          "TaskStatus": {
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "completed",
-                  "failed",
-                  "cancelled"
-                ]
-              },
-              {
-                "description": "Waiting to be launched.",
-                "type": "string",
-                "const": "pending"
-              },
-              {
-                "description": "Its child is working.",
-                "type": "string",
-                "const": "running"
-              }
+          "RunStatus": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted"
             ]
           },
           "ThreadState": {
@@ -11160,10 +11328,10 @@
                   "$ref": "#/$defs/ThreadSummary"
                 }
               },
-              "tasks": {
+              "delegated": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/$defs/Task"
+                  "$ref": "#/$defs/ChildThread"
                 }
               }
             },
@@ -11171,7 +11339,7 @@
               "projects",
               "drafts",
               "threads",
-              "tasks"
+              "delegated"
             ]
           },
           "Project": {
@@ -11665,7 +11833,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -11736,7 +11904,7 @@
               }
             ]
           },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -12000,12 +12168,12 @@
               }
             ]
           },
-          "Task": {
-            "description": "A task a thread delegated, as the delegating side sees it.",
+          "ChildThread": {
+            "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
             "type": "object",
             "properties": {
               "id": {
-                "$ref": "#/$defs/TaskId"
+                "$ref": "#/$defs/ThreadId"
               },
               "parent": {
                 "description": "The thread that delegated it.",
@@ -12014,19 +12182,30 @@
               "environment": {
                 "type": "string"
               },
-              "thread": {
-                "description": "The child thread, once launched.",
+              "started": {
+                "description": "Whether the owner has acknowledged the launch.",
+                "type": "boolean"
+              },
+              "run": {
+                "description": "The specific run delivered to the child, once acknowledged.",
                 "anyOf": [
                   {
-                    "$ref": "#/$defs/ThreadId"
+                    "$ref": "#/$defs/RunId"
                   },
                   {
                     "type": "null"
                   }
                 ]
               },
+              "legacy_task_ids": {
+                "description": "Historical links written before subagents used thread IDs.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/LegacyTaskId"
+                }
+              },
               "status": {
-                "$ref": "#/$defs/TaskStatus"
+                "$ref": "#/$defs/RunStatus"
               },
               "reachable": {
                 "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
@@ -12052,31 +12231,26 @@
               "id",
               "parent",
               "environment",
+              "started",
               "status",
               "reachable",
               "title"
             ]
           },
-          "TaskStatus": {
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "completed",
-                  "failed",
-                  "cancelled"
-                ]
-              },
-              {
-                "description": "Waiting to be launched.",
-                "type": "string",
-                "const": "pending"
-              },
-              {
-                "description": "Its child is working.",
-                "type": "string",
-                "const": "running"
-              }
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunStatus": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted"
             ]
           }
         }
@@ -12507,7 +12681,7 @@
                     "type": "object",
                     "properties": {
                       "task": {
-                        "$ref": "#/$defs/TaskId"
+                        "$ref": "#/$defs/LegacyTaskId"
                       },
                       "text": {
                         "description": "The child's answer, or why it failed. Entries recorded before\noutcomes were structured carry the whole report here instead, and\nno [`TaskOutcome`].",
@@ -12658,7 +12832,7 @@
                     "const": "task"
                   },
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   }
                 },
                 "required": [
@@ -12734,7 +12908,7 @@
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
-          "TaskId": {
+          "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -13954,7 +14128,7 @@
                 ]
               },
               "status": {
-                "$ref": "#/$defs/TaskStatus"
+                "$ref": "#/$defs/RunStatus"
               }
             },
             "required": [
@@ -13963,26 +14137,15 @@
               "status"
             ]
           },
-          "TaskStatus": {
-            "oneOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "completed",
-                  "failed",
-                  "cancelled"
-                ]
-              },
-              {
-                "description": "Waiting to be launched.",
-                "type": "string",
-                "const": "pending"
-              },
-              {
-                "description": "Its child is working.",
-                "type": "string",
-                "const": "running"
-              }
+          "RunStatus": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "interrupted"
             ]
           }
         }
@@ -15037,7 +15200,7 @@
                 "type": "object",
                 "properties": {
                   "task": {
-                    "$ref": "#/$defs/TaskId"
+                    "$ref": "#/$defs/LegacyTaskId"
                   },
                   "text": {
                     "description": "The child's answer, or why it failed. Entries recorded before\noutcomes were structured carry the whole report here instead, and\nno [`TaskOutcome`].",
@@ -15188,7 +15351,7 @@
                 "const": "task"
               },
               "task": {
-                "$ref": "#/$defs/TaskId"
+                "$ref": "#/$defs/LegacyTaskId"
               }
             },
             "required": [
@@ -15264,7 +15427,7 @@
         "type": "string",
         "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
-      "TaskId": {
+      "LegacyTaskId": {
         "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
         "type": "string",
         "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -16484,7 +16647,7 @@
             ]
           },
           "status": {
-            "$ref": "#/$defs/TaskStatus"
+            "$ref": "#/$defs/RunStatus"
           }
         },
         "required": [
@@ -16493,26 +16656,15 @@
           "status"
         ]
       },
-      "TaskStatus": {
-        "oneOf": [
-          {
-            "type": "string",
-            "enum": [
-              "completed",
-              "failed",
-              "cancelled"
-            ]
-          },
-          {
-            "description": "Waiting to be launched.",
-            "type": "string",
-            "const": "pending"
-          },
-          {
-            "description": "Its child is working.",
-            "type": "string",
-            "const": "running"
-          }
+      "RunStatus": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "running",
+          "completed",
+          "failed",
+          "cancelled",
+          "interrupted"
         ]
       },
       "ThreadState": {
@@ -17553,15 +17705,15 @@
             "properties": {
               "kind": {
                 "type": "string",
-                "const": "task_upsert"
+                "const": "child_upsert"
               },
-              "task": {
-                "$ref": "#/$defs/Task"
+              "child": {
+                "$ref": "#/$defs/ChildThread"
               }
             },
             "required": [
               "kind",
-              "task"
+              "child"
             ]
           },
           {
@@ -17570,15 +17722,15 @@
             "properties": {
               "kind": {
                 "type": "string",
-                "const": "task_removed"
+                "const": "child_removed"
               },
-              "task": {
-                "$ref": "#/$defs/TaskId"
+              "thread": {
+                "$ref": "#/$defs/ThreadId"
               }
             },
             "required": [
               "kind",
-              "task"
+              "thread"
             ]
           },
           {
@@ -18172,12 +18324,12 @@
           }
         }
       },
-      "Task": {
-        "description": "A task a thread delegated, as the delegating side sees it.",
+      "ChildThread": {
+        "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
         "type": "object",
         "properties": {
           "id": {
-            "$ref": "#/$defs/TaskId"
+            "$ref": "#/$defs/ThreadId"
           },
           "parent": {
             "description": "The thread that delegated it.",
@@ -18186,19 +18338,30 @@
           "environment": {
             "type": "string"
           },
-          "thread": {
-            "description": "The child thread, once launched.",
+          "started": {
+            "description": "Whether the owner has acknowledged the launch.",
+            "type": "boolean"
+          },
+          "run": {
+            "description": "The specific run delivered to the child, once acknowledged.",
             "anyOf": [
               {
-                "$ref": "#/$defs/ThreadId"
+                "$ref": "#/$defs/RunId"
               },
               {
                 "type": "null"
               }
             ]
           },
+          "legacy_task_ids": {
+            "description": "Historical links written before subagents used thread IDs.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LegacyTaskId"
+            }
+          },
           "status": {
-            "$ref": "#/$defs/TaskStatus"
+            "$ref": "#/$defs/RunStatus"
           },
           "reachable": {
             "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
@@ -18224,6 +18387,7 @@
           "id",
           "parent",
           "environment",
+          "started",
           "status",
           "reachable",
           "title"
@@ -18452,7 +18616,7 @@
           ]
         },
         {
-          "description": "Commit a streamed upload into the content-addressed blob store with a\nprincipal-scoped lease so a subsequent `thread.launch`, `thread.send`,\nor `task.delegate` can claim it without base64.",
+          "description": "Commit a streamed upload into the content-addressed blob store with a\nprincipal-scoped lease so a subsequent `thread.launch`, `thread.send`,\nor `thread.delegate` can claim it without base64.",
           "type": "object",
           "properties": {
             "op": {

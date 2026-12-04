@@ -415,7 +415,7 @@ fn terminal_timestamp(timestamp: &str) -> bool {
 }
 
 /// Extracts prose from known result fields. A confirmed
-/// delegation can get its task ID from the same result before it is hidden.
+/// delegation can get its thread ID from the same result before it is hidden.
 fn readable_output(output: &str, preserve_output: bool) -> Cow<'_, str> {
     if preserve_output || !output.trim_start().starts_with(['{', '[']) {
         return Cow::Borrowed(output);

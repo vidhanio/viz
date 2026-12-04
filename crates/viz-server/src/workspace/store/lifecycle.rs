@@ -51,7 +51,7 @@ pub(super) fn activities(
             EXISTS (SELECT 1 FROM runs AS r WHERE r.thread = t.id AND {PENDING_RUN}),
             (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL
                 ORDER BY end_entry DESC LIMIT 1),
-            (SELECT count(*) FROM tasks WHERE parent = t.id AND status IN ('pending', 'running')),
+            (SELECT count(DISTINCT child) FROM delegated_runs WHERE parent = t.id AND status IN ('pending', 'running')),
             EXISTS (SELECT 1 FROM run_requests WHERE thread = t.id AND pending = 1)
          FROM threads AS t
          WHERE (?1 IS NULL OR t.id = ?1)

@@ -20,7 +20,7 @@ Status: early.
 
 - Persistent threads that keep running on the server when every client disconnects. Each has canonical history and run records.
 - Sending while a turn runs steers it: the turn stops and the new message runs next.
-- Rich transcripts: streamed markdown, tool calls with structured payloads (file operations, searches, terminals with exit status), diffs, plans, and links between threads and tasks.
+- Rich transcripts: streamed markdown, tool calls with structured payloads (file operations, searches, terminals with exit status), diffs, plans, and links between threads.
 - Questions from the harness arrive as requests you answer from any client. Repeated and stale answers are handled.
 - Full-text search across every thread's transcript.
 - Attachments (including images with thumbnails) and saved drafts that persist on the server.
@@ -42,7 +42,7 @@ Status: early.
 
 ### Delegation and peers
 
-- A thread can delegate a self-contained task to a child thread, optionally in a new worktree or on another environment. Nothing is pushed into the parent: it waits on or lists its tasks to read results, sees when a child is waiting on a question, and answers it wherever the child runs. Tasks can be cancelled, deleted, and cleared.
+- A thread can delegate a self-contained task to a child thread, optionally in a new worktree or on another environment. Nothing is pushed into the parent: it waits on or lists its child threads by thread ID to read results, sees when a child is waiting on a question, and answers it wherever the child runs. A parent can cancel its subagents by thread ID.
 - Environments link to peers over SSH. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
 - Agents drive viz through the same CLI as users. Each harness starts with `VIZ_THREAD`, `VIZ_ENVIRONMENT`, and `VIZ_SOCKET` set and the running `viz` first on `PATH`, and a short system prompt (sent ahead of the first message when a harness cannot take one) tells it how to use `viz agent spawn | list | show | wait | answer | cancel`, which act for its own thread. Threads can drive each other with `viz thread`.
 

@@ -99,7 +99,7 @@ pub enum ContentRequest {
     },
     /// Commit a streamed upload into the content-addressed blob store with a
     /// principal-scoped lease so a subsequent `thread.launch`, `thread.send`,
-    /// or `task.delegate` can claim it without base64.
+    /// or `thread.delegate` can claim it without base64.
     UploadStage {
         /// Caller-assigned request id echoed on the reply.
         id: u64,

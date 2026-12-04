@@ -164,8 +164,8 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
     if !running.is_empty() {
         let spinner = SPINNER[app.frame % SPINNER.len()];
         let prefix = format!("{spinner} ");
-        let has_task = running.iter().any(|agent| agent.task.is_some());
-        let hint = if has_task {
+        let has_delegation = running.iter().any(|agent| agent.delegated);
+        let hint = if has_delegation {
             " · /agents · /cancel"
         } else {
             " · /agents"

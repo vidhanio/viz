@@ -3,7 +3,7 @@
 //! Callers branch on [`Error::kind`] or on a variant; only `crate::wire` knows
 //! JSON-RPC codes.
 
-use viz_protocol::{RunId, TaskId, ThreadId};
+use viz_protocol::{RunId, ThreadId};
 
 use crate::workspace::{
     FileError,
@@ -20,8 +20,8 @@ pub(crate) enum Error {
     NoThread(ThreadId),
     #[error("no run {run} in thread {thread}")]
     NoRun { thread: ThreadId, run: RunId },
-    #[error("no task {0}")]
-    NoTask(TaskId),
+    #[error("no subagent thread {0}")]
+    NoChild(ThreadId),
     #[error("no project {0}")]
     NoProject(String),
     #[error("{0}")]
@@ -184,7 +184,7 @@ impl Error {
         match self {
             Self::NoThread(_)
             | Self::NoRun { .. }
-            | Self::NoTask(_)
+            | Self::NoChild(_)
             | Self::NoProject(_)
             | Self::NotFound(_)
             | Self::MissingBlob(_) => Kind::NotFound,

@@ -5,7 +5,7 @@ use rune::{El, Tx, el, icon, row, text};
 use super::work_log;
 use crate::{
     app::Desktop,
-    state::{SubagentCall, ToolRow, child_link, delegated_task, local_child, subagent_title},
+    state::{SubagentCall, ToolRow, child_link, delegated_child, local_child, subagent_title},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S24, Theme},
     ui,
 };
@@ -20,7 +20,7 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall,
         SubagentCall::List => "Listed tasks",
         SubagentCall::Cancel => "Stopped",
     };
-    let task = delegated_task(m, tool);
+    let task = delegated_child(m, tool);
     let thread = task.and_then(|task| local_child(m, task));
     let glyph = thread.map_or(&ui::BOT, |thread| ui::harness_icon(&thread.harness));
     let name = task

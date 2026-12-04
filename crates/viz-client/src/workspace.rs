@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use viz_protocol::{
-    Draft, DraftId, Project, Task, TaskId, ThreadId, ThreadSummary, WorkspaceChange,
+    ChildThread, Draft, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange,
     WorkspaceSnapshot,
 };
 
@@ -25,7 +25,7 @@ pub struct WorkspaceReplica {
     threads: BTreeMap<ThreadId, ThreadSummary>,
     thread_order: Vec<ThreadId>,
     drafts: BTreeMap<DraftId, Draft>,
-    tasks: Vec<Task>,
+    delegated: Vec<ChildThread>,
     /// Optimistic client-side edits layered over server state until the server
     /// revision catches up.
     pub edits: Overlay,
@@ -48,7 +48,7 @@ impl WorkspaceReplica {
         self.set_projects(snapshot.projects);
         self.set_threads(snapshot.threads);
         self.set_drafts(snapshot.drafts);
-        self.tasks = snapshot.tasks;
+        self.delegated = snapshot.delegated;
     }
 
     /// Advances the applied revision and expires reconciled optimistic edits.
@@ -72,8 +72,8 @@ impl WorkspaceReplica {
             WorkspaceChange::DraftRemoved { draft } => {
                 self.remove_draft(draft);
             }
-            WorkspaceChange::TaskUpsert { task } => self.upsert_task(*task),
-            WorkspaceChange::TaskRemoved { task } => self.remove_task(task),
+            WorkspaceChange::ChildUpsert { child: task } => self.upsert_child(*task),
+            WorkspaceChange::ChildRemoved { thread: task } => self.remove_child(task),
             WorkspaceChange::Resync => {}
         }
     }
@@ -87,7 +87,7 @@ impl WorkspaceReplica {
         self.threads.clear();
         self.thread_order.clear();
         self.drafts.clear();
-        self.tasks.clear();
+        self.delegated.clear();
     }
 
     // ----- Projects ----------------------------------------------------
@@ -326,33 +326,33 @@ impl WorkspaceReplica {
     // ----- Tasks -------------------------------------------------------
 
     /// Replaces cached delegated tasks.
-    pub fn set_tasks(&mut self, tasks: Vec<Task>) {
-        self.tasks = tasks;
+    pub fn set_children(&mut self, delegated: Vec<ChildThread>) {
+        self.delegated = delegated;
     }
 
     /// Inserts or updates one delegated task (newest first on insert).
-    pub fn upsert_task(&mut self, task: Task) {
-        if let Some(existing) = self.tasks.iter_mut().find(|item| item.id == task.id) {
+    pub fn upsert_child(&mut self, task: ChildThread) {
+        if let Some(existing) = self.delegated.iter_mut().find(|item| item.id == task.id) {
             *existing = task;
         } else {
-            self.tasks.insert(0, task);
+            self.delegated.insert(0, task);
         }
     }
 
     /// Removes a delegated task by id.
-    pub fn remove_task(&mut self, id: TaskId) {
-        self.tasks.retain(|task| task.id != id);
+    pub fn remove_child(&mut self, id: ThreadId) {
+        self.delegated.retain(|task| task.id != id);
     }
 
     /// Cached delegated tasks.
     #[must_use]
-    pub fn tasks(&self) -> &[Task] {
-        &self.tasks
+    pub fn delegated(&self) -> &[ChildThread] {
+        &self.delegated
     }
 
     /// Mutable access to cached delegated tasks.
-    pub const fn tasks_mut(&mut self) -> &mut Vec<Task> {
-        &mut self.tasks
+    pub const fn children_mut(&mut self) -> &mut Vec<ChildThread> {
+        &mut self.delegated
     }
 }
 
@@ -404,7 +404,7 @@ mod tests {
                 projects: vec![project("/b", "Beta")],
                 drafts: Vec::new(),
                 threads: vec![thread(1, "First")],
-                tasks: Vec::new(),
+                delegated: Vec::new(),
             },
         );
         replica.apply_change(WorkspaceChange::ProjectUpsert {
@@ -451,7 +451,7 @@ mod tests {
                     child(12, 99),
                     remote,
                 ],
-                tasks: Vec::new(),
+                delegated: Vec::new(),
             },
         );
         let top: Vec<ThreadId> = replica

@@ -240,7 +240,7 @@ impl Client {
 
     /// Streams raw bytes in 256 KiB binary chunks and commits them into the
     /// blob store under a principal-scoped staging lease so a subsequent
-    /// `thread.launch`, `thread.send`, or `task.delegate` request
+    /// `thread.launch`, `thread.send`, or `thread.delegate` request
     /// can claim them without base64 on the control plane.
     ///
     /// # Errors

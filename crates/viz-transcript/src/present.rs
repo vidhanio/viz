@@ -469,20 +469,20 @@ pub enum AgentStanding {
 
 impl AgentStanding {
     #[must_use]
-    pub fn for_task(
-        task: &viz_protocol::Task,
+    pub fn for_child(
+        task: &viz_protocol::ChildThread,
         child: Option<&viz_protocol::ThreadSummary>,
     ) -> Self {
-        use viz_protocol::TaskStatus;
+        use viz_protocol::RunStatus;
         // The durable status, whatever the link: a task finished on a peer
         // that is now down is still done, and a running one stays cancellable.
         match task.status {
-            TaskStatus::Pending => Self::Queued,
-            TaskStatus::Running if child.is_some_and(Self::has_question) => Self::Question,
-            TaskStatus::Running => Self::Working,
-            TaskStatus::Completed => Self::Done,
-            TaskStatus::Failed => Self::Failed,
-            TaskStatus::Cancelled => Self::Stopped,
+            RunStatus::Queued => Self::Queued,
+            RunStatus::Running if child.is_some_and(Self::has_question) => Self::Question,
+            RunStatus::Running => Self::Working,
+            RunStatus::Completed => Self::Done,
+            RunStatus::Failed | RunStatus::Interrupted => Self::Failed,
+            RunStatus::Cancelled => Self::Stopped,
         }
     }
 
@@ -542,12 +542,12 @@ pub enum SubagentCall {
     Cancel,
 }
 
-/// A `viz agent` command an agent ran, and the task it names: from its
+/// A `viz agent` command an agent ran, and the child thread it names: from its
 /// arguments, or for a spawn the id the command printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubagentUse {
     pub call: SubagentCall,
-    pub task: Option<viz_protocol::TaskId>,
+    pub thread: Option<viz_protocol::ThreadId>,
 }
 
 impl SubagentUse {
@@ -568,34 +568,48 @@ impl SubagentUse {
         let at = words.windows(2).position(|pair| {
             (pair[0] == "viz" || pair[0].ends_with("/viz")) && pair[1] == "agent"
         })?;
-        let rest = &words[at + 2..];
-        let task_arg = |flag: Option<&str>| {
-            rest.iter()
-                .enumerate()
-                .filter(|(i, _)| flag.is_none_or(|flag| *i > 0 && rest[i - 1] == flag))
-                .find_map(|(_, word)| word.parse().ok())
-        };
-        let call = match *rest.first()? {
-            "spawn" if task_arg(Some("--to")).is_some() => SubagentCall::Message,
-            "spawn" => SubagentCall::Spawn,
-            "answer" => SubagentCall::Message,
-            "show" | "wait" => SubagentCall::Read,
-            "list" => SubagentCall::List,
-            "cancel" => SubagentCall::Cancel,
+        let (verb, args) = words[at + 2..].split_first()?;
+        let positional = || args.iter().find_map(|word| word.parse().ok());
+        let (call, thread) = match *verb {
+            "spawn" => {
+                let destination = args.iter().enumerate().find_map(|(i, arg)| {
+                    arg.strip_prefix("--to=")
+                        .or_else(|| (*arg == "--to").then(|| args.get(i + 1).copied()).flatten())
+                        .and_then(|id| id.parse().ok())
+                });
+                if let Some(thread) = destination {
+                    return Some(Self {
+                        call: SubagentCall::Message,
+                        thread: Some(thread),
+                    });
+                }
+                let thread = tool.output_text().and_then(|text| {
+                    text.lines()
+                        .next()
+                        .and_then(|line| line.trim().parse().ok())
+                        .or_else(|| {
+                            serde_json::from_str::<serde_json::Value>(&text)
+                                .ok()?
+                                .get("id")?
+                                .as_str()?
+                                .parse()
+                                .ok()
+                        })
+                });
+                (SubagentCall::Spawn, thread)
+            }
+            "answer" => (SubagentCall::Message, positional()),
+            "show" | "wait" => (SubagentCall::Read, positional()),
+            "list" => (SubagentCall::List, None),
+            "cancel" => (SubagentCall::Cancel, positional()),
             _ => return None,
         };
-        let task = task_arg(None).or_else(|| {
-            (call == SubagentCall::Spawn)
-                .then(|| tool.output_text())
-                .flatten()
-                .and_then(|text| text.split_whitespace().find_map(|word| word.parse().ok()))
-        });
-        Some(Self { call, task })
+        Some(Self { call, thread })
     }
 }
 
 #[must_use]
-pub fn task_preview(task: &viz_protocol::Task) -> Option<&str> {
+pub fn delegation_preview(task: &viz_protocol::ChildThread) -> Option<&str> {
     task.error
         .as_deref()
         .or(task.result.as_deref())
@@ -615,13 +629,14 @@ pub const fn run_error_heading(kind: viz_protocol::RunErrorKind) -> &'static str
 
 /// How a task's status reads after its title: "Audit auth completed".
 #[must_use]
-pub const fn task_status(status: viz_protocol::TaskStatus) -> &'static str {
+pub const fn delegation_status(status: viz_protocol::RunStatus) -> &'static str {
     match status {
-        viz_protocol::TaskStatus::Pending => "pending",
-        viz_protocol::TaskStatus::Running => "running",
-        viz_protocol::TaskStatus::Completed => "completed",
-        viz_protocol::TaskStatus::Failed => "failed",
-        viz_protocol::TaskStatus::Cancelled => "cancelled",
+        viz_protocol::RunStatus::Queued => "queued",
+        viz_protocol::RunStatus::Running => "running",
+        viz_protocol::RunStatus::Completed => "completed",
+        viz_protocol::RunStatus::Failed => "failed",
+        viz_protocol::RunStatus::Cancelled => "cancelled",
+        viz_protocol::RunStatus::Interrupted => "interrupted",
     }
 }
 
@@ -858,12 +873,14 @@ mod tests {
     /// A lost link does not hide a task's durable outcome or its cancel.
     #[test]
     fn task_standing_ignores_the_link() {
-        use viz_protocol::{Task, TaskId, TaskStatus, ThreadId};
-        let task = |status| Task {
-            id: TaskId::from_u128(1),
+        use viz_protocol::{ChildThread, RunStatus, ThreadId};
+        let task = |status| ChildThread {
+            id: ThreadId::from_u128(1),
             parent: ThreadId::from_u128(2),
             environment: "peer".into(),
-            thread: None,
+            started: false,
+            run: None,
+            legacy_task_ids: Vec::new(),
             status,
             reachable: false,
             title: "remote".into(),
@@ -871,16 +888,16 @@ mod tests {
             error: None,
         };
         assert_eq!(
-            AgentStanding::for_task(&task(TaskStatus::Completed), None),
+            AgentStanding::for_child(&task(RunStatus::Completed), None),
             AgentStanding::Done
         );
-        let running = AgentStanding::for_task(&task(TaskStatus::Running), None);
+        let running = AgentStanding::for_child(&task(RunStatus::Running), None);
         assert!(running.active(), "{running:?}");
     }
 
     #[test]
-    fn recognizes_agent_commands_and_their_task() {
-        let task = viz_protocol::TaskId::from_u128(7);
+    fn recognizes_agent_commands_and_their_child_thread() {
+        let task = viz_protocol::ThreadId::from_u128(7);
         let shell = |command: String, output: Option<&str>| {
             let mut call = sample_call(
                 ToolPayload::Execute {
@@ -892,21 +909,28 @@ mod tests {
             call.display_output = output.map(str::to_owned);
             SubagentUse::of(&call)
         };
+        let parent = viz_protocol::ThreadId::from_u128(1);
         let spawned = shell(
-            "cd /repo && viz agent spawn --worktree 'fix the parser'".into(),
+            format!("cd /repo && viz agent spawn --parent {parent} --worktree 'fix the parser'"),
             Some(&format!("{task}\nstarted: fix the parser")),
         );
         assert_eq!(
             spawned,
             Some(SubagentUse {
                 call: SubagentCall::Spawn,
-                task: Some(task)
+                thread: Some(task)
             })
         );
         let follow_up = shell(format!("viz agent spawn --to {task} \"also tests\""), None);
-        assert_eq!(follow_up.map(|use_| use_.call), Some(SubagentCall::Message));
+        assert_eq!(
+            follow_up,
+            Some(SubagentUse {
+                call: SubagentCall::Message,
+                thread: Some(task)
+            })
+        );
         let waited = shell(format!("/usr/bin/viz agent wait {task} --json"), None);
-        assert_eq!(waited.and_then(|use_| use_.task), Some(task));
+        assert_eq!(waited.and_then(|use_| use_.thread), Some(task));
         assert_eq!(shell("viz thread list".into(), None), None);
         assert_eq!(shell("echo viz agent".into(), None), None);
     }

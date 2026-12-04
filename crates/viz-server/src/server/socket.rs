@@ -25,9 +25,9 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, TaskId, ThreadChange,
-    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, WorkspaceChange,
-    WorkspaceSnapshot, upgrade,
+    Delta, Empty, ListEnvironments, Method, Snapshot, StreamId, ThreadChange, ThreadSnapshot,
+    Unwatch, UnwatchGit, Watch, WatchGit, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot,
+    upgrade,
 };
 
 use super::{
@@ -125,10 +125,10 @@ async fn watch_workspace(
             projects: state.projects,
             drafts: state.drafts,
             threads: state.threads,
-            tasks: state
-                .tasks
+            delegated: state
+                .delegated
                 .iter()
-                .map(|task| server.tasks.wire(task))
+                .map(|task| server.delegations.wire(task))
                 .collect(),
         },
     })
@@ -369,7 +369,7 @@ struct EventBatch {
     threads: HashMap<ThreadId, bool>,
     projects: HashMap<String, bool>,
     drafts: HashMap<viz_protocol::DraftId, bool>,
-    tasks: HashMap<TaskId, bool>,
+    delegations: HashMap<ThreadId, bool>,
 }
 
 impl EventBatch {
@@ -408,11 +408,11 @@ impl EventBatch {
                     EntityChange::DraftRemoved(id) => {
                         self.drafts.insert(id, false);
                     }
-                    EntityChange::TaskUpsert(id) => {
-                        self.tasks.insert(id, true);
+                    EntityChange::ChildUpsert(id) => {
+                        self.delegations.insert(id, true);
                     }
-                    EntityChange::TaskRemoved(id) => {
-                        self.tasks.insert(id, false);
+                    EntityChange::ChildRemoved(id) => {
+                        self.delegations.insert(id, false);
                     }
                     EntityChange::Resync => self.resync = true,
                 }
@@ -513,7 +513,7 @@ async fn resolve_entity_changes(
         return Ok(vec![WorkspaceChange::Resync]);
     }
     let mut changes =
-        Vec::with_capacity(batch.projects.len() + batch.threads.len() + batch.tasks.len());
+        Vec::with_capacity(batch.projects.len() + batch.threads.len() + batch.delegations.len());
     for (path, present) in &batch.projects {
         if *present {
             match server.workspace.read_project(path).await {
@@ -554,16 +554,16 @@ async fn resolve_entity_changes(
             changes.push(WorkspaceChange::ThreadRemoved { thread });
         }
     }
-    for (task_id, &present) in &batch.tasks {
+    for (task_id, &present) in &batch.delegations {
         if present {
-            match server.workspace.task(*task_id).await? {
-                Some(task) => changes.push(WorkspaceChange::TaskUpsert {
-                    task: Box::new(server.tasks.wire(&task)),
+            match server.workspace.child(*task_id, None).await? {
+                Some(task) => changes.push(WorkspaceChange::ChildUpsert {
+                    child: Box::new(server.delegations.wire(&task)),
                 }),
-                None => changes.push(WorkspaceChange::TaskRemoved { task: *task_id }),
+                None => changes.push(WorkspaceChange::ChildRemoved { thread: *task_id }),
             }
         } else {
-            changes.push(WorkspaceChange::TaskRemoved { task: *task_id });
+            changes.push(WorkspaceChange::ChildRemoved { thread: *task_id });
         }
     }
     Ok(changes)

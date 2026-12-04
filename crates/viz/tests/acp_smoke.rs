@@ -2,6 +2,7 @@
 
 use std::{
     env, fs,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -18,12 +19,13 @@ use viz_client::{
     core::Change,
     driver::Driver,
     protocol::{
-        Body, ContentVariant, CreateProject, DefaultCheckout, DeleteThread, EntryAnchor, EntryData,
-        Harness, HarnessOptions, IdempotencyKey, ImportSession, LaunchThread, ListEntries,
-        ListHarnessSessions, ListHarnesses, ListThreads, OptionRole, PROTOCOL_VERSION, Placement,
-        ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadThreadState, RemoveQueuedInput,
-        RunErrorKind, RunState, SendInput, StopScope, StopThread, ThreadId, UpdateProject,
-        WaitThread, WorktreeTarget, upgrade,
+        Body, ChildThread, ContentVariant, CreateProject, DefaultCheckout, DelegateThread,
+        DeleteThread, EntryAnchor, EntryData, Harness, HarnessOptions, IdempotencyKey,
+        ImportSession, LaunchThread, ListChildren, ListEntries, ListHarnessSessions, ListHarnesses,
+        ListThreads, OptionRole, PROTOCOL_VERSION, Placement, ProjectSettingsPatch, Prompt,
+        PromptRef, RPC_PATH, ReadChild, ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState,
+        RunStatus, SendInput, StopScope, StopThread, ThreadId, UpdateProject, WaitThread,
+        WorktreeTarget, upgrade,
     },
 };
 
@@ -36,6 +38,10 @@ struct Daemon {
 
 impl Daemon {
     fn new() -> Result<Self> {
+        Self::named("smoke")
+    }
+
+    fn named(environment: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let socket = root.path().join("viz.sock");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
@@ -43,7 +49,7 @@ impl Daemon {
         fs::write(
             &config,
             format!(
-                "[server]\nenvironment = \"smoke\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n\
+                "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n\
                  [server.harnesses.echo]\ncommand = \"python3\"\nargs = [ {} ]\n",
                 toml_string(&socket)?,
                 toml_string(&root.path().join("state"))?,
@@ -90,8 +96,9 @@ impl Daemon {
             .context("running the viz CLI")
     }
 
-    fn spawn(&self) -> Result<Child> {
-        Command::new(env!("CARGO_BIN_EXE_viz"))
+    fn command(&self) -> Result<Command> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_viz"));
+        command
             .arg("server")
             .arg("--config")
             .arg(&self.config)
@@ -105,7 +112,12 @@ impl Daemon {
             .env("XDG_STATE_HOME", self.root.path())
             .env("XDG_RUNTIME_DIR", self.root.path())
             .stdin(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        Ok(command)
+    }
+
+    fn spawn(&self) -> Result<Child> {
+        self.command()?
             .spawn()
             .context("starting isolated viz server")
     }
@@ -369,6 +381,109 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
     result.context("delegation test timed out")?
 }
 
+/// The child ID returned before the peer is up is the ID the peer eventually
+/// stores. A follow-up reuses it while the earlier run remains readable.
+#[tokio::test]
+async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    let bin = origin.root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let ssh = bin.join("ssh");
+    fs::write(
+        &ssh,
+        "#!/bin/sh\nexec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let mut config = fs::read_to_string(&origin.config)?;
+    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
+    fs::write(&origin.config, config)?;
+
+    let paths = std::iter::once(bin)
+        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
+        .collect::<Vec<_>>();
+    let mut server = origin
+        .command()?
+        .env("PATH", env::join_paths(paths)?)
+        .env("VIZ_TEST_BINARY", env!("CARGO_BIN_EXE_viz"))
+        .env("VIZ_TEST_PEER", &peer.config)
+        .spawn()?;
+
+    time::timeout(Duration::from_secs(70), async {
+        let client = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let delegate = |thread, text: &str, key: &str| -> Result<DelegateThread> {
+            Ok(DelegateThread {
+                parent,
+                title: Some("Remote child".into()),
+                text: text.into(),
+                environment: Some("peer".into()),
+                placement: Placement::default(),
+                thread,
+                attachments: Vec::new(),
+                request_id: Some(IdempotencyKey::try_from(key.to_owned())?),
+            })
+        };
+        let first = delegate(None, "first delivery", "first-delivery")?;
+        let pending = client.request(&first).await?;
+        ensure!(!pending.started && pending.status == RunStatus::Queued);
+        ensure!(client.request(&first).await?.id == pending.id);
+
+        let mut owner = peer.spawn()?;
+        let peer_client = connect(&mut owner, &mut Reconnect::new(peer.endpoint())).await?;
+        let id = pending.id;
+        let waited = origin
+            .cli(&["agent", "wait", "--json", &id.to_string()])
+            .await?;
+        let landed: ChildThread = serde_json::from_str(&waited)?;
+        ensure!(landed.id == id && landed.result.as_deref() == Some("echo: first delivery"));
+        let run = landed.run.context("delivery has no run id")?;
+        let threads = peer_client.request(&ListThreads::default()).await?.threads;
+        ensure!(threads.iter().any(|child| {
+            child.id == id
+                && child.parent == Some(parent)
+                && child.parent_environment.as_deref() == Some("smoke")
+        }));
+
+        let next = client
+            .request(&delegate(Some(id), "second delivery", "second-delivery")?)
+            .await?;
+        ensure!(next.id == id);
+        let waited = origin.cli(&["agent", "wait", &id.to_string()]).await?;
+        ensure!(waited.trim() == "echo: second delivery");
+        let earlier = client
+            .request(&ReadChild {
+                thread: id,
+                run: Some(run),
+            })
+            .await?;
+        ensure!(earlier.result.as_deref() == Some("echo: first delivery"));
+        ensure!(
+            client
+                .request(&ListChildren {
+                    parent: Some(parent)
+                })
+                .await?
+                .children
+                .len()
+                == 1
+        );
+        ensure!(
+            peer_client
+                .request(&ListThreads::default())
+                .await?
+                .threads
+                .len()
+                == 1
+        );
+        stop(&mut owner).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("remote delegation test timed out")??;
+    stop(&mut server).await
+}
+
 /// A child's question ends the parent's wait, and the parent answers it
 /// through its task.
 #[tokio::test]
@@ -434,7 +549,7 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
         let task: serde_json::Value = serde_json::from_str(&spawned)?;
         let task = task["id"]
             .as_str()
-            .context("spawn printed no task id")?
+            .context("spawn printed no child thread ID")?
             .to_owned();
         while !started.exists() {
             time::sleep(Duration::from_millis(10)).await;

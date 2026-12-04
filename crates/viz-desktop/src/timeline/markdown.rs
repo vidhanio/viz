@@ -7,7 +7,7 @@ use std::{borrow::Cow, collections::HashMap, fmt::Write as _, ops::Range};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{LinkPaint, Span, Tx};
 use rune_kit::Markdown;
-use viz_client::protocol::{EntityRef, OptionKind, TaskStatus, VizUri};
+use viz_client::protocol::{EntityRef, OptionKind, RunStatus, VizUri};
 
 use super::file_preview;
 use crate::{
@@ -355,7 +355,13 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
     match uri {
         VizUri::Thread { thread, entry } => {
             let base = model.summary(*thread).map_or_else(
-                || thread.short(),
+                || {
+                    model
+                        .delegated()
+                        .iter()
+                        .find(|child| child.id == *thread)
+                        .map_or_else(|| thread.short(), |child| child.title.clone())
+                },
                 |summary| truncate_label(thread_title(summary), MAX_PILL_LABEL_CHARS),
             );
             entry.map_or_else(
@@ -365,9 +371,9 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
         }
         VizUri::Task { task } => {
             let title = model
-                .tasks()
+                .delegated()
                 .iter()
-                .find(|item| item.id == *task)
+                .find(|item| item.legacy_task_ids.contains(task))
                 .map(|item| item.title.trim())
                 .filter(|title| !title.is_empty())
                 .map_or_else(
@@ -435,7 +441,13 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
     match uri {
         VizUri::Thread { thread, entry } => {
             let title = model.summary(*thread).map_or_else(
-                || thread.short(),
+                || {
+                    model
+                        .delegated()
+                        .iter()
+                        .find(|child| child.id == *thread)
+                        .map_or_else(|| thread.short(), |child| child.title.clone())
+                },
                 |summary| thread_title(summary).to_owned(),
             );
             entry.map_or_else(
@@ -444,25 +456,26 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
             )
         }
         VizUri::Task { task } => model
-            .tasks()
+            .delegated()
             .iter()
-            .find(|item| item.id == *task)
+            .find(|item| item.legacy_task_ids.contains(task))
             .map_or_else(
-                || format!("Open task {}", task.short()),
+                || format!("Open subagent {}", task.short()),
                 |item| {
                     let status = match item.status {
-                        TaskStatus::Running => "running",
-                        TaskStatus::Pending => "queued",
-                        TaskStatus::Completed => "completed",
-                        TaskStatus::Failed => "failed",
-                        TaskStatus::Cancelled => "stopped",
+                        RunStatus::Running => "running",
+                        RunStatus::Queued => "queued",
+                        RunStatus::Completed => "completed",
+                        RunStatus::Failed => "failed",
+                        RunStatus::Interrupted => "interrupted",
+                        RunStatus::Cancelled => "stopped",
                     };
                     let title = if item.title.trim().is_empty() {
                         task.short()
                     } else {
                         item.title.trim().to_owned()
                     };
-                    format!("Open task “{title}” ({status})")
+                    format!("Open subagent “{title}” ({status})")
                 },
             ),
         VizUri::Entry { entry } => format!("Jump to message {}", entry.short()),
@@ -512,7 +525,7 @@ fn fallback_viz_tooltip(uri: &VizUri) -> String {
     match uri {
         VizUri::Thread { entry: Some(_), .. } => "Jump to message in thread".into(),
         VizUri::Thread { entry: None, .. } => "Open thread".into(),
-        VizUri::Task { .. } => "Open delegated task".into(),
+        VizUri::Task { .. } => "Open subagent".into(),
         VizUri::Entry { .. } => "Jump to message".into(),
         VizUri::Project { .. } => "Filter by project".into(),
         VizUri::File { path, lines } => format_file_preview_help(

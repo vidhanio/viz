@@ -10,7 +10,7 @@ use std::{fmt, num::NonZeroU32, str::FromStr};
 
 use url::Url;
 
-use crate::{EntryId, HarnessRequestId, ProjectId, RunId, TaskId, ThreadId};
+use crate::{EntryId, HarnessRequestId, LegacyTaskId, ProjectId, RunId, ThreadId};
 
 /// The scheme and authority separator every viz URI starts with.
 const SCHEME: &str = "viz://";
@@ -27,7 +27,7 @@ pub enum VizUri {
         entry: Option<EntryId>,
     },
     /// `viz://task/<tsk_…>`.
-    Task { task: TaskId },
+    Task { task: LegacyTaskId },
     /// `viz://entry/<ent_…>`.
     Entry { entry: EntryId },
     /// `viz://run/<run_…>`.
@@ -297,7 +297,7 @@ impl FromStr for VizUri {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntityRef {
     Thread(ThreadId),
-    Task(TaskId),
+    Task(LegacyTaskId),
     Entry(EntryId),
     Run(RunId),
     Request(HarnessRequestId),

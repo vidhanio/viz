@@ -6,7 +6,7 @@ use viz_client::{
     commands::{self, Surface},
     completion::{
         HarnessModels, ModelEntry, SkillEntry, ThreadMentionEntry, rank_files, rank_models,
-        rank_skills, rank_threads_and_tasks, score_named_item,
+        rank_skills, rank_threads, score_named_item,
     },
     filter::FuzzyRanker,
     protocol::{CommandSource, FileSearchMatch},
@@ -155,8 +155,8 @@ pub fn matching_models_counted(model: &Model, query: &str) -> (Vec<ModelEntry>, 
 
 /// Ranked `&` references spanning non-archived threads and delegated tasks.
 #[must_use]
-pub fn matching_threads_and_tasks(model: &Model, query: &str) -> Vec<ThreadMentionEntry> {
-    rank_threads_and_tasks(
+pub fn matching_threads(model: &Model, query: &str) -> Vec<ThreadMentionEntry> {
+    rank_threads(
         &model.cache().workspace,
         model.selection.selected(),
         query,

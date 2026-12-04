@@ -2,8 +2,8 @@
 
 use std::{io, path::PathBuf};
 
-use viz_client::protocol::{FormParseError, TaskId, TaskStatus, ThreadId};
-use viz_transcript::present::task_status;
+use viz_client::protocol::{FormParseError, RunStatus, ThreadId};
+use viz_transcript::present::delegation_status;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -54,19 +54,17 @@ pub enum Error {
 
     #[error("no delegating thread: pass --parent, or run this from an agent viz started")]
     NoParent,
-    #[error("no task {0}")]
-    NoTask(TaskId),
-    #[error("task {0} has not started a thread yet")]
-    NotStarted(TaskId),
-    #[error("task {task} is still {}", task_status(*status))]
-    StillRunning { task: TaskId, status: TaskStatus },
+    #[error("subagent {0} has not started")]
+    NotStarted(ThreadId),
+    #[error("subagent {task} is still {}", delegation_status(*status))]
+    StillRunning { task: ThreadId, status: RunStatus },
     #[error(
-        "task {task} is waiting on a question: {message}\n\
+        "subagent {task} is waiting on a question: {message}\n\
          Answer it with `viz agent answer {task} <answer>`"
     )]
-    TaskAsks { task: TaskId, message: String },
-    #[error("task {0} is not waiting on a question")]
-    TaskHasNoQuestion(TaskId),
+    ChildAsks { task: ThreadId, message: String },
+    #[error("subagent {0} is not waiting on a question")]
+    ChildHasNoQuestion(ThreadId),
     #[error(
         "thread {thread} is waiting on a question: {message}\n\
          Answer it with `viz thread answer {thread} <answer>`"

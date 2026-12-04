@@ -13,14 +13,15 @@ use serde::Serialize;
 use viz_client::{
     Driver,
     protocol::{
-        AnswerRequest, AnswerTask, CancelTask, DelegateTask, EntryAnchor, EntryData, FormValue,
-        HarnessRequestId, IdempotencyKey, ListEntries, ListEnvironments, ListHarnesses,
-        ListProjects, ListTasks, ListThreads, Placement, Prompt, ReadTaskQuestion, ReadThreadState,
-        RequestAnswer, RequestBody, RequestState, RunRequest, RunState, SendInput, StopScope,
-        StopThread, Task, TaskId, TaskStatus, ThreadId, WaitThread, question_fields,
+        AnswerChild, AnswerRequest, CancelChild, ChildThread, DelegateThread, EntryAnchor,
+        EntryData, FormValue, HarnessRequestId, IdempotencyKey, ListChildren, ListEntries,
+        ListEnvironments, ListHarnesses, ListProjects, ListThreads, Placement, Prompt, ReadChild,
+        ReadChildQuestion, ReadThreadState, RequestAnswer, RequestBody, RequestState, RunRequest,
+        RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitThread,
+        question_fields,
     },
 };
-use viz_transcript::present::task_status;
+use viz_transcript::present::delegation_status;
 
 use crate::{
     complete,
@@ -41,35 +42,35 @@ pub struct Output {
 /// `viz agent`: subagents of the current thread.
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// Start a subagent on a self-contained task, and print its task id. Wait
+    /// Start a subagent on a self-contained task, and print its thread id. Wait
     /// for or list it to read its result.
     Spawn(Spawn),
     /// List the subagents a thread started.
     List(Parent),
     /// Show a subagent, its result, and any question it is waiting on.
     Show {
-        #[arg(add = ArgValueCandidates::new(complete::tasks))]
-        task: TaskId,
+        #[arg(add = ArgValueCandidates::new(complete::subagents))]
+        thread: ThreadId,
     },
     /// Wait for a subagent to finish and print its result.
     Wait {
-        #[arg(add = ArgValueCandidates::new(complete::tasks))]
-        task: TaskId,
+        #[arg(add = ArgValueCandidates::new(complete::subagents))]
+        thread: ThreadId,
         /// Give up after this many seconds.
         #[arg(long)]
         timeout: Option<u64>,
     },
     /// Answer the question a subagent is waiting on.
     Answer {
-        #[arg(add = ArgValueCandidates::new(complete::tasks))]
-        task: TaskId,
+        #[arg(add = ArgValueCandidates::new(complete::subagents))]
+        thread: ThreadId,
         #[command(flatten)]
         answer: AnswerArgs,
     },
     /// Stop a subagent and everything it started.
     Cancel {
-        #[arg(add = ArgValueCandidates::new(complete::tasks))]
-        task: TaskId,
+        #[arg(add = ArgValueCandidates::new(complete::subagents))]
+        thread: ThreadId,
     },
 }
 
@@ -94,9 +95,9 @@ pub struct Spawn {
     #[arg(
         long,
         conflicts_with_all = ["worktree", "local", "harness", "model", "env"],
-        add = ArgValueCandidates::new(complete::tasks)
+        add = ArgValueCandidates::new(complete::subagents)
     )]
-    to: Option<TaskId>,
+    to: Option<ThreadId>,
     /// Run in a new Git worktree, isolating its changes.
     #[arg(short, long)]
     worktree: bool,
@@ -119,7 +120,8 @@ pub struct Spawn {
     /// Wait for the result and print it.
     #[arg(long)]
     wait: bool,
-    /// Idempotency key: a retry with the same key returns the same task.
+    /// Idempotency key: a retry with the same key returns the same child
+    /// thread.
     #[arg(long, value_parser = |key: &str| IdempotencyKey::try_from(key.to_owned()))]
     key: Option<IdempotencyKey>,
 }
@@ -211,16 +213,16 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Resul
         AgentCommand::Spawn(spawn) => self::spawn(client, spawn, out).await,
         AgentCommand::List(parent) => {
             let tasks = client
-                .request(&ListTasks {
+                .request(&ListChildren {
                     parent: parent.parent,
                 })
                 .await?
-                .tasks;
+                .children;
             let mut listed = Vec::with_capacity(tasks.len());
             for task in &tasks {
                 listed.push(Shown {
                     task,
-                    question: task_question(client, task).await?,
+                    question: child_question(client, task).await?,
                 });
             }
             out.print(&listed, |w| {
@@ -231,7 +233,7 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Resul
                     let status = if question.is_some() {
                         "question"
                     } else {
-                        task_status(task.status)
+                        delegation_status(task.status)
                     };
                     writeln!(
                         w,
@@ -244,16 +246,16 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Resul
                 Ok(())
             })
         }
-        AgentCommand::Show { task } => {
-            let task = find_task(client, task).await?;
-            let question = task_question(client, &task).await?;
+        AgentCommand::Show { thread: task } => {
+            let task = find_child(client, task).await?;
+            let question = child_question(client, &task).await?;
             out.print(
                 &Shown {
                     task: &task,
                     question: question.clone(),
                 },
                 |w| {
-                    write_task(w, &task)?;
+                    write_child(w, &task)?;
                     if let Some(question) = &question {
                         write_question(w, question)?;
                     }
@@ -261,26 +263,37 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Resul
                 },
             )
         }
-        AgentCommand::Wait { task, timeout } => {
-            let task = wait_task(client, task, timeout.map(Duration::from_secs)).await?;
+        AgentCommand::Wait {
+            thread: task,
+            timeout,
+        } => {
+            let task = wait_child(client, task, None, timeout.map(Duration::from_secs)).await?;
             out.print(&task, |w| write_result(w, &task))
         }
-        AgentCommand::Answer { task, answer } => {
-            let task = find_task(client, task).await?;
-            let question = task_question(client, &task)
+        AgentCommand::Answer {
+            thread: task,
+            answer,
+        } => {
+            let task = find_child(client, task).await?;
+            let question = child_question(client, &task)
                 .await?
-                .ok_or(Error::TaskHasNoQuestion(task.id))?;
+                .ok_or(Error::ChildHasNoQuestion(task.id))?;
             let answered = client
-                .request(&AnswerTask {
-                    task: task.id,
+                .request(&AnswerChild {
+                    thread: task.id,
                     request: question.id,
                     answer: build_answer(&question, answer)?,
                 })
                 .await?;
             out.print(&answered, |w| writeln!(w, "answered"))
         }
-        AgentCommand::Cancel { task } => {
-            let task = client.request(&CancelTask { task, parent: None }).await?;
+        AgentCommand::Cancel { thread: task } => {
+            let task = client
+                .request(&CancelChild {
+                    thread: task,
+                    parent: None,
+                })
+                .await?;
             out.print(&task, |w| writeln!(w, "cancelled {}", task.id))
         }
     }
@@ -290,14 +303,14 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> Result<()> {
     let parent = spawn.parent.parent.ok_or(Error::NoParent)?;
     let (thread, environment) = match spawn.to {
         Some(id) => {
-            let task = find_task(client, id).await?;
-            let thread = task.thread.ok_or(Error::NotStarted(id))?;
+            let task = find_child(client, id).await?;
+            let thread = task.open_thread().ok_or(Error::NotStarted(id))?;
             (Some(thread), Some(task.environment))
         }
         None => (None, spawn.env),
     };
     let task = client
-        .request(&DelegateTask {
+        .request(&DelegateThread {
             parent,
             text: spawn.text.join(" "),
             title: spawn.title,
@@ -315,7 +328,7 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> Result<()> {
         })
         .await?;
     let task = if spawn.wait {
-        wait_task(client, task.id, None).await?
+        wait_child(client, task.id, task.run, None).await?
     } else {
         task
     };
@@ -340,7 +353,7 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> Result<()> {
 #[derive(Serialize)]
 struct Shown<'a> {
     #[serde(flatten)]
-    task: &'a Task,
+    task: &'a ChildThread,
     question: Option<RunRequest>,
 }
 
@@ -536,24 +549,27 @@ impl Output {
     }
 }
 
-async fn find_task(client: &Driver, id: TaskId) -> Result<Task> {
-    client
-        .request(&ListTasks { parent: None })
-        .await?
-        .tasks
-        .into_iter()
-        .find(|task| task.id == id)
-        .ok_or(Error::NoTask(id))
+async fn find_child(client: &Driver, id: ThreadId) -> Result<ChildThread> {
+    Ok(client
+        .request(&ReadChild {
+            thread: id,
+            run: None,
+        })
+        .await?)
 }
 
-/// Polls `id` until it settles, or its child asks a question. Tasks settle
-/// through the delegating server's driver, which already follows the child,
-/// so a poll costs one local read, plus one for the question while running.
-async fn wait_task(client: &Driver, id: TaskId, timeout: Option<Duration>) -> Result<Task> {
+/// Follows the selected run once the child's server acknowledges it.
+async fn wait_child(
+    client: &Driver,
+    id: ThreadId,
+    mut run: Option<viz_client::protocol::RunId>,
+    timeout: Option<Duration>,
+) -> Result<ChildThread> {
     let started = tokio::time::Instant::now();
     loop {
-        let task = find_task(client, id).await?;
-        if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running) {
+        let task = client.request(&ReadChild { thread: id, run }).await?;
+        run = task.run;
+        if !matches!(task.status, RunStatus::Queued | RunStatus::Running) {
             return Ok(task);
         }
         if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
@@ -562,9 +578,9 @@ async fn wait_task(client: &Driver, id: TaskId, timeout: Option<Duration>) -> Re
                 status: task.status,
             });
         }
-        if let Some(question) = task_question(client, &task).await? {
+        if let Some(question) = child_question(client, &task).await? {
             let RequestBody::Question { message, .. } = question.body;
-            return Err(Error::TaskAsks { task: id, message });
+            return Err(Error::ChildAsks { task: id, message });
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -603,12 +619,15 @@ pub async fn wait_run(
 }
 
 /// The question a running task's child is waiting on, wherever it runs.
-async fn task_question(client: &Driver, task: &Task) -> Result<Option<RunRequest>> {
-    if task.thread.is_none() || task.status != TaskStatus::Running {
+async fn child_question(client: &Driver, task: &ChildThread) -> Result<Option<RunRequest>> {
+    if !task.reachable || !task.started || task.status != RunStatus::Running {
         return Ok(None);
     }
     Ok(client
-        .request(&ReadTaskQuestion { task: task.id })
+        .request(&ReadChildQuestion {
+            thread: task.id,
+            run: task.run,
+        })
         .await?
         .question)
 }
@@ -682,11 +701,11 @@ fn build_answer(question: &RunRequest, args: AnswerArgs) -> Result<RequestAnswer
     Ok(RequestAnswer::Accept { fields: values })
 }
 
-fn is_local(client: &Driver, task: &Task) -> bool {
+fn is_local(client: &Driver, task: &ChildThread) -> bool {
     client.hello().environment == task.environment
 }
 
-fn environment_note(client: &Driver, task: &Task) -> String {
+fn environment_note(client: &Driver, task: &ChildThread) -> String {
     if is_local(client, task) {
         String::new()
     } else {
@@ -694,14 +713,11 @@ fn environment_note(client: &Driver, task: &Task) -> String {
     }
 }
 
-fn write_task(w: &mut impl io::Write, task: &Task) -> io::Result<()> {
-    writeln!(w, "task:    {}", task.id)?;
+fn write_child(w: &mut impl io::Write, task: &ChildThread) -> io::Result<()> {
+    writeln!(w, "thread:  {}", task.id)?;
     writeln!(w, "title:   {}", task.title)?;
-    writeln!(w, "status:  {}", task_status(task.status))?;
+    writeln!(w, "status:  {}", delegation_status(task.status))?;
     writeln!(w, "env:     {}", task.environment)?;
-    if let Some(thread) = task.thread {
-        writeln!(w, "thread:  {thread}")?;
-    }
     if !task.reachable {
         writeln!(w, "         (environment unreachable)")?;
     }
@@ -711,11 +727,11 @@ fn write_task(w: &mut impl io::Write, task: &Task) -> io::Result<()> {
     Ok(())
 }
 
-fn write_result(w: &mut impl io::Write, task: &Task) -> io::Result<()> {
+fn write_result(w: &mut impl io::Write, task: &ChildThread) -> io::Result<()> {
     match (task.status, task.result.as_deref(), task.error.as_deref()) {
-        (TaskStatus::Completed, Some(result), _) => writeln!(w, "{result}"),
-        (_, _, Some(error)) => writeln!(w, "{}: {error}", task_status(task.status)),
-        (status, ..) => writeln!(w, "{}", task_status(status)),
+        (RunStatus::Completed, Some(result), _) => writeln!(w, "{result}"),
+        (_, _, Some(error)) => writeln!(w, "{}: {error}", delegation_status(task.status)),
+        (status, ..) => writeln!(w, "{}", delegation_status(status)),
     }
 }
 

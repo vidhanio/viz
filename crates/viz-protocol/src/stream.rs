@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Draft, Entry, EntryPage, GitStatus, LiveDelta, Project, Task, ThreadState, ThreadSummary,
-    WorkspaceChange,
+    ChildThread, Draft, Entry, EntryPage, GitStatus, LiveDelta, Project, ThreadState,
+    ThreadSummary, WorkspaceChange,
 };
 
 /// Client-assigned subscription identity, unique within a connection.
@@ -59,7 +59,7 @@ pub struct WorkspaceSnapshot {
     pub projects: Vec<Project>,
     pub drafts: Vec<Draft>,
     pub threads: Vec<ThreadSummary>,
-    pub tasks: Vec<Task>,
+    pub delegated: Vec<ChildThread>,
 }
 
 impl WorkspaceSnapshot {
@@ -98,12 +98,12 @@ impl WorkspaceSnapshot {
             WorkspaceChange::ThreadRemoved { thread } => {
                 put(&mut self.threads, |item| item.id == thread, None);
             }
-            WorkspaceChange::TaskUpsert { task } => {
+            WorkspaceChange::ChildUpsert { child: task } => {
                 let id = task.id;
-                put(&mut self.tasks, |item| item.id == id, Some(*task));
+                put(&mut self.delegated, |item| item.id == id, Some(*task));
             }
-            WorkspaceChange::TaskRemoved { task } => {
-                put(&mut self.tasks, |item| item.id == task, None);
+            WorkspaceChange::ChildRemoved { thread: task } => {
+                put(&mut self.delegated, |item| item.id == task, None);
             }
             WorkspaceChange::Resync => {}
         }

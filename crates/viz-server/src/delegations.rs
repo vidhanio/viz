@@ -1,21 +1,7 @@
-//! Delegation: launching each task's child thread and delivering its outcome.
+//! Delivers runs to child threads and caches their outcomes on the origin.
 //!
-//! A task's record lives with the thread that delegated it (see
-//! `workspace::tasks`). The supervisor here drives every task whose parent is
-//! still owed its outcome, through the same requests a client makes, whether
-//! the child runs on this environment or on a peer:
-//!
-//! 1. Launch the child with `thread.launch`, or `thread.send` to an earlier
-//!    child, keyed by the task's id, so a launch repeated after a crash or a
-//!    lost reply finds the same child.
-//! 2. Wait with `thread.wait` until the child is idle: no run open and nothing
-//!    it delegated still owed. A child that delegates in turn therefore reports
-//!    once its own tasks are done and it has acted on their results.
-//! 3. Record the child's last run as the task's outcome, and deliver it.
-//!
-//! A cancelled task's child is told to stop with `thread.stop`, which stops
-//! everything it delegated too. Every step repeats safely, so a task picks up
-//! after a restart or a partition at whichever step it reached.
+//! Each delivery has an idempotency key. The child identity exists before
+//! dispatch, and the origin follows the acknowledged run after reconnect.
 
 use std::{
     collections::HashSet,
@@ -26,44 +12,45 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AnswerRequest, AnswerTask, AnsweredBy, CancelTask, DelegateTask, IdempotencyKey, LaunchThread,
-    ListTasks, Prompt, PromptAttachment, ReadTaskQuestion, ReadThreadState, RequestState,
-    RunRequest, RunState, SendInput, StopScope, StopThread, Task, TaskId, TaskList, TaskQuestion,
-    TaskStatus, ThreadId, WaitResult, WaitThread,
+    AnswerChild, AnswerRequest, AnsweredBy, CancelChild, ChildQuestion, ChildThread, ChildThreads,
+    DelegateThread, IdempotencyKey, LaunchThread, Launched, LegacyTaskId, ListChildren, Prompt,
+    PromptAttachment, ReadChild, ReadChildQuestion, ReadThreadState, RequestState, RunId,
+    RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitResult,
+    WaitThread,
 };
 
 use crate::{
     environments::{LinkState, Peers},
     error::Error,
     rpc::{CallCtx, Principal},
-    workspace::{Delegation, Outcome, StoredTask, Workspace, decisions::titles},
+    workspace::{DelegatedRun, Delegation, Outcome, Workspace, decisions::titles},
 };
 
-/// How often owed tasks are looked over without being woken.
+/// How often owed delegations are looked over without being woken.
 const SCAN: Duration = Duration::from_secs(30);
 /// How long one wait for a child lasts before it is repeated.
 const WAIT: Duration = Duration::from_secs(25);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
-pub(crate) struct Tasks {
+pub(crate) struct Delegations {
     workspace: Arc<Workspace>,
     peers: Arc<Peers>,
     shutdown: CancellationToken,
-    /// Tasks with a driver running.
-    driving: Mutex<HashSet<TaskId>>,
+    /// Delegations with a driver running.
+    driving: Mutex<HashSet<RunId>>,
     /// Wakes drivers waiting on a child, so a cancelled task stops its child
     /// now instead of after the current wait.
     cancelled: watch::Sender<()>,
 }
 
-impl std::fmt::Debug for Tasks {
+impl std::fmt::Debug for Delegations {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tasks").finish_non_exhaustive()
+        f.debug_struct("Delegations").finish_non_exhaustive()
     }
 }
 
-impl Tasks {
+impl Delegations {
     pub(crate) fn new(workspace: Arc<Workspace>, peers: Arc<Peers>) -> Arc<Self> {
         Arc::new(Self {
             workspace,
@@ -81,9 +68,9 @@ impl Tasks {
         tokio::spawn(Arc::clone(self).supervise())
     }
 
-    /// Republishes an environment's tasks whenever its link comes up or goes
-    /// down, so the `reachable` clients gate links on is current rather than
-    /// sampled at the task's last change.
+    /// Republishes an environment's delegations whenever its link comes up or
+    /// goes down, so the `reachable` clients gate links on is current rather
+    /// than sampled at the task's last change.
     async fn follow_link(
         self: Arc<Self>,
         environment: String,
@@ -101,7 +88,7 @@ impl Tasks {
             }
             reachable = now;
             if let Err(error) = self.workspace.link_changed(environment.clone()).await {
-                tracing::warn!(%environment, error = &error as &dyn std::error::Error, "republishing tasks after a link change");
+                tracing::warn!(%environment, error = &error as &dyn std::error::Error, "republishing delegations after a link change");
             }
         }
     }
@@ -110,14 +97,14 @@ impl Tasks {
         self.shutdown.cancel();
     }
 
-    pub(crate) fn wire(&self, task: &StoredTask) -> Task {
+    pub(crate) fn wire(&self, task: &DelegatedRun) -> ChildThread {
         task.wire(task.environment == self.peers.local || self.peers.reachable(&task.environment))
     }
 
-    pub(crate) async fn list(&self, parent: Option<ThreadId>) -> Result<Vec<Task>, Error> {
+    pub(crate) async fn list(&self, parent: Option<ThreadId>) -> Result<Vec<ChildThread>, Error> {
         Ok(self
             .workspace
-            .tasks(parent)
+            .children(parent)
             .await?
             .iter()
             .map(|task| self.wire(task))
@@ -127,7 +114,10 @@ impl Tasks {
     /// Delegates a task from `parent`. The first launch happens here, so a
     /// task its environment refuses outright fails this call and is not
     /// recorded; one that cannot reach its environment yet is retried.
-    pub(crate) async fn delegate(self: &Arc<Self>, input: DelegateTask) -> Result<Task, Error> {
+    pub(crate) async fn delegate(
+        self: &Arc<Self>,
+        input: DelegateThread,
+    ) -> Result<ChildThread, Error> {
         let parent = input.parent;
         let environment = input
             .environment
@@ -152,44 +142,57 @@ impl Tasks {
         let request_id = input.request_id.map(|key| key.as_str().to_owned());
         let (task, created) = self
             .workspace
-            .record_task(parent, environment, request_id, title, delegation)
+            .record_delegation(parent, environment, request_id, title, delegation)
             .await?;
         if !created || !self.claim(task.id) {
             return Ok(self.wire(&task));
         }
-        let id = task.id;
-        match self.launch(&task).await {
-            Ok(child) => self.workspace.task_launched(id, child).await?,
+        let service = Arc::clone(self);
+        tokio::spawn(async move { service.begin(task).await })
+            .await
+            .map_err(Error::worker("dispatch delegated run"))?
+    }
+
+    async fn begin(self: &Arc<Self>, delivery: DelegatedRun) -> Result<ChildThread, Error> {
+        let id = delivery.id;
+        let started = match self.launch(&delivery).await {
+            Ok(launched) => self.workspace.delegation_started(id, launched).await,
             Err(error) if error.rejected() => {
                 self.release(id);
-                self.workspace.forget_task(id).await?;
+                self.workspace.forget_delegation(id).await?;
                 return Err(error);
             }
             Err(error) => {
-                tracing::info!(task = %id, error = &error as &dyn std::error::Error, "launching a task later");
+                tracing::info!(child = %delivery.child, error = &error as &dyn std::error::Error, "deferring delegated run");
+                Ok(())
             }
-        }
+        };
         self.spawn_driver(id);
-        let task = self.workspace.task(id).await?.ok_or(Error::NoTask(id))?;
-        Ok(self.wire(&task))
+        started?;
+        let saved = self
+            .workspace
+            .delegation(id)
+            .await?
+            .ok_or(Error::NoChild(delivery.child))?;
+        Ok(self.wire(&saved))
     }
 
     /// Cancels a task; `parent`, when given, must have delegated it.
     pub(crate) async fn cancel(
         self: &Arc<Self>,
-        id: TaskId,
+        id: ThreadId,
         parent: Option<ThreadId>,
-    ) -> Result<Task, Error> {
-        let task = self.workspace.stop_task(id, parent).await?;
+    ) -> Result<ChildThread, Error> {
+        let task = self.workspace.cancel_child(id, parent).await?;
         self.cancelled.send_replace(());
         Ok(self.wire(&task))
     }
 
     async fn supervise(self: Arc<Self>) {
         loop {
-            match self.workspace.owed_tasks().await {
-                Ok(tasks) => {
-                    for task in tasks {
+            match self.workspace.unfinished_delegations().await {
+                Ok(delegations) => {
+                    for task in delegations {
                         if self.claim(task.id) {
                             self.spawn_driver(task.id);
                         }
@@ -197,40 +200,43 @@ impl Tasks {
                 }
                 Err(error) => tracing::warn!(
                     error = &error as &dyn std::error::Error,
-                    "reading delegated tasks"
+                    "reading delegated delegations"
                 ),
             }
             tokio::select! {
                 () = self.shutdown.cancelled() => return,
-                () = self.workspace.tasks.notified() => {},
+                () = self.workspace.delegations.notified() => {},
                 () = time::sleep(SCAN) => {},
             }
         }
     }
 
     /// Marks `id` as driven, returning whether it was not already.
-    fn claim(&self, id: TaskId) -> bool {
-        self.driving.lock().expect("tasks lock poisoned").insert(id)
-    }
-
-    fn release(&self, id: TaskId) {
+    fn claim(&self, id: RunId) -> bool {
         self.driving
             .lock()
-            .expect("tasks lock poisoned")
+            .expect("delegations lock poisoned")
+            .insert(id)
+    }
+
+    fn release(&self, id: RunId) {
+        self.driving
+            .lock()
+            .expect("delegations lock poisoned")
             .remove(&id);
     }
 
-    fn spawn_driver(self: &Arc<Self>, id: TaskId) {
-        let tasks = Arc::clone(self);
+    fn spawn_driver(self: &Arc<Self>, id: RunId) {
+        let delegations = Arc::clone(self);
         tokio::spawn(async move {
-            tasks.drive(id).await;
-            tasks.release(id);
+            delegations.drive(id).await;
+            delegations.release(id);
         });
     }
 
     /// Steps a task until its parent has its outcome, retrying failed steps
     /// with backoff.
-    async fn drive(&self, id: TaskId) {
+    async fn drive(&self, id: RunId) {
         let mut retry = RETRY_MIN;
         loop {
             let step = tokio::select! {
@@ -253,11 +259,11 @@ impl Tasks {
     }
 
     /// Takes the task's next step, returning whether it is done.
-    async fn step(&self, id: TaskId) -> Result<bool, Error> {
+    async fn step(&self, id: RunId) -> Result<bool, Error> {
         // Subscribed before the read, so a cancel after it still interrupts
         // the wait below.
         let mut cancelled = self.cancelled.subscribe();
-        let Some(task) = self.workspace.task(id).await? else {
+        let Some(task) = self.workspace.delegation(id).await? else {
             return Ok(true);
         };
         if task.status.is_settled() {
@@ -265,7 +271,7 @@ impl Tasks {
         }
         if task.environment != self.peers.local && self.peers.get(&task.environment).is_none() {
             let outcome = if task.stop {
-                Outcome::of(TaskStatus::Cancelled)
+                Outcome::of(RunStatus::Cancelled)
             } else {
                 Outcome::failed(format!(
                     "environment {} is no longer configured",
@@ -275,13 +281,13 @@ impl Tasks {
             self.settle(id, outcome).await?;
             return Ok(false);
         }
-        let Some(child) = task.thread else {
+        if task.status == RunStatus::Queued {
             if task.stop {
-                self.settle(id, Outcome::of(TaskStatus::Cancelled)).await?;
+                self.settle(id, Outcome::of(RunStatus::Cancelled)).await?;
                 return Ok(false);
             }
             match self.launch(&task).await {
-                Ok(child) => self.workspace.task_launched(id, child).await?,
+                Ok(child) => self.workspace.delegation_started(id, child).await?,
                 Err(error) if error.rejected() => {
                     self.settle(id, Outcome::failed(viz_rpc::report(&error)))
                         .await?;
@@ -289,14 +295,15 @@ impl Tasks {
                 Err(error) => return Err(error),
             }
             return Ok(false);
-        };
+        }
+        let child = task.child;
         // A stop is re-sent on every step until the child is seen to end, so
         // it survives a partition and a restart.
         if task.stop {
             self.stop_child(&task.environment, child).await?;
         }
         let waited = tokio::select! {
-            waited = self.wait(&task.environment, child) => waited,
+            waited = self.wait(&task.environment, child, task.run) => waited,
             _ = cancelled.changed(), if !task.stop => return Ok(false),
         };
         match waited {
@@ -320,12 +327,12 @@ impl Tasks {
         Ok(false)
     }
 
-    async fn settle(&self, id: TaskId, outcome: Outcome) -> Result<(), Error> {
-        self.workspace.task_settled(id, outcome).await
+    async fn settle(&self, id: RunId, outcome: Outcome) -> Result<(), Error> {
+        self.workspace.delegation_finished(id, outcome).await
     }
 
     /// Launches the task's child, or gives the task to its earlier child.
-    async fn launch(&self, task: &StoredTask) -> Result<ThreadId, Error> {
+    async fn launch(&self, task: &DelegatedRun) -> Result<Launched, Error> {
         let input = task
             .input
             .clone()
@@ -352,25 +359,34 @@ impl Tasks {
                 mime: info.reference.mime,
             });
         }
-        let key = IdempotencyKey::try_from(task.id.to_string())
-            .map_err(|error| Error::corrupt(error.to_string()))?;
+        let key = if task.legacy {
+            LegacyTaskId::from_u128(task.id.as_uuid().as_u128()).to_string()
+        } else {
+            task.id.to_string()
+        };
+        let key =
+            IdempotencyKey::try_from(key).map_err(|error| Error::corrupt(error.to_string()))?;
         if let Some(child) = input.thread {
             let send = SendInput {
                 thread: child,
                 prompt: Some(prompt),
                 request_id: Some(key),
             };
-            if local {
+            let delivery = if local {
                 self.workspace.require_child(task.parent, child).await?;
-                self.workspace.send(Principal::Local, send).await?;
+                self.workspace.send(Principal::Local, send).await?
             } else {
                 self.peers
                     .call(&task.environment, &send, Duration::ZERO)
-                    .await?;
-            }
-            return Ok(child);
+                    .await?
+            };
+            return Ok(Launched {
+                thread: child,
+                run: Some(delivery.run),
+            });
         }
         let launch = LaunchThread {
+            child: Some(task.child),
             title: Some(task.title.clone()),
             prompt: Some(prompt),
             request_id: Some(key),
@@ -387,35 +403,65 @@ impl Tasks {
                 .call(&task.environment, &launch, Duration::ZERO)
                 .await?
         };
-        Ok(launched.thread)
+        Ok(launched)
     }
 
-    async fn wait(&self, environment: &str, thread: ThreadId) -> Result<WaitResult, Error> {
+    async fn wait(
+        &self,
+        environment: &str,
+        thread: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<WaitResult, Error> {
         if environment == self.peers.local {
-            self.workspace.wait_run(thread, None, WAIT).await
+            self.workspace.wait_run(thread, run, WAIT).await
         } else {
             let wait = WaitThread {
                 thread,
-                run: None,
+                run,
                 timeout_ms: Some(u64::try_from(WAIT.as_millis()).unwrap_or(u64::MAX)),
             };
             self.peers.call(environment, &wait, WAIT).await
         }
     }
 
-    /// The task's child thread and where it runs.
-    async fn child(&self, id: TaskId) -> Result<(StoredTask, ThreadId), Error> {
-        let task = self.workspace.task(id).await?.ok_or(Error::NoTask(id))?;
-        let thread = task
-            .thread
-            .ok_or_else(|| Error::invalid(format!("task {id} has not started its thread yet")))?;
-        Ok((task, thread))
+    pub(crate) async fn read(
+        &self,
+        id: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<ChildThread, Error> {
+        let delivery = self
+            .workspace
+            .child(id, run)
+            .await?
+            .ok_or(Error::NoChild(id))?;
+        Ok(self.wire(&delivery))
+    }
+
+    /// The child's owner, validated against the delegation record.
+    async fn child(
+        &self,
+        id: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<(DelegatedRun, ThreadId), Error> {
+        let task = self
+            .workspace
+            .child(id, run)
+            .await?
+            .ok_or(Error::NoChild(id))?;
+        if !task.started {
+            return Err(Error::invalid(format!("child thread {id} has not started")));
+        }
+        Ok((task, id))
     }
 
     /// The question the task's child is waiting on, read from wherever it
     /// runs.
-    pub(crate) async fn question(&self, id: TaskId) -> Result<Option<RunRequest>, Error> {
-        let (task, thread) = self.child(id).await?;
+    pub(crate) async fn question(
+        &self,
+        id: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<Option<RunRequest>, Error> {
+        let (task, thread) = self.child(id, run).await?;
         let state = if task.environment == self.peers.local {
             self.workspace.state(thread).await?
         } else {
@@ -428,15 +474,15 @@ impl Tasks {
                 .await?
                 .state
         };
-        Ok(state
-            .requests
-            .into_iter()
-            .find(|request| matches!(request.state, RequestState::Pending)))
+        Ok(state.requests.into_iter().find(|request| {
+            matches!(request.state, RequestState::Pending)
+                && task.run.is_none_or(|run| request.run == run)
+        }))
     }
 
     /// Answers the task's child as the thread that delegated it.
-    pub(crate) async fn answer(&self, input: AnswerTask) -> Result<RunRequest, Error> {
-        let (task, thread) = self.child(input.task).await?;
+    pub(crate) async fn answer(&self, input: AnswerChild) -> Result<RunRequest, Error> {
+        let (task, thread) = self.child(input.thread, None).await?;
         let answer = AnswerRequest {
             thread,
             request: input.request,
@@ -472,21 +518,22 @@ impl Tasks {
 }
 
 crate::rpc::handlers! {
-    Arc<Tasks> {
-        CancelTask, |tasks, CancelTask { task, parent }| { tasks.cancel(task, parent).await }
-        DelegateTask, |tasks, input| { tasks.delegate(input).await }
-        ListTasks, |tasks, ListTasks { parent }| {
-            Ok(TaskList { tasks: tasks.list(parent).await? })
+    Arc<Delegations> {
+        CancelChild, |delegations, CancelChild { thread, parent }| { delegations.cancel(thread, parent).await }
+        DelegateThread, |delegations, input| { delegations.delegate(input).await }
+        ListChildren, |delegations, ListChildren { parent }| {
+            Ok(ChildThreads { children: delegations.list(parent).await? })
         }
-        ReadTaskQuestion, |tasks, ReadTaskQuestion { task }| {
-            Ok(TaskQuestion { question: tasks.question(task).await? })
+        ReadChild, |delegations, ReadChild { thread, run }| { delegations.read(thread, run).await }
+        ReadChildQuestion, |delegations, ReadChildQuestion { thread, run }| {
+            Ok(ChildQuestion { question: delegations.question(thread, run).await? })
         }
-        AnswerTask, |tasks, input| { tasks.answer(input).await }
+        AnswerChild, |delegations, input| { delegations.answer(input).await }
     }
 }
 
 impl Outcome {
-    const fn of(status: TaskStatus) -> Self {
+    const fn of(status: RunStatus) -> Self {
         Self {
             status,
             result: None,
@@ -496,7 +543,7 @@ impl Outcome {
 
     const fn failed(error: String) -> Self {
         Self {
-            status: TaskStatus::Failed,
+            status: RunStatus::Failed,
             result: None,
             error: Some(error),
         }
@@ -507,17 +554,22 @@ impl Outcome {
     fn from_run(stopped: bool, last: Option<RunState>) -> Self {
         match last {
             Some(RunState::Completed { answer }) => Self {
-                status: TaskStatus::Completed,
+                status: RunStatus::Completed,
                 result: answer,
                 error: None,
             },
             Some(RunState::Cancelled | RunState::Interrupted { .. }) if stopped => {
-                Self::of(TaskStatus::Cancelled)
+                Self::of(RunStatus::Cancelled)
             }
-            Some(RunState::Cancelled) => Self::of(TaskStatus::Cancelled),
-            Some(RunState::Failed { error } | RunState::Interrupted { error }) => {
+            Some(RunState::Cancelled) => Self::of(RunStatus::Cancelled),
+            Some(RunState::Failed { error }) => {
                 Self::failed(error.unwrap_or_else(|| "its child's run failed".to_owned()))
             }
+            Some(RunState::Interrupted { error }) => Self {
+                status: RunStatus::Interrupted,
+                result: None,
+                error,
+            },
             Some(RunState::Queued | RunState::Running) | None => {
                 Self::failed("its child ran nothing".to_owned())
             }

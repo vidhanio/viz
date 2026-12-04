@@ -4,9 +4,9 @@
 //! CTA.
 
 use viz_client::protocol::{
-    CommandSource, ConfigOption, DependentChoice, DependentOption, Environment, EnvironmentStatus,
-    FileSearchKind, FileSearchMatch, Harness, OptionChoice, OptionKind, OptionValue, Project,
-    ProjectSettings, SlashCommand, Task, TaskId, TaskStatus, ThreadId, WorktreeTarget,
+    ChildThread, CommandSource, ConfigOption, DependentChoice, DependentOption, Environment,
+    EnvironmentStatus, FileSearchKind, FileSearchMatch, Harness, OptionChoice, OptionKind,
+    OptionValue, Project, ProjectSettings, RunStatus, SlashCommand, ThreadId, WorktreeTarget,
 };
 
 use super::{
@@ -409,25 +409,29 @@ pub(super) fn composer_amp(s: &mut Desktop) {
     seed_workspace(s);
     let now = super::timeline::BASE_TS + 3_600_000;
     s.model.disclosure.tool_clock = now;
-    s.model.cache_mut().workspace.set_tasks(vec![
-        Task {
-            id: TaskId::from_u128(0x0195_a8c0_6b1e_7c42_9a3d_5f0e_8b7c_1d2a),
+    s.model.cache_mut().workspace.set_children(vec![
+        ChildThread {
+            id: ThreadId::from_u128(10),
             parent: THREAD,
             environment: "local".into(),
-            thread: Some(ThreadId::from_u128(10)),
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
             title: "Verify CRLF export across Windows fixtures".into(),
-            status: TaskStatus::Running,
+            status: RunStatus::Running,
             reachable: true,
             result: None,
             error: None,
         },
-        Task {
-            id: TaskId::from_u128(0x0195_a8c0_9911_7c42_9a3d_5f0e_8b7c_1d2b),
+        ChildThread {
+            id: ThreadId::from_u128(11),
             parent: THREAD,
             environment: "build-box".into(),
-            thread: Some(ThreadId::from_u128(11)),
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
             title: "Build release tarballs on Linux runner".into(),
-            status: TaskStatus::Completed,
+            status: RunStatus::Completed,
             reachable: true,
             result: Some("Built 2 tarballs cleanly.".into()),
             error: None,

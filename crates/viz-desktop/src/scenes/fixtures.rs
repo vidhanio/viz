@@ -3,10 +3,11 @@
 use viz_client::{
     SessionEvent,
     protocol::{
-        Body, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit, GitBranch, Hello,
-        LiveTurn, PROTOCOL_VERSION, PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Snapshot,
-        StreamId, Task, TaskId, TaskOutcome, TaskStatus, ThreadId, ThreadSnapshot, ThreadStatus,
-        ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, WorkspaceSnapshot, Worktree,
+        Body, ChildThread, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit,
+        GitBranch, Hello, LegacyTaskId, LiveTurn, PROTOCOL_VERSION, PlanEntry, PlanPriority,
+        PlanStatus, Project, RunEnd, RunStatus, Snapshot, StreamId, TaskOutcome, ThreadId,
+        ThreadSnapshot, ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload,
+        WorkspaceSnapshot, Worktree,
     },
 };
 
@@ -96,7 +97,7 @@ fn connect(
                     projects,
                     drafts: Vec::new(),
                     threads,
-                    tasks: Vec::new(),
+                    delegated: Vec::new(),
                 },
             },
             thread,
@@ -226,13 +227,13 @@ pub(super) fn seed_worklog(s: &mut Desktop) {
             }),
             response("The test caught the last block's ending; I’ll fix that next."),
             EntryData::TaskResult {
-                task: TaskId::from_u128(21),
+                task: LegacyTaskId::from_u128(21),
                 text: "CRLF survives the join; only the final newline was missing.".into(),
                 outcome: Some(TaskOutcome {
                     title: "Review line endings".into(),
                     environment: "local".into(),
                     thread: Some(ThreadId::from_u128(21)),
-                    status: TaskStatus::Completed,
+                    status: RunStatus::Completed,
                 }),
             },
             EntryData::Run(RunEnd {
@@ -261,20 +262,22 @@ pub(super) fn seed_subagents(s: &mut Desktop) {
     let m = &mut s.model;
     let cache = m.cache_mut();
     cache.set_threads(list());
-    cache.workspace.set_tasks(
+    cache.workspace.set_children(
         [
-            (20_u64, "Compare exports", TaskStatus::Running),
-            (21, "Review line endings", TaskStatus::Completed),
+            (20_u64, "Compare exports", RunStatus::Running),
+            (21, "Review line endings", RunStatus::Completed),
         ]
-        .map(|(id, title, status)| Task {
-            id: TaskId::from_u128(u128::from(id)),
+        .map(|(id, title, status)| ChildThread {
+            id: ThreadId::from_u128(u128::from(id)),
             parent: THREAD,
             environment: "local".into(),
-            thread: Some(ThreadId::from_u128(u128::from(id))),
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
             status,
             reachable: true,
             title: title.into(),
-            result: (status == TaskStatus::Completed)
+            result: (status == RunStatus::Completed)
                 .then(|| "CRLF survives the join; only the final newline was missing.".into()),
             error: None,
         })
@@ -315,23 +318,27 @@ pub(super) fn seed_thread_details_subagents(s: &mut Desktop) {
     seed_subagents(s);
     let m = &mut s.model;
     let cache = m.cache_mut();
-    cache.workspace.tasks_mut().push(Task {
-        id: TaskId::from_u128(22),
+    cache.workspace.children_mut().push(ChildThread {
+        id: ThreadId::from_u128(22),
         parent: THREAD,
         environment: "build-box".into(),
-        thread: Some(ThreadId::from_u128(22)),
-        status: TaskStatus::Completed,
+        started: true,
+        run: None,
+        legacy_task_ids: Vec::new(),
+        status: RunStatus::Completed,
         reachable: true,
         title: "Verify Linux release build".into(),
         result: Some("Release binary built cleanly.".into()),
         error: None,
     });
-    cache.workspace.tasks_mut().push(Task {
-        id: TaskId::from_u128(23),
+    cache.workspace.children_mut().push(ChildThread {
+        id: ThreadId::from_u128(23),
         parent: THREAD,
         environment: "local".into(),
-        thread: Some(ThreadId::from_u128(23)),
-        status: TaskStatus::Completed,
+        started: true,
+        run: None,
+        legacy_task_ids: Vec::new(),
+        status: RunStatus::Completed,
         reachable: true,
         title: "Check markdown table escaping".into(),
         result: Some("Pipe escapes verified.".into()),

@@ -5,8 +5,8 @@ use std::{collections::HashSet, time::Duration};
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{IconButtonVariant, Placement};
-use viz_client::protocol::{Attention, TaskId, ThreadId, ThreadSummary};
-use viz_transcript::present::task_preview;
+use viz_client::protocol::{Attention, ThreadId, ThreadSummary};
+use viz_transcript::present::delegation_preview;
 
 use super::collapsible_section;
 use crate::{
@@ -29,35 +29,32 @@ pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>)
     let mut rows = Vec::new();
     let mut active_count = 0usize;
 
-    for task in m.tasks().iter().filter(|task| task.parent == id) {
-        if let Some(thread) = task.thread
-            && is_local(Some(&task.environment))
-            && !local_threads.insert(thread)
-        {
-            continue;
-        }
+    for task in m.delegated().iter().filter(|task| task.parent == id) {
         let child = task
-            .thread
+            .open_thread()
             .filter(|_| is_local(Some(&task.environment)))
-            .and_then(|thread| m.summary(thread));
-        let standing = AgentStanding::for_task(task, child);
+            .and_then(|thread| {
+                local_threads.insert(thread);
+                m.summary(thread)
+            });
+        let standing = AgentStanding::for_child(task, child);
         if standing.active() {
             active_count += 1;
         }
         let target = task
-            .thread
+            .open_thread()
             .filter(|_| task.reachable)
             .map(|thread| (thread, Some(task.environment.clone())));
-        let cancel_task = standing.active().then_some(task.id);
+        let cancel_subagent = standing.active().then_some(task.id);
         let row = SubagentRow {
-            key: format!("details-{id}-task-{}", task.id),
-            title: &task.title,
+            key: format!("details-{id}-thread-{}", task.id),
+            title: child.map_or(task.title.as_str(), thread_title),
             standing,
-            subtitle: task_preview(task),
+            subtitle: delegation_preview(task),
             target,
             child,
             environment: Some(&task.environment),
-            cancel_task,
+            cancel_subagent,
         }
         .build(s, t, layer);
         rows.push(row);
@@ -80,7 +77,7 @@ pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>)
                 target: Some((child.id, None)),
                 child: Some(child),
                 environment: None,
-                cancel_task: None,
+                cancel_subagent: None,
             }
             .build(s, t, layer),
         );
@@ -123,7 +120,7 @@ struct SubagentRow<'a> {
     target: Option<(ThreadId, Option<String>)>,
     child: Option<&'a ThreadSummary>,
     environment: Option<&'a str>,
-    cancel_task: Option<TaskId>,
+    cancel_subagent: Option<ThreadId>,
 }
 
 impl SubagentRow<'_> {
@@ -221,7 +218,7 @@ impl SubagentRow<'_> {
         }
         status = status.child(text(status_word).key("word").font(t.micro).color(ink));
 
-        if let Some(task_id) = self.cancel_task
+        if let Some(task_id) = self.cancel_subagent
             && s.model.connected()
         {
             status = status.child(
@@ -230,7 +227,7 @@ impl SubagentRow<'_> {
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(Size::Micro.kit())
                     .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                        s.timeline_cancel_task(task_id, tx);
+                        s.timeline_cancel_child(task_id, tx);
                     })
                     .build(&t.k)
                     .key(format!("{}-stop", self.key))

@@ -1,7 +1,7 @@
 //! Unified inline completion for `/command`, `@file`, `$skill`,
-//! `^model[:thinking]`, and `&thread`/`&task` mentions.
+//! `^model[:thinking]`, and `&thread` mentions.
 //!
-//! Fuzzy ranking and model/thread/task scoring live in
+//! Fuzzy ranking and model and thread scoring live in
 //! [`viz_client::completion`]; this module formats suggestions for the TUI
 //! popup.
 
@@ -9,7 +9,7 @@ use std::ops::Range;
 
 pub use viz_client::completion::ModelThinkingChoice as ThinkingChoice;
 use viz_client::{
-    completion::{HarnessModels, ThreadMentionKind, rank_models, rank_threads_and_tasks},
+    completion::{HarnessModels, ThreadMentionKind, rank_models, rank_threads},
     options::OptionRole,
     protocol::{
         ConfigOption, FileSearchKind, FileSearchMatch, Harness, OptionValue, PromptRef,
@@ -25,7 +25,7 @@ use crate::{
 
 /// Maximum `^model` completion items shown.
 const MAX_MODELS: usize = 32;
-/// Maximum `&thread`/`&task` completion items shown for an empty query.
+/// Maximum `&thread` completion items shown for an empty query.
 const MAX_THREADS: usize = 24;
 
 /// Active completion popup state under the editor.
@@ -247,8 +247,8 @@ pub fn match_models(
         .collect()
 }
 
-/// Builds `&` thread and delegated-task suggestions from the workspace replica.
-pub fn match_threads_and_tasks(
+/// Builds `&` local and peer thread suggestions from the workspace replica.
+pub fn match_threads(
     query: &str,
     workspace: Option<&WorkspaceReplica>,
     current_thread: Option<ThreadId>,
@@ -256,7 +256,7 @@ pub fn match_threads_and_tasks(
     let Some(workspace) = workspace else {
         return Vec::new();
     };
-    rank_threads_and_tasks(workspace, current_thread, query, MAX_THREADS)
+    rank_threads(workspace, current_thread, query, MAX_THREADS)
         .into_iter()
         .map(|entry| {
             let (target, _) = entry.prompt_ref();
@@ -280,8 +280,8 @@ pub fn match_threads_and_tasks(
                     .collect::<Vec<_>>()
                     .join(" · ")
                 }
-                ThreadMentionKind::Task { environment, .. } => {
-                    format!("task · {environment} · {}", entry.short_id)
+                ThreadMentionKind::ChildThread { environment, .. } => {
+                    format!("subagent · {environment} · {}", entry.short_id)
                 }
             };
             Suggestion {
@@ -318,8 +318,8 @@ pub fn active_model_value<'a>(
 #[cfg(test)]
 mod tests {
     use viz_client::protocol::{
-        DependentChoice, DependentOption, HarnessIcon, Lifecycle, OptionChoice, OptionKind, Shelf,
-        Task, TaskStatus, ThreadStatus, ThreadSummary, WorkspaceSnapshot,
+        ChildThread, DependentChoice, DependentOption, HarnessIcon, Lifecycle, OptionChoice,
+        OptionKind, RunStatus, Shelf, ThreadStatus, ThreadSummary, WorkspaceSnapshot,
     };
 
     use super::*;
@@ -392,10 +392,9 @@ mod tests {
     }
 
     #[test]
-    fn matches_threads_and_tasks() {
+    fn matches_local_and_peer_threads() {
         let t1 = ThreadId::from_u128(1);
         let t2 = ThreadId::from_u128(2);
-        let task_id = viz_client::protocol::TaskId::from_u128(9);
         let workspace = WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
@@ -440,13 +439,15 @@ mod tests {
                         updated_at: 20,
                     },
                 ],
-                tasks: vec![Task {
-                    id: task_id,
+                delegated: vec![ChildThread {
+                    id: ThreadId::from_u128(9),
                     parent: t1,
                     title: "Audit auth".into(),
-                    environment: "local".into(),
-                    thread: Some(t2),
-                    status: TaskStatus::Running,
+                    environment: "peer".into(),
+                    started: true,
+                    run: None,
+                    legacy_task_ids: Vec::new(),
+                    status: RunStatus::Running,
                     reachable: true,
                     result: None,
                     error: None,
@@ -454,9 +455,9 @@ mod tests {
                 drafts: Vec::new(),
             },
         );
-        let empty = match_threads_and_tasks("", Some(&workspace), Some(t1));
+        let empty = match_threads("", Some(&workspace), Some(t1));
         assert_eq!(empty.len(), 2, "current thread excluded on empty query");
-        let filtered = match_threads_and_tasks("auth", Some(&workspace), Some(t1));
+        let filtered = match_threads("auth", Some(&workspace), Some(t1));
         assert_eq!(filtered.len(), 2);
     }
 }

@@ -3,8 +3,8 @@
 
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, Markdown};
-use viz_client::protocol::TaskStatus;
-use viz_transcript::present::task_status;
+use viz_client::protocol::RunStatus;
+use viz_transcript::present::delegation_status;
 
 use crate::{
     app::Desktop,
@@ -68,7 +68,11 @@ fn task_result_heading(
     open: bool,
     t: &Theme,
 ) -> El {
-    let task = s.model.tasks().iter().find(|task| task.id == result.task);
+    let task = s
+        .model
+        .delegated()
+        .iter()
+        .find(|task| task.legacy_task_ids.contains(&result.task));
     let outcome = result.outcome.as_ref();
     let title = outcome
         .map(|outcome| outcome.title.as_str())
@@ -79,10 +83,11 @@ fn task_result_heading(
         })
         .unwrap_or("Delegated task");
     let (word, ink) = match outcome.map(|outcome| outcome.status) {
-        Some(TaskStatus::Completed) => ("finished", t.success),
-        Some(TaskStatus::Failed) => (task_status(TaskStatus::Failed), t.danger),
-        Some(TaskStatus::Cancelled) => ("was stopped", t.muted),
-        Some(status) => (task_status(status), t.muted),
+        Some(RunStatus::Completed) => ("finished", t.success),
+        Some(RunStatus::Interrupted) => (delegation_status(RunStatus::Interrupted), t.danger),
+        Some(RunStatus::Failed) => (delegation_status(RunStatus::Failed), t.danger),
+        Some(RunStatus::Cancelled) => ("was stopped", t.muted),
+        Some(status) => (delegation_status(status), t.muted),
         None => ("ended", t.muted),
     };
     let preview = (!open)
@@ -123,10 +128,10 @@ fn task_result_heading(
             .child(ui::disclosure_chevron(open, ICON_SMALL, t));
     }
 
-    if let Some((child, environment)) = task
-        .filter(|task| task.reachable)
-        .and_then(|task| task.thread.map(|child| (child, task.environment.clone())))
-    {
+    if let Some((child, environment)) = task.filter(|task| task.reachable).and_then(|task| {
+        task.open_thread()
+            .map(|child| (child, task.environment.clone()))
+    }) {
         heading = heading.child(
             rune_kit::Button::new("Open")
                 .variant(ButtonVariant::GhostMuted)

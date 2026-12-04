@@ -10,13 +10,12 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, attachments,
+    Workspace, attachments, delegations,
     drafts::thread_draft_id,
     notifications::EntityChange,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
-    tasks,
     worker::Intent,
     worktree::{self, Placement},
 };
@@ -66,6 +65,11 @@ impl Workspace {
         ctx: CallCtx,
         mut args: LaunchThread,
     ) -> Result<Launched, Error> {
+        if args.child.is_some() && (args.parent.is_none() || args.request_id.is_none()) {
+            return Err(Error::invalid(
+                "a preallocated child requires a parent and request id",
+            ));
+        }
         let parent = match args.parent {
             Some(parent) if ctx.delegator().is_none() => {
                 let binding = self
@@ -240,6 +244,7 @@ impl Workspace {
                     &ws.reservations,
                     tx,
                     &NewThread {
+                        id: args.child,
                         harness,
                         checkout: &checkout,
                         project: args.placement.project.as_deref(),
@@ -372,7 +377,8 @@ impl Workspace {
                 if let Some(active) = cancellation.active {
                     store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled)?;
                 }
-                let tasks = scope == StopScope::All && tasks::stop_tasks_of(tx, thread)?;
+                let delegations =
+                    scope == StopScope::All && delegations::stop_delegations_of(tx, thread)?;
                 let active = cancellation.active;
                 tx.after(move || {
                     if let Some(active) = active {
@@ -381,8 +387,8 @@ impl Workspace {
                             driver.signal(active, Intent::Stop);
                         }
                     }
-                    if tasks {
-                        ws.tasks.notify_one();
+                    if delegations {
+                        ws.delegations.notify_one();
                     }
                     ws.settled(thread);
                 });
@@ -518,19 +524,19 @@ impl Workspace {
                         params![path, token],
                     )?;
                 }
-                let removed = tasks::release_tasks_of(tx, thread)?;
+                let removed = delegations::release_delegations_of(tx, thread)?;
                 let draft = thread_draft_id(tx, thread)?;
                 tx.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
                 tx.after(move || {
                     ws.updates.remove(thread);
                     ws.thread_removed(thread);
                     for task in removed {
-                        ws.emit_entity(EntityChange::TaskRemoved(task));
+                        ws.emit_entity(EntityChange::ChildRemoved(task));
                     }
                     if let Some(draft) = draft {
                         ws.emit_entity(EntityChange::DraftRemoved(draft));
                     }
-                    ws.tasks.notify_one();
+                    ws.delegations.notify_one();
                 });
                 Ok(binding)
             })

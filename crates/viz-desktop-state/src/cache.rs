@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use viz_client::{
     protocol::{
-        EntryAnchor, EntryId, GitBranch, Harness, Project, Task, TaskId, ThreadId, ThreadState,
+        ChildThread, EntryAnchor, EntryId, GitBranch, Harness, Project, ThreadId, ThreadState,
         ThreadSummary, Worktree,
     },
     workspace::WorkspaceReplica,
@@ -184,13 +184,13 @@ impl EnvState {
     }
 
     /// Inserts or updates a single delegated task (newest first on insert).
-    pub fn upsert_task(&mut self, task: Task) {
-        self.workspace.upsert_task(task);
+    pub fn upsert_child(&mut self, task: ChildThread) {
+        self.workspace.upsert_child(task);
     }
 
     /// Removes a delegated task by id.
-    pub fn remove_task(&mut self, id: TaskId) {
-        self.workspace.remove_task(id);
+    pub fn remove_child(&mut self, id: ThreadId) {
+        self.workspace.remove_child(id);
     }
 
     /// Looks up a thread summary by id.

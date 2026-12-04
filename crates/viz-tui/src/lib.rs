@@ -560,7 +560,7 @@ const fn job_action(job: &Job) -> &'static str {
         Job::HarnessSessions { .. } => "list saved sessions",
         Job::ImportSession(_) => "import the session",
         Job::Search(_) => "search",
-        Job::CancelTask(_) => "cancel the task",
+        Job::CancelChild(_) => "cancel the task",
         Job::Diff(_) => "read the diff",
         Job::Unqueue { edit: true, .. } => "edit the queued message",
         Job::Unqueue { edit: false, .. } => "remove the queued message",
@@ -708,7 +708,7 @@ async fn execute(client: Client, job: Job) -> Outcome {
         } => harness_sessions(&client, harness, project, cursor).await,
         Job::ImportSession(import) => client.request(&import).await.map(Outcome::Imported),
         Job::Search(query) => search_threads(&client, query).await,
-        Job::CancelTask(cancel) => done(&client, &cancel).await,
+        Job::CancelChild(cancel) => done(&client, &cancel).await,
     };
     result.unwrap_or_else(|error| Outcome::Failed {
         action,

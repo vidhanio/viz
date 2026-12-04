@@ -138,6 +138,7 @@ impl Workspace {
                     &ws.reservations,
                     tx,
                     &NewThread {
+                        id: None,
                         harness: &harness_name,
                         checkout: &checkout,
                         project: input.project.as_deref(),

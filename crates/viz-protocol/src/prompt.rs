@@ -6,7 +6,7 @@ use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{PromptAttachment, TaskId, ThreadId};
+use crate::{LegacyTaskId, PromptAttachment, ThreadId};
 
 /// Markdown with inline links into an ordered list of typed targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -37,7 +37,7 @@ pub enum PromptRef {
         thread: ThreadId,
     },
     Task {
-        task: TaskId,
+        task: LegacyTaskId,
     },
     Skill {
         name: String,

@@ -35,10 +35,10 @@ pub use catalog::{
     ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    AnswerTask, CancelTask, DelegateTask, Environment, EnvironmentList, EnvironmentStatus,
-    ListEnvironments, ListTasks, Notification, ReadTaskQuestion, ReadThreadState, Run, RunKind,
-    RunState, RunStatus, Task, TaskList, TaskQuestion, TaskStatus, ThreadStateResult, Unwatch,
-    WaitResult, WaitThread, Watch, WorkspaceChange,
+    AnswerChild, CancelChild, ChildQuestion, ChildThread, ChildThreads, DelegateThread,
+    Environment, EnvironmentList, EnvironmentStatus, ListChildren, ListEnvironments, Notification,
+    ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind, RunState, RunStatus,
+    ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
 };
 pub use content::{
     CONTENT_PROTOCOL_VERSION, ContentFrameError, ContentRequest, ContentResponse, ContentVariant,
@@ -60,7 +60,7 @@ pub use history::{
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
-    InvalidKey, ProjectId, RunId, TaskId, ThreadId,
+    InvalidKey, LegacyTaskId, ProjectId, RunId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, FormValue, RequestAnswer, RequestBody, RequestState, RunRequest,
@@ -100,7 +100,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -258,11 +258,12 @@ macro_rules! with_methods {
     ($callback:ident) => {
         $callback! {
             server $crate::ListEnvironments => "environments.list", EnvironmentList, OP;
-            tasks $crate::CancelTask => "task.cancel", Task, OP;
-            tasks $crate::DelegateTask => "task.delegate", Task, OP;
-            tasks $crate::ListTasks => "tasks.list", TaskList, OP;
-            tasks $crate::ReadTaskQuestion => "task.question", TaskQuestion, OP;
-            tasks $crate::AnswerTask => "task.answer", RunRequest, OP;
+            delegations $crate::CancelChild => "thread.cancelChild", ChildThread, OP;
+            delegations $crate::DelegateThread => "thread.delegate", ChildThread, OP;
+            delegations $crate::ListChildren => "threads.children", ChildThreads, OP;
+            delegations $crate::ReadChild => "thread.child", ChildThread, OP;
+            delegations $crate::ReadChildQuestion => "thread.childQuestion", ChildQuestion, OP;
+            delegations $crate::AnswerChild => "thread.answerChild", RunRequest, OP;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;

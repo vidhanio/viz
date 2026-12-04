@@ -192,9 +192,8 @@ ids! {
     EntryId => "ent_", "entry";
     /// A harness request's id.
     HarnessRequestId => "req_", "request";
-    /// A delegated task's id, allocated by the environment that owns the
-    /// parent thread.
-    TaskId => "tsk_", "task";
+    /// A retired delegation ID, retained for transcripts and saved links.
+    LegacyTaskId => "tsk_", "task";
     /// A project id.
     ProjectId => "prj_", "project";
     /// An unsent draft's id.

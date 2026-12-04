@@ -97,7 +97,13 @@ fn body(
         TimelineItem::TaskResult(result) => {
             let heading = result.outcome.as_ref().map_or_else(
                 || format!("Result of {}", result.task.short()),
-                |outcome| format!("{} {}", outcome.title, present::task_status(outcome.status)),
+                |outcome| {
+                    format!(
+                        "{} {}",
+                        outcome.title,
+                        present::delegation_status(outcome.status)
+                    )
+                },
             );
             let mut lines = vec![Line::from(vec![
                 Span::styled("◆ ", theme::accent()),

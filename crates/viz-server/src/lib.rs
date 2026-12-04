@@ -1,4 +1,4 @@
-//! The viz server: durable ACP threads, tasks, and delegation across
+//! The viz server: durable ACP threads, delegations, and delegation across
 //! environments. The `viz` binary runs it as `viz server`.
 
 #![expect(
@@ -9,12 +9,12 @@
 mod acp;
 mod config;
 mod daemon;
+mod delegations;
 mod environments;
 mod error;
 mod rpc;
 mod server;
 mod stdio;
-mod tasks;
 mod wire;
 mod workspace;
 
@@ -26,10 +26,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{Config, ConfigError},
     daemon::DaemonError,
+    delegations::Delegations,
     environments::Peers,
     error::Error,
     server::Server,
-    tasks::Tasks,
     workspace::{OpenError, Workspace},
 };
 
@@ -52,7 +52,7 @@ pub(crate) enum Failure {
     Runtime(#[source] std::io::Error),
     #[error(transparent)]
     Workspace(#[from] OpenError),
-    #[error("resuming threads and tasks")]
+    #[error("resuming threads and delegations")]
     Resume(#[source] Error),
     #[error("serving viz Unix RPC")]
     Serve(#[source] std::io::Error),
@@ -153,13 +153,13 @@ async fn run(
     let signals = daemon::shutdown_signals(stop.clone())?;
     let peers = Arc::new(Peers::new(&config));
     let workspace = Workspace::open(&config).await?;
-    let tasks = Tasks::new(Arc::clone(&workspace), Arc::clone(&peers));
+    let delegations = Delegations::new(Arc::clone(&workspace), Arc::clone(&peers));
     let server = Arc::new(Server::new(
         &config,
         host,
         Arc::clone(&workspace),
         Arc::clone(&peers),
-        Arc::clone(&tasks),
+        Arc::clone(&delegations),
         stop.clone(),
     ));
     let mut supervisor = None;
@@ -167,13 +167,13 @@ async fn run(
     let result = async {
         peer_links = Some(peers.resume(&stop));
         workspace.resume().await.map_err(Failure::Resume)?;
-        supervisor = Some(tasks.resume());
+        supervisor = Some(delegations.resume());
         server.run(&config, unix).await
     }
     .await;
     stop.cancel();
     signals.abort();
-    tasks.shutdown();
+    delegations.shutdown();
     if let Some(supervisor) = supervisor {
         let _ = supervisor.await;
     }

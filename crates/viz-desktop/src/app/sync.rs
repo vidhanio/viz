@@ -6,7 +6,7 @@ use viz_client::{
     SessionEvent,
     core::Change,
     protocol::{
-        Draft, Entry, EntryId, Environment, Harness, LiveDelta, Project, Task, ThreadChange,
+        ChildThread, Draft, Entry, EntryId, Environment, Harness, LiveDelta, Project, ThreadChange,
         ThreadId, ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange,
     },
 };
@@ -137,7 +137,7 @@ impl Desktop {
                 projects,
                 drafts: workspace.state.drafts,
                 threads: workspace.state.threads,
-                tasks: workspace.state.tasks,
+                delegated: workspace.state.delegated,
                 watched,
             },
             tx.as_deref_mut(),
@@ -175,7 +175,7 @@ impl Desktop {
                         snapshot.seq,
                         snapshot.state.projects,
                         snapshot.state.threads,
-                        snapshot.state.tasks,
+                        snapshot.state.delegated,
                         tx.as_deref_mut(),
                     );
                     self.restore_drafts(snapshot.state.drafts, snapshot.seq);
@@ -325,7 +325,7 @@ impl Desktop {
             payload.rev,
             payload.projects,
             payload.threads,
-            payload.tasks,
+            payload.delegated,
             tx,
         );
         self.restore_drafts(payload.drafts, payload.rev);
@@ -337,7 +337,7 @@ impl Desktop {
         rev: u64,
         projects: Vec<Project>,
         threads: Vec<ThreadSummary>,
-        tasks: Vec<Task>,
+        delegated: Vec<ChildThread>,
         tx: Option<&mut Tx>,
     ) {
         for thread in &threads {
@@ -367,7 +367,7 @@ impl Desktop {
         cache.workspace.advance_rev(rev);
         cache.set_projects(projects);
         cache.set_threads(threads);
-        cache.workspace.set_tasks(tasks);
+        cache.workspace.set_children(delegated);
         if self.model.connected()
             && self.model.selection.new_thread().is_none()
             && self
@@ -442,11 +442,11 @@ impl Desktop {
                         self.apply_remote_open_draft();
                     }
                 }
-                WorkspaceChange::TaskUpsert { task } => {
-                    self.model.cache_mut().upsert_task(*task);
+                WorkspaceChange::ChildUpsert { child: task } => {
+                    self.model.cache_mut().upsert_child(*task);
                 }
-                WorkspaceChange::TaskRemoved { task } => {
-                    self.model.cache_mut().remove_task(task);
+                WorkspaceChange::ChildRemoved { thread: task } => {
+                    self.model.cache_mut().remove_child(task);
                 }
                 WorkspaceChange::Resync => {}
             }
@@ -682,7 +682,7 @@ struct ConnectedPayload {
     projects: Vec<Project>,
     drafts: Vec<Draft>,
     threads: Vec<ThreadSummary>,
-    tasks: Vec<Task>,
+    delegated: Vec<ChildThread>,
     watched: Option<ThreadId>,
 }
 
@@ -752,7 +752,7 @@ mod tests {
                     projects: Vec::new(),
                     drafts: Vec::new(),
                     threads: list(),
-                    tasks: Vec::new(),
+                    delegated: Vec::new(),
                 },
             },
             thread: watched.map(|id| {

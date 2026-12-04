@@ -15,13 +15,13 @@ use ratatui::text::Line;
 use viz_client::{
     core::{Change, DraftAttachment, codec},
     protocol::{
-        AnswerRequest, CancelTask, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
+        AnswerRequest, CancelChild, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
         EntryPage, Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff,
         GitStatus, Harness, HarnessRequestId, HarnessSession, ImportSession, LaunchThread,
         Launched, MoveThread, Moved, OptionValue, Placement, Prompt, PromptAttachment, PromptRef,
         QueuedInput, RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft,
-        SearchHit, TaskId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
-        TriageThread, UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
+        SearchHit, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
+        UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
 };
@@ -149,7 +149,7 @@ pub enum Job {
     },
     ImportSession(ImportSession),
     Search(String),
-    CancelTask(CancelTask),
+    CancelChild(CancelChild),
     /// Fetches the checkout's patches for `/diff`.
     Diff(ThreadId),
     SaveDraft {
@@ -306,8 +306,8 @@ pub enum Choice {
         edit: bool,
     },
     Delete(ThreadId),
-    Task(TaskId),
-    CancelTask(TaskId),
+    ChildThread(ThreadId),
+    CancelChild(ThreadId),
     Cancel,
 }
 
@@ -1382,11 +1382,7 @@ impl App {
                 self.completion = Completion::new(Trigger::Model, range, items);
             }
             Trigger::Thread => {
-                let items = completion::match_threads_and_tasks(
-                    &query,
-                    self.workspace.as_ref(),
-                    self.thread,
-                );
+                let items = completion::match_threads(&query, self.workspace.as_ref(), self.thread);
                 self.completion = Completion::new(Trigger::Thread, range, items);
             }
             Trigger::File => {
@@ -1489,6 +1485,7 @@ impl App {
 
     fn launch(&mut self, prompt: Prompt, text: String, attachments: Vec<DraftAttachment>) {
         let launch = LaunchThread {
+            child: None,
             title: self.settings.title.clone(),
             prompt: Some(prompt),
             request_id: None,
@@ -1899,7 +1896,7 @@ pub mod tests {
                     make(3, "Finished", "/repo/a", Shelf::Settled, false),
                     make(4, "Old", "/repo/a", Shelf::Settled, true),
                 ],
-                tasks: Vec::new(),
+                delegated: Vec::new(),
                 drafts: Vec::new(),
             },
         ));

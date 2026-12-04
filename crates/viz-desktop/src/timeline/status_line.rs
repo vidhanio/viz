@@ -5,7 +5,7 @@
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
 use viz_client::protocol::{
-    Attention, Shelf, Standing, Task, TaskStatus, ThreadId, ThreadSummary, TriageAction,
+    Attention, ChildThread, RunStatus, Shelf, Standing, ThreadId, ThreadSummary, TriageAction,
 };
 
 use crate::{
@@ -29,8 +29,8 @@ pub fn has_timeline_status(m: &crate::state::Model) -> bool {
     {
         return true;
     }
-    if m.tasks().iter().any(|task| {
-        task.parent == selected && matches!(task.status, TaskStatus::Running | TaskStatus::Pending)
+    if m.delegated().iter().any(|task| {
+        task.parent == selected && matches!(task.status, RunStatus::Running | RunStatus::Queued)
     }) {
         return true;
     }
@@ -122,17 +122,16 @@ fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
 
 fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     let m = &s.model;
-    let active: Vec<&Task> = m
-        .tasks()
+    let active: Vec<&ChildThread> = m
+        .delegated()
         .iter()
         .filter(|task| {
-            task.parent == selected
-                && matches!(task.status, TaskStatus::Running | TaskStatus::Pending)
+            task.parent == selected && matches!(task.status, RunStatus::Running | RunStatus::Queued)
         })
         .collect();
     let first = *active.first()?;
     let title = if active.len() == 1 {
-        if first.status == TaskStatus::Running {
+        if first.status == RunStatus::Running {
             "Subagent running".to_owned()
         } else {
             "Subagent queued".to_owned()
@@ -148,7 +147,7 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
         .join(", ");
     let mut actions = Vec::new();
     if active.len() == 1 {
-        if let Some(child) = first.thread {
+        if let Some(child) = first.open_thread() {
             let env = (!m.is_local_env(&first.environment)).then(|| first.environment.clone());
             actions.push(inline_action(
                 "open-delegated-task",
@@ -167,7 +166,7 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
                 "Stop",
                 !m.connected(),
                 move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_cancel_task(task_id, tx);
+                    s.timeline_cancel_child(task_id, tx);
                 },
                 t,
             ));

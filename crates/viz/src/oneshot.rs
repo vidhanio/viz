@@ -102,6 +102,7 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> Result<(
         };
         let launched = client
             .request(&LaunchThread {
+                child: None,
                 title: target.settings.title,
                 prompt: Some(Prompt::new(text)),
                 placement: Placement {

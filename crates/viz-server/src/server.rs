@@ -24,10 +24,10 @@ use viz_protocol::{
 
 use crate::{
     config::Config,
+    delegations::Delegations,
     environments::Peers,
     error::{Error, RequestError},
     rpc::{self, CallCtx, Handler, Principal, handlers},
-    tasks::Tasks,
     wire::{Id, Request, encode},
     workspace::Workspace,
 };
@@ -37,7 +37,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) struct Server {
     workspace: Arc<Workspace>,
     peers: Arc<Peers>,
-    tasks: Arc<Tasks>,
+    delegations: Arc<Delegations>,
     environment: String,
     host: HostId,
     stop: CancellationToken,
@@ -79,13 +79,13 @@ impl Server {
         host: Option<String>,
         workspace: Arc<Workspace>,
         peers: Arc<Peers>,
-        tasks: Arc<Tasks>,
+        delegations: Arc<Delegations>,
         stop: CancellationToken,
     ) -> Self {
         Self {
             workspace,
             peers,
-            tasks,
+            delegations,
             environment: config.environment.clone(),
             host: host
                 .and_then(|value| HostId::try_from(value).ok())
@@ -176,9 +176,9 @@ macro_rules! route_entry {
             Box::pin(call_service::<$method>(&server.workspace, ctx, raw))
         })
     };
-    (tasks, $method:ty) => {
+    (delegations, $method:ty) => {
         Route::Service(|server, ctx, raw| {
-            Box::pin(call_service::<$method>(&server.tasks, ctx, raw))
+            Box::pin(call_service::<$method>(&server.delegations, ctx, raw))
         })
     };
     (session, $method:ty) => {

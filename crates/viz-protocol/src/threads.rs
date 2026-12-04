@@ -91,6 +91,10 @@ pub struct Placement {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchThread {
+    /// Preallocated identity for a delegated child. A parent and an
+    /// idempotency key are required when supplying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ThreadId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

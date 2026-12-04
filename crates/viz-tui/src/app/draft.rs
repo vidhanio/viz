@@ -492,7 +492,7 @@ mod tests {
             WorkspaceSnapshot {
                 projects: Vec::new(),
                 threads: Vec::new(),
-                tasks: Vec::new(),
+                delegated: Vec::new(),
                 drafts: vec![Draft {
                     id: thread_draft(thread),
                     target: DraftTarget::Thread { thread },
@@ -550,7 +550,7 @@ mod tests {
             WorkspaceSnapshot {
                 projects: Vec::new(),
                 threads: Vec::new(),
-                tasks: Vec::new(),
+                delegated: Vec::new(),
                 drafts: vec![Draft {
                     id,
                     target: DraftTarget::Launch(Box::new(DraftLaunch {
@@ -633,7 +633,7 @@ mod tests {
             WorkspaceSnapshot {
                 projects: Vec::new(),
                 threads: Vec::new(),
-                tasks: Vec::new(),
+                delegated: Vec::new(),
                 drafts: vec![Draft {
                     id: DraftId::new(),
                     target: DraftTarget::Launch(Box::new(DraftLaunch {

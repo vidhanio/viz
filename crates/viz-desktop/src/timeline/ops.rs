@@ -7,9 +7,9 @@ use rune::Tx;
 use viz_client::{
     Client,
     protocol::{
-        CancelTask, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
-        FileContent, FileRoot, LineWindow, ListEntries, ReadFile, SendInput, TaskId, ThreadId,
-        VizUri, limits,
+        CancelChild, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
+        FileContent, FileRoot, LineWindow, ListEntries, ReadFile, SendInput, ThreadId, VizUri,
+        limits,
     },
 };
 
@@ -26,10 +26,13 @@ const FILE_PREVIEW_WINDOW: u32 = 192;
 
 impl Desktop {
     /// Cancels a task; its new state arrives with the workspace's deltas.
-    pub fn timeline_cancel_task(&mut self, task: TaskId, tx: &mut Tx) {
+    pub fn timeline_cancel_child(&mut self, task: ThreadId, tx: &mut Tx) {
         self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
             live.client
-                .request(&CancelTask { task, parent: None })
+                .request(&CancelChild {
+                    thread: task,
+                    parent: None,
+                })
                 .await
         });
         self.finish_mutation(Some(tx), true);
@@ -696,8 +699,7 @@ impl Desktop {
                 thread,
                 entry: None,
             } => {
-                self.model.git.popup = None;
-                self.select_thread(thread, Some(tx));
+                self.open_delegated_thread(thread, tx);
             }
             VizUri::Thread {
                 thread,
@@ -711,7 +713,24 @@ impl Desktop {
                 self.continue_message_jump(Some(tx));
                 self.finish_mutation(Some(tx), false);
             }
-            VizUri::Task { task } => self.open_viz_task_uri(task, tx),
+            VizUri::Task { task } => {
+                if let Some(child) = self
+                    .model
+                    .delegated()
+                    .iter()
+                    .find(|child| child.legacy_task_ids.contains(&task))
+                    .map(|child| child.id)
+                {
+                    self.open_delegated_thread(child, tx);
+                } else {
+                    self.show_toast(
+                        tx,
+                        "Historical subagent is unavailable",
+                        Some(task.short()),
+                        crate::ui::Tone::Neutral,
+                    );
+                }
+            }
             VizUri::Entry { entry } => {
                 if let Some(thread) = self.model.selection.selected() {
                     self.model.palette.message_jump = Some((thread, entry));
@@ -775,14 +794,14 @@ impl Desktop {
         }
     }
 
-    fn open_viz_task_uri(&mut self, task: TaskId, tx: &mut Tx) {
+    fn open_delegated_thread(&mut self, thread: ThreadId, tx: &mut Tx) {
         self.model.git.popup = None;
         let found = self
             .model
-            .tasks()
+            .delegated()
             .iter()
-            .find(|item| item.id == task)
-            .map(|item| (item.thread, item.environment.clone()));
+            .find(|item| item.id == thread)
+            .map(|item| (item.open_thread(), item.environment.clone()));
         match found {
             Some((Some(child), environment)) => {
                 if environment == self.model.active_env_key() {
@@ -794,19 +813,12 @@ impl Desktop {
             Some((None, _)) => {
                 self.show_toast(
                     tx,
-                    "Delegated task has no thread yet",
-                    Some(task.short()),
+                    "Subagent has not started",
+                    Some(thread.short()),
                     crate::ui::Tone::Neutral,
                 );
             }
-            None => {
-                self.show_toast(
-                    tx,
-                    "Delegated task not found",
-                    Some(task.short()),
-                    crate::ui::Tone::Warning,
-                );
-            }
+            None => self.select_thread(thread, Some(tx)),
         }
     }
 

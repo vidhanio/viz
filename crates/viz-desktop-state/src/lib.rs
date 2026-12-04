@@ -37,7 +37,7 @@ pub mod turns;
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use viz_client::protocol::{
-    Harness, Project, Task, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
+    ChildThread, Harness, Project, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
 };
 
 pub use self::{
@@ -46,7 +46,7 @@ pub use self::{
         CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
         ThreadMentionKind, completion_choice_at, completion_count, completion_model_choice,
         completion_token_at, matching_commands, matching_files, matching_models,
-        matching_models_counted, matching_skills, matching_threads_and_tasks,
+        matching_models_counted, matching_skills, matching_threads,
     },
     composer_state::{
         AttachmentTarget, CompletionKind, CompletionToken, ComposerState, DraftAttachment,
@@ -81,7 +81,7 @@ pub use self::{
         DraftPreview, ProjectFilterOption, SidebarOutline, project_filter_options, top_level,
     },
     subagents::{
-        AgentStanding, SubagentCall, child_link, delegated_task, local_child, subagent_call,
+        AgentStanding, SubagentCall, child_link, delegated_child, local_child, subagent_call,
         subagent_title,
     },
     timeline::{
@@ -292,8 +292,8 @@ impl Model {
 
     /// Delegated tasks in the active environment.
     #[must_use]
-    pub fn tasks(&self) -> &[Task] {
-        self.cache().workspace.tasks()
+    pub fn delegated(&self) -> &[ChildThread] {
+        self.cache().workspace.delegated()
     }
 
     /// Harnesses advertised by the active environment.

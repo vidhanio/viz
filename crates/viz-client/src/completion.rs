@@ -4,7 +4,7 @@
 
 use viz_protocol::{
     Attention, CommandSource, ConfigOption, FileSearchMatch, OptionChoice, OptionKind, OptionValue,
-    PromptRef, Shelf, SlashCommand, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary,
+    PromptRef, RunStatus, Shelf, SlashCommand, ThreadId, ThreadStatus, ThreadSummary,
 };
 
 use crate::{
@@ -24,7 +24,7 @@ pub enum CompletionKind {
     Skill,
     /// `^model[:thinking]` mention.
     Model,
-    /// `&thread` or `&task` mention.
+    /// `&thread` mention.
     Thread,
 }
 
@@ -167,7 +167,7 @@ impl ModelEntry {
     }
 }
 
-/// Target metadata for one `&` thread or delegated task completion row.
+/// Target metadata for one `&` thread or delegated child completion row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadMentionKind {
     /// Conversation thread in the active environment.
@@ -187,27 +187,23 @@ pub enum ThreadMentionKind {
         /// Last updated Unix timestamp (ms).
         updated_at: i64,
     },
-    /// Delegated task tracked by the active environment.
-    Task {
-        /// Delegated task identifier.
-        id: TaskId,
-        /// Current task lifecycle status.
-        status: TaskStatus,
-        /// Environment where the task runs.
+    /// Delegated child tracked by the active environment.
+    ChildThread {
+        /// Delegated child identifier.
+        id: ThreadId,
+        /// Current delegated run status.
+        status: RunStatus,
+        /// Environment where the child runs.
         environment: String,
-        /// Child thread opened for the task, if any.
-        thread: Option<ThreadId>,
-        /// Last updated Unix timestamp (ms).
-        updated_at: i64,
     },
 }
 
-/// One selectable thread or delegated task item in `&` completion.
+/// One selectable thread or delegated child item in `&` completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadMentionEntry {
     /// Primary display title.
     pub title: String,
-    /// Compact prefixed identifier (e.g., `thr_0195a8c0` or `tsk_0195a8c0`).
+    /// Compact prefixed identifier (e.g., `thr_0195a8c0`).
     pub short_id: String,
     /// Kind-specific metadata and identifiers.
     pub kind: ThreadMentionKind,
@@ -220,8 +216,8 @@ impl ThreadMentionEntry {
     #[must_use]
     pub const fn updated_at(&self) -> i64 {
         match &self.kind {
-            ThreadMentionKind::Thread { updated_at, .. }
-            | ThreadMentionKind::Task { updated_at, .. } => *updated_at,
+            ThreadMentionKind::Thread { updated_at, .. } => *updated_at,
+            ThreadMentionKind::ChildThread { .. } => 0,
         }
     }
 
@@ -229,8 +225,9 @@ impl ThreadMentionEntry {
     #[must_use]
     pub fn prompt_ref(&self) -> (PromptRef, String) {
         let target = match &self.kind {
-            ThreadMentionKind::Thread { id, .. } => PromptRef::Thread { thread: *id },
-            ThreadMentionKind::Task { id, .. } => PromptRef::Task { task: *id },
+            ThreadMentionKind::Thread { id, .. } | ThreadMentionKind::ChildThread { id, .. } => {
+                PromptRef::Thread { thread: *id }
+            }
         };
         (target, format!("&{}", self.title))
     }
@@ -540,10 +537,10 @@ fn resolve_thinking_levels(
         .collect()
 }
 
-/// Ranks `&` references spanning non-archived threads and delegated tasks in
+/// Ranks `&` references spanning non-archived threads and delegated childs in
 /// `workspace`.
 #[must_use]
-pub fn rank_threads_and_tasks(
+pub fn rank_threads(
     workspace: &WorkspaceReplica,
     current_thread: Option<ThreadId>,
     query: &str,
@@ -557,8 +554,11 @@ pub fn rank_threads_and_tasks(
             out.push(entry);
         }
     }
-    for task in workspace.tasks() {
-        if let Some(entry) = score_task(task, workspace, &ranker) {
+    for child in workspace.delegated() {
+        if workspace.summary(child.id).is_none()
+            && (!ranker.is_empty() || Some(child.id) != current_thread)
+            && let Some(entry) = score_child(child, &ranker)
+        {
             out.push(entry);
         }
     }
@@ -639,13 +639,12 @@ fn score_thread(
     })
 }
 
-fn score_task(
-    task: &viz_protocol::Task,
-    workspace: &WorkspaceReplica,
+fn score_child(
+    task: &viz_protocol::ChildThread,
     ranker: &FuzzyRanker,
 ) -> Option<ThreadMentionEntry> {
     let title = if task.title.trim().is_empty() {
-        "Delegated task"
+        "Delegated child"
     } else {
         task.title.trim()
     };
@@ -653,9 +652,12 @@ fn score_task(
     let full_id = task.id.to_string();
     let score = if ranker.is_empty() {
         let active_boost = match task.status {
-            TaskStatus::Running => 25,
-            TaskStatus::Pending => 15,
-            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled => 0,
+            RunStatus::Running => 25,
+            RunStatus::Queued => 15,
+            RunStatus::Completed
+            | RunStatus::Failed
+            | RunStatus::Interrupted
+            | RunStatus::Cancelled => 0,
         };
         100 + active_boost
     } else {
@@ -676,19 +678,13 @@ fn score_task(
             .max()?
     };
 
-    let updated_at = task
-        .thread
-        .and_then(|id| workspace.summary(id))
-        .map_or(0, |summary| summary.updated_at);
     Some(ThreadMentionEntry {
         title: title.to_owned(),
         short_id,
-        kind: ThreadMentionKind::Task {
+        kind: ThreadMentionKind::ChildThread {
             id: task.id,
             status: task.status,
             environment: task.environment.clone(),
-            thread: task.thread,
-            updated_at,
         },
         score,
     })

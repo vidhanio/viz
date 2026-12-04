@@ -3,9 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Delta, Empty, GitStatus, RunId, StreamId, TaskId, ThreadChange, ThreadId, ThreadState,
-};
+use super::{Delta, Empty, GitStatus, RunId, StreamId, ThreadChange, ThreadId, ThreadState};
 
 /// `thread.watch` params: read a baseline and start receiving thread deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -40,9 +38,9 @@ pub enum WorkspaceChange {
     /// A draft was discarded or sent.
     DraftRemoved { draft: crate::DraftId },
     /// A delegated task was created or updated.
-    TaskUpsert { task: Box<Task> },
+    ChildUpsert { child: Box<ChildThread> },
     /// A delegated task was dismissed or removed.
-    TaskRemoved { task: TaskId },
+    ChildRemoved { thread: ThreadId },
     /// Broadcast lagged or a bulk change occurred; resync snapshots without
     /// closing the WebSocket.
     Resync,
@@ -160,12 +158,20 @@ pub enum RunKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
+    #[serde(alias = "pending")]
     Queued,
     Running,
     Completed,
     Failed,
     Cancelled,
     Interrupted,
+}
+impl RunStatus {
+    /// Whether the run has reached an outcome.
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -178,16 +184,22 @@ pub struct ThreadStateResult {
     pub state: ThreadState,
 }
 
-/// A task a thread delegated, as the delegating side sees it.
+/// A child thread as seen by the server that launched it. Its identity is
+/// allocated before launch, even when the owner's server is offline.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-pub struct Task {
-    pub id: TaskId,
+pub struct ChildThread {
+    pub id: ThreadId,
     /// The thread that delegated it.
     pub parent: ThreadId,
     pub environment: String,
-    /// The child thread, once launched.
-    pub thread: Option<ThreadId>,
-    pub status: TaskStatus,
+    /// Whether the owner has acknowledged the launch.
+    pub started: bool,
+    /// The specific run delivered to the child, once acknowledged.
+    pub run: Option<RunId>,
+    /// Historical links written before subagents used thread IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_task_ids: Vec<crate::LegacyTaskId>,
+    pub status: RunStatus,
     /// Whether its environment can be reached now: live presentation for
     /// gating links to the child, republished on every link transition. It
     /// never qualifies `status`, which stays the durable outcome.
@@ -197,42 +209,29 @@ pub struct Task {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum TaskStatus {
-    /// Waiting to be launched.
-    Pending,
-    /// Its child is working.
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-impl TaskStatus {
-    /// Whether the task has an outcome.
+impl ChildThread {
+    /// The thread can be opened after its owner acknowledges the launch.
     #[must_use]
-    pub const fn is_settled(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    pub const fn open_thread(&self) -> Option<ThreadId> {
+        if self.started { Some(self.id) } else { None }
     }
 }
 
-/// `task.cancel`: stop a task's child and everything it delegated.
+/// `thread.cancelChild`: stop a delegated child and its descendants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CancelTask {
-    pub task: TaskId,
+pub struct CancelChild {
+    pub thread: ThreadId,
     /// When given, the thread that must have delegated the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
 }
 
-/// `task.delegate`: give a self-contained task to a new child of `parent`, or
-/// to one of its existing children. The result arrives as a new input to
-/// `parent` once the child finishes.
+/// `thread.delegate`: start a child thread or send a new run to an existing
+/// child. The parent can read the run's outcome through its child record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct DelegateTask {
+pub struct DelegateThread {
     /// The delegating thread.
     pub parent: ThreadId,
     /// What the child should do. It sees nothing else of the parent.
@@ -258,37 +257,48 @@ pub struct DelegateTask {
     pub request_id: Option<crate::IdempotencyKey>,
 }
 
-/// `task.question`: the question a task's child is waiting on, wherever it
-/// runs.
+/// Reads a child on its delegating server, optionally for a specific run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReadTaskQuestion {
-    pub task: TaskId,
+pub struct ReadChild {
+    pub thread: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
 }
 
-/// `task.question` result.
+/// `thread.childQuestion`: the question a task's child is waiting on, wherever
+/// it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadChildQuestion {
+    pub thread: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
+}
+
+/// `thread.childQuestion` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TaskQuestion {
+pub struct ChildQuestion {
     /// The child's pending question, if it has one.
     pub question: Option<crate::RunRequest>,
 }
 
-/// `task.answer`: answer a task's child, as the thread that delegated it.
+/// `thread.answerChild`: answer a task's child, as the thread that delegated
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AnswerTask {
-    pub task: TaskId,
+pub struct AnswerChild {
+    pub thread: ThreadId,
     pub request: crate::HarnessRequestId,
     pub answer: crate::RequestAnswer,
 }
 
-/// `tasks.list`: the tasks `parent` delegated, or every task.
+/// `threads.children`: the tasks `parent` delegated, or every task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ListTasks {
+pub struct ListChildren {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
 }
 
-/// `tasks.list` result.
+/// `threads.children` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TaskList {
-    pub tasks: Vec<Task>,
+pub struct ChildThreads {
+    pub children: Vec<ChildThread>,
 }

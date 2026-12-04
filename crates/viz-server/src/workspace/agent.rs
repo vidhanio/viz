@@ -82,16 +82,16 @@ Delegate self-contained work to subagents, which run as child threads of \
 yours, possibly with another harness or model, in a new worktree, or on \
 another environment:
 
-- `viz agent spawn \"<task>\"` starts a subagent and prints its task id. It \
+- `viz agent spawn \"<task>\"` starts a subagent and prints its thread id. It \
 sees only the text you give it. Options: `--title`, `--worktree` (isolate its \
-changes), `--harness`, `--model`, `--env <environment>`, `--to <task>` (give \
+changes), `--harness`, `--model`, `--env <environment>`, `--to <thread>` (give \
 an existing subagent another task), `--wait`.
 - Subagents run while you keep working; nothing about them is sent to you. \
-`viz agent wait <task>` blocks until one finishes and prints its result, or \
+`viz agent wait <thread>` blocks until one finishes and prints its result, or \
 stops early if it is waiting on a question. `viz agent list` shows your \
 subagents with their status and results.
-- `viz agent show <task>` shows one, with the question it is waiting on; \
-`viz agent answer <task> <answer>` answers it; `viz agent cancel <task>` \
+- `viz agent show <thread>` shows one, with the question it is waiting on; \
+`viz agent answer <thread> <answer>` answers it; `viz agent cancel <thread>` \
 stops it.
 
 Other commands: `viz thread list`, `viz thread read <thread>`, \

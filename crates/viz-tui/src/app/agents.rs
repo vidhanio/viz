@@ -1,12 +1,11 @@
-//! The current thread's subagents: delegated tasks and the threads they run,
-//! with the commands and status reports about them.
+//! The current thread's subagents, their commands, and status reports.
 
 use std::collections::{BTreeMap, HashSet};
 
 use ratatui::text::{Line, Span};
-use viz_client::protocol::{CancelTask, TaskId, ThreadId};
+use viz_client::protocol::{CancelChild, ThreadId};
 pub use viz_transcript::present::AgentStanding as Standing;
-use viz_transcript::present::task_preview;
+use viz_transcript::present::delegation_preview;
 
 use super::{App, Choice, Effect, Job};
 use crate::{
@@ -25,7 +24,7 @@ const fn report(standing: Standing) -> osc::State {
     }
 }
 
-/// A delegated task or a child thread of the current thread.
+/// A child of the current thread, including ones queued on a peer.
 #[derive(Debug, Clone)]
 pub struct Agent {
     /// A stable id, also its OSC 7501 record id.
@@ -34,7 +33,9 @@ pub struct Agent {
     pub standing: Standing,
     /// The thread to open, when it runs in this environment.
     pub thread: Option<ThreadId>,
-    pub task: Option<TaskId>,
+    pub id: ThreadId,
+    /// Whether the origin tracks this child's delegated run.
+    pub delegated: bool,
     /// The environment it runs in, when another.
     pub environment: Option<String>,
     /// The first line of its result or error.
@@ -42,8 +43,7 @@ pub struct Agent {
 }
 
 impl App {
-    /// The current thread's tasks, then its child threads that no task
-    /// covers, as the desktop lists them.
+    /// Children of this thread, including peer children tracked by the origin.
     pub fn agents(&self) -> Vec<Agent> {
         let (Some(id), Some(workspace)) = (self.thread, &self.workspace) else {
             return Vec::new();
@@ -54,21 +54,22 @@ impl App {
         let summary = |thread: ThreadId| workspace.summary(thread);
         let mut covered = HashSet::new();
         let mut agents: Vec<Agent> = workspace
-            .tasks()
+            .delegated()
             .iter()
             .filter(|task| task.parent == id)
             .map(|task| {
                 let local = here(Some(&task.environment));
-                let thread = task.thread.filter(|_| local && task.reachable);
+                let thread = task.open_thread().filter(|_| local && task.reachable);
                 covered.extend(thread);
                 Agent {
                     key: record_id(task.id.as_uuid().as_u128()),
                     title: task.title.clone(),
-                    standing: Standing::for_task(task, thread.and_then(summary)),
+                    standing: Standing::for_child(task, thread.and_then(summary)),
                     thread,
-                    task: Some(task.id),
+                    id: task.id,
+                    delegated: true,
                     environment: (!local).then(|| task.environment.clone()),
-                    outcome: task_preview(task).map(str::to_owned),
+                    outcome: delegation_preview(task).map(str::to_owned),
                 }
             })
             .collect();
@@ -81,7 +82,8 @@ impl App {
                     title: child.title.clone(),
                     standing: Standing::for_thread(child),
                     thread: Some(child.id),
-                    task: None,
+                    id: child.id,
+                    delegated: false,
                     environment: None,
                     outcome: None,
                 }),
@@ -121,11 +123,9 @@ impl App {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-                let value = match (agent.thread, agent.task) {
-                    (Some(thread), _) => Choice::Thread(thread),
-                    (None, Some(task)) => Choice::Task(task),
-                    (None, None) => Choice::Cancel,
-                };
+                let value = agent
+                    .thread
+                    .map_or(Choice::ChildThread(agent.id), Choice::Thread);
                 Item {
                     label: agent.title,
                     detail,
@@ -143,41 +143,39 @@ impl App {
         let items: Vec<Item<Choice>> = self
             .agents()
             .into_iter()
-            .filter(|agent| agent.standing.active())
-            .filter_map(|agent| {
-                Some(Item {
-                    detail: agent.standing.label(false).to_owned(),
-                    label: agent.title,
-                    preview: None,
-                    current: false,
-                    value: Choice::CancelTask(agent.task?),
-                })
+            .filter(|agent| agent.standing.active() && agent.delegated)
+            .map(|agent| Item {
+                detail: agent.standing.label(false).to_owned(),
+                label: agent.title,
+                preview: None,
+                current: false,
+                value: Choice::CancelChild(agent.id),
             })
             .collect();
         if items.is_empty() {
-            self.flash("No running tasks to cancel");
+            self.flash("No running subagents to cancel");
             return;
         }
-        self.pick = Some(Picker::new("Cancel a task", items));
+        self.pick = Some(Picker::new("Cancel a subagent", items));
     }
 
-    pub(super) fn cancel_task(&mut self, task: TaskId) {
-        self.effects.push(Effect::Job(Job::CancelTask(CancelTask {
-            task,
+    pub(super) fn cancel_subagent(&mut self, task: ThreadId) {
+        self.effects.push(Effect::Job(Job::CancelChild(CancelChild {
+            thread: task,
             parent: None,
         })));
-        self.flash("Cancelling the task…");
+        self.flash("Cancelling the subagent…");
     }
 
     /// Writes a task that cannot be opened here, such as one on another
     /// environment, to scrollback.
-    pub(super) fn describe_task(&mut self, task: TaskId) {
+    pub(super) fn describe_subagent(&mut self, task: ThreadId) {
         let Some(task) = self
             .workspace
             .as_ref()
             .and_then(|workspace| {
                 workspace
-                    .tasks()
+                    .delegated()
                     .iter()
                     .find(|candidate| candidate.id == task)
             })
@@ -185,7 +183,7 @@ impl App {
         else {
             return;
         };
-        let standing = Standing::for_task(&task, None);
+        let standing = Standing::for_child(&task, None);
         let meta = if task.environment == self.ctx.environment {
             format!("  {}", standing.label(false))
         } else {
@@ -300,7 +298,7 @@ mod tests {
     use viz_client::{
         commands::CommandId,
         protocol::{
-            Attention, Lifecycle, Shelf, Task, TaskStatus, ThreadStatus, ThreadSummary,
+            Attention, ChildThread, Lifecycle, RunStatus, Shelf, ThreadStatus, ThreadSummary,
             WorkspaceSnapshot,
         },
     };
@@ -333,12 +331,14 @@ mod tests {
         }
     }
 
-    fn task(id: u128, parent: ThreadId, title: &str, status: TaskStatus) -> Task {
-        Task {
-            id: TaskId::from_u128(id),
+    fn task(id: u128, parent: ThreadId, title: &str, status: RunStatus) -> ChildThread {
+        ChildThread {
+            id: ThreadId::from_u128(id),
             parent,
             environment: "local".into(),
-            thread: None,
+            started: false,
+            run: None,
+            legacy_task_ids: Vec::new(),
             status,
             reachable: true,
             title: title.into(),
@@ -347,7 +347,7 @@ mod tests {
         }
     }
 
-    fn app_with(threads: Vec<ThreadSummary>, tasks: Vec<Task>) -> App {
+    fn app_with(threads: Vec<ThreadSummary>, delegated: Vec<ChildThread>) -> App {
         let mut app = App::new(
             Context {
                 same_host: true,
@@ -362,7 +362,7 @@ mod tests {
             WorkspaceSnapshot {
                 projects: Vec::new(),
                 threads,
-                tasks,
+                delegated,
                 drafts: Vec::new(),
             },
         ));
@@ -382,13 +382,13 @@ mod tests {
         let mut archived_summary = thread_summary(4, "Old", Some(parent));
         archived_summary.lifecycle.archived = true;
 
-        let mut t1 = task(10, parent, "Lint", TaskStatus::Running);
-        t1.thread = Some(child_covered);
-        let mut t_prior = task(12, parent, "Prior lint", TaskStatus::Completed);
-        t_prior.thread = Some(child_covered);
-        let mut t_remote = task(11, parent, "Remote build", TaskStatus::Completed);
+        let mut t1 = task(10, parent, "Lint", RunStatus::Running);
+        t1.id = child_covered;
+        t1.started = true;
+        let mut t_remote = task(11, parent, "Remote build", RunStatus::Completed);
         t_remote.environment = "peer".into();
-        t_remote.thread = Some(ThreadId::from_u128(99));
+        t_remote.id = ThreadId::from_u128(99);
+        t_remote.started = true;
         t_remote.result = Some("all green\nmore".into());
 
         let mut app = app_with(
@@ -398,27 +398,21 @@ mod tests {
                 uncovered_summary,
                 archived_summary,
             ],
-            vec![t1, t_prior, t_remote],
+            vec![t1, t_remote],
         );
         app.thread = Some(parent);
 
         let agents = app.agents();
-        assert_eq!(agents.len(), 4);
+        assert_eq!(agents.len(), 3);
         assert_eq!(agents[0].title, "Lint");
         assert_eq!(agents[0].standing, Standing::Question);
         assert_eq!(agents[0].thread, Some(child_covered));
-        assert_eq!(agents[1].title, "Prior lint");
-        assert_eq!(
-            agents[1].standing,
-            Standing::Done,
-            "completed tasks on the same child thread are not waiting"
-        );
-        assert_eq!(agents[2].title, "Remote build");
-        assert_eq!(agents[2].thread, None);
-        assert_eq!(agents[2].environment.as_deref(), Some("peer"));
-        assert_eq!(agents[2].outcome.as_deref(), Some("all green"));
-        assert_eq!(agents[3].title, "Docs");
-        assert_eq!(agents[3].standing, Standing::Working);
+        assert_eq!(agents[1].title, "Remote build");
+        assert_eq!(agents[1].thread, None);
+        assert_eq!(agents[1].environment.as_deref(), Some("peer"));
+        assert_eq!(agents[1].outcome.as_deref(), Some("all green"));
+        assert_eq!(agents[2].title, "Docs");
+        assert_eq!(agents[2].standing, Standing::Working);
         assert_eq!(app.active_agents(), 2);
         assert!(app.animating());
     }
@@ -427,9 +421,10 @@ mod tests {
     fn agents_parent_and_cancel_commands_drive_navigation_and_jobs() {
         let parent = ThreadId::from_u128(1);
         let child = ThreadId::from_u128(2);
-        let mut t_local = task(10, parent, "Tests", TaskStatus::Running);
-        t_local.thread = Some(child);
-        let mut t_remote = task(11, parent, "Deploy", TaskStatus::Failed);
+        let mut t_local = task(10, parent, "Tests", RunStatus::Running);
+        t_local.id = child;
+        t_local.started = true;
+        let mut t_remote = task(11, parent, "Deploy", RunStatus::Failed);
         t_remote.environment = "prod".into();
         t_remote.error = Some("timeout".into());
 
@@ -470,13 +465,13 @@ mod tests {
         assert!(rendered.contains("on prod"));
         assert!(rendered.contains("timeout"));
 
-        // /cancel offers only active tasks and emits CancelTask.
+        // /cancel offers only active tasks and emits CancelChild.
         app.run(CommandId::Cancel, "");
         let pick = app.pick.take().expect("cancel picker");
         app.chose(pick);
         assert!(app.take_effects().iter().any(|effect| matches!(
             effect,
-            Effect::Job(Job::CancelTask(CancelTask { task, .. })) if *task == TaskId::from_u128(10)
+            Effect::Job(Job::CancelChild(CancelChild { thread: task, .. })) if *task == child
         )));
     }
 
@@ -484,8 +479,8 @@ mod tests {
     fn osc_reports_track_subagent_lifecycle_and_clear_on_switch_or_exit() {
         let parent = ThreadId::from_u128(1);
         let other = ThreadId::from_u128(2);
-        let running = task(10, parent, "Tests", TaskStatus::Running);
-        let already_done = task(11, parent, "Old", TaskStatus::Completed);
+        let running = task(10, parent, "Tests", RunStatus::Running);
+        let already_done = task(11, parent, "Old", RunStatus::Completed);
 
         let mut app = app_with(
             vec![
@@ -497,8 +492,8 @@ mod tests {
         app.thread = Some(parent);
 
         let first = app.reports();
-        let active_id = record_id(TaskId::from_u128(10).as_uuid().as_u128());
-        let done_id = record_id(TaskId::from_u128(11).as_uuid().as_u128());
+        let active_id = record_id(ThreadId::from_u128(10).as_uuid().as_u128());
+        let done_id = record_id(ThreadId::from_u128(11).as_uuid().as_u128());
         assert_eq!(active_id.len(), 32);
         assert_ne!(active_id, done_id);
         assert!(
@@ -515,7 +510,7 @@ mod tests {
         assert_eq!(app.reports(), Vec::<String>::new());
 
         // Completion emits done once.
-        app.workspace.as_mut().expect("workspace").tasks_mut()[0].status = TaskStatus::Completed;
+        app.workspace.as_mut().expect("workspace").children_mut()[0].status = RunStatus::Completed;
         let finished = app.reports();
         assert!(
             finished
@@ -547,9 +542,10 @@ mod tests {
         let child = ThreadId::from_u128(2);
         let mut child_summary = thread_summary(2, "Audit", Some(parent));
         child_summary.attention = Some(Attention::Question);
-        let mut t1 = task(10, parent, "Audit", TaskStatus::Running);
-        t1.thread = Some(child);
-        let t2 = task(11, parent, "Bench", TaskStatus::Running);
+        let mut t1 = task(10, parent, "Audit", RunStatus::Running);
+        t1.id = child;
+        t1.started = true;
+        let t2 = task(11, parent, "Bench", RunStatus::Running);
 
         let mut app = app_with(
             vec![thread_summary(1, "Main", None), child_summary],
@@ -567,6 +563,7 @@ mod tests {
         assert!(screen.contains("Subagent: Bench"));
 
         app.thread = Some(child);
+
         let (rows, _) = view::document(&mut app, 100);
         let screen = rows
             .iter()

@@ -1,7 +1,7 @@
-//! Pure derivations for delegated tasks and the `viz agent` calls that drive
+//! Pure derivations for child threads and the `viz agent` calls that drive
 //! them.
 
-use viz_client::protocol::{Task, ThreadId, ThreadSummary};
+use viz_client::protocol::{ChildThread, ThreadId, ThreadSummary};
 pub use viz_transcript::present::{AgentStanding, SubagentCall, SubagentUse};
 
 use super::{Model, ToolRow};
@@ -12,36 +12,37 @@ pub fn subagent_call(tool: &ToolRow) -> Option<SubagentCall> {
     SubagentUse::of(&tool.record).map(|use_| use_.call)
 }
 
-/// The child thread of a task and the environment it runs in.
+/// An acknowledged child and the environment that owns it.
 #[must_use]
-pub fn child_link(task: &Task) -> Option<(ThreadId, &str)> {
-    task.thread.map(|child| (child, task.environment.as_str()))
+pub fn child_link(task: &ChildThread) -> Option<(ThreadId, &str)> {
+    task.open_thread()
+        .map(|child| (child, task.environment.as_str()))
 }
 
-/// The cached summary of a task's child thread, when it runs here.
+/// The cached summary when the child runs here.
 #[must_use]
-pub fn local_child<'a>(model: &'a Model, task: &Task) -> Option<&'a ThreadSummary> {
+pub fn local_child<'a>(model: &'a Model, task: &ChildThread) -> Option<&'a ThreadSummary> {
     let (child, environment) = child_link(task)?;
     (model.connection.environment.as_deref() == Some(environment))
         .then(|| model.summary(child))
         .flatten()
 }
 
-/// The selected thread's task that a `viz agent` call names.
+/// The selected thread's child named by a `viz agent` call.
 #[must_use]
-pub fn delegated_task<'a>(model: &'a Model, tool: &ToolRow) -> Option<&'a Task> {
-    let id = SubagentUse::of(&tool.record)?.task?;
+pub fn delegated_child<'a>(model: &'a Model, tool: &ToolRow) -> Option<&'a ChildThread> {
+    let id = SubagentUse::of(&tool.record)?.thread?;
     model
-        .tasks()
+        .delegated()
         .iter()
         .find(|task| task.id == id && Some(task.parent) == model.selection.selected())
 }
 
-/// Prefers the child thread's title over the task title or call summary.
+/// Prefers the owner's thread title over the delegated title or call summary.
 #[must_use]
 pub fn subagent_title<'a>(
     tool: &'a ToolRow,
-    task: Option<&'a Task>,
+    task: Option<&'a ChildThread>,
     child: Option<&'a ThreadSummary>,
 ) -> &'a str {
     child

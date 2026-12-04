@@ -5,8 +5,8 @@
 
 use rune::TextEdit;
 use viz_client::protocol::{
-    Attention, Harness, Lifecycle, Project, ProjectIcon, ProjectId, ProjectSettings, Shelf,
-    Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus, ThreadSummary, ThreadWorktree,
+    Attention, ChildThread, Harness, Lifecycle, Project, ProjectIcon, ProjectId, ProjectSettings,
+    RunStatus, Shelf, Standing, ThreadId, ThreadStatus, ThreadSummary, ThreadWorktree,
     WorktreeTarget,
 };
 
@@ -339,9 +339,9 @@ fn seed_triage_workspace(s: &mut Desktop) {
         options: Vec::new(),
         commands: Vec::new(),
     }];
-    cache.workspace.set_tasks(vec![
-        sample_task(41, 32, 41, TaskStatus::Running, "Compare markdown exports"),
-        sample_task(42, 32, 42, TaskStatus::Completed, "Review CRLF edge cases"),
+    cache.workspace.set_children(vec![
+        sample_child(32, 41, RunStatus::Running, "Compare markdown exports"),
+        sample_child(32, 42, RunStatus::Completed, "Review CRLF edge cases"),
     ]);
 
     select_preview(s, ThreadId::from_u128(32));
@@ -393,16 +393,18 @@ fn sample_wt(slug: &str, branch: &str) -> ThreadWorktree {
     }
 }
 
-fn sample_task(id: u128, parent: u64, thread: u64, status: TaskStatus, title: &str) -> Task {
-    Task {
-        id: TaskId::from_u128(id),
+fn sample_child(parent: u64, thread: u64, status: RunStatus, title: &str) -> ChildThread {
+    ChildThread {
+        id: ThreadId::from_u128(u128::from(thread)),
         parent: ThreadId::from_u128(u128::from(parent)),
         environment: "local".into(),
-        thread: Some(ThreadId::from_u128(u128::from(thread))),
+        started: true,
+        run: None,
+        legacy_task_ids: Vec::new(),
         status,
         reachable: true,
         title: title.into(),
-        result: (status == TaskStatus::Completed).then(|| "Completed cleanly.".into()),
+        result: (status == RunStatus::Completed).then(|| "Completed cleanly.".into()),
         error: None,
     }
 }

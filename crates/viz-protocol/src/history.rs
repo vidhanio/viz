@@ -11,7 +11,7 @@ use std::{borrow::Cow, fmt, str::FromStr};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{EntryId, TaskId, ThreadId, ToolCall, TranscriptEntry};
+use super::{EntryId, LegacyTaskId, ThreadId, ToolCall, TranscriptEntry};
 
 /// Content digest and presentation metadata for a named attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -135,7 +135,7 @@ pub enum EntryData {
     Resumed,
     /// A delegated task's outcome, delivered to the thread that delegated it.
     TaskResult {
-        task: TaskId,
+        task: LegacyTaskId,
         /// The child's answer, or why it failed. Entries recorded before
         /// outcomes were structured carry the whole report here instead, and
         /// no [`TaskOutcome`].
@@ -153,7 +153,7 @@ pub struct TaskOutcome {
     /// The child thread, when the task got one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<crate::ThreadId>,
-    pub status: crate::TaskStatus,
+    pub status: crate::RunStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

@@ -15,7 +15,7 @@ use clap_complete::{
 use serde::{Deserialize, Serialize};
 use viz_client::{
     Driver,
-    protocol::{ListEnvironments, ListHarnesses, ListProjects, ListTasks, ListThreads},
+    protocol::{ListChildren, ListEnvironments, ListHarnesses, ListProjects, ListThreads},
 };
 
 use crate::{Cli, cli::THREAD_ENV};
@@ -46,13 +46,13 @@ pub fn threads() -> Vec<CompletionCandidate> {
     })
 }
 
-/// The current agent's subagents, or every task outside an agent.
-pub fn tasks() -> Vec<CompletionCandidate> {
+/// The current agent's subagents, or all subagents outside an agent.
+pub fn subagents() -> Vec<CompletionCandidate> {
     let parent = std::env::var(THREAD_ENV)
         .ok()
         .and_then(|id| id.parse().ok());
     query(async |client| {
-        let tasks = client.request(&ListTasks { parent }).await?.tasks;
+        let tasks = client.request(&ListChildren { parent }).await?.children;
         Ok(tasks
             .into_iter()
             .map(|task| candidate(task.id.to_string(), &task.title))

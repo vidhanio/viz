@@ -2,8 +2,8 @@
 //! subagent groups, proposed plan cards, and error banners.
 
 use viz_client::protocol::{
-    Body, Compaction, CompactionStatus, EntryData, Plan, PlanContent, PlanEntry, PlanPriority,
-    PlanStatus, Task, TaskId, TaskStatus, ThreadId, ToolCallStatus,
+    Body, ChildThread, Compaction, CompactionStatus, EntryData, Plan, PlanContent, PlanEntry,
+    PlanPriority, PlanStatus, RunStatus, ThreadId, ToolCallStatus,
 };
 
 use super::{
@@ -34,54 +34,62 @@ fn seed_cards(s: &mut Desktop) {
     let threads = list();
     let cache = m.cache_mut();
     cache.set_threads(threads);
-    cache.workspace.set_tasks(cards_tasks());
+    cache.workspace.set_children(cards_children());
     cache.open_thread_mut(THREAD).transcript = preview_thread(cards_entries(), None);
 
     m.set_fold(Some(THREAD), "turn-e1-0-subagents".into(), true);
     m.set_fold(Some(THREAD), "e2-summary".into(), true);
 }
 
-fn cards_tasks() -> Vec<Task> {
+fn cards_children() -> Vec<ChildThread> {
     vec![
-        Task {
-            id: TaskId::from_u128(20),
+        ChildThread {
+            id: ThreadId::from_u128(20),
             parent: THREAD,
             environment: "local".into(),
-            thread: Some(ThreadId::from_u128(20)),
-            status: TaskStatus::Running,
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
+            status: RunStatus::Running,
             reachable: true,
             title: "Compare exports".into(),
             result: None,
             error: None,
         },
-        Task {
-            id: TaskId::from_u128(21),
+        ChildThread {
+            id: ThreadId::from_u128(21),
             parent: THREAD,
             environment: "local".into(),
-            thread: Some(ThreadId::from_u128(21)),
-            status: TaskStatus::Completed,
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
+            status: RunStatus::Completed,
             reachable: true,
             title: "Review line endings".into(),
             result: Some("CRLF survives the join cleanly.".into()),
             error: None,
         },
-        Task {
-            id: TaskId::from_u128(22),
+        ChildThread {
+            id: ThreadId::from_u128(22),
             parent: THREAD,
             environment: "build-box".into(),
-            thread: Some(ThreadId::from_u128(22)),
-            status: TaskStatus::Completed,
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
+            status: RunStatus::Completed,
             reachable: true,
             title: "Verify Linux release build".into(),
             result: Some("Release binary built in 28s.".into()),
             error: None,
         },
-        Task {
-            id: TaskId::from_u128(23),
+        ChildThread {
+            id: ThreadId::from_u128(23),
             parent: THREAD,
             environment: "gpu-node".into(),
-            thread: Some(ThreadId::from_u128(23)),
-            status: TaskStatus::Failed,
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
+            status: RunStatus::Failed,
             reachable: true,
             title: "Run screenshot diff".into(),
             result: None,

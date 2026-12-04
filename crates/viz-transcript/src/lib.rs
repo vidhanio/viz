@@ -12,8 +12,8 @@ use std::{
 };
 
 use viz_protocol::{
-    Compaction, Entry, EntryId, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch, Segment,
-    StopReason, TaskId, ToolCall, ToolPayload,
+    Compaction, Entry, EntryId, FileTarget, LegacyTaskId, Media, Plan, Prompt, RunEnd, SearchMatch,
+    Segment, StopReason, ToolCall, ToolPayload,
 };
 
 use crate::present::ToolAction;
@@ -446,7 +446,7 @@ pub struct TaskResultRow {
     /// Stored byte size when the wire task result was trimmed.
     pub full: Option<u64>,
     /// The task's id, to find it among the thread's tasks.
-    pub task: TaskId,
+    pub task: LegacyTaskId,
     /// How the task ended. Results recorded before outcomes were structured
     /// have none, and carry their whole report in [`Self::detail`].
     pub outcome: Option<viz_protocol::TaskOutcome>,
@@ -459,7 +459,7 @@ impl TaskResultRow {
         key: String,
         entry_id: Option<EntryId>,
         full: Option<u64>,
-        task: TaskId,
+        task: LegacyTaskId,
         text: &str,
         outcome: Option<viz_protocol::TaskOutcome>,
     ) -> Self {

@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use viz_client::protocol::{
-    Attention, Body, EntryData, EntryId, Exit, LiveTurn, ProjectId, Prompt, PromptRef, RunEnd,
-    SearchMatch, Segment, Shelf, Standing, Task, TaskId, TaskStatus, ThreadId, ThreadStatus,
+    Attention, Body, ChildThread, EntryData, EntryId, Exit, LiveTurn, ProjectId, Prompt, PromptRef,
+    RunEnd, RunStatus, SearchMatch, Segment, Shelf, Standing, ThreadId, ThreadStatus,
     ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry, TurnTokens, TurnUsage,
     UsageCost,
 };
@@ -249,21 +249,26 @@ pub(super) fn entities(s: &mut Desktop) {
     s.model.disclosure.tool_clock = BASE_TS + 30_000;
 
     let other_thread = ThreadId::from_u128(10);
-    let task_id = TaskId::from_u128(0x0195_a8c0_6b1e_7c42_9a3d_5f0e_8b7c_1d2a);
+    let task_id = ThreadId::from_u128(0x0195_a8c0_6b1e_7c42_9a3d_5f0e_8b7c_1d2a);
     let entry_id = EntryId::from_u128(0x0195_a8c0_7777_7c42_9a3d_5f0e_8b7c_1d2c);
     let project_id = ProjectId::from_u128(1);
 
-    s.model.cache_mut().workspace.set_tasks(vec![Task {
-        id: task_id,
-        parent: THREAD,
-        environment: "local".into(),
-        thread: Some(other_thread),
-        title: "Audit markdown CRLF line endings".into(),
-        status: TaskStatus::Completed,
-        reachable: true,
-        result: Some("All fixtures passed.".into()),
-        error: None,
-    }]);
+    s.model
+        .cache_mut()
+        .workspace
+        .set_children(vec![ChildThread {
+            id: other_thread,
+            parent: THREAD,
+            environment: "local".into(),
+            started: true,
+            run: None,
+            legacy_task_ids: Vec::new(),
+            title: "Audit markdown CRLF line endings".into(),
+            status: RunStatus::Completed,
+            reachable: true,
+            result: Some("All fixtures passed.".into()),
+            error: None,
+        }]);
 
     let assistant_prose = format!(
         "I reviewed the prior context in viz://thread/{other_thread} and the specific entry at viz://thread/{other_thread}#{entry_id}.\n\n\
@@ -280,7 +285,7 @@ pub(super) fn entities(s: &mut Desktop) {
             prompt: Prompt {
                 text: "Compare [&Audit markdown CRLF line endings](ref:0) with [^Claude Opus 4.7 · High](ref:1) inside [@markdown.rs](ref:2).".into(),
                 refs: vec![
-                    PromptRef::Task { task: task_id },
+                    PromptRef::Thread { thread: task_id },
                     PromptRef::Model {
                         harness: Some("claude".into()),
                         model: "claude-opus-4-7".into(),

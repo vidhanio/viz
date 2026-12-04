@@ -52,7 +52,7 @@ pub(super) struct ExtractedMedia {
 /// Records a disk-streamed upload from `ContentRequest::UploadStage` in
 /// `blobs`, pre-renders a compact 1024 px preview blob for large raster images,
 /// and grants `principal_key` a temporary stage lease so a subsequent
-/// `thread.launch`, `thread.send`, or `task.delegate` can claim the blob
+/// `thread.launch`, `thread.send`, or `thread.delegate` can claim the blob
 /// without re-sending bytes.
 pub(super) async fn stage_committed(
     workspace: &Workspace,

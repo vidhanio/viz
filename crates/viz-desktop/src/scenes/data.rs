@@ -373,9 +373,9 @@ pub(super) fn preview_plan(entries: Vec<PlanEntry>) -> EntryData {
     ))
 }
 
-/// A shell call to `viz agent`; a spawn prints the task id it made.
+/// A shell call to `viz agent`; a spawn prints the child thread ID.
 pub(super) fn agent_tool(id: &str, args: &str, task: u64, status: ToolCallStatus) -> ToolCall {
-    let task = viz_client::protocol::TaskId::from_u128(u128::from(task));
+    let task = viz_client::protocol::ThreadId::from_u128(u128::from(task));
     let command = format!("viz agent {}", args.replace("TASK", &task.to_string()));
     let mut tool = preview_tool(
         id,

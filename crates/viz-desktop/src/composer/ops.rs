@@ -444,6 +444,7 @@ impl Desktop {
                 .resolve_launch_harness(Some(thread))
                 .map(|runner| runner.id.clone());
             let params = LaunchThread {
+                child: None,
                 placement: viz_client::protocol::Placement {
                     project: thread.project.clone(),
                     worktree: thread.worktree.clone(),

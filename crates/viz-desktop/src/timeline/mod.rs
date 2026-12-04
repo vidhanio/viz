@@ -768,17 +768,17 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
             let shelf = summary.shelf;
             std::mem::discriminant(&shelf).hash(&mut hasher);
         }
-        for task in m.tasks() {
+        for task in m.delegated() {
             if task.parent == selected
                 && matches!(
                     task.status,
-                    viz_client::protocol::TaskStatus::Running
-                        | viz_client::protocol::TaskStatus::Pending
+                    viz_client::protocol::RunStatus::Running
+                        | viz_client::protocol::RunStatus::Queued
                 )
             {
                 task.id.hash(&mut hasher);
                 std::mem::discriminant(&task.status).hash(&mut hasher);
-                task.thread.hash(&mut hasher);
+                task.open_thread().hash(&mut hasher);
             }
         }
         for thread in m.cache().threads() {
@@ -1049,7 +1049,7 @@ fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El
         let key = item.key().to_owned();
         let title = match item {
             TimelineItem::Plan(_) => "Plan",
-            TimelineItem::TaskResult(_) => "Task result",
+            TimelineItem::TaskResult(_) => "Subagent result",
             _ => "Compaction summary",
         };
         let action = rune_kit::Button::new(format!("View full {}", title.to_lowercase()))

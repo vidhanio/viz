@@ -7,6 +7,7 @@ mod blobs;
 mod checkouts;
 pub(crate) mod db;
 pub(crate) mod decisions;
+mod delegations;
 mod drafts;
 mod files;
 mod folders;
@@ -24,7 +25,6 @@ mod scratch;
 mod sessions;
 mod state_dir;
 pub(crate) mod store;
-mod tasks;
 mod thread;
 mod thumbs;
 mod triage;
@@ -44,10 +44,10 @@ use viz_protocol::{EntryId, RunId, ThreadId};
 
 pub(crate) use self::{
     blobs::StagedUpload,
+    delegations::{DelegatedRun, Delegation, Outcome},
     files::FileError,
     notifications::{Change, EntityChange, LiveUpdate, WatchLease},
     reconcile::SweepError,
-    tasks::{Delegation, Outcome, StoredTask},
 };
 use self::{
     db::Database, notifications::Updates, reconcile::ResourceLeases, requests::Requests,
@@ -88,7 +88,7 @@ pub(crate) struct Workspace {
     checks: harnesses::Checks,
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
-    pub(crate) tasks: Arc<Notify>,
+    pub(crate) delegations: Arc<Notify>,
     agent: agent::AgentContext,
     closing: CancellationToken,
     runtime: tokio::runtime::Handle,
@@ -217,7 +217,7 @@ impl Workspace {
             reservations: Arc::new(git::Reservations::default()),
             requests: Arc::new(Requests::default()),
             checks: harnesses::Checks::default(),
-            tasks: Arc::new(Notify::new()),
+            delegations: Arc::new(Notify::new()),
             agent: agent::AgentContext::new(&config.environment, &config.socket),
             closing,
             runtime: tokio::runtime::Handle::current(),
@@ -245,14 +245,14 @@ impl Workspace {
     /// revision it covers.
     pub(crate) async fn snapshot(&self) -> Result<WorkspaceState, Error> {
         let rev = self.revision();
-        let (rows, drafts, records, tasks) = self
+        let (rows, drafts, records, delegated) = self
             .db
             .read(|db| {
                 Ok((
                     store::project_rows(db)?,
                     drafts::list_drafts(db)?,
                     store::thread_rows(db, None, None)?,
-                    tasks::all_tasks(db)?,
+                    delegations::all_children(db)?,
                 ))
             })
             .await?;
@@ -261,7 +261,7 @@ impl Workspace {
             projects: projects(rows).await,
             drafts,
             threads: self.summaries(records).await,
-            tasks,
+            delegated,
         })
     }
 
@@ -792,7 +792,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) projects: Vec<crate::wire::Project>,
     pub(crate) drafts: Vec<viz_protocol::Draft>,
     pub(crate) threads: Vec<crate::wire::ThreadSummary>,
-    pub(crate) tasks: Vec<StoredTask>,
+    pub(crate) delegated: Vec<DelegatedRun>,
 }
 
 /// Projects with their checkouts' Git state, in the user's order.

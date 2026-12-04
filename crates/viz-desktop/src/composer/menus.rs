@@ -1,11 +1,11 @@
 //! Flat base16 completion surface anchored above the composer card for `@`
-//! files, `^` models & thinking levels, `&` threads & tasks, `/` commands,
+//! files, `^` models & thinking levels, `&` threads, `/` commands,
 //! and `$` skills.
 
 use rune::{Color, El, col, icon, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Placement, PopupItem, PopupList};
 use viz_client::protocol::{
-    Attention, FileSearchKind, FileSearchMatch, Shelf, TaskStatus, ThreadStatus,
+    Attention, FileSearchKind, FileSearchMatch, RunStatus, Shelf, ThreadStatus,
 };
 
 use super::COMPLETION_LIST;
@@ -14,7 +14,7 @@ use crate::{
     state::{
         CompletionKind, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry, ThreadMentionKind,
         matching_commands, matching_files, matching_models_counted, matching_skills,
-        matching_threads_and_tasks,
+        matching_threads,
     },
     theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme},
     ui,
@@ -105,7 +105,7 @@ pub(super) fn popup(s: &Desktop, window_width: f32, t: &Theme, layer: &mut Vec<E
                 )
             }
             CompletionKind::Thread => {
-                let items = matching_threads_and_tasks(m, &token.query);
+                let items = matching_threads(m, &token.query);
                 active = completion.highlighted.min(items.len().saturating_sub(1));
                 let now = m.disclosure.tool_clock;
                 let rows = items
@@ -113,13 +113,7 @@ pub(super) fn popup(s: &Desktop, window_width: f32, t: &Theme, layer: &mut Vec<E
                     .enumerate()
                     .map(|(idx, entry)| thread_mention_row(m, idx, entry, idx == active, now, t))
                     .collect();
-                (
-                    "&",
-                    t.accent_text,
-                    "Threads & tasks",
-                    rows,
-                    "No matching threads or delegated tasks.",
-                )
+                ("&", t.accent_text, "Threads", rows, "No matching threads.")
             }
             CompletionKind::Slash => {
                 let commands = matching_commands(m, &token.query, token.range.start == 0);
@@ -263,7 +257,7 @@ fn list(kind: CompletionKind, title: &str, rows: Vec<PopupItem>, active: usize, 
 }
 
 /// Every row of a kind shares one height, since the list is virtual: two
-/// lines for commands, skills, threads and tasks, one for files and models.
+/// lines for commands, skills, threads, one for files and models.
 const fn row_height(kind: CompletionKind) -> f32 {
     match kind {
         CompletionKind::File | CompletionKind::Model => S32,
@@ -455,7 +449,7 @@ fn thinking_chip(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "renders unified thread and delegated-task mention rows"
+    reason = "renders unified thread mention rows for both local and peer threads"
 )]
 fn thread_mention_row(
     m: &crate::state::Model,
@@ -508,22 +502,23 @@ fn thread_mention_row(
             );
             (color, ui::harness_icon(harness_id), project.clone(), badge)
         }
-        ThreadMentionKind::Task {
+        ThreadMentionKind::ChildThread {
             status,
             environment,
             ..
         } => {
             let (color, word, variant) = match status {
-                TaskStatus::Running => (t.delegated, "Running", BadgeVariant::Accent),
-                TaskStatus::Pending => (t.warning, "Queued", BadgeVariant::Subtle),
-                TaskStatus::Completed => (t.success, "Done", BadgeVariant::Neutral),
-                TaskStatus::Failed => (t.danger, "Failed", BadgeVariant::Subtle),
-                TaskStatus::Cancelled => (t.faint, "Stopped", BadgeVariant::Subtle),
+                RunStatus::Running => (t.delegated, "Running", BadgeVariant::Accent),
+                RunStatus::Queued => (t.warning, "Queued", BadgeVariant::Subtle),
+                RunStatus::Completed => (t.success, "Done", BadgeVariant::Neutral),
+                RunStatus::Failed => (t.danger, "Failed", BadgeVariant::Subtle),
+                RunStatus::Interrupted => (t.danger, "Interrupted", BadgeVariant::Subtle),
+                RunStatus::Cancelled => (t.faint, "Stopped", BadgeVariant::Subtle),
             };
             let sub = if m.is_local_env(environment) {
-                Some("Task".to_owned())
+                Some("Subagent".to_owned())
             } else {
-                Some(format!("Task · {environment}"))
+                Some(format!("Subagent · {environment}"))
             };
             (
                 color,

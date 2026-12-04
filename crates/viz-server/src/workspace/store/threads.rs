@@ -336,6 +336,7 @@ pub(in crate::workspace) fn thread_cwd(db: &Connection, thread: ThreadId) -> Res
 }
 
 pub(in crate::workspace) struct NewThread<'a> {
+    pub(in crate::workspace) id: Option<ThreadId>,
     pub(in crate::workspace) harness: &'a str,
     pub(in crate::workspace) checkout: &'a Checkout,
     pub(in crate::workspace) project: Option<&'a str>,
@@ -351,7 +352,7 @@ pub(in crate::workspace) fn create_thread_record(
     new: &NewThread<'_>,
 ) -> Result<ThreadId, Error> {
     reservations.admit_checkout(new.checkout)?;
-    let id = ThreadId::new();
+    let id = new.id.unwrap_or_else(ThreadId::new);
     db.execute(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
             parent_environment, session, updated_at)

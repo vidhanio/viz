@@ -11,7 +11,7 @@ use std::{
 };
 
 use tokio::sync::broadcast;
-use viz_protocol::{LiveDelta, TaskId};
+use viz_protocol::LiveDelta;
 
 use super::{Workspace, store};
 use crate::{
@@ -28,8 +28,8 @@ pub(crate) enum EntityChange {
     ProjectRemoved(String),
     DraftUpsert(viz_protocol::DraftId),
     DraftRemoved(viz_protocol::DraftId),
-    TaskUpsert(TaskId),
-    TaskRemoved(TaskId),
+    ChildUpsert(ThreadId),
+    ChildRemoved(ThreadId),
     Resync,
 }
 
