@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Creates an isolated viz sandbox under /tmp and prints its config path.
+#
+#   config=$(scripts/sandbox)              # new sandbox
+#   config=$(scripts/sandbox /tmp/viz-x)   # reuse or create a named one
+#   cargo run -p viz -- server --config "$config"
+#   cargo run -p viz -- status --config "$config"
+#
+# Pass --config rather than $VIZ_CONFIG: inside a viz harness, $VIZ_SOCKET
+# outranks $VIZ_CONFIG and would reach the real daemon.
+#
+# The config pins the socket, state directory, and working directory inside
+# the sandbox, so nothing touches the real daemon or ~/.local/state/viz. It
+# registers the deterministic echo fixture as the default harness; append real
+# [server.harnesses.*] tables for provider-specific checks. Delete the
+# directory when done (after stopping the server you started).
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Short /tmp paths keep the socket under the sockaddr_un length limit.
+dir=${1:-$(mktemp -d /tmp/viz-dev.XXXXXX)}
+mkdir -p "$dir/state" "$dir/work"
+dir=$(cd "$dir" && pwd)
+config="$dir/config.toml"
+
+if [[ ! -e $config ]]; then
+	cat >"$config" <<EOF
+[client.server]
+socket = "$dir/rpc.sock"
+
+[server]
+environment = "sandbox"
+socket = "$dir/rpc.sock"
+state_dir = "$dir/state"
+cwd = "$dir/work"
+default_harness = "echo"
+
+[server.harnesses.echo]
+name = "Echo fixture"
+command = "python3"
+args = ["$repo/crates/viz/tests/fixtures/echo_acp.py"]
+EOF
+fi
+
+printf '%s\n' "$config"

@@ -12,5 +12,3 @@ node_modules/
 *.sqlite
 *.sqlite-*
 
-# development config and state (see AGENTS.md)
-/.viz.local/
