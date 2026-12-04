@@ -84,7 +84,7 @@ pub struct EnvState {
 pub struct EnvironmentView {
     /// Waiting composer drafts keyed by thread id.
     pub drafts: BTreeMap<ThreadId, DraftData>,
-    pub draft_writes: HashMap<viz_client::protocol::DraftId, super::drafts::DraftWrite>,
+    pub draft_writes: viz_client::core::DraftWrites,
     /// Waiting drafts of threads not yet launched.
     pub launch_drafts: Vec<super::LaunchDraft>,
     /// Per-thread disclosure overrides (`true` = open, `false` = closed).

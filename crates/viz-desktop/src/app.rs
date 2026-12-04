@@ -725,8 +725,10 @@ impl Desktop {
         let Some((id, target)) = self.model.open_draft_target() else {
             return;
         };
+        let failed = self.model.cache().local.draft_writes.failed(id);
         let previous = self.model.composer.draft_target.as_ref();
         if !self.model.composer.draft_dirty
+            && !failed
             && previous.is_none_or(|(_, previous)| *previous == target)
         {
             return;
@@ -739,7 +741,7 @@ impl Desktop {
         };
         let prompt = crate::state::drafts::wire_prompt(&snapshot);
         if crate::state::drafts::is_blank(&prompt) {
-            if self.model.composer.draft_target.take().is_some() {
+            if self.model.composer.draft_target.take().is_some() || failed {
                 self.write_draft_with_delay(id, None, delay);
             }
         } else {
@@ -773,10 +775,11 @@ impl Desktop {
         delay: std::time::Duration,
     ) {
         let ticket = self.model.ticket();
-        self.model.cache_mut().local.draft_writes.insert(
-            id,
-            crate::state::drafts::DraftWrite::pending(ticket, draft.clone()),
-        );
+        self.model
+            .cache_mut()
+            .local
+            .draft_writes
+            .record(id, ticket, draft.clone());
         if self.model.connected() {
             self.spawn_write_draft(id, ticket, draft, delay);
         }
@@ -827,8 +830,7 @@ impl Desktop {
                             .cache_mut()
                             .local
                             .draft_writes
-                            .get_mut(&id)
-                            .is_some_and(|write| write.acknowledge(ticket, rev))
+                            .acknowledge(id, ticket, rev)
                         {
                             desktop.draft_write_tasks.remove(&id);
                         }
@@ -836,8 +838,7 @@ impl Desktop {
                     Err(viz_client::Error::Closed) => {}
                     Err(error) => {
                         let writes = &mut desktop.model.cache_mut().local.draft_writes;
-                        if writes.get(&id).is_some_and(|write| write.ticket == ticket) {
-                            writes.remove(&id);
+                        if writes.fail(id, ticket) {
                             desktop.draft_write_tasks.remove(&id);
                             desktop.show_toast(
                                 tx,

@@ -8,13 +8,10 @@
 //! quitting, and mirror remote server updates live when no local edit is
 //! pending. Slash commands are never saved as drafts.
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use viz_client::{
-    core::{DraftWrite, Ticket, codec, thread_draft},
+    core::{DraftWrite, DraftWrites, Ticket, codec, thread_draft},
     protocol::{
         DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, SaveDraft,
         ThreadId,
@@ -50,13 +47,11 @@ pub(super) struct DraftSync {
     /// Values supplied by the remote launch draft. Local picker and CLI
     /// choices take precedence when a new remote revision arrives.
     pub(super) inherited: DraftLaunch,
-    /// The last write of `synced` failed, so the server may not have it.
-    failed: bool,
     /// When to save the editor's text.
     due: Option<Instant>,
     /// Revision fences for local saves/deletes so our own echoes and stale
     /// broadcasts never clobber newer local edits.
-    writes: HashMap<DraftId, DraftWrite>,
+    writes: DraftWrites,
     tickets: Ticket,
 }
 
@@ -69,14 +64,7 @@ impl DraftSync {
         self.slot = None;
         self.synced = Prompt::default();
         self.inherited = DraftLaunch::default();
-        self.failed = false;
         self.due = None;
-    }
-
-    fn protects(&self, id: DraftId, rev: u64) -> bool {
-        self.writes
-            .get(&id)
-            .is_some_and(|write| write.protects(rev))
     }
 }
 
@@ -91,9 +79,9 @@ impl App {
         if self.draft.slot.is_none() && self.thread.is_none() {
             self.draft.slot = Some(DraftSlot::Launch(DraftId::new()));
         }
-        if self.draft.slot.is_some()
-            && (self.draft.failed || self.draft_prompt() != self.draft.synced)
-        {
+        if self.draft.slot.is_some_and(|slot| {
+            self.draft.writes.failed(slot.id()) || self.draft_prompt() != self.draft.synced
+        }) {
             self.draft.due = Some(Instant::now() + SAVE_DELAY);
         } else {
             self.draft.due = None;
@@ -123,7 +111,7 @@ impl App {
         self.draft.due = None;
         let slot = self.draft.slot?;
         let prompt = self.draft_prompt();
-        if prompt == self.draft.synced && !self.draft.failed {
+        if prompt == self.draft.synced && !self.draft.writes.failed(slot.id()) {
             return None;
         }
         let (id, target) = match slot {
@@ -151,30 +139,27 @@ impl App {
         });
         let job = self.record_draft_write(id, draft);
         self.draft.synced = prompt;
-        self.draft.failed = false;
         Some(job)
     }
 
     /// Records the server revision that acknowledged our draft write.
     pub(super) fn on_draft_synced(&mut self, draft: DraftId, ticket: Ticket, rev: u64) {
-        if let Some(write) = self.draft.writes.get_mut(&draft) {
-            write.acknowledge(ticket, rev);
-        }
+        self.draft.writes.acknowledge(draft, ticket, rev);
     }
 
     /// Replays unacknowledged editor changes once a new connection is ready.
     pub(crate) fn retry_draft_writes(&mut self) {
-        self.draft.writes.retain(|_, write| write.ack.is_none());
+        self.draft.writes.reconnect();
         self.effects.extend(
             self.draft
                 .writes
-                .iter()
-                .map(|(&id, write)| Effect::Job(write_job(id, write))),
+                .pending()
+                .map(|(id, write)| Effect::Job(write_job(id, write))),
         );
     }
 
-    /// Releases the write fence after a failed draft save/delete and flashes
-    /// the error.
+    /// Records a rejected write and flashes the error. Its local intent
+    /// survives snapshots until the next edit or flush retries it.
     pub(super) fn on_draft_failed(
         &mut self,
         draft: DraftId,
@@ -182,25 +167,13 @@ impl App {
         action: &'static str,
         error: &str,
     ) {
-        if self
-            .draft
-            .writes
-            .get(&draft)
-            .is_some_and(|write| write.ticket == ticket)
-        {
-            self.draft.writes.remove(&draft);
-            // Keep the editor's text dirty so the next edit, leave, or quit
-            // writes it again.
-            if self.draft.slot.map(DraftSlot::id) == Some(draft) {
-                self.draft.failed = true;
-            }
+        if self.draft.writes.fail(draft, ticket) {
             self.on_failed(action, error);
         }
     }
 
-    /// Drops acknowledged write fences that `rev` has moved past.
     pub(super) fn prune_draft_writes(&mut self, rev: u64) {
-        self.draft.writes.retain(|_, write| write.protects(rev));
+        self.draft.writes.advance(rev);
     }
 
     /// Saves the current draft and empties the editor for the next thread.
@@ -221,10 +194,16 @@ impl App {
         if self.draft.slot == Some(DraftSlot::Thread(thread)) {
             return;
         }
+        let id = thread_draft(thread);
         let saved = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| workspace.draft(thread_draft(thread)))
+            .draft
+            .writes
+            .intent(id)
+            .unwrap_or_else(|| {
+                self.workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.draft(id))
+            })
             .map(|draft| codec::decode(&draft.prompt))
             .unwrap_or_default();
         self.draft.slot = Some(DraftSlot::Thread(thread));
@@ -244,15 +223,17 @@ impl App {
             return;
         }
         let project = self.settings.project.as_deref();
-        let existing = self.workspace.as_ref().and_then(|workspace| {
-            workspace
-                .drafts()
-                .filter(|draft| match &draft.target {
-                    DraftTarget::Launch(launch) => launch.placement.project.as_deref() == project,
-                    DraftTarget::Thread { .. } => false,
-                })
-                .max_by_key(|draft| draft.updated_at)
-        });
+        let existing = self
+            .workspace
+            .iter()
+            .flat_map(viz_client::workspace::WorkspaceReplica::drafts)
+            .filter(|draft| self.draft.writes.intent(draft.id).is_none())
+            .chain(self.draft.writes.local_drafts())
+            .filter(|draft| match &draft.target {
+                DraftTarget::Launch(launch) => launch.placement.project.as_deref() == project,
+                DraftTarget::Thread { .. } => false,
+            })
+            .max_by_key(|draft| draft.updated_at);
         let launch = existing.and_then(|draft| match &draft.target {
             DraftTarget::Launch(launch) => Some((**launch).clone()),
             DraftTarget::Thread { .. } => None,
@@ -412,17 +393,14 @@ impl App {
     }
 
     fn record_draft_write(&mut self, id: DraftId, draft: Option<Draft>) -> Job {
-        let write = DraftWrite::pending(self.draft.next_ticket(), draft);
-        let job = write_job(id, &write);
-        self.draft.writes.insert(id, write);
-        job
+        let ticket = self.draft.next_ticket();
+        write_job(id, self.draft.writes.record(id, ticket, draft))
     }
 
     fn has_local_pending(&self, id: DraftId, rev: u64) -> bool {
-        self.draft.failed
+        self.draft.writes.protects(id, rev)
             || self.draft.due.is_some()
             || self.draft_prompt() != self.draft.synced
-            || self.draft.protects(id, rev)
     }
 
     fn is_slash_command(&self) -> bool {
@@ -692,6 +670,7 @@ mod tests {
             panic!("expected a save");
         };
         app.on_draft_failed(thread_draft(thread), ticket, "save draft", "failed");
+        app.retry_draft_writes();
         app.sync_draft_from_snapshot(2);
         assert_eq!(app.editor.text(), "server + local");
         let Some(Job::SaveDraft { save, .. }) = app.draft_job() else {

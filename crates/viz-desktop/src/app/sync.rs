@@ -299,11 +299,7 @@ impl Desktop {
             version: payload.version,
         };
         self.model.set_workspace_environment(payload.environment);
-        self.model
-            .cache_mut()
-            .local
-            .draft_writes
-            .retain(|_, write| write.ack.is_none());
+        self.model.cache_mut().local.draft_writes.reconnect();
         self.model.connection.environments = payload.environments;
         let ticket = self.model.ticket();
         crate::model_picker::refresh_harnesses(&mut self.model, ticket, payload.harnesses);
@@ -393,11 +389,7 @@ impl Desktop {
         changes: Vec<WorkspaceChange>,
         tx: Option<&mut Tx>,
     ) {
-        self.model
-            .cache_mut()
-            .local
-            .draft_writes
-            .retain(|_, write| write.protects(rev));
+        self.model.cache_mut().local.draft_writes.advance(rev);
         let mut selected_removed = false;
         let mut fallback = None;
         for change in changes {
@@ -640,9 +632,8 @@ impl Desktop {
             .cache()
             .local
             .draft_writes
-            .iter()
-            .filter(|(_, write)| write.ack.is_none())
-            .map(|(&id, write)| (id, write.ticket, write.draft.clone()))
+            .pending()
+            .map(|(id, write)| (id, write.ticket, write.draft.clone()))
             .collect();
         for (id, ticket, draft) in pending {
             self.spawn_write_draft(id, ticket, draft, std::time::Duration::ZERO);

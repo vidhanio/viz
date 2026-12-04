@@ -21,7 +21,7 @@ pub struct LaunchDraft {
     pub draft: DraftData,
 }
 
-pub use viz_client::core::{DraftWrite, thread_draft};
+pub use viz_client::core::thread_draft;
 
 /// The prompt a draft syncs as: everything but local attachments.
 #[must_use]
@@ -182,18 +182,11 @@ impl Model {
 
     /// Drops acknowledged draft write fences that `rev` has moved past.
     pub fn prune_draft_writes(&mut self, rev: u64) {
-        self.cache_mut()
-            .local
-            .draft_writes
-            .retain(|_, write| write.protects(rev));
+        self.cache_mut().local.draft_writes.advance(rev);
     }
 
     fn protects_draft(&self, id: DraftId, rev: u64) -> bool {
-        self.cache()
-            .local
-            .draft_writes
-            .get(&id)
-            .is_some_and(|write| write.protects(rev))
+        self.cache().local.draft_writes.protects(id, rev)
     }
 
     /// Replaces waiting drafts underneath newer local writes.
@@ -265,13 +258,7 @@ impl Model {
             restored = true;
         }
         let cache = self.cache_mut();
-        let protects = |id| {
-            cache
-                .local
-                .draft_writes
-                .get(&id)
-                .is_some_and(|write| write.protects(rev))
-        };
+        let protects = |id| cache.local.draft_writes.protects(id, rev);
         local_threads.retain(|thread, draft| {
             protects(thread_draft(*thread))
                 || !draft.attachments.is_empty()
@@ -284,10 +271,7 @@ impl Model {
         });
         cache.local.drafts.append(&mut local_threads);
         cache.local.launch_drafts.append(&mut local_launches);
-        cache
-            .local
-            .draft_writes
-            .retain(|_, write| write.protects(rev));
+        cache.local.draft_writes.advance(rev);
         restored
     }
 }
@@ -333,14 +317,9 @@ mod tests {
         // Local in-flight write fences remote updates until rev advances past
         // ack.
         let ticket = model.ticket();
-        model.cache_mut().local.draft_writes.insert(
-            thread_draft(thread),
-            DraftWrite {
-                ticket,
-                draft: None,
-                ack: Some(12),
-            },
-        );
+        let writes = &mut model.cache_mut().local.draft_writes;
+        writes.record(thread_draft(thread), ticket, None);
+        assert!(writes.acknowledge(thread_draft(thread), ticket, 12));
         assert!(!model.upsert_draft(thread_draft_msg(thread, "stale"), 12));
         assert_eq!(model.composer.draft.text, "from tui");
 
