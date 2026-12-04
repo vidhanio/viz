@@ -136,7 +136,7 @@ impl Desktop {
         if !self.model.sidebar.collapsed_shelves.remove(key) {
             self.model.sidebar.collapsed_shelves.insert(key.to_owned());
         }
-        self.save_prefs(self.model.to_prefs());
+        self.save_prefs();
         self.finish_mutation(Some(tx), false);
     }
 
@@ -337,10 +337,7 @@ impl Desktop {
             self.finish_mutation(Some(tx), true);
             return;
         }
-        if !self.model.panels.sidebar.open {
-            self.model.panels.sidebar.open = true;
-            self.widgets.sidebar_pane.set_open(true);
-        }
+        self.widgets.sidebar_pane.set_open(true);
         let known: std::collections::HashSet<&str> = self
             .model
             .cache()
@@ -450,14 +447,11 @@ impl Desktop {
     }
 
     pub fn sidebar_toggle_pane(&mut self, tx: &mut Tx) {
-        self.model.panels.sidebar.open = !self.model.panels.sidebar.open;
-        if !self.model.panels.sidebar.open {
+        self.widgets.sidebar_pane.toggle();
+        if !self.widgets.sidebar_pane.is_open() {
             self.model.sidebar.dismiss_overlays();
         }
-        self.widgets
-            .sidebar_pane
-            .set_open(self.model.panels.sidebar.open);
-        self.save_prefs(self.model.to_prefs());
+        self.save_prefs();
         self.finish_mutation(Some(tx), false);
     }
 

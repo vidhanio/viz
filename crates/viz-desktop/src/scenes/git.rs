@@ -100,8 +100,8 @@ pub fn full(s: &mut Desktop) {
             ],
         },
     });
-    s.model.panels.inspector.open = true;
     s.sync_widgets_from_model();
+    s.widgets.inspector_pane.set_open(true);
 }
 
 pub fn branch(s: &mut Desktop) {

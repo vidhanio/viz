@@ -174,7 +174,7 @@ impl Desktop {
         } else {
             favorites.push(key);
         }
-        self.save_prefs(self.model.to_prefs());
+        self.save_prefs();
         self.finish_mutation(Some(tx), true);
     }
 

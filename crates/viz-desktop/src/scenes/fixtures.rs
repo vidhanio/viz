@@ -305,7 +305,6 @@ pub(super) fn seed_thread_details_subagents(m: &mut Model) {
             size: 200_000,
         });
     }
-    m.panels.inspector.open = true;
 }
 
 pub(super) fn seed_agents(m: &mut Model) {

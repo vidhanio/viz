@@ -181,7 +181,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
-    let pane_changed = sync_sidebar_pane(s, tx) | sync_inspector_pane(s, tx);
+    let pane_changed = s.flush_pane_prefs(tx);
     let zoom = s.widgets.image_zoom.poll(clock, tx);
     let draft_marks_changed = s.refresh_draft_marks()
         || (!s
@@ -235,34 +235,6 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         || completion
         || palette
         || tool_timer
-}
-
-fn sync_sidebar_pane(s: &mut Desktop, tx: &mut Tx) -> bool {
-    if s.widgets.sidebar_pane.is_resizing() {
-        return false;
-    }
-    let open = s.widgets.sidebar_pane.is_open();
-    let width = s.widgets.sidebar_pane.width();
-    let changed =
-        s.model.panels.sidebar.open != open || (s.model.panels.sidebar.width - width).abs() >= 0.5;
-    if changed {
-        s.sidebar_pane_changed(open, width, tx);
-    }
-    changed
-}
-
-fn sync_inspector_pane(s: &mut Desktop, tx: &mut Tx) -> bool {
-    if s.widgets.inspector_pane.is_resizing() {
-        return false;
-    }
-    let open = s.widgets.inspector_pane.is_open();
-    let width = s.widgets.inspector_pane.width();
-    let changed = s.model.panels.inspector.open != open
-        || (s.model.panels.inspector.width - width).abs() >= 0.5;
-    if changed {
-        s.inspector_pane_changed(open, width, tx);
-    }
-    changed
 }
 
 /// Re-derives the completion token after caret moves that change no text

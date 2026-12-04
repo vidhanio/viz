@@ -53,11 +53,7 @@ pub fn view(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El
         return zero_projects_hero(t);
     }
 
-    let sidebar_w = if m.panels.sidebar.open {
-        m.panels.sidebar.width
-    } else {
-        0.0
-    };
+    let sidebar_w = s.widgets.sidebar_pane.shown_width();
     let main_width = (window[0] - sidebar_w).max(320.0);
     let lane_width = CHAT_LANE_PADDING_X
         .mul_add(-2.0, main_width)

@@ -16,18 +16,6 @@ use super::{
 
 /// The window's default size on launch, in points; headless renders use it too.
 pub const WINDOW_SIZE: (f32, f32) = (1240.0, 760.0);
-/// Default sidebar pane width in points.
-pub const SIDEBAR_DEFAULT_WIDTH: f32 = 264.0;
-/// Minimum resizable sidebar width in points.
-pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
-/// Maximum resizable sidebar width in points.
-pub const SIDEBAR_MAX_WIDTH: f32 = 440.0;
-/// Default right-hand inspector pane width in points.
-pub const INSPECTOR_DEFAULT_WIDTH: f32 = 300.0;
-/// Minimum resizable inspector width in points.
-pub const INSPECTOR_MIN_WIDTH: f32 = 240.0;
-/// Maximum resizable inspector width in points.
-pub const INSPECTOR_MAX_WIDTH: f32 = 480.0;
 pub use viz_client::core::{SessionId, Status, ThreadWatch, WatchPhase};
 
 /// Direction the main pane and toolbar title move when switching threads.
@@ -310,47 +298,6 @@ impl SelectionState {
         match &mut self.target {
             ActiveTarget::Draft(draft) => Some(draft),
             _ => None,
-        }
-    }
-}
-
-/// Geometry and open state of a resizable split pane.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PaneLayout {
-    /// Whether the pane is currently expanded.
-    pub open: bool,
-    /// Current width in points.
-    pub width: f32,
-    /// Minimum width in points.
-    pub min: f32,
-    /// Maximum width in points.
-    pub max: f32,
-}
-
-/// Layout geometry for the shell's collapsible side panes.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PanelsState {
-    /// Leading workspace sidebar slot.
-    pub sidebar: PaneLayout,
-    /// Trailing thread inspector and Git changes pane.
-    pub inspector: PaneLayout,
-}
-
-impl Default for PanelsState {
-    fn default() -> Self {
-        Self {
-            sidebar: PaneLayout {
-                open: true,
-                width: SIDEBAR_DEFAULT_WIDTH,
-                min: SIDEBAR_MIN_WIDTH,
-                max: SIDEBAR_MAX_WIDTH,
-            },
-            inspector: PaneLayout {
-                open: false,
-                width: INSPECTOR_DEFAULT_WIDTH,
-                min: INSPECTOR_MIN_WIDTH,
-                max: INSPECTOR_MAX_WIDTH,
-            },
         }
     }
 }

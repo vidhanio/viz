@@ -97,7 +97,6 @@ pub(super) fn undo(s: &mut Desktop) {
 /// indicator dot.
 pub(super) fn collapsed(s: &mut Desktop) {
     seed_triage_workspace(&mut s.model);
-    s.model.panels.sidebar.open = false;
     s.sync_widgets_from_model();
     s.widgets.sidebar_pane.set_open(false);
 }

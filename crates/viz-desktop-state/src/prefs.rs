@@ -3,8 +3,8 @@
 //!
 //! Server-shared state (pins, order, settle, snooze, project settings, unread)
 //! lives in the viz server database. This schema holds only client-local UI
-//! preferences: panel widths, sidebar open state, collapsed shelves, favorite
-//! models, and window geometry.
+//! preferences: pane widths and open states, collapsed shelves, and favorite
+//! models.
 
 use std::collections::BTreeSet;
 
@@ -20,15 +20,6 @@ pub const PREFS_VERSION: u32 = 1;
 #[must_use]
 pub fn default_collapsed_shelves() -> BTreeSet<String> {
     BTreeSet::from([SHELF_SETTLED.to_owned()])
-}
-
-/// Persisted window dimensions in points.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct WindowGeometry {
-    /// Window width in points.
-    pub width: f32,
-    /// Window height in points.
-    pub height: f32,
 }
 
 /// Client-local desktop preferences.
@@ -56,9 +47,6 @@ pub struct Prefs {
     /// User-starred model identifiers (`harness/model` or model id).
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
-    /// Last recorded window size.
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
-    pub window: Option<WindowGeometry>,
 }
 
 impl Default for Prefs {
@@ -71,7 +59,6 @@ impl Default for Prefs {
             inspector_open: None,
             collapsed_shelves: default_collapsed_shelves(),
             favorite_models: Vec::new(),
-            window: None,
         }
     }
 }
@@ -109,9 +96,6 @@ impl Prefs {
         let positive = |value: &f32| value.is_finite() && *value > 0.0;
         self.sidebar_width = self.sidebar_width.filter(positive);
         self.inspector_width = self.inspector_width.filter(positive);
-        self.window = self
-            .window
-            .filter(|window| positive(&window.width) && positive(&window.height));
         let mut seen = BTreeSet::new();
         self.favorite_models
             .retain(|model| seen.insert(model.clone()));

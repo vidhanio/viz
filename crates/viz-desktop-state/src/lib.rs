@@ -71,10 +71,8 @@ pub use self::{
     },
     prefs::Prefs,
     shell::{
-        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, INSPECTOR_DEFAULT_WIDTH,
-        INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, NewThread, PaneSwitch, PanelsState,
-        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SelectionState, SessionId,
-        SidebarEdit, SidebarState, Status, WINDOW_SIZE,
+        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, NewThread, PaneSwitch,
+        SelectionState, SessionId, SidebarEdit, SidebarState, Status, WINDOW_SIZE,
     },
     sidebar::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED, UndoTriage,
@@ -134,8 +132,6 @@ pub struct Model {
     inactive_views: BTreeMap<String, EnvironmentView>,
     /// Active thread or draft and back/forward history.
     pub selection: SelectionState,
-    /// Shell slot visibility, pane widths, and window width.
-    pub panels: PanelsState,
     /// Sidebar filter, mode, collapses, menus, and dialogs.
     pub sidebar: SidebarState,
     /// Composer draft, saved drafts, completions, pickers, and favorites.
@@ -167,7 +163,6 @@ impl Model {
             cache: EnvState::default(),
             inactive_views: BTreeMap::new(),
             selection: SelectionState::default(),
-            panels: PanelsState::default(),
             sidebar: SidebarState::default(),
             composer: ComposerState::default(),
             requests: requests::Requests::default(),
@@ -605,45 +600,16 @@ impl Model {
         }
     }
 
-    /// Applies loaded client preferences onto the model.
+    /// Applies the model-owned preferences (collapsed shelves and favorite
+    /// models) loaded at startup. Pane geometry belongs to the Rune pane
+    /// widgets, which the app restores itself.
     pub fn apply_prefs(&mut self, prefs: &Prefs) {
         self.sidebar
             .collapsed_shelves
             .clone_from(&prefs.collapsed_shelves);
-        if let Some(width) = prefs.sidebar_width {
-            self.panels.sidebar.width = width
-                .round()
-                .clamp(self.panels.sidebar.min, self.panels.sidebar.max);
-        }
-        if let Some(open) = prefs.sidebar_open {
-            self.panels.sidebar.open = open;
-        }
-        if let Some(width) = prefs.inspector_width {
-            self.panels.inspector.width = width
-                .round()
-                .clamp(self.panels.inspector.min, self.panels.inspector.max);
-        }
-        if let Some(open) = prefs.inspector_open {
-            self.panels.inspector.open = open;
-        }
         self.composer
             .favorite_models
             .clone_from(&prefs.favorite_models);
-    }
-
-    /// Projects persistable client preferences from the current model state.
-    #[must_use]
-    pub fn to_prefs(&self) -> Prefs {
-        Prefs {
-            version: prefs::PREFS_VERSION,
-            sidebar_width: Some(self.panels.sidebar.width),
-            sidebar_open: Some(self.panels.sidebar.open),
-            inspector_width: Some(self.panels.inspector.width),
-            inspector_open: Some(self.panels.inspector.open),
-            collapsed_shelves: self.sidebar.collapsed_shelves.clone(),
-            favorite_models: self.composer.favorite_models.clone(),
-            window: None,
-        }
     }
 }
 

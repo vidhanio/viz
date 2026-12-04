@@ -15,10 +15,7 @@ use crate::{
     composer::markdown::DraftOutline,
     motion::Switch,
     prefs::PrefsSaver,
-    state::{
-        DraftCursor, DraftPill, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH,
-        Model, PaneSwitch, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
-    },
+    state::{DraftCursor, DraftPill, Model, PaneSwitch, Prefs},
 };
 
 mod overlays;
@@ -30,6 +27,19 @@ pub use selection::{
     DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, HOME_PROJECT_LIST, HOME_PROJECT_SEARCH,
 };
 pub use toasts::ToastContent;
+
+/// Default sidebar pane width in points.
+const SIDEBAR_DEFAULT_WIDTH: f32 = 264.0;
+/// Minimum resizable sidebar width in points.
+const SIDEBAR_MIN_WIDTH: f32 = 220.0;
+/// Maximum resizable sidebar width in points.
+const SIDEBAR_MAX_WIDTH: f32 = 440.0;
+/// Default right-hand inspector pane width in points.
+const INSPECTOR_DEFAULT_WIDTH: f32 = 300.0;
+/// Minimum resizable inspector width in points.
+const INSPECTOR_MIN_WIDTH: f32 = 240.0;
+/// Maximum resizable inspector width in points.
+const INSPECTOR_MAX_WIDTH: f32 = 480.0;
 
 /// Most decoded inline images [`OpenThreadMedia`] holds for the open thread.
 ///
@@ -124,9 +134,11 @@ pub struct ShellWidgets {
     /// Open file or attachment preview overlay, if any. Its text is tokenized
     /// with `rune_kit::syntax`, so it is view state, not replica state.
     pub file_preview: Option<crate::timeline::file_preview::FilePreview>,
-    /// Resizable, collapsible sidebar pane state.
+    /// Resizable, collapsible sidebar pane: the only runtime copy of its
+    /// open state and width. [`Prefs`] persists it across launches.
     pub sidebar_pane: PaneState,
-    /// Resizable, collapsible right-hand inspector pane state.
+    /// Resizable, collapsible right-hand inspector pane: the only runtime
+    /// copy of its open state and width.
     pub inspector_pane: PaneState,
     /// Coalesced toast stack with hover and hidden-window timer pause.
     pub toasts: ToastStack<ToastContent>,
@@ -218,6 +230,10 @@ pub struct Desktop {
     draft_write_tasks:
         std::collections::HashMap<viz_client::protocol::DraftId, tokio::task::AbortHandle>,
     prefs_saver: Option<PrefsSaver>,
+    /// The preferences last handed to [`Self::prefs_saver`] (or restored).
+    /// `PaneState` has no change callback, so the frame poll compares the
+    /// panes against this snapshot to flush drags and peeks once they settle.
+    persisted: Prefs,
     last_selected: Option<ThreadId>,
     last_window_title: Option<&'static str>,
 }
@@ -230,7 +246,7 @@ impl Desktop {
         session_slot: Arc<OnceLock<SessionHandle>>,
         ui_slot: Arc<OnceLock<AppHandle<Self>>>,
     ) -> Self {
-        Self {
+        let mut desktop = Self {
             model: Model::new(crate::state::time::now_ms()),
             widgets: ShellWidgets::default(),
             session_slot,
@@ -238,9 +254,12 @@ impl Desktop {
             configure_lock: Arc::new(tokio::sync::Mutex::new(())),
             draft_write_tasks: std::collections::HashMap::new(),
             prefs_saver: None,
+            persisted: Prefs::default(),
             last_selected: None,
             last_window_title: None,
-        }
+        };
+        desktop.persisted = desktop.prefs();
+        desktop
     }
 
     /// A detached shell with no server thread behind it, for `AppSpec::init`
@@ -374,7 +393,7 @@ impl Desktop {
                 crate::platform::clear_thread_notification(id);
             }
         }
-        if !self.model.panels.inspector.open {
+        if !self.widgets.inspector_pane.is_open() {
             self.widgets.subagent_hover = None;
         }
         self.sync_open_thread_media();
@@ -394,65 +413,99 @@ impl Desktop {
         }
     }
 
-    /// Loads persisted preferences from `$XDG_STATE_HOME/viz/desktop.json` and
-    /// enables asynchronous debounced saving there.
+    /// Loads persisted preferences from `$XDG_STATE_HOME/viz/desktop.json`
+    /// once at startup and enables asynchronous debounced saving there.
     pub fn restore_prefs(&mut self) {
         let Some(path) = crate::prefs::default_path() else {
             return;
         };
         let prefs = crate::prefs::load(&path);
         self.prefs_saver = Some(PrefsSaver::spawn(path));
-        self.model.apply_prefs(&prefs);
-        self.widgets
-            .sidebar_pane
-            .set_width(self.model.panels.sidebar.width);
-        self.widgets
-            .sidebar_pane
-            .set_open(self.model.panels.sidebar.open);
-        self.widgets
-            .inspector_pane
-            .set_width(self.model.panels.inspector.width);
-        self.widgets
-            .inspector_pane
-            .set_open(self.model.panels.inspector.open);
+        self.apply_prefs(&prefs);
         self.finish_mutation(None, false);
     }
 
-    /// Updates persisted sidebar open/width state after the pane resizes or
-    /// toggles.
-    pub fn sidebar_pane_changed(&mut self, open: bool, width: f32, tx: &mut Tx) {
-        let changed = self.model.panels.sidebar.open != open
-            || (self.model.panels.sidebar.width - width).abs() >= 0.5;
-        if changed {
-            self.model.panels.sidebar.open = open;
-            if !open {
-                self.model.sidebar.dismiss_overlays();
+    /// Applies loaded preferences: model-owned ones to the model, geometry
+    /// to the panes (which clamp and round it).
+    fn apply_prefs(&mut self, prefs: &Prefs) {
+        self.model.apply_prefs(prefs);
+        let panes = [
+            (
+                &mut self.widgets.sidebar_pane,
+                prefs.sidebar_width,
+                prefs.sidebar_open,
+            ),
+            (
+                &mut self.widgets.inspector_pane,
+                prefs.inspector_width,
+                prefs.inspector_open,
+            ),
+        ];
+        for (pane, width, open) in panes {
+            if let Some(width) = width {
+                pane.set_width(width);
             }
-            self.model.panels.sidebar.width = width
-                .round()
-                .clamp(self.model.panels.sidebar.min, self.model.panels.sidebar.max);
-            self.save_prefs(self.model.to_prefs());
-            self.finish_mutation(Some(tx), false);
+            if let Some(open) = open {
+                pane.set_open(open);
+            }
+        }
+        self.persisted = self.prefs();
+    }
+
+    /// Snapshot of every client-local preference: pane geometry from the
+    /// Rune panes, shelves and favorites from the model.
+    fn prefs(&self) -> Prefs {
+        let (sidebar, inspector) = (&self.widgets.sidebar_pane, &self.widgets.inspector_pane);
+        Prefs {
+            version: crate::state::prefs::PREFS_VERSION,
+            sidebar_width: Some(sidebar.width()),
+            sidebar_open: Some(sidebar.is_open()),
+            inspector_width: Some(inspector.width()),
+            inspector_open: Some(inspector.is_open()),
+            collapsed_shelves: self.model.sidebar.collapsed_shelves.clone(),
+            favorite_models: self.model.composer.favorite_models.clone(),
         }
     }
 
-    /// Updates persisted inspector open/width state after the pane resizes or
-    /// toggles.
-    pub fn inspector_pane_changed(&mut self, open: bool, width: f32, tx: &mut Tx) {
-        let changed = self.model.panels.inspector.open != open
-            || (self.model.panels.inspector.width - width).abs() >= 0.5;
-        if changed {
-            self.model.panels.inspector.open = open;
-            if !open {
-                self.widgets.subagent_hover = None;
-            }
-            self.model.panels.inspector.width = width.round().clamp(
-                self.model.panels.inspector.min,
-                self.model.panels.inspector.max,
-            );
-            self.save_prefs(self.model.to_prefs());
-            self.finish_mutation(Some(tx), true);
+    /// Persists the current preferences when they differ from the last
+    /// saved snapshot.
+    pub(crate) fn save_prefs(&mut self) {
+        let prefs = self.prefs();
+        if prefs == self.persisted {
+            return;
         }
+        if let Some(saver) = &self.prefs_saver {
+            saver.enqueue(prefs.clone());
+        }
+        self.persisted = prefs;
+    }
+
+    /// Flushes pane geometry that changed inside Rune (an edge drag, a
+    /// collapse past the minimum, a docked peek) once no drag is in
+    /// progress, and reacts to a pane that closed that way. Returns whether
+    /// anything changed.
+    pub(crate) fn flush_pane_prefs(&mut self, tx: &mut Tx) -> bool {
+        let (sidebar, inspector) = (&self.widgets.sidebar_pane, &self.widgets.inspector_pane);
+        if sidebar.is_resizing() || inspector.is_resizing() {
+            return false;
+        }
+        let saved = &self.persisted;
+        let sidebar_changed = saved.sidebar_open != Some(sidebar.is_open())
+            || saved.sidebar_width != Some(sidebar.width());
+        let inspector_changed = saved.inspector_open != Some(inspector.is_open())
+            || saved.inspector_width != Some(inspector.width());
+        if !sidebar_changed && !inspector_changed {
+            return false;
+        }
+        if sidebar_changed && !sidebar.is_open() {
+            self.model.sidebar.dismiss_overlays();
+        }
+        if inspector_changed && !inspector.is_open() {
+            self.widgets.subagent_hover = None;
+        }
+        self.save_prefs();
+        self.finish_mutation(Some(tx), !sidebar_changed);
+        true
     }
 
     /// Toggles the right-hand inspector pane open or closed.
@@ -460,14 +513,12 @@ impl Desktop {
         if self.model.selection.selected().is_none() {
             return;
         }
-        let open = !self.model.panels.inspector.open;
-        self.model.panels.inspector.open = open;
+        self.widgets.inspector_pane.toggle();
         self.model.git.popup = None;
-        self.widgets.inspector_pane.set_open(open);
-        if !open {
+        if !self.widgets.inspector_pane.is_open() {
             self.widgets.subagent_hover = None;
         }
-        self.save_prefs(self.model.to_prefs());
+        self.save_prefs();
         self.finish_mutation(Some(tx), true);
     }
 
@@ -476,11 +527,10 @@ impl Desktop {
         if self.model.selection.selected().is_none() {
             return;
         }
-        if !self.model.panels.inspector.open {
-            self.model.panels.inspector.open = true;
-            self.model.git.popup = None;
+        if !self.widgets.inspector_pane.is_open() {
             self.widgets.inspector_pane.set_open(true);
-            self.save_prefs(self.model.to_prefs());
+            self.model.git.popup = None;
+            self.save_prefs();
             self.finish_mutation(Some(tx), true);
         }
     }
@@ -592,18 +642,6 @@ impl Desktop {
         self.widgets.model_query.focused =
             self.model.composer.open_picker == Some(crate::state::Picker::Model);
 
-        self.widgets
-            .sidebar_pane
-            .set_width(self.model.panels.sidebar.width);
-        self.widgets
-            .sidebar_pane
-            .set_open(self.model.panels.sidebar.open);
-        self.widgets
-            .inspector_pane
-            .set_width(self.model.panels.inspector.width);
-        self.widgets
-            .inspector_pane
-            .set_open(self.model.panels.inspector.open);
         crate::timeline::sync_rows(self);
         self.sync_sidebar_outline();
     }
@@ -671,12 +709,6 @@ impl Desktop {
         };
         let image = cache.load_mime(bytes, media_type, 1024.0, 2.0);
         self.widgets.open_thread_media.insert(id, image);
-    }
-
-    pub(crate) fn save_prefs(&self, prefs: crate::state::Prefs) {
-        if let Some(saver) = &self.prefs_saver {
-            saver.enqueue(prefs);
-        }
     }
 
     /// Returns the decoded thumbnail image handle for an image attachment, if
@@ -893,5 +925,34 @@ pub const fn motion_switch(switch: PaneSwitch) -> Switch {
         PaneSwitch::Into => Switch::Into,
         PaneSwitch::Out => Switch::Out,
         PaneSwitch::Fade => Switch::Fade,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saved geometry clamps into each pane's range, and what the panes
+    /// then hold survives a restart unchanged.
+    #[test]
+    fn pane_prefs_clamp_and_survive_a_restart() {
+        let mut first = Desktop::detached();
+        first.apply_prefs(&Prefs {
+            sidebar_width: Some(900.0),
+            sidebar_open: Some(false),
+            inspector_width: Some(300.4),
+            inspector_open: Some(true),
+            ..Prefs::default()
+        });
+        assert_eq!(first.widgets.sidebar_pane.width(), SIDEBAR_MAX_WIDTH);
+        assert!(!first.widgets.sidebar_pane.is_open());
+        assert_eq!(first.widgets.inspector_pane.width(), 300.0);
+        assert!(first.widgets.inspector_pane.is_open());
+
+        let saved = Prefs::from_bytes(first.prefs().to_json().as_bytes());
+        let mut second = Desktop::detached();
+        second.apply_prefs(&saved);
+        assert_eq!(second.widgets.sidebar_pane, first.widgets.sidebar_pane);
+        assert_eq!(second.widgets.inspector_pane, first.widgets.inspector_pane);
     }
 }

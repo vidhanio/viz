@@ -819,10 +819,7 @@ impl Desktop {
             .map(|item| item.path.clone());
         if let Some(path) = found {
             self.model.sidebar.project_filter = crate::state::ProjectFilter::Project(path);
-            if !self.model.panels.sidebar.open {
-                self.model.panels.sidebar.open = true;
-                self.widgets.sidebar_pane.set_open(true);
-            }
+            self.widgets.sidebar_pane.set_open(true);
             self.finish_mutation(Some(tx), false);
         } else {
             self.show_toast(

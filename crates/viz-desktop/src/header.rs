@@ -94,10 +94,10 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
                 .shortcut(Bind::Inspector.label())
                 .variant(rune_kit::IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .expanded(m.panels.inspector.open)
+                .expanded(s.widgets.inspector_pane.is_open())
                 .on_press_tx(|s: &mut Desktop, tx| s.inspector_toggle_pane(tx))
                 .build(&t.k)
-                .a11y_value(if m.panels.inspector.open {
+                .a11y_value(if s.widgets.inspector_pane.is_open() {
                     "Open"
                 } else {
                     "Closed"

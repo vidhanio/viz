@@ -117,6 +117,7 @@ fn subagents(s: &mut Desktop) {
 fn thread_details_subagents(s: &mut Desktop) {
     fixtures::seed_thread_details_subagents(&mut s.model);
     s.sync_widgets_from_model();
+    s.widgets.inspector_pane.set_open(true);
 }
 
 fn agents(s: &mut Desktop) {
