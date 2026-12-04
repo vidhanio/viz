@@ -144,15 +144,6 @@ impl Model {
             Overlay::HoverCard => sidebar.hover_card = None,
         }
     }
-
-    /// Closes every open overlay except `keep`, as opening a modal does.
-    pub fn close_overlays_except(&mut self, keep: Option<Overlay>, file_preview: bool) {
-        for overlay in self.overlays(file_preview) {
-            if Some(overlay) != keep {
-                self.close_overlay(overlay);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

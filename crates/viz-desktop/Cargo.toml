@@ -26,7 +26,6 @@ viz-client.workspace = true
 viz-draft-markdown.workspace = true
 viz-transcript.workspace = true
 viz-config.workspace = true
-viz-desktop-state.workspace = true
 viz-desktop-ui.workspace = true
 
 [target.'cfg(windows)'.dependencies]

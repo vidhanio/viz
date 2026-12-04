@@ -105,7 +105,7 @@ impl Model {
             self.composer.draft = merged(Some(local), &draft.prompt);
             if let DraftTarget::Launch(launch) = draft.target {
                 self.selection.target =
-                    crate::shell::ActiveTarget::Draft(Box::new(new_thread_from(draft.id, *launch)));
+                    super::shell::ActiveTarget::Draft(Box::new(new_thread_from(draft.id, *launch)));
             }
             return true;
         }
@@ -203,7 +203,7 @@ impl Model {
                     let local = std::mem::take(&mut self.composer.draft);
                     self.composer.draft = merged(Some(local), &draft.prompt);
                     if let DraftTarget::Launch(launch) = draft.target {
-                        self.selection.target = crate::shell::ActiveTarget::Draft(Box::new(
+                        self.selection.target = super::shell::ActiveTarget::Draft(Box::new(
                             new_thread_from(draft.id, *launch),
                         ));
                     }
@@ -269,7 +269,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{DraftAttachment, shell::ActiveTarget};
+    use crate::state::{DraftAttachment, shell::ActiveTarget};
 
     fn thread_draft_msg(thread: ThreadId, text: &str) -> Draft {
         Draft {

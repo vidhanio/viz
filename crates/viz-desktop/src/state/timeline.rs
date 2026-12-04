@@ -12,14 +12,14 @@ use super::Model;
 #[derive(Debug, Clone, Copy)]
 pub enum AttachmentRead {
     Inline(super::Ticket),
-    Preview(crate::Ticket),
+    Preview(super::Ticket),
 }
 
 /// User action waiting for a full entry download.
 #[derive(Debug, Clone, Copy)]
 pub enum EntryAction {
     CopyPrompt,
-    Preview(crate::Ticket),
+    Preview(super::Ticket),
 }
 
 /// Client-side timeline UI state persisted in session memory across thread

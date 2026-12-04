@@ -102,7 +102,6 @@ viz-acp = { path = "crates/viz-acp" }
 viz-client = { path = "crates/viz-client" }
 viz-config = { path = "crates/viz-config" }
 viz-desktop = { path = "crates/viz-desktop" }
-viz-desktop-state = { path = "crates/viz-desktop-state" }
 viz-desktop-ui = { path = "crates/viz-desktop-ui" }
 viz-draft-markdown = { path = "crates/viz-draft-markdown" }
 viz-git = { path = "crates/viz-git" }

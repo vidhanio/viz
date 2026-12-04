@@ -1,4 +1,4 @@
-//! Plain client-side state structs stored inside [`crate::Model`].
+//! Plain client-side state structs stored inside [`super::Model`].
 //!
 //! Zero Rune types, channels, or I/O handles live here.
 

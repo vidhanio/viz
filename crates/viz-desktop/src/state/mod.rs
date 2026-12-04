@@ -1,9 +1,10 @@
-//! Pure domain and client state for `viz-desktop`.
+//! The desktop's screen state and its derivations: the environment replica
+//! view, selection, composer, pickers, and sidebar, as plain data with pure
+//! projections.
 //!
-//! This crate does not depend on Rune or Tokio, and nothing in it performs
-//! I/O; the separate crate makes that a compiler-enforced boundary. Every
-//! state container is plain data and every projection or derivation is a pure
-//! function.
+//! Rules a terminal client would need too (launch settings, submissions,
+//! watches, drafts, ranking, presentation text) belong in `viz-client` or
+//! `viz-transcript`, not here.
 
 pub mod cache;
 pub mod completion;

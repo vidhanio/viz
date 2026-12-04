@@ -7120,21 +7120,10 @@ dependencies = [
  "uuid",
  "viz-client",
  "viz-config",
- "viz-desktop-state",
  "viz-desktop-ui",
  "viz-draft-markdown",
  "viz-transcript",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "viz-desktop-state"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "viz-client",
- "viz-transcript",
 ]
 
 [[package]]

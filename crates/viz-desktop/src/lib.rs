@@ -38,6 +38,7 @@ mod requests;
 mod scenes;
 mod shell;
 mod sidebar;
+mod state;
 
 mod timeline;
 
@@ -51,7 +52,6 @@ use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
 use viz_client::{Endpoint, SessionHandle};
 use viz_config::Component;
-use viz_desktop_state as state;
 use viz_desktop_ui::{keymap, motion, theme, ui};
 
 use crate::{
