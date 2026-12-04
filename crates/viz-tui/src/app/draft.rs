@@ -16,12 +16,12 @@ use std::{
 use viz_client::{
     core::{DraftWrite, Ticket, thread_draft},
     protocol::{
-        DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Placement, Prompt, SaveDraft,
-        ThreadId,
+        DeleteDraft, Draft, DraftId, DraftLaunch, DraftTarget, Placement, SaveDraft, ThreadId,
     },
 };
 
 use super::{App, Effect, Job};
+use crate::completion::{Mention, decode_prompt};
 
 /// Quiet time after the last edit before saving.
 const SAVE_DELAY: Duration = Duration::from_millis(350);
@@ -47,6 +47,8 @@ pub(super) struct DraftSync {
     slot: Option<DraftSlot>,
     /// The text the server last received for `slot`.
     synced: String,
+    /// The last write of `synced` failed, so the server may not have it.
+    failed: bool,
     /// When to save the editor's text.
     due: Option<Instant>,
     /// Revision fences for local saves/deletes so our own echoes and stale
@@ -63,6 +65,7 @@ impl DraftSync {
     fn reset_slot(&mut self) {
         self.slot = None;
         self.synced.clear();
+        self.failed = false;
         self.due = None;
     }
 
@@ -84,7 +87,9 @@ impl App {
         if self.draft.slot.is_none() && self.thread.is_none() {
             self.draft.slot = Some(DraftSlot::Launch(DraftId::new()));
         }
-        if self.draft.slot.is_some() && self.draft_text() != self.draft.synced {
+        if self.draft.slot.is_some()
+            && (self.draft.failed || self.draft_text() != self.draft.synced)
+        {
             self.draft.due = Some(Instant::now() + SAVE_DELAY);
         } else {
             self.draft.due = None;
@@ -114,7 +119,7 @@ impl App {
         self.draft.due = None;
         let slot = self.draft.slot?;
         let text = self.draft_text();
-        if text == self.draft.synced {
+        if text == self.draft.synced && !self.draft.failed {
             return None;
         }
         let (id, target) = match slot {
@@ -137,11 +142,12 @@ impl App {
         let draft = (!text.trim().is_empty()).then(|| Draft {
             id,
             target,
-            prompt: Prompt::new(text.clone()),
+            prompt: crate::completion::encode_prompt(&text, &self.mentions, &[]),
             updated_at: now_ms(),
         });
         let job = self.record_draft_write(id, draft);
         self.draft.synced = text;
+        self.draft.failed = false;
         Some(job)
     }
 
@@ -179,6 +185,11 @@ impl App {
             .is_some_and(|write| write.ticket == ticket)
         {
             self.draft.writes.remove(&draft);
+            // Keep the editor's text dirty so the next edit, leave, or quit
+            // writes it again.
+            if self.draft.slot.map(DraftSlot::id) == Some(draft) {
+                self.draft.failed = true;
+            }
             self.on_failed(action, error);
         }
     }
@@ -207,17 +218,17 @@ impl App {
         if self.draft.slot == Some(DraftSlot::Thread(thread)) {
             return;
         }
-        let saved = self
+        let (saved, mentions) = self
             .workspace
             .as_ref()
             .and_then(|workspace| workspace.draft(thread_draft(thread)))
-            .map(|draft| draft.prompt.display_text())
+            .map(|draft| decode_prompt(&draft.prompt))
             .unwrap_or_default();
         self.draft.slot = Some(DraftSlot::Thread(thread));
         self.draft.synced.clone_from(&saved);
         self.draft.due = None;
         if self.editor.is_empty() {
-            self.editor.set_text(saved);
+            self.set_editor_draft(saved, mentions);
         } else {
             self.track_draft();
         }
@@ -239,15 +250,22 @@ impl App {
                 })
                 .max_by_key(|draft| draft.updated_at)
         });
-        let (id, saved) = existing.map_or_else(
-            || (DraftId::new(), String::new()),
-            |draft| (draft.id, draft.prompt.display_text()),
+        let launch = existing.and_then(|draft| match &draft.target {
+            DraftTarget::Launch(launch) => Some((**launch).clone()),
+            DraftTarget::Thread { .. } => None,
+        });
+        let (id, (saved, mentions)) = existing.map_or_else(
+            || (DraftId::new(), (String::new(), Vec::new())),
+            |draft| (draft.id, decode_prompt(&draft.prompt)),
         );
+        if let Some(launch) = launch {
+            self.adopt_launch(launch);
+        }
         self.draft.slot = Some(DraftSlot::Launch(id));
         self.draft.synced.clone_from(&saved);
         self.draft.due = None;
         if self.editor.is_empty() && !saved.is_empty() {
-            self.editor.set_text(saved);
+            self.set_editor_draft(saved, mentions);
         } else if !self.editor.is_empty() {
             self.track_draft();
         }
@@ -315,12 +333,34 @@ impl App {
         if !matched || self.has_local_pending(draft.id, rev) {
             return;
         }
-        let incoming = draft.prompt.display_text();
+        let (incoming, mentions) = decode_prompt(&draft.prompt);
         self.draft.synced.clone_from(&incoming);
         if self.editor.text() != incoming {
-            self.editor.set_text(incoming);
-            self.mentions.clear();
-            self.completion = None;
+            self.set_editor_draft(incoming, mentions);
+        }
+    }
+
+    /// Shows a saved draft in the editor with the mentions that keep its
+    /// references.
+    fn set_editor_draft(&mut self, text: String, mentions: Vec<Mention>) {
+        self.editor.set_text(text);
+        self.mentions = mentions;
+        self.completion = None;
+    }
+
+    /// Takes a pre-launch draft's launch target for fields the user has not
+    /// set, so a draft started elsewhere launches where it was meant to and
+    /// is saved back unchanged. Explicit settings (command-line flags, or a
+    /// choice made here) win.
+    fn adopt_launch(&mut self, launch: DraftLaunch) {
+        let settings = &mut self.settings;
+        let placement = launch.placement;
+        settings.harness = settings.harness.take().or(placement.harness);
+        settings.model = settings.model.take().or(placement.model);
+        settings.thinking = settings.thinking.take().or(placement.thinking);
+        settings.worktree = settings.worktree.take().or(placement.worktree);
+        for (id, value) in launch.options {
+            settings.options.entry(id).or_insert(value);
         }
     }
 
@@ -393,7 +433,7 @@ fn write_job(id: DraftId, write: &DraftWrite) -> Job {
 
 #[cfg(test)]
 mod tests {
-    use viz_client::protocol::{WorkspaceChange, WorkspaceSnapshot};
+    use viz_client::protocol::{Prompt, PromptRef, WorkspaceChange, WorkspaceSnapshot};
 
     use super::*;
     use crate::app::{Context, Settings};
@@ -510,6 +550,83 @@ mod tests {
                 ..
             })] if *draft == id
         ));
+    }
+
+    #[test]
+    fn editing_a_desktop_launch_draft_keeps_its_references_and_target() {
+        let mut app = App::new(
+            Context {
+                same_host: true,
+                hostname: "box".into(),
+                environment: "test".into(),
+                cwd: "/tmp".into(),
+            },
+            Settings {
+                project: Some("/tmp/repo".into()),
+                model: Some("cli-model".into()),
+                ..Settings::default()
+            },
+        );
+        let mut prompt = Prompt::new(String::new());
+        let file = prompt.reference(
+            "@main.rs",
+            PromptRef::File {
+                path: "main.rs".into(),
+                directory: false,
+            },
+        );
+        let skill = prompt.reference(
+            "$review",
+            PromptRef::Skill {
+                name: "review".into(),
+            },
+        );
+        prompt.text = format!("check {file} with {skill}");
+        let placement = Placement {
+            project: Some("/tmp/repo".into()),
+            worktree: None,
+            harness: Some("codex".into()),
+            model: Some("desktop-model".into()),
+            thinking: Some("high".into()),
+        };
+        app.workspace = Some(viz_client::workspace::WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                threads: Vec::new(),
+                tasks: Vec::new(),
+                drafts: vec![Draft {
+                    id: DraftId::new(),
+                    target: DraftTarget::Launch(Box::new(DraftLaunch {
+                        placement,
+                        remote_base: false,
+                        options: std::collections::BTreeMap::new(),
+                    })),
+                    prompt: prompt.clone(),
+                    updated_at: 100,
+                }],
+            },
+        ));
+        app.take_effects();
+        app.load_launch_draft();
+        assert_eq!(app.editor.text(), "check @main.rs with $review");
+
+        app.editor.insert(" please");
+        app.track_draft();
+        let Some(Job::SaveDraft { save, .. }) = app.draft_job() else {
+            panic!("expected launch draft save");
+        };
+        assert_eq!(save.draft.prompt.refs, prompt.refs);
+        let DraftTarget::Launch(launch) = &save.draft.target else {
+            panic!("expected a launch draft");
+        };
+        assert_eq!(launch.placement.harness.as_deref(), Some("codex"));
+        assert_eq!(launch.placement.thinking.as_deref(), Some("high"));
+        assert_eq!(
+            launch.placement.model.as_deref(),
+            Some("cli-model"),
+            "an explicit setting wins over the draft's"
+        );
     }
 
     #[test]

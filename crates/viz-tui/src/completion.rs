@@ -399,6 +399,57 @@ pub fn encode_prompt(text: &str, mentions: &[Mention], attachments: &[DraftAttac
     prompt
 }
 
+/// Decodes a saved [`Prompt`] into editor text and the mentions that
+/// [`encode_prompt`] turns back into the same references.
+///
+/// Each reference's label gets its sigil in the editor (`@path`, `$skill`,
+/// `^model`, `&thread`) so the encoder finds it again. References the editor
+/// cannot type (links, environments, attachments, whose bytes stay with the
+/// client that attached them) keep only their label: an explicit, visible
+/// degradation rather than a silent one.
+pub fn decode_prompt(prompt: &Prompt) -> (String, Vec<Mention>) {
+    let draft = viz_client::core::codec::decode(prompt);
+    let mut text = String::new();
+    let mut mentions: Vec<Mention> = Vec::new();
+    let mut end = 0;
+    let mut pills: Vec<_> = draft.pills.iter().collect();
+    pills.sort_by_key(|pill| pill.range.start);
+    for pill in pills {
+        let (Some(before), Some(label)) = (
+            draft.text.get(end..pill.range.start),
+            draft.text.get(pill.range.clone()),
+        ) else {
+            continue;
+        };
+        text.push_str(before);
+        end = pill.range.end;
+        let target = &pill.reference.target;
+        let sigil = match target {
+            PromptRef::File { .. } => '@',
+            PromptRef::Skill { .. } => '$',
+            PromptRef::Model { .. } => '^',
+            PromptRef::Thread { .. } | PromptRef::Task { .. } => '&',
+            _ => {
+                text.push_str(label);
+                continue;
+            }
+        };
+        let name = label.strip_prefix(sigil).unwrap_or(label);
+        text.push(sigil);
+        text.push_str(name);
+        let mention = Mention {
+            sigil,
+            text: name.to_owned(),
+            target: target.clone(),
+        };
+        if !mentions.contains(&mention) {
+            mentions.push(mention);
+        }
+    }
+    text.push_str(draft.text.get(end..).unwrap_or_default());
+    (text, mentions)
+}
+
 /// Current selected model wire value for a harness from its options or thread.
 pub fn active_model_value<'a>(
     options: &'a [ConfigOption],
@@ -611,5 +662,42 @@ mod tests {
         assert_eq!(empty.len(), 2, "current thread excluded on empty query");
         let filtered = match_threads_and_tasks("auth", Some(&workspace), Some(t1));
         assert_eq!(filtered.len(), 2);
+    }
+
+    #[test]
+    fn decoded_drafts_encode_back_to_their_references() {
+        let thread = viz_client::protocol::ThreadId::from_u128(7);
+        let mentions = vec![
+            Mention {
+                sigil: '@',
+                text: "src/main.rs".into(),
+                target: PromptRef::File {
+                    path: "src/main.rs".into(),
+                    directory: false,
+                },
+            },
+            Mention {
+                sigil: '$',
+                text: "review".into(),
+                target: PromptRef::Skill {
+                    name: "review".into(),
+                },
+            },
+            Mention {
+                sigil: '&',
+                text: "Fix export".into(),
+                target: PromptRef::Thread { thread },
+            },
+        ];
+        let saved = encode_prompt(
+            "fix @src/main.rs with $review like &Fix export does",
+            &mentions,
+            &[],
+        );
+        let (text, decoded) = decode_prompt(&saved);
+        assert_eq!(text, "fix @src/main.rs with $review like &Fix export does");
+        let again = encode_prompt(&format!("{text} now"), &decoded, &[]);
+        assert_eq!(again.refs, saved.refs);
+        assert_eq!(again.text, format!("{} now", saved.text));
     }
 }
