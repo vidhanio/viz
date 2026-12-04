@@ -343,22 +343,6 @@ impl ContextMenu {
             submenu: None,
         }
     }
-
-    /// Creates a context menu with `submenu` expanded for scene previews.
-    #[must_use]
-    #[cfg(debug_assertions)]
-    pub const fn preview(
-        target: ContextMenuTarget,
-        x: f32,
-        y: f32,
-        submenu: Option<ContextSubmenu>,
-    ) -> Self {
-        Self {
-            target,
-            point: (x, y),
-            submenu,
-        }
-    }
 }
 
 /// Modal rename or confirmation edit initiated from the sidebar or palette.

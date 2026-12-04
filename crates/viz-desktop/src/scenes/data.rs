@@ -127,6 +127,11 @@ pub(super) fn thread_state() -> ThreadState {
 }
 
 pub(super) fn transcript(attachments: &[&str]) -> Transcript {
+    let page = sample_page(attachments);
+    Transcript::from_entries(&page.entries, page.before)
+}
+
+pub(super) fn sample_page(attachments: &[&str]) -> viz_client::protocol::EntryPage {
     let mut prompt =
         viz_client::protocol::Prompt::new("Make the markdown export preserve a final newline.");
     for &name in attachments {
@@ -136,7 +141,7 @@ pub(super) fn transcript(attachments: &[&str]) -> Transcript {
             mime: "image/png".into(),
         });
     }
-    preview_thread(
+    preview_page(
         [
             EntryData::Prompt {
                 prompt,
@@ -294,6 +299,14 @@ pub(super) fn preview_thread(
     entries: impl IntoIterator<Item = EntryData>,
     before: Option<EntryId>,
 ) -> Transcript {
+    let page = preview_page(entries, before);
+    Transcript::from_entries(&page.entries, page.before)
+}
+
+fn preview_page(
+    entries: impl IntoIterator<Item = EntryData>,
+    before: Option<EntryId>,
+) -> viz_client::protocol::EntryPage {
     let entries = (1_u64..)
         .zip(entries)
         .map(|(id, data)| Entry {
@@ -302,7 +315,11 @@ pub(super) fn preview_thread(
             data,
         })
         .collect::<Vec<_>>();
-    Transcript::from_entries(&entries, before)
+    viz_client::protocol::EntryPage {
+        entries,
+        before,
+        after: None,
+    }
 }
 
 pub(super) fn prompt(text: &str) -> EntryData {

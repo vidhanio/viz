@@ -101,73 +101,6 @@ impl CompletionState {
     pub fn matches(&self, token: &CompletionToken) -> bool {
         self.token.as_ref() == Some(token)
     }
-
-    /// Seeds a slash-command completion state for preview scenes.
-    #[cfg(debug_assertions)]
-    pub fn preview_slash(&mut self, query: &str, highlighted: usize) {
-        self.reset();
-        self.token = Some(CompletionToken {
-            kind: CompletionKind::Slash,
-            range: 0..query.len() + 1,
-            query: query.to_owned(),
-        });
-        self.highlighted = highlighted;
-    }
-
-    /// Seeds a `@` file completion state for preview scenes.
-    #[cfg(debug_assertions)]
-    pub fn preview_files(&mut self, query: &str, files: Vec<FileSearchMatch>, highlighted: usize) {
-        self.reset();
-        self.token = Some(CompletionToken {
-            kind: CompletionKind::File,
-            range: 0..query.len() + 1,
-            query: query.to_owned(),
-        });
-        self.files = Some(Ok(files));
-        self.highlighted = highlighted;
-    }
-
-    /// Seeds a `^` model + thinking completion state for preview scenes.
-    #[cfg(debug_assertions)]
-    pub fn preview_models(
-        &mut self,
-        query: &str,
-        highlighted: usize,
-        thinking_index: Option<usize>,
-    ) {
-        self.reset();
-        self.token = Some(CompletionToken {
-            kind: CompletionKind::Model,
-            range: 0..query.len() + 1,
-            query: query.to_owned(),
-        });
-        self.highlighted = highlighted;
-        self.thinking_index = thinking_index;
-    }
-
-    /// Seeds a `&` thread and task completion state for preview scenes.
-    #[cfg(debug_assertions)]
-    pub fn preview_threads(&mut self, query: &str, highlighted: usize) {
-        self.reset();
-        self.token = Some(CompletionToken {
-            kind: CompletionKind::Thread,
-            range: 0..query.len() + 1,
-            query: query.to_owned(),
-        });
-        self.highlighted = highlighted;
-    }
-
-    /// Seeds a `$` skill completion state for preview scenes.
-    #[cfg(debug_assertions)]
-    pub fn preview_skills(&mut self, query: &str, highlighted: usize) {
-        self.reset();
-        self.token = Some(CompletionToken {
-            kind: CompletionKind::Skill,
-            range: 0..query.len() + 1,
-            query: query.to_owned(),
-        });
-        self.highlighted = highlighted;
-    }
 }
 
 /// Pure state of the Home hero searchable Project Picker combobox.
@@ -221,8 +154,6 @@ pub struct ComposerState {
         viz_client::protocol::DraftId,
         viz_client::protocol::DraftTarget,
     )>,
-    /// Whether the composer text field currently has keyboard focus.
-    pub draft_focused: bool,
     /// True while files are being dragged over the composer drop zone.
     pub drag_over: bool,
     /// Index of the image attachment open in the full-size lightbox preview.

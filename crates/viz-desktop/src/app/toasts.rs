@@ -25,47 +25,6 @@ pub struct ToastContent {
 }
 
 impl Desktop {
-    /// Adds a persistent toast for preview scenes (no expiry clock).
-    #[cfg(debug_assertions)]
-    pub fn preview_toast(&mut self, title: &str, detail: &str) {
-        self.push_preview_toast(
-            format!("{title}\n{detail}"),
-            title,
-            detail,
-            Tone::Danger,
-            None,
-        );
-    }
-
-    /// Adds a persistent triage undo toast for preview scenes.
-    #[cfg(debug_assertions)]
-    pub fn preview_undo_toast(&mut self, title: &str, detail: &str, undo: UndoTriage) {
-        let key = format!("undo-{}-{title}", undo.thread);
-        self.push_preview_toast(key, title, detail, Tone::Neutral, Some(undo));
-    }
-
-    #[cfg(debug_assertions)]
-    fn push_preview_toast(
-        &mut self,
-        key: String,
-        title: &str,
-        detail: &str,
-        tone: Tone,
-        undo: Option<UndoTriage>,
-    ) {
-        let _ = self.widgets.toasts.step(ToastEvent::Shown {
-            key,
-            options: ToastContent {
-                title: title.into(),
-                detail: Some(detail.into()),
-                tone,
-                undo,
-            },
-            secs: None,
-            now: 0.0,
-        });
-    }
-
     /// Closes a toast early.
     pub fn dismiss_toast(&mut self, id: u64, tx: &mut Tx) {
         self.step_toasts(

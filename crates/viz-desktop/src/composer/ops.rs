@@ -210,7 +210,6 @@ impl Desktop {
     }
 
     pub fn composer_poll_completion(&mut self, clock: f64, cursor: &DraftCursor, tx: &mut Tx) {
-        self.model.composer.draft_focused = cursor.focused;
         self.reconcile_completion_scope();
         if !self.model.connected() || self.model.composer.open_picker.is_some() {
             if self.model.composer.completion.token.is_some() {

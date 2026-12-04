@@ -17,8 +17,8 @@ use super::{
 use crate::{
     app::Desktop,
     state::{
-        ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, Model, NewThread,
-        ProjectFilter, SHELF_SETTLED, UndoTriage,
+        ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, NewThread, ProjectFilter,
+        SHELF_SETTLED, UndoTriage,
         time::{HOUR_MS, MINUTE_MS},
     },
 };
@@ -26,8 +26,8 @@ use crate::{
 /// Populated unified triage sidebar showing Drafts, Working, Active, and an
 /// expanded bottom-anchored Settled drawer with pagination.
 pub(super) fn triage(s: &mut Desktop) {
-    seed_triage_workspace(&mut s.model);
-    s.model.cache_mut().retain_threads(|t| {
+    seed_triage_workspace(s);
+    s.model.cache_mut().workspace.retain_threads(|t| {
         [40, 38, 34].map(ThreadId::from_u128).contains(&t.id) || t.id >= ThreadId::from_u128(100)
     });
     let mut draft = NewThread::new(s.model.cache().project("/work/workbench"));
@@ -39,42 +39,41 @@ pub(super) fn triage(s: &mut Desktop) {
     s.model.composer.draft.text = "Polish sidebar triage hover transitions".into();
     s.model.sidebar.collapsed_shelves.remove(SHELF_SETTLED);
     s.model.sidebar.settled_limit = 2;
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Active project filter chip plus open searchable Project Filter Combobox.
 pub(super) fn filter(s: &mut Desktop) {
-    seed_triage_workspace(&mut s.model);
+    seed_triage_workspace(s);
     s.model.sidebar.project_filter = ProjectFilter::Project("/work/workbench".into());
     s.model.sidebar.filter_open = true;
     s.model.sidebar.filter_active = 1;
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Delayed right-anchored `ThreadHoverCard` open beside a thread card with
 /// zero-shift hover quick actions revealed.
 pub(super) fn hover(s: &mut Desktop) {
-    seed_triage_workspace(&mut s.model);
+    seed_triage_workspace(s);
     s.model.sidebar.hover_card = Some(ThreadId::from_u128(32));
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Full thread context menu with the Move-to-project submenu expanded.
 pub(super) fn context(s: &mut Desktop) {
-    seed_triage_workspace(&mut s.model);
-    s.model.sidebar.menu = Some(ContextMenu::preview(
-        ContextMenuTarget::SidebarThread(ThreadId::from_u128(32)),
-        132.0,
-        248.0,
-        Some(ContextSubmenu::MoveToProject),
-    ));
-    s.sync_widgets_from_model();
+    seed_triage_workspace(s);
+    s.model.sidebar.menu = Some(ContextMenu {
+        target: ContextMenuTarget::SidebarThread(ThreadId::from_u128(32)),
+        point: (132.0, 248.0),
+        submenu: Some(ContextSubmenu::MoveToProject),
+    });
+    s.finish_scene();
 }
 
 /// Inline title rename input active on Row 2 alongside a 5-second triage undo
 /// toast at the bottom-right corner.
 pub(super) fn undo(s: &mut Desktop) {
-    seed_triage_workspace(&mut s.model);
+    seed_triage_workspace(s);
     let draft_title = "Fix CRLF export whitespace";
     s.model.sidebar.inline_rename = Some(InlineRename {
         thread: ThreadId::from_u128(32),
@@ -82,7 +81,7 @@ pub(super) fn undo(s: &mut Desktop) {
     });
     s.widgets.inline_rename = TextEdit::new(draft_title);
     s.widgets.inline_rename.focused = true;
-    s.sync_widgets_from_model();
+    s.finish_scene();
     s.preview_undo_toast(
         "Thread settled",
         "Audit error messages",
@@ -96,8 +95,8 @@ pub(super) fn undo(s: &mut Desktop) {
 /// Collapsed sidebar revealing the toolbar `PanelLeft` toggle with an unread
 /// indicator dot.
 pub(super) fn collapsed(s: &mut Desktop) {
-    seed_triage_workspace(&mut s.model);
-    s.sync_widgets_from_model();
+    seed_triage_workspace(s);
+    s.finish_scene();
     s.widgets.sidebar_pane.set_open(false);
 }
 
@@ -105,8 +104,9 @@ pub(super) fn collapsed(s: &mut Desktop) {
     clippy::too_many_lines,
     reason = "single deterministic fixture seeding all triage shelves, attention states, PR badges, and icon variants"
 )]
-fn seed_triage_workspace(m: &mut Model) {
-    seed_workspace(m);
+fn seed_triage_workspace(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
     let now = now_ms();
     let projects: Vec<Project> = [
         (
@@ -344,8 +344,8 @@ fn seed_triage_workspace(m: &mut Model) {
         sample_task(42, 32, 42, TaskStatus::Completed, "Review CRLF edge cases"),
     ]);
 
-    select_preview(m, ThreadId::from_u128(32));
-    let open = m.cache_mut().open_thread_mut(ThreadId::from_u128(32));
+    select_preview(s, ThreadId::from_u128(32));
+    let open = s.model.cache_mut().open_thread_mut(ThreadId::from_u128(32));
     open.state = Some(super::data::thread_state());
     open.transcript = super::data::transcript(&[]);
     open.loading = false;

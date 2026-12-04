@@ -595,57 +595,6 @@ impl Desktop {
         }
     }
 
-    /// Synchronizes all Rune widget controllers from [`Self::model`] after a
-    /// headless scene populates fixture state directly.
-    #[cfg(debug_assertions)]
-    pub fn sync_widgets_from_model(&mut self) {
-        self.sync_open_thread_media();
-        crate::requests::sync(self);
-        self.widgets.git_query = TextEdit::new(&self.model.git.query);
-        let draft = &mut self.model.composer.draft;
-        let text = std::mem::take(&mut draft.text);
-        let pills = std::mem::take(&mut draft.pills);
-        self.replace_draft_with_pills(&text, &pills);
-        self.widgets.draft.focused = self.model.composer.draft_focused;
-
-        self.widgets.home_project_query = TextEdit::new(&self.model.composer.home_project.query);
-        self.widgets.home_project_query.focused =
-            self.model.composer.open_picker == Some(crate::state::Picker::HomeProject);
-        self.widgets.draft_branch_query = TextEdit::new(&self.model.composer.draft_branch.query);
-        self.widgets.draft_branch_query.focused =
-            self.model.composer.open_picker == Some(crate::state::Picker::DraftBranch);
-        self.decode_draft_attachments();
-
-        self.widgets.project_filter_query = TextEdit::new(&self.model.sidebar.filter_query);
-        self.widgets.project_filter_query.focused = self.model.sidebar.filter_open;
-        if let Some(rename) = &self.model.sidebar.inline_rename {
-            self.widgets.inline_rename = TextEdit::new(&rename.value);
-            self.widgets.inline_rename.focused = true;
-            self.widgets
-                .inline_rename
-                .set_selection(0, rename.value.len());
-        } else {
-            self.widgets.inline_rename = TextEdit::new("");
-        }
-
-        let query = self
-            .model
-            .palette
-            .pages
-            .stack
-            .last()
-            .map_or(&self.model.palette.query, |page| &page.query);
-        self.widgets.palette_query = TextEdit::new(query);
-        self.widgets.palette_query.focused = self.model.palette.open;
-
-        self.widgets.model_query = TextEdit::new(&self.model.composer.model_menu.query);
-        self.widgets.model_query.focused =
-            self.model.composer.open_picker == Some(crate::state::Picker::Model);
-
-        crate::timeline::sync_rows(self);
-        self.sync_sidebar_outline();
-    }
-
     /// Returns the decoded image for the open file/attachment preview overlay.
     #[must_use]
     pub const fn preview_image(&self) -> Option<&Image> {

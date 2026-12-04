@@ -1,31 +1,28 @@
-//! Pure [`Model`] fixture builders for timeline, workspace, and subagent
-//! scenes.
+//! Workspace and transcript fixtures for desktop scenes.
 
-use viz_client::protocol::{
-    Body, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit, GitBranch, LiveTurn,
-    PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Task, TaskId, TaskOutcome, TaskStatus,
-    ThreadId, ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, Worktree,
+use viz_client::{
+    SessionEvent,
+    protocol::{
+        Body, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit, GitBranch, Hello,
+        LiveTurn, PROTOCOL_VERSION, PlanEntry, PlanPriority, PlanStatus, Project, RunEnd, Snapshot,
+        StreamId, Task, TaskId, TaskOutcome, TaskStatus, ThreadId, ThreadSnapshot, ThreadStatus,
+        ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, WorkspaceSnapshot, Worktree,
+    },
 };
 
 use super::data::{
     THREAD, WORKTREE, agent_tool, list, now_ms, preview_command, preview_edit, preview_entry,
     preview_plan, preview_read, preview_text, preview_thread, preview_tool, preview_tool_entry,
-    prompt, response, thread_state, transcript,
+    prompt, response, sample_page, thread_state,
 };
-use crate::state::{AsyncSlot, Checkouts, Model, PaneSwitch, Status, Transcript};
+use crate::{
+    app::Desktop,
+    state::{AsyncSlot, Checkouts, Model, SessionId},
+};
 
-/// Populates the baseline connected workspace model.
-pub(super) fn seed_workspace(m: &mut Model) {
-    m.disclosure.tool_clock = now_ms();
-    m.connection.status = Status::Connected {
-        version: "preview".into(),
-    };
-    m.connection.environment = Some("local".into());
-    m.connection.environments = vec![Environment {
-        id: "local".into(),
-        url: None,
-        status: EnvironmentStatus::Local,
-    }];
+/// Feeds the initial workspace and selected transcript into the desktop
+/// session.
+pub(super) fn seed_workspace(s: &mut Desktop) {
     let projects: Vec<Project> = [
         ("Workbench", "/work/workbench"),
         ("Field notes", "/work/field-notes"),
@@ -44,42 +41,79 @@ pub(super) fn seed_workspace(m: &mut Model) {
         branch: (path == "/work/workbench").then(|| "main".into()),
     })
     .into();
-    let cache = m.cache_mut();
-    cache.set_projects(projects);
-    cache.set_threads(list());
-    cache.retain_threads(|thread| thread.parent.is_none());
-    select_preview(m, THREAD);
-    m.composer.draft_focused = true;
-    let open = m.cache_mut().open_thread_mut(THREAD);
-    open.state = Some(thread_state());
-    open.transcript = transcript(&[]);
-    open.loading = false;
-    open_fold(m, "turn-e1-0-fold");
-    open_fold(m, "acp-1-write-1");
+    let threads = list()
+        .into_iter()
+        .filter(|thread| thread.parent.is_none())
+        .collect();
+    connect(
+        s,
+        projects,
+        threads,
+        Some((
+            THREAD,
+            Box::new(ThreadSnapshot {
+                page: sample_page(&[]),
+                state: thread_state(),
+            }),
+        )),
+    );
+    s.widgets.draft.focused = true;
+    open_fold(&mut s.model, "turn-e1-0-fold");
+    open_fold(&mut s.model, "acp-1-write-1");
 }
 
-/// Switches selection in a preview model, mirroring `Desktop::show` semantics.
-pub(super) fn select_preview(m: &mut Model, thread: ThreadId) {
-    if m.selection.selected() != Some(thread) || m.selection.new_thread().is_some() {
-        m.selection.switch = if m.selection.new_thread().is_some() {
-            PaneSwitch::Fade
-        } else {
-            m.selection.selected().map_or(PaneSwitch::Cut, |from| {
-                let outline = crate::state::SidebarOutline::with_draft(m, &m.composer.draft.text);
-                m.switch_direction(&outline, from, thread)
-            })
-        };
-        m.selection.target = crate::state::shell::ActiveTarget::Home;
-        m.selection.target = crate::state::shell::ActiveTarget::Thread(thread);
-        m.composer.draft_focused = false;
-        m.clear_folds(Some(thread));
-        m.composer.completion.reset();
-        m.composer.open_picker = None;
-        let open = m.cache_mut().open_thread_mut(thread);
-        open.transcript = Transcript::default();
-        open.state = None;
-        open.loading = true;
-    }
+pub(super) fn seed_empty_workspace(s: &mut Desktop) {
+    connect(s, Vec::new(), Vec::new(), None);
+}
+
+fn connect(
+    s: &mut Desktop,
+    projects: Vec<Project>,
+    threads: Vec<viz_client::protocol::ThreadSummary>,
+    thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
+) {
+    s.model.disclosure.tool_clock = now_ms();
+    s.handle_session_event(
+        SessionEvent::Connected {
+            session: SessionId(1),
+            hello: Hello {
+                protocol: PROTOCOL_VERSION,
+                version: "preview".into(),
+                environment: "local".into(),
+                host: "preview".parse().expect("valid scene host"),
+            },
+            same_host: true,
+            environments: vec![Environment {
+                id: "local".into(),
+                url: None,
+                status: EnvironmentStatus::Local,
+            }],
+            harnesses: Vec::new(),
+            workspace: Snapshot {
+                stream: StreamId(1),
+                seq: 1,
+                state: WorkspaceSnapshot {
+                    projects,
+                    drafts: Vec::new(),
+                    threads,
+                    tasks: Vec::new(),
+                },
+            },
+            thread,
+        },
+        None,
+    );
+}
+
+/// Changes the visible thread while the fixture builds its follow-up data.
+pub(super) fn select_preview(s: &mut Desktop, thread: ThreadId) {
+    s.show_thread(thread, false, None);
+    s.widgets.draft.focused = false;
+}
+
+pub(super) fn clear_folds(m: &mut Model, thread: ThreadId) {
+    m.cache_mut().local.folds.remove(&thread);
+    m.timeline.bump_fold_rev();
 }
 
 pub(super) fn open_fold(m: &mut Model, key: &str) {
@@ -87,8 +121,9 @@ pub(super) fn open_fold(m: &mut Model, key: &str) {
     m.set_fold(selected, key.to_owned(), true);
 }
 
-pub(super) fn seed_activity(m: &mut Model) {
-    seed_workspace(m);
+pub(super) fn seed_activity(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
     m.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(
         [
             prompt("Check the sample exports."),
@@ -119,13 +154,14 @@ pub(super) fn seed_activity(m: &mut Model) {
         ],
         None,
     );
-    m.clear_folds(Some(THREAD));
+    clear_folds(m, THREAD);
     open_fold(m, "turn-e1-0-fold");
     open_fold(m, "acp-1-run-1");
 }
 
-pub(super) fn seed_worklog(m: &mut Model) {
-    seed_workspace(m);
+pub(super) fn seed_worklog(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
     let tool = |id, title, payload| preview_tool(id, title, payload, ToolCallStatus::Completed);
     m.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(
         [
@@ -209,7 +245,7 @@ pub(super) fn seed_worklog(m: &mut Model) {
         ],
         None,
     );
-    m.clear_folds(Some(THREAD));
+    clear_folds(m, THREAD);
     for key in [
         "turn-e1-0-fold",
         "acp-1-edit-1",
@@ -220,8 +256,9 @@ pub(super) fn seed_worklog(m: &mut Model) {
     }
 }
 
-pub(super) fn seed_subagents(m: &mut Model) {
-    seed_workspace(m);
+pub(super) fn seed_subagents(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
     let cache = m.cache_mut();
     cache.set_threads(list());
     cache.workspace.set_tasks(
@@ -274,8 +311,9 @@ pub(super) fn seed_subagents(m: &mut Model) {
     }
 }
 
-pub(super) fn seed_thread_details_subagents(m: &mut Model) {
-    seed_subagents(m);
+pub(super) fn seed_thread_details_subagents(s: &mut Desktop) {
+    seed_subagents(s);
+    let m = &mut s.model;
     let cache = m.cache_mut();
     cache.workspace.tasks_mut().push(Task {
         id: TaskId::from_u128(22),
@@ -307,16 +345,18 @@ pub(super) fn seed_thread_details_subagents(m: &mut Model) {
     }
 }
 
-pub(super) fn seed_agents(m: &mut Model) {
-    seed_subagents(m);
-    m.clear_folds(Some(THREAD));
+pub(super) fn seed_agents(s: &mut Desktop) {
+    seed_subagents(s);
+    let m = &mut s.model;
+    clear_folds(m, THREAD);
     open_fold(m, "turn-e1-0-fold");
 }
 
-pub(super) fn seed_subagent(m: &mut Model) {
-    seed_workspace(m);
-    m.cache_mut().set_threads(list());
-    select_preview(m, ThreadId::from_u128(20));
+pub(super) fn seed_subagent(s: &mut Desktop) {
+    seed_workspace(s);
+    s.model.cache_mut().set_threads(list());
+    select_preview(s, ThreadId::from_u128(20));
+    let m = &mut s.model;
     let mut state = thread_state();
     state.status = ThreadStatus::Working;
     state.usage = Some(ContextUsage {

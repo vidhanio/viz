@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub(super) fn new_agent(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     let draft = NewThread::new(s.model.project());
     s.model.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(draft));
     s.model.cache_mut().harnesses = vec![
@@ -53,35 +53,36 @@ pub(super) fn new_agent(s: &mut Desktop) {
             )],
         },
     ];
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn context_menu(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    s.model.sidebar.menu = Some(ContextMenu::preview(
-        ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
-        120.0,
-        280.0,
-        Some(ContextSubmenu::MoveToProject),
-    ));
-    s.sync_widgets_from_model();
+    seed_workspace(s);
+    s.model.sidebar.menu = Some(ContextMenu {
+        target: ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
+        point: (120.0, 280.0),
+        submenu: Some(ContextSubmenu::MoveToProject),
+    });
+    s.finish_scene();
 }
 
 /// Places the thread menu and its open submenu against the lower-right window
 /// edge.
 pub(super) fn context_menu_edge(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    s.model.sidebar.menu = Some(ContextMenu::preview(
-        ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
-        crate::state::WINDOW_SIZE.0 - 12.0,
-        crate::state::WINDOW_SIZE.1 - 12.0,
-        Some(ContextSubmenu::Copy),
-    ));
-    s.sync_widgets_from_model();
+    seed_workspace(s);
+    s.model.sidebar.menu = Some(ContextMenu {
+        target: ContextMenuTarget::SidebarThread(ThreadId::from_u128(9)),
+        point: (
+            crate::state::WINDOW_SIZE.0 - 12.0,
+            crate::state::WINDOW_SIZE.1 - 12.0,
+        ),
+        submenu: Some(ContextSubmenu::Copy),
+    });
+    s.finish_scene();
 }
 
 pub(super) fn palette(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     let hits = [
         (
             11_u32,
@@ -117,7 +118,7 @@ pub(super) fn palette(s: &mut Desktop) {
 }
 
 pub(super) fn palette_open(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     preview_palette(s, "", Vec::new());
 }
 
@@ -127,11 +128,11 @@ fn preview_palette(s: &mut Desktop, query: &str, hits: Vec<SearchHit>) {
     palette.query = query.into();
     palette.filter = query.trim().to_lowercase();
     palette.search = PaletteSearch::Complete(Ok(hits));
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn attachments(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.cache_mut().open_thread_mut(THREAD).transcript =
         transcript(&["export-before.png", "notes.md"]);
     s.model.composer.draft.attachments = vec![
@@ -156,24 +157,24 @@ pub(super) fn attachments(s: &mut Desktop) {
         .collect::<Vec<_>>();
     viz_client::core::codec::append(draft, refs);
 
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn empty(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.cache_mut().open_thread_mut(THREAD).transcript = Transcript::default();
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn loading(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    select_preview(&mut s.model, ThreadId::from_u128(10));
-    s.sync_widgets_from_model();
+    seed_workspace(s);
+    select_preview(s, ThreadId::from_u128(10));
+    s.finish_scene();
 }
 
 pub(super) fn projects(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    s.model.cache_mut().push_project(Project {
+    seed_workspace(s);
+    s.model.cache_mut().workspace.push_project(Project {
         id: viz_client::protocol::ProjectId::from_u128(3),
         settings: viz_client::protocol::ProjectSettings::default(),
         name: "Release scripts".into(),
@@ -183,7 +184,7 @@ pub(super) fn projects(s: &mut Desktop) {
         branch: None,
     });
     s.model.sidebar.project_filter = ProjectFilter::Project("/work/workbench".into());
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn draft_worktree(s: &mut Desktop) {
@@ -196,22 +197,22 @@ pub(super) fn draft_worktree(s: &mut Desktop) {
         });
     }
     s.model.composer.open_picker = Some(Picker::DraftCheckout);
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn move_thread(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     seed_checkouts(&mut s.model);
-    select_preview(&mut s.model, ThreadId::from_u128(10));
+    select_preview(s, ThreadId::from_u128(10));
     let open = s.model.cache_mut().open_thread_mut(ThreadId::from_u128(10));
     open.transcript = transcript(&[]);
     open.loading = false;
     s.model.composer.open_picker = Some(Picker::ThreadCheckout);
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn environments(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.connection.environments = vec![
         Environment {
             id: "local".into(),
@@ -230,7 +231,7 @@ pub(super) fn environments(s: &mut Desktop) {
         },
     ];
     s.model.sidebar.env_menu = true;
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn offline(s: &mut Desktop) {
@@ -239,24 +240,24 @@ pub(super) fn offline(s: &mut Desktop) {
             .into(),
     );
     s.model.connection.endpoint = Some("unix:///run/user/1000/viz/rpc.sock".into());
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn delete(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.sidebar.edit = Some(SidebarEdit::DeleteThread(THREAD));
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn overflow(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    if let Some(thread) = s.model.cache_mut().summary_mut(THREAD) {
+    seed_workspace(s);
+    if let Some(thread) = s.model.cache_mut().workspace.summary_mut(THREAD) {
         thread.title = "Which Rust edition does /work/workbench/Cargo.toml use, and \
                       does every crate in the workspace inherit it?"
             .into();
     }
     s.model.sidebar.edit = Some(SidebarEdit::DeleteThread(THREAD));
-    s.sync_widgets_from_model();
+    s.finish_scene();
     s.preview_toast(
         "Couldn’t open /work/workbench/crates/viz-desktop/src/sidebar/actions.rs \
          for writing",

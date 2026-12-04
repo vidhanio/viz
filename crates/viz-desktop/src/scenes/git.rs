@@ -12,7 +12,7 @@ use super::{
 use crate::{app::Desktop, state::git::Popup};
 
 pub fn full(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     seed_checkouts(&mut s.model);
     let (path, head) = s
         .model
@@ -29,12 +29,13 @@ pub fn full(s: &mut Desktop) {
         );
     let cache = s.model.cache_mut();
     if let Some(state) = &mut cache.open_thread_mut(THREAD).state {
+        state.cwd.clone_from(&path);
         state.usage = Some(ContextUsage {
             used: 28_400,
             size: 128_000,
         });
     }
-    s.model.git.watch = Some((THREAD, path.clone()));
+    s.finish_mutation(None, true);
     s.model.git.status = Some(GitStatus {
         checkout: path,
         branch: Some(head),
@@ -100,7 +101,7 @@ pub fn full(s: &mut Desktop) {
             ],
         },
     });
-    s.sync_widgets_from_model();
+    s.finish_scene();
     s.widgets.inspector_pane.set_open(true);
 }
 
@@ -121,5 +122,5 @@ pub fn branch(s: &mut Desktop) {
         default: Some("main".into()),
         next: Some(50),
     });
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }

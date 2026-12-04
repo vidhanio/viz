@@ -155,7 +155,7 @@ impl Model {
     /// Constructs a clean initial model with `tool_clock` initialized to `now`.
     #[must_use]
     pub fn new(now_ms: i64) -> Self {
-        let mut model = Self {
+        Self {
             git: git::GitState::default(),
             ticket: Ticket::default(),
             submissions: std::collections::HashMap::new(),
@@ -172,9 +172,7 @@ impl Model {
                 ..DisclosureState::default()
             },
             timeline: TimelineState::default(),
-        };
-        model.composer.draft_focused = true;
-        model
+        }
     }
 
     pub const fn ticket(&mut self) -> Ticket {
@@ -249,19 +247,6 @@ impl Model {
                 self.timeline.draft_folds.clear();
             }
             self.timeline.draft_folds.insert(key, open);
-        }
-        self.timeline.bump_fold_rev();
-    }
-
-    /// Clears recorded fold overrides for `thread` in the active environment,
-    /// bumping [`TimelineState::fold_rev`].
-    #[cfg(debug_assertions)]
-    pub fn clear_folds(&mut self, thread: Option<ThreadId>) {
-        match thread {
-            Some(id) => {
-                self.cache_mut().local.folds.remove(&id);
-            }
-            None => self.timeline.draft_folds.clear(),
         }
         self.timeline.bump_fold_rev();
     }

@@ -11,11 +11,11 @@ use viz_client::protocol::{
 
 use super::{
     data::{THREAD, options},
-    fixtures::{seed_checkouts, seed_workspace},
+    fixtures::{seed_checkouts, seed_empty_workspace, seed_workspace},
 };
 use crate::{
     app::Desktop,
-    state::{DraftAttachment, NewThread, Picker},
+    state::{CompletionKind, CompletionToken, DraftAttachment, NewThread, Picker},
 };
 
 /// Tiny 8×8 RGB PNG for deterministic attachment thumbnail previews.
@@ -62,18 +62,18 @@ fn seed_home_harnesses(s: &mut Desktop) {
 
 /// Home State A: No project selected, centered hero + composer.
 pub(super) fn home_no_project(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     seed_home_harnesses(s);
     s.model.selection.target =
         crate::state::shell::ActiveTarget::Draft(Box::new(NewThread::new(None)));
-    s.model.composer.draft_focused = false;
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = false;
+    s.finish_scene();
 }
 
 /// Home State A with the searchable `288px` Project Picker combobox open.
 pub(super) fn home_project_menu(s: &mut Desktop) {
     home_no_project(s);
-    s.model.cache_mut().push_project(Project {
+    s.model.cache_mut().workspace.push_project(Project {
         id: viz_client::protocol::ProjectId::from_u128(3),
         settings: ProjectSettings::default(),
         name: "Release scripts".into(),
@@ -83,7 +83,7 @@ pub(super) fn home_project_menu(s: &mut Desktop) {
         branch: None,
     });
     s.model.composer.open_picker = Some(Picker::HomeProject);
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Home State B with the Context Strip branch picker open on cached refs.
@@ -91,14 +91,14 @@ pub(super) fn draft_branches(s: &mut Desktop) {
     home_project(s);
     s.model.composer.draft_branch.highlighted = 1;
     s.model.composer.open_picker = Some(Picker::DraftBranch);
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Home State B: Project selected (`"What should we build in Workbench?"`)
 /// with the bottom Context Strip showing Environment, Worktree mode, Branch,
 /// and Access Mode.
 pub(super) fn home_project(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     seed_home_harnesses(s);
     seed_checkouts(&mut s.model);
     s.model.connection.environments = vec![
@@ -120,27 +120,22 @@ pub(super) fn home_project(s: &mut Desktop) {
         branch: None,
     });
     s.model.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(draft));
-    s.model.composer.draft_focused = true;
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = true;
+    s.finish_scene();
 }
 
 /// Home State C: Zero projects configured on first launch.
 pub(super) fn home_empty(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_empty_workspace(s);
     seed_home_harnesses(s);
-    let cache = s.model.cache_mut();
-    cache.clear_projects();
-    cache.clear_threads();
-    cache.clear_open_thread();
-    s.model.selection.target = crate::state::shell::ActiveTarget::Home;
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Active thread composer showcasing inline atomic `@file` and `$skill`
 /// `Mark::Pill` chips plus Row A `64×64` media thumbnails and Row B `28px` file
 /// attachment rows.
 pub(super) fn composer_chips(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.composer.draft = viz_client::core::codec::decode(&viz_client::protocol::Prompt {
         text: "Inspect [@markdown.rs](ref:0) using [^Claude Opus 4.7 · High](ref:1) from [&Preserve final newline](ref:2) with [$rust-review](ref:3).".into(),
         refs: vec![
@@ -194,47 +189,44 @@ pub(super) fn composer_chips(s: &mut Desktop) {
         .collect::<Vec<_>>();
     viz_client::core::codec::append(draft, refs);
 
-    s.model.composer.draft_focused = true;
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = true;
+    s.finish_scene();
 }
 
 /// Tucked `@` mention drawer with ranked files (character highlights + folder)
 /// and recent threads.
 pub(super) fn composer_at(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.composer.draft.text = "@exp".into();
-    s.model.composer.draft_focused = true;
-    s.model.composer.completion.preview_files(
-        "exp",
-        vec![
-            FileSearchMatch {
-                path: "src/export/markdown.rs".into(),
-                kind: FileSearchKind::File,
-                score: 120,
-                positions: vec![4, 5, 6],
-            },
-            FileSearchMatch {
-                path: "src/export".into(),
-                kind: FileSearchKind::Directory,
-                score: 110,
-                positions: vec![4, 5, 6],
-            },
-            FileSearchMatch {
-                path: "crates/workbench/src/export/line_ending.rs".into(),
-                kind: FileSearchKind::File,
-                score: 95,
-                positions: vec![21, 22, 23],
-            },
-        ],
-        0,
-    );
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = true;
+    seed_completion(s, CompletionKind::File, "exp");
+    s.model.composer.completion.files = Some(Ok(vec![
+        FileSearchMatch {
+            path: "src/export/markdown.rs".into(),
+            kind: FileSearchKind::File,
+            score: 120,
+            positions: vec![4, 5, 6],
+        },
+        FileSearchMatch {
+            path: "src/export".into(),
+            kind: FileSearchKind::Directory,
+            score: 110,
+            positions: vec![4, 5, 6],
+        },
+        FileSearchMatch {
+            path: "crates/workbench/src/export/line_ending.rs".into(),
+            kind: FileSearchKind::File,
+            score: 95,
+            positions: vec![21, 22, 23],
+        },
+    ]));
+    s.finish_scene();
 }
 
 /// Tucked `/` slash-command drawer with built-ins (`/model`, `/new`,
 /// `/compact`) and ACP harness commands.
 pub(super) fn composer_slash(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
         state.commands = vec![
             SlashCommand {
@@ -258,15 +250,15 @@ pub(super) fn composer_slash(s: &mut Desktop) {
         ];
     }
     s.model.composer.draft.text = "/".into();
-    s.model.composer.draft_focused = true;
-    s.model.composer.completion.preview_slash("", 0);
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = true;
+    seed_completion(s, CompletionKind::Slash, "");
+    s.finish_scene();
 }
 
 /// Tucked `$` skill drawer showing provider/repo skills with
 /// `SkillSourceBadge`.
 pub(super) fn composer_dollar(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
         state.commands = vec![
             SlashCommand {
@@ -290,16 +282,16 @@ pub(super) fn composer_dollar(s: &mut Desktop) {
         ];
     }
     s.model.composer.draft.text = "$".into();
-    s.model.composer.draft_focused = true;
-    s.model.composer.completion.preview_skills("", 0);
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = true;
+    seed_completion(s, CompletionKind::Skill, "");
+    s.finish_scene();
 }
 
 /// Active thread composer showcasing live WYSIWYG-style Markdown decorations:
 /// heading, bold, italic, strikethrough, inline code, link, blockquote, lists,
 /// task items, and language-highlighted fenced code block.
 pub(super) fn composer_markdown(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     let text = "\
 ## Ship live Markdown
 Use **bold**, *italic*, ~~legacy toolbar~~, `inline_code()`, and [docs](https://example.com).
@@ -312,14 +304,14 @@ fn greet(name: &str) -> String {
 }
 ```";
     s.model.composer.draft.text = text.into();
-    s.model.composer.draft_focused = true;
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = true;
+    s.finish_scene();
 }
 
 /// `^` model & thinking-level completion popup spanning multiple configured
 /// harnesses with interactive thinking-level chips on the highlighted row.
 pub(super) fn composer_caret(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     let make_levels = |vals: &[&str], def: &str| DependentOption {
         id: "effort".into(),
         name: "Effort".into(),
@@ -405,15 +397,16 @@ pub(super) fn composer_caret(s: &mut Desktop) {
         state.options = claude_options;
     }
     s.model.composer.draft.text = "^".into();
-    s.model.composer.draft_focused = true;
-    s.sync_widgets_from_model();
-    s.model.composer.completion.preview_models("", 0, Some(2));
+    s.widgets.draft.focused = true;
+    s.finish_scene();
+    seed_completion(s, CompletionKind::Model, "");
+    s.model.composer.completion.thinking_index = Some(2);
 }
 
 /// `&` thread and delegated task completion popup showing threads with status
 /// dots and delegated tasks with lifecycle badges.
 pub(super) fn composer_amp(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     let now = super::timeline::BASE_TS + 3_600_000;
     s.model.disclosure.tool_clock = now;
     s.model.cache_mut().workspace.set_tasks(vec![
@@ -441,7 +434,16 @@ pub(super) fn composer_amp(s: &mut Desktop) {
         },
     ]);
     s.model.composer.draft.text = "Continue from &".into();
-    s.model.composer.draft_focused = true;
-    s.model.composer.completion.preview_threads("", 0);
-    s.sync_widgets_from_model();
+    s.widgets.draft.focused = true;
+    seed_completion(s, CompletionKind::Thread, "");
+    s.finish_scene();
+}
+
+fn seed_completion(s: &mut Desktop, kind: CompletionKind, query: &str) {
+    s.reconcile_completion_scope();
+    s.model.composer.completion.advance(CompletionToken {
+        kind,
+        range: 0..query.len() + 1,
+        query: query.into(),
+    });
 }

@@ -12,12 +12,12 @@ use crate::{
 const PROJECT: &str = "/work/workbench";
 
 fn preview(s: &mut Desktop, view: ProjectView, query: &str, data: Option<ProjectReply>) {
-    super::fixtures::seed_workspace(&mut s.model);
+    super::fixtures::seed_workspace(s);
     s.model.palette.open = true;
     let mut page = ProjectPage::new(view, query.into());
     page.data = data;
     s.model.palette.pages.stack.push(page);
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 pub(super) fn folders(s: &mut Desktop) {

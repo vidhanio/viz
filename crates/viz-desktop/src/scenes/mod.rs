@@ -1,5 +1,4 @@
-//! Deterministic `AppSpec` scenes building pure [`crate::state::Model`]
-//! fixtures for headless visual verification across dark and light themes.
+//! Deterministic desktop scenes for headless verification in both themes.
 
 pub mod data;
 mod fixtures;
@@ -13,7 +12,14 @@ mod sidebar;
 mod timeline;
 mod timeline_cards;
 
-use crate::app::Desktop;
+use rune::TextEdit;
+use rune_kit::ToastEvent;
+
+use crate::{
+    app::{Desktop, ToastContent},
+    state::UndoTriage,
+    ui::Tone,
+};
 
 type Scene = (&'static str, fn(&mut Desktop));
 
@@ -95,37 +101,118 @@ pub const SCENES: &[Scene] = &[
 ];
 
 fn workspace(s: &mut Desktop) {
-    fixtures::seed_workspace(&mut s.model);
-    s.sync_widgets_from_model();
+    fixtures::seed_workspace(s);
+    s.finish_scene();
 }
 
 fn activity(s: &mut Desktop) {
-    fixtures::seed_activity(&mut s.model);
-    s.sync_widgets_from_model();
+    fixtures::seed_activity(s);
+    s.finish_scene();
 }
 
 fn worklog(s: &mut Desktop) {
-    fixtures::seed_worklog(&mut s.model);
-    s.sync_widgets_from_model();
+    fixtures::seed_worklog(s);
+    s.finish_scene();
 }
 
 fn subagents(s: &mut Desktop) {
-    fixtures::seed_subagents(&mut s.model);
-    s.sync_widgets_from_model();
+    fixtures::seed_subagents(s);
+    s.finish_scene();
 }
 
 fn thread_details_subagents(s: &mut Desktop) {
-    fixtures::seed_thread_details_subagents(&mut s.model);
-    s.sync_widgets_from_model();
+    fixtures::seed_thread_details_subagents(s);
+    s.finish_scene();
     s.widgets.inspector_pane.set_open(true);
 }
 
 fn agents(s: &mut Desktop) {
-    fixtures::seed_agents(&mut s.model);
-    s.sync_widgets_from_model();
+    fixtures::seed_agents(s);
+    s.finish_scene();
 }
 
 fn subagent(s: &mut Desktop) {
-    fixtures::seed_subagent(&mut s.model);
-    s.sync_widgets_from_model();
+    fixtures::seed_subagent(s);
+    s.finish_scene();
+}
+
+impl Desktop {
+    /// Applies scene-local editor and overlay state after adding fixtures.
+    fn finish_scene(&mut self) {
+        self.widgets.git_query = TextEdit::new(&self.model.git.query);
+        self.apply_remote_open_draft();
+
+        self.widgets.home_project_query = TextEdit::new(&self.model.composer.home_project.query);
+        self.widgets.home_project_query.focused =
+            self.model.composer.open_picker == Some(crate::state::Picker::HomeProject);
+        self.widgets.draft_branch_query = TextEdit::new(&self.model.composer.draft_branch.query);
+        self.widgets.draft_branch_query.focused =
+            self.model.composer.open_picker == Some(crate::state::Picker::DraftBranch);
+
+        self.widgets.project_filter_query = TextEdit::new(&self.model.sidebar.filter_query);
+        self.widgets.project_filter_query.focused = self.model.sidebar.filter_open;
+        if let Some(rename) = &self.model.sidebar.inline_rename {
+            self.widgets.inline_rename = TextEdit::new(&rename.value);
+            self.widgets.inline_rename.focused = true;
+            self.widgets
+                .inline_rename
+                .set_selection(0, rename.value.len());
+        } else {
+            self.widgets.inline_rename = TextEdit::new("");
+        }
+
+        let query = self
+            .model
+            .palette
+            .pages
+            .stack
+            .last()
+            .map_or(&self.model.palette.query, |page| &page.query);
+        self.widgets.palette_query = TextEdit::new(query);
+        self.widgets.palette_query.focused = self.model.palette.open;
+
+        self.widgets.model_query = TextEdit::new(&self.model.composer.model_menu.query);
+        self.widgets.model_query.focused =
+            self.model.composer.open_picker == Some(crate::state::Picker::Model);
+
+        self.finish_mutation(None, false);
+    }
+
+    /// Adds a persistent toast for preview scenes (no expiry clock).
+    fn preview_toast(&mut self, title: &str, detail: &str) {
+        self.push_preview_toast(
+            format!("{title}\n{detail}"),
+            title,
+            detail,
+            Tone::Danger,
+            None,
+        );
+    }
+
+    /// Adds a persistent triage undo toast for preview scenes.
+    fn preview_undo_toast(&mut self, title: &str, detail: &str, undo: UndoTriage) {
+        let key = format!("undo-{}-{title}", undo.thread);
+        self.push_preview_toast(key, title, detail, Tone::Neutral, Some(undo));
+    }
+
+    fn push_preview_toast(
+        &mut self,
+        key: String,
+        title: &str,
+        detail: &str,
+        tone: Tone,
+        undo: Option<UndoTriage>,
+    ) {
+        let _ = self.widgets.toasts.step(ToastEvent::Shown {
+            key,
+            options: ToastContent {
+                title: title.into(),
+                detail: Some(detail.into()),
+                tone,
+                undo,
+            },
+            secs: None,
+            now: 0.0,
+        });
+    }
 }

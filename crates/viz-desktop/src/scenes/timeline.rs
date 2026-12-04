@@ -17,7 +17,7 @@ use super::{
     },
     fixtures::seed_workspace,
 };
-use crate::{app::Desktop, state::Model};
+use crate::app::Desktop;
 
 /// Deterministic base Unix timestamp (ms) so clocks and durations stay stable.
 pub(super) const BASE_TS: i64 = 1_763_908_320_000;
@@ -26,13 +26,13 @@ pub(super) const BASE_TS: i64 = 1_763_908_320_000;
 /// attachment cards, auto-collapsed long prompt, collapsed Completed Turn Fold,
 /// Markdown table + framed code block, `ChangedFilesTree`, and turn footer.
 pub(super) fn populated(s: &mut Desktop) {
-    seed_populated(&mut s.model);
-    s.sync_widgets_from_model();
+    seed_populated(s);
+    s.finish_scene();
 }
 
 /// Long transcript showing the latest turns of an indexed history.
 pub(super) fn long(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     let entries = (1..=400).flat_map(|turn| {
         [
             prompt(&format!("Review export batch {turn}.")),
@@ -47,20 +47,20 @@ pub(super) fn long(s: &mut Desktop) {
         ]
     });
     s.model.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Expanded `WorkLog` showing summary header, reasoning inspector, inline diff
 /// card, ANSI-coloured command output with exit footer,
 /// structured search matches, clickable no-output file read, and MCP JSON I/O.
 pub(super) fn expanded(s: &mut Desktop) {
-    seed_expanded(&mut s.model);
-    s.sync_widgets_from_model();
+    seed_expanded(s);
+    s.finish_scene();
 }
 
 /// Full tool output in the scrollable entry viewer.
 pub(super) fn entry_output(s: &mut Desktop) {
-    seed_expanded(&mut s.model);
+    seed_expanded(s);
     let mut output = String::new();
     for i in 1..=20_000 {
         let _ = writeln!(
@@ -75,12 +75,12 @@ pub(super) fn entry_output(s: &mut Desktop) {
         source: None,
         body: crate::timeline::file_preview::FilePreviewBody::entry_text(output),
     });
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Virtualized large Rust file preview with a highlighted line range.
 pub(super) fn file_preview(s: &mut Desktop) {
-    seed_populated(&mut s.model);
+    seed_populated(s);
     let sample = r"//! Prompt assembly helpers for ACP harnesses.
 
 use viz_protocol::Prompt;
@@ -116,7 +116,7 @@ pub fn build_prompt(prompt: &Prompt) -> Vec<ContentBlock> {
             size: (sample.len() * 6_000) as u64,
         },
     });
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Showcases rich Markdown rendering inside sent user bubbles (headings, bold,
@@ -124,8 +124,8 @@ pub fn build_prompt(prompt: &Prompt) -> Vec<ContentBlock> {
 /// embedded screenshot), compact fit-content `"continue"`
 /// bubble width, and clickable `file://` pills inside assistant prose.
 pub(super) fn user_markdown(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    s.model.clear_folds(Some(THREAD));
+    seed_workspace(s);
+    super::fixtures::clear_folds(&mut s.model, THREAD);
     s.model.disclosure.tool_clock = BASE_TS + 30_000;
 
     let sample_svg =
@@ -181,21 +181,21 @@ pub(super) fn user_markdown(s: &mut Desktop) {
         "image/svg+xml",
         sample_svg.to_vec(),
     );
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Active live turn with ticking Working header, collapsed earlier steps,
 /// streaming thinking preview, running ANSI command with timeout ring, and
 /// streaming assistant prose.
 pub(super) fn working(s: &mut Desktop) {
-    seed_working(&mut s.model);
-    s.sync_widgets_from_model();
+    seed_working(s);
+    s.finish_scene();
 }
 
 /// Live turn stuck in a long command with two steering messages queued
 /// above the composer.
 pub(super) fn queued(s: &mut Desktop) {
-    seed_working(&mut s.model);
+    seed_working(s);
     let open = s.model.cache_mut().open_thread_mut(THREAD);
     if let Some(state) = &mut open.state {
         state.queue = [
@@ -210,17 +210,17 @@ pub(super) fn queued(s: &mut Desktop) {
         })
         .collect();
     }
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Settled thread with a child subagent awaiting a question so both
 /// bottom-of-chat status line families (`ThreadNow` + `ThreadStatusLine`)
 /// render together.
 pub(super) fn status_line(s: &mut Desktop) {
-    seed_populated(&mut s.model);
+    seed_populated(s);
     let now = BASE_TS + 2 * 3_600_000;
     s.model.disclosure.tool_clock = now;
-    if let Some(thread) = s.model.cache_mut().summary_mut(THREAD) {
+    if let Some(thread) = s.model.cache_mut().workspace.summary_mut(THREAD) {
         thread.shelf = Shelf::Settled;
         thread.lifecycle.standing = Standing::Settled { at: BASE_TS };
     }
@@ -235,7 +235,7 @@ pub(super) fn status_line(s: &mut Desktop) {
         threads.push(child);
         s.model.cache_mut().set_threads(threads);
     }
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 /// Showcases clickable inline entity pills in user prompts (`^` model + `&`
@@ -244,8 +244,8 @@ pub(super) fn status_line(s: &mut Desktop) {
 /// `thr_...`/`tsk_...` IDs, exact single-ID code spans, and untouched fenced
 /// code blocks).
 pub(super) fn entities(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
-    s.model.clear_folds(Some(THREAD));
+    seed_workspace(s);
+    super::fixtures::clear_folds(&mut s.model, THREAD);
     s.model.disclosure.tool_clock = BASE_TS + 30_000;
 
     let other_thread = ThreadId::from_u128(10);
@@ -298,14 +298,15 @@ pub(super) fn entities(s: &mut Desktop) {
     ];
 
     s.model.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
-fn seed_populated(m: &mut Model) {
-    seed_workspace(m);
-    m.clear_folds(Some(THREAD));
+fn seed_populated(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
+    super::fixtures::clear_folds(m, THREAD);
     m.disclosure.tool_clock = BASE_TS + 60_000;
-    if let Some(thread) = m.cache_mut().summary_mut(THREAD) {
+    if let Some(thread) = m.cache_mut().workspace.summary_mut(THREAD) {
         thread.model = Some("Claude Opus 4.7".into());
     }
     let mut entries = populated_turn_one();
@@ -431,9 +432,10 @@ fn populated_turn_two() -> Vec<EntryData> {
     clippy::too_many_lines,
     reason = "seeds every tool inspector variant in one deterministic timeline fixture"
 )]
-fn seed_expanded(m: &mut Model) {
-    seed_workspace(m);
-    m.clear_folds(Some(THREAD));
+fn seed_expanded(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
+    super::fixtures::clear_folds(m, THREAD);
     m.disclosure.tool_clock = BASE_TS + 30_000;
 
     let ansi_out = "\x1b[1mrunning 4 checks\x1b[0m\n\
@@ -567,9 +569,10 @@ fn seed_expanded(m: &mut Model) {
     }
 }
 
-fn seed_working(m: &mut Model) {
-    seed_workspace(m);
-    m.clear_folds(Some(THREAD));
+fn seed_working(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
+    super::fixtures::clear_folds(m, THREAD);
     let now = now_ms();
     let start = now - 14_000;
     m.disclosure.tool_clock = now;

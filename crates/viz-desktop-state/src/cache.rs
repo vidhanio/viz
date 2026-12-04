@@ -99,12 +99,6 @@ impl EnvState {
         self.workspace.set_projects(projects);
     }
 
-    /// Appends a project at the end of the display order (for scene fixtures).
-    #[cfg(debug_assertions)]
-    pub fn push_project(&mut self, project: Project) {
-        self.workspace.push_project(project);
-    }
-
     /// Removes a project and returns its prior position and value for rollback.
     pub fn remove_project(&mut self, path: &str) -> Option<(usize, Project)> {
         self.workspace.remove_project(path)
@@ -125,12 +119,6 @@ impl EnvState {
     #[must_use]
     pub fn has_projects(&self) -> bool {
         self.workspace.has_projects()
-    }
-
-    /// Removes all cached projects.
-    #[cfg(debug_assertions)]
-    pub fn clear_projects(&mut self) {
-        self.workspace.clear_projects();
     }
 
     /// Replaces the cached thread summaries while preserving caller order.
@@ -205,28 +193,10 @@ impl EnvState {
         self.workspace.remove_task(id);
     }
 
-    /// Retains only thread summaries matching `predicate`.
-    #[cfg(debug_assertions)]
-    pub fn retain_threads(&mut self, predicate: impl FnMut(&ThreadSummary) -> bool) {
-        self.workspace.retain_threads(predicate);
-    }
-
-    /// Clears all cached thread summaries.
-    #[cfg(debug_assertions)]
-    pub fn clear_threads(&mut self) {
-        self.workspace.clear_threads();
-    }
-
     /// Looks up a thread summary by id.
     #[must_use]
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.workspace.summary(id)
-    }
-
-    /// Mutable lookup for a thread summary by id.
-    #[cfg(debug_assertions)]
-    pub fn summary_mut(&mut self, id: ThreadId) -> Option<&mut ThreadSummary> {
-        self.workspace.summary_mut(id)
     }
 
     /// Thread summaries in display order.
@@ -238,12 +208,6 @@ impl EnvState {
     #[must_use]
     pub fn thread_count(&self) -> usize {
         self.workspace.thread_count()
-    }
-
-    /// Clears any cached open transcript.
-    #[cfg(debug_assertions)]
-    pub fn clear_open_thread(&mut self) {
-        self.open_thread = None;
     }
 
     /// Drops superseded watches once a new transcript snapshot arrives.

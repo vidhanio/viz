@@ -225,7 +225,7 @@ fn harnesses() -> Vec<Harness> {
 
 /// Workspace on the Claude thread with the catalog seeded and the picker open.
 fn on_thread(s: &mut Desktop) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.cache_mut().harnesses = harnesses();
     if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
         state.options = claude_options();
@@ -235,7 +235,7 @@ fn on_thread(s: &mut Desktop) {
 
 /// A fresh draft on `harness` with the catalog seeded and the picker open.
 fn on_draft(s: &mut Desktop, harness: &str) {
-    seed_workspace(&mut s.model);
+    seed_workspace(s);
     s.model.cache_mut().harnesses = harnesses();
     let mut draft = NewThread::new(s.model.project());
     draft.harness = Some(harness.into());
@@ -246,11 +246,11 @@ fn on_draft(s: &mut Desktop, harness: &str) {
 fn open(s: &mut Desktop) {
     s.model.composer.open_picker = Some(Picker::Model);
     s.model.composer.model_menu = ModelMenuState::default();
-    s.model.composer.draft_focused = false;
+    s.widgets.draft.focused = false;
 }
 
 fn finish(s: &mut Desktop) {
-    s.sync_widgets_from_model();
+    s.finish_scene();
 }
 
 fn favorite(s: &mut Desktop, harness: &str, value: &str) {

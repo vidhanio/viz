@@ -17,7 +17,7 @@ pub fn multi_step(app: &mut Desktop) {
 }
 
 fn seed_question(app: &mut Desktop, multi: bool) {
-    fixtures::seed_workspace(&mut app.model);
+    fixtures::seed_workspace(app);
     let mut schema = json!({
         "type": "object",
         "required": ["format"],
@@ -79,6 +79,6 @@ fn add(app: &mut Desktop, body: RequestBody) {
         body,
         state: RequestState::Pending,
     });
-    app.sync_widgets_from_model();
+    app.finish_scene();
     crate::requests::sync(app);
 }

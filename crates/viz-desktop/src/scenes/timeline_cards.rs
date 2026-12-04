@@ -14,20 +14,21 @@ use super::{
     fixtures::seed_workspace,
     timeline::{BASE_TS, run_end, timed_text},
 };
-use crate::{app::Desktop, state::Model};
+use crate::app::Desktop;
 
 /// Rich timeline cards & dividers: overlapping-avatar
 /// `SubagentGroup` (local + remote + failed), auto-collapsed Markdown
 /// `ProposedPlanCard` + priority checklist, expanded `Compaction` summary,
 /// and `UsageLimit` / `General` inline error banners.
 pub(super) fn cards(s: &mut Desktop) {
-    seed_cards(&mut s.model);
-    s.sync_widgets_from_model();
+    seed_cards(s);
+    s.finish_scene();
 }
 
-fn seed_cards(m: &mut Model) {
-    seed_workspace(m);
-    m.clear_folds(Some(THREAD));
+fn seed_cards(s: &mut Desktop) {
+    seed_workspace(s);
+    let m = &mut s.model;
+    super::fixtures::clear_folds(m, THREAD);
     m.disclosure.tool_clock = BASE_TS + 50_000;
 
     let threads = list();
