@@ -111,15 +111,6 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     shell::build(s, slots, cx.titlebar_inset(), reduced, t)
 }
 
-const fn has_blocking_overlay(s: &Desktop) -> bool {
-    let model = &s.model;
-    model.composer.open_picker.is_some()
-        || model.composer.lightbox.is_some()
-        || s.widgets.file_preview.is_some()
-        || model.git.popup.is_some()
-        || model.sidebar.edit.is_some()
-}
-
 fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if Bind::Palette.matches(ev, tx) {
         s.palette_toggle(tx);
@@ -132,7 +123,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.model_picker_toggle(Some(tx));
         return true;
     }
-    if has_blocking_overlay(s) {
+    if s.shortcuts_blocked() {
         return false;
     }
     if Bind::HomeProjectPicker.matches(ev, tx) && home::is_active(&s.model) {
@@ -181,16 +172,10 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.sidebar_start_inline_rename(id, tx);
         return true;
     }
-    if ev.key == Key::Escape
-        && !ev.mods.shift
-        && !ev.mods.alt
-        && (s.model.sidebar.inline_rename.is_some()
-            || s.model.sidebar.filter_open
-            || s.model.sidebar.info_menu
-            || s.model.sidebar.hover_card.is_some())
-    {
-        s.sidebar_dismiss_transient(tx);
-        return true;
+    // Focused overlays (palette, pickers, completion) take Escape first;
+    // what reaches here closes the topmost one left, and only that one.
+    if ev.key == Key::Escape && !ev.mods.shift && !ev.mods.alt {
+        return s.dismiss_top_overlay(tx);
     }
     false
 }

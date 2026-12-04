@@ -466,15 +466,4 @@ impl Desktop {
             self.select_thread(id, Some(tx));
         }
     }
-
-    pub fn sidebar_dismiss_transient(&mut self, tx: &mut Tx) {
-        self.model.sidebar.inline_rename = None;
-        self.model.sidebar.hover_card = None;
-        self.model.sidebar.info_menu = false;
-        if self.model.sidebar.filter_open {
-            self.sidebar_close_project_filter(Some(tx));
-        } else {
-            self.finish_mutation(Some(tx), true);
-        }
-    }
 }

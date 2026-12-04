@@ -21,6 +21,7 @@ use crate::{
     },
 };
 
+mod overlays;
 mod selection;
 mod sync;
 mod toasts;

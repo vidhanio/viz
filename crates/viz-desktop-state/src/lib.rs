@@ -16,6 +16,7 @@ pub mod home;
 pub mod model_list;
 pub mod model_menu;
 pub mod model_options;
+pub mod overlay;
 pub mod palette;
 pub mod picker;
 pub mod prefs;

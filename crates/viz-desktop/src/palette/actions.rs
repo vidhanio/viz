@@ -12,7 +12,8 @@ use crate::{
     app::Desktop,
     projects,
     state::{
-        Model, ModelMenuState, PaletteChoice, PaletteSearch,
+        Model, PaletteChoice, PaletteSearch,
+        overlay::Overlay,
         projects::{Destination, ProjectView},
         step_index,
     },
@@ -33,25 +34,14 @@ impl Desktop {
     }
 
     pub fn palette_open(&mut self, tx: &mut Tx) {
-        self.model.sidebar.dismiss_overlays();
-        self.model.composer.open_picker = None;
-        self.model.composer.model_menu = ModelMenuState::default();
-        self.model.composer.completion.reset();
+        self.clear_overlays_except(Overlay::Palette);
         self.model.palette.open = true;
         tx.focus_when_shown(FIELD, false);
         self.finish_mutation(Some(tx), true);
     }
 
     pub fn palette_close(&mut self, tx: Option<&mut Tx>) {
-        self.model.palette.open = false;
-        self.model.palette.pages.stack.clear();
-        self.model.palette.pages.request = None;
-        self.model.palette.query.clear();
-        self.model.palette.filter.clear();
-        self.model.palette.active = None;
-        self.model.palette.invalidate();
-        self.widgets.palette_query.clear();
-        self.finish_mutation(tx, true);
+        self.dismiss_overlay(Overlay::Palette, tx);
     }
 
     pub fn palette_query_changed(&mut self, text: String, clock: f64, tx: &mut Tx) {
