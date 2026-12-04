@@ -9,7 +9,7 @@ use crate::{
     app::Desktop,
     attachments::compact_bytes,
     motion,
-    state::{FilePreview, FilePreviewBody, PreviewLines, relative_path, split_path},
+    state::{SessionId, Ticket, relative_path, split_path},
     theme::{
         HAIRLINE, ICON, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S4, S6, S8, S12, S16,
         Size, Theme,
@@ -25,10 +25,143 @@ const MODAL_MAX_W: f32 = 880.0;
 const MODAL_MAX_H: f32 = 720.0;
 
 pub use viz_client::links::{line_range, parse_file_link, path_to_file_url};
+use viz_client::protocol::FileRoot;
+
+/// Active file or attachment preview overlay state.
+#[derive(Debug, Clone)]
+pub struct FilePreview {
+    /// Monotonic request serial used to ignore stale responses.
+    pub request: Ticket,
+    /// Display path or attachment filename.
+    pub path: String,
+    /// Optional 1-based inclusive line range (`start..=end`) highlighted and
+    /// scrolled into view.
+    pub lines: Option<(usize, usize)>,
+    /// Workspace source for paging and file actions.
+    pub source: Option<PreviewFile>,
+    /// Loaded content or pending/error status.
+    pub body: FilePreviewBody,
+}
+
+/// File location and connection that supplied the preview.
+#[derive(Debug, Clone)]
+pub struct PreviewFile {
+    pub root: Option<FileRoot>,
+    pub session: SessionId,
+    pub local: bool,
+}
+
+/// A bounded set of highlighted lines and the virtual document extent.
+#[derive(Debug, Clone)]
+pub struct PreviewLines {
+    pub start: usize,
+    pub rows: Vec<PreviewLine>,
+    pub count: usize,
+    pub pending: bool,
+    pub visible_while_pending: Option<std::ops::Range<usize>>,
+}
+
+/// Text and syntax spans for one line of the loaded window.
+#[derive(Debug, Clone)]
+pub struct PreviewLine {
+    pub text: String,
+    pub highlights: Vec<rune_kit::syntax::Highlight>,
+}
+
+impl PreviewLines {
+    /// Tokenizes a received window and assigns theme-independent spans to
+    /// lines.
+    pub fn new(path: &str, text: &str, start: usize, count: usize) -> Self {
+        let language = rune_kit::syntax::lang_for_path(path);
+        let highlights = rune_kit::syntax::builtin(language, text);
+        let mut highlights = highlights.iter().peekable();
+        let mut offset = 0;
+        let rows = text
+            .split_terminator('\n')
+            .map(|line| {
+                let start = offset;
+                offset += line.len() + 1;
+                let text = line.strip_suffix('\r').unwrap_or(line);
+                let end = start + text.len();
+                let mut spans = Vec::new();
+                while let Some((range, paint)) = highlights.peek() {
+                    if range.start >= end {
+                        break;
+                    }
+                    let low = range.start.max(start);
+                    let high = range.end.min(end);
+                    if low < high {
+                        spans.push((low - start..high - start, *paint));
+                    }
+                    if range.end > end {
+                        break;
+                    }
+                    highlights.next();
+                }
+                PreviewLine {
+                    text: text.to_owned(),
+                    highlights: spans,
+                }
+            })
+            .collect();
+        Self {
+            start,
+            rows,
+            count,
+            pending: false,
+            visible_while_pending: None,
+        }
+    }
+
+    /// Start of the next window needed to cover the visible rows.
+    pub const fn next_start(&self, visible: &std::ops::Range<usize>) -> Option<usize> {
+        let end = self.start + self.rows.len();
+        if visible.start < self.start {
+            Some(visible.start.saturating_sub(96))
+        } else if visible.end > end && end < self.count {
+            Some(if visible.start > self.start {
+                visible.start
+            } else {
+                end
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Content state of [`FilePreview`].
+#[derive(Debug, Clone)]
+pub enum FilePreviewBody {
+    /// Waiting for `files.read` or a content-channel download.
+    Loading,
+    /// UTF-8 text or source code.
+    Text { lines: PreviewLines, size: u64 },
+    /// Raster or vector image decoded into `ShellWidgets::preview_image`.
+    Image { size: u64 },
+    /// Full tool output or prompt parsed into ANSI-stripped display chunks.
+    EntryText {
+        text: String,
+        chunks: Vec<super::ansi::AnsiChunk>,
+    },
+    /// Non-text binary file preview summary.
+    Binary { mime: String, size: u64 },
+    /// Error reading or decoding the file.
+    Error(String),
+}
+
+impl FilePreviewBody {
+    /// Parses ANSI escapes continuously and splits into UTF-8-safe display
+    /// chunks so escape sequences are never cut across virtual row boundaries.
+    pub fn entry_text(text: String) -> Self {
+        let chunks = super::ansi::parse_ansi_chunks(&text, 2_048);
+        Self::EntryText { text, chunks }
+    }
+}
 
 /// Mounts the file or image preview modal into `layer` when open.
 pub fn modal(s: &Desktop, window: [f32; 2], reduced: bool, t: &'static Theme, layer: &mut Vec<El>) {
-    let Some(preview) = &s.model.timeline.file_preview else {
+    let Some(preview) = &s.widgets.file_preview else {
         return;
     };
     if matches!(preview.body, FilePreviewBody::Image { .. }) {
@@ -96,8 +229,7 @@ fn entry_body(request: crate::state::Ticket, count: usize, max_h: f32, t: &'stat
             |_: &Desktop, index| format!("output-{index}").into(),
             move |s: &Desktop, index| {
                 if let Some(FilePreviewBody::EntryText { chunks, .. }) = s
-                    .model
-                    .timeline
+                    .widgets
                     .file_preview
                     .as_ref()
                     .filter(|preview| preview.request == request)
@@ -183,6 +315,7 @@ fn mount_image_lightbox(
         natural,
         picture,
         &s.widgets.image_zoom,
+        |s: &mut Desktop| &mut s.widgets.image_zoom,
         |s: &mut Desktop, tx| {
             s.timeline_close_file_preview(Some(tx));
         },
@@ -284,8 +417,7 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                 let source = if is_output {
                     match s
-                        .model
-                        .timeline
+                        .widgets
                         .file_preview
                         .as_ref()
                         .filter(|p| p.request == request)
@@ -376,7 +508,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
         )
         .virtual_rows_version((request, lines.start, lines.rows.len(), digits, t.k.dark))
         .on_visible_rows(move |s: &mut Desktop, rows| {
-            let Some(preview) = s.model.timeline.file_preview.as_ref() else {
+            let Some(preview) = s.widgets.file_preview.as_ref() else {
                 return false;
             };
             if preview.request == request
@@ -411,8 +543,7 @@ fn code_line(
     let line_no = index + 1;
     let selected = range.is_some_and(|(start, end)| (start..=end).contains(&line_no));
     let line = s
-        .model
-        .timeline
+        .widgets
         .file_preview
         .as_ref()
         .filter(|preview| preview.request == request)

@@ -10,8 +10,6 @@ publish.workspace = true
 [dependencies]
 anstyle-parse.workspace = true
 bytes.workspace = true
-fontique.workspace = true
-lucide-static-svg.workspace = true
 mime_guess.workspace = true
 pulldown-cmark.workspace = true
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
@@ -19,7 +17,6 @@ rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit = { workspace = true, features = ["markdown", "mermaid"] }
 rune-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde-saphyr.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
@@ -30,6 +27,8 @@ viz-client.workspace = true
 viz-draft-markdown.workspace = true
 viz-transcript.workspace = true
 viz-config.workspace = true
+viz-desktop-state.workspace = true
+viz-desktop-ui.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

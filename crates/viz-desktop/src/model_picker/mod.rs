@@ -27,10 +27,8 @@ use rune_kit::{Placement, scrim};
 
 use crate::{
     app::Desktop,
-    state::{
-        Picker, PickerColumn, chord::Chord, context_badge, effort_column, picker_list,
-        picker_scope, speed,
-    },
+    keymap::Chord,
+    state::{Picker, PickerColumn, context_badge, effort_column, picker_list, picker_scope, speed},
     theme::{
         HAIRLINE, ICON_SMALL, MODEL_PICKER_BODY_HEIGHT, MODEL_PICKER_OPTIONS_WIDTH,
         MODEL_PICKER_RAIL_WIDTH, RADIUS_XS, S4, S8, S12, S16, Theme,

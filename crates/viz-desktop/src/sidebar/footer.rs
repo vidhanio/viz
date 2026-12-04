@@ -8,7 +8,8 @@ use viz_client::protocol::EnvironmentStatus;
 
 use crate::{
     app::Desktop,
-    state::{Status, chord::Chord},
+    keymap::Chord,
+    state::Status,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S12, Size, Theme},
     ui,
 };

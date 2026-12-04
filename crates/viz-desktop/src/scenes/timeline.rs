@@ -68,12 +68,12 @@ pub(super) fn entry_output(s: &mut Desktop) {
             "Export item {i:05} preserved line endings and Markdown formatting."
         );
     }
-    s.model.timeline.file_preview = Some(crate::state::FilePreview {
+    s.widgets.file_preview = Some(crate::timeline::file_preview::FilePreview {
         request: crate::state::Ticket::default(),
         path: "Command output".into(),
         lines: None,
         source: None,
-        body: crate::state::FilePreviewBody::entry_text(output),
+        body: crate::timeline::file_preview::FilePreviewBody::entry_text(output),
     });
     s.sync_widgets_from_model();
 }
@@ -95,19 +95,24 @@ pub fn build_prompt(prompt: &Prompt) -> Vec<ContentBlock> {
 }
 ";
     let window = sample.repeat(10);
-    s.model.timeline.file_preview = Some(crate::state::FilePreview {
+    s.widgets.file_preview = Some(crate::timeline::file_preview::FilePreview {
         request: crate::state::Ticket::default(),
         path: "/work/workbench/crates/viz-acp/src/prompt.rs".into(),
         lines: Some((6, 13)),
-        source: Some(crate::state::PreviewFile {
+        source: Some(crate::timeline::file_preview::PreviewFile {
             root: Some(viz_client::protocol::FileRoot::Project {
                 project: "/work/workbench".into(),
             }),
             session: s.model.connection.live.id,
             local: false,
         }),
-        body: crate::state::FilePreviewBody::Text {
-            lines: crate::state::PreviewLines::new("prompt.rs", &window, 0, 120_000),
+        body: crate::timeline::file_preview::FilePreviewBody::Text {
+            lines: crate::timeline::file_preview::PreviewLines::new(
+                "prompt.rs",
+                &window,
+                0,
+                120_000,
+            ),
             size: (sample.len() * 6_000) as u64,
         },
     });

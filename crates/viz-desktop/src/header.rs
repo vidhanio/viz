@@ -7,9 +7,9 @@ use viz_client::protocol::ThreadId;
 use crate::{
     app::{Desktop, motion_switch},
     git,
+    keymap::Chord,
     motion::{Switch, TITLE_ENTER_DELAY, TRAVEL_TITLE},
     sidebar,
-    state::chord::Chord,
     theme::{HAIRLINE, ICON_SMALL, RADIUS_SM, READING_INSET, S2, S6, S8, Size, TOOLBAR_PAD, Theme},
     ui,
 };

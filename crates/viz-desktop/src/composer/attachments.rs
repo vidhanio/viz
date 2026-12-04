@@ -248,6 +248,7 @@ pub fn lightbox(s: &Desktop, window: [f32; 2], reduced: bool, t: &Theme, layer: 
         natural,
         picture,
         &s.widgets.image_zoom,
+        |s: &mut Desktop| &mut s.widgets.image_zoom,
         |s: &mut Desktop, tx| {
             s.composer_open_lightbox(None, Some(tx));
         },

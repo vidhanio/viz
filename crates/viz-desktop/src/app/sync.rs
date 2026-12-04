@@ -263,14 +263,15 @@ impl Desktop {
                     page.error = Some("Server disconnected".into());
                 }
             }
-            if let Some(preview) = &mut self.model.timeline.file_preview
+            if let Some(preview) = &mut self.widgets.file_preview
                 && matches!(
                     preview.body,
-                    crate::state::timeline::FilePreviewBody::Loading
+                    crate::timeline::file_preview::FilePreviewBody::Loading
                 )
             {
-                preview.body =
-                    crate::state::timeline::FilePreviewBody::Error("Server disconnected".into());
+                preview.body = crate::timeline::file_preview::FilePreviewBody::Error(
+                    "Server disconnected".into(),
+                );
             }
             self.model.cache_mut().workspace.edits.clear();
             self.model.composer.model_menu.loading_levels = None;

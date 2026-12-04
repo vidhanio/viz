@@ -13,12 +13,12 @@ use viz_client::{
     },
 };
 
+use super::file_preview::{FilePreview, FilePreviewBody, PreviewFile, PreviewLines};
 use crate::{
     app::Desktop,
     state::{
-        AsyncSlot, EntryAction, FilePreview, FilePreviewBody, HistoryWindow, MessageTarget, Model,
-        PreviewFile, PreviewLines, Ticket, TimelineItem, Transcript, shell::ThreadWatch,
-        timeline::AttachmentRead,
+        AsyncSlot, EntryAction, HistoryWindow, MessageTarget, Model, Ticket, TimelineItem,
+        Transcript, shell::ThreadWatch, timeline::AttachmentRead,
     },
 };
 
@@ -430,7 +430,7 @@ impl Desktop {
             return;
         };
         let request = self.model.ticket();
-        self.model.timeline.file_preview = Some(FilePreview {
+        self.widgets.file_preview = Some(FilePreview {
             request,
             path: title,
             lines: None,
@@ -504,7 +504,7 @@ impl Desktop {
     }
 
     pub fn timeline_open_local_file(&mut self, request: Ticket, tx: &mut Tx) {
-        let Some(path) = active_preview_file(&self.model, request)
+        let Some(path) = active_preview_file(self, request)
             .filter(|preview| {
                 preview.source.as_ref().is_some_and(|file| file.local)
                     && !matches!(
@@ -535,7 +535,7 @@ impl Desktop {
     }
 
     pub fn timeline_download_file(&mut self, request: Ticket, tx: &mut Tx) {
-        let Some((root, path)) = active_preview_file(&self.model, request).and_then(|preview| {
+        let Some((root, path)) = active_preview_file(self, request).and_then(|preview| {
             let file = preview.source.as_ref().filter(|file| !file.local)?;
             Some((file.root.clone(), preview.path.clone()))
         }) else {
@@ -560,11 +560,11 @@ impl Desktop {
     }
 
     pub fn timeline_file_preview_visible(&mut self, request: Ticket, rows: Range<usize>) {
-        if rows.is_empty() || active_preview_file(&self.model, request).is_none() {
+        if rows.is_empty() || active_preview_file(self, request).is_none() {
             return;
         }
         let next = {
-            let Some(preview) = self.model.timeline.file_preview.as_mut() else {
+            let Some(preview) = self.widgets.file_preview.as_mut() else {
                 return;
             };
             if let FilePreviewBody::Text { lines, .. } = &mut preview.body {
@@ -622,7 +622,7 @@ impl Desktop {
                 None
             }
         };
-        self.model.timeline.file_preview = Some(preview);
+        self.widgets.file_preview = Some(preview);
         if let Some((root, path, start)) = fetch {
             self.spawn_read_preview_window(request, root, path, start);
         }
@@ -638,7 +638,7 @@ impl Desktop {
     ) {
         let request = self.model.ticket();
         self.widgets.preview_image = None;
-        self.model.timeline.file_preview = Some(FilePreview {
+        self.widgets.file_preview = Some(FilePreview {
             request,
             path: name,
             lines: None,
@@ -646,7 +646,7 @@ impl Desktop {
             body: FilePreviewBody::Loading,
         });
         if !self.model.connected() {
-            if let Some(preview) = self.model.timeline.file_preview.as_mut() {
+            if let Some(preview) = self.widgets.file_preview.as_mut() {
                 preview.body = FilePreviewBody::Error("Server is offline.".into());
             }
             self.finish_mutation(Some(tx), true);
@@ -657,7 +657,7 @@ impl Desktop {
     }
 
     pub fn timeline_close_file_preview(&mut self, tx: Option<&mut Tx>) {
-        self.model.timeline.file_preview = None;
+        self.widgets.file_preview = None;
         self.widgets.preview_image = None;
         self.finish_mutation(tx, true);
     }
@@ -904,8 +904,7 @@ impl Desktop {
             Ok(loaded) => {
                 if let Some(EntryAction::Preview(request)) = action {
                     if let Some(preview) = self
-                        .model
-                        .timeline
+                        .widgets
                         .file_preview
                         .as_mut()
                         .filter(|p| p.request == request)
@@ -941,8 +940,7 @@ impl Desktop {
             Err(error) => {
                 if let Some(EntryAction::Preview(request)) = action
                     && let Some(preview) = self
-                        .model
-                        .timeline
+                        .widgets
                         .file_preview
                         .as_mut()
                         .filter(|p| p.request == request)
@@ -1008,7 +1006,7 @@ impl Desktop {
             },
         );
         if !sent
-            && let Some(preview) = self.model.timeline.file_preview.as_mut()
+            && let Some(preview) = self.widgets.file_preview.as_mut()
             && preview.request == request
         {
             preview.body = FilePreviewBody::Error("Server disconnected".into());
@@ -1021,7 +1019,7 @@ impl Desktop {
         result: Result<(FileContent, Option<Vec<u8>>), String>,
         tx: &mut Tx,
     ) {
-        let Some(preview) = self.model.timeline.file_preview.as_mut() else {
+        let Some(preview) = self.widgets.file_preview.as_mut() else {
             return;
         };
         if preview.request != request {
@@ -1145,7 +1143,7 @@ impl Desktop {
         result: Result<(String, Vec<u8>), String>,
     ) {
         if let AttachmentRead::Preview(req) = preview_request {
-            let Some(preview) = self.model.timeline.file_preview.as_mut() else {
+            let Some(preview) = self.widgets.file_preview.as_mut() else {
                 return;
             };
             if preview.request != req {
@@ -1314,8 +1312,9 @@ fn resolve_preview_file(model: &Model, path: &str) -> Result<(String, PreviewFil
     ))
 }
 
-fn active_preview_file(model: &Model, request: Ticket) -> Option<&FilePreview> {
-    model.timeline.file_preview.as_ref().filter(|preview| {
+fn active_preview_file(s: &Desktop, request: Ticket) -> Option<&FilePreview> {
+    let model = &s.model;
+    s.widgets.file_preview.as_ref().filter(|preview| {
         model.connected()
             && preview.request == request
             && preview

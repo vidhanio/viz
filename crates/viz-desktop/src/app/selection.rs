@@ -486,7 +486,7 @@ impl Desktop {
         self.model.selection.watch = WatchPhase::Closed;
         self.model.selection.back.clear();
         self.model.selection.forward.clear();
-        self.model.timeline.file_preview = None;
+        self.widgets.file_preview = None;
         self.model.sidebar.dismiss_overlays();
         self.model.palette = crate::state::PaletteState::default();
         reset_active_view(&mut self.model);

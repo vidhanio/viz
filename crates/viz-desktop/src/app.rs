@@ -120,6 +120,9 @@ pub struct ShellWidgets {
     pub draft_branch_query: TextEdit,
     /// Attachment image lightbox zoom and pan controller.
     pub image_zoom: ImageZoom,
+    /// Open file or attachment preview overlay, if any. Its text is tokenized
+    /// with `rune_kit::syntax`, so it is view state, not replica state.
+    pub file_preview: Option<crate::timeline::file_preview::FilePreview>,
     /// Resizable, collapsible sidebar pane state.
     pub sidebar_pane: PaneState,
     /// Resizable, collapsible right-hand inspector pane state.
@@ -178,6 +181,7 @@ impl Default for ShellWidgets {
             home_project_query: TextEdit::new(""),
             draft_branch_query: TextEdit::new(""),
             image_zoom: ImageZoom::new(),
+            file_preview: None,
             sidebar_pane: PaneState::new(SIDEBAR_DEFAULT_WIDTH)
                 .range(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
             inspector_pane: PaneState::new(INSPECTOR_DEFAULT_WIDTH)

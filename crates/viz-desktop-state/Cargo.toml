@@ -1,0 +1,17 @@
+[package]
+name = "viz-desktop-state"
+description = "viz desktop client state: the replica view, drafts, pickers, and pure derivations, with no Rune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+viz-client.workspace = true
+viz-transcript.workspace = true
+
+[lints]
+workspace = true

@@ -12,7 +12,8 @@ use viz_transcript::present::format_tokens;
 
 use crate::{
     app::Desktop,
-    state::{TimelineItem, chord::Chord},
+    keymap::Chord,
+    state::TimelineItem,
     theme::{
         HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_PILL, RADIUS_SM, S2, S4, S6, S8, S12, S24, Size,
         Theme,

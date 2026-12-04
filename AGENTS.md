@@ -9,6 +9,7 @@ viz is a single-user workspace for running ACP harnesses, reviewing work across 
 - **Transport** (`viz-rpc`) is the one implementation of local and SSH connections, control and content channels, and typed requests. The server uses it to reach peers, so it never depends on client code.
 - **Client library** (`viz-client`) builds reconnect, subscriptions, and recovery on that transport and re-exports it. It defines the pure read model for subscribers. A client keeps one disposable replica and rebuilds it from the server.
 - **Transcript** (`viz-transcript`) folds entries into the transcript read model and owns shared client presentation text (`viz_transcript::present` for canonical tool-call labels, durations, work summaries, and status copy). It depends only on the protocol, so editing it rebuilds neither the client nor the server.
+- **Desktop crates** follow a wide, shallow layout: `viz-desktop-ui` (design system, Rune only), `viz-desktop-state` (state and pure derivations, no Rune), and `viz-desktop` (the app: views, actions, widget controllers).
 - **TUI and desktop** translate user intent into client library calls and present the results. They own transient interaction state such as selection, focus, edits in progress, and display preferences. Server policy, connection mechanics, and shared presentation wording belong in their respective layers.
 - **Protocol** defines shared wire types. Update the server, client, consumers, and generated schema together when changing the contract.
 

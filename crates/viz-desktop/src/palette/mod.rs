@@ -8,6 +8,7 @@ use rune_kit::TextInput;
 
 use crate::{
     app::Desktop,
+    keymap::Chord,
     state::{PaletteChoice, PaletteCommand, PaletteRow, PaletteSearch, palette_rows, thread_title},
     theme::{ICON, PALETTE_WIDTH, S8, S16, S32, Size, Theme},
     ui::{self, NavKey},
@@ -102,7 +103,7 @@ fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> E
         item = item.detail(&project.name);
     }
     if let PaletteRow::Command(command) = result
-        && let Some(shortcut) = command.shortcut()
+        && let Some(shortcut) = shortcut(command)
     {
         item = item.trailing(ui::keybind(shortcut, t));
     }
@@ -235,4 +236,16 @@ fn query_input(s: &Desktop, label: &str) -> TextInput {
             let text = s.widgets.palette_query.text.clone();
             s.palette_query_changed(text, tx.clock(), tx);
         })
+}
+
+/// The chord bound to a palette command, when there is one.
+const fn shortcut(command: PaletteCommand) -> Option<Chord> {
+    match command {
+        PaletteCommand::NewThread => Some(Chord::NewThread),
+        PaletteCommand::Sidebar => Some(Chord::Sidebar),
+        PaletteCommand::Inspector => Some(Chord::Inspector),
+        PaletteCommand::Stop => Some(Chord::Stop),
+        PaletteCommand::Scratch => Some(Chord::NewThreadWithoutProject),
+        _ => None,
+    }
 }

@@ -28,7 +28,7 @@ mod header;
 mod home;
 mod inspector;
 mod model_picker;
-mod motion;
+
 mod palette;
 mod platform;
 mod prefs;
@@ -38,10 +38,8 @@ mod requests;
 mod scenes;
 mod shell;
 mod sidebar;
-mod state;
-mod theme;
+
 mod timeline;
-mod ui;
 
 use std::{
     path::Path,
@@ -52,6 +50,8 @@ use std::{
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
 use viz_client::{Endpoint, SessionHandle};
 use viz_config::Component;
+use viz_desktop_state as state;
+use viz_desktop_ui::{keymap, motion, theme, ui};
 
 use crate::{
     app::Desktop,
@@ -110,10 +110,11 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     shell::build(s, slots, cx.titlebar_inset(), reduced, t)
 }
 
-const fn has_blocking_overlay(model: &state::Model) -> bool {
+const fn has_blocking_overlay(s: &Desktop) -> bool {
+    let model = &s.model;
     model.composer.open_picker.is_some()
         || model.composer.lightbox.is_some()
-        || model.timeline.file_preview.is_some()
+        || s.widgets.file_preview.is_some()
         || model.git.popup.is_some()
         || model.sidebar.edit.is_some()
 }
@@ -129,7 +130,7 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if model_picker::shortcut(s, ev, tx) {
         return true;
     }
-    if has_blocking_overlay(&s.model) {
+    if has_blocking_overlay(s) {
         return false;
     }
     if ev.is_command('p') && ev.mods.shift && !ev.mods.alt && home::is_active(&s.model) {

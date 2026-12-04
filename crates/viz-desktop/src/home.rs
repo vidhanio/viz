@@ -20,8 +20,10 @@ use viz_client::protocol::Project;
 
 use crate::{
     app::Desktop,
-    composer, motion,
-    state::{Model, chord::Chord},
+    composer,
+    keymap::Chord,
+    motion,
+    state::Model,
     theme::{
         CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, HAIRLINE, ICON_MD, RADIUS_SM, S2, S4, S6, S8,
         S10, S16, S20, S24, Size, Theme,

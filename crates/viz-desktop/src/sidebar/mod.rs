@@ -20,7 +20,8 @@ use rune_kit::{ButtonVariant, IconButtonVariant};
 
 use crate::{
     app::Desktop,
-    state::{ProjectFilter, chord::Chord},
+    keymap::Chord,
+    state::ProjectFilter,
     theme::{
         HAIRLINE, RADIUS_CONTROL, S2, S4, S6, S8, S12, SIDEBAR_PAD, Size, TOOLBAR_HEIGHT, Theme,
     },

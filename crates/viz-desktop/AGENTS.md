@@ -2,10 +2,11 @@
 
 Follow the root `AGENTS.md` first.
 
+- **Crates.** `viz-desktop-ui` is the design system (`theme`, `motion`, `keymap`, shared `ui` widgets, `icons/`, `themes/`) and knows nothing about the app; widgets needing app state take a lens over a generic host. `viz-desktop-state` is the Rune-free state (`Model`, drafts, pickers, pure derivations); anything holding Rune types (tokenized previews, widget controllers) lives in `viz-desktop`'s `ShellWidgets`. `viz-desktop` re-exports both as `crate::{theme, motion, keymap, ui, state}`.
 - **Architecture.** `Desktop` owns the client replica (`state`), Rune widget controllers (`widgets`), and direct action methods calling `viz_client::SessionHandle`, `Desktop::spawn_rpc`, `Desktop::spawn_rpc_toast`, and `Desktop::spawn_blocking`, followed by `Desktop::finish_mutation`.
-- **UI conventions** cover layout, flat surfaces, tokens, and motion. They live in the `//!` docs of `src/lib.rs`, `theme`, `motion`, and `ui`.
+- **UI conventions** cover layout, flat surfaces, tokens, and motion. They live in the `//!` docs of `src/lib.rs` and `viz-desktop-ui`'s `theme`, `motion`, and `ui`.
 - **Rune and `rune-kit` components.** Build UI from `rune_kit` primitives (`Button`, `IconButton`, `TextInput`, `Switch`, `Popover`, `Dialog`, `Menu`, `HoverCard`, `ProgressCircle`, `Toast`, `scrim`/`scrim_tx`) and shared `src/ui/` helpers (`ui::list_row`, `ui::combobox_shell`, `ui::disclosure`, `ui::file_icon`, `ui::language_icon`). Pass `&'static Theme` down from `view`.
-- **Filetype icons.** Render file and language badges through `ui::file_icon` and `ui::language_icon`, backed by vendored full-color SVGs from `material-extensions/vscode-material-icon-theme` (MIT, `icons/files/LICENSE`) via `rune::Icon::svg`.
+- **Filetype icons.** Render file and language badges through `ui::file_icon` and `ui::language_icon`, backed by vendored full-color SVGs from `material-extensions/vscode-material-icon-theme` (MIT, `crates/viz-desktop-ui/icons/files/LICENSE`) via `rune::Icon::svg`.
 - **Performance (`FastApps` / `Launch fast`).**
   - Drive visual hover states with `.hover(...)`, `.hover_group()`, `.group_color(...)`, and `.group_opacity(...)`. Reserve `on_hover_change` with `hover_delays` for semantic popovers like `HoverCard`, and mark timer/`Live`-only handlers with `tx.live_only()`.
   - Read viewport dimensions with `cx.window_size()`.

@@ -5,8 +5,8 @@ use rune::{Color, El, PillStyle, el, icon, row};
 
 use crate::{
     app::Desktop,
+    keymap::Chord,
     motion,
-    state::chord::Chord,
     theme::{HAIRLINE, ICON_MD, RADIUS_PILL, S2, S6, S32, Size, Theme},
     ui,
 };

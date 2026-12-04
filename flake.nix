@@ -84,8 +84,8 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
-              ./crates/viz-desktop/themes
-              ./crates/viz-desktop/icons
+              ./crates/viz-desktop-ui/themes
+              ./crates/viz-desktop-ui/icons
               ./crates/viz-server/migrations
             ];
           };
