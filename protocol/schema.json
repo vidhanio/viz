@@ -202,7 +202,7 @@
             "$ref": "#/$defs/TaskStatus"
           },
           "reachable": {
-            "description": "Whether its environment can be reached now.",
+            "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
             "type": "boolean"
           },
           "title": {
@@ -489,7 +489,7 @@
             "$ref": "#/$defs/TaskStatus"
           },
           "reachable": {
-            "description": "Whether its environment can be reached now.",
+            "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
             "type": "boolean"
           },
           "title": {
@@ -627,7 +627,7 @@
                 "$ref": "#/$defs/TaskStatus"
               },
               "reachable": {
-                "description": "Whether its environment can be reached now.",
+                "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
                 "type": "boolean"
               },
               "title": {
@@ -11997,7 +11997,7 @@
                 "$ref": "#/$defs/TaskStatus"
               },
               "reachable": {
-                "description": "Whether its environment can be reached now.",
+                "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
                 "type": "boolean"
               },
               "title": {
@@ -18169,7 +18169,7 @@
             "$ref": "#/$defs/TaskStatus"
           },
           "reachable": {
-            "description": "Whether its environment can be reached now.",
+            "description": "Whether its environment can be reached now: live presentation for\ngating links to the child, republished on every link transition. It\nnever qualifies `status`, which stays the durable outcome.",
             "type": "boolean"
           },
           "title": {

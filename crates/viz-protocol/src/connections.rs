@@ -188,7 +188,9 @@ pub struct Task {
     /// The child thread, once launched.
     pub thread: Option<ThreadId>,
     pub status: TaskStatus,
-    /// Whether its environment can be reached now.
+    /// Whether its environment can be reached now: live presentation for
+    /// gating links to the child, republished on every link transition. It
+    /// never qualifies `status`, which stays the durable outcome.
     pub reachable: bool,
     pub title: String,
     pub result: Option<String>,

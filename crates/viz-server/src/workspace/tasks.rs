@@ -54,6 +54,8 @@ pub(crate) struct Outcome {
 }
 
 impl StoredTask {
+    /// The wire task: the durable row plus its environment's live
+    /// `reachable`, which never changes how the row is read.
     pub(crate) fn wire(&self, reachable: bool) -> Task {
         Task {
             id: self.id,
@@ -213,6 +215,27 @@ impl Workspace {
         self.db
             .read(move |db| select(db, "?1 IS NULL OR parent = ?1", [parent]))
             .await
+    }
+
+    /// Republishes the tasks delegated to `environment`, whose presentation
+    /// (`Task::reachable`) follows that environment's link. Their rows are
+    /// untouched: reachability is never task state.
+    pub(crate) async fn link_changed(&self, environment: String) -> Result<(), Error> {
+        let ids: Vec<TaskId> = self
+            .db
+            .read(move |db| {
+                let mut statement =
+                    db.prepare_cached("SELECT id FROM tasks WHERE environment = ?1")?;
+                let ids = statement
+                    .query_map([environment], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(ids)
+            })
+            .await?;
+        for id in ids {
+            self.emit_entity(EntityChange::TaskUpsert(id));
+        }
+        Ok(())
     }
 
     /// The tasks whose parent has yet to be told how they ended.

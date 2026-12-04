@@ -33,7 +33,7 @@ use viz_protocol::{
 };
 
 use crate::{
-    environments::Peers,
+    environments::{LinkState, Peers},
     error::Error,
     rpc::{CallCtx, Principal},
     workspace::{Delegation, Outcome, StoredTask, Workspace, decisions::titles},
@@ -75,7 +75,35 @@ impl Tasks {
     }
 
     pub(crate) fn resume(self: &Arc<Self>) -> JoinHandle<()> {
+        for (environment, link) in self.peers.links() {
+            tokio::spawn(Arc::clone(self).follow_link(environment.to_owned(), link));
+        }
         tokio::spawn(Arc::clone(self).supervise())
+    }
+
+    /// Republishes an environment's tasks whenever its link comes up or goes
+    /// down, so the `reachable` clients gate links on is current rather than
+    /// sampled at the task's last change.
+    async fn follow_link(
+        self: Arc<Self>,
+        environment: String,
+        mut link: watch::Receiver<LinkState>,
+    ) {
+        let mut reachable = link.borrow_and_update().is_connected();
+        loop {
+            tokio::select! {
+                () = self.shutdown.cancelled() => return,
+                changed = link.changed() => if changed.is_err() { return },
+            }
+            let now = link.borrow_and_update().is_connected();
+            if now == reachable {
+                continue;
+            }
+            reachable = now;
+            if let Err(error) = self.workspace.link_changed(environment.clone()).await {
+                tracing::warn!(%environment, error = &error as &dyn std::error::Error, "republishing tasks after a link change");
+            }
+        }
     }
 
     pub(crate) fn shutdown(&self) {

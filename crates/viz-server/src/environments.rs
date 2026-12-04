@@ -128,6 +128,13 @@ impl Peers {
         self.entries.get(id)
     }
 
+    /// Each remote peer's link state, to follow its transitions.
+    pub(crate) fn links(&self) -> impl Iterator<Item = (&str, watch::Receiver<LinkState>)> {
+        self.entries
+            .iter()
+            .map(|(id, peer)| (id.as_str(), peer.state.subscribe()))
+    }
+
     pub(crate) fn reachable(&self, id: &str) -> bool {
         id == self.local
             || self
