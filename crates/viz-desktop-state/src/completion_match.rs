@@ -31,11 +31,11 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
     let ranker = FuzzyRanker::new(query, false);
     let mut out = Vec::new();
     let harness_commands = available_commands(model);
-    if at_start {
-        let cx = super::palette::command_context(model);
+    let context = at_start.then(|| super::palette::command_context(model));
+    if let Some(cx) = &context {
         for spec in commands::on(Surface::DesktopSlash) {
             let Some(name) = spec.slash else { continue };
-            if !spec.id.available(&cx) {
+            if !spec.id.available(cx) {
                 continue;
             }
             if let Some(score) = score_named_item(&ranker, name, spec.description) {
@@ -59,7 +59,12 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
                 (command.name.clone(), command.description.as_str())
             }
         };
-        if at_start && commands::shadows(command, Surface::DesktopSlash) {
+        if command.source != CommandSource::Skill
+            && context.as_ref().is_some_and(|cx| {
+                commands::lookup(&command.name, Surface::DesktopSlash)
+                    .is_some_and(|spec| spec.id.available(cx))
+            })
+        {
             continue;
         }
         if let Some(score) = score_named_item(&ranker, &display_name, desc) {

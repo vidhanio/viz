@@ -6,6 +6,7 @@ use std::{mem, time::Duration};
 use rune::{TextEdit, Tx};
 use viz_client::{
     Error,
+    commands::Surface,
     protocol::{
         FileRoot, LaunchThread, Prompt, PromptRef, SearchFiles, SendInput, StopScope, StopThread,
         ThreadId,
@@ -678,7 +679,7 @@ impl Desktop {
                 replace_draft_range(&mut self.widgets.draft, start, end, "");
                 self.update_draft_outline();
                 self.composer_draft_changed(Some(tx));
-                self.run_command(command, tx);
+                self.run_command(command, Surface::DesktopSlash, tx);
             }
             CompletionChoice::SlashText(mut cmd) => {
                 if needs_space {

@@ -730,7 +730,7 @@ mod tests {
     use crate::{
         app::Desktop,
         scenes::data::{THREAD, list},
-        state::SessionId,
+        state::{SessionId, Ticket},
     };
 
     fn connected(session: u64, watched: Option<ThreadId>) -> SessionEvent {
@@ -822,5 +822,76 @@ mod tests {
         assert_eq!(desktop.model.selection.selected(), None);
         assert_eq!(desktop.model.selection.watch.requested(), None);
         assert_eq!(desktop.model.selection.watch.live(), None);
+    }
+
+    #[test]
+    fn deleting_an_unselected_thread_dismisses_its_context_menu() {
+        use viz_client::{core::Change, protocol::WorkspaceChange};
+
+        use crate::state::{ContextMenu, ContextMenuTarget};
+
+        let mut desktop = Desktop::detached();
+        desktop.handle_session_event(connected(1, Some(THREAD)), None);
+        let removed = ThreadId::from_u128(9);
+        desktop.model.sidebar.menu = Some(ContextMenu::at(
+            ContextMenuTarget::SidebarThread(removed),
+            100.0,
+            100.0,
+        ));
+        desktop.handle_session_event(
+            SessionEvent::Change {
+                session: SessionId(1),
+                generation: Ticket::default(),
+                change: Change::Workspace {
+                    seq: 2,
+                    changes: vec![WorkspaceChange::ThreadRemoved { thread: removed }],
+                },
+            },
+            None,
+        );
+        assert_eq!(desktop.model.selection.selected(), Some(THREAD));
+        assert!(desktop.model.sidebar.menu.is_none());
+    }
+
+    #[test]
+    fn harness_stop_is_available_while_the_builtin_is_idle() {
+        use viz_client::{
+            commands::CommandId,
+            protocol::{CommandSource, SlashCommand},
+        };
+
+        let mut desktop = Desktop::detached();
+        let mut event = connected(1, Some(THREAD));
+        if let SessionEvent::Connected {
+            thread: Some((_, snapshot)),
+            ..
+        } = &mut event
+        {
+            snapshot.state.commands.push(SlashCommand {
+                name: "stop".into(),
+                description: "Stop the dev server".into(),
+                hint: None,
+                source: CommandSource::Command,
+            });
+        }
+        desktop.handle_session_event(event, None);
+        let stop = |desktop: &Desktop| {
+            crate::state::completion::matching_commands(&desktop.model, "stop", true)
+                .into_iter()
+                .find(|row| row.name == "stop")
+                .expect("a stop completion")
+                .command
+        };
+        assert_eq!(stop(&desktop), None);
+
+        desktop
+            .model
+            .cache_mut()
+            .open_thread_mut(THREAD)
+            .state
+            .as_mut()
+            .unwrap()
+            .status = ThreadStatus::Working;
+        assert_eq!(stop(&desktop), Some(CommandId::Stop));
     }
 }

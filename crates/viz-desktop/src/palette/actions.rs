@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rune::Tx;
 use viz_client::{
-    commands::CommandId,
+    commands::{CommandId, Surface},
     protocol::{SearchThreads, Shelf, StopScope, StopThread, TriageAction},
 };
 
@@ -12,7 +12,7 @@ use crate::{
     app::Desktop,
     projects,
     state::{
-        Model, PaletteChoice, PaletteSearch,
+        Model, NewThread, PaletteChoice, PaletteSearch,
         overlay::Overlay,
         projects::{Destination, ProjectView},
         step_index,
@@ -186,7 +186,9 @@ impl Desktop {
                     self.project_push(ProjectView::Settings(project), String::new(), tx);
                 }
             }
-            PaletteChoice::Command(command) => self.run_command(command, tx),
+            PaletteChoice::Command(command) => {
+                self.run_command(command, Surface::DesktopPalette, tx);
+            }
             PaletteChoice::Thread(id) => {
                 self.palette_close(Some(tx));
                 self.select_thread(id, Some(tx));
@@ -205,7 +207,7 @@ impl Desktop {
 
     /// Runs a viz command from the palette or the composer's `/` completion:
     /// the desktop's one dispatcher for [`CommandId`].
-    pub(crate) fn run_command(&mut self, command: CommandId, tx: &mut Tx) {
+    pub(crate) fn run_command(&mut self, command: CommandId, surface: Surface, tx: &mut Tx) {
         if command == CommandId::AddProject {
             self.project_pick_folder(Destination::Add, tx);
             return;
@@ -221,6 +223,10 @@ impl Desktop {
             self.palette_close(Some(tx));
         }
         match command {
+            CommandId::New if surface == Surface::DesktopSlash => {
+                let draft = NewThread::new(self.model.project());
+                self.prepare_draft(draft, Some(tx));
+            }
             CommandId::New => self.sidebar_new_thread(tx),
             CommandId::Model => self.model_picker_toggle(Some(tx)),
             CommandId::NewScratch => self.sidebar_new_thread_in(None, None, tx),

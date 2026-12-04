@@ -384,6 +384,15 @@ impl Desktop {
         self.reconcile_completion_scope();
         self.reconcile_git();
         self.reconcile_requests();
+        if self.model.sidebar.menu.as_ref().is_some_and(|menu| {
+            use crate::state::ContextMenuTarget::{HeaderThread, SidebarThread};
+            let thread = match menu.target {
+                HeaderThread(thread) | SidebarThread(thread) => thread,
+            };
+            self.model.summary(thread).is_none()
+        }) {
+            self.model.sidebar.menu = None;
+        }
         let selected = self.model.selection.selected();
         let selection_changed = selected != self.last_selected;
         if selection_changed {
