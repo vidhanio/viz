@@ -17,7 +17,8 @@ The guarantees differ by what failed, and the design keeps them separate:
 |---|---|
 | viz daemon restart, crash, or upgrade | **Continuity.** The same live harness turn keeps running, its pending question stays answerable, and it settles exactly once. Clients and peers resume. |
 | Provider rate limit, overload, network failure | **Retried by the harness**, one request at a time inside the turn; viz admits sessions against shared quota and shows a harness that gave up as waiting, not failed. |
-| Worker or harness death, OOM, user-manager stop, reboot | **Recovery with explicit uncertainty.** The logical task survives. A linked recovery attempt restores context and shows what was confirmed and what may or may not have happened. It continues automatically only where its recovery policy allows. |
+| Worker or harness death, OOM, user-manager stop | **Recovery with explicit uncertainty.** The logical task survives. A linked recovery attempt restores context and shows what was confirmed and what may or may not have happened. It continues automatically only where its recovery policy allows. |
+| Machine reboot or power loss | **Automatic recovery at startup.** Accepted work, queued inputs, and delegation dependencies survive on persistent storage. When the daemon starts after boot, it reconciles each interrupted attempt and resumes eligible work without a client reconnect or a new prompt. Work with an ambiguous outcome surfaces the decision it needs. |
 | Auth failure, exhausted quota, refused prompt, ambiguous outcome | **Surfaced as an action**, not buried as a failed run. |
 
 Two rules underlie every row:
@@ -166,7 +167,12 @@ leaves it ambiguous.
   context and secrets go over the control channel, not the command line. A disposable test on this
   machine confirmed a sibling transient service survives the stop of the service that launched it.
   Surviving logout requires linger, which is currently off (`Linger=no`). Enable it declaratively in
-  the vidhanix flake. User-manager stop, reboot, and host loss take the recovery path.
+  the vidhanix flake. Enable the viz daemon's user service at boot with linger so recovery does not
+  depend on an interactive login or a client opening viz. Keep the workspace database, worker
+  spools, harness resume data, and managed checkouts on persistent storage. A reboot ends the old
+  processes and transient units. On startup, reconcile their recorded generations and drain any
+  persisted spool evidence before starting replacements. Live terminals and background processes
+  from the old boot are gone.
 - **Upgrades.** SIGTERM means detach: the daemon exits and workers keep running. Stopping work is
   explicit (`viz server stop --drain | --kill`). New workers use the new executable (through the Nix
   wrapper, so `PATH` setup is kept). Old workers drain and exit. Their exact closure, including
@@ -282,7 +288,7 @@ Durability is the foundation for the experience that makes viz worth using with 
 | P0 | Idle eviction removed. Harness retry policies configured (dsh `retryPolicy`). Structured failure reasons from what harnesses report, shown as waiting/needs-you. Static admission by quota group. Explicit commit boundaries for answers (receipt + outbox) and stop (first commit wins). Submission receipts. Actionable setup failures; `queue_held` kept but visible with a release action. |
 | P1 | Linux daemon restart and upgrade continuity, end to end, for one harness session including a pending question and a host terminal: `viz worker`, generations, transient-unit placement, adoption, startup reconciliation, the event spool, atomic prefix intake, keyed outbound operations. |
 | P2 | Attempts and logical tasks with execution certainty, parked parents releasing admission, durable dependencies replacing shell waits. |
-| P3 | Recovery attempts after worker or host loss, the fleet inbox, the reconciliation screen, optional checkpoints. |
+| P3 | Automatic recovery after a machine reboot or worker loss, host-loss recovery where evidence is available, the fleet inbox, the reconciliation screen, optional checkpoints. |
 | P4 | Receipts on every mutation with stable environment ids, peer unknown-outcome handling, durable fan-out and join, adaptive admission, macOS supervision. |
 
 ## Verification
@@ -302,6 +308,10 @@ coverage.
   is still alive.
 - **Power loss** is simulated separately from `SIGKILL` (drop unsynced spool and WAL state) and must
   land in the recovery path, never in a silently wrong history.
+- **Machine reboot.** Reboot an isolated Linux VM with in-flight work and queued dependencies.
+  Verify that the daemon starts before login, restores task identity and confirmed progress, resumes
+  eligible work without a client, and asks for reconciliation instead of repeating an ambiguous
+  external action. Verify that durably queued work and waiting parents reach their eventual result.
 - **Provider failures:** fixture modes emit Claude- and Codex-shaped rate limits with `resetsAt`,
   quota exhaustion, overloads and auth errors after the harness has given up; viz never resends the
   prompt, shows the run as waiting or needing you with the right reason, and cools down the quota
