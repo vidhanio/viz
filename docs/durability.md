@@ -8,8 +8,8 @@ and ACP intake) and absorbs the durable parts of Tasks C (run-scoped delegation 
 
 viz is where you hand off work to agents. The product promise is:
 
-> Work you delegate is never lost, never silently stalls, and always ends up in front of you, either
-> finished for review or with the one decision it needs from you.
+> Work you delegate keeps running across viz daemon restarts and ends up in front of you, either
+> finished for review or with the decision it needs from you.
 
 The guarantees differ by what failed, and the design keeps them separate:
 
@@ -18,7 +18,6 @@ The guarantees differ by what failed, and the design keeps them separate:
 | viz daemon restart, crash, or upgrade | **Continuity.** The same live harness turn keeps running, its pending question stays answerable, and it settles exactly once. Clients and peers resume. |
 | Provider rate limit, overload, network failure | **Retried by the harness**, one request at a time inside the turn; viz admits sessions against shared quota and shows a harness that gave up as waiting, not failed. |
 | Worker or harness death, OOM, user-manager stop | **Recovery with explicit uncertainty.** The logical task survives. A linked recovery attempt restores context and shows what was confirmed and what may or may not have happened. It continues automatically only where its recovery policy allows. |
-| Machine reboot or power loss | **Recovery the next time viz starts.** Accepted work, queued inputs, and delegation dependencies survive on persistent storage. When the daemon next starts, it reconciles interrupted attempts and resumes eligible work without a new prompt. Work with an ambiguous outcome surfaces the decision it needs. |
 | Auth failure, exhausted quota, refused prompt, ambiguous outcome | **Surfaced as an action**, not buried as a failed run. |
 
 Two rules underlie every row:
@@ -76,23 +75,12 @@ Research reports R1–R5 (kept with the planning thread) and a design review est
 
 ## Architecture
 
-### Recovery on the existing daemon
-
-The workspace database, referenced blobs, harness resume data, and managed checkouts live on
-persistent storage. The next daemon startup settles interrupted attempts and resumes eligible queued
-work without a new prompt. The daemon uses the persisted dependency and its outcome to queue a
-continuation for a parent whose waiting turn was interrupted. Recovery uses the original task
-identity and records what is known about the previous attempt. When its effects are uncertain, the
-task needs reconciliation before replay.
-
-A reboot ends the daemon, harnesses, live terminals, and transient units. Automatic recovery ships
-with the existing daemon. If the later continuity phase adds workers, startup also reconciles
-their generations and ingests any committed spool evidence from the previous boot.
-
 ### Per-session workers own live execution
 
-The continuity phase moves each live ACP session into its own **worker process** (`viz worker`, a
-hidden subcommand).
+On Linux with systemd, each live ACP session runs in its own **worker process** (`viz worker`, a
+hidden subcommand). Each worker runs in a sibling systemd user service and keeps its ACP connection
+open while the daemon restarts. The new daemon adopts the existing worker and reattaches to the same
+turn.
 
 - The worker reuses `viz-acp` unchanged in spirit. It owns the harness child (as its direct parent:
   `agy` exits when `getppid()` changes and every adapter exits on stdin EOF), the live ACP
@@ -126,7 +114,7 @@ and failure. Because the fold runs in the worker, replay never re-derives decisi
 - The daemon commits each **contiguous prefix** of a worker's events, their effects, and the cursor
   in one SQLite transaction. Event identity makes ingestion idempotent across reattaches.
 - The worker deletes spool segments only after the daemon acknowledges a cursor whose commit is
-  synced (see durability levels below).
+  synced (see [commit boundaries](#commit-boundaries)).
 - ACP progress is decoupled from publication. The worker keeps reading the harness and serving
   control and host callbacks while the daemon is slow or absent; the spool, not the stdout pipe,
   absorbs bursts. This replaces Task B's head-of-line fix.
@@ -224,7 +212,7 @@ Policy:
 - **Surface** rate limits the harness gave up on (with the reset time), quota exhaustion, auth, unknown
   outcomes, and exhausted recovery budgets as actions, shown as "waiting until …" or "needs you"
   rather than a generic failure.
-- **Recover** after confirmed worker or host loss by appending a linked recovery attempt to the same
+- **Recover** after confirmed worker or harness loss by appending a linked recovery attempt to the same
   logical task, so anyone waiting on the task sees the eventual result, not the interruption. Drain
   available evidence, restore the session (`session/resume`, else `session/load`, else a transcript
   handoff), and show the last confirmed actions and what was in flight. Continue automatically only
@@ -266,14 +254,12 @@ one is an explicit user operation.
 - **Clients** keep using retained journal cursors, and rebuild from an authoritative snapshot when the
   epoch changes (journal epochs change across server starts today).
 
-## Durability levels
+## Commit boundaries
 
-- **Daemon crash:** no loss. Workers and their spools are separate processes.
-- **Power loss:** accepted intents and receipts are synced before they are acknowledged. Sync blob
-  contents and directory entries before committing references to them. The projection is synced
-  before any spool segment it covers is deleted (WAL `synchronous=NORMAL` does
-  not guarantee this by itself, so acknowledgment follows a checkpointed or `FULL` commit). Unsynced
-  worker output may be lost; the worker is dead in that case too, and recovery applies.
+Workers retain unacknowledged events in their spools while the daemon is unavailable. Sync accepted
+intents and receipts before acknowledging them. Sync blob contents and directory entries before
+committing references to them. Acknowledging a spool cursor follows a synced projection commit, so
+the worker can safely delete the events it covers.
 
 ## Beyond durability
 
@@ -297,9 +283,9 @@ Durability is the foundation for the experience that makes viz worth using with 
 | Phase | Delivers |
 |---|---|
 | P0 | Idle eviction removed. Harness retry policies configured (dsh `retryPolicy`). Structured failure reasons from what harnesses report, shown as waiting/needs-you. Static admission by quota group. Synced workspace commits, answers committed before delivery, and durable stop intent checked in settlement. Submission receipts. Actionable setup failures and a visible release action for `queue_held`. |
-| P1 | Single-daemon recovery on the first start after a machine reboot or power loss. Linked recovery attempts, eligible queued work resumed without a new prompt, and durable dependencies for interrupted parents. |
-| P2 | Linux daemon restart and upgrade continuity for a live harness session including a pending question and host terminal. Worker generations, transient-unit placement, adoption, event spooling, and keyed outbound operations with answer reconciliation. |
-| P3 | Parked parents releasing admission, shared cooldowns, host-loss recovery where evidence is available, the fleet inbox, the reconciliation screen, optional checkpoints. |
+| P1 | Linux daemon restart and upgrade continuity using per-session systemd workers. Worker generations, transient-unit placement, adoption, event spooling, and keyed outbound operations. Verify continuity with a live turn, a pending question, and a host terminal. |
+| P2 | Linked recovery attempts after worker or harness loss. Durable delegation dependencies and parked parents releasing admission. |
+| P3 | Shared cooldowns, the fleet inbox, the reconciliation screen, optional checkpoints. |
 | P4 | Receipts on every mutation with stable environment ids, peer unknown-outcome handling, durable fan-out and join, adaptive admission, macOS supervision. |
 
 ## Verification
@@ -317,12 +303,9 @@ coverage.
 - **Cases:** a worker that exits during the outage with a response in its spool; partial frames and a
   torn spool tail; cancel/finish races; spool exhaustion; a second upgrade while the first old worker
   is still alive.
-- **Power loss** is simulated separately from `SIGKILL` (drop unsynced spool and WAL state) and must
-  land in the recovery path, never in a silently wrong history.
-- **Machine reboot.** Reboot an isolated Linux VM with in-flight work and queued dependencies.
-  Start viz after the reboot. Verify that it restores task identity and confirmed progress, resumes
-  eligible work without a new prompt, and surfaces ambiguous external actions for reconciliation.
-  Verify that durably queued work and waiting parents reach their eventual result.
+- **Systemd restart.** Restart an isolated daemon service while a worker owns a live turn. Verify
+  the same worker unit and harness survive the restart, the daemon adopts that worker, and the
+  pending question and host terminal remain usable.
 - **Provider failures:** fixture modes emit Claude- and Codex-shaped rate limits with `resetsAt`,
   quota exhaustion, overloads and auth errors after the harness has given up; viz never resends the
   prompt, shows the run as waiting or needing you with the right reason, and cools down the quota
