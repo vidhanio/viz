@@ -42,7 +42,7 @@ it:
 | Per-turn undo inside one harness | **The harness** where it exists (e.g. Claude Code checkpoints) | Cross-harness review artifacts only |
 | Capacity across sessions sharing a quota, durable workspace state, receipts, recovery after harness death, honest status | **viz**: nothing else sees every session or owns the workspace | All of this document |
 
-## Why work is lost today
+## Problems that motivated the design
 
 Research reports R1–R5 (kept with the planning thread) and a design review established:
 
@@ -76,10 +76,24 @@ Research reports R1–R5 (kept with the planning thread) and a design review est
 
 ## Architecture
 
+### Recovery on the existing daemon
+
+The daemon's user service starts at boot with linger enabled by the host configuration. The
+workspace database, referenced blobs, harness resume data, and managed checkouts live on persistent
+storage. Startup settles interrupted attempts and reopens eligible queued work before any client
+reconnects. The daemon uses the persisted dependency and its outcome to queue a continuation for a
+parent whose waiting turn was interrupted. Recovery uses the original task identity and records what
+is known about the previous attempt. When its effects are uncertain, the task needs reconciliation
+before replay.
+
+A reboot ends the daemon, harnesses, live terminals, and transient units. Automatic recovery ships
+with the existing daemon. If the later continuity phase adds workers, startup also reconciles
+their generations and ingests any committed spool evidence from the previous boot.
+
 ### Per-session workers own live execution
 
-Each live ACP session runs in its own **worker process** (`viz worker`, a hidden subcommand), not in
-the daemon:
+The continuity phase moves each live ACP session into its own **worker process** (`viz worker`, a
+hidden subcommand).
 
 - The worker reuses `viz-acp` unchanged in spirit. It owns the harness child (as its direct parent:
   `agy` exits when `getppid()` changes and every adapter exits on stdin EOF), the live ACP
@@ -166,13 +180,7 @@ leaves it ambiguous.
   socket is listening, as the daemon already does. Launch
   context and secrets go over the control channel, not the command line. A disposable test on this
   machine confirmed a sibling transient service survives the stop of the service that launched it.
-  Surviving logout requires linger, which is currently off (`Linger=no`). Enable it declaratively in
-  the vidhanix flake. Enable the viz daemon's user service at boot with linger so recovery does not
-  depend on an interactive login or a client opening viz. Keep the workspace database, worker
-  spools, harness resume data, and managed checkouts on persistent storage. A reboot ends the old
-  processes and transient units. On startup, reconcile their recorded generations and drain any
-  persisted spool evidence before starting replacements. Live terminals and background processes
-  from the old boot are gone.
+  Workers use the same user manager as the daemon and keep their spools on persistent storage.
 - **Upgrades.** SIGTERM means detach: the daemon exits and workers keep running. Stopping work is
   explicit (`viz server stop --drain | --kill`). New workers use the new executable (through the Nix
   wrapper, so `PATH` setup is kept). Old workers drain and exit. Their exact closure, including
@@ -225,12 +233,14 @@ Policy:
   or approval.
 
 **Admission.** This is the one provider concern only viz can own: no single harness sees the other
-sessions sharing its quota. Start with static limits on active attempts per **quota group** (declared
-in config; a group can span harnesses, models and hosts). A harness that gave up on a rate limit
-puts its group in a cooldown until the reported reset. A parent that waits on children **parks
-durably and releases its permit**, otherwise a full pool of waiting parents deadlocks. There is no
-resident-process limit: idle processes are a memory question for the operating system (see "No idle
-eviction").
+sessions sharing its quota. Start with static limits on active attempts per **quota group** that
+can span harnesses and models. Admit only workers ready to claim a run, so a checkout or setup
+failure leaves the rest of its group runnable. Record a thread's wait reason when admission denies
+its claim, publish it with the thread state, and wake the affected group when a slot opens. Later,
+a harness that gives up on a rate limit starts a group cooldown until the reported reset. A parent
+that waits on children **parks durably and releases its permit**, otherwise a full pool of waiting
+parents deadlocks. There is no resident-process limit. Idle processes are a memory question for the
+operating system (see "No idle eviction").
 
 **Checkpoints.** Harnesses may checkpoint their own edits (Claude Code can rewind a session); those
 stay the harness's. viz's checkpoints are cross-harness review artifacts: for managed worktrees, a
@@ -244,12 +254,13 @@ one is an explicit user operation.
   delivery and logical task. Recording the child's outcome and making a parked parent runnable happen
   in one transaction, once per dependency or joined batch. A live `viz agent wait` reconnects and
   reads the same result; a parked parent continues even after its shell or worker is gone.
-- **Receipts.** Every mutating RPC (launch, send, answer, stop, delegate, cancel) carries a key bound
-  to the caller's stable environment id (viz is single-user, so the environment is the caller), the
-  operation, and an input digest.
-  Reusing a key with different input is rejected. Receipts replace the global `launch_requests`. The
-  CLI takes `--request-id` and prints the key on uncertain outcomes; clients persist pending keys on
-  the saved draft.
+- **Receipts.** Launch, send, answer, and stop share one transactional receipt store. Bind a key to
+  the authenticated caller, operation, and digest of the typed input. Reusing a key with different
+  input is rejected. A receipt identifies the affected objects, so a replay reads their current
+  state. An upgrade preserves accepted launch and send keys with their existing lookup scopes.
+  Cancelling a delegated delivery can find the original launch or follow-up send. The CLI takes
+  `--request-id` and prints the key on uncertain outcomes. Persisting the client's pending keys on
+  a saved draft is a later recovery step.
 - **Peers.** Environments are identified by stable ids, not names. A peer deadline surfaces an
   **unknown remote outcome** and keeps reconciliation state; it never assumes remote work stopped.
   Late results and stops are fenced by delivery identity.
@@ -259,8 +270,9 @@ one is an explicit user operation.
 ## Durability levels
 
 - **Daemon crash:** no loss. Workers and their spools are separate processes.
-- **Power loss:** accepted intents and receipts are synced before they are acknowledged. The
-  projection is synced before any spool segment it covers is deleted (WAL `synchronous=NORMAL` does
+- **Power loss:** accepted intents and receipts are synced before they are acknowledged. Sync blob
+  contents and directory entries before committing references to them. The projection is synced
+  before any spool segment it covers is deleted (WAL `synchronous=NORMAL` does
   not guarantee this by itself, so acknowledgment follows a checkpointed or `FULL` commit). Unsynced
   worker output may be lost; the worker is dead in that case too, and recovery applies.
 
@@ -285,10 +297,10 @@ Durability is the foundation for the experience that makes viz worth using with 
 
 | Phase | Delivers |
 |---|---|
-| P0 | Idle eviction removed. Harness retry policies configured (dsh `retryPolicy`). Structured failure reasons from what harnesses report, shown as waiting/needs-you. Static admission by quota group. Explicit commit boundaries for answers (receipt + outbox) and stop (first commit wins). Submission receipts. Actionable setup failures; `queue_held` kept but visible with a release action. |
-| P1 | Linux daemon restart and upgrade continuity, end to end, for one harness session including a pending question and a host terminal: `viz worker`, generations, transient-unit placement, adoption, startup reconciliation, the event spool, atomic prefix intake, keyed outbound operations. |
-| P2 | Attempts and logical tasks with execution certainty, parked parents releasing admission, durable dependencies replacing shell waits. |
-| P3 | Automatic recovery after a machine reboot or worker loss, host-loss recovery where evidence is available, the fleet inbox, the reconciliation screen, optional checkpoints. |
+| P0 | Idle eviction removed. Harness retry policies configured (dsh `retryPolicy`). Structured failure reasons from what harnesses report, shown as waiting/needs-you. Static admission by quota group. Synced workspace commits, answers committed before delivery, and durable stop intent checked in settlement. Submission receipts. Actionable setup failures and a visible release action for `queue_held`. |
+| P1 | Single-daemon recovery after machine reboot or power loss. Boot activation, linked recovery attempts, eligible queued work resumed without a client, and durable dependencies for interrupted parents. |
+| P2 | Linux daemon restart and upgrade continuity for a live harness session including a pending question and host terminal. Worker generations, transient-unit placement, adoption, event spooling, and keyed outbound operations with answer reconciliation. |
+| P3 | Parked parents releasing admission, shared cooldowns, host-loss recovery where evidence is available, the fleet inbox, the reconciliation screen, optional checkpoints. |
 | P4 | Receipts on every mutation with stable environment ids, peer unknown-outcome handling, durable fan-out and join, adaptive admission, macOS supervision. |
 
 ## Verification

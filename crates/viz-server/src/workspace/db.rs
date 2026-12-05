@@ -252,10 +252,14 @@ fn connect(path: &Path, read_only: bool) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", true)?;
     if read_only {
         connection.pragma_update(None, "query_only", true)?;
+    } else {
+        // A successful RPC or a post-commit effect can rely on this commit
+        // surviving a power loss. In WAL mode NORMAL would only sync at
+        // checkpoints.
+        connection.pragma_update(None, "synchronous", "FULL")?;
     }
     Ok(connection)
 }

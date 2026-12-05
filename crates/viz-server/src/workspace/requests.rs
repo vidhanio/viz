@@ -235,7 +235,8 @@ impl Workspace {
         } = input;
         let requests = Arc::clone(&self.requests);
         let ws = Arc::clone(self);
-        let (request, delivered) = self
+        let (delivery, delivered) = oneshot::channel();
+        let mut request = self
             .db
             .write(move |tx| {
                 let mut request = store::read_request(tx, thread, id)?.ok_or_else(|| {
@@ -260,29 +261,35 @@ impl Workspace {
                     },
                     store::now(),
                 )?;
-                let waiting = requests
-                    .waiters()
-                    .get(&id)
-                    .is_some_and(|waiter| !waiter.answer.is_closed());
-                if waiting {
-                    store::save_request_state(tx, &request)?;
-                }
-                let delivered = requests
-                    .waiters()
-                    .remove(&id)
-                    .is_some_and(|waiter| waiting && waiter.answer.send(answer).is_ok());
-                if !delivered {
-                    request.state = RequestState::Withdrawn {
-                        at: store::now(),
-                        reason: Withdrawal::Harness,
-                    };
-                    store::save_request_state(tx, &request)?;
-                }
-                tx.after(move || ws.relist(thread));
-                Ok((request, delivered))
+                store::save_request_state(tx, &request)?;
+                // Do not consume the waiter or let the harness act until the
+                // answer commits. A failed commit leaves the question
+                // answerable.
+                tx.after(move || {
+                    let waiting = requests.waiters().remove(&id);
+                    let accepted = waiting.is_some_and(|waiter| waiter.answer.send(answer).is_ok());
+                    let _ = delivery.send(accepted);
+                    ws.relist(thread);
+                });
+                Ok(request)
             })
             .await?;
-        if !delivered {
+        if !delivered
+            .await
+            .expect("the committed answer runs its delivery hook")
+        {
+            request.state = RequestState::Withdrawn {
+                at: store::now(),
+                reason: Withdrawal::Harness,
+            };
+            let ws = Arc::clone(self);
+            self.db
+                .write(move |tx| {
+                    store::save_request_state(tx, &request)?;
+                    tx.after(move || ws.relist(thread));
+                    Ok(())
+                })
+                .await?;
             return Err(Error::unavailable(
                 "the harness no longer waits for this request",
             ));

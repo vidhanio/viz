@@ -40,6 +40,7 @@ struct Daemon {
     root: tempfile::TempDir,
     config: PathBuf,
     socket: PathBuf,
+    database: PathBuf,
 }
 
 impl Daemon {
@@ -50,6 +51,8 @@ impl Daemon {
     fn named(environment: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let socket = root.path().join("viz.sock");
+        let state = root.path().join("state");
+        let database = state.join(environment).join("workspace.sqlite3");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.path().join("config.toml");
         fs::write(
@@ -58,7 +61,7 @@ impl Daemon {
                 "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n\
                  [server.harnesses.echo]\ncommand = \"python3\"\nargs = [ {} ]\n",
                 toml_string(&socket)?,
-                toml_string(&root.path().join("state"))?,
+                toml_string(&state)?,
                 toml_string(root.path())?,
                 toml_string(&fixture)?,
             ),
@@ -67,6 +70,7 @@ impl Daemon {
             root,
             config,
             socket,
+            database,
         })
     }
 
@@ -1027,6 +1031,64 @@ async fn wait_pending_state(
             return Ok(*state);
         }
     }
+}
+
+#[tokio::test]
+async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(15), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        client.watch_thread(thread).await?;
+        let run = send(&client, thread, "ask").await?;
+        let state = wait_pending_state(&mut client, thread).await?;
+        let request = state.requests[0].id;
+
+        let db = rusqlite::Connection::open(&daemon.database)?;
+        // Saving the answer succeeds, but the writer's commit fails after the
+        // deferred constraint is checked. The effect must not have run yet.
+        db.execute_batch(
+            "CREATE TABLE answer_test_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE answer_test_child (
+                 parent INTEGER REFERENCES answer_test_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_answer_commit AFTER UPDATE OF pending ON run_requests
+             WHEN OLD.pending = 1 AND NEW.pending = 0
+             BEGIN INSERT INTO answer_test_child VALUES (1); END;",
+        )?;
+        let answer = |colour: &str| AnswerRequest {
+            thread,
+            request,
+            answer: RequestAnswer::Accept {
+                fields: BTreeMap::from([("colour".into(), FormValue::Text(colour.into()))]),
+            },
+            on_behalf_of: None,
+        };
+        let rejected = client.request(&answer("red")).await;
+        ensure!(
+            matches!(
+                &rejected,
+                Err(Error::Rpc {
+                    code: ErrorCode::INTERNAL,
+                    message,
+                    ..
+                }) if message.contains("FOREIGN KEY constraint failed")
+            ),
+            "expected the deferred constraint to reject the commit, got {rejected:?}"
+        );
+        db.execute_batch("DROP TRIGGER fail_answer_commit")?;
+        client.request(&answer("blue")).await?;
+        ensure!(
+            wait_answer(&client, thread, run).await? == "echo: colour blue",
+            "the harness should receive only the committed answer"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("answer rollback test timed out")?
 }
 
 /// A form larger than a state page stays discoverable, is read in full on
