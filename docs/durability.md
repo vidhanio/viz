@@ -18,7 +18,7 @@ The guarantees differ by what failed, and the design keeps them separate:
 | viz daemon restart, crash, or upgrade | **Continuity.** The same live harness turn keeps running, its pending question stays answerable, and it settles exactly once. Clients and peers resume. |
 | Provider rate limit, overload, network failure | **Retried by the harness**, one request at a time inside the turn; viz admits sessions against shared quota and shows a harness that gave up as waiting, not failed. |
 | Worker or harness death, OOM, user-manager stop | **Recovery with explicit uncertainty.** The logical task survives. A linked recovery attempt restores context and shows what was confirmed and what may or may not have happened. It continues automatically only where its recovery policy allows. |
-| Machine reboot or power loss | **Automatic recovery at startup.** Accepted work, queued inputs, and delegation dependencies survive on persistent storage. When the daemon starts after boot, it reconciles each interrupted attempt and resumes eligible work without a client reconnect or a new prompt. Work with an ambiguous outcome surfaces the decision it needs. |
+| Machine reboot or power loss | **Recovery the next time viz starts.** Accepted work, queued inputs, and delegation dependencies survive on persistent storage. When the daemon next starts, it reconciles interrupted attempts and resumes eligible work without a new prompt. Work with an ambiguous outcome surfaces the decision it needs. |
 | Auth failure, exhausted quota, refused prompt, ambiguous outcome | **Surfaced as an action**, not buried as a failed run. |
 
 Two rules underlie every row:
@@ -78,13 +78,12 @@ Research reports R1–R5 (kept with the planning thread) and a design review est
 
 ### Recovery on the existing daemon
 
-The daemon's user service starts at boot with linger enabled by the host configuration. The
-workspace database, referenced blobs, harness resume data, and managed checkouts live on persistent
-storage. Startup settles interrupted attempts and reopens eligible queued work before any client
-reconnects. The daemon uses the persisted dependency and its outcome to queue a continuation for a
-parent whose waiting turn was interrupted. Recovery uses the original task identity and records what
-is known about the previous attempt. When its effects are uncertain, the task needs reconciliation
-before replay.
+The workspace database, referenced blobs, harness resume data, and managed checkouts live on
+persistent storage. The next daemon startup settles interrupted attempts and resumes eligible queued
+work without a new prompt. The daemon uses the persisted dependency and its outcome to queue a
+continuation for a parent whose waiting turn was interrupted. Recovery uses the original task
+identity and records what is known about the previous attempt. When its effects are uncertain, the
+task needs reconciliation before replay.
 
 A reboot ends the daemon, harnesses, live terminals, and transient units. Automatic recovery ships
 with the existing daemon. If the later continuity phase adds workers, startup also reconciles
@@ -298,7 +297,7 @@ Durability is the foundation for the experience that makes viz worth using with 
 | Phase | Delivers |
 |---|---|
 | P0 | Idle eviction removed. Harness retry policies configured (dsh `retryPolicy`). Structured failure reasons from what harnesses report, shown as waiting/needs-you. Static admission by quota group. Synced workspace commits, answers committed before delivery, and durable stop intent checked in settlement. Submission receipts. Actionable setup failures and a visible release action for `queue_held`. |
-| P1 | Single-daemon recovery after machine reboot or power loss. Boot activation, linked recovery attempts, eligible queued work resumed without a client, and durable dependencies for interrupted parents. |
+| P1 | Single-daemon recovery on the first start after a machine reboot or power loss. Linked recovery attempts, eligible queued work resumed without a new prompt, and durable dependencies for interrupted parents. |
 | P2 | Linux daemon restart and upgrade continuity for a live harness session including a pending question and host terminal. Worker generations, transient-unit placement, adoption, event spooling, and keyed outbound operations with answer reconciliation. |
 | P3 | Parked parents releasing admission, shared cooldowns, host-loss recovery where evidence is available, the fleet inbox, the reconciliation screen, optional checkpoints. |
 | P4 | Receipts on every mutation with stable environment ids, peer unknown-outcome handling, durable fan-out and join, adaptive admission, macOS supervision. |
@@ -321,9 +320,9 @@ coverage.
 - **Power loss** is simulated separately from `SIGKILL` (drop unsynced spool and WAL state) and must
   land in the recovery path, never in a silently wrong history.
 - **Machine reboot.** Reboot an isolated Linux VM with in-flight work and queued dependencies.
-  Verify that the daemon starts before login, restores task identity and confirmed progress, resumes
-  eligible work without a client, and asks for reconciliation instead of repeating an ambiguous
-  external action. Verify that durably queued work and waiting parents reach their eventual result.
+  Start viz after the reboot. Verify that it restores task identity and confirmed progress, resumes
+  eligible work without a new prompt, and surfaces ambiguous external actions for reconciliation.
+  Verify that durably queued work and waiting parents reach their eventual result.
 - **Provider failures:** fixture modes emit Claude- and Codex-shaped rate limits with `resetsAt`,
   quota exhaustion, overloads and auth errors after the harness has given up; viz never resends the
   prompt, shows the run as waiting or needing you with the right reason, and cools down the quota
