@@ -92,8 +92,8 @@ pub use self::{
         ToolBadge, ToolRow, Transcript, User,
     },
     turns::{
-        MessageTarget, ProjectedTurn, TurnSegment, TurnView, WorkGroup, item_by_index,
-        item_row_key, message_row, turn_items, turn_specs_from,
+        MessageTarget, ProjectedTurn, TurnSegment, TurnView, WorkGroup, item_by_index, message_row,
+        turn_items, turn_specs_from,
     },
 };
 

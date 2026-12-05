@@ -8,7 +8,7 @@ use std::{collections::HashMap, fmt::Write as _, path::Path};
 
 use rune::{El, Image, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{Markdown, MarkdownStyle};
-use viz_client::protocol::{PromptRef, ThreadId, VizUri};
+use viz_client::protocol::{Prompt, PromptRef, ThreadId, VizUri};
 
 use super::{file_preview, markdown as timeline_md};
 use crate::{
@@ -63,6 +63,17 @@ impl StackPos {
             Self::Last => [RADIUS_SURFACE, RADIUS_SM, RADIUS_SURFACE, RADIUS_SURFACE],
         }
     }
+}
+
+pub(super) fn continue_prompt(s: &Desktop, boundary: &str, t: &Theme) -> El {
+    let user = User {
+        key: format!("{boundary}-continue"),
+        entry_id: None,
+        full: None,
+        prompt: Prompt::new("Continue"),
+        steered: false,
+    };
+    user_row(s, &user, StackPos::Single, t)
 }
 
 /// Renders one right-aligned fit-content user prompt bubble with full Markdown,

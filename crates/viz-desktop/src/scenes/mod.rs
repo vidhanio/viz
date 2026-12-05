@@ -43,6 +43,7 @@ pub const SCENES: &[Scene] = &[
     ("user-markdown", timeline::user_markdown),
     ("timeline-entities", timeline::entities),
     ("timeline-cards", timeline_cards::cards),
+    ("timeline-continued", timeline::continued),
     ("selectors", model_picker::claude),
     ("model-search", model_picker::search),
     ("model-picker-codex", model_picker::codex),

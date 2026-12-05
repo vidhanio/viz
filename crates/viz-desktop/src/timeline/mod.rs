@@ -33,8 +33,8 @@ use crate::{
     app::{Desktop, motion_switch},
     motion,
     state::{
-        ProjectedTurn, TimelineItem, TurnSegment, TurnView, item_by_index, item_row_key,
-        turn_items, turn_specs_from,
+        ProjectedTurn, TimelineItem, TurnSegment, TurnView, item_by_index, turn_items,
+        turn_specs_from, turns::TurnSpec,
     },
     theme::{
         EMPTY_TOP, HAIRLINE, ICON_SMALL, RADIUS_PILL, READING_INSET, READING_WIDTH, S4, S6, S8,
@@ -95,7 +95,7 @@ impl RowKey {
     fn to_element_key(&self) -> String {
         match self {
             Self::UserRow(key) => format!("{key}-row"),
-            Self::ContinuedRow(key) => format!("turn-{key}-continued"),
+            Self::ContinuedRow(key) => format!("{key}-continue-row"),
             Self::Item(key)
             | Self::Prose(key)
             | Self::WorkGroupHeader(key)
@@ -196,6 +196,7 @@ enum TurnSlot {
 #[derive(Clone, Copy)]
 enum RowKind {
     Item(usize, StackPos),
+    Continue(usize),
     Prose {
         item: usize,
         streaming: bool,
@@ -344,6 +345,11 @@ impl RowIndex {
                 };
                 render_item(s, item, pos, t)
             }
+            RowKind::Continue(item_index) => {
+                let item = item_by_index(transcript, item_index)
+                    .expect("continue prompt has a transcript boundary");
+                lane(user_row::continue_prompt(s, item.key(), t).pb(S4))
+            }
             RowKind::Prose { item, streaming } => {
                 let Some(TimelineItem::Text {
                     key, text: source, ..
@@ -449,35 +455,9 @@ fn push_turn_rows(
 ) {
     let m = &s.model;
     let turn = &projected.spec;
-    let user_count = turn_items(transcript, turn.start, turn.end)
-        .filter(|(item, _)| matches!(item, TimelineItem::User(_)))
-        .count();
-    let mut users = 0;
 
     // 1. Leading prompt / continuation / task-result rows.
-    for (offset, (item, _)) in turn_items(transcript, turn.start, turn.end).enumerate() {
-        let index = turn.start + offset;
-        let pos = if matches!(item, TimelineItem::User(_)) {
-            users += 1;
-            match (users, user_count) {
-                (1, 1) => StackPos::Single,
-                (1, _) => StackPos::First,
-                (i, n) if i == n => StackPos::Last,
-                _ => StackPos::Middle,
-            }
-        } else {
-            StackPos::Single
-        };
-        if matches!(
-            item,
-            TimelineItem::User(_) | TimelineItem::Continued { .. } | TimelineItem::TaskResult(_)
-        ) {
-            rows.push(RowSpec {
-                key: RowKey::for_item(item),
-                kind: RowKind::Item(index, pos),
-            });
-        }
-    }
+    push_leading_rows(transcript, turn, rows);
 
     // 2. Outer turn activity header (`Working for Xs` or `Worked for 22m ∨`).
     let turn_fold_open = if projected.live {
@@ -510,6 +490,40 @@ fn push_turn_rows(
         rows.push(RowSpec {
             key: RowKey::TurnTrailer(turn.key.clone()),
             kind: RowKind::TurnTrailer(slot),
+        });
+    }
+}
+
+fn push_leading_rows(
+    transcript: &crate::state::Transcript,
+    turn: &TurnSpec,
+    rows: &mut Vec<RowSpec>,
+) {
+    let user_count = turn_items(transcript, turn.start, turn.end)
+        .filter(|(item, _)| matches!(item, TimelineItem::User(_)))
+        .count();
+    let mut users = 0;
+    for (offset, (item, _)) in turn_items(transcript, turn.start, turn.end).enumerate() {
+        let index = turn.start + offset;
+        let pos = if matches!(item, TimelineItem::User(_)) {
+            users += 1;
+            match (users, user_count) {
+                (1, 1) => StackPos::Single,
+                (1, _) => StackPos::First,
+                (i, n) if i == n => StackPos::Last,
+                _ => StackPos::Middle,
+            }
+        } else {
+            StackPos::Single
+        };
+        let kind = match item {
+            TimelineItem::User(_) | TimelineItem::TaskResult(_) => RowKind::Item(index, pos),
+            TimelineItem::Continued { resumed: true, .. } => RowKind::Continue(index),
+            _ => continue,
+        };
+        rows.push(RowSpec {
+            key: RowKey::for_item(item),
+            kind,
         });
     }
 }
@@ -1030,13 +1044,6 @@ fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El
         TimelineItem::User(user) => {
             return lane(user_row::user_row(s, user, pos, t).pb(S4));
         }
-        TimelineItem::Continued { resumed, .. } => {
-            return lane(dividers::continued_divider(
-                &item_row_key(item),
-                *resumed,
-                t,
-            ));
-        }
         TimelineItem::TaskResult(result) => task_result::task_result(s, result, t),
         TimelineItem::Compaction(notice) => dividers::compaction_divider(s, notice, t),
         TimelineItem::Plan(plan) => plan_card::plan_card(s, plan, t),
@@ -1153,4 +1160,79 @@ fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
         .center()
         .transition(motion::popover(motion::TRAVEL_SMALL))
         .child(pill)
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_client::protocol::{Body, Entry, EntryData, EntryId, RunEnd, Segment, StopReason};
+
+    use super::{RowKind, RowSpec, push_leading_rows};
+    use crate::state::{Transcript, turn_specs_from};
+
+    fn entry(id: u128, data: EntryData) -> Entry {
+        Entry {
+            id: EntryId::from_u128(id),
+            rev: 0,
+            full: None,
+            data,
+        }
+    }
+
+    fn text(key: &str) -> EntryData {
+        EntryData::Transcript(viz_client::protocol::TranscriptEntry {
+            key: key.into(),
+            order: 0,
+            body: Body::Text(Segment {
+                text: "Work finished.".into(),
+                message: key.into(),
+                started_at: Some(0),
+                ended_at: Some(1_000),
+            }),
+        })
+    }
+
+    fn end() -> EntryData {
+        EntryData::Run(RunEnd {
+            stop_reason: Some(StopReason::EndTurn),
+            usage: None,
+            answer: None,
+            error: None,
+            error_kind: viz_client::protocol::RunErrorKind::General,
+        })
+    }
+
+    /// An unprompted continuation opens the turn at its activity header; only
+    /// a user-requested continue adds a visible prompt row.
+    #[test]
+    fn continuation_rows_show_only_for_user_requested_runs() {
+        let transcript = Transcript::from_entries(
+            &[
+                entry(1, EntryData::Continued),
+                entry(2, text("1:0")),
+                entry(3, end()),
+                entry(4, EntryData::Resumed),
+                entry(5, text("2:0")),
+                entry(6, end()),
+            ],
+            None,
+        );
+        let specs = turn_specs_from(&transcript, 0);
+        assert_eq!(specs.len(), 2);
+
+        let mut rows = Vec::new();
+        push_leading_rows(&transcript, &specs[0], &mut rows);
+        assert!(
+            rows.is_empty(),
+            "an unprompted continuation must start at its activity header"
+        );
+
+        push_leading_rows(&transcript, &specs[1], &mut rows);
+        assert!(matches!(
+            rows.as_slice(),
+            [RowSpec {
+                kind: RowKind::Continue(3),
+                ..
+            }]
+        ));
+    }
 }

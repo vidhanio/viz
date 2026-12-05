@@ -50,6 +50,54 @@ pub(super) fn long(s: &mut Desktop) {
     s.finish_scene();
 }
 
+/// Continuation boundaries: an unprompted turn opens directly at its activity
+/// header with no divider, while a user-requested continue opens as a short
+/// `Continue` prompt.
+pub(super) fn continued(s: &mut Desktop) {
+    seed_workspace(s);
+    s.model.disclosure.tool_clock = BASE_TS + 30_000;
+    let entries = vec![
+        prompt("Check the export pipeline for failures."),
+        timed_text(
+            "1:0",
+            "The export pipeline is clean.",
+            false,
+            BASE_TS,
+            BASE_TS + 1_000,
+        ),
+        run_end(Some(viz_client::protocol::StopReason::EndTurn), None, None),
+        EntryData::Continued,
+        timed_tool(
+            "bg-export",
+            "Wait for background export",
+            preview_command("viz export --background", None),
+            Some("Export finished in 4.2s"),
+            Vec::new(),
+            BASE_TS + 2_000,
+            BASE_TS + 6_200,
+        ),
+        timed_text(
+            "2:0",
+            "The background export finished; all 14 files were written.",
+            false,
+            BASE_TS + 6_400,
+            BASE_TS + 7_000,
+        ),
+        run_end(Some(viz_client::protocol::StopReason::EndTurn), None, None),
+        EntryData::Resumed,
+        timed_text(
+            "3:0",
+            "Picking up the export review where it stopped.",
+            false,
+            BASE_TS + 9_000,
+            BASE_TS + 10_000,
+        ),
+        run_end(Some(viz_client::protocol::StopReason::EndTurn), None, None),
+    ];
+    s.model.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(entries, None);
+    s.finish_scene();
+}
+
 /// Expanded `WorkLog` showing summary header, reasoning inspector, inline diff
 /// card, ANSI-coloured command output with exit footer,
 /// structured search matches, clickable no-output file read, and MCP JSON I/O.

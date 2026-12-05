@@ -196,16 +196,6 @@ fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
-/// Hairline-flanked divider where the agent picked up again after its turn
-/// ended, on its own or because the user asked it to continue.
-pub fn continued_divider(key: &str, resumed: bool, t: &Theme) -> El {
-    if resumed {
-        hairline_divider(key, &ui::ROTATE_CCW, "Continued", t.muted, t)
-    } else {
-        hairline_divider(key, &ui::AGENT, "Continued on its own", t.muted, t)
-    }
-}
-
 /// Hairline-flanked divider for a non-default ACP stop reason (`max_tokens`,
 /// `refusal`, etc.).
 pub fn status_divider(

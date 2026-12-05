@@ -566,11 +566,9 @@ fn record_span_opt(
 }
 
 /// Stable virtual-row key for a top-level transcript item.
-#[must_use]
-pub fn item_row_key(item: &TimelineItem) -> String {
+fn item_row_key(item: &TimelineItem) -> String {
     match item {
         TimelineItem::User(_) => format!("{}-row", item.key()),
-        TimelineItem::Continued { key, .. } => format!("turn-{key}-continued"),
         _ => item.key().to_owned(),
     }
 }
