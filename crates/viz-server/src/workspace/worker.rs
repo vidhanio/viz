@@ -36,8 +36,6 @@ use crate::{
     },
 };
 
-/// Restorable idle processes are released after ten minutes.
-const IDLE_SESSION: Duration = Duration::from_mins(10);
 const MAX_RETRY: Duration = Duration::from_mins(1);
 
 #[derive(Default)]
@@ -383,9 +381,7 @@ impl Workspace {
     async fn worker(self: &Arc<Self>, thread: ThreadId, driver: &Arc<Driver>, mut worker: Worker) {
         let mut ready = false;
         let mut retry = Retry::default();
-        let mut idle_at = Instant::now() + IDLE_SESSION;
         loop {
-            let restorable = worker.slot.is_restorable();
             tokio::select! {
                 biased;
                 () = driver.lifetime.cancelled() => break,
@@ -402,7 +398,6 @@ impl Workspace {
                             }
                         }
                         self.handle_request(thread, driver, &mut worker.slot, request).await;
-                        idle_at = Instant::now() + IDLE_SESSION;
                     } else {
                         break;
                     }
@@ -432,17 +427,8 @@ impl Workspace {
                             false
                         }
                     };
-                    idle_at = Instant::now() + IDLE_SESSION;
                 }
                 () = retry.due() => ready = true,
-                () = sleep_until(idle_at), if restorable => {
-                    if let Some(session) = &worker.slot.current
-                        && let Err(error) = self.continue_idle(thread, driver, session).await
-                    {
-                        tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving idle ACP output");
-                    }
-                    worker.slot.close().await;
-                },
             }
         }
         worker.slot.close().await;

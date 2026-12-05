@@ -34,10 +34,6 @@ impl SessionSlot {
         }
     }
 
-    pub(super) fn is_restorable(&self) -> bool {
-        self.current.as_ref().is_some_and(Session::is_restorable)
-    }
-
     pub(super) async fn changed(&mut self) -> bool {
         let (Some(updates), Some(session)) = (&mut self.updates, &self.current) else {
             return std::future::pending().await;
