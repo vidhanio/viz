@@ -24,6 +24,15 @@ viz is a single-user workspace for running ACP harnesses, reviewing work across 
 
 ## Verification
 
-Use the dev shell and run `treefmt --fail-on-change` and `cargo clippy --workspace --all-targets -- -D warnings`. Before the final commit, run `nix build .#viz` to check the packaged build; the flake only sees files Git tracks, so `git add` new files first. Test where a test would catch a real regression: an invariant, a tricky decision, or behavior across a process boundary. Don't write tautological tests that restate the implementation, assert defaults or constants, or only exercise the compiler; delete such tests when you find them. Prefer deterministic ACP fixtures for harness behavior. Favor a documented, single-command workflow that runs real viz binaries against isolated temporary state and checks observable results. For manual runs, use `scripts/sandbox` (see [server guidance](crates/viz-server/AGENTS.md)); never test against the real daemon or its state. Use real harnesses for provider-specific behavior.
+Use the dev shell and run `treefmt --fail-on-change` and `cargo clippy --workspace --all-targets -- -D warnings`. Before the final commit, run `nix build .#viz` to check the packaged build; the flake only sees files Git tracks, so `git add` new files first. For manual runs, use `scripts/sandbox` (see [server guidance](crates/viz-server/AGENTS.md)); never test against the real daemon or its state. Use real harnesses for provider-specific behavior.
+
+## Tests
+
+Code is context: every test is read by the next person or agent changing the code, so a test has to earn its place the same way the code does.
+
+- **End to end first.** The main suite is `crates/viz/tests/acp_smoke.rs`: real `viz` binaries against isolated temporary state, driven through `viz-client`, with the deterministic ACP fixture (`crates/viz/tests/fixtures/echo_acp.py`) standing in for a harness. Cover a feature with one scenario there that exercises its high-level behavior and the invariants a user relies on (a turn settles once, a stop wins, history survives a reconnect). Extend the fixture rather than mocking around it.
+- **Unit tests only for real rules:** an invariant, a tricky decision, or a protocol across a process boundary, where a focused test is clearer than a scenario.
+- **No tautologies.** Don't restate the implementation, a table, a constant, wording, or a default, and don't test what the type system already guarantees. Delete such tests when you find them.
+- **No spirals.** Don't chase every edge case with another test or another guard. If edge cases pile up, the structure is wrong: fix the model so they cannot happen, and keep one test for the invariant that results.
 
 See [server guidance](crates/viz-server/AGENTS.md) for migrations and protocol generation, [desktop guidance](crates/viz-desktop/AGENTS.md) for scene verification, and [config.example.toml](config.example.toml) for configuration.

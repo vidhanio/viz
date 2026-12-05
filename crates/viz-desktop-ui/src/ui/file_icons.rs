@@ -294,24 +294,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_filenames_extensions_and_languages() {
-        assert_eq!(file_icon("crates/viz/src/main.rs").name, "mat:rust");
-        assert_eq!(file_icon("ASTRA_HANDOFF.md").name, "mat:markdown");
-        assert_eq!(file_icon("README.md").name, "mat:readme");
-        assert_eq!(file_icon("atelier_share.py").name, "mat:python");
-        assert_eq!(file_icon("types.d.ts").name, "mat:typescript-def");
-        assert_eq!(file_icon("Cargo.lock").name, "mat:lock");
-        assert_eq!(file_icon("flake.nix").name, "mat:nix");
-        assert_eq!(file_icon("Dockerfile.prod").name, "mat:docker");
-        assert_eq!(file_icon("unknown.xyz").name, "mat:document");
-
-        assert_eq!(language_icon(Some("rs")).name, "mat:rust");
-        assert_eq!(language_icon(Some("bash")).name, "mat:console");
-        assert_eq!(language_icon(Some("tsx")).name, "mat:react_ts");
-        assert_eq!(language_icon(None).name, "mat:document");
-    }
-
-    #[test]
     fn all_vendored_icons_have_valid_view_boxes() {
         let all = [
             &ASTRO,

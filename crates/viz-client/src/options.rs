@@ -203,16 +203,3 @@ pub fn thinking_choice_label<'a>(option_name: &str, value: &'a str, name: &'a st
         thinking_label(name)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_thinking_and_provider_labels() {
-        assert_eq!(thinking_label("extra-high"), "Xhigh");
-        assert_eq!(thinking_label("high"), "High");
-        assert_eq!(provider_name("openai-codex"), "OpenAI Codex");
-        assert_eq!(provider_name("custom_vendor"), "Custom Vendor");
-    }
-}

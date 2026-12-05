@@ -975,8 +975,6 @@ fn capitalize_first(text: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{FileTarget, SearchMatch};
-
     use super::*;
 
     fn sample_call(payload: ToolPayload, status: ToolCallStatus) -> ToolCall {
@@ -1049,106 +1047,5 @@ mod tests {
         assert_eq!(waited.and_then(|use_| use_.thread), Some(task));
         assert_eq!(shell("viz thread list".into(), None), None);
         assert_eq!(shell("echo viz agent".into(), None), None);
-    }
-
-    #[test]
-    fn describes_read_with_relative_path_and_line_range() {
-        let call = sample_call(
-            ToolPayload::Read {
-                targets: vec![FileTarget {
-                    path: "/repo/docs/ASTRA_HANDOFF.md".into(),
-                    location: Location {
-                        line: Some(1),
-                        end_line: Some(51),
-                    },
-                }],
-            },
-            ToolCallStatus::Completed,
-        );
-        let pres = describe_tool(&call, Some("/repo"));
-        assert_eq!(pres.action, ToolAction::Read);
-        assert_eq!(pres.verb, "Read");
-        assert_eq!(pres.target.as_deref(), Some("docs/ASTRA_HANDOFF.md"));
-        assert_eq!(pres.line_range.as_deref(), Some("#L1-51"));
-        assert_eq!(pres.label(), "Read docs/ASTRA_HANDOFF.md #L1-51");
-        assert_eq!(pres.tooltip.as_deref(), Some("/repo/docs/ASTRA_HANDOFF.md"));
-    }
-
-    #[test]
-    fn describes_edit_and_active_tense() {
-        let mut call = sample_call(
-            ToolPayload::Edit {
-                operation: FileOperation::Edit,
-                targets: vec![FileTarget {
-                    path: "/repo/src/lib.rs".into(),
-                    location: Location {
-                        line: None,
-                        end_line: None,
-                    },
-                }],
-            },
-            ToolCallStatus::InProgress,
-        );
-        assert_eq!(
-            describe_tool(&call, Some("/repo")).label(),
-            "Editing src/lib.rs"
-        );
-        call.status = ToolCallStatus::Completed;
-        assert_eq!(
-            describe_tool(&call, Some("/repo")).label(),
-            "Edited src/lib.rs"
-        );
-    }
-
-    #[test]
-    fn describes_command_and_strips_dollar_prefix() {
-        let call = sample_call(
-            ToolPayload::Execute {
-                command: Some("$ cargo test --workspace".into()),
-                timeout_ms: None,
-            },
-            ToolCallStatus::Completed,
-        );
-        let pres = describe_tool(&call, None);
-        assert_eq!(pres.verb, "Ran");
-        assert_eq!(pres.target.as_deref(), Some("cargo test --workspace"));
-        assert!(pres.mono_target);
-        assert_eq!(pres.label(), "Ran cargo test --workspace");
-    }
-
-    #[test]
-    fn describes_search_with_matches() {
-        let call = sample_call(
-            ToolPayload::Search {
-                query: Some("ToolPayload".into()),
-                matches: vec![SearchMatch::Web {
-                    url: "https://example.com".into(),
-                    snippet: "match".into(),
-                }],
-            },
-            ToolCallStatus::Completed,
-        );
-        assert_eq!(
-            describe_tool(&call, None).label(),
-            "Searched ToolPayload (1 match)"
-        );
-    }
-
-    #[test]
-    fn formats_work_summary_and_durations() {
-        let mut counts = WorkSummaryCounts::default();
-        counts.record_tool(ToolAction::Read);
-        counts.record_tool(ToolAction::Read);
-        counts.record_tool(ToolAction::Command);
-        assert_eq!(counts.format(), "Read 2 files, ran 1 command");
-
-        counts.record_tool(ToolAction::Search);
-        assert_eq!(counts.format(), "Explored 3 files, ran 1 command");
-
-        assert_eq!(format_duration(11_400), "11s");
-        assert_eq!(format_duration(22 * 60_000), "22m");
-        assert_eq!(format_duration(75_000), "1m 15s");
-        assert_eq!(format_thought_label(Some(11_000), false), "Thought for 11s");
-        assert_eq!(format_thought_label(None, true), "Thinking…");
     }
 }

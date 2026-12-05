@@ -236,6 +236,7 @@ async fn prompt_replay_and_approval() -> Result<()> {
         let client = replay_prompt(client, endpoint, launched.thread).await?;
         permissions_auto_approve(&client, launched.thread).await?;
         transfer_attachment(&client, launched.thread).await?;
+        pills_reach_the_harness_by_name(&client, launched.thread).await?;
         authentication_failure_is_recorded(&client, launched.thread).await
     })
     .await;
@@ -522,6 +523,67 @@ async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
         driver.request(&list),
     )?;
     ensure!(download.bytes == bytes, "the attachment changed in transit");
+    Ok(())
+}
+
+/// Editors show a pill's sigil; the wire and the harness see only its name.
+/// A file arrives as a link labeled by its name and a skill as `$name`.
+async fn pills_reach_the_harness_by_name(client: &Driver, thread: ThreadId) -> Result<()> {
+    use viz_client::core::{DraftData, DraftPill, PillRef, codec};
+
+    let text = "check @main.rs with $review";
+    let pill = |label: &str, target| DraftPill {
+        range: text.find(label).expect("label in text")..text.find(label).unwrap() + label.len(),
+        reference: PillRef::new(target),
+    };
+    let prompt = codec::encode(&DraftData {
+        text: text.into(),
+        pills: vec![
+            pill(
+                "@main.rs",
+                PromptRef::File {
+                    path: "main.rs".into(),
+                    directory: false,
+                },
+            ),
+            pill(
+                "$review",
+                PromptRef::Skill {
+                    name: "review".into(),
+                },
+            ),
+        ],
+        ..DraftData::default()
+    });
+    ensure!(
+        prompt.display_text() == "check main.rs with review",
+        "a stored label kept its sigil: {:?}",
+        prompt.text
+    );
+    let sent = client
+        .request(&SendInput {
+            thread,
+            prompt: Some(prompt),
+            request_id: None,
+        })
+        .await?;
+    let outcome = client
+        .request(&WaitThread {
+            thread,
+            run: Some(sent.run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    let Some(RunState::Completed {
+        answer: Some(answer),
+    }) = outcome.run.map(|run| run.state)
+    else {
+        bail!("the pill prompt did not complete");
+    };
+    ensure!(
+        answer.starts_with("echo: check [main.rs](<file://") && answer.ends_with(" with $review"),
+        "the harness saw {answer:?}"
+    );
     Ok(())
 }
 

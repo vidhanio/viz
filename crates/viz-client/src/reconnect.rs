@@ -118,17 +118,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn backoff_doubles_and_caps() {
-        let mut reconnect = reconnect();
-        let mut delays = Vec::new();
-        for _ in 0..7 {
-            reconnect.failed(&Error::Closed);
-            delays.push(scheduled(&reconnect).unwrap().as_secs());
-        }
-        assert_eq!(delays, [3, 6, 12, 24, 48, 60, 60]);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn permanent_failures_wait_for_the_user() {
         let mut reconnect = reconnect();
         reconnect.failed(&Error::Environment {

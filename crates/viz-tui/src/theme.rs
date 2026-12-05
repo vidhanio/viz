@@ -151,26 +151,3 @@ fn mix(from: Rgb, to: Rgb, amount: f32) -> Rgb {
         channel(from.2, to.2),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tints_lift_a_dark_background_and_sink_a_light_one() {
-        let dark = blocks((20, 20, 20));
-        let Color::Rgb(r, _, _) = dark.user else {
-            panic!("expected true color");
-        };
-        assert!(r > 20);
-        let Color::Rgb(_, g, _) = dark.success else {
-            panic!("expected true color");
-        };
-        assert!(g > 20);
-        let light = blocks((250, 250, 250));
-        let Color::Rgb(r, _, _) = light.user else {
-            panic!("expected true color");
-        };
-        assert!(r < 250);
-    }
-}
