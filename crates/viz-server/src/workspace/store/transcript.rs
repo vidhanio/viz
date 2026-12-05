@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits, starts_turn};
 
 use super::{
-    entry_wire::{bound_tool_content, preview, serialized_len, shorten},
+    entry_wire::{preview, project_data},
     from_json, now, require_thread,
 };
 use crate::{
@@ -60,8 +60,7 @@ impl PreparedEntry {
             });
         }
         let mut projected = data.clone();
-        shorten(&mut projected, true);
-        bound_tool_content(&mut projected);
+        project_data(&mut projected, limits::ENTRY_WIRE_BUDGET);
         Ok(Self {
             data: serde_json::to_string(&projected)?,
             blob: Some(blobs.put(full.into_bytes()).await?),
@@ -713,11 +712,10 @@ fn page_around(
 /// Reads incremental entries after `after`, stopping early when either `limit`
 /// or `PAGE_WIRE_BYTES` is reached. Returns `(entries, has_more)`.
 fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
-    if entry.full.is_some() {
-        serialized_len(entry)
-    } else {
-        preview(entry, stored_bytes)
-    }
+    // A row can already carry `full` and a projection written by an older
+    // build. Re-project unconditionally so the stored preview still obeys the
+    // current wire budget.
+    preview(entry, stored_bytes)
 }
 
 pub(in crate::workspace) fn search(

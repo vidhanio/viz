@@ -471,6 +471,7 @@ mod tests {
             created_at: 0,
             git: true,
             branch: None,
+            partial: false,
         }
     }
 

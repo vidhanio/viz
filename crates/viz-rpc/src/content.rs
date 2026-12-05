@@ -7,8 +7,8 @@ use futures_util::{StreamExt, stream::FuturesOrdered};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{
-    BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, ThreadId,
-    encode_content_frame, limits, rpc::ErrorCode,
+    BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, RequestBody,
+    ThreadId, encode_content_frame, limits, rpc::ErrorCode,
 };
 
 use crate::{Client, Error, Result, client::Reply};
@@ -24,6 +24,15 @@ pub struct DownloadedContent {
     pub mime: String,
     /// Total byte size of the variant.
     pub total_size: u64,
+}
+
+fn missing_revision(method: &'static str) -> Error {
+    Error::Rpc {
+        method,
+        code: ErrorCode::INTERNAL,
+        message: "content chunk missing revision".into(),
+        git_failure: None,
+    }
 }
 
 impl Client {
@@ -142,42 +151,83 @@ impl Client {
         entry: EntryId,
         max_bytes: usize,
     ) -> Result<(u64, Vec<u8>)> {
-        const MAX_RETRIES: usize = 3;
-        for attempt in 0..MAX_RETRIES {
-            match self.get_entry_once(thread, entry, max_bytes).await {
-                Ok(bytes) => return Ok(bytes),
-                Err(Error::Rpc {
-                    code: ErrorCode::UNAVAILABLE,
-                    ..
-                }) if attempt + 1 < MAX_RETRIES => {}
-                Err(error) => return Err(error),
+        self.get_revisioned_json("content.get_entry", max_bytes, |id, rev, offset, len| {
+            ContentRequest::GetEntry {
+                id,
+                thread,
+                entry,
+                rev,
+                offset,
+                len,
             }
-        }
-        Err(Error::Rpc {
-            method: "content.get_entry",
-            code: ErrorCode::UNAVAILABLE,
-            message: "entry changed repeatedly while streaming".into(),
-            git_failure: None,
+        })
+        .await
+    }
+
+    /// Reads a pending request's complete serialized body. The body may be
+    /// much larger than a control frame, so it always travels over the content
+    /// plane in chunks. A request body is immutable once stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns any download error, a malformed reply, or an invalid body.
+    pub async fn get_request_body(
+        &self,
+        thread: ThreadId,
+        request: crate::protocol::HarnessRequestId,
+    ) -> Result<RequestBody> {
+        let (_, bytes) = self
+            .get_json_once(
+                "content.get_request",
+                limits::REQUEST_BODY_BYTES,
+                &|id, _, offset, len| ContentRequest::GetRequest {
+                    id,
+                    thread,
+                    request,
+                    offset,
+                    len,
+                },
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|source| Error::Decode {
+            method: "content.get_request",
+            source,
         })
     }
 
-    async fn get_entry_once(
+    async fn get_revisioned_json(
         &self,
-        thread: ThreadId,
-        entry: EntryId,
+        method: &'static str,
         max_bytes: usize,
+        build: impl Fn(u64, Option<u64>, u64, u32) -> ContentRequest + Send + Sync,
     ) -> Result<(u64, Vec<u8>)> {
+        const ATTEMPTS: usize = 3;
+        for _ in 1..ATTEMPTS {
+            match self.get_json_once(method, max_bytes, &build).await {
+                Err(Error::Rpc {
+                    code: ErrorCode::UNAVAILABLE,
+                    ..
+                }) => {}
+                Ok((Some(rev), bytes)) => return Ok((rev, bytes)),
+                Ok((None, _)) => return Err(missing_revision(method)),
+                Err(error) => return Err(error),
+            }
+        }
+        match self.get_json_once(method, max_bytes, &build).await? {
+            (Some(rev), bytes) => Ok((rev, bytes)),
+            (None, _) => Err(missing_revision(method)),
+        }
+    }
+
+    async fn get_json_once(
+        &self,
+        method: &'static str,
+        max_bytes: usize,
+        build: &(impl Fn(u64, Option<u64>, u64, u32) -> ContentRequest + Send + Sync),
+    ) -> Result<(Option<u64>, Vec<u8>)> {
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
-        let first_id = self.transport.next_id();
-        let first_req = ContentRequest::GetEntry {
-            id: first_id,
-            thread,
-            entry,
-            rev: None,
-            offset: 0,
-            len: chunk_len,
-        };
-        let (resp, payload) = self.call("content.get_entry", &first_req, &[]).await?;
+        let first_req = build(self.transport.next_id(), None, 0, chunk_len);
+        let (resp, payload) = self.call(method, &first_req, &[]).await?;
         let (total_size, rev, eof) = match resp {
             ContentResponse::Chunk {
                 total_size,
@@ -188,17 +238,17 @@ impl Client {
             } => {
                 if offset != 0 {
                     return Err(Error::Rpc {
-                        method: "content.get_entry",
+                        method,
                         code: ErrorCode::INTERNAL,
-                        message: "out-of-order entry chunk offset".into(),
+                        message: "out-of-order content chunk offset".into(),
                         git_failure: None,
                     });
                 }
                 if total_size > max_bytes as u64 || payload.len() > max_bytes {
                     return Err(Error::Rpc {
-                        method: "content.get_entry",
+                        method,
                         code: ErrorCode::INVALID_PARAMS,
-                        message: format!("entry exceeds {max_bytes}-byte client limit"),
+                        message: format!("content exceeds {max_bytes}-byte client limit"),
                         git_failure: None,
                     });
                 }
@@ -206,58 +256,45 @@ impl Client {
             }
             _ => {
                 return Err(Error::Rpc {
-                    method: "content.get_entry",
+                    method,
                     code: ErrorCode::INTERNAL,
-                    message: "unexpected entry chunk response".into(),
+                    message: "unexpected content chunk response".into(),
                     git_failure: None,
                 });
             }
         };
-        let revision = rev.ok_or_else(|| Error::Rpc {
-            method: "content.get_entry",
-            code: ErrorCode::INTERNAL,
-            message: "entry chunk missing revision".into(),
-            git_failure: None,
-        })?;
         let reserve = usize::try_from(total_size).unwrap_or(0).min(max_bytes);
         let mut bytes = Vec::with_capacity(reserve);
         bytes.extend_from_slice(&payload);
         if eof {
             if bytes.len() as u64 != total_size {
                 return Err(Error::Rpc {
-                    method: "content.get_entry",
+                    method,
                     code: ErrorCode::INTERNAL,
-                    message: "entry size changed during download".into(),
+                    message: "content size changed during download".into(),
                     git_failure: None,
                 });
             }
-            return Ok((revision, bytes));
+            return Ok((rev, bytes));
         }
         if payload.is_empty() || bytes.len() as u64 >= total_size {
             return Err(Error::Rpc {
-                method: "content.get_entry",
+                method,
                 code: ErrorCode::INTERNAL,
-                message: "incomplete entry chunk stream".into(),
+                message: "incomplete content chunk stream".into(),
                 git_failure: None,
             });
         }
         self.pull_remaining(
-            "content.get_entry",
+            method,
             total_size,
             rev,
             (max_bytes as u64, bytes.len() as u64),
             &mut bytes,
-            |id, offset, len| ContentRequest::GetEntry {
-                id,
-                thread,
-                entry,
-                rev,
-                offset,
-                len,
-            },
+            |id, offset, len| build(id, rev, offset, len),
         )
         .await?;
-        Ok((revision, bytes))
+        Ok((rev, bytes))
     }
 
     /// Streams raw bytes in 256 KiB binary chunks and commits them into the
@@ -564,7 +601,8 @@ impl Client {
             let _permit = match header {
                 ContentRequest::GetAttachment { .. }
                 | ContentRequest::GetFile { .. }
-                | ContentRequest::GetEntry { .. } => Some(
+                | ContentRequest::GetEntry { .. }
+                | ContentRequest::GetRequest { .. } => Some(
                     self.transfers
                         .reads
                         .acquire()

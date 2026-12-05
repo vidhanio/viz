@@ -4,13 +4,13 @@ use rune::{El, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, IconButtonVariant, Markdown};
 use viz_client::protocol::{
     FieldKind, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
-    question_fields,
+    RequestBodyView, ThreadId, question_fields,
 };
 
 use super::{Digits, choice_button, on_digit};
 use crate::{
     app::Desktop,
-    state::requests::question,
+    state::requests::{pending, question},
     theme::{ICON_SMALL, S4, S8, S12, Size, Theme},
     ui,
 };
@@ -30,7 +30,8 @@ pub fn sync(app: &mut Desktop) {
     }
     app.widgets.request_step = current;
     let value = current.and_then(|(id, step)| {
-        let RequestBody::Question { schema, .. } = &question(&app.model)?.body;
+        let request = question(&app.model)?;
+        let RequestBody::Question { schema, .. } = request.body.inline()?;
         let name = question_fields(schema).get(step)?.name;
         let form = app.model.requests.forms.get(&id)?;
         if let Some(raw) = form.raw_inputs.get(name) {
@@ -50,7 +51,7 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
     if kind == FieldKind::Choices {
         let mut values = question(&app.model)
             .and_then(|request| {
-                let RequestBody::Question { schema, .. } = &request.body;
+                let RequestBody::Question { schema, .. } = request.body.inline()?;
                 let form = app.model.requests.forms.get(&id)?;
                 let name = question_fields(schema).get(form.step)?.name;
                 match form.fields.get(name)? {
@@ -83,7 +84,7 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if let Some(request) = question(&app.model)
-        && let RequestBody::Question { schema, .. } = &request.body
+        && let Some(RequestBody::Question { schema, .. }) = request.body.inline()
     {
         let form = app.model.requests.forms.get(&request.id);
         if !form.is_some_and(|form| form.collapsed)
@@ -233,8 +234,20 @@ fn editor(
 }
 
 pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
-    let request = question(&app.model)?;
-    let RequestBody::Question { message, schema } = &request.body;
+    let request = pending(&app.model).next()?;
+    if let RequestBodyView::Deferred { message_preview } = &request.body {
+        return Some(deferred(
+            app,
+            request.id,
+            request.thread,
+            message_preview,
+            t,
+        ));
+    }
+    let RequestBody::Question { message, schema } = request
+        .body
+        .inline()
+        .expect("a pending request is inline here");
     let id = request.id;
     let form = app.model.requests.forms.get(&id);
     let step = form.map_or(0, |form| form.step);
@@ -312,6 +325,49 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
         )
         .transition(crate::motion::tucked_deck()),
     )
+}
+
+fn deferred(app: &Desktop, id: HarnessRequestId, thread: ThreadId, message: &str, t: &Theme) -> El {
+    let loading = app.model.requests.loading.contains(&id);
+    let status = if loading {
+        row()
+            .gap(S8)
+            .center_y()
+            .child(ui::spinner(t))
+            .child(text("Loading question…").font(t.small).color(t.muted))
+    } else {
+        row()
+            .gap(S8)
+            .center_y()
+            .child(action(
+                "Retry",
+                ButtonVariant::Ghost,
+                !app.model.connected(),
+                t,
+                move |app, _tx| app.load_request_bodies(thread),
+            ))
+            .child(
+                text("The full question could not be loaded.")
+                    .font(t.small)
+                    .color(t.muted),
+            )
+    };
+    let content = col()
+        .key("deferred-question")
+        .gap(S8)
+        .w_full()
+        .padding(S12)
+        .child(
+            row()
+                .gap(S8)
+                .center_y()
+                .child(icon(&ui::INFO, ICON_SMALL).color(t.accent))
+                .child(text("Question from agent").font(t.small).color(t.text)),
+        )
+        .child(prose(message, t))
+        .child(status);
+    ui::tucked_drawer(format!("question-{id}"), 10, content, t)
+        .transition(crate::motion::tucked_deck())
 }
 
 fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &Theme) -> El {

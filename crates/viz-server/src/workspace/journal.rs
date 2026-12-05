@@ -132,7 +132,14 @@ impl Journal {
         let mut changes = Vec::new();
         while let Some(row) = rows.next()? {
             let bytes = usize::try_from(row.get::<_, i64>(2)?).map_err(Error::corrupt)?;
-            if !changes.is_empty() && used + bytes + 1 > PAGE_BYTES {
+            // A single record that cannot fit in one page must not be admitted
+            // ahead of the budget: the transport would reject the frame. The
+            // caller resets to a fresh baseline instead, which is bounded by
+            // the same projection rules.
+            if used + bytes + 1 > PAGE_BYTES {
+                if changes.is_empty() {
+                    return Ok(None);
+                }
                 cursor.seq = last;
                 return Ok(Some((cursor, changes, true)));
             }
@@ -196,17 +203,27 @@ impl Journal {
         }
         drop(rows);
         if let Some(last) = records.last() {
-            db.execute(
-                "DELETE FROM changes WHERE seq <= max(?1, coalesce(
-                    (SELECT max(seq) FROM changes WHERE total_bytes <= ?2), 0))",
-                params![
-                    last.seq.saturating_sub(MAX_ROWS).cast_signed(),
-                    total.saturating_sub(MAX_BYTES)
-                ],
-            )?;
+            Self::prune(db, last.seq, total)?;
         }
         db.execute("DELETE FROM change_keys", [])?;
         Ok(records)
+    }
+
+    /// Prunes aged rows by count and bytes. Byte pruning removes through the
+    /// first row whose cumulative size reaches the cutoff, so the rows left
+    /// behind always sum to less than [`MAX_BYTES`].
+    fn prune(db: &Connection, last: u64, total: i64) -> rusqlite::Result<()> {
+        let cutoff = if total > MAX_BYTES {
+            total - MAX_BYTES
+        } else {
+            i64::MAX
+        };
+        db.execute(
+            "DELETE FROM changes WHERE seq <= max(?1, coalesce(
+                (SELECT min(seq) FROM changes WHERE total_bytes >= ?2), 0))",
+            params![last.saturating_sub(MAX_ROWS).cast_signed(), cutoff],
+        )?;
+        Ok(())
     }
 
     fn project_key(
@@ -318,7 +335,7 @@ impl Journal {
 
     fn project(&self, row: store::ProjectRow) -> Project {
         let checkout = self.head_branch(&row.path);
-        Project {
+        super::project_wire::preview(Project {
             id: row.id,
             settings: row.settings,
             git: checkout.git,
@@ -326,7 +343,8 @@ impl Journal {
             path: row.path,
             name: row.name,
             created_at: row.created_at,
-        }
+            partial: false,
+        })
     }
 
     fn summary(&self, mut record: store::ThreadRecord) -> ThreadSummary {
@@ -342,10 +360,7 @@ impl Journal {
         state.worktree = self.worktree(path);
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
-        retain_budget(&mut state.requests, 768 * limits::KIB);
-        state.queue.reverse();
-        retain_budget(&mut state.queue, 256 * limits::KIB);
-        state.queue.reverse();
+        super::state_wire::project(&mut state);
         Ok(state)
     }
 
@@ -423,4 +438,49 @@ fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
             false
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_pruning_drops_the_row_that_crosses_the_cutoff() {
+        let db = Connection::open_in_memory().expect("in-memory database");
+        db.execute_batch(
+            "CREATE TABLE changes (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread BLOB,
+                payload TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                total_bytes INTEGER NOT NULL
+            );",
+        )
+        .expect("changes table");
+        let mib = 1024 * 1024;
+        let mut total = 0;
+        for bytes in [30 * mib, 40 * mib, 50 * mib] {
+            total += bytes;
+            db.execute(
+                "INSERT INTO changes (payload, bytes, total_bytes) VALUES ('{}', ?1, ?2)",
+                params![bytes, total],
+            )
+            .expect("fixture record");
+        }
+
+        Journal::prune(&db, 3, total).expect("prune");
+
+        let retained: Vec<(i64, i64)> = db
+            .prepare("SELECT seq, bytes FROM changes ORDER BY seq")
+            .expect("query")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("retained rows");
+        assert_eq!(retained, vec![(3, 50 * mib)]);
+        assert!(
+            retained.iter().map(|(_, bytes)| bytes).sum::<i64>() <= MAX_BYTES,
+            "retained bytes exceeded the cap"
+        );
+    }
 }

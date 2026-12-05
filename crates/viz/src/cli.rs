@@ -366,7 +366,11 @@ pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> Res
             limit,
         } => list_threads(client, archived, project, limit, out).await,
         ThreadCommand::Show { thread } => {
-            let state = client.request(&ReadThreadState { thread }).await?.state;
+            let mut state = client.request(&ReadThreadState { thread }).await?.state;
+            client.hydrate_thread_state(thread, &mut state).await?;
+            for request in &mut state.requests {
+                hydrate_question(client, request).await?;
+            }
             out.print(&state, |w| {
                 writeln!(w, "thread:  {thread}")?;
                 writeln!(
@@ -579,8 +583,11 @@ async fn wait_child(
             });
         }
         if let Some(question) = child_question(client, &task).await? {
-            let RequestBody::Question { message, .. } = question.body;
-            return Err(Error::ChildAsks { task: id, message });
+            let RequestBody::Question { message, .. } = question_body(&question);
+            return Err(Error::ChildAsks {
+                task: id,
+                message: message.clone(),
+            });
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -602,8 +609,11 @@ pub async fn wait_run(
             .await?;
         if result.timed_out {
             if let Some(question) = pending_question(client, thread).await? {
-                let RequestBody::Question { message, .. } = question.body;
-                return Err(Error::ThreadAsks { thread, message });
+                let RequestBody::Question { message, .. } = question_body(&question);
+                return Err(Error::ThreadAsks {
+                    thread,
+                    message: message.clone(),
+                });
             }
             continue;
         }
@@ -623,18 +633,40 @@ async fn child_question(client: &Driver, task: &ChildThread) -> Result<Option<Ru
     if !task.reachable || !task.started || task.status != RunStatus::Running {
         return Ok(None);
     }
-    Ok(client
+    let mut question = client
         .request(&ReadChildQuestion {
             thread: task.id,
             run: task.run,
         })
         .await?
-        .question)
+        .question;
+    if let Some(question) = &mut question {
+        hydrate_question(client, question).await?;
+    }
+    Ok(question)
 }
 
 async fn pending_question(client: &Driver, thread: ThreadId) -> Result<Option<RunRequest>> {
-    let state = client.request(&ReadThreadState { thread }).await?.state;
-    Ok(pending(&state.requests).next().cloned())
+    let mut state = client.request(&ReadThreadState { thread }).await?.state;
+    client.hydrate_thread_state(thread, &mut state).await?;
+    let Some(mut request) = pending(&state.requests).next().cloned() else {
+        return Ok(None);
+    };
+    hydrate_question(client, &mut request).await?;
+    Ok(Some(request))
+}
+
+/// Replaces a projected question body with its full content-plane copy.
+async fn hydrate_question(client: &Driver, request: &mut RunRequest) -> Result<()> {
+    if request.body.inline().is_some() {
+        return Ok(());
+    }
+    let body = client
+        .requests()
+        .get_request_body(request.thread, request.id)
+        .await?;
+    request.body = viz_client::protocol::RequestBodyView::Inline(body);
+    Ok(())
 }
 
 fn pending(requests: &[RunRequest]) -> impl Iterator<Item = &RunRequest> {
@@ -671,7 +703,7 @@ fn build_answer(question: &RunRequest, args: AnswerArgs) -> Result<RequestAnswer
     if args.decline {
         return Ok(RequestAnswer::Decline);
     }
-    let RequestBody::Question { schema, .. } = &question.body;
+    let RequestBody::Question { schema, .. } = question_body(question);
     let fields = question_fields(schema);
     let mut given = args.fields;
     let text = args.text.join(" ");
@@ -735,8 +767,15 @@ fn write_result(w: &mut impl io::Write, task: &ChildThread) -> io::Result<()> {
     }
 }
 
+const fn question_body(request: &RunRequest) -> &RequestBody {
+    request
+        .body
+        .inline()
+        .expect("a question is hydrated before use")
+}
+
 fn write_question(w: &mut impl io::Write, request: &RunRequest) -> io::Result<()> {
-    let RequestBody::Question { message, schema } = &request.body;
+    let RequestBody::Question { message, schema } = question_body(request);
     writeln!(w, "\nwaiting on a question: {message}")?;
     for field in question_fields(schema) {
         let required = if field.required { ", required" } else { "" };

@@ -261,6 +261,14 @@ impl Workspace {
         self.db.read(move |db| read(db, id)).await
     }
 
+    /// The environment a child thread runs in, when this workspace delegated
+    /// it. Used to proxy request-body reads for remote children.
+    pub(crate) async fn child_environment(&self, child: ThreadId) -> Result<Option<String>, Error> {
+        self.db
+            .read(move |db| Ok(read_child(db, child)?.map(|task| task.environment)))
+            .await
+    }
+
     pub(crate) async fn child(
         &self,
         id: ThreadId,

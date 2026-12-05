@@ -6,8 +6,8 @@ use viz_client::{
     SessionEvent,
     core::Change,
     protocol::{
-        Draft, Entry, EntryId, Environment, Harness, LiveDelta, ThreadChange, ThreadId,
-        ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
+        Draft, Entry, EntryId, Environment, Harness, LiveDelta, RequestBodyView, ThreadChange,
+        ThreadId, ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
     },
 };
 
@@ -474,8 +474,70 @@ impl Desktop {
             open.transcript.sync_acp(live.as_ref());
         }
         open.state = Some(state);
-        if deck_changed && let Some(tx) = tx {
+        if deck_changed && let Some(tx) = &mut tx {
             tx.animated();
+        }
+        self.load_request_bodies(thread);
+    }
+
+    /// Fetches projected question bodies only when their form is on screen.
+    /// Thread-state hydration stays on the bounded projection; only the open
+    /// form reads its full body over the content plane.
+    pub(crate) fn load_request_bodies(&mut self, thread: ThreadId) {
+        let Some(id) = self
+            .model
+            .cache()
+            .open_thread(thread)
+            .and_then(|open| open.state.as_ref())
+            .and_then(|state| {
+                state.requests.iter().find_map(|request| {
+                    (matches!(request.body, RequestBodyView::Deferred { .. })
+                        && request.state == viz_client::protocol::RequestState::Pending)
+                        .then_some(request.id)
+                })
+            })
+        else {
+            return;
+        };
+        if !self.model.requests.loading.insert(id) {
+            return;
+        }
+        let sent = self.spawn_rpc(
+            move |live| async move { live.client.get_request_body(thread, id).await },
+            move |desktop, tx, result| {
+                desktop.model.requests.loading.remove(&id);
+                match result {
+                    Ok(body) => {
+                        if let Some(request) = desktop
+                            .model
+                            .cache_mut()
+                            .open_thread_existing_mut(thread)
+                            .and_then(|open| open.state.as_mut())
+                            .and_then(|state| {
+                                state.requests.iter_mut().find(|request| {
+                                    request.id == id
+                                        && request.state
+                                            == viz_client::protocol::RequestState::Pending
+                                })
+                            })
+                        {
+                            request.body = RequestBodyView::Inline(body);
+                        }
+                    }
+                    Err(error) if !matches!(error, viz_client::Error::Closed) => {
+                        desktop.show_toast(
+                            tx,
+                            "Couldn’t load question",
+                            Some(viz_client::report(&error)),
+                            crate::ui::Tone::Warning,
+                        );
+                    }
+                    Err(_) => {}
+                }
+            },
+        );
+        if !sent {
+            self.model.requests.loading.remove(&id);
         }
     }
 
@@ -741,7 +803,9 @@ mod tests {
                             live: None,
                             usage: None,
                             requests: Vec::new(),
+                            requests_next: None,
                             queue: Vec::new(),
+                            queue_next: None,
                             held: false,
                         },
                     }),

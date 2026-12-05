@@ -1,6 +1,8 @@
 //! Pure project editing and launch preferences.
 
-use viz_protocol::{LaunchThread, Patch, ProjectIcon, ProjectSettings, ProjectSettingsPatch};
+use viz_protocol::{
+    DirectoryEdit, LaunchThread, Patch, ProjectIcon, ProjectSettings, ProjectSettingsPatch,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Rejection {
@@ -50,8 +52,20 @@ pub(crate) fn edit(
     if let Some(options) = patch.default_options {
         settings.default_options = options;
     }
-    if let Some(dirs) = patch.additional_directories {
-        settings.additional_directories = dirs;
+    if let Some(edit) = patch.additional_directories {
+        match edit {
+            DirectoryEdit::Add(dir) => {
+                if !settings.additional_directories.contains(&dir) {
+                    settings.additional_directories.push(dir);
+                }
+                settings.additional_directories.sort_unstable();
+                settings.additional_directories.dedup();
+            }
+            DirectoryEdit::Remove(dir) => settings
+                .additional_directories
+                .retain(|stored| stored != &dir),
+            DirectoryEdit::Replace(dirs) => settings.additional_directories = dirs,
+        }
     }
     settings.order = patch.order.apply(settings.order.take());
     settings.default_harness = patch.default_harness.apply(settings.default_harness.take());

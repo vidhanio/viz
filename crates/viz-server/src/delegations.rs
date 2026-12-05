@@ -12,10 +12,10 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AnswerChild, AnswerRequest, AnsweredBy, CancelChild, CancelDelivery, ChildQuestion,
-    ChildThread, ChildThreads, DelegateThread, IdempotencyKey, LaunchThread, Launched,
-    LegacyTaskId, ListChildren, Prompt, PromptAttachment, ReadChild, ReadChildQuestion,
-    ReadThreadState, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope,
+    AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelChild, CancelDelivery,
+    ChildQuestion, ChildThread, ChildThreads, DelegateThread, IdempotencyKey, LaunchThread,
+    Launched, LegacyTaskId, ListChildren, ListRequests, Prompt, PromptAttachment, ReadChild,
+    ReadChildQuestion, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope,
     StopThread, ThreadId, WaitResult, WaitThread,
 };
 
@@ -501,26 +501,38 @@ impl Delegations {
         run: Option<RunId>,
     ) -> Result<Option<RunRequest>, Error> {
         let (task, thread) = self.child(id, run).await?;
-        let state = if task.environment == self.peers.local {
-            self.workspace.state(thread).await?
-        } else {
-            self.peers
-                .call(
-                    &task.environment,
-                    &ReadThreadState { thread },
-                    Duration::ZERO,
-                )
-                .await?
-                .state
-        };
-        Ok(state.requests.into_iter().find(|request| {
-            matches!(request.state, RequestState::Pending)
-                && task.run.is_none_or(|run| request.run == run)
-        }))
+        let mut after = None;
+        loop {
+            let page = if task.environment == self.peers.local {
+                self.workspace.requests(thread, after, 50).await?
+            } else {
+                self.peers
+                    .call(
+                        &task.environment,
+                        &ListRequests {
+                            thread,
+                            after,
+                            limit: Some(50),
+                        },
+                        Duration::ZERO,
+                    )
+                    .await?
+            };
+            if let Some(question) = page.requests.into_iter().find(|request| {
+                matches!(request.state, RequestState::Pending)
+                    && task.run.is_none_or(|run| request.run == run)
+            }) {
+                return Ok(Some(question));
+            }
+            let Some(next) = page.next else {
+                return Ok(None);
+            };
+            after = Some(next);
+        }
     }
 
     /// Answers the task's child as the thread that delegated it.
-    pub(crate) async fn answer(&self, input: AnswerChild) -> Result<RunRequest, Error> {
+    pub(crate) async fn answer(&self, input: AnswerChild) -> Result<AnsweredRequest, Error> {
         let (task, thread) = self.child(input.thread, None).await?;
         let answer = AnswerRequest {
             thread,

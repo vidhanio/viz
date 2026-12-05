@@ -208,10 +208,7 @@ impl Desktop {
 }
 
 fn question_schema(model: &crate::state::Model, id: HarnessRequestId) -> Option<serde_json::Value> {
-    pending(model)
-        .find(|request| request.id == id)
-        .map(|request| {
-            let RequestBody::Question { schema, .. } = &request.body;
-            schema.clone()
-        })
+    let request = pending(model).find(|request| request.id == id)?;
+    let RequestBody::Question { schema, .. } = request.body.inline()?;
+    Some(schema.clone())
 }

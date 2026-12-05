@@ -66,21 +66,24 @@ pub use ids::{
     InvalidKey, JournalEpoch, LegacyTaskId, ProjectId, RunId, ThreadId,
 };
 pub use interactions::{
-    AnswerRequest, AnsweredBy, FormValue, RequestAnswer, RequestBody, RequestState, RunRequest,
-    Withdrawal,
+    AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,
+    RequestBodyView, RequestState, RunRequest, Withdrawal,
 };
 pub use lifecycle::{
     Attention, Lifecycle, Shelf, Standing, ThreadUpdated, TriageAction, TriageThread, Triaged,
 };
-pub use project_settings::{DefaultCheckout, ProjectIcon, ProjectSettings, ProjectSettingsPatch};
+pub use project_settings::{
+    DefaultCheckout, DirectoryEdit, ProjectIcon, ProjectSettings, ProjectSettingsPatch,
+};
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
     BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread, Empty, FileBody,
     FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
-    ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult, QueuedInput, ReadFile,
-    RemoveProject, RemoveQueuedInput, RemoveWorktree, SearchFiles, SendInput, Sent, StopScope,
-    StopThread, UpdateProject, UpdateThread, Worktree, WorktreeList,
+    ListQueue, ListRequests, ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult,
+    QueuePage, QueuedInput, ReadFile, RemoveProject, RemoveQueuedInput, RemoveWorktree,
+    RequestPage, SearchFiles, SendInput, Sent, StopScope, StopThread, UpdateProject, UpdateThread,
+    Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -103,7 +106,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -266,10 +269,12 @@ macro_rules! with_methods {
             delegations $crate::ListChildren => "threads.children", ChildThreads, OP;
             delegations $crate::ReadChild => "thread.child", ChildThread, OP;
             delegations $crate::ReadChildQuestion => "thread.childQuestion", ChildQuestion, OP;
-            delegations $crate::AnswerChild => "thread.answerChild", RunRequest, OP;
+            delegations $crate::AnswerChild => "thread.answerChild", AnsweredRequest, OP;
             workspace $crate::CancelDelivery => "thread.cancelDelivery", CancelledDelivery, OP_PEER;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
+            workspace $crate::ListRequests => "requests.list", RequestPage, OP_PEER;
+            workspace $crate::ListQueue => "queue.list", QueuePage, OP_PEER;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;
             workspace $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
             workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
@@ -301,7 +306,7 @@ macro_rules! with_methods {
             session $crate::Unwatch => "thread.unwatch", Empty, OP;
             workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
             workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;
-            workspace $crate::AnswerRequest => "thread.answer", RunRequest, OP_PEER;
+            workspace $crate::AnswerRequest => "thread.answer", AnsweredRequest, OP_PEER;
             workspace $crate::ListBranches => "project.branches", BranchList, OP_PEER;
             workspace $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER;
             workspace $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER;

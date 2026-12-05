@@ -22,9 +22,9 @@ use viz_client::{
         EntryPage, Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff,
         GitStatus, Harness, HarnessRequestId, HarnessSession, IdempotencyKey, ImportSession,
         Launched, MoveThread, Moved, OptionValue, PromptAttachment, PromptRef, QueuedInput,
-        RemoveWorktree, RequestBody, RequestState, RunId, RunRequest, SaveDraft, SearchHit,
-        SendInput, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread,
-        UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
+        RemoveWorktree, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, SaveDraft,
+        SearchHit, SendInput, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
+        TriageThread, UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
 };
@@ -120,6 +120,11 @@ pub enum Job {
         edit: bool,
     },
     Answer(AnswerRequest),
+    /// Fetches a projected question body over the content plane.
+    RequestBody {
+        thread: ThreadId,
+        request: HarnessRequestId,
+    },
     Configure(ConfigureThread),
     Retitle(UpdateThread),
     /// Lists harnesses; `generation` orders it against model probes.
@@ -257,6 +262,11 @@ pub enum Outcome {
         action: &'static str,
         error: String,
     },
+    RequestBody {
+        thread: ThreadId,
+        request: HarnessRequestId,
+        body: Result<RequestBody, String>,
+    },
     Done,
     Failed {
         action: &'static str,
@@ -326,6 +336,9 @@ pub enum Choice {
 #[derive(Debug)]
 pub struct Answering {
     pub request: HarnessRequestId,
+    /// The complete question this form answers. A deferred preview never
+    /// becomes an editor.
+    pub body: RequestBody,
     pub selected: usize,
     /// The question field being answered.
     pub field: usize,
@@ -349,6 +362,7 @@ pub struct App {
     pub pick: Option<Pick>,
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
+    loading_request: Option<HarnessRequestId>,
     pub options: render::Options,
     /// Files or images queued to upload and attach to the next prompt.
     pub attachments: Vec<DraftAttachment>,
@@ -419,6 +433,7 @@ impl App {
             pick: None,
             completion: None,
             answering: None,
+            loading_request: None,
             options: render::Options {
                 thinking: false,
                 tools: false,
@@ -490,6 +505,12 @@ impl App {
             .requests
             .iter()
             .find(|request| matches!(request.state, RequestState::Pending))
+    }
+
+    /// Whether the current request body is being read over the content plane.
+    pub fn request_loading(&self) -> bool {
+        self.request()
+            .is_some_and(|request| self.loading_request == Some(request.id))
     }
 
     /// The open thread's harness, or the one a new thread would launch with.
@@ -686,6 +707,11 @@ impl App {
                 input,
                 edit,
             } => self.on_unqueued(thread, &input, edit),
+            Outcome::RequestBody {
+                thread,
+                request,
+                body,
+            } => self.request_body(thread, request, body),
             Outcome::Hydrated {
                 thread,
                 entry,
@@ -781,19 +807,78 @@ impl App {
             self.cwd_generation = self.cwd_generation.wrapping_add(1);
         }
         self.state = Some(state);
-        let pending = self.request().map(|request| request.id);
-        if pending.as_ref() != self.answering.as_ref().map(|answering| &answering.request) {
-            self.answering = pending.map(|request| Answering {
-                request,
+        self.open_pending();
+    }
+
+    /// Opens the first pending form, after fetching its full body when the
+    /// server projected it into a state page.
+    fn open_pending(&mut self) {
+        let Some(thread) = self.thread else {
+            self.answering = None;
+            return;
+        };
+        let Some(request) = self.request() else {
+            self.loading_request = None;
+            self.answering = None;
+            return;
+        };
+        let id = request.id;
+        let Some(body) = request.body.inline().cloned() else {
+            self.answering = None;
+            if self.loading_request != Some(id) {
+                self.loading_request = Some(id);
+                self.effects.push(Effect::Job(Job::RequestBody {
+                    thread,
+                    request: id,
+                }));
+            }
+            return;
+        };
+        self.loading_request = None;
+        if self.answering.as_ref().map(|answering| answering.request) != Some(id) {
+            let message = match &body {
+                RequestBody::Question { message, .. } => message.clone(),
+            };
+            self.answering = Some(Answering {
+                request: id,
+                body,
                 selected: 0,
                 field: 0,
                 chosen: Vec::new(),
                 values: BTreeMap::new(),
                 error: None,
             });
-            if self.answering.is_some() {
-                self.notify("needs you");
+            self.notify(&message);
+        }
+    }
+
+    /// Replaces a projected question body and opens its form.
+    fn request_body(
+        &mut self,
+        thread: ThreadId,
+        request: HarnessRequestId,
+        body: Result<RequestBody, String>,
+    ) {
+        if self.thread != Some(thread) || self.loading_request != Some(request) {
+            return;
+        }
+        self.loading_request = None;
+        match body {
+            Ok(body) => {
+                if let Some(stored) = self.state.as_mut().and_then(|state| {
+                    state
+                        .requests
+                        .iter_mut()
+                        .find(|stored| stored.id == request)
+                }) {
+                    stored.body = RequestBodyView::Inline(body);
+                }
+                self.open_pending();
             }
+            Err(error) => self.say(Line::styled(
+                format!("✗ Couldn’t load the question: {error}"),
+                theme::error(),
+            )),
         }
     }
 
@@ -914,11 +999,16 @@ impl App {
     fn program_status(&self) -> osc::Status {
         let title = self.title().map(str::to_owned);
         if let Some(request) = self.request() {
-            let RequestBody::Question { message, .. } = &request.body;
+            let message = match &request.body {
+                RequestBodyView::Inline(RequestBody::Question { message, .. })
+                | RequestBodyView::Deferred {
+                    message_preview: message,
+                } => message.clone(),
+            };
             return osc::Status {
                 state: osc::State::Blocked(osc::Blocked::Question),
                 title,
-                message: Some(message.clone()),
+                message: Some(message),
             };
         }
         if self.working() || self.launching {
@@ -1061,6 +1151,16 @@ impl App {
             return;
         }
         if self.answering.is_some() && self.request_key(key) {
+            return;
+        }
+        if self.answering.is_none()
+            && key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && self
+                .request()
+                .is_some_and(|request| matches!(request.body, RequestBodyView::Deferred { .. }))
+        {
+            self.open_pending();
             return;
         }
         self.editor_key(key);

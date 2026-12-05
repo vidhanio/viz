@@ -36,9 +36,10 @@ use viz_client::{
     core::{Change, SessionId, ThreadWatch, Ticket, WatchPhase},
     placement,
     protocol::{
-        EntryAnchor, EntryData, EntryId, GitFailure, HarnessOptions, ListBranches, ListEntries,
-        ListEnvironments, ListHarnessSessions, ListHarnesses, ListWorktrees, Method, ReadGitDiff,
-        RemoveQueuedInput, SearchFiles, SearchThreads, StopThread, ThreadId, limits,
+        EntryAnchor, EntryData, EntryId, GitFailure, HarnessOptions, HarnessRequestId,
+        ListBranches, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses,
+        ListWorktrees, Method, ReadGitDiff, RemoveQueuedInput, SearchFiles, SearchThreads,
+        StopThread, ThreadId, limits,
     },
 };
 
@@ -578,6 +579,7 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Submit { .. } => "submit",
         Job::Stop(_) => "interrupt",
         Job::Answer(_) => "answer",
+        Job::RequestBody { .. } => "load the question",
         Job::Configure(_) => "change the setting",
         Job::Retitle(_) => "rename",
         Job::Harnesses { .. } => "list harnesses",
@@ -613,6 +615,11 @@ const fn failure(job: &Job, error: String) -> Outcome {
             thread: *thread,
             entry: *entry,
             data: Err(error),
+        },
+        Job::RequestBody { thread, request } => Outcome::RequestBody {
+            thread: *thread,
+            request: *request,
+            body: Err(error),
         },
         job => Outcome::Failed {
             action: job_action(job),
@@ -651,6 +658,21 @@ async fn unqueue(
     })
 }
 
+async fn request_body(
+    client: &Client,
+    thread: ThreadId,
+    request: HarnessRequestId,
+) -> Result<Outcome, Error> {
+    client
+        .get_request_body(thread, request)
+        .await
+        .map(|body| Outcome::RequestBody {
+            thread,
+            request,
+            body: Ok(body),
+        })
+}
+
 async fn execute(client: Client, job: Job) -> Outcome {
     let action = job_action(&job);
     let result = match job {
@@ -673,6 +695,7 @@ async fn execute(client: Client, job: Job) -> Outcome {
             .await
         }
         Job::Answer(answer) => done(&client, &answer).await,
+        Job::RequestBody { thread, request } => request_body(&client, thread, request).await,
         Job::Configure(configure) => done(&client, &configure).await,
         Job::Retitle(update) => done(&client, &update).await,
         Job::Harnesses { generation } => {

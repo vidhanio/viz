@@ -1,6 +1,7 @@
 //! Exercise the real server and client across the ACP process boundary.
 
 use std::{
+    collections::BTreeMap,
     env, fs,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -20,13 +21,16 @@ use viz_client::{
     driver::Driver,
     placement::LaunchSettings,
     protocol::{
-        Body, CancelDelivery, ChildThread, ContentVariant, CreateProject, DefaultCheckout,
-        DelegateThread, DeleteThread, EntryAnchor, EntryData, Harness, HarnessOptions,
-        IdempotencyKey, ImportSession, LaunchThread, ListChildren, ListEntries,
-        ListHarnessSessions, ListHarnesses, ListThreads, OptionRole, OptionValue, PROTOCOL_VERSION,
+        AnswerRequest, Body, CancelDelivery, ChildThread, ContentVariant, CreateProject,
+        DefaultCheckout, DelegateThread, DeleteThread, DirectoryEdit, Entry, EntryAnchor,
+        EntryData, FormValue, Harness, HarnessOptions, IdempotencyKey, ImportSession,
+        JournalCursor, LaunchThread, ListChildren, ListEntries, ListHarnessSessions, ListHarnesses,
+        ListQueue, ListRequests, ListThreads, LiveTurn, OptionRole, OptionValue, PROTOCOL_VERSION,
         Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild,
-        ReadThreadState, RemoveQueuedInput, RunErrorKind, RunState, RunStatus, SendInput,
-        StopScope, StopThread, ThreadId, UpdateProject, WaitThread, WorktreeTarget, upgrade,
+        ReadThreadState, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView,
+        RunErrorKind, RunState, RunStatus, SendInput, StopScope, StopThread, StreamId,
+        ThreadChange, ThreadId, ToolCall, TranscriptEntry, UpdateProject, WaitThread, Watch,
+        WatchPage, WorktreeTarget, limits, rpc::ErrorCode, upgrade,
     },
 };
 
@@ -112,6 +116,7 @@ impl Daemon {
             .env("XDG_CONFIG_HOME", self.root.path())
             .env("XDG_STATE_HOME", self.root.path())
             .env("XDG_RUNTIME_DIR", self.root.path())
+            .env("TMPDIR", self.root.path())
             .stdin(Stdio::null())
             .kill_on_drop(true);
         Ok(command)
@@ -236,7 +241,7 @@ async fn the_upgrade_is_the_handshake() -> Result<()> {
              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}: {}\r\n\r\n",
             upgrade::PROTOCOL,
-            PROTOCOL_VERSION + 1,
+            PROTOCOL_VERSION - 1,
         );
         stream.write_all(request.as_bytes()).await?;
         // The connection stays open after the refusal; its headers suffice.
@@ -809,6 +814,375 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
     result.context("queue test timed out")?
 }
 
+async fn wait_pending_state(
+    client: &mut Driver,
+    thread: ThreadId,
+) -> Result<viz_client::protocol::ThreadState> {
+    loop {
+        let incoming = client.recv().await.context("thread watch closed")?;
+        let Some(change) = client.accept(incoming).await? else {
+            continue;
+        };
+        if let Change::Thread {
+            thread: changed,
+            change: ThreadChange::State(state),
+        } = change
+            && changed == thread
+            && state
+                .requests
+                .iter()
+                .any(|request| request.state == viz_client::protocol::RequestState::Pending)
+        {
+            return Ok(*state);
+        }
+    }
+}
+
+/// A form larger than a state page stays discoverable, is read in full on
+/// demand over the content plane, and can still be answered.
+#[tokio::test]
+async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let Some(Change::ThreadSnapshot { .. }) = client.watch_thread(thread).await? else {
+            bail!("thread watch did not return a snapshot");
+        };
+        let run = send(&client, thread, "big-form").await?;
+        let state = wait_pending_state(&mut client, thread).await?;
+        ensure!(
+            state.requests.len() == 1,
+            "the pending form was not found in thread state"
+        );
+        ensure!(
+            serde_json::to_vec(&state)?.len() <= limits::PAGE_WIRE_BYTES,
+            "the bounded state notification exceeded one page"
+        );
+        let request = state.requests[0].clone();
+        ensure!(
+            matches!(request.body, RequestBodyView::Deferred { .. }),
+            "the oversized form was not deferred"
+        );
+        ensure!(
+            state.requests_next.is_none(),
+            "one pending form should not need another page"
+        );
+
+        let page = client
+            .request(&ListRequests {
+                thread,
+                after: None,
+                limit: Some(10),
+            })
+            .await?;
+        ensure!(
+            page.requests.len() == 1
+                && page.requests[0].id == request.id
+                && matches!(page.requests[0].body, RequestBodyView::Deferred { .. }),
+            "the pending form was not listed as a projection"
+        );
+
+        let body = client
+            .requests()
+            .get_request_body(thread, request.id)
+            .await?;
+        ensure!(
+            serde_json::to_vec(&body)?.len() > limits::MAX_WS_FRAME,
+            "the fixture form fits a control frame and does not test the boundary"
+        );
+        let RequestBody::Question { schema, .. } = &body;
+        ensure!(
+            schema["properties"]["answer"]["description"]
+                .as_str()
+                .is_some_and(|description| description.len() > 1_000_000),
+            "the content-plane read lost the original schema"
+        );
+
+        let mut hydrated = state.clone();
+        client.hydrate_thread_state(thread, &mut hydrated).await?;
+        ensure!(
+            hydrated.requests.len() == 1
+                && matches!(hydrated.requests[0].body, RequestBodyView::Deferred { .. }),
+            "watch hydration fetched the full form instead of leaving it bounded"
+        );
+
+        let answered = client
+            .request(&AnswerRequest {
+                thread,
+                request: request.id,
+                answer: RequestAnswer::Accept {
+                    fields: BTreeMap::from([("answer".into(), FormValue::Text("ok".into()))]),
+                },
+                on_behalf_of: None,
+            })
+            .await?;
+        ensure!(
+            answered.thread == thread
+                && answered.request == request.id
+                && answered.run == run
+                && matches!(
+                    answered.state,
+                    viz_client::protocol::RequestState::Answered { .. }
+                ),
+            "the pending form answer was not acknowledged minimally"
+        );
+        ensure!(
+            wait_answer(&client, thread, run).await? == "echo: big-form ok",
+            "the harness did not receive the answer"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("oversized form test timed out")?
+}
+
+/// Fills a thread's queue past the old 256 KiB state budget. Each input is a
+/// held turn, so one that starts cannot finish while later pages are read.
+async fn queue_past_budget(
+    client: &Driver,
+    thread: ThreadId,
+    root: &Path,
+) -> Result<Vec<viz_client::protocol::RunId>> {
+    let requests = client.requests();
+    let mut sent = Vec::new();
+    for batch in (0..500).collect::<Vec<_>>().chunks(30) {
+        let mut jobs = tokio::task::JoinSet::new();
+        for &index in batch {
+            let client = requests.clone();
+            let text = format!("hold {}/queued-{index} {}", root.display(), "x".repeat(450));
+            jobs.spawn(async move {
+                client
+                    .request(&SendInput {
+                        thread,
+                        prompt: Some(Prompt::new(text)),
+                        request_id: None,
+                    })
+                    .await
+                    .map(|sent| sent.run)
+            });
+        }
+        while let Some(result) = jobs.join_next().await {
+            sent.push(result.context("queue send task")??);
+        }
+    }
+    // A turn that ended between the last two sends can leave the queue
+    // momentarily unclaimed; one more input kicks the worker.
+    sent.push(send(client, thread, "hold kick").await?);
+    sent.sort_unstable();
+    sent.dedup();
+    Ok(sent)
+}
+
+/// Stops the running turn until the server reports the queue held, pinning it
+/// for the reads that follow.
+async fn hold_queue(
+    client: &Driver,
+    thread: ThreadId,
+) -> Result<viz_client::protocol::ThreadState> {
+    let mut state = client.request(&ReadThreadState { thread }).await?.state;
+    for _ in 0..300 {
+        if !state.queue.is_empty() && !state.held {
+            client
+                .request(&StopThread {
+                    thread,
+                    scope: StopScope::Turn,
+                })
+                .await?;
+        }
+        if state.held && !state.queue.is_empty() {
+            break;
+        }
+        time::sleep(Duration::from_millis(10)).await;
+        state = client.request(&ReadThreadState { thread }).await?.state;
+    }
+    Ok(state)
+}
+
+/// Every queued input beyond the state page has a cursor and can be read,
+/// including its original prompt, without first dequeuing it.
+#[tokio::test]
+async fn queued_inputs_beyond_the_state_page_are_reachable() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("queue-release");
+        let started = daemon.root.path().join("queue-release.started");
+        send(&client, thread, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Fill the queue past the old 256 KiB budget, then hold it so the
+        // pages cannot change under the test.
+        let sent = queue_past_budget(&client, thread, daemon.root.path()).await?;
+        let state = hold_queue(&client, thread).await?;
+        ensure!(
+            state.queue.len() < sent.len() && state.queue_next.is_some(),
+            "the queue state was not paged: sent {} waiting {} next {:?}",
+            sent.len(),
+            state.queue.len(),
+            state.queue_next
+        );
+
+        let watched = match client.watch_thread(thread).await? {
+            Some(Change::ThreadSnapshot { state, .. }) => state.state,
+            other => bail!("thread watch returned {other:?}"),
+        };
+        ensure!(
+            watched.queue_next.is_none(),
+            "the watched state still had a queue cursor"
+        );
+        let mut queued: Vec<_> = watched.queue.iter().map(|input| input.run).collect();
+        queued.sort_unstable();
+        ensure!(
+            queued.iter().all(|run| sent.binary_search(run).is_ok()),
+            "the watched state invented a queued input"
+        );
+        ensure!(
+            serde_json::to_vec(&watched.queue)?.len() > 256 * limits::KIB,
+            "the test did not exceed the old queue budget"
+        );
+
+        let mut reachable: Vec<_> = state.queue.iter().map(|input| input.run).collect();
+        let mut after = state.queue_next;
+        while let Some(cursor) = after {
+            let page = client
+                .request(&ListQueue {
+                    thread,
+                    after: Some(cursor),
+                    limit: Some(200),
+                })
+                .await?;
+            ensure!(!page.inputs.is_empty(), "a queue page was empty");
+            reachable.extend(page.inputs.iter().map(|input| input.run));
+            after = page.next;
+        }
+        reachable.sort_unstable();
+        reachable.dedup();
+        ensure!(
+            reachable.len() > state.queue.len(),
+            "the state cursor exposed no queued input beyond the first page"
+        );
+        ensure!(
+            reachable == queued,
+            "the watched snapshot and the paged state disagree"
+        );
+
+        let mut hydrated = client.request(&ReadThreadState { thread }).await?.state;
+        client.hydrate_thread_state(thread, &mut hydrated).await?;
+        ensure!(
+            hydrated.queue.len() == queued.len() && hydrated.queue_next.is_none(),
+            "the shared driver did not finish the queue pages"
+        );
+
+        let last = *queued.last().expect("queued inputs");
+        let removed = client
+            .request(&RemoveQueuedInput { thread, run: last })
+            .await?;
+        ensure!(
+            removed.run == last && removed.prompt.text.starts_with("hold "),
+            "removing a queued input returned the wrong original prompt"
+        );
+
+        client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::All,
+            })
+            .await?;
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("queued input test timed out")?
+}
+
+/// A request-page read finds the deleted thread without ending the watch
+/// session.
+#[tokio::test]
+async fn a_thread_deleted_during_live_state_hydration_is_survivable() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let thread = writer.request(&LaunchThread::default()).await?.thread;
+        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let Some(Change::ThreadSnapshot { .. }) = viewer.watch_thread(thread).await? else {
+            bail!("missing thread baseline before the race");
+        };
+        send(&writer, thread, "big-form").await?;
+        queue_past_budget(&writer, thread, daemon.root.path()).await?;
+        let mut paged = writer.request(&ReadThreadState { thread }).await?.state;
+        for _ in 0..300 {
+            if paged.queue_next.is_some() {
+                break;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+            paged = writer.request(&ReadThreadState { thread }).await?.state;
+        }
+        ensure!(
+            paged.queue_next.is_some(),
+            "the queue did not have a continuation page for the deletion race: {} queued",
+            paged.queue.len()
+        );
+
+        let mut pending = Vec::new();
+        while let Ok(Some(incoming)) =
+            time::timeout(Duration::from_millis(250), viewer.recv()).await
+        {
+            pending.push(incoming);
+        }
+        ensure!(
+            !pending.is_empty(),
+            "the pending form produced no notification"
+        );
+        writer
+            .request(&DeleteThread {
+                thread,
+                remove_worktree: false,
+            })
+            .await?;
+
+        let missing = writer
+            .request(&ListRequests {
+                thread,
+                after: None,
+                limit: Some(1),
+            })
+            .await;
+        ensure!(
+            matches!(
+                missing,
+                Err(Error::Rpc {
+                    code: ErrorCode::NOT_FOUND,
+                    ..
+                })
+            ),
+            "ListRequests on a deleted thread returned {missing:?}"
+        );
+
+        for incoming in pending {
+            viewer.accept(incoming).await?;
+        }
+        let listed = viewer.request(&ListThreads::default()).await?;
+        ensure!(
+            listed.threads.iter().all(|summary| summary.id != thread),
+            "the deleted thread was still listed"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("deletion race test timed out")?
+}
+
 /// Output the harness sends after its turn ended is saved as a turn of its
 /// own, through the same loop as a prompt: a tool call it reports there gets
 /// its terminal's output, which an autonomous turn used to drop.
@@ -974,6 +1348,114 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("model probe test timed out")?
+}
+
+async fn patch_directories(
+    writer: &Driver,
+    path: &str,
+    edit: DirectoryEdit,
+) -> Result<Vec<String>> {
+    let updated = writer
+        .request(&UpdateProject {
+            project: path.to_owned(),
+            name: None,
+            changes: Some(ProjectSettingsPatch {
+                additional_directories: Some(edit),
+                ..ProjectSettingsPatch::default()
+            }),
+        })
+        .await?
+        .project;
+    Ok(updated.settings.additional_directories)
+}
+
+/// A project whose name overflows its directory projection must still accept
+/// a one-directory removal without silently dropping the other directories.
+#[tokio::test]
+async fn a_projected_project_keeps_directories_through_a_patch() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let dir = daemon.root.path().join("large-project");
+    fs::create_dir(&dir)?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let name = "p".repeat(70_000);
+        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let created = writer
+            .request(&CreateProject {
+                path: dir.to_str().context("UTF-8 path")?.to_owned(),
+                name: Some(name.clone()),
+            })
+            .await?;
+        ensure!(
+            created.project.name == name,
+            "the create result lost the project name"
+        );
+        let path = created.project.path;
+        let directories: Vec<String> = (0..10)
+            .map(|index| {
+                let directory = daemon.root.path().join(format!("additional-{index}"));
+                fs::create_dir(&directory)?;
+                Ok(directory.to_str().context("UTF-8 directory")?.to_owned())
+            })
+            .collect::<Result<_>>()?;
+        patch_directories(&writer, &path, DirectoryEdit::Replace(directories.clone())).await?;
+
+        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let Some(Change::WorkspaceSnapshot(snapshot)) = viewer.watch_workspace().await? else {
+            bail!("a large project prevented the directory baseline");
+        };
+        let project = snapshot
+            .state
+            .projects
+            .iter()
+            .find(|project| project.path == path)
+            .context("the large project was missing from the baseline")?;
+        ensure!(project.partial, "the baseline did not mark a projection");
+        ensure!(
+            project.name.len() < name.len(),
+            "the baseline carried the full project name"
+        );
+        ensure!(
+            project.settings.additional_directories.len() == 8,
+            "the baseline did not project the directory list: {:?}",
+            project.settings.additional_directories
+        );
+
+        let removed = directories[0].clone();
+        let kept =
+            patch_directories(&writer, &path, DirectoryEdit::Remove(removed.clone())).await?;
+        ensure!(
+            kept.len() == 9 && !kept.contains(&removed),
+            "removing one directory from a projection dropped others: {kept:?}"
+        );
+        ensure!(
+            directories[1..]
+                .iter()
+                .all(|directory| kept.contains(directory)),
+            "a directory unrelated to the removal was lost: {kept:?}"
+        );
+
+        let vanished = directories[1].clone();
+        fs::remove_dir(&vanished)?;
+        let kept =
+            patch_directories(&writer, &path, DirectoryEdit::Remove(vanished.clone())).await?;
+        ensure!(
+            kept.len() == 8 && !kept.contains(&vanished),
+            "a removed directory could not be forgotten after it disappeared"
+        );
+
+        let readded =
+            patch_directories(&writer, &path, DirectoryEdit::Add(removed.clone())).await?;
+        ensure!(
+            readded.len() == 9 && readded.contains(&removed),
+            "adding one directory replaced the stored list"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("large project test timed out")?
 }
 
 /// A model chosen for a launch, by role or by option id, wins over the
@@ -1692,7 +2174,7 @@ async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Res
     time::timeout(Duration::from_secs(20), async {
         let driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
         let mut projects = Vec::new();
-        for index in 0..4 {
+        for index in 0..34 {
             let path = daemon.root.path().join(format!("project-{index}"));
             fs::create_dir(&path)?;
             let path = path.to_str().context("non-UTF-8 fixture path")?.to_owned();
@@ -1731,5 +2213,305 @@ async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Res
         )));
         Ok::<_, anyhow::Error>(())
     }).await.context("directory paging test timed out")??;
+    stop(&mut server).await
+}
+
+fn big_tool(entry: &TranscriptEntry) -> Option<&ToolCall> {
+    let Body::Tool(tool) = &entry.body else {
+        return None;
+    };
+    (tool.id == "big-tool").then_some(tool)
+}
+
+fn big_tool_entry(entries: &[Entry]) -> Option<&Entry> {
+    entries.iter().find(|entry| {
+        let EntryData::Transcript(transcript) = &entry.data else {
+            return false;
+        };
+        big_tool(transcript).is_some()
+    })
+}
+
+fn live_big_tool(live: Option<&LiveTurn>) -> Option<ToolCall> {
+    live?.entries.iter().find_map(big_tool).cloned()
+}
+
+fn replayed_big_tool(changes: &[ThreadChange]) -> Option<&Entry> {
+    for change in changes {
+        if let ThreadChange::Upsert(entries) = change
+            && let Some(entry) = big_tool_entry(entries)
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+async fn committed_big_tool(viewer: &mut Driver) -> Result<Entry> {
+    loop {
+        let incoming = time::timeout(Duration::from_secs(10), viewer.recv())
+            .await
+            .context("the committed big tool was dropped")?
+            .context("viewer closed before the committed big tool")?;
+        let Some(change) = viewer.accept(incoming).await? else {
+            continue;
+        };
+        if let Change::Thread {
+            change: ThreadChange::Upsert(entries),
+            ..
+        } = change
+            && let Some(entry) = big_tool_entry(&entries)
+        {
+            return Ok(entry.clone());
+        }
+    }
+}
+
+fn assert_bounded_big_tool(entry: &Entry) -> Result<()> {
+    ensure!(
+        entry.full.is_some(),
+        "big tool lost its full-payload marker"
+    );
+    ensure!(
+        serde_json::to_vec(entry)?.len() <= limits::ENTRY_WIRE_BUDGET,
+        "big tool exceeded the whole-entry wire budget"
+    );
+    Ok(())
+}
+
+async fn replay_all(
+    writer: &Driver,
+    watch: &Watch,
+    mut since: Option<JournalCursor>,
+) -> Result<Vec<ThreadChange>> {
+    let mut changes = Vec::new();
+    loop {
+        let WatchPage::Replay {
+            cursor,
+            changes: page,
+            more,
+        } = writer.request(&Watch { since, ..*watch }).await?
+        else {
+            bail!("committed big tool reset the subscription");
+        };
+        changes.extend(page);
+        since = Some(cursor);
+        if !more {
+            return Ok(changes);
+        }
+    }
+}
+
+async fn all_entries(writer: &Driver, thread: ThreadId) -> Result<Vec<Entry>> {
+    let mut anchor = EntryAnchor::default();
+    let mut entries = Vec::new();
+    loop {
+        let page = writer
+            .request(&ListEntries {
+                thread,
+                anchor,
+                limit: Some(limits::MAX_PAGE_LIMIT),
+            })
+            .await?;
+        let before = page.before;
+        entries.extend(page.entries);
+        let Some(entry) = before else {
+            return Ok(entries);
+        };
+        anchor = EntryAnchor::Before { entry };
+    }
+}
+
+fn meta_tool_entry(entries: &[Entry]) -> Option<&Entry> {
+    entries.iter().find(|entry| {
+        let EntryData::Transcript(transcript) = &entry.data else {
+            return false;
+        };
+        matches!(&transcript.body, Body::Tool(tool) if tool.id == "meta-tool")
+    })
+}
+
+#[tokio::test]
+async fn opaque_tool_metadata_keeps_the_tool_hydratable() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let thread = writer.request(&LaunchThread::default()).await?.thread;
+        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let Some(Change::ThreadSnapshot { .. }) = viewer.watch_thread(thread).await? else {
+            bail!("missing thread baseline");
+        };
+        let run = send(&writer, thread, "meta-tool").await?;
+
+        let committed = loop {
+            let incoming = time::timeout(Duration::from_secs(10), viewer.recv())
+                .await
+                .context("the committed metadata tool was dropped")?
+                .context("viewer closed before the metadata tool")?;
+            let Some(change) = viewer.accept(incoming).await? else {
+                continue;
+            };
+            if let Change::Thread {
+                change: ThreadChange::Upsert(entries),
+                ..
+            } = change
+                && let Some(entry) = meta_tool_entry(&entries)
+            {
+                break entry.clone();
+            }
+        };
+        ensure!(
+            committed.full.is_some(),
+            "the projected metadata tool lost its full-payload marker"
+        );
+        ensure!(
+            serde_json::to_vec(&committed)?.len() <= limits::ENTRY_WIRE_BUDGET,
+            "the committed metadata tool exceeded the entry budget"
+        );
+        let EntryData::Transcript(transcript) = &committed.data else {
+            bail!("the metadata tool was not a transcript entry");
+        };
+        let Body::Tool(tool) = &transcript.body else {
+            bail!("the fallback replaced the metadata tool with another body");
+        };
+        ensure!(
+            tool.id == "meta-tool" && tool.title == "Metadata tool",
+            "the projected tool lost its identity"
+        );
+
+        let (rev, bytes) = writer
+            .requests()
+            .get_entry_revisioned(thread, committed.id, 16 * 1024 * 1024)
+            .await?;
+        ensure!(
+            rev == committed.rev,
+            "hydrated revision {rev} did not match {}",
+            committed.rev
+        );
+        let EntryData::Transcript(transcript) = serde_json::from_slice::<EntryData>(&bytes)? else {
+            bail!("hydrated metadata tool had the wrong kind");
+        };
+        let Body::Tool(tool) = transcript.body else {
+            bail!("hydrated metadata tool had the wrong body");
+        };
+        ensure!(
+            tool.meta
+                .as_ref()
+                .and_then(|meta| meta.get("blob"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|blob| blob.len() == 300_000),
+            "hydration did not restore the opaque tool metadata"
+        );
+        ensure!(
+            wait_answer(&writer, thread, run).await? == "echo: meta-tool",
+            "the harness did not finish the metadata tool turn"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("metadata tool test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(60), async {
+        let release = daemon.root.path().join("big-tool-release");
+        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let launched = writer
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new(format!("big-tool {}", release.display()))),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let Some(Change::ThreadSnapshot { state, .. }) = viewer.watch_thread(thread).await? else {
+            bail!("missing thread baseline");
+        };
+        let mut live = live_big_tool(state.state.live.as_ref());
+        while live.is_none() {
+            let incoming = time::timeout(Duration::from_secs(10), viewer.recv())
+                .await
+                .context("live big tool was dropped before delivery")?
+                .context("viewer closed before the live big tool")?;
+            let Some(Change::Thread {
+                change: ThreadChange::Live(delta),
+                ..
+            }) = viewer.accept(incoming).await?
+            else {
+                continue;
+            };
+            live = delta.upsert.iter().find_map(big_tool).cloned();
+        }
+        let live = live.context("live big tool was not projected")?;
+        ensure!(
+            live.title.len() <= limits::ENTRY_WIRE_BUDGET,
+            "live tool title was not projected: {} bytes",
+            live.title.len()
+        );
+
+        let watch = Watch {
+            thread,
+            stream: StreamId(92),
+            since: None,
+        };
+        let WatchPage::Baseline { cursor, .. } = writer.request(&watch).await? else {
+            bail!("missing raw baseline before commit");
+        };
+        fs::write(&release, "")?;
+        let settled = writer
+            .request(&WaitThread {
+                thread,
+                run: launched.run,
+                timeout_ms: Some(20_000),
+            })
+            .await?;
+        ensure!(
+            settled
+                .run
+                .is_some_and(|run| run.state.status().is_settled()),
+            "big tool run did not settle"
+        );
+
+        let committed = committed_big_tool(&mut viewer).await?;
+        assert_bounded_big_tool(&committed)?;
+
+        let replayed = replay_all(&writer, &watch, Some(cursor)).await?;
+        let replayed_tool =
+            replayed_big_tool(&replayed).context("replay did not carry the big tool")?;
+        assert_bounded_big_tool(replayed_tool)?;
+
+        let fresh = all_entries(&writer, thread).await?;
+        let entry = big_tool_entry(&fresh).context("fresh history did not carry the big tool")?;
+        assert_bounded_big_tool(entry)?;
+
+        let (rev, bytes) = writer
+            .requests()
+            .get_entry_revisioned(thread, entry.id, 16 * 1024 * 1024)
+            .await?;
+        ensure!(
+            rev == entry.rev,
+            "hydrated revision {rev} did not match {}",
+            entry.rev
+        );
+        let EntryData::Transcript(transcript) = serde_json::from_slice::<EntryData>(&bytes)? else {
+            bail!("hydrated big tool had the wrong kind");
+        };
+        let Body::Tool(tool) = transcript.body else {
+            bail!("hydrated big tool had the wrong body");
+        };
+        ensure!(
+            tool.title.len() == 2 * 1024 * 1024,
+            "hydrated title was {} bytes",
+            tool.title.len()
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("oversized tool test timed out")??;
     stop(&mut server).await
 }

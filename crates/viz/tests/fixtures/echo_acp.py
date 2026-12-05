@@ -103,10 +103,16 @@ def dispatch(method, params):
             raise AuthRequired("credentials must be renewed")
         if prompt == "ask":
             prompt = ask(params["sessionId"])
+        if prompt == "big-form":
+            prompt = big_form(params["sessionId"])
         if prompt == "approve":
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
             run_tools(params["sessionId"])
+        if prompt.startswith("big-tool "):
+            big_tool(params["sessionId"], prompt.removeprefix("big-tool "))
+        if prompt == "meta-tool":
+            meta_tool(params["sessionId"])
         if prompt.startswith("journal "):
             journal(params["sessionId"], prompt.removeprefix("journal "))
         if prompt == "background":
@@ -177,6 +183,44 @@ def run_tools(session_id):
                 ],
             },
         )
+
+
+def big_tool(session_id, release):
+    """Reports a tool whose title, input and output all exceed the control-plane
+    entry budget, then waits for the test to release the turn."""
+    update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "big-tool",
+        "title": "T" * (2 * 1024 * 1024),
+        "kind": "execute",
+        "status": "in_progress",
+        "locations": [{"path": "src/main.rs"}],
+        "rawInput": {"query": "Q" * (1024 * 1024)},
+        "content": [
+            {"type": "content", "content": {"type": "text", "text": "C" * (1024 * 1024)}}
+        ],
+    })
+    hold(release)
+    update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "big-tool",
+        "status": "completed",
+    })
+
+
+def meta_tool(session_id):
+    """Reports a legal tool whose opaque `_meta` exceeds the entry budget.
+
+    The projection must keep it a tool and lets the viewer hydrate the full
+    payload, rather than flattening it to an unhydratable text segment."""
+    update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "meta-tool",
+        "title": "Metadata tool",
+        "kind": "execute",
+        "status": "completed",
+        "_meta": {"blob": "M" * 300_000},
+    })
 
 
 def journal(session_id, release):
@@ -268,6 +312,37 @@ def ask(session_id):
     if result.get("action") != "accept":
         return f"declined {result.get('action')}"
     return f"colour {result['content']['colour']}"
+
+
+def big_form(session_id):
+    """Asks a form whose schema is larger than a thread-state page."""
+    send(
+        {
+            "id": "fixture-big-form",
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "sessionId": session_id,
+                "message": "A large form",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "answer": {
+                            "type": "string",
+                            "title": "Answer",
+                            "description": "x" * 3_000_000,
+                        }
+                    },
+                    "required": ["answer"],
+                },
+            },
+        }
+    )
+    reply = json.loads(next(sys.stdin))
+    result = reply.get("result", {})
+    if result.get("action") != "accept":
+        return f"big-form declined {result.get('action')}"
+    return f"big-form {result['content']['answer']}"
 
 
 def request_approval(session_id):

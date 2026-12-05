@@ -16,6 +16,7 @@ mod harnesses;
 mod import;
 pub(crate) mod journal;
 mod notifications;
+mod project_wire;
 mod projects;
 mod reconcile;
 mod requests;
@@ -25,6 +26,7 @@ mod runtime;
 mod scratch;
 mod sessions;
 mod state_dir;
+mod state_wire;
 pub(crate) mod store;
 mod thread;
 mod thumbs;
@@ -361,6 +363,7 @@ impl Workspace {
             })
             .await?;
         state.worktree = store::thread_worktree(worktree_path).await;
+        state_wire::project(&mut state);
         Ok(state)
     }
 

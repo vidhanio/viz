@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use viz_client::protocol::{
-    FormValue, HarnessRequestId, RequestBody, RequestState, RunId, RunRequest,
+    FormValue, HarnessRequestId, RequestBody, RequestBodyView, RequestState, RunId, RunRequest,
 };
 
 use super::{data::THREAD, fixtures};
@@ -76,7 +76,7 @@ fn add(app: &mut Desktop, body: RequestBody) {
         thread: THREAD,
         run: RunId::from_u128(1),
         created_at: 0,
-        body,
+        body: RequestBodyView::Inline(body),
         state: RequestState::Pending,
     });
     app.finish_scene();

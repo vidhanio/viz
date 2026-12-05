@@ -6,8 +6,8 @@ use axum::extract::ws::Message;
 use bytes::Bytes;
 use tokio::{sync::mpsc, task::JoinSet};
 use viz_protocol::{
-    ContentRequest, ContentResponse, MethodScope, decode_content_frame_offset,
-    encode_content_frame, limits,
+    ContentRequest, ContentResponse, HarnessRequestId, MethodScope, ThreadId,
+    decode_content_frame_offset, encode_content_frame, limits,
 };
 
 use super::{Server, session::SessionError};
@@ -91,6 +91,9 @@ const fn request_scope(request: &ContentRequest) -> (MethodScope, &'static str) 
         ContentRequest::GetEntry { .. } => {
             (attachment.union(MethodScope::PEER), "content.getEntry")
         }
+        ContentRequest::GetRequest { .. } => {
+            (attachment.union(MethodScope::PEER), "content.getRequest")
+        }
         ContentRequest::UploadChunk { .. } => (stage, "content.uploadChunk"),
         ContentRequest::UploadStage { .. } => (stage, "content.uploadStage"),
         ContentRequest::UploadAbort { .. } => (stage, "content.uploadAbort"),
@@ -144,8 +147,21 @@ async fn handle_request(
             let reply = server
                 .workspace
                 .read_entry_chunk(thread, entry, rev, offset, clamp_chunk_len(len))
-                .await;
-            send_entry_chunk_reply(outgoing, id, offset, reply).await?;
+                .await
+                .map(|(chunk, total, rev)| (chunk, total, Some(rev)));
+            send_json_chunk_reply(outgoing, id, offset, reply).await?;
+        }
+        ContentRequest::GetRequest {
+            id,
+            thread,
+            request,
+            offset,
+            len,
+        } => {
+            let reply = request_chunk(server, thread, request, offset, clamp_chunk_len(len))
+                .await
+                .map(|(chunk, total)| (chunk, total, None));
+            send_json_chunk_reply(outgoing, id, offset, reply).await?;
         }
         ContentRequest::UploadChunk { .. }
         | ContentRequest::UploadStage { .. }
@@ -393,11 +409,55 @@ async fn send_uploaded_reply(
     }
 }
 
-async fn send_entry_chunk_reply(
+/// Reads a request body from the local workspace, or proxies it to the
+/// environment that owns the child thread. Proxying keeps a remote child's
+/// question readable over the parent's content plane, where the client is
+/// already connected.
+async fn request_chunk(
+    server: &Server,
+    thread: ThreadId,
+    request: HarnessRequestId,
+    offset: u64,
+    len: usize,
+) -> std::result::Result<(Vec<u8>, u64), Error> {
+    if let Some(chunk) = server
+        .workspace
+        .read_request_chunk_optional(thread, request, offset, len)
+        .await?
+    {
+        return Ok(chunk);
+    }
+    let environment = server
+        .workspace
+        .child_environment(thread)
+        .await?
+        .ok_or_else(|| Error::not_found(format!("no request {request} in thread {thread}")))?;
+    if environment == server.environment {
+        return Err(Error::not_found(format!(
+            "no request {request} in thread {thread}"
+        )));
+    }
+    let body = server
+        .peers
+        .request_body(&environment, thread, request)
+        .await?;
+    let bytes = serde_json::to_vec(&body)?;
+    let total = bytes.len() as u64;
+    if offset > total {
+        return Err(Error::invalid("request body offset is past end of row"));
+    }
+    let from = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let through = from.saturating_add(len).min(bytes.len());
+    Ok((bytes[from..through].to_vec(), total))
+}
+
+async fn send_json_chunk_reply(
     outgoing: &mpsc::Sender<Message>,
     id: u64,
     offset: u64,
-    reply: Result<(Vec<u8>, u64, u64), Error>,
+    reply: Result<(Vec<u8>, u64, Option<u64>), Error>,
 ) -> Result<()> {
     match reply {
         Ok((chunk, total_size, rev)) => {
@@ -408,7 +468,7 @@ async fn send_entry_chunk_reply(
                     id,
                     total_size,
                     mime: "application/json".to_owned(),
-                    rev: Some(rev),
+                    rev,
                     offset,
                     eof,
                 },

@@ -34,6 +34,11 @@ pub struct Project {
     /// The checkout's current branch; `None` outside Git or on a detached
     /// HEAD.
     pub branch: Option<String>,
+    /// This record is a directory projection. Its display name and settings
+    /// may be shortened. Configure directories through the per-path add and
+    /// remove patches so a projection never replaces the full list.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub partial: bool,
 }
 
 /// A linked Git worktree a thread runs in.

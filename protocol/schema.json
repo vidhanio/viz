@@ -1,5 +1,5 @@
 {
-  "protocol": 18,
+  "protocol": 19,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -850,11 +850,12 @@
                 "type": "integer",
                 "format": "int64"
               },
-              "body": {
-                "$ref": "#/$defs/RequestBody"
-              },
               "state": {
                 "$ref": "#/$defs/RequestState"
+              },
+              "body": {
+                "description": "The whole body, or a preview when the full form is too large for a\ncontrol frame. A deferred body is not answerable; read the original\nover the content plane before opening the form.",
+                "$ref": "#/$defs/RequestBodyView"
               }
             },
             "required": [
@@ -862,8 +863,8 @@
               "thread",
               "run",
               "createdAt",
-              "body",
-              "state"
+              "state",
+              "body"
             ]
           },
           "HarnessRequestId": {
@@ -880,32 +881,6 @@
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RequestBody": {
-            "description": "What the harness asked for.",
-            "oneOf": [
-              {
-                "description": "Fill in a form, or decline to.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "question"
-                  },
-                  "message": {
-                    "type": "string"
-                  },
-                  "schema": {
-                    "description": "A JSON Schema object whose properties are primitive fields."
-                  }
-                },
-                "required": [
-                  "type",
-                  "message",
-                  "schema"
-                ]
-              }
-            ]
           },
           "RequestState": {
             "oneOf": [
@@ -1091,6 +1066,68 @@
                 "const": "restarted"
               }
             ]
+          },
+          "RequestBodyView": {
+            "description": "A request body as delivered on the control plane.",
+            "oneOf": [
+              {
+                "description": "The complete body, safe to show and answer.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "inline"
+                  }
+                },
+                "$ref": "#/$defs/RequestBody",
+                "required": [
+                  "state"
+                ]
+              },
+              {
+                "description": "The body could not fit a control frame. The message is enough to show\nthe request; the schema must be read over the content plane.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "deferred"
+                  },
+                  "message_preview": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "state",
+                  "message_preview"
+                ]
+              }
+            ]
+          },
+          "RequestBody": {
+            "description": "What the harness asked for.",
+            "oneOf": [
+              {
+                "description": "Fill in a form, or decline to.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "schema": {
+                    "description": "A JSON Schema object whose properties are primitive fields."
+                  }
+                },
+                "required": [
+                  "type",
+                  "message",
+                  "schema"
+                ]
+              }
+            ]
           }
         }
       }
@@ -1193,80 +1230,44 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "RunRequest",
-        "description": "A durable request issued by a harness while a run is under way.",
+        "title": "AnsweredRequest",
+        "description": "The resolved shape of a request after an answer: enough for clients to\nupdate local state without returning the full body, which stays on the\ncontent plane so an answer response cannot exceed a frame.",
         "type": "object",
         "properties": {
-          "id": {
-            "$ref": "#/$defs/HarnessRequestId"
-          },
           "thread": {
             "$ref": "#/$defs/ThreadId"
           },
+          "request": {
+            "$ref": "#/$defs/HarnessRequestId"
+          },
           "run": {
             "$ref": "#/$defs/RunId"
-          },
-          "createdAt": {
-            "description": "Unix milliseconds.",
-            "type": "integer",
-            "format": "int64"
-          },
-          "body": {
-            "$ref": "#/$defs/RequestBody"
           },
           "state": {
             "$ref": "#/$defs/RequestState"
           }
         },
         "required": [
-          "id",
           "thread",
+          "request",
           "run",
-          "createdAt",
-          "body",
           "state"
         ],
         "$defs": {
-          "HarnessRequestId": {
-            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
+          "HarnessRequestId": {
+            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "RunId": {
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RequestBody": {
-            "description": "What the harness asked for.",
-            "oneOf": [
-              {
-                "description": "Fill in a form, or decline to.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "question"
-                  },
-                  "message": {
-                    "type": "string"
-                  },
-                  "schema": {
-                    "description": "A JSON Schema object whose properties are primitive fields."
-                  }
-                },
-                "required": [
-                  "type",
-                  "message",
-                  "schema"
-                ]
-              }
-            ]
           },
           "RequestState": {
             "oneOf": [
@@ -2012,11 +2013,22 @@
                 ]
               },
               "requests": {
-                "description": "Questions awaiting an answer, oldest first.",
+                "description": "Questions awaiting an answer, oldest first. Bodies are bounded; a\nrequest with `partial` set reads its body over the content plane when\nthe form is opened.",
                 "type": "array",
                 "items": {
                   "$ref": "#/$defs/RunRequest"
                 }
+              },
+              "requests_next": {
+                "description": "Cursor for the last request in this page; `None` when complete.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/HarnessRequestId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "queue": {
                 "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
@@ -2024,6 +2036,17 @@
                 "items": {
                   "$ref": "#/$defs/QueuedInputSummary"
                 }
+              },
+              "queue_next": {
+                "description": "Cursor for the last queued input in this page; `None` when complete.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "held": {
                 "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
@@ -3403,11 +3426,12 @@
                 "type": "integer",
                 "format": "int64"
               },
-              "body": {
-                "$ref": "#/$defs/RequestBody"
-              },
               "state": {
                 "$ref": "#/$defs/RequestState"
+              },
+              "body": {
+                "description": "The whole body, or a preview when the full form is too large for a\ncontrol frame. A deferred body is not answerable; read the original\nover the content plane before opening the form.",
+                "$ref": "#/$defs/RequestBodyView"
               }
             },
             "required": [
@@ -3415,8 +3439,8 @@
               "thread",
               "run",
               "createdAt",
-              "body",
-              "state"
+              "state",
+              "body"
             ]
           },
           "HarnessRequestId": {
@@ -3433,32 +3457,6 @@
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RequestBody": {
-            "description": "What the harness asked for.",
-            "oneOf": [
-              {
-                "description": "Fill in a form, or decline to.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "question"
-                  },
-                  "message": {
-                    "type": "string"
-                  },
-                  "schema": {
-                    "description": "A JSON Schema object whose properties are primitive fields."
-                  }
-                },
-                "required": [
-                  "type",
-                  "message",
-                  "schema"
-                ]
-              }
-            ]
           },
           "RequestState": {
             "oneOf": [
@@ -3645,6 +3643,68 @@
               }
             ]
           },
+          "RequestBodyView": {
+            "description": "A request body as delivered on the control plane.",
+            "oneOf": [
+              {
+                "description": "The complete body, safe to show and answer.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "inline"
+                  }
+                },
+                "$ref": "#/$defs/RequestBody",
+                "required": [
+                  "state"
+                ]
+              },
+              {
+                "description": "The body could not fit a control frame. The message is enough to show\nthe request; the schema must be read over the content plane.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "deferred"
+                  },
+                  "message_preview": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "state",
+                  "message_preview"
+                ]
+              }
+            ]
+          },
+          "RequestBody": {
+            "description": "What the harness asked for.",
+            "oneOf": [
+              {
+                "description": "Fill in a form, or decline to.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "schema": {
+                    "description": "A JSON Schema object whose properties are primitive fields."
+                  }
+                },
+                "required": [
+                  "type",
+                  "message",
+                  "schema"
+                ]
+              }
+            ]
+          },
           "QueuedInputSummary": {
             "description": "A display preview. Dequeue returns the original prompt for editing.",
             "type": "object",
@@ -3666,6 +3726,492 @@
               "text",
               "attachments"
             ]
+          }
+        }
+      }
+    },
+    "requests.list": {
+      "scopes": [
+        "operator",
+        "peer"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ListRequests",
+        "description": "`requests.list` params: pending questions after `after`, in id order.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "after": {
+            "description": "Return requests with an id greater than this one.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HarnessRequestId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "HarnessRequestId": {
+            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RequestPage",
+        "description": "One page of pending questions. `next` is the cursor for the following page.",
+        "type": "object",
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/RunRequest"
+            }
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HarnessRequestId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "requests"
+        ],
+        "$defs": {
+          "RunRequest": {
+            "description": "A durable request issued by a harness while a run is under way.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/HarnessRequestId"
+              },
+              "thread": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              },
+              "createdAt": {
+                "description": "Unix milliseconds.",
+                "type": "integer",
+                "format": "int64"
+              },
+              "state": {
+                "$ref": "#/$defs/RequestState"
+              },
+              "body": {
+                "description": "The whole body, or a preview when the full form is too large for a\ncontrol frame. A deferred body is not answerable; read the original\nover the content plane before opening the form.",
+                "$ref": "#/$defs/RequestBodyView"
+              }
+            },
+            "required": [
+              "id",
+              "thread",
+              "run",
+              "createdAt",
+              "state",
+              "body"
+            ]
+          },
+          "HarnessRequestId": {
+            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RequestState": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "pending"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "answered"
+                  },
+                  "at": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "by": {
+                    "$ref": "#/$defs/AnsweredBy"
+                  },
+                  "answer": {
+                    "$ref": "#/$defs/RequestAnswer"
+                  }
+                },
+                "required": [
+                  "type",
+                  "at",
+                  "by",
+                  "answer"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "withdrawn"
+                  },
+                  "at": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "reason": {
+                    "$ref": "#/$defs/Withdrawal"
+                  }
+                },
+                "required": [
+                  "type",
+                  "at",
+                  "reason"
+                ]
+              }
+            ]
+          },
+          "AnsweredBy": {
+            "description": "Who answered a request.",
+            "oneOf": [
+              {
+                "description": "A person, through a client.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "user"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "The agent of the parent thread that delegated this one.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "agent"
+                  },
+                  "thread": {
+                    "$ref": "#/$defs/ThreadId"
+                  }
+                },
+                "required": [
+                  "type",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "RequestAnswer": {
+            "description": "A reply to a pending request.",
+            "oneOf": [
+              {
+                "description": "Answer a question with values for its fields.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "accept"
+                  },
+                  "fields": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "$ref": "#/$defs/FormValue"
+                    }
+                  }
+                },
+                "required": [
+                  "type",
+                  "fields"
+                ]
+              },
+              {
+                "description": "Refuse to answer a question.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "decline"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            ]
+          },
+          "FormValue": {
+            "description": "A form field's value.",
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "Withdrawal": {
+            "description": "Why a request stopped waiting without an answer.",
+            "oneOf": [
+              {
+                "description": "The run was stopped.",
+                "type": "string",
+                "const": "cancelled"
+              },
+              {
+                "description": "New input steered the run.",
+                "type": "string",
+                "const": "steered"
+              },
+              {
+                "description": "The harness withdrew the request or exited.",
+                "type": "string",
+                "const": "harness"
+              },
+              {
+                "description": "The run ended.",
+                "type": "string",
+                "const": "turn_ended"
+              },
+              {
+                "description": "The server stopped or restarted while the request waited.",
+                "type": "string",
+                "const": "restarted"
+              }
+            ]
+          },
+          "RequestBodyView": {
+            "description": "A request body as delivered on the control plane.",
+            "oneOf": [
+              {
+                "description": "The complete body, safe to show and answer.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "inline"
+                  }
+                },
+                "$ref": "#/$defs/RequestBody",
+                "required": [
+                  "state"
+                ]
+              },
+              {
+                "description": "The body could not fit a control frame. The message is enough to show\nthe request; the schema must be read over the content plane.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "deferred"
+                  },
+                  "message_preview": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "state",
+                  "message_preview"
+                ]
+              }
+            ]
+          },
+          "RequestBody": {
+            "description": "What the harness asked for.",
+            "oneOf": [
+              {
+                "description": "Fill in a form, or decline to.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "schema": {
+                    "description": "A JSON Schema object whose properties are primitive fields."
+                  }
+                },
+                "required": [
+                  "type",
+                  "message",
+                  "schema"
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "queue.list": {
+      "scopes": [
+        "operator",
+        "peer"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ListQueue",
+        "description": "`queue.list` params: queued inputs after `after`, in run order.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "after": {
+            "description": "Return inputs whose run is greater than this one.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "QueuePage",
+        "description": "One page of queued inputs. `next` is the cursor for the following page.",
+        "type": "object",
+        "properties": {
+          "inputs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/QueuedInputSummary"
+            }
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "inputs"
+        ],
+        "$defs": {
+          "QueuedInputSummary": {
+            "description": "A display preview. Dequeue returns the original prompt for editing.",
+            "type": "object",
+            "properties": {
+              "run": {
+                "$ref": "#/$defs/RunId"
+              },
+              "text": {
+                "type": "string"
+              },
+              "attachments": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "run",
+              "text",
+              "attachments"
+            ]
+          },
+          "RunId": {
+            "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       }
@@ -4612,6 +5158,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "partial": {
+                "description": "This record is a directory projection. Its display name and settings\nmay be shortened. Configure directories through the per-path add and\nremove patches so a projection never replaces the full list.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -5761,6 +6311,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "partial": {
+                "description": "This record is a directory projection. Its display name and settings\nmay be shortened. Configure directories through the per-path add and\nremove patches so a projection never replaces the full list.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -6020,13 +6574,15 @@
                 "$ref": "#/$defs/Nullable_string"
               },
               "additionalDirectories": {
-                "type": [
-                  "array",
-                  "null"
+                "description": "Edit the complete list in one operation. A projected project can be\npatched without resending directories it did not include.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DirectoryEdit"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ],
-                "items": {
-                  "type": "string"
-                },
                 "default": null
               }
             }
@@ -6116,6 +6672,53 @@
               "local",
               "newWorktree"
             ]
+          },
+          "DirectoryEdit": {
+            "description": "One change to a project's additional directories.",
+            "oneOf": [
+              {
+                "description": "Add one directory, resolved against the project checkout.",
+                "type": "object",
+                "properties": {
+                  "add": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "add"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "description": "Remove one directory by its exact stored text.",
+                "type": "object",
+                "properties": {
+                  "remove": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "remove"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "description": "Replace the complete list, resolving every path.",
+                "type": "object",
+                "properties": {
+                  "replace": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "replace"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         }
       },
@@ -6187,6 +6790,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "partial": {
+                "description": "This record is a directory projection. Its display name and settings\nmay be shortened. Configure directories through the per-path add and\nremove patches so a projection never replaces the full list.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -11082,11 +11689,22 @@
                 ]
               },
               "requests": {
-                "description": "Questions awaiting an answer, oldest first.",
+                "description": "Questions awaiting an answer, oldest first. Bodies are bounded; a\nrequest with `partial` set reads its body over the content plane when\nthe form is opened.",
                 "type": "array",
                 "items": {
                   "$ref": "#/$defs/RunRequest"
                 }
+              },
+              "requests_next": {
+                "description": "Cursor for the last request in this page; `None` when complete.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/HarnessRequestId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "queue": {
                 "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
@@ -11094,6 +11712,17 @@
                 "items": {
                   "$ref": "#/$defs/QueuedInputSummary"
                 }
+              },
+              "queue_next": {
+                "description": "Cursor for the last queued input in this page; `None` when complete.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "held": {
                 "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
@@ -11436,11 +12065,12 @@
                 "type": "integer",
                 "format": "int64"
               },
-              "body": {
-                "$ref": "#/$defs/RequestBody"
-              },
               "state": {
                 "$ref": "#/$defs/RequestState"
+              },
+              "body": {
+                "description": "The whole body, or a preview when the full form is too large for a\ncontrol frame. A deferred body is not answerable; read the original\nover the content plane before opening the form.",
+                "$ref": "#/$defs/RequestBodyView"
               }
             },
             "required": [
@@ -11448,8 +12078,8 @@
               "thread",
               "run",
               "createdAt",
-              "body",
-              "state"
+              "state",
+              "body"
             ]
           },
           "HarnessRequestId": {
@@ -11461,32 +12091,6 @@
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RequestBody": {
-            "description": "What the harness asked for.",
-            "oneOf": [
-              {
-                "description": "Fill in a form, or decline to.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "question"
-                  },
-                  "message": {
-                    "type": "string"
-                  },
-                  "schema": {
-                    "description": "A JSON Schema object whose properties are primitive fields."
-                  }
-                },
-                "required": [
-                  "type",
-                  "message",
-                  "schema"
-                ]
-              }
-            ]
           },
           "RequestState": {
             "oneOf": [
@@ -11670,6 +12274,68 @@
                 "description": "The server stopped or restarted while the request waited.",
                 "type": "string",
                 "const": "restarted"
+              }
+            ]
+          },
+          "RequestBodyView": {
+            "description": "A request body as delivered on the control plane.",
+            "oneOf": [
+              {
+                "description": "The complete body, safe to show and answer.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "inline"
+                  }
+                },
+                "$ref": "#/$defs/RequestBody",
+                "required": [
+                  "state"
+                ]
+              },
+              {
+                "description": "The body could not fit a control frame. The message is enough to show\nthe request; the schema must be read over the content plane.",
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "deferred"
+                  },
+                  "message_preview": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "state",
+                  "message_preview"
+                ]
+              }
+            ]
+          },
+          "RequestBody": {
+            "description": "What the harness asked for.",
+            "oneOf": [
+              {
+                "description": "Fill in a form, or decline to.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "schema": {
+                    "description": "A JSON Schema object whose properties are primitive fields."
+                  }
+                },
+                "required": [
+                  "type",
+                  "message",
+                  "schema"
+                ]
               }
             ]
           },
@@ -12455,6 +13121,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "partial": {
+                "description": "This record is a directory projection. Its display name and settings\nmay be shortened. Configure directories through the per-path add and\nremove patches so a projection never replaces the full list.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -15109,80 +15779,44 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "RunRequest",
-        "description": "A durable request issued by a harness while a run is under way.",
+        "title": "AnsweredRequest",
+        "description": "The resolved shape of a request after an answer: enough for clients to\nupdate local state without returning the full body, which stays on the\ncontent plane so an answer response cannot exceed a frame.",
         "type": "object",
         "properties": {
-          "id": {
-            "$ref": "#/$defs/HarnessRequestId"
-          },
           "thread": {
             "$ref": "#/$defs/ThreadId"
           },
+          "request": {
+            "$ref": "#/$defs/HarnessRequestId"
+          },
           "run": {
             "$ref": "#/$defs/RunId"
-          },
-          "createdAt": {
-            "description": "Unix milliseconds.",
-            "type": "integer",
-            "format": "int64"
-          },
-          "body": {
-            "$ref": "#/$defs/RequestBody"
           },
           "state": {
             "$ref": "#/$defs/RequestState"
           }
         },
         "required": [
-          "id",
           "thread",
+          "request",
           "run",
-          "createdAt",
-          "body",
           "state"
         ],
         "$defs": {
-          "HarnessRequestId": {
-            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
+          "HarnessRequestId": {
+            "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
           "RunId": {
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "RequestBody": {
-            "description": "What the harness asked for.",
-            "oneOf": [
-              {
-                "description": "Fill in a form, or decline to.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "question"
-                  },
-                  "message": {
-                    "type": "string"
-                  },
-                  "schema": {
-                    "description": "A JSON Schema object whose properties are primitive fields."
-                  }
-                },
-                "required": [
-                  "type",
-                  "message",
-                  "schema"
-                ]
-              }
-            ]
           },
           "RequestState": {
             "oneOf": [
@@ -17609,11 +18243,22 @@
             ]
           },
           "requests": {
-            "description": "Questions awaiting an answer, oldest first.",
+            "description": "Questions awaiting an answer, oldest first. Bodies are bounded; a\nrequest with `partial` set reads its body over the content plane when\nthe form is opened.",
             "type": "array",
             "items": {
               "$ref": "#/$defs/RunRequest"
             }
+          },
+          "requests_next": {
+            "description": "Cursor for the last request in this page; `None` when complete.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HarnessRequestId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "queue": {
             "description": "User inputs waiting for the running turn to stop, in the order they\nwill run.",
@@ -17621,6 +18266,17 @@
             "items": {
               "$ref": "#/$defs/QueuedInputSummary"
             }
+          },
+          "queue_next": {
+            "description": "Cursor for the last queued input in this page; `None` when complete.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "held": {
             "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
@@ -17963,11 +18619,12 @@
             "type": "integer",
             "format": "int64"
           },
-          "body": {
-            "$ref": "#/$defs/RequestBody"
-          },
           "state": {
             "$ref": "#/$defs/RequestState"
+          },
+          "body": {
+            "description": "The whole body, or a preview when the full form is too large for a\ncontrol frame. A deferred body is not answerable; read the original\nover the content plane before opening the form.",
+            "$ref": "#/$defs/RequestBodyView"
           }
         },
         "required": [
@@ -17975,8 +18632,8 @@
           "thread",
           "run",
           "createdAt",
-          "body",
-          "state"
+          "state",
+          "body"
         ]
       },
       "HarnessRequestId": {
@@ -17988,32 +18645,6 @@
         "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
         "type": "string",
         "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-      },
-      "RequestBody": {
-        "description": "What the harness asked for.",
-        "oneOf": [
-          {
-            "description": "Fill in a form, or decline to.",
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "const": "question"
-              },
-              "message": {
-                "type": "string"
-              },
-              "schema": {
-                "description": "A JSON Schema object whose properties are primitive fields."
-              }
-            },
-            "required": [
-              "type",
-              "message",
-              "schema"
-            ]
-          }
-        ]
       },
       "RequestState": {
         "oneOf": [
@@ -18197,6 +18828,68 @@
             "description": "The server stopped or restarted while the request waited.",
             "type": "string",
             "const": "restarted"
+          }
+        ]
+      },
+      "RequestBodyView": {
+        "description": "A request body as delivered on the control plane.",
+        "oneOf": [
+          {
+            "description": "The complete body, safe to show and answer.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "inline"
+              }
+            },
+            "$ref": "#/$defs/RequestBody",
+            "required": [
+              "state"
+            ]
+          },
+          {
+            "description": "The body could not fit a control frame. The message is enough to show\nthe request; the schema must be read over the content plane.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "deferred"
+              },
+              "message_preview": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message_preview"
+            ]
+          }
+        ]
+      },
+      "RequestBody": {
+        "description": "What the harness asked for.",
+        "oneOf": [
+          {
+            "description": "Fill in a form, or decline to.",
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "question"
+              },
+              "message": {
+                "type": "string"
+              },
+              "schema": {
+                "description": "A JSON Schema object whose properties are primitive fields."
+              }
+            },
+            "required": [
+              "type",
+              "message",
+              "schema"
+            ]
           }
         ]
       },
@@ -18891,6 +19584,10 @@
               "string",
               "null"
             ]
+          },
+          "partial": {
+            "description": "This record is a directory projection. Its display name and settings\nmay be shortened. Configure directories through the per-path add and\nremove patches so a projection never replaces the full list.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -19498,6 +20195,50 @@
           ]
         },
         {
+          "description": "Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a pending request's\nserialized body.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "get_request"
+            },
+            "id": {
+              "description": "Caller-assigned request id echoed on the reply.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "thread": {
+              "description": "Thread owning the request (membership verified on every read).",
+              "$ref": "#/$defs/ThreadId"
+            },
+            "request": {
+              "description": "Stored request id.",
+              "$ref": "#/$defs/HarnessRequestId"
+            },
+            "offset": {
+              "description": "Byte offset within the raw JSON payload.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "len": {
+              "description": "Maximum chunk bytes requested (clamped server-side to 256 KiB).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "thread",
+            "request",
+            "offset",
+            "len"
+          ]
+        },
+        {
           "description": "Stream one contiguous payload chunk (at most 256 KiB) into an in-flight\nblob upload identified by `upload`.",
           "type": "object",
           "properties": {
@@ -19692,6 +20433,11 @@
           "description": "A entry id: `ent_` followed by a hyphenated lowercase UUIDv7.",
           "type": "string",
           "pattern": "^ent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "HarnessRequestId": {
+          "description": "A request id: `req_` followed by a hyphenated lowercase UUIDv7.",
+          "type": "string",
+          "pattern": "^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         }
       }
     },

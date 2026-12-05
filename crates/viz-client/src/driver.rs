@@ -8,8 +8,9 @@ use crate::{
     Client, Connection, Endpoint, Result,
     core::{Change, Command, Core, Event, Recovery},
     protocol::{
-        Hello, Method, Notification, ReadDraft, Snapshot, ThreadId, ThreadSnapshot, Watch,
-        WatchPage, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot, rpc::ErrorCode,
+        Hello, ListQueue, ListRequests, Method, Notification, ReadDraft, Snapshot, ThreadChange,
+        ThreadId, ThreadSnapshot, ThreadState, Watch, WatchPage, WatchWorkspace, WorkspaceChange,
+        WorkspaceSnapshot, limits, rpc::ErrorCode,
     },
 };
 
@@ -78,6 +79,84 @@ impl Driver {
     /// Retain accepted durable cursors and state across a connection loss.
     pub fn take_recovery(&mut self) -> Recovery {
         std::mem::take(&mut self.core.recovery)
+    }
+
+    /// Reads the remaining pages of a bounded thread state, leaving the
+    /// complete request and queue lists in `state`.
+    ///
+    /// Watched state is capped by the server so one notification fits a
+    /// frame. Interactive clients want the whole list, so the shared driver
+    /// finishes it here. Request bodies stay projected; a client reads the
+    /// original over the content plane only when it opens a form.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request error if a continuation page cannot be read.
+    pub async fn hydrate_thread_state(
+        &self,
+        thread: ThreadId,
+        state: &mut ThreadState,
+    ) -> Result<()> {
+        if state.requests_next.is_none() && state.queue_next.is_none() {
+            return Ok(());
+        }
+        let mut requests = state.requests.clone();
+        let mut requests_next = state.requests_next;
+        while let Some(after) = requests_next {
+            let page = self
+                .request(&ListRequests {
+                    thread,
+                    after: Some(after),
+                    limit: Some(limits::MAX_PAGE_LIMIT),
+                })
+                .await?;
+            requests.extend(page.requests);
+            requests_next = page.next;
+        }
+        let mut queue = state.queue.clone();
+        let mut queue_next = state.queue_next;
+        while let Some(after) = queue_next {
+            let page = self
+                .request(&ListQueue {
+                    thread,
+                    after: Some(after),
+                    limit: Some(limits::MAX_PAGE_LIMIT),
+                })
+                .await?;
+            queue.extend(page.inputs);
+            queue_next = page.next;
+        }
+        state.requests = requests;
+        state.requests_next = requests_next;
+        state.queue = queue;
+        state.queue_next = queue_next;
+        Ok(())
+    }
+
+    /// Fills the paged parts of a change before it reaches a client. A thread
+    /// deleted during the read has no state to publish; every other failure
+    /// propagates.
+    async fn hydrate(&self, change: Option<Change>) -> Result<Option<Change>> {
+        let Some(mut change) = change else {
+            return Ok(None);
+        };
+        let snapshot = matches!(change, Change::ThreadSnapshot { .. });
+        let (thread, state) = match &mut change {
+            Change::ThreadSnapshot { thread, state } => (*thread, &mut state.state),
+            Change::Thread {
+                thread,
+                change: ThreadChange::State(state),
+            } => (*thread, state.as_mut()),
+            _ => return Ok(Some(change)),
+        };
+        match self.hydrate_thread_state(thread, state).await {
+            Ok(()) => Ok(Some(change)),
+            Err(crate::Error::Rpc {
+                code: ErrorCode::NOT_FOUND,
+                ..
+            }) if !snapshot => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Use a checkpoint from the last connection before restoring watches.
@@ -227,7 +306,7 @@ impl Driver {
     async fn apply(&mut self, event: Event) -> Result<Option<Change>> {
         let transition = self.core.apply(event);
         let Some(command) = transition.command else {
-            return Ok(transition.change);
+            return self.hydrate(transition.change).await;
         };
         let failed = match &command {
             Command::WatchWorkspace(request) => Some(Event::WatchWorkspaceFailed(request.stream)),
@@ -250,7 +329,7 @@ impl Driver {
                         "releasing replaced watch subscription"
                     );
                 }
-                Ok(next.change)
+                self.hydrate(next.change).await
             }
             Ok(None) => Ok(None),
             Err(error) => {

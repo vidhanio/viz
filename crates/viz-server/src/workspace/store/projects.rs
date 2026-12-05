@@ -156,6 +156,7 @@ pub(in crate::workspace) async fn project_at(row: ProjectRow) -> Project {
         path: row.path,
         name: row.name,
         created_at: row.created_at,
+        partial: false,
     }
 }
 

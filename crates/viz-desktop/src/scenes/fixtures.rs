@@ -40,6 +40,7 @@ pub(super) fn seed_workspace(s: &mut Desktop) {
         created_at: 0,
         git: path == "/work/workbench",
         branch: (path == "/work/workbench").then(|| "main".into()),
+        partial: false,
     })
     .into();
     let threads = list()

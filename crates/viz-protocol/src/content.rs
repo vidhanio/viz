@@ -87,6 +87,20 @@ pub enum ContentRequest {
         /// Maximum chunk bytes requested (clamped server-side to 256 KiB).
         len: u32,
     },
+    /// Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a pending request's
+    /// serialized body.
+    GetRequest {
+        /// Caller-assigned request id echoed on the reply.
+        id: u64,
+        /// Thread owning the request (membership verified on every read).
+        thread: ThreadId,
+        /// Stored request id.
+        request: crate::HarnessRequestId,
+        /// Byte offset within the raw JSON payload.
+        offset: u64,
+        /// Maximum chunk bytes requested (clamped server-side to 256 KiB).
+        len: u32,
+    },
     /// Stream one contiguous payload chunk (at most 256 KiB) into an in-flight
     /// blob upload identified by `upload`.
     UploadChunk {
@@ -129,6 +143,7 @@ impl ContentRequest {
             Self::GetAttachment { id, .. }
             | Self::GetFile { id, .. }
             | Self::GetEntry { id, .. }
+            | Self::GetRequest { id, .. }
             | Self::UploadChunk { id, .. }
             | Self::UploadStage { id, .. }
             | Self::UploadAbort { id, .. } => *id,

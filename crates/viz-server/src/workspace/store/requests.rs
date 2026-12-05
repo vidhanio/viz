@@ -2,7 +2,8 @@
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{
-    HarnessRequestId, RequestBody, RequestState, RunId, RunRequest, ThreadId, Withdrawal,
+    HarnessRequestId, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, ThreadId,
+    Withdrawal,
 };
 
 use super::{from_json, json, now};
@@ -32,7 +33,7 @@ fn decode((id, thread, run, created_at, body, state): Raw) -> Result<RunRequest,
         thread,
         run,
         created_at,
-        body: from_json(&body)?,
+        body: RequestBodyView::Inline(from_json(&body)?),
         state: from_json(&state)?,
     })
 }
@@ -64,6 +65,27 @@ pub(in crate::workspace) fn pending_requests(
     .collect()
 }
 
+/// Reads at most `limit` pending requests after `after`, plus one lookahead
+/// row. The caller stops at its byte budget and keeps the lookahead as the
+/// continuation signal.
+pub(in crate::workspace) fn pending_requests_after(
+    db: &Connection,
+    thread: ThreadId,
+    after: Option<HarnessRequestId>,
+    limit: usize,
+) -> Result<Vec<RunRequest>, Error> {
+    super::require_thread(db, thread)?;
+    let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    db.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM run_requests
+         WHERE thread = ?1 AND pending = 1 AND (?2 IS NULL OR id > ?2)
+         ORDER BY id LIMIT ?3"
+    ))?
+    .query_map(params![thread, after, limit], request)?
+    .map(|row| decode(row?))
+    .collect()
+}
+
 pub(in crate::workspace) fn save_request_state(
     db: &Connection,
     request: &RunRequest,
@@ -90,7 +112,7 @@ pub(in crate::workspace) fn insert_request(
         thread,
         run,
         created_at: now(),
-        body,
+        body: RequestBodyView::Inline(body),
         state: RequestState::Pending,
     };
     db.execute(
@@ -101,7 +123,12 @@ pub(in crate::workspace) fn insert_request(
             thread,
             run,
             request.created_at,
-            json(&request.body)?,
+            json(
+                request
+                    .body
+                    .inline()
+                    .expect("a newly stored request is inline")
+            )?,
             json(&request.state)?
         ],
     )?;
@@ -127,7 +154,10 @@ pub(in crate::workspace) fn withdraw_pending(
     for mut request in pending {
         if let Ok(state) = requests::decide(
             &request.state,
-            &request.body,
+            request
+                .body
+                .inline()
+                .expect("a request read from storage is inline"),
             requests::Asker { parent: None },
             Command::Withdraw(reason),
             at,
@@ -140,4 +170,35 @@ pub(in crate::workspace) fn withdraw_pending(
         }
     }
     Ok(threads)
+}
+
+/// Reads one byte range of a request body. `None` means the row does not
+/// exist in `thread`.
+pub(in crate::workspace) fn read_request_body(
+    db: &Connection,
+    thread: ThreadId,
+    id: HarnessRequestId,
+    offset: u64,
+    len: usize,
+) -> Result<Option<(Vec<u8>, u64)>, Error> {
+    let body = db
+        .query_row(
+            "SELECT body FROM run_requests WHERE id = ?1 AND thread = ?2",
+            params![id, thread],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let bytes = body.into_bytes();
+    let total = bytes.len() as u64;
+    if offset > total {
+        return Err(Error::invalid("request body offset is past end of row"));
+    }
+    let from = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let through = from.saturating_add(len).min(bytes.len());
+    Ok(Some((bytes[from..through].to_vec(), total)))
 }

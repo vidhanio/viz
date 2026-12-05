@@ -81,6 +81,7 @@ pub(super) fn home_project_menu(s: &mut Desktop) {
         created_at: 0,
         git: false,
         branch: None,
+        partial: false,
     });
     s.model.composer.open_picker = Some(Picker::HomeProject);
     s.finish_scene();

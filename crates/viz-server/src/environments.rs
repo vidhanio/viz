@@ -15,7 +15,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::Method;
+use viz_protocol::{HarnessRequestId, Method, RequestBody, ThreadId};
 use viz_rpc::{Client, Endpoint, PeerIdentity};
 
 use crate::{
@@ -184,6 +184,27 @@ impl Peers {
             });
         }
         list
+    }
+
+    /// Reads a pending request's full body from a remote environment. The
+    /// peer's content plane enforces the same size bound as a local read.
+    pub(crate) async fn request_body(
+        &self,
+        id: &str,
+        thread: ThreadId,
+        request: HarnessRequestId,
+    ) -> Result<RequestBody, Error> {
+        let peer = self.require(id)?;
+        let _permit = peer
+            .permits
+            .acquire()
+            .await
+            .map_err(|error| Self::finish_error(id, error.into()))?;
+        let client = Self::finish(id, peer.connect(true).await)?;
+        client
+            .get_request_body(thread, request)
+            .await
+            .map_err(|error| Self::finish_error(id, error.into()))
     }
 
     /// Calls `params` on peer `id`, connecting its link if it is down, and

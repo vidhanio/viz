@@ -6,12 +6,18 @@
 use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use viz_protocol::{Prompt, QueuedInput, RunState, StopScope, ThreadStatus};
+use viz_protocol::{
+    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunId, RunState, StopScope, ThreadId,
+    ThreadStatus, limits,
+};
 
-use super::store::{self, PreparedEntry, StoredThread};
+use super::{
+    Workspace,
+    store::{self, PreparedEntry, StoredThread},
+};
 use crate::{
     error::Error,
-    wire::{EntryId, NewEntry, Run, RunId, RunKind, RunStatus, ThreadId},
+    wire::{EntryId, NewEntry, Run, RunKind, RunStatus},
     workspace::decisions::{
         lifecycle,
         runs::{self as decisions, Claim, Settlement},
@@ -31,6 +37,25 @@ pub(super) enum Origin {
     Wake,
     /// The agent continuing on its own after its turn ended.
     Unprompted,
+}
+
+impl Workspace {
+    /// One page of queued inputs, oldest first. `next` is the cursor for the
+    /// following page; the state notification only carries the first page.
+    pub(crate) async fn queue(
+        &self,
+        thread: ThreadId,
+        after: Option<RunId>,
+        limit: usize,
+    ) -> Result<QueuePage, Error> {
+        let inputs = self
+            .db
+            .read(move |db| queued_inputs(db, thread, after, limit))
+            .await?;
+        let inputs: Vec<QueuedInputSummary> = inputs.into_iter().map(Into::into).collect();
+        let (inputs, next) = super::state_wire::queue_page(inputs, limit, limits::PAGE_WIRE_BYTES);
+        Ok(QueuePage { inputs, next })
+    }
 }
 
 impl Origin {
@@ -172,14 +197,40 @@ pub(super) fn is_working(db: &Connection, thread: ThreadId) -> Result<bool, Erro
 /// is held. Wakes and resumes are the server's, and an input sent to an idle
 /// thread starts at once, so neither is shown waiting.
 pub(super) fn read_queue(db: &Connection, thread: ThreadId) -> Result<Vec<QueuedInput>, Error> {
+    queue_rows(db, thread, None, None)
+}
+
+/// Reads at most `limit` queued inputs after `after`, plus one lookahead row.
+/// The caller applies its byte budget and keeps the lookahead as the
+/// continuation signal.
+pub(super) fn queued_inputs(
+    db: &Connection,
+    thread: ThreadId,
+    after: Option<RunId>,
+    limit: usize,
+) -> Result<Vec<QueuedInput>, Error> {
+    queue_rows(db, thread, after, Some(limit))
+}
+
+fn queue_rows(
+    db: &Connection,
+    thread: ThreadId,
+    after: Option<RunId>,
+    limit: Option<usize>,
+) -> Result<Vec<QueuedInput>, Error> {
     if active_run_from(db, thread)?.is_none() && !is_held(db, thread)? {
         return Ok(Vec::new());
     }
+    let limit = limit.map_or(i64::MAX, |limit| {
+        i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
+    });
     db.prepare_cached(
         "SELECT id, prompt FROM runs
-         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt' ORDER BY id",
+         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
+           AND (?2 IS NULL OR id > ?2)
+         ORDER BY id LIMIT ?3",
     )?
-    .query_map([thread], |row| {
+    .query_map(params![thread, after, limit], |row| {
         Ok((row.get::<_, RunId>(0)?, row.get::<_, String>(1)?))
     })?
     .map(|row| {

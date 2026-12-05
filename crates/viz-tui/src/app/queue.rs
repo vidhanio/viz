@@ -134,7 +134,9 @@ mod tests {
             live: None,
             usage: None,
             requests: Vec::new(),
+            requests_next: None,
             queue: vec![queued("first", 1).into(), queued("second", 2).into()],
+            queue_next: None,
             held: false,
         });
         app.take_effects();

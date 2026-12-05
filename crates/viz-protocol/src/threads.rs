@@ -328,11 +328,19 @@ pub struct ThreadState {
     pub live: Option<LiveTurn>,
     /// The ACP runner's last context usage report, if any.
     pub usage: Option<ContextUsage>,
-    /// Questions awaiting an answer, oldest first.
+    /// Questions awaiting an answer, oldest first. Bodies are bounded; a
+    /// request with `partial` set reads its body over the content plane when
+    /// the form is opened.
     pub requests: Vec<crate::RunRequest>,
+    /// Cursor for the last request in this page; `None` when complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_next: Option<crate::HarnessRequestId>,
     /// User inputs waiting for the running turn to stop, in the order they
     /// will run.
     pub queue: Vec<QueuedInputSummary>,
+    /// Cursor for the last queued input in this page; `None` when complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_next: Option<RunId>,
     /// The queue is held after an interrupt: it runs, merged with the next
     /// input, once one is sent.
     #[serde(default)]

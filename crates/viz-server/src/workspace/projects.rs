@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use viz_protocol::{Patch, ProjectSettingsPatch};
+use viz_protocol::{DirectoryEdit, Patch, ProjectSettingsPatch};
 
 use super::{
     Workspace,
@@ -62,18 +62,18 @@ impl Workspace {
         if let Patch::Set(harness) = &changes.default_harness {
             self.harness(Some(harness))?;
         }
-        if let Some(dirs) = &mut changes.additional_directories {
-            for dir in dirs.iter_mut() {
-                let candidate = Path::new(dir);
-                let absolute = if candidate.starts_with("~") {
-                    candidate.to_owned()
-                } else {
-                    Path::new(path).join(candidate)
-                };
-                store::path_text(&store::directory(&absolute).await?)?.clone_into(dir);
+        if let Some(edit) = &mut changes.additional_directories {
+            match edit {
+                DirectoryEdit::Add(dir) => *dir = resolve_directory(path, dir).await?,
+                DirectoryEdit::Replace(dirs) => {
+                    for dir in &mut *dirs {
+                        *dir = resolve_directory(path, dir).await?;
+                    }
+                    dirs.sort_unstable();
+                    dirs.dedup();
+                }
+                DirectoryEdit::Remove(_) => {}
             }
-            dirs.sort_unstable();
-            dirs.dedup();
         }
         let path = path.to_owned();
         self.db
@@ -99,4 +99,17 @@ impl Workspace {
             })
             .await
     }
+}
+
+/// Resolves an added or replaced additional directory against the project
+/// checkout. Removals use the stored text unchanged.
+async fn resolve_directory(project: &str, directory: &str) -> Result<String, Error> {
+    let candidate = Path::new(directory);
+    let absolute = if candidate.starts_with("~") {
+        candidate.to_owned()
+    } else {
+        Path::new(project).join(candidate)
+    };
+    let resolved = store::directory(&absolute).await?;
+    Ok(store::path_text(&resolved)?.to_owned())
 }

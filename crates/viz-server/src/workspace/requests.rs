@@ -16,12 +16,12 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot};
 use viz_acp::{ClientEvents, ClientRequest, TerminalAccess};
 use viz_protocol::{
-    AnswerRequest, AnsweredBy, HarnessRequestId, RequestAnswer, RequestBody, RequestState, RunId,
-    RunRequest, RunStatus, ThreadId, Withdrawal,
+    AnswerRequest, AnsweredBy, AnsweredRequest, HarnessRequestId, RequestAnswer, RequestBody,
+    RequestPage, RequestState, RunId, RunStatus, ThreadId, Withdrawal, limits,
 };
 
 use super::{
-    Workspace, runs,
+    Workspace, runs, state_wire,
     store::{self, StoredThread},
 };
 use crate::{
@@ -173,6 +173,35 @@ impl Workspace {
             .await
     }
 
+    /// One page of pending requests, oldest first, bounded by the response
+    /// frame. `next` is the cursor for the following page.
+    pub(crate) async fn requests(
+        &self,
+        thread: ThreadId,
+        after: Option<HarnessRequestId>,
+        limit: usize,
+    ) -> Result<RequestPage, Error> {
+        let requests = self
+            .db
+            .read(move |db| store::pending_requests_after(db, thread, after, limit))
+            .await?;
+        let (requests, next) = state_wire::request_page(requests, limit, limits::PAGE_WIRE_BYTES);
+        Ok(RequestPage { requests, next })
+    }
+
+    /// Reads one byte range of a request's serialized body.
+    pub(crate) async fn read_request_chunk_optional(
+        &self,
+        thread: ThreadId,
+        id: HarnessRequestId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        self.db
+            .read(move |db| store::read_request_body(db, thread, id, offset, len))
+            .await
+    }
+
     /// Resolves a pending request even if the RPC caller disconnects while
     /// the decision is being saved.
     ///
@@ -184,7 +213,7 @@ impl Workspace {
         input: AnswerRequest,
         by: AnsweredBy,
         from: Option<String>,
-    ) -> Result<RunRequest, Error> {
+    ) -> Result<AnsweredRequest, Error> {
         let workspace = Arc::clone(self);
         self.jobs
             .spawn(async move { workspace.apply_answer(input, by, from).await })
@@ -197,7 +226,7 @@ impl Workspace {
         input: AnswerRequest,
         by: AnsweredBy,
         from: Option<String>,
-    ) -> Result<RunRequest, Error> {
+    ) -> Result<AnsweredRequest, Error> {
         let AnswerRequest {
             thread,
             request: id,
@@ -220,7 +249,10 @@ impl Workspace {
                 };
                 request.state = requests::decide(
                     &request.state,
-                    &request.body,
+                    request
+                        .body
+                        .inline()
+                        .expect("a request read from storage is inline"),
                     asker,
                     Command::Answer {
                         by,
@@ -255,7 +287,12 @@ impl Workspace {
                 "the harness no longer waits for this request",
             ));
         }
-        Ok(request)
+        Ok(AnsweredRequest {
+            thread,
+            request: request.id,
+            run: request.run,
+            state: request.state,
+        })
     }
 
     async fn withdraw_one(
@@ -273,7 +310,10 @@ impl Workspace {
                 let asker = Asker { parent: None };
                 let Ok(state) = requests::decide(
                     &request.state,
-                    &request.body,
+                    request
+                        .body
+                        .inline()
+                        .expect("a request read from storage is inline"),
                     asker,
                     Command::Withdraw(reason),
                     store::now(),

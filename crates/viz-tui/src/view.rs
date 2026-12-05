@@ -8,7 +8,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr as _;
-use viz_client::protocol::{RequestBody, WorktreeTarget, question_fields};
+use viz_client::protocol::{RequestBody, RequestBodyView, WorktreeTarget, question_fields};
 use viz_transcript::present;
 
 use super::{
@@ -54,8 +54,8 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
             || app
                 .request()
                 .zip(app.answering.as_ref())
-                .is_some_and(|(request, answering)| {
-                    request_choices(request, answering.field).is_none()
+                .is_some_and(|(_, answering)| {
+                    request_choices(&answering.body, answering.field).is_none()
                 });
         let thinking = app.current_value(viz_client::protocol::OptionRole::Thinking);
         bottom.extend(queued(app, width));
@@ -192,12 +192,29 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 fn request(app: &App, width: u16) -> Vec<Line<'static>> {
-    let (Some(request), Some(answering)) = (app.request(), app.answering.as_ref()) else {
+    let Some(request) = app.request() else {
+        return Vec::new();
+    };
+    if let RequestBodyView::Deferred { message_preview } = &request.body {
+        let hint = if app.request_loading() {
+            format!("{} Loading question…", SPINNER[app.frame % SPINNER.len()])
+        } else {
+            "Couldn’t load the question · press Enter to retry".to_owned()
+        };
+        return vec![
+            Line::from(vec![
+                Span::styled("◆ ", theme::warning()),
+                Span::styled(message_preview.clone(), theme::bold()),
+            ]),
+            Line::styled(format!("  {hint}"), theme::dim()),
+        ];
+    }
+    let Some(answering) = app.answering.as_ref() else {
         return Vec::new();
     };
     let mut lines = Vec::new();
-    let choices = request_choices(request, answering.field);
-    let RequestBody::Question { message, schema } = &request.body;
+    let choices = request_choices(&answering.body, answering.field);
+    let RequestBody::Question { message, schema } = &answering.body;
     lines.push(Line::from(vec![
         Span::styled("◆ ", theme::warning()),
         Span::styled(message.clone(), theme::bold()),

@@ -182,6 +182,7 @@ pub(super) fn projects(s: &mut Desktop) {
         created_at: 0,
         git: false,
         branch: None,
+        partial: false,
     });
     s.model.sidebar.project_filter = ProjectFilter::Project("/work/workbench".into());
     s.finish_scene();

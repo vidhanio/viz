@@ -54,6 +54,11 @@ pub const TOOL_TEXT_WIRE_BYTES: usize = 16 * KIB;
 /// entries automatically over the content plane without asking.
 pub const AUTO_HYDRATE_ENTRY_BYTES: u64 = MIB as u64;
 
+/// Maximum client-side bytes for one harness question body read over the
+/// content plane. Forms are read only when opened, but this bounds the memory
+/// a hostile or broken harness can make a client hold.
+pub const REQUEST_BODY_BYTES: usize = 16 * MIB;
+
 /// Encoded diff payload returned by `git.diff`.
 pub const GIT_DIFF_BYTES: usize = PAGE_WIRE_BYTES;
 

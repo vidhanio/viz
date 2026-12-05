@@ -67,7 +67,21 @@ pub struct ProjectSettingsPatch {
     pub base_branch: Patch<String>,
     #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub branch_prefix: Patch<String>,
-    pub additional_directories: Option<Vec<String>>,
+    /// Edit the complete list in one operation. A projected project can be
+    /// patched without resending directories it did not include.
+    pub additional_directories: Option<DirectoryEdit>,
+}
+
+/// One change to a project's additional directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectoryEdit {
+    /// Add one directory, resolved against the project checkout.
+    Add(String),
+    /// Remove one directory by its exact stored text.
+    Remove(String),
+    /// Replace the complete list, resolving every path.
+    Replace(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

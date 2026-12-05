@@ -1,7 +1,9 @@
 //! Settings and icon choices backed by project patches.
 
 use rune::{El, Icon, row, text};
-use viz_client::protocol::{DefaultCheckout, Project, ProjectIcon, ProjectSettingsPatch as Patch};
+use viz_client::protocol::{
+    DefaultCheckout, DirectoryEdit, Project, ProjectIcon, ProjectSettingsPatch as Patch,
+};
 
 use super::{OptionRow, push};
 use crate::{
@@ -130,9 +132,7 @@ fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
         )
         .section("Checkout & Directories"),
     );
-    for (index, path) in s.additional_directories.iter().enumerate() {
-        let mut paths = s.additional_directories.clone();
-        paths.remove(index);
+    for path in &s.additional_directories {
         rows.push(
             OptionRow::new(
                 "Remove additional directory",
@@ -140,7 +140,7 @@ fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
                 save(
                     id,
                     Patch {
-                        additional_directories: Some(paths),
+                        additional_directories: Some(DirectoryEdit::Remove(path.clone())),
                         ..Patch::default()
                     },
                 ),

@@ -280,24 +280,14 @@ impl Desktop {
                 }
             }
             Destination::Additional(project) => {
-                let Some(settings) = self
-                    .model
-                    .cache()
-                    .project(&project)
-                    .map(|project| &project.settings)
-                else {
-                    return;
-                };
-                let mut directories = settings.additional_directories.clone();
-                if !directories.contains(&path) {
-                    directories.push(path);
-                }
                 self.send_project_request(
                     ProjectRequest::Save {
                         project,
                         name: None,
                         patch: Box::new(ProjectSettingsPatch {
-                            additional_directories: Some(directories),
+                            additional_directories: Some(viz_client::protocol::DirectoryEdit::Add(
+                                path,
+                            )),
                             ..Default::default()
                         }),
                     },

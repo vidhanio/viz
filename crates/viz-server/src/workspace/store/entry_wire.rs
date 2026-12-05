@@ -6,8 +6,8 @@ use std::io;
 use serde::Serialize;
 use serde_json::Value;
 use viz_protocol::{
-    Body, ContentKind, Entry, EntryData, EntryId, LiveTurn, PlanContent, ThreadId, ToolCall,
-    ToolContent, ToolDiff, TranscriptEntry, limits,
+    Body, Compaction, ContentBlock, ContentKind, Entry, EntryData, EntryId, LiveTurn, Media, Plan,
+    PlanContent, Segment, ThreadId, ToolCall, ToolContent, ToolDiff, TranscriptEntry, limits,
 };
 
 use super::{super::Workspace, transcript::entry_payload};
@@ -46,72 +46,209 @@ fn fits(value: &impl Serialize, budget: usize) -> bool {
 
 /// Projects `entry` for control-plane wire delivery without ever emitting an
 /// omitted placeholder, setting `entry.full = Some(stored_bytes)` whenever
-/// user-visible content was shortened. Returns the projected JSON byte length.
+/// user-visible content was shortened. Returns the projected JSON byte length,
+/// which never exceeds [`limits::ENTRY_WIRE_BUDGET`].
+///
+/// An entry read back from the database may already carry `full` and a
+/// projection written by an older build. The projection is still re-applied,
+/// so a stale stored preview cannot bypass the wire budget.
 pub(in crate::workspace) fn preview(entry: &mut Entry, stored_bytes: u64) -> usize {
-    let over_budget = !fits(&entry.data, ENTRY_BUDGET);
-    if shorten(&mut entry.data, over_budget) {
+    let previous_full = entry.full;
+    // Reserve the wrapper and the `full` marker before shrinking the body, so
+    // the serialized entry, not just its data, respects the budget.
+    if entry.full.is_none() {
         entry.full = Some(stored_bytes);
     }
+    let wrapper = serialized_len(entry).saturating_sub(serialized_len(&entry.data));
+    let budget = ENTRY_BUDGET.saturating_sub(wrapper);
+    let changed = project_data(&mut entry.data, budget);
+    entry.full = if changed {
+        previous_full.or(Some(stored_bytes))
+    } else {
+        previous_full
+    };
+    debug_assert!(
+        fits(entry, ENTRY_BUDGET),
+        "entry projection exceeded {ENTRY_BUDGET} bytes"
+    );
     serialized_len(entry)
 }
 
-/// Applies the control-plane projection to an entry's body.
-pub(super) fn shorten(data: &mut EntryData, over_budget: bool) -> bool {
+/// Applies the typed projection to an entry body. Kind-specific trimming
+/// keeps the useful shape; an entry that still does not fit falls back to the
+/// smallest shape that preserves its identity and hydration path.
+pub(super) fn project_data(data: &mut EntryData, budget: usize) -> bool {
+    let changed = typed_preview(data, budget);
+    if fits(data, budget) {
+        return changed;
+    }
+    let minimal = minimal_data(data);
+    if fits(&minimal, budget) {
+        *data = minimal;
+        return true;
+    }
+    changed
+}
+
+fn typed_preview(data: &mut EntryData, budget: usize) -> bool {
+    let over = !fits(data, budget);
     match data {
-        EntryData::Transcript(segment) => match &mut segment.body {
-            Body::Text(text) | Body::Thought(text) if over_budget => {
-                truncate_head(&mut text.text, TEXT_CAP)
+        EntryData::Transcript(segment) => project_transcript(segment, budget),
+        EntryData::ToolUpdate { record, .. } => tool_preview(record, budget),
+        EntryData::Prompt { prompt } => {
+            if !over {
+                return false;
             }
-            _ => segment_preview(segment),
-        },
-        EntryData::ToolUpdate { record, .. } => tool_preview(record),
-        EntryData::Prompt { prompt, .. } => {
-            if over_budget {
-                let mut text = prompt.display_text();
-                truncate_head(&mut text, TEXT_CAP);
-                *prompt = viz_protocol::Prompt::new(text);
-            }
-            over_budget
+            let mut text = prompt.display_text();
+            truncate_head(&mut text, TEXT_CAP);
+            *prompt = viz_protocol::Prompt::new(text);
+            true
         }
-        EntryData::TaskResult { text, .. } => over_budget && truncate_head(text, TEXT_CAP),
+        EntryData::TaskResult { text, outcome, .. } => {
+            if !over {
+                return false;
+            }
+            truncate_head(text, TEXT_CAP);
+            if let Some(outcome) = outcome {
+                truncate_head(&mut outcome.title, TEXT_CAP);
+                truncate_head(&mut outcome.environment, TEXT_CAP);
+            }
+            true
+        }
         EntryData::Run(end) => {
-            over_budget
-                && end
-                    .answer
-                    .as_mut()
-                    .is_some_and(|answer| truncate_head(answer, TEXT_CAP))
+            if !over {
+                return false;
+            }
+            if let Some(error) = &mut end.error {
+                truncate_head(error, TEXT_CAP);
+            }
+            if let Some(answer) = &mut end.answer {
+                truncate_head(answer, TEXT_CAP);
+            }
+            true
         }
         EntryData::Continued | EntryData::Resumed => false,
     }
 }
 
-/// Caps combined tool content in a stored projection. The full tool record
-/// remains available through the content socket.
-pub(super) fn bound_tool_content(data: &mut EntryData) {
-    let mut size = serialized_len(data);
-    if size <= ENTRY_BUDGET {
-        return;
+fn minimal_data(data: &EntryData) -> EntryData {
+    match data {
+        EntryData::Prompt { .. } => EntryData::Prompt {
+            prompt: viz_protocol::Prompt::new(String::new()),
+        },
+        EntryData::Transcript(segment) => EntryData::Transcript(minimal_segment(segment)),
+        EntryData::ToolUpdate { entry, record } => EntryData::ToolUpdate {
+            entry: *entry,
+            record: Box::new(minimal_tool(record)),
+        },
+        EntryData::Run(end) => EntryData::Run(viz_protocol::RunEnd {
+            stop_reason: end.stop_reason.clone(),
+            error: None,
+            error_kind: end.error_kind,
+            answer: None,
+            usage: None,
+        }),
+        EntryData::Continued => EntryData::Continued,
+        EntryData::Resumed => EntryData::Resumed,
+        EntryData::TaskResult { task, .. } => EntryData::TaskResult {
+            task: *task,
+            text: String::new(),
+            outcome: None,
+        },
     }
-    let (EntryData::Transcript(TranscriptEntry {
-        body: Body::Tool(tool),
-        ..
-    })
-    | EntryData::ToolUpdate { record: tool, .. }) = data
-    else {
-        return;
-    };
-    let mut keep = tool.content.len();
-    while size > ENTRY_BUDGET && keep != 0 {
-        keep -= 1;
-        size -= serialized_len(&tool.content[keep]);
+}
+
+fn minimal_segment(segment: &TranscriptEntry) -> TranscriptEntry {
+    TranscriptEntry {
+        key: truncate_owned(&segment.key, 256),
+        order: segment.order,
+        body: minimal_body(&segment.body),
     }
-    tool.content.truncate(keep);
+}
+
+fn minimal_body(body: &Body) -> Body {
+    match body {
+        Body::Text(segment) | Body::Thought(segment) => {
+            let segment = Segment {
+                text: String::new(),
+                message: truncate_owned(&segment.message, 256),
+                started_at: segment.started_at,
+                ended_at: segment.ended_at,
+            };
+            if matches!(body, Body::Text(_)) {
+                Body::Text(segment)
+            } else {
+                Body::Thought(segment)
+            }
+        }
+        Body::Media(media) => Body::Media(Box::new(Media {
+            block: ContentBlock {
+                kind: media.block.kind,
+                payload: Value::Object(serde_json::Map::new()),
+            },
+            blob: media.blob.as_ref().map(|blob| viz_protocol::MediaBlob {
+                id: truncate_owned(&blob.id, 256),
+                mime: truncate_owned(&blob.mime, 256),
+                size: blob.size,
+            }),
+            source: media.source,
+            at: media.at,
+        })),
+        Body::Tool(tool) => Body::Tool(Box::new(minimal_tool(tool))),
+        Body::Plan(plan) => Body::Plan(Plan {
+            id: plan.id.as_deref().map(|id| truncate_owned(id, 256)),
+            at: plan.at,
+            content: match &plan.content {
+                PlanContent::Items { .. } => PlanContent::Items {
+                    entries: Vec::new(),
+                },
+                PlanContent::Markdown { path, .. } => PlanContent::Markdown {
+                    text: String::new(),
+                    path: path.as_deref().map(|path| truncate_owned(path, 256)),
+                },
+            },
+        }),
+        Body::Compaction(compaction) => Body::Compaction(Compaction {
+            id: truncate_owned(&compaction.id, 256),
+            status: compaction.status,
+            summary: String::new(),
+            error: None,
+            tokens_before: compaction.tokens_before,
+            tokens_after: compaction.tokens_after,
+            started_at: compaction.started_at,
+            ended_at: compaction.ended_at,
+        }),
+    }
+}
+
+fn minimal_tool(record: &ToolCall) -> ToolCall {
+    let mut minimal = ToolCall::new(truncate_owned(&record.id, 256));
+    minimal.title = truncate_owned(&record.title, 256);
+    minimal.name = record.name.as_deref().map(|name| truncate_owned(name, 256));
+    minimal.kind = record.kind.as_deref().map(|kind| truncate_owned(kind, 256));
+    minimal.status = record.status;
+    minimal.started_at = record.started_at;
+    minimal.ended_at = record.ended_at;
+    minimal.exit = record.exit.as_ref().map(|exit| viz_protocol::Exit {
+        code: exit.code,
+        signal: exit
+            .signal
+            .as_deref()
+            .map(|signal| truncate_owned(signal, 256)),
+    });
+    minimal
+}
+
+pub(in crate::workspace) fn truncate_owned(text: &str, cap: usize) -> String {
+    let mut text = text.to_owned();
+    truncate_head(&mut text, cap);
+    text
 }
 
 /// Projects an in-progress live turn for streaming watchers in place.
 pub(in crate::workspace) fn live_preview(mut live: LiveTurn) -> LiveTurn {
     for entry in &mut live.entries {
-        let _ = segment_preview(entry);
+        let _ = project_transcript(entry, ENTRY_BUDGET);
     }
     let mut budget = limits::FIRST_PAGE_WIRE_BYTES;
     live.entries.retain(|entry| {
@@ -126,76 +263,122 @@ pub(in crate::workspace) fn live_preview(mut live: LiveTurn) -> LiveTurn {
     live
 }
 
-fn segment_preview(entry: &mut TranscriptEntry) -> bool {
-    match &mut entry.body {
-        Body::Text(_) | Body::Thought(_) => false,
-        Body::Tool(tool) => tool_preview(tool),
-        Body::Plan(plan) => {
-            if fits(plan, ENTRY_BUDGET) {
-                return false;
-            }
-            match &mut plan.content {
-                PlanContent::Markdown { text, .. } => truncate_head(text, TEXT_CAP),
-                PlanContent::Items { entries } => {
-                    let original = entries.len();
-                    while entries.len() > 1 && !fits(entries, ENTRY_BUDGET) {
-                        entries.pop();
-                    }
-                    entries.len() < original
-                }
-            }
-        }
-        Body::Compaction(compaction) => {
-            if fits(compaction, ENTRY_BUDGET) {
-                return false;
-            }
-            truncate_head(&mut compaction.summary, TEXT_CAP)
-        }
-        Body::Media(media) => {
-            if fits(media, ENTRY_BUDGET) {
-                return false;
-            }
-            if let Some(obj) = media.block.payload.as_object_mut() {
-                let mut removed = obj.remove("data").is_some();
-                if let Some(res) = obj.get_mut("resource").and_then(Value::as_object_mut) {
-                    removed |= res.remove("blob").is_some();
-                    if let Some(Value::String(text)) = res.get_mut("text") {
-                        return removed | truncate_head(text, TEXT_CAP);
-                    }
-                }
-            }
-            true
-        }
+fn project_transcript(entry: &mut TranscriptEntry, budget: usize) -> bool {
+    let mut changed = truncate_head(&mut entry.key, 256);
+    if let Body::Text(segment) | Body::Thought(segment) = &mut entry.body {
+        changed |= truncate_head(&mut segment.message, 256);
     }
+    let wrapper = serialized_len(&*entry).saturating_sub(serialized_len(&entry.body));
+    let body_budget = budget.saturating_sub(wrapper);
+    let over = !fits(entry, budget);
+    let changed = changed
+        | match &mut entry.body {
+            Body::Text(segment) | Body::Thought(segment) => {
+                if over {
+                    truncate_head(&mut segment.text, TEXT_CAP)
+                } else {
+                    false
+                }
+            }
+            Body::Tool(tool) => tool_preview(tool, body_budget),
+            Body::Plan(plan) => plan_preview(plan, body_budget),
+            Body::Compaction(compaction) => compaction_preview(compaction, body_budget),
+            Body::Media(media) => media_preview(media, body_budget),
+        };
+    if fits(entry, budget) {
+        return changed;
+    }
+    let minimal = minimal_segment(entry);
+    if fits(&minimal, budget) {
+        *entry = minimal;
+        return true;
+    }
+    changed
 }
 
-fn tool_preview(tool: &mut ToolCall) -> bool {
-    tool.meta = None;
+fn plan_preview(plan: &mut Plan, budget: usize) -> bool {
+    if fits(plan, budget) {
+        return false;
+    }
+    let mut changed = plan.id.as_mut().is_some_and(|id| truncate_head(id, 256));
+    let content_wrapper = match &plan.content {
+        PlanContent::Items { entries } => {
+            serialized_len(&*plan).saturating_sub(serialized_len(entries))
+        }
+        PlanContent::Markdown { .. } => 0,
+    };
+    match &mut plan.content {
+        PlanContent::Markdown { text, path } => {
+            changed |= truncate_head(text, TEXT_CAP);
+            changed |= path.as_mut().is_some_and(|path| truncate_head(path, 256));
+        }
+        PlanContent::Items { entries } => {
+            for entry in &mut *entries {
+                changed |= truncate_head(&mut entry.content, TEXT_CAP);
+            }
+            let original = entries.len();
+            let content_budget = budget.saturating_sub(content_wrapper);
+            while entries.len() > 1 && serialized_len(&*entries) > content_budget {
+                entries.pop();
+            }
+            changed |= entries.len() != original;
+        }
+    }
+    changed
+}
+
+fn compaction_preview(compaction: &mut Compaction, budget: usize) -> bool {
+    if fits(compaction, budget) {
+        return false;
+    }
+    truncate_head(&mut compaction.id, 256)
+        | truncate_head(&mut compaction.summary, TEXT_CAP)
+        | compaction
+            .error
+            .as_mut()
+            .is_some_and(|error| truncate_head(error, TEXT_CAP))
+}
+
+fn media_preview(media: &mut Media, budget: usize) -> bool {
+    if fits(media, budget) {
+        return false;
+    }
+    let mut changed = cap_json_strings(&mut media.block.payload, TEXT_CAP);
+    if let Some(blob) = &mut media.blob {
+        changed |= truncate_head(&mut blob.id, 256);
+        changed |= truncate_head(&mut blob.mime, 256);
+    }
+    changed
+}
+
+fn tool_preview(tool: &mut ToolCall, budget: usize) -> bool {
+    let mut changed = false;
+    changed |= truncate_head(&mut tool.id, 256);
+    changed |= truncate_head(&mut tool.title, 256);
+    changed |= tool
+        .name
+        .as_mut()
+        .is_some_and(|name| truncate_head(name, 256));
+    changed |= tool
+        .kind
+        .as_mut()
+        .is_some_and(|kind| truncate_head(kind, 256));
+    if tool.meta.take().is_some() {
+        changed = true;
+    }
+    changed |= tool
+        .arguments
+        .as_mut()
+        .is_some_and(|arguments| truncate_head(arguments, TEXT_CAP));
+
     let settled = tool.status.is_settled();
-    let mut trimmed = tool
+    changed |= tool
         .display_output
         .as_mut()
         .is_some_and(|text| trim_for_status(text, TEXT_CAP, settled));
-    for content in &mut tool.content {
-        match content {
-            ToolContent::Diff(diff) => trimmed |= trim_diff(diff),
-            ToolContent::Block(block) => {
-                if block.kind == ContentKind::Text
-                    && let Some(Value::String(text)) = block.payload.get_mut("text")
-                {
-                    trimmed |= trim_for_status(text, TEXT_CAP, settled);
-                }
-            }
-            ToolContent::Terminal(_) => {}
-        }
+    if tool.raw_output.take().is_some() {
+        changed = true;
     }
-
-    for terminal in &mut tool.terminals {
-        trimmed |= trim_for_status(&mut terminal.output, TEXT_CAP, settled);
-    }
-
-    tool.raw_output = None;
-
     if tool
         .raw_input
         .as_ref()
@@ -204,10 +387,135 @@ fn tool_preview(tool: &mut ToolCall) -> bool {
         let mut preview = tool.input_text().unwrap_or_default();
         truncate_head(&mut preview, TEXT_CAP);
         tool.raw_input = Some(Value::String(preview));
-        trimmed = true;
+        changed = true;
     }
 
-    trimmed
+    changed |= targets_preview(&mut tool.locations);
+    changed |= payload_preview(&mut tool.payload);
+    if let Some(review) = &mut tool.review {
+        for text in [
+            &mut review.target,
+            &mut review.action,
+            &mut review.verdict,
+            &mut review.risk,
+            &mut review.authorization,
+            &mut review.rationale,
+        ] {
+            changed |= text.as_mut().is_some_and(|text| truncate_head(text, 1024));
+        }
+    }
+    if let Some(exit) = &mut tool.exit {
+        changed |= exit
+            .signal
+            .as_mut()
+            .is_some_and(|signal| truncate_head(signal, 256));
+    }
+
+    for content in &mut tool.content {
+        changed |= match content {
+            ToolContent::Diff(diff) => trim_diff(diff),
+            ToolContent::Block(block) => {
+                if block.kind == ContentKind::Text
+                    && let Some(Value::String(text)) = block.payload.get_mut("text")
+                {
+                    trim_for_status(text, TEXT_CAP, settled)
+                } else {
+                    cap_json_strings(&mut block.payload, TEXT_CAP)
+                }
+            }
+            ToolContent::Terminal(id) => truncate_head(id, 256),
+        };
+    }
+    for terminal in &mut tool.terminals {
+        changed |= truncate_head(&mut terminal.id, 256);
+        changed |= trim_for_status(&mut terminal.output, TEXT_CAP, settled);
+    }
+
+    let original = tool.content.len();
+    while !fits(tool, budget) && !tool.content.is_empty() {
+        tool.content.pop();
+    }
+    changed |= tool.content.len() != original;
+    let original = tool.terminals.len();
+    while !fits(tool, budget) && !tool.terminals.is_empty() {
+        tool.terminals.pop();
+    }
+    changed | (tool.terminals.len() != original)
+}
+
+fn payload_preview(payload: &mut viz_protocol::ToolPayload) -> bool {
+    use viz_protocol::ToolPayload;
+    match payload {
+        ToolPayload::Execute { command, .. } => command
+            .as_mut()
+            .is_some_and(|command| truncate_head(command, TEXT_CAP)),
+        ToolPayload::Read { targets } | ToolPayload::Edit { targets, .. } => {
+            targets_preview(targets)
+        }
+        ToolPayload::Search { query, matches } => {
+            query
+                .as_mut()
+                .is_some_and(|query| truncate_head(query, TEXT_CAP))
+                | matches_preview(matches)
+        }
+        ToolPayload::Fetch { url, matches } => {
+            url.as_mut().is_some_and(|url| truncate_head(url, 1024)) | matches_preview(matches)
+        }
+        ToolPayload::Mcp { summary } | ToolPayload::Other { summary } => summary
+            .as_mut()
+            .is_some_and(|summary| truncate_head(summary, TEXT_CAP)),
+    }
+}
+
+fn targets_preview(targets: &mut Vec<viz_protocol::FileTarget>) -> bool {
+    let mut changed = false;
+    for target in &mut *targets {
+        changed |= truncate_head(&mut target.path, 1024);
+    }
+    let original = targets.len();
+    targets.truncate(64);
+    changed | (targets.len() != original)
+}
+
+fn matches_preview(matches: &mut Vec<viz_protocol::SearchMatch>) -> bool {
+    use viz_protocol::SearchMatch;
+    let mut changed = false;
+    for matched in &mut *matches {
+        changed |= match matched {
+            SearchMatch::File { target, snippet } => {
+                truncate_head(&mut target.path, 1024) | truncate_head(snippet, TEXT_CAP)
+            }
+            SearchMatch::Web { url, snippet } => {
+                truncate_head(url, 1024) | truncate_head(snippet, TEXT_CAP)
+            }
+        };
+    }
+    let original = matches.len();
+    matches.truncate(64);
+    changed | (matches.len() != original)
+}
+
+/// Caps strings inside an ACP block payload, whose extension fields are not
+/// typed by viz. Structural shape is preserved so clients can still render it.
+fn cap_json_strings(value: &mut Value, limit: usize) -> bool {
+    match value {
+        Value::String(text) => truncate_head(text, limit),
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= cap_json_strings(item, limit);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for item in map.values_mut() {
+                changed |= cap_json_strings(item, limit);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 /// Trims a [`ToolDiff`] to its changed line span plus [`DIFF_CONTEXT_LINES`]
@@ -321,4 +629,202 @@ pub(in crate::workspace) async fn read_entry_chunk(
         return Err(Error::invalid("entry offset is past end of row"));
     }
     Ok((chunk, total_size, rev))
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{
+        ContentBlock, ContentKind, EntryData, EntryId, FileTarget, Location, SearchMatch,
+        ToolPayload, TranscriptEntry,
+    };
+
+    use super::*;
+
+    fn oversized_tool_entry() -> Entry {
+        let mut tool = ToolCall::new("tool-1".to_owned());
+        tool.title = "T".repeat(2 * 1024 * 1024);
+        tool.locations = vec![FileTarget {
+            path: "L".repeat(1024 * 1024),
+            location: Location {
+                line: None,
+                end_line: None,
+            },
+        }];
+        tool.payload = ToolPayload::Search {
+            query: Some("query".to_owned()),
+            matches: vec![SearchMatch::Web {
+                url: "https://example.com".to_owned(),
+                snippet: "S".repeat(1024 * 1024),
+            }],
+        };
+        tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
+            kind: ContentKind::Text,
+            payload: serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
+        }))];
+        Entry {
+            id: EntryId::new(),
+            rev: 1,
+            full: None,
+            data: EntryData::Transcript(TranscriptEntry {
+                key: "tool-key".to_owned(),
+                order: 0,
+                body: Body::Tool(Box::new(tool)),
+            }),
+        }
+    }
+
+    #[test]
+    fn oversized_tool_projection_never_exceeds_the_wire_budget() {
+        let mut entry = oversized_tool_entry();
+        let size = preview(&mut entry, 4 * 1024 * 1024);
+        assert_eq!(size, serialized_len(&entry));
+        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
+        assert_eq!(entry.full, Some(4 * 1024 * 1024));
+        let EntryData::Transcript(TranscriptEntry {
+            body: Body::Tool(tool),
+            ..
+        }) = &entry.data
+        else {
+            panic!("expected a tool entry");
+        };
+        assert_eq!(tool.id, "tool-1");
+        assert!(tool.title.len() < 2 * 1024 * 1024);
+        assert!(
+            tool.locations
+                .iter()
+                .all(|location| location.path.len() < 1024 * 1024),
+            "an oversized location was not bounded"
+        );
+    }
+
+    #[test]
+    fn oversized_tool_content_is_trimmed_with_its_tool() {
+        let mut tool = ToolCall::new("tool-1".to_owned());
+        tool.title = "Read file".to_owned();
+        tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
+            kind: ContentKind::Text,
+            payload: serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
+        }))];
+        let mut entry = Entry {
+            id: EntryId::new(),
+            rev: 1,
+            full: None,
+            data: EntryData::Transcript(TranscriptEntry {
+                key: "tool-key".to_owned(),
+                order: 0,
+                body: Body::Tool(Box::new(tool)),
+            }),
+        };
+        let stored = 2 * 1024 * 1024;
+        let size = preview(&mut entry, stored);
+        assert_eq!(size, serialized_len(&entry));
+        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
+        assert_eq!(entry.full, Some(stored));
+        let EntryData::Transcript(TranscriptEntry {
+            body: Body::Tool(tool),
+            ..
+        }) = &entry.data
+        else {
+            panic!("the projection replaced a tool with another body variant");
+        };
+        assert_eq!(tool.title, "Read file");
+        assert_eq!(tool.content.len(), 1);
+        let ToolContent::Block(block) = &tool.content[0] else {
+            panic!("the projection replaced the tool content block");
+        };
+        let text = block
+            .payload
+            .get("text")
+            .and_then(Value::as_str)
+            .expect("text content");
+        assert_eq!(text.len(), TEXT_CAP);
+    }
+
+    #[test]
+    fn the_entry_wrapper_counts_against_the_wire_budget() {
+        let mut entry = Entry {
+            id: EntryId::new(),
+            rev: 1,
+            full: None,
+            data: EntryData::Transcript(TranscriptEntry {
+                key: "text-key".to_owned(),
+                order: 0,
+                body: Body::Text(Segment {
+                    text: "x".repeat(ENTRY_BUDGET - 20),
+                    message: String::new(),
+                    started_at: None,
+                    ended_at: None,
+                }),
+            }),
+        };
+        assert!(
+            serialized_len(&entry) > ENTRY_BUDGET,
+            "the fixture did not cross the wrapper boundary"
+        );
+        let stored = 4 * 1024 * 1024;
+        let size = preview(&mut entry, stored);
+        assert_eq!(size, serialized_len(&entry));
+        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
+        assert_eq!(entry.full, Some(stored));
+    }
+
+    #[test]
+    fn an_unshrinkable_tool_falls_back_to_a_tool_not_blank_text() {
+        let mut tool = ToolCall::new("tool-1".to_owned());
+        tool.title = "Read file".to_owned();
+        tool.status = viz_protocol::ToolCallStatus::Completed;
+        tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
+            kind: ContentKind::Other,
+            payload: Value::Object(
+                (0..20_000)
+                    .map(|index| (format!("k{index}"), Value::from(0)))
+                    .collect(),
+            ),
+        }))];
+        let mut entry = Entry {
+            id: EntryId::new(),
+            rev: 1,
+            full: None,
+            data: EntryData::Transcript(TranscriptEntry {
+                key: "tool-key".to_owned(),
+                order: 0,
+                body: Body::Tool(Box::new(tool)),
+            }),
+        };
+        let stored = 4 * 1024 * 1024;
+        let size = preview(&mut entry, stored);
+        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
+        assert_eq!(entry.full, Some(stored));
+        let EntryData::Transcript(TranscriptEntry {
+            body: Body::Tool(tool),
+            ..
+        }) = &entry.data
+        else {
+            panic!("the fallback replaced a tool with another body variant");
+        };
+        assert_eq!(tool.id, "tool-1");
+        assert_eq!(tool.title, "Read file");
+        assert_eq!(tool.status, viz_protocol::ToolCallStatus::Completed);
+        assert_eq!(tool.content.len(), 0);
+    }
+
+    #[test]
+    fn stale_stored_projection_is_still_bounded() {
+        let mut entry = oversized_tool_entry();
+        entry.full = Some(123);
+        entry.data = match entry.data {
+            EntryData::Transcript(mut segment) => {
+                let Body::Tool(mut tool) = segment.body else {
+                    unreachable!();
+                };
+                tool.title = "T".repeat(2 * 1024 * 1024);
+                segment.body = Body::Tool(tool);
+                EntryData::Transcript(segment)
+            }
+            _ => unreachable!(),
+        };
+        let size = preview(&mut entry, 4 * 1024 * 1024);
+        assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");
+        assert_eq!(entry.full, Some(123));
+    }
 }

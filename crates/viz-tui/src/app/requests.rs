@@ -22,7 +22,7 @@ impl App {
         let Some(answering) = &mut self.answering else {
             return false;
         };
-        let choices = request_choices(&request, answering.field);
+        let choices = request_choices(&answering.body, answering.field);
         let typing = choices.is_none();
         match key.code {
             KeyCode::Esc => {
@@ -75,7 +75,7 @@ impl App {
         let Some(answering) = &self.answering else {
             return;
         };
-        let Some(choices) = request_choices(request, answering.field) else {
+        let Some(choices) = request_choices(&answering.body, answering.field) else {
             return;
         };
         if choices.multiple {
@@ -99,14 +99,14 @@ impl App {
         text: Option<String>,
         value: Option<FormValue>,
     ) {
-        let RequestBody::Question { schema, .. } = &request.body;
+        let Some(answering) = &mut self.answering else {
+            return;
+        };
+        let RequestBody::Question { schema, .. } = &answering.body;
         let fields: Vec<_> = question_fields(schema)
             .into_iter()
             .filter(|field| field.kind != FieldKind::Unsupported)
             .collect();
-        let Some(answering) = &mut self.answering else {
-            return;
-        };
         let Some(field) = fields.get(answering.field) else {
             return;
         };
@@ -161,8 +161,8 @@ impl Choices {
     }
 }
 
-pub fn request_choices(request: &RunRequest, field: usize) -> Option<Choices> {
-    let RequestBody::Question { schema, .. } = &request.body;
+pub fn request_choices(body: &RequestBody, field: usize) -> Option<Choices> {
+    let RequestBody::Question { schema, .. } = body;
     let fields: Vec<_> = question_fields(schema)
         .into_iter()
         .filter(|field| field.kind != FieldKind::Unsupported)

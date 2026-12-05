@@ -155,6 +155,7 @@ fn seed_triage_workspace(s: &mut Desktop) {
         created_at: now - days * 24 * HOUR_MS,
         git: branch.is_some(),
         branch: branch.map(str::to_owned),
+        partial: false,
         settings: ProjectSettings {
             icon,
             ..ProjectSettings::default()

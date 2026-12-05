@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use viz_client::protocol::{FormValue, HarnessRequestId, RequestBody, RequestState, RunRequest};
+use viz_client::protocol::{
+    FormValue, HarnessRequestId, RequestBody, RequestBodyView, RequestState, RunRequest,
+};
 
 use super::Model;
 
@@ -14,6 +16,8 @@ pub struct Requests {
     pub environment: String,
     pub sending: BTreeSet<HarnessRequestId>,
     pub resolved: BTreeSet<HarnessRequestId>,
+    /// Pending forms whose full body is being fetched over the content plane.
+    pub loading: BTreeSet<HarnessRequestId>,
     pub forms: BTreeMap<HarnessRequestId, Form>,
 }
 
@@ -48,6 +52,7 @@ impl Requests {
     pub fn forget(&mut self, gone: &[HarnessRequestId]) {
         for id in gone {
             self.resolved.remove(id);
+            self.loading.remove(id);
             self.forms.remove(id);
         }
     }
@@ -103,5 +108,92 @@ pub fn pending(model: &Model) -> impl Iterator<Item = &RunRequest> {
 
 #[must_use]
 pub fn question(model: &Model) -> Option<&RunRequest> {
-    pending(model).find(|request| matches!(request.body, RequestBody::Question { .. }))
+    pending(model).next().filter(|request| {
+        matches!(
+            request.body,
+            RequestBodyView::Inline(RequestBody::Question { .. })
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use viz_client::protocol::{
+        AttachmentCapabilities, RunId, ThreadId, ThreadState, ThreadStatus,
+    };
+
+    use super::*;
+    use crate::state::shell::ActiveTarget;
+
+    fn request(id: u128, body: RequestBodyView) -> RunRequest {
+        RunRequest {
+            id: HarnessRequestId::from_u128(id),
+            thread: ThreadId::from_u128(1),
+            run: RunId::from_u128(id),
+            created_at: 0,
+            body,
+            state: RequestState::Pending,
+        }
+    }
+
+    fn state(requests: Vec<RunRequest>) -> ThreadState {
+        ThreadState {
+            status: ThreadStatus::Idle,
+            harness: "test".into(),
+            project: None,
+            worktree: None,
+            cwd: "/tmp".into(),
+            options: Vec::new(),
+            commands: Vec::new(),
+            attachments: AttachmentCapabilities::default(),
+            live: None,
+            usage: None,
+            requests,
+            requests_next: None,
+            queue: Vec::new(),
+            queue_next: None,
+            held: false,
+        }
+    }
+
+    #[test]
+    fn a_deferred_first_request_hides_the_next_question() {
+        let thread = ThreadId::from_u128(1);
+        let mut model = Model::new(0);
+        model.selection.target = ActiveTarget::Thread(thread);
+        let deferred = request(
+            1,
+            RequestBodyView::Deferred {
+                message_preview: "large".into(),
+            },
+        );
+        let inline = request(
+            2,
+            RequestBodyView::Inline(RequestBody::Question {
+                message: "second".into(),
+                schema: json!({"type": "object"}),
+            }),
+        );
+        model.cache_mut().open_thread_mut(thread).state = Some(state(vec![deferred, inline]));
+
+        assert!(question(&model).is_none());
+        assert_eq!(
+            pending(&model).next().map(|request| request.id),
+            Some(HarnessRequestId::from_u128(1))
+        );
+
+        model
+            .cache_mut()
+            .open_thread_mut(thread)
+            .state
+            .as_mut()
+            .expect("thread state")
+            .requests
+            .remove(0);
+        assert_eq!(
+            question(&model).map(|request| request.id),
+            Some(HarnessRequestId::from_u128(2))
+        );
+    }
 }

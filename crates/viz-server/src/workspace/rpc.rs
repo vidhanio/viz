@@ -6,11 +6,11 @@ use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, CancelDelivery, ConfigureThread, CreateProject,
     DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, HarnessList,
     HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
-    ListHarnessSessions, ListHarnesses, ListProjects, ListThreads, ListWorktrees, MoveThread,
-    ProjectResult, ReadDraft, ReadFile, ReadGitDiff, ReadThreadState, RemoveProject,
-    RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits, SearchThreads,
-    SendInput, StopThread, ThreadStateResult, TriageThread, UpdateProject, UpdateThread,
-    WaitThread,
+    ListHarnessSessions, ListHarnesses, ListProjects, ListQueue, ListRequests, ListThreads,
+    ListWorktrees, MoveThread, ProjectResult, ReadDraft, ReadFile, ReadGitDiff, ReadThreadState,
+    RemoveProject, RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits,
+    SearchThreads, SendInput, StopThread, ThreadStateResult, TriageThread, UpdateProject,
+    UpdateThread, WaitThread,
 };
 
 use super::{
@@ -30,6 +30,12 @@ handlers! {
         }
         ReadThreadState, |workspace, ReadThreadState { thread }| {
             Ok(ThreadStateResult { state: workspace.state(thread).await? })
+        }
+        ListRequests, |workspace, ListRequests { thread, after, limit }| {
+            workspace.requests(thread, after, page_limit(limit, 50)?).await
+        }
+        ListQueue, |workspace, ListQueue { thread, after, limit }| {
+            workspace.queue(thread, after, page_limit(limit, 50)?).await
         }
         SearchThreads, |workspace, SearchThreads { query, limit }| {
             let limit = page_limit(limit, 50)?;

@@ -121,7 +121,9 @@ pub(super) fn thread_state() -> ThreadState {
         live: None,
         usage: None,
         requests: Vec::new(),
+        requests_next: None,
         queue: Vec::new(),
+        queue_next: None,
         held: false,
     }
 }

@@ -5,7 +5,10 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Harness, OptionValue, Project, RunId, ThreadId, ThreadWorktree, WorktreeTarget};
+use super::{
+    Harness, HarnessRequestId, OptionValue, Project, QueuedInputSummary, RunId, RunRequest,
+    ThreadId, ThreadWorktree, WorktreeTarget,
+};
 
 /// A tri-state field patch: omit to keep, `null` to clear, or a value to set.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +467,44 @@ pub struct SendInput {
 pub struct QueuedInput {
     pub run: RunId,
     pub prompt: crate::Prompt,
+}
+
+/// `requests.list` params: pending questions after `after`, in id order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListRequests {
+    pub thread: ThreadId,
+    /// Return requests with an id greater than this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<HarnessRequestId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+}
+
+/// One page of pending questions. `next` is the cursor for the following page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RequestPage {
+    pub requests: Vec<RunRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<HarnessRequestId>,
+}
+
+/// `queue.list` params: queued inputs after `after`, in run order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListQueue {
+    pub thread: ThreadId,
+    /// Return inputs whose run is greater than this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+}
+
+/// One page of queued inputs. `next` is the cursor for the following page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuePage {
+    pub inputs: Vec<QueuedInputSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<RunId>,
 }
 
 /// `queue.remove` params: cancel a queued input before it runs. Fails once its
