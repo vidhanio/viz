@@ -373,7 +373,8 @@ fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option
                     .to_string(),
                 )
             }
-            _ => None,
+            PromptRef::Skill { name } => Some(VizUri::Skill { name: name.clone() }.to_string()),
+            PromptRef::Environment { .. } => None,
         };
         if let Some(url) = target {
             let prefix = if image { "!" } else { "" };

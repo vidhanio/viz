@@ -632,7 +632,7 @@ impl Desktop {
                     &mut self.widgets.draft,
                     start,
                     end,
-                    viz_client::core::PillRef::new(target).mark(),
+                    target,
                     &label,
                     needs_space,
                 );
@@ -800,7 +800,10 @@ fn insert_draft_refs(draft: &mut TextEdit, refs: Vec<(viz_client::core::PillRef,
             edit.insert(" ");
         }
         for (reference, label) in refs {
-            edit.insert_pill(reference.mark(), &label);
+            edit.insert_pill(
+                reference.mark(),
+                &viz_client::pill::editor_text(&reference.target, &label),
+            );
             let focus = edit
                 .text
                 .floor_char_boundary(edit.focus.min(edit.text.len()));
@@ -822,13 +825,15 @@ fn insert_draft_pill(
     draft: &mut TextEdit,
     start: usize,
     end: usize,
-    id: String,
+    target: PromptRef,
     label: &str,
     trailing_space: bool,
 ) {
     let (start, end) = clamp_bounds(&draft.text, start, end);
+    let text = viz_client::pill::editor_text(&target, label);
+    let mark = viz_client::core::PillRef::new(target).mark();
     draft.undo_group(|edit| {
-        edit.replace_with_pill(start..end, id, label);
+        edit.replace_with_pill(start..end, mark, &text);
         let focus = edit
             .text
             .floor_char_boundary(edit.focus.min(edit.text.len()));

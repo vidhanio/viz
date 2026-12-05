@@ -91,7 +91,8 @@ pub struct DraftAttachment {
 }
 
 impl DraftAttachment {
-    /// References a local attachment until its bytes have been staged.
+    /// References a local attachment until its bytes have been staged, with
+    /// its label.
     #[must_use]
     pub fn pill(&self) -> (PillRef, String) {
         let target = PromptRef::Attachment {
@@ -99,10 +100,7 @@ impl DraftAttachment {
             name: self.name.clone(),
             mime: self.mime.clone(),
         };
-        (
-            PillRef::with_id(self.id, target),
-            self.name.replace(['\n', '\r'], " "),
-        )
+        (PillRef::with_id(self.id, target), self.name.clone())
     }
 }
 
@@ -160,9 +158,10 @@ pub fn encode(draft: &DraftData) -> Prompt {
         let Some(before) = draft.text.get(end..pill.range.start) else {
             continue;
         };
-        let Some(label) = draft.text.get(pill.range.clone()) else {
+        let Some(text) = draft.text.get(pill.range.clone()) else {
             continue;
         };
+        let label = crate::pill::label(&pill.reference.target, text);
         prompt.text.push_str(before);
         let index = *indices.entry(pill.reference.id).or_insert_with(|| {
             let index = prompt.refs.len();
@@ -228,8 +227,10 @@ pub fn decode(prompt: &Prompt) -> DraftData {
         };
         draft.text.push_str(before);
         let start = draft.text.len();
-        draft.text.push_str(&anchor.label);
-        if start < draft.text.len() {
+        if !anchor.label.is_empty() {
+            draft
+                .text
+                .push_str(&crate::pill::editor_text(anchor.target, &anchor.label));
             let reference = references
                 .entry(anchor.index)
                 .or_insert_with(|| PillRef::new(anchor.target.clone()));
@@ -279,14 +280,17 @@ pub fn remove(draft: &mut DraftData, mut matches: impl FnMut(&PromptRef) -> bool
     draft.text = text;
 }
 
-/// Appends marks to a draft that is not currently open in the editor.
+/// Appends pills, each a reference and its label, to a draft that is not
+/// currently open in the editor.
 pub fn append(draft: &mut DraftData, refs: impl IntoIterator<Item = (PillRef, String)>) {
     for (reference, label) in refs {
         if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
             draft.text.push(' ');
         }
         let start = draft.text.len();
-        draft.text.push_str(&label);
+        draft
+            .text
+            .push_str(&crate::pill::editor_text(&reference.target, &label));
         draft.pills.push(DraftPill {
             range: start..draft.text.len(),
             reference,

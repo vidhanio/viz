@@ -2,6 +2,7 @@
 //! Opening/Waiting spinner) and semantic `Mark::Pill` color palette.
 
 use rune::{Color, El, PillStyle, el, icon, row};
+use viz_client::pill::Pill;
 
 use crate::{
     app::Desktop,
@@ -176,8 +177,7 @@ fn circle_action(
     button
 }
 
-/// Captures resolved pill inks so the `pill_style` closure stays `'static`
-/// and zero-alloc.
+/// Captures resolved pill inks so the `pill_style` closure stays `'static`.
 #[derive(Clone, Copy)]
 pub(super) struct PillPalette(ui::EntityPalette);
 
@@ -189,34 +189,8 @@ impl PillPalette {
 
     /// Styles the typed target carried by the editor mark.
     pub(super) fn style(&self, mark: &str) -> PillStyle {
-        use viz_client::protocol::PromptRef;
-
-        let p = &self.0;
-        let tinted = |kind| {
-            let ink = p.ink(kind);
-            PillStyle::default().bg(ink.rest).fg(ink.fg)
-        };
-        let style = PillStyle::default()
-            .bg(p.ink(ui::EntityKind::Neutral).rest)
-            .fg(p.text);
-        match viz_client::core::PillRef::from_mark(mark).map(|mark| mark.target) {
-            Some(PromptRef::File {
-                path,
-                directory: false,
-            }) => style.icon(ui::file_icon(&path)),
-            Some(PromptRef::File {
-                directory: true, ..
-            }) => style.icon(&ui::FOLDER),
-            Some(PromptRef::Thread { .. }) => tinted(ui::EntityKind::Thread).icon(&ui::THREAD),
-            Some(PromptRef::Task { .. }) => tinted(ui::EntityKind::Delegated).icon(&ui::BOT),
-            Some(PromptRef::Environment { .. }) => style.icon(&ui::SERVER),
-            Some(PromptRef::Model { harness, .. }) => {
-                let glyph = harness.as_deref().map_or(&ui::CPU, ui::harness_icon);
-                tinted(ui::EntityKind::Delegated).icon(glyph)
-            }
-            Some(PromptRef::Skill { .. }) => style.fg(p.steer).icon(&ui::SPARKLES),
-            Some(PromptRef::Attachment { name, .. }) => style.icon(ui::file_icon(&name)),
-            _ => style.fg(p.text_secondary),
-        }
+        viz_client::core::PillRef::from_mark(mark).map_or_else(PillStyle::default, |mark| {
+            crate::pills::editor_style(&Pill::of_ref(&mark.target), &self.0)
+        })
     }
 }

@@ -21,6 +21,7 @@ use crate::{
         AsyncSlot, EntryAction, HistoryWindow, MessageTarget, Model, Ticket, TimelineItem,
         Transcript, shell::ThreadWatch, timeline::AttachmentRead,
     },
+    ui::Tone,
 };
 
 const FILE_PREVIEW_WINDOW: u32 = 192;
@@ -814,29 +815,16 @@ impl Desktop {
                     (None, Some(level)) => format!("{model_value} · {level}"),
                     (None, None) => model_value,
                 };
-                self.show_toast(
-                    tx,
-                    "Model reference",
-                    Some(detail),
-                    crate::ui::Tone::Neutral,
-                );
+                self.show_toast(tx, "Model reference", Some(detail), Tone::Neutral);
             }
             VizUri::Run { run } => {
-                self.show_toast(
-                    tx,
-                    "Run reference",
-                    Some(run.short()),
-                    crate::ui::Tone::Neutral,
-                );
+                self.show_toast(tx, "Run reference", Some(run.short()), Tone::Neutral);
             }
             VizUri::Request { request } => {
-                self.show_toast(
-                    tx,
-                    "Request reference",
-                    Some(request.short()),
-                    crate::ui::Tone::Neutral,
-                );
+                let detail = Some(request.short());
+                self.show_toast(tx, "Request reference", detail, Tone::Neutral);
             }
+            VizUri::Skill { name } => self.show_toast(tx, "Skill", Some(name), Tone::Neutral),
         }
     }
 

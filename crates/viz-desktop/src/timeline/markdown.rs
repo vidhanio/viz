@@ -7,7 +7,10 @@ use std::{borrow::Cow, collections::HashMap, fmt::Write as _, ops::Range};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{LinkPaint, Span, Tx};
 use rune_kit::Markdown;
-use viz_client::protocol::{EntityRef, OptionKind, RunStatus, VizUri};
+use viz_client::{
+    pill::Pill,
+    protocol::{EntityRef, OptionKind, RunStatus, VizUri},
+};
 
 use super::file_preview;
 use crate::{
@@ -183,25 +186,7 @@ pub fn with_entity_pills(
 }
 
 fn pill_style(url: &str, palette: &crate::ui::EntityPalette) -> Option<(Span, LinkPaint)> {
-    let (kind, radius) = match VizUri::parse(url) {
-        Some(VizUri::Thread { .. }) => (crate::ui::EntityKind::Thread, 3.0),
-        Some(VizUri::Task { .. } | VizUri::Model { .. }) => (crate::ui::EntityKind::Delegated, 3.0),
-        Some(VizUri::Project { .. }) => (crate::ui::EntityKind::Project, 3.0),
-        Some(VizUri::File { .. } | VizUri::Attachment { .. }) => {
-            (crate::ui::EntityKind::Neutral, 2.0)
-        }
-        Some(VizUri::Entry { .. } | VizUri::Run { .. } | VizUri::Request { .. }) => {
-            (crate::ui::EntityKind::Neutral, 3.0)
-        }
-        None if url.starts_with("file://") => (crate::ui::EntityKind::Neutral, 2.0),
-        None => return None,
-    };
-    let ink = palette.ink(kind);
-    let span = Span::new(0, 0)
-        .color(ink.fg)
-        .weight(500.0)
-        .bg(ink.rest, radius);
-    Some((span, LinkPaint::new().color(ink.hover_fg).bg(ink.hover)))
+    Pill::of_url(url).map(|pill| crate::pills::link_style(&pill, palette))
 }
 
 fn pill_help(url: &str, cwd: Option<&str>, tooltips: &HashMap<String, String>) -> Option<String> {
@@ -364,25 +349,22 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
                 },
                 |summary| truncate_label(thread_title(summary), MAX_PILL_LABEL_CHARS),
             );
-            entry.map_or_else(
-                || format!("& {base}"),
-                |entry| format!("& {base} › {}", entry.short()),
-            )
+            match entry {
+                Some(entry) => format!("{base} › {}", entry.short()),
+                None => base,
+            }
         }
-        VizUri::Task { task } => {
-            let title = model
-                .delegated()
-                .iter()
-                .find(|item| item.legacy_task_ids.contains(task))
-                .map(|item| item.title.trim())
-                .filter(|title| !title.is_empty())
-                .map_or_else(
-                    || task.short(),
-                    |title| truncate_label(title, MAX_PILL_LABEL_CHARS),
-                );
-            format!("& {title}")
-        }
-        VizUri::Entry { entry } => format!("¶ {}", entry.short()),
+        VizUri::Task { task } => model
+            .delegated()
+            .iter()
+            .find(|item| item.legacy_task_ids.contains(task))
+            .map(|item| item.title.trim())
+            .filter(|title| !title.is_empty())
+            .map_or_else(
+                || task.short(),
+                |title| truncate_label(title, MAX_PILL_LABEL_CHARS),
+            ),
+        VizUri::Entry { entry } => entry.short(),
         VizUri::Project { project } => model
             .cache()
             .projects()
@@ -398,8 +380,8 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
         } => {
             let display_model = resolve_model_display(model, harness.as_deref(), model_value);
             thinking.as_deref().map_or_else(
-                || format!("^ {display_model}"),
-                |level| format!("^ {display_model} · {}", thinking_label(level)),
+                || display_model.to_owned(),
+                |level| format!("{display_model} · {}", thinking_label(level)),
             )
         }
         VizUri::File { path, lines } => {
@@ -416,6 +398,7 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
         }
         VizUri::Attachment { id, .. } => truncate_label(id, MAX_PILL_LABEL_CHARS),
         VizUri::Run { run } => run.short(),
+        VizUri::Skill { name } => name.clone(),
         VizUri::Request { request } => request.short(),
     }
 }
@@ -518,6 +501,7 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
         VizUri::Attachment { .. } => "Preview attachment".into(),
         VizUri::Run { run } => format!("Run {}", run.short()),
         VizUri::Request { request } => format!("Request {}", request.short()),
+        VizUri::Skill { name } => format!("Skill {name}"),
     }
 }
 
@@ -536,6 +520,7 @@ fn fallback_viz_tooltip(uri: &VizUri) -> String {
         VizUri::Model { .. } => "Model reference".into(),
         VizUri::Run { .. } => "Run reference".into(),
         VizUri::Request { .. } => "Request reference".into(),
+        VizUri::Skill { .. } => "Skill".into(),
     }
 }
 

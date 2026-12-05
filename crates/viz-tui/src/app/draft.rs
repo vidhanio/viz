@@ -567,14 +567,14 @@ mod tests {
         );
         let mut prompt = Prompt::new(String::new());
         let file = prompt.reference(
-            "@main.rs",
+            "main.rs",
             PromptRef::File {
                 path: "main.rs".into(),
                 directory: false,
             },
         );
         let skill = prompt.reference(
-            "$review",
+            "review",
             PromptRef::Skill {
                 name: "review".into(),
             },
@@ -678,8 +678,8 @@ mod tests {
         };
         let draft = |left, harness: &str| {
             let mut prompt = Prompt::default();
-            let a = prompt.reference("&Fix export", left);
-            let b = prompt.reference("&Fix export", second.clone());
+            let a = prompt.reference("Fix export", left);
+            let b = prompt.reference("Fix export", second.clone());
             prompt.text = format!("{a}, {b}; literal &Fix export");
             Draft {
                 id,

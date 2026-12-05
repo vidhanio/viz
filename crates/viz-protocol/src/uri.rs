@@ -51,6 +51,8 @@ pub enum VizUri {
         model: String,
         thinking: Option<String>,
     },
+    /// `viz://skill/<name>`.
+    Skill { name: String },
 }
 
 impl VizUri {
@@ -120,6 +122,13 @@ impl VizUri {
                 }
             }
             "model" => parse_model_uri(&url, rest)?,
+            "skill" => {
+                let name = decode(plain_id?)?;
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return None;
+                }
+                Self::Skill { name }
+            }
             _ => return None,
         })
     }
@@ -268,6 +277,10 @@ impl fmt::Display for VizUri {
                     encode(f, thinking)?;
                 }
                 Ok(())
+            }
+            Self::Skill { name } => {
+                f.write_str("skill/")?;
+                encode(f, name)
             }
         }
     }

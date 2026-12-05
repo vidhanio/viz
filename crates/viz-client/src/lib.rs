@@ -14,6 +14,7 @@ pub mod filter;
 pub mod git;
 pub mod links;
 pub mod options;
+pub mod pill;
 pub mod placement;
 pub mod question;
 mod reconnect;

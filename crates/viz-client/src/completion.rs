@@ -155,8 +155,8 @@ impl ModelEntry {
     #[must_use]
     pub fn prompt_ref(&self, thinking: Option<&ModelThinkingChoice>) -> (PromptRef, String) {
         let label = thinking.map_or_else(
-            || format!("^{}", self.model_label),
-            |level| format!("^{} · {}", self.model_label, level.label),
+            || self.model_label.clone(),
+            |level| format!("{} · {}", self.model_label, level.label),
         );
         let target = PromptRef::Model {
             harness: Some(self.harness_id.clone()),
@@ -229,7 +229,7 @@ impl ThreadMentionEntry {
                 PromptRef::Thread { thread: *id }
             }
         };
-        (target, format!("&{}", self.title))
+        (target, self.title.clone())
     }
 }
 

@@ -1410,10 +1410,13 @@ impl App {
                     self.editor.set_text(format!("/{} ", item.label));
                 }
             }
-            Action::Mention { target, directory } => {
-                let label = item.insert.strip_suffix(' ').unwrap_or(&item.insert);
+            Action::Mention {
+                target,
+                label,
+                directory,
+            } => {
                 self.editor
-                    .replace_with_reference(range, label, target, !directory);
+                    .replace_with_reference(range, &label, target, !directory);
                 if directory {
                     self.refresh_completion();
                 }
@@ -1434,7 +1437,7 @@ impl App {
                     thinking: thinking.map(|level| level.value.clone()),
                 };
                 self.editor
-                    .replace_with_reference(range, &format!("^{text}"), target, true);
+                    .replace_with_reference(range, &text, target, true);
             }
         }
     }

@@ -16,7 +16,7 @@ use crate::{
 ///
 /// Threads, tasks, and models stay inline links to their canonical `viz://`
 /// URIs, which the harness can pass back to viz tools, without a resource
-/// block the harness could not fetch.
+/// block the harness could not fetch. Skills become `$name`.
 ///
 /// # Errors
 /// Returns an error for an invalid attachment path.
@@ -78,6 +78,9 @@ pub fn build_prompt(
             if emitted.insert(anchor.index) {
                 resources.push(ContentBlock::ResourceLink(target));
             }
+        } else if let PromptRef::Skill { name } = anchor.target {
+            // Harnesses invoke a skill by `$name` in the prompt text.
+            let _ = write!(description, "${name}");
         } else {
             description.push_str(&anchor.label);
         }

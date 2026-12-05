@@ -162,7 +162,7 @@ pub fn completion_choice_at(
                 target: PromptRef::Skill {
                     name: entry.name.clone(),
                 },
-                label: format!("${}", entry.name),
+                label: entry.name.clone(),
             })
         }
     }
@@ -199,6 +199,6 @@ fn file_to_choice(file: &FileSearchMatch) -> CompletionChoice {
             path: file.path.clone(),
             directory: file.kind == FileSearchKind::Directory,
         },
-        label: format!("@{short}"),
+        label: short.to_owned(),
     }
 }

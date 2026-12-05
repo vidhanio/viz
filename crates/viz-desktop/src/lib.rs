@@ -30,6 +30,7 @@ mod inspector;
 mod model_picker;
 
 mod palette;
+mod pills;
 mod platform;
 mod prefs;
 mod projects;

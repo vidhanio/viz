@@ -138,7 +138,7 @@ pub(super) fn home_empty(s: &mut Desktop) {
 pub(super) fn composer_chips(s: &mut Desktop) {
     seed_workspace(s);
     s.model.composer.draft = viz_client::core::codec::decode(&viz_client::protocol::Prompt {
-        text: "Inspect [@markdown.rs](ref:0) using [^Claude Opus 4.7 · High](ref:1) from [&Preserve final newline](ref:2) with [$rust-review](ref:3).".into(),
+        text: "Inspect [markdown.rs](ref:0) using [Claude Opus 4.7 · High](ref:1) from [Preserve final newline](ref:2) with [rust-review](ref:3).".into(),
         refs: vec![
             viz_client::protocol::PromptRef::File { path: "src/export/markdown.rs".into(), directory: false },
             viz_client::protocol::PromptRef::Model {

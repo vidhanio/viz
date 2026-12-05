@@ -88,8 +88,10 @@ impl Completion {
 #[derive(Debug, Clone)]
 pub enum Action {
     Command(Candidate),
+    /// A pill to `target` labeled `label`.
     Mention {
         target: PromptRef,
+        label: String,
         directory: bool,
     },
     Model {
@@ -104,7 +106,6 @@ pub enum Action {
 pub struct Suggestion {
     pub label: String,
     pub detail: String,
-    pub insert: String,
     pub action: Action,
     pub thinking_levels: Vec<ThinkingChoice>,
     pub matched_thinking: Option<usize>,
@@ -136,7 +137,6 @@ pub fn match_commands(query: &str, harness_commands: &[SlashCommand]) -> Vec<Sug
         .map(|candidate| Suggestion {
             label: candidate.name.clone(),
             detail: candidate.description.clone(),
-            insert: String::new(),
             action: Action::Command(candidate),
             thinking_levels: Vec::new(),
             matched_thinking: None,
@@ -159,12 +159,12 @@ pub fn match_files(files: Vec<FileSearchMatch>) -> Vec<Suggestion> {
             Suggestion {
                 label: path.clone(),
                 detail: String::new(),
-                insert: format!("@{path} "),
                 action: Action::Mention {
                     target: PromptRef::File {
                         path: clean,
                         directory,
                     },
+                    label: path,
                     directory,
                 },
                 thinking_levels: Vec::new(),
@@ -181,11 +181,11 @@ pub fn match_skills(query: &str, commands: &[SlashCommand]) -> Vec<Suggestion> {
         .map(|skill| Suggestion {
             label: skill.name.clone(),
             detail: skill.description.clone(),
-            insert: format!("${} ", skill.name),
             action: Action::Mention {
                 target: PromptRef::Skill {
                     name: skill.name.clone(),
                 },
+                label: skill.name.clone(),
                 directory: false,
             },
             thinking_levels: Vec::new(),
@@ -234,7 +234,6 @@ pub fn match_models(
             Suggestion {
                 label: entry.model_label.clone(),
                 detail,
-                insert: String::new(),
                 action: Action::Model {
                     harness_id: entry.harness_id,
                     model_value: entry.model_value,
@@ -287,9 +286,9 @@ pub fn match_threads(
             Suggestion {
                 label: entry.title.clone(),
                 detail,
-                insert: format!("&{} ", entry.title),
                 action: Action::Mention {
                     target,
+                    label: entry.title,
                     directory: false,
                 },
                 thinking_levels: Vec::new(),

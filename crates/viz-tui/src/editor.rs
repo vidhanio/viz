@@ -165,7 +165,7 @@ impl Editor {
         trailing_space: bool,
     ) {
         let start = range.start;
-        self.replace(range, label);
+        self.replace(range, &viz_client::pill::editor_text(&target, label));
         let end = self.cursor;
         if trailing_space {
             self.insert(" ");

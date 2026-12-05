@@ -202,7 +202,7 @@ pub(super) fn user_markdown(s: &mut Desktop) {
         run_end(Some(viz_client::protocol::StopReason::EndTurn), Some(usage(1_800, 220, 0.02)), None),
         EntryData::Prompt {
             prompt: Prompt {
-                text: "### Check this layout bug\n\nPlease compare [@markdown.rs](ref:0) against [export-spec.pdf](ref:1).\n\n- **Bold**, *italic*, ~~old width~~, and `inline_code`\n\n[Clipboard.png](ref:2)".into(),
+                text: "### Check this layout bug\n\nPlease compare [markdown.rs](ref:0) against [export-spec.pdf](ref:1).\n\n- **Bold**, *italic*, ~~old width~~, and `inline_code`\n\n[Clipboard.png](ref:2)".into(),
                 refs: vec![
                     PromptRef::File { path: "crates/export/src/markdown.rs".into(), directory: false },
                     PromptRef::Attachment { id: "demo-file-1".into(), name: "export-spec.pdf".into(), mime: "application/pdf".into() },
@@ -368,7 +368,7 @@ pub(super) fn entities(s: &mut Desktop) {
     let entries = vec![
         EntryData::Prompt {
             prompt: Prompt {
-                text: "Compare [&Audit markdown CRLF line endings](ref:0) with [^Claude Opus 4.7 · High](ref:1) inside [@markdown.rs](ref:2).".into(),
+                text: "Compare [Audit markdown CRLF line endings](ref:0) with [Claude Opus 4.7 · High](ref:1) inside [markdown.rs](ref:2).".into(),
                 refs: vec![
                     PromptRef::Thread { thread: task_id },
                     PromptRef::Model {
@@ -462,7 +462,7 @@ fn populated_turn_two() -> Vec<EntryData> {
     vec![
         EntryData::Prompt {
             prompt: Prompt {
-                text: "Audit [@markdown.rs](ref:0) and add nested folder support for [#42](ref:1). See [export-spec.pdf](ref:2).".into(),
+                text: "Audit [markdown.rs](ref:0) and add nested folder support for [#42](ref:1). See [export-spec.pdf](ref:2).".into(),
                 refs: vec![
                     PromptRef::File { path: "crates/export/src/markdown.rs".into(), directory: false },
                     PromptRef::Link { uri: "https://example.invalid/issues/42".into(), name: "#42".into(), title: Some("Preserve final newline".into()) },
