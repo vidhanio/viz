@@ -6,7 +6,7 @@ use viz_rpc::NotificationEvent;
 
 use crate::{
     Client, Connection, Endpoint, Result,
-    core::{Change, Command, Core, Event, Recovery},
+    core::{Change, Command, Core, Deferred, Event, Recovery},
     protocol::{
         Hello, ListQueue, ListRequests, Method, Notification, ReadDraft, Snapshot, ThreadChange,
         ThreadId, ThreadSnapshot, ThreadState, Watch, WatchPage, WatchWorkspace, WorkspaceChange,
@@ -21,7 +21,7 @@ pub struct Driver {
     connection: Connection,
     core: Core,
     draft_bodies: bool,
-    pending: VecDeque<Event>,
+    pending: VecDeque<Deferred>,
 }
 
 /// Baselines for an interactive session's workspace and selected thread.
@@ -172,12 +172,14 @@ impl Driver {
         let client = &self.connection.client;
         Ok(match command {
             Command::WatchWorkspace(request) => Some(self.directory(request).await?),
-            Command::WatchThread(request) => Some(self.thread(request).await?),
+            Command::WatchThread { request, .. } => Some(self.thread(request).await?),
             Command::UnwatchThread(request) => {
                 client.request(&request).await?;
                 None
             }
-            Command::WatchGit(request) => Some(Event::GitSnapshot(client.request(&request).await?)),
+            Command::WatchGit { request, .. } => {
+                Some(Event::GitSnapshot(client.request(&request).await?))
+            }
             Command::UnwatchGit(request) => {
                 client.request(&request).await?;
                 None
@@ -310,8 +312,22 @@ impl Driver {
         };
         let failed = match &command {
             Command::WatchWorkspace(request) => Some(Event::WatchWorkspaceFailed(request.stream)),
-            Command::WatchThread(request) => Some(Event::WatchThreadFailed(request.stream)),
-            Command::WatchGit(request) => Some(Event::WatchGitFailed(request.stream)),
+            Command::WatchThread {
+                request,
+                recovery: false,
+            } => Some(Event::WatchThreadFailed(request.stream)),
+            Command::WatchGit { request, .. } => Some(Event::WatchGitFailed(request.stream)),
+            _ => None,
+        };
+        let recovering = match &command {
+            Command::WatchThread {
+                request,
+                recovery: true,
+            } => Some(request.thread),
+            Command::WatchGit {
+                request,
+                recovery: true,
+            } => Some(request.thread),
             _ => None,
         };
         match self.execute(command).await {
@@ -335,6 +351,19 @@ impl Driver {
             Err(error) => {
                 if matches!(error, crate::Error::Closed) {
                     self.core.apply(Event::Disconnected);
+                } else if let Some(thread) = recovering
+                    && matches!(
+                        &error,
+                        crate::Error::Rpc {
+                            code: ErrorCode::NOT_FOUND,
+                            ..
+                        }
+                    )
+                {
+                    // A recovery is not a user selection: the thread may have
+                    // been deleted while notifications were being repaired.
+                    // Keep the session for the rest of the workspace.
+                    return Ok(self.core.apply(Event::ThreadRemoved(thread)).change);
                 } else if let Some(failure) = failed {
                     self.core.apply(failure);
                 }
@@ -445,8 +474,10 @@ impl Driver {
                 Ok(None)
             }
             IncomingKind::Recover => match self.pending.pop_front() {
-                Some(event) => self.apply(event).await,
-                None => Ok(None),
+                Some(deferred) if deferred.is_current(&self.core) => {
+                    self.apply(deferred.into_event()).await
+                }
+                Some(_) | None => Ok(None),
             },
         }
     }

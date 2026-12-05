@@ -191,6 +191,11 @@ impl Transcript {
         self.seen_entries.contains(&entry)
     }
 
+    /// Entries this window has folded, for revision-index ownership.
+    pub fn entry_ids(&self) -> impl Iterator<Item = EntryId> + '_ {
+        self.seen_entries.iter().copied()
+    }
+
     /// The newest unsettled tool call's title in the active turn, for status
     /// indicators.
     #[must_use]

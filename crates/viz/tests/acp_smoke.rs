@@ -16,8 +16,8 @@ use tokio::{
     time,
 };
 use viz_client::{
-    Client, Endpoint, Error, PeerIdentity, Reconnect,
-    core::{Change, Submission, SubmissionOutcome},
+    Client, Endpoint, Error, PeerIdentity, Reconnect, SessionEvent, SessionHandle,
+    core::{Change, Submission, SubmissionOutcome, Ticket},
     driver::Driver,
     placement::LaunchSettings,
     protocol::{
@@ -30,7 +30,8 @@ use viz_client::{
         ReadThreadState, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RunEnd,
         RunFailureCertainty, RunFailureReason, RunState, RunStatus, SendInput, StopScope,
         StopThread, StreamId, ThreadChange, ThreadId, ToolCall, TranscriptEntry, UpdateProject,
-        WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode, upgrade,
+        UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
+        upgrade,
     },
 };
 
@@ -419,29 +420,31 @@ async fn the_upgrade_is_the_handshake() -> Result<()> {
             "a peer was proxied: {proxied:?}"
         );
 
-        let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
-        let request = format!(
-            "GET {RPC_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
-             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}: {}\r\n\r\n",
-            upgrade::PROTOCOL,
-            PROTOCOL_VERSION - 1,
-        );
-        stream.write_all(request.as_bytes()).await?;
-        // The connection stays open after the refusal; its headers suffice.
-        let mut response = Vec::new();
-        let mut chunk = [0; 1024];
-        while !response.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut chunk).await?;
-            ensure!(read > 0, "the server closed before answering the upgrade");
-            response.extend_from_slice(&chunk[..read]);
+        // Reject both older and newer wire versions at the upgrade.
+        for version in [PROTOCOL_VERSION + 1, PROTOCOL_VERSION - 1] {
+            let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
+            let request = format!(
+                "GET {RPC_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}: {version}\r\n\r\n",
+                upgrade::PROTOCOL,
+            );
+            stream.write_all(request.as_bytes()).await?;
+            // The connection stays open after the refusal; its headers suffice.
+            let mut response = Vec::new();
+            let mut chunk = [0; 1024];
+            while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await?;
+                ensure!(read > 0, "the server closed before answering the upgrade");
+                response.extend_from_slice(&chunk[..read]);
+            }
+            let response = String::from_utf8_lossy(&response).to_ascii_lowercase();
+            ensure!(
+                response.starts_with("http/1.1 400")
+                    && response.contains(&format!("{}: {PROTOCOL_VERSION}", upgrade::PROTOCOL)),
+                "protocol {version} was not refused at the upgrade: {response}"
+            );
         }
-        let response = String::from_utf8_lossy(&response).to_ascii_lowercase();
-        ensure!(
-            response.starts_with("http/1.1 400")
-                && response.contains(&format!("{}: {PROTOCOL_VERSION}", upgrade::PROTOCOL)),
-            "another protocol was not refused at the upgrade: {response}"
-        );
         Ok(())
     })
     .await;
@@ -2306,6 +2309,302 @@ async fn a_resumed_thread_matches_fresh_history_after_a_multipage_outage() -> Re
 }
 
 #[tokio::test]
+async fn an_idle_thread_watch_survives_journal_retention() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(120), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut driver = connect(&mut server, &mut reconnect).await?;
+        ensure!(
+            matches!(
+                driver.watch_workspace().await?,
+                Some(Change::WorkspaceSnapshot(_))
+            ),
+            "workspace watch did not return a baseline"
+        );
+        let watched = driver.request(&LaunchThread::default()).await?;
+        ensure!(
+            matches!(
+                driver.watch_thread(watched.thread).await?,
+                Some(Change::ThreadSnapshot { .. })
+            ),
+            "thread watch did not return a baseline"
+        );
+        let other = driver.request(&LaunchThread::default()).await?;
+        // Each update journals a thread and a directory row. Staying above
+        // the 8192-row retention window prunes the watched thread's baseline.
+        // Drain in batches so the cursor-only frames advance the idle watch
+        // without overflowing the notification inbox.
+        for batch in 0..50_u32 {
+            for index in 0..100_u32 {
+                driver
+                    .request(&UpdateThread {
+                        thread: other.thread,
+                        title: Patch::Set(format!("other {batch} {index}")),
+                        project: Patch::Keep,
+                    })
+                    .await?;
+            }
+            loop {
+                match time::timeout(Duration::from_millis(25), driver.recv()).await {
+                    Ok(Some(incoming)) => {
+                        let _ = driver.accept(incoming).await?;
+                    }
+                    Ok(None) => bail!("socket closed while draining journal updates"),
+                    Err(_) => break,
+                }
+            }
+        }
+        let recovery = driver.take_recovery();
+        drop(driver);
+        let mut resumed = Driver::connect(&daemon.endpoint(), None).await?;
+        resumed.restore_recovery(recovery);
+        let Some(Change::ThreadSnapshot { state, .. }) =
+            resumed.watch_thread(watched.thread).await?
+        else {
+            bail!("missing resumed thread state");
+        };
+        ensure!(
+            state.resumed,
+            "an idle watch fell back to a baseline after retention"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("idle watch retention test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()> {
+    use viz_client::{
+        NotificationEvent,
+        protocol::{Notification, StreamId, ThreadChange, Watch, WatchPage},
+    };
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(120), async {
+        let mut connection = loop {
+            if let Ok(connection) = Client::connect(&daemon.endpoint(), None).await {
+                break connection;
+            }
+            if let Some(status) = server.try_wait()? {
+                bail!("viz server exited before accepting connections: {status}");
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        // The server admits at most 32 thread watches. A committed deletion is
+        // final for its watch, so cycling watch-delete past that cap on one
+        // connection must keep working.
+        for cycle in 0..33_u32 {
+            let thread = connection
+                .client
+                .request(&LaunchThread::default())
+                .await?
+                .thread;
+            let stream = StreamId(u64::from(cycle) + 1);
+            let baseline = connection
+                .client
+                .request(&Watch {
+                    thread,
+                    stream,
+                    since: None,
+                })
+                .await?;
+            ensure!(
+                matches!(baseline, WatchPage::Baseline { .. }),
+                "watch {} did not return a baseline",
+                cycle + 1
+            );
+            connection
+                .client
+                .request(&DeleteThread {
+                    thread,
+                    remove_worktree: false,
+                })
+                .await?;
+            loop {
+                match connection.notifications.recv().await {
+                    Some(NotificationEvent::Note(Notification::ThreadDelta(delta)))
+                        if delta.stream == stream =>
+                    {
+                        ensure!(
+                            matches!(delta.change, ThreadChange::Reset),
+                            "deletion did not reset watch {}",
+                            cycle + 1
+                        );
+                        break;
+                    }
+                    Some(NotificationEvent::Note(_)) => {}
+                    Some(NotificationEvent::Lagged(gap)) => {
+                        bail!("unexpected notification gap {gap:?}");
+                    }
+                    None => bail!("socket closed before the deletion reset"),
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("watch deletion slot test timed out")??;
+    stop(&mut server).await
+}
+
+/// Blocks a session's event callback until released, so a test can overflow
+/// the session's notification queue deterministically.
+#[derive(Default)]
+struct Gate {
+    open: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl Gate {
+    fn block(&self) {
+        let mut open = self.open.lock().expect("gate lock");
+        while !*open {
+            open = self.ready.wait(open).expect("gate wait");
+        }
+        drop(open);
+    }
+
+    fn release(&self) {
+        *self.open.lock().expect("gate lock") = true;
+        self.ready.notify_all();
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one end-to-end recovery scenario")]
+#[tokio::test]
+async fn a_recovery_deleted_thread_does_not_tear_down_the_session() -> Result<()> {
+    use std::sync::Arc;
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(60), async {
+        let endpoint = daemon.endpoint();
+        let release = daemon.root.path().join("release");
+        let setup = connect(&mut server, &mut Reconnect::new(endpoint.clone())).await?;
+        let watched = setup.request(&LaunchThread::default()).await?;
+        let held = setup
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new(format!("hold {}", release.display()))),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let other = setup.request(&LaunchThread::default()).await?;
+        drop(setup);
+
+        // Pause the session's event consumer so the watched thread's updates
+        // overflow its notification inbox; deleting the thread then makes the
+        // automatic recovery request fail with NOT_FOUND.
+        let gate = Arc::new(Gate::default());
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let callback_gate = Arc::clone(&gate);
+        let (session, _first) =
+            SessionHandle::spawn(Ok(endpoint.clone()), Some(watched.thread), move |event| {
+                let block = !matches!(event, SessionEvent::Endpoint(_));
+                let _ = events_tx.send(event);
+                if block {
+                    callback_gate.block();
+                }
+            });
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::Connected { .. }) => break,
+                Some(SessionEvent::Disconnected { error, .. }) => {
+                    bail!("the session could not connect: {error}");
+                }
+                Some(_) => {}
+                None => bail!("the session ended before connecting"),
+            }
+        }
+        let live = session
+            .live()
+            .context("the session has no live connection")?;
+        let waiting = tokio::spawn(async move {
+            live.client
+                .request(&WaitThread {
+                    thread: held.thread,
+                    run: held.run,
+                    timeout_ms: Some(30_000),
+                })
+                .await
+        });
+
+        let writer = Driver::connect(&endpoint, None).await?;
+        for index in 0..1_100_u32 {
+            writer
+                .request(&UpdateThread {
+                    thread: watched.thread,
+                    title: Patch::Set(format!("title {index}")),
+                    project: Patch::Keep,
+                })
+                .await?;
+        }
+        writer
+            .request(&DeleteThread {
+                thread: watched.thread,
+                remove_worktree: false,
+            })
+            .await?;
+        gate.release();
+
+        loop {
+            match time::timeout(Duration::from_secs(10), events.recv()).await {
+                Ok(Some(SessionEvent::Change {
+                    change: Change::ThreadRemoved { thread },
+                    ..
+                })) => {
+                    ensure!(thread == watched.thread);
+                    break;
+                }
+                Ok(Some(SessionEvent::Disconnected { error, .. })) => {
+                    bail!("session disconnected after deleting a recovering watch: {error}");
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => bail!("the session ended before reporting the removal"),
+                Err(_) => bail!("timed out waiting for the removed thread"),
+            }
+        }
+        ensure!(
+            session.live().is_some(),
+            "the session dropped its live connection"
+        );
+
+        // The live session still services controls and unrelated in-flight
+        // calls after the removed watch.
+        session.watch_thread(other.thread, Ticket::default());
+        loop {
+            match time::timeout(Duration::from_secs(10), events.recv()).await {
+                Ok(Some(SessionEvent::Change {
+                    change: Change::ThreadSnapshot { thread, .. },
+                    ..
+                })) if thread == other.thread => break,
+                Ok(Some(SessionEvent::Disconnected { error, .. })) => {
+                    bail!("the session disconnected while selecting another thread: {error}");
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => bail!("the session ended while selecting another thread"),
+                Err(_) => bail!("timed out selecting another thread"),
+            }
+        }
+        fs::write(&release, "")?;
+        let outcome = waiting.await.context("wait task panicked")??;
+        ensure!(
+            outcome
+                .run
+                .is_some_and(|run| run.state.status().is_settled()),
+            "the in-flight wait did not complete after the watch was removed"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("recovered watch deletion test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
 async fn overflowing_notifications_leave_replies_live_and_resume_the_stream() -> Result<()> {
     use viz_client::protocol::{Draft, DraftId, DraftTarget, SaveDraft};
 
@@ -2350,6 +2649,300 @@ async fn overflowing_notifications_leave_replies_live_and_resume_the_stream() ->
     })
     .await
     .context("notification overflow test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn old_stream_traffic_does_not_displace_the_replacement_watch() -> Result<()> {
+    use viz_client::{
+        NotificationEvent,
+        protocol::{Notification, StreamId, UpdateThread, Watch, WatchPage},
+    };
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(60), async {
+        let mut connection = loop {
+            if let Ok(connection) = Client::connect(&daemon.endpoint(), None).await {
+                break connection;
+            }
+            if let Some(status) = server.try_wait()? {
+                bail!("viz server exited before accepting connections: {status}");
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        let thread = connection
+            .client
+            .request(&LaunchThread::default())
+            .await?
+            .thread;
+        let baseline = connection
+            .client
+            .request(&Watch {
+                thread,
+                stream: StreamId(1),
+                since: None,
+            })
+            .await?;
+        ensure!(
+            matches!(baseline, WatchPage::Baseline { .. }),
+            "first watch did not return a baseline"
+        );
+        for title in 0..1100_u32 {
+            connection
+                .client
+                .request(&UpdateThread {
+                    thread,
+                    title: Patch::Set(format!("old {title}")),
+                    project: Patch::Keep,
+                })
+                .await?;
+        }
+        // The gap is recorded but has not been read. In-flight traffic for the
+        // retired stream must not consume the queue while recovery waits, or
+        // it will drop the replacement watch's first update.
+        for title in 0..64_u32 {
+            connection
+                .client
+                .request(&UpdateThread {
+                    thread,
+                    title: Patch::Set(format!("late old {title}")),
+                    project: Patch::Keep,
+                })
+                .await?;
+        }
+        let replacement = connection
+            .client
+            .request(&Watch {
+                thread,
+                stream: StreamId(2),
+                since: None,
+            })
+            .await?;
+        ensure!(
+            matches!(replacement, WatchPage::Baseline { .. }),
+            "replacement watch did not return a baseline"
+        );
+        connection
+            .client
+            .request(&UpdateThread {
+                thread,
+                title: Patch::Set("replacement".into()),
+                project: Patch::Keep,
+            })
+            .await?;
+
+        let mut lagged = false;
+        loop {
+            match connection.notifications.recv().await {
+                Some(NotificationEvent::Lagged(gap)) => {
+                    ensure!(gap.affects(StreamId(1)), "unexpected gap {gap:?}");
+                    ensure!(!lagged, "retired traffic caused a second gap");
+                    lagged = true;
+                }
+                Some(NotificationEvent::Note(Notification::ThreadDelta(delta))) => {
+                    ensure!(
+                        delta.stream != StreamId(1),
+                        "a retired stream update surfaced after its replacement"
+                    );
+                    if delta.stream == StreamId(2) {
+                        break;
+                    }
+                }
+                Some(NotificationEvent::Note(_)) => {}
+                None => bail!("socket closed before the replacement update"),
+            }
+        }
+        ensure!(lagged, "the overflow was never reported");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("old stream notification test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn a_queued_thread_recovery_does_not_replace_a_newer_watch() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(120), async {
+        let mut driver = loop {
+            if let Ok(driver) = Driver::connect(&daemon.endpoint(), None).await {
+                break driver;
+            }
+            if let Some(status) = server.try_wait()? {
+                bail!("viz server exited before accepting connections: {status}");
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        let first = driver.request(&LaunchThread::default()).await?.thread;
+        let second = driver.request(&LaunchThread::default()).await?.thread;
+        ensure!(
+            matches!(
+                driver.watch_thread(first).await?,
+                Some(Change::ThreadSnapshot { thread, .. }) if thread == first
+            ),
+            "first watch did not return a baseline"
+        );
+        // Overflow the notification queue while the only active watch is the
+        // one the gap will invalidate.
+        for title in 0..1100_u32 {
+            driver
+                .request(&UpdateThread {
+                    thread: first,
+                    title: Patch::Set(format!("first {title}")),
+                    project: Patch::Keep,
+                })
+                .await?;
+        }
+        let mut lagged = false;
+        while !lagged {
+            let incoming = driver
+                .recv()
+                .await
+                .context("driver closed before the notification gap")?;
+            lagged = driver.accept(incoming).await?.is_none();
+        }
+        // The gap queued `RecoverThread(first)`. A user control installs a
+        // different watch before that recovery runs.
+        ensure!(
+            matches!(
+                driver.watch_thread(second).await?,
+                Some(Change::ThreadSnapshot { thread, .. }) if thread == second
+            ),
+            "replacement watch did not return a baseline"
+        );
+        let incoming = driver
+            .recv()
+            .await
+            .context("driver closed before the queued recovery")?;
+        let skipped = driver.accept(incoming).await?;
+        ensure!(
+            skipped.is_none(),
+            "a queued recovery replaced the newer user watch: {skipped:?}"
+        );
+        driver
+            .request(&UpdateThread {
+                thread: second,
+                title: Patch::Set("second".into()),
+                project: Patch::Keep,
+            })
+            .await?;
+        loop {
+            let incoming = driver
+                .recv()
+                .await
+                .context("driver closed before the replacement update")?;
+            let Some(change) = driver.accept(incoming).await? else {
+                continue;
+            };
+            match change {
+                Change::Thread { thread, .. } if thread == second => break,
+                other => bail!("unexpected change for the replacement watch: {other:?}"),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("queued recovery watch test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn a_lagging_thread_stream_discards_notes_queued_before_its_replacement() -> Result<()> {
+    use viz_client::{
+        NotificationEvent,
+        protocol::{Notification, StreamId, UpdateThread, Watch, WatchPage},
+    };
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(60), async {
+        let mut connection = loop {
+            if let Ok(connection) = Client::connect(&daemon.endpoint(), None).await {
+                break connection;
+            }
+            if let Some(status) = server.try_wait()? {
+                bail!("viz server exited before accepting connections: {status}");
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        };
+        let launched = connection.client.request(&LaunchThread::default()).await?;
+        let thread = launched.thread;
+        let baseline = connection
+            .client
+            .request(&Watch {
+                thread,
+                stream: StreamId(1),
+                since: None,
+            })
+            .await?;
+        ensure!(
+            matches!(baseline, WatchPage::Baseline { .. }),
+            "first watch did not return a baseline"
+        );
+        // The subscriber stops reading while the watched thread changes often
+        // enough to overflow the 1024-note inbox.
+        for title in 0..1100_u32 {
+            connection
+                .client
+                .request(&UpdateThread {
+                    thread,
+                    title: Patch::Set(format!("title {title}")),
+                    project: Patch::Keep,
+                })
+                .await?;
+        }
+        loop {
+            match connection.notifications.recv().await {
+                Some(NotificationEvent::Lagged(gap)) => {
+                    ensure!(gap.affects(StreamId(1)), "unexpected gap {gap:?}");
+                    break;
+                }
+                Some(NotificationEvent::Note(_)) => {}
+                None => bail!("socket closed before the notification gap"),
+            }
+        }
+        // A fresh stream replaces the lagged one; its baseline is newer than
+        // every update still queued for stream 1.
+        let replacement = connection
+            .client
+            .request(&Watch {
+                thread,
+                stream: StreamId(2),
+                since: None,
+            })
+            .await?;
+        ensure!(
+            matches!(replacement, WatchPage::Baseline { .. }),
+            "replacement watch did not return a baseline"
+        );
+        connection
+            .client
+            .request(&UpdateThread {
+                thread,
+                title: Patch::Set("fresh".into()),
+                project: Patch::Keep,
+            })
+            .await?;
+        loop {
+            match connection.notifications.recv().await {
+                Some(NotificationEvent::Note(Notification::ThreadDelta(delta))) => {
+                    ensure!(
+                        delta.stream == StreamId(2),
+                        "a note for the replaced stream arrived after its baseline"
+                    );
+                    break;
+                }
+                Some(NotificationEvent::Note(_)) => {}
+                Some(NotificationEvent::Lagged(_)) => bail!("a second notification gap"),
+                None => bail!("socket closed before the replacement update"),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("thread notification overflow test timed out")??;
     stop(&mut server).await
 }
 

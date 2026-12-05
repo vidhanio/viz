@@ -347,8 +347,8 @@ impl Model {
     #[must_use]
     pub fn history_request(&self) -> Option<viz_client::protocol::EntryAnchor> {
         self.open_thread()?
-            .history_request
-            .map(|(anchor, _)| anchor)
+            .pending_history()
+            .map(viz_client::core::PendingHistory::anchor)
     }
 
     /// Whether the viewport is showing a detached search window.

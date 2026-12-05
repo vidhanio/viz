@@ -475,9 +475,15 @@ async fn drive_session(
                 };
                 match driver.accept(incoming).await {
                     Ok(Some(change)) => {
+                        let removed = match &change {
+                            Change::ThreadRemoved { thread } => Some(*thread),
+                            _ => None,
+                        };
                         let generation = match &change {
                             Change::Git { .. } => git_watched.map_or_else(Ticket::default, |(_, g)| g),
-                            Change::Thread { .. } | Change::ThreadSnapshot { .. } => thread_gen,
+                            Change::Thread { .. }
+                            | Change::ThreadSnapshot { .. }
+                            | Change::ThreadRemoved { .. } => thread_gen,
                             _ => Ticket::default(),
                         };
                         on_event(SessionEvent::Change {
@@ -485,6 +491,15 @@ async fn drive_session(
                             generation,
                             change,
                         });
+                        if let Some(thread) = removed {
+                            if *selected == Some(thread) {
+                                *selected = None;
+                                thread_gen = Ticket::default();
+                            }
+                            if git_watched.is_some_and(|(watched, _)| watched == thread) {
+                                git_watched = None;
+                            }
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => return Ended::Lost(error),

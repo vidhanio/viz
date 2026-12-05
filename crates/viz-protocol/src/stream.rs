@@ -72,6 +72,11 @@ pub enum ThreadChange {
     Reset,
     State(Box<ThreadState>),
     Live(LiveDelta),
+    /// The subscription's cursor advanced without an in-scope change.
+    ///
+    /// Sent with a journal watermark so an idle watch remains resumable after
+    /// its own records have been pruned, without resending unrelated changes.
+    Cursor,
 }
 
 /// Subscribe to the workspace directory.

@@ -222,6 +222,29 @@ struct Session<'a> {
     tickets: Ticket,
 }
 
+/// Whether `change`, tagged with watch `generation`, belongs to the current
+/// watch; a baseline for the requested watch makes it current.
+fn is_current(watch: &mut WatchPhase, change: &Change, generation: Ticket) -> bool {
+    match change {
+        Change::ThreadSnapshot { thread, .. } | Change::Thread { thread, .. } => {
+            let baseline = matches!(change, Change::ThreadSnapshot { .. });
+            watch.accept(
+                ThreadWatch {
+                    thread: *thread,
+                    generation,
+                },
+                baseline,
+            )
+        }
+        Change::ThreadRemoved { thread } => watch.remove(ThreadWatch {
+            thread: *thread,
+            generation,
+        }),
+        Change::Git { .. } => watch.latest().map(|watch| watch.generation) == Some(generation),
+        Change::WorkspaceSnapshot(_) | Change::Workspace { .. } | Change::Harnesses => true,
+    }
+}
+
 impl Session<'_> {
     async fn run(mut self) -> Result<(), TuiError> {
         let (outcomes_tx, mut outcomes) = mpsc::unbounded_channel();
@@ -460,20 +483,7 @@ impl Session<'_> {
     /// Whether `change`, tagged with watch `generation`, belongs to the
     /// current watch; a baseline for the requested watch makes it current.
     fn is_current(&mut self, change: &Change, generation: Ticket) -> bool {
-        match change {
-            Change::ThreadSnapshot { thread, .. } | Change::Thread { thread, .. } => {
-                let baseline = matches!(change, Change::ThreadSnapshot { .. });
-                let watch = ThreadWatch {
-                    thread: *thread,
-                    generation,
-                };
-                self.watch.accept(watch, baseline)
-            }
-            Change::Git { .. } => {
-                self.watch.latest().map(|watch| watch.generation) == Some(generation)
-            }
-            Change::WorkspaceSnapshot(_) | Change::Workspace { .. } | Change::Harnesses => true,
-        }
+        is_current(&mut self.watch, change, generation)
     }
 
     fn session_event(&mut self, event: SessionEvent) {
@@ -931,5 +941,38 @@ async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deleted_previous_watch_is_not_reopened_after_replacement_failure() {
+        let mut tickets = Ticket::default();
+        let deleted = ThreadWatch {
+            thread: ThreadId::from_u128(1),
+            generation: tickets.next(),
+        };
+        let replacement = ThreadWatch {
+            thread: ThreadId::from_u128(2),
+            generation: tickets.next(),
+        };
+        let mut phase = WatchPhase::Loading {
+            requested: replacement,
+            previous: Some(deleted),
+        };
+
+        assert!(is_current(
+            &mut phase,
+            &Change::ThreadRemoved {
+                thread: deleted.thread,
+            },
+            deleted.generation,
+        ));
+        assert_eq!(phase.live(), None);
+        assert!(phase.fail(replacement));
+        assert!(matches!(phase, WatchPhase::Closed));
     }
 }

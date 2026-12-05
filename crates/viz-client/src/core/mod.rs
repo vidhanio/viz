@@ -9,6 +9,7 @@ mod async_slot;
 pub mod codec;
 mod draft;
 mod overlay;
+mod revisions;
 mod scope;
 mod submission;
 mod thread_window;
@@ -17,6 +18,7 @@ pub use async_slot::AsyncSlot;
 pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
 pub use draft::{DraftWrite, DraftWrites, stage_prompt_attachments, thread_draft, write_draft};
 pub use overlay::{Overlay, PendingEdit};
+pub use revisions::{EntryRevisions, PendingHistory, RevisionWindow};
 pub use scope::{SessionId, ThreadWatch, WatchPhase};
 pub use submission::{
     AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint, submission_id,
@@ -35,9 +37,9 @@ use crate::Error;
 #[derive(Debug, Clone)]
 pub(crate) enum Command {
     WatchWorkspace(WatchWorkspace),
-    WatchThread(Watch),
+    WatchThread { request: Watch, recovery: bool },
     UnwatchThread(Unwatch),
-    WatchGit(WatchGit),
+    WatchGit { request: WatchGit, recovery: bool },
     UnwatchGit(UnwatchGit),
 }
 
@@ -48,16 +50,66 @@ pub(crate) enum Event {
     Disconnected,
     WatchWorkspace,
     WatchThread(ThreadId),
+    /// Re-establishes the selected thread after a lost sequence without a user
+    /// selection. A missing thread is reported as removed instead of fatal.
+    RecoverThread(ThreadId),
     WatchGit(ThreadId),
+    /// Re-establishes the checkout watch after a lost sequence. A missing
+    /// thread is reported as removed instead of fatal.
+    RecoverGit(ThreadId),
     UnwatchThread,
     WatchWorkspaceFailed(StreamId),
     WatchThreadFailed(StreamId),
     WatchGitFailed(StreamId),
     UnwatchGit,
+    /// The server no longer has the watched thread; its subscription is gone.
+    ThreadRemoved(ThreadId),
     WorkspaceSnapshot(Snapshot<WorkspaceSnapshot>),
     ThreadSnapshot(Box<Snapshot<ThreadSnapshot>>),
     GitSnapshot(GitSnapshot),
     Notification(Notification),
+}
+
+/// A queued recovery tied to the subscription stream that requested it.
+///
+/// The active watch can change before the recovery is applied, so the stream
+/// identity is rechecked immediately before converting it into an [`Event`].
+#[derive(Debug)]
+pub(crate) enum Deferred {
+    Workspace(StreamId),
+    Thread { thread: ThreadId, stream: StreamId },
+    Checkout { thread: ThreadId, stream: StreamId },
+    Harnesses,
+}
+
+impl Deferred {
+    pub(crate) fn is_current(&self, core: &Core) -> bool {
+        match self {
+            Self::Workspace(stream) => {
+                core.workspace
+                    .is_some_and(|cursor| cursor.stream == *stream)
+                    && core.pending_workspace.is_none()
+            }
+            Self::Thread { thread, stream } => core
+                .thread
+                .is_some_and(|(active, cursor)| active == *thread && cursor.stream == *stream),
+            Self::Checkout { thread, stream } => core
+                .git
+                .is_some_and(|(active, cursor)| active == *thread && cursor.stream == *stream),
+            Self::Harnesses => true,
+        }
+    }
+
+    pub(crate) const fn into_event(self) -> Event {
+        match self {
+            Self::Workspace(_) => Event::WatchWorkspace,
+            Self::Thread { thread, .. } => Event::RecoverThread(thread),
+            Self::Checkout { thread, .. } => Event::RecoverGit(thread),
+            Self::Harnesses => {
+                Event::Notification(Notification::HarnessesChanged(viz_protocol::Empty {}))
+            }
+        }
+    }
 }
 
 /// Accepted state changes for clients using their own application event loop.
@@ -75,6 +127,10 @@ pub enum Change {
     Thread {
         thread: ThreadId,
         change: ThreadChange,
+    },
+    /// The watched thread was deleted while its subscription was recovering.
+    ThreadRemoved {
+        thread: ThreadId,
     },
     Git {
         thread: ThreadId,
@@ -280,30 +336,10 @@ impl Core {
                 })
                 .into();
             }
-            Event::WatchThread(thread) => {
-                let cursor = self.cursor();
-                begin_watch(&mut self.thread, &mut self.previous_thread, thread, cursor);
-                return Command::WatchThread(Watch {
-                    thread,
-                    stream: cursor.stream,
-                    since: self
-                        .recovery
-                        .thread
-                        .as_ref()
-                        .filter(|(id, _, _)| *id == thread)
-                        .map(|(_, cursor, _)| *cursor),
-                })
-                .into();
-            }
-            Event::WatchGit(thread) => {
-                let cursor = self.cursor();
-                begin_watch(&mut self.git, &mut self.previous_git, thread, cursor);
-                return Command::WatchGit(WatchGit {
-                    thread,
-                    stream: cursor.stream,
-                })
-                .into();
-            }
+            Event::WatchThread(thread) => return self.watch_thread(thread, false),
+            Event::RecoverThread(thread) => return self.watch_thread(thread, true),
+            Event::WatchGit(thread) => return self.watch_git(thread, false),
+            Event::RecoverGit(thread) => return self.watch_git(thread, true),
             Event::WatchWorkspaceFailed(stream) => {
                 if self
                     .pending_workspace
@@ -317,6 +353,18 @@ impl Core {
             }
             Event::WatchGitFailed(stream) => {
                 rollback_watch(&mut self.git, &mut self.previous_git, stream);
+            }
+            Event::ThreadRemoved(thread) => {
+                self.recovery.thread = self
+                    .recovery
+                    .thread
+                    .take()
+                    .filter(|(id, _, _)| *id != thread);
+                self.thread = self.thread.filter(|(id, _)| *id != thread);
+                self.previous_thread = self.previous_thread.filter(|(id, _)| *id != thread);
+                self.git = self.git.filter(|(id, _)| *id != thread);
+                self.previous_git = self.previous_git.filter(|(id, _)| *id != thread);
+                return Change::ThreadRemoved { thread }.into();
             }
             Event::UnwatchThread => {
                 self.recovery.thread = None;
@@ -344,6 +392,38 @@ impl Core {
             Event::Notification(notification) => return self.notification(notification),
         }
         Transition::default()
+    }
+
+    fn watch_thread(&mut self, thread: ThreadId, recovery: bool) -> Transition {
+        let cursor = self.cursor();
+        begin_watch(&mut self.thread, &mut self.previous_thread, thread, cursor);
+        Command::WatchThread {
+            request: Watch {
+                thread,
+                stream: cursor.stream,
+                since: self
+                    .recovery
+                    .thread
+                    .as_ref()
+                    .filter(|(id, _, _)| *id == thread)
+                    .map(|(_, cursor, _)| *cursor),
+            },
+            recovery,
+        }
+        .into()
+    }
+
+    fn watch_git(&mut self, thread: ThreadId, recovery: bool) -> Transition {
+        let cursor = self.cursor();
+        begin_watch(&mut self.git, &mut self.previous_git, thread, cursor);
+        Command::WatchGit {
+            request: WatchGit {
+                thread,
+                stream: cursor.stream,
+            },
+            recovery,
+        }
+        .into()
     }
 
     fn git_snapshot(&mut self, snapshot: GitSnapshot) -> Transition {
@@ -405,28 +485,31 @@ impl Core {
         })
     }
 
-    pub(crate) fn lagged(&self, gap: &viz_rpc::NotificationGap) -> Vec<Event> {
+    pub(crate) fn lagged(&self, gap: &viz_rpc::NotificationGap) -> Vec<Deferred> {
         let mut events = Vec::new();
-        if self
-            .workspace
-            .is_some_and(|cursor| gap.affects(cursor.stream))
+        if let Some(cursor) = self.workspace
+            && gap.affects(cursor.stream)
         {
-            events.push(Event::WatchWorkspace);
+            events.push(Deferred::Workspace(cursor.stream));
         }
         if let Some((thread, cursor)) = self.thread
             && gap.affects(cursor.stream)
         {
-            events.push(Event::WatchThread(thread));
+            events.push(Deferred::Thread {
+                thread,
+                stream: cursor.stream,
+            });
         }
         if let Some((thread, cursor)) = self.git
             && gap.affects(cursor.stream)
         {
-            events.push(Event::WatchGit(thread));
+            events.push(Deferred::Checkout {
+                thread,
+                stream: cursor.stream,
+            });
         }
         if gap.harnesses {
-            events.push(Event::Notification(Notification::HarnessesChanged(
-                viz_protocol::Empty {},
-            )));
+            events.push(Deferred::Harnesses);
         }
         events
     }
@@ -445,6 +528,12 @@ impl Core {
                     }
                     Some(Acceptance::Apply) => {
                         self.recovery.directory_delta(delta.seq, &delta.change);
+                        // The server emits an empty workspace delta to advance
+                        // an idle watch. It changes no UI state, but it must
+                        // still move the replay cursor.
+                        if delta.change.is_empty() {
+                            return Transition::default();
+                        }
                         return Change::Workspace {
                             seq: delta.seq,
                             changes: delta.change,
@@ -482,9 +571,15 @@ impl Core {
                 });
                 if let Some((thread, outcome)) = matched {
                     match outcome {
-                        Acceptance::Resync => return self.apply(Event::WatchThread(thread)),
+                        Acceptance::Resync => return self.apply(Event::RecoverThread(thread)),
                         Acceptance::Apply => {
                             self.recovery.thread_delta(thread, delta.seq, &delta.change);
+                            // A cursor watermark only advances the replay
+                            // position. Emitting it as a UI change would run a
+                            // full reconciliation for an idle watch.
+                            if delta.change == ThreadChange::Cursor {
+                                return Transition::default();
+                            }
                             return Change::Thread {
                                 thread,
                                 change: delta.change,
@@ -514,5 +609,145 @@ impl Core {
             Notification::HarnessesChanged(_) => return Change::Harnesses.into(),
         }
         Transition::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{AttachmentCapabilities, JournalEpoch, ThreadState, ThreadStatus};
+
+    use super::*;
+    use crate::workspace::WorkspaceReplica;
+
+    const THREAD: ThreadId = ThreadId::from_u128(1);
+    const OTHER: ThreadId = ThreadId::from_u128(2);
+
+    fn thread_state() -> ThreadState {
+        ThreadState {
+            status: ThreadStatus::Idle,
+            harness: String::new(),
+            project: None,
+            worktree: None,
+            cwd: String::new(),
+            options: Vec::new(),
+            commands: Vec::new(),
+            attachments: AttachmentCapabilities { images: false },
+            live: None,
+            usage: None,
+            requests: Vec::new(),
+            requests_next: None,
+            queue: Vec::new(),
+            queue_next: None,
+            held: false,
+        }
+    }
+
+    fn deferred_git(stream: StreamId) -> Deferred {
+        Deferred::Checkout {
+            thread: THREAD,
+            stream,
+        }
+    }
+
+    #[test]
+    fn a_thread_cursor_advances_recovery_without_a_change() {
+        let epoch = JournalEpoch::from_u128(1);
+        let mut core = Core {
+            thread: Some((
+                THREAD,
+                Cursor {
+                    stream: StreamId(7),
+                    seq: Some(3),
+                },
+            )),
+            ..Core::default()
+        };
+        core.recovery
+            .install_thread(THREAD, JournalCursor { epoch, seq: 3 }, &thread_state());
+
+        let transition = core.apply(Event::Notification(Notification::ThreadDelta(Delta {
+            stream: StreamId(7),
+            base: 3,
+            seq: 9,
+            change: ThreadChange::Cursor,
+        })));
+
+        assert!(transition.change.is_none());
+        let (_, cursor, _) = core
+            .recovery
+            .thread
+            .as_ref()
+            .expect("installed thread recovery");
+        assert_eq!(*cursor, JournalCursor { epoch, seq: 9 });
+    }
+
+    #[test]
+    fn an_empty_workspace_delta_advances_recovery_without_a_change() {
+        let epoch = JournalEpoch::from_u128(1);
+        let mut core = Core {
+            workspace: Some(Cursor {
+                stream: StreamId(8),
+                seq: Some(2),
+            }),
+            ..Core::default()
+        };
+        core.recovery
+            .install_directory(JournalCursor { epoch, seq: 2 }, WorkspaceReplica::default());
+
+        let transition = core.apply(Event::Notification(Notification::WorkspaceDelta(Delta {
+            stream: StreamId(8),
+            base: 2,
+            seq: 9,
+            change: Vec::new(),
+        })));
+
+        assert!(transition.change.is_none());
+        let (cursor, _) = core
+            .recovery
+            .workspace
+            .as_ref()
+            .expect("installed workspace recovery");
+        assert_eq!(*cursor, JournalCursor { epoch, seq: 9 });
+    }
+
+    #[test]
+    fn a_checkout_recovery_is_stale_after_its_thread_is_removed() {
+        let mut core = Core {
+            git: Some((
+                THREAD,
+                Cursor {
+                    stream: StreamId(7),
+                    seq: Some(1),
+                },
+            )),
+            ..Core::default()
+        };
+        let deferred = deferred_git(StreamId(7));
+        assert!(deferred.is_current(&core));
+
+        core.apply(Event::ThreadRemoved(THREAD));
+
+        assert!(!deferred.is_current(&core));
+    }
+
+    #[test]
+    fn a_thread_recovery_is_stale_after_a_replacement_watch() {
+        let mut core = Core {
+            thread: Some((
+                THREAD,
+                Cursor {
+                    stream: StreamId(7),
+                    seq: Some(1),
+                },
+            )),
+            ..Core::default()
+        };
+        let deferred = Deferred::Thread {
+            thread: THREAD,
+            stream: StreamId(7),
+        };
+        core.apply(Event::WatchThread(OTHER));
+
+        assert!(!deferred.is_current(&core));
     }
 }

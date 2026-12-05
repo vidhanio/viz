@@ -80,6 +80,33 @@ impl WatchPhase {
         *self = self.live().map_or(Self::Closed, Self::Live);
         true
     }
+
+    /// Removes a watch whose thread was deleted. A matching predecessor is
+    /// dropped without cancelling a pending replacement; removing the
+    /// requested watch falls back to its predecessor, and removing the live
+    /// watch closes the phase.
+    pub fn remove(&mut self, watch: ThreadWatch) -> bool {
+        match self {
+            Self::Live(current) if *current == watch => {
+                *self = Self::Closed;
+                true
+            }
+            Self::Loading {
+                requested,
+                previous,
+            } if *requested == watch => {
+                *self = previous.map_or(Self::Closed, Self::Live);
+                true
+            }
+            Self::Loading { previous, .. }
+                if previous.as_ref().is_some_and(|previous| *previous == watch) =>
+            {
+                *previous = None;
+                true
+            }
+            Self::Closed | Self::Live(_) | Self::Loading { .. } => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +141,28 @@ mod tests {
             !phase.accept(old, true),
             "a stale baseline cannot revive it"
         );
+    }
+
+    #[test]
+    fn removing_the_predecessor_keeps_the_pending_replacement() {
+        let mut tickets = Ticket::default();
+        let old = ThreadWatch {
+            thread: ThreadId::from_u128(1),
+            generation: tickets.next(),
+        };
+        let new = ThreadWatch {
+            thread: ThreadId::from_u128(2),
+            generation: tickets.next(),
+        };
+        let mut phase = WatchPhase::Live(old);
+        phase.begin(new);
+
+        assert!(phase.remove(old));
+        assert_eq!(phase.requested(), Some(new));
+        assert_eq!(phase.live(), None);
+        assert!(phase.accept(new, true));
+        assert_eq!(phase.live(), Some(new));
+        assert!(phase.remove(new));
+        assert_eq!(phase.live(), None);
     }
 }

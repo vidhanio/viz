@@ -547,7 +547,8 @@ impl Desktop {
                         open.transcript = Transcript::default();
                         open.state = None;
                         open.loading = true;
-                        open.history_request = None;
+                        open.history = None;
+                        open.forget_revisions();
                         tx.focus("draft", false);
                         self.request_watch(thread, Some(tx));
                     }

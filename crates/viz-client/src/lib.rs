@@ -22,9 +22,9 @@ pub mod time;
 pub mod workspace;
 pub use viz_protocol as protocol;
 pub use viz_rpc::{
-    Client, Connection, DownloadedContent, Endpoint, Error, PeerIdentity, Report,
-    ResolveEndpointError, Result, SOCKET_IDLE_TIMEOUT, SOCKET_PING_INTERVAL, SOCKET_WRITE_TIMEOUT,
-    Socket, dial, report,
+    Client, Connection, DownloadedContent, Endpoint, Error, NotificationEvent, PeerIdentity,
+    Report, ResolveEndpointError, Result, SOCKET_IDLE_TIMEOUT, SOCKET_PING_INTERVAL,
+    SOCKET_WRITE_TIMEOUT, Socket, dial, report,
 };
 
 pub use crate::{

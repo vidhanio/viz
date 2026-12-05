@@ -516,6 +516,13 @@ impl Subscriptions {
                             .await?;
                         cursor.seq = record.seq;
                     }
+                    // A committed deletion is final for this watch. Keep the
+                    // reset enqueued for the client but release the lease;
+                    // otherwise deleted threads exhaust the control-request
+                    // slots and later watches fail unavailable.
+                    if matches!(record.binding, BindingChange::Removed) {
+                        self.watches.remove(&thread);
+                    }
                 }
             },
             Change::Watermark(seq) => {
@@ -533,6 +540,24 @@ impl Subscriptions {
                         )?)
                         .await?;
                     watch.seq = seq;
+                }
+                // Records published before this watermark have already been
+                // sent to each watch. Advance idle thread cursors now so a
+                // reconnect can resume even when their journal rows have been
+                // pruned by later unrelated activity.
+                for watch in self.watches.values_mut() {
+                    if seq > watch.cursor.seq {
+                        notes
+                            .send(delta_frame(
+                                "thread.delta",
+                                watch.cursor.stream,
+                                watch.cursor.seq,
+                                seq,
+                                &ThreadChange::Cursor,
+                            )?)
+                            .await?;
+                        watch.cursor.seq = seq;
+                    }
                 }
             }
             Change::Live { thread, update } => {

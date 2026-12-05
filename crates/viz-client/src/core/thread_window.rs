@@ -32,7 +32,7 @@ impl ThreadReplay {
                     }
                 }
                 ThreadChange::State(state) => self.state = *state,
-                ThreadChange::Live(_) | ThreadChange::Reset => {}
+                ThreadChange::Live(_) | ThreadChange::Reset | ThreadChange::Cursor => {}
             }
         }
     }

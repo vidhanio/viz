@@ -4,14 +4,15 @@
 use std::collections::{BTreeMap, HashMap};
 
 use viz_client::{
+    core::{EntryRevisions, PendingHistory},
     protocol::{
-        EntryAnchor, EntryId, GitBranch, Harness, Project, ThreadId, ThreadState, ThreadSummary,
-        Worktree,
+        Entry, EntryAnchor, EntryId, GitBranch, Harness, Project, ThreadId, ThreadState,
+        ThreadSummary, Worktree,
     },
     workspace::WorkspaceReplica,
 };
 
-use super::{AsyncSlot, composer_state::DraftData, transcript::Transcript};
+use super::{AsyncSlot, Ticket, composer_state::DraftData, transcript::Transcript};
 
 /// A Git project's branches and worktrees loaded on demand for checkout menus.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,13 +35,58 @@ pub struct OpenThread {
     pub loading: bool,
     /// Detached search window while the watched transcript continues updating.
     pub history: Option<HistoryWindow>,
-    /// Anchor of the outstanding viewport request.
-    pub history_request: Option<(EntryAnchor, super::Ticket)>,
+    /// Outstanding viewport request and the revisions observed while waiting.
+    pending_history: Option<PendingHistory>,
     /// Per-attachment inline preview fetch lifecycle, keyed by attachment id.
     ///
     /// Decoded GPU textures live outside the pure model in `ShellWidgets`,
     /// strictly scoped to the active open thread.
     pub media_slots: HashMap<String, AsyncSlot<()>>,
+    /// Newest committed revisions for entries in this thread's transcript
+    /// windows. Owned by the open thread so replacing it drops the whole
+    /// index.
+    pub revisions: EntryRevisions,
+}
+
+impl OpenThread {
+    /// Starts retaining revisions for a history page request.
+    pub fn begin_history(&mut self, anchor: EntryAnchor, ticket: Ticket) {
+        self.pending_history = Some(PendingHistory::new(anchor, ticket));
+    }
+
+    /// The outstanding history page request, if any.
+    #[must_use]
+    pub const fn pending_history(&self) -> Option<&PendingHistory> {
+        self.pending_history.as_ref()
+    }
+
+    /// Drops the outstanding request and its request-scoped revisions.
+    pub fn cancel_history(&mut self) {
+        self.pending_history = None;
+    }
+
+    /// Drops every revision index for a transcript that is being replaced.
+    pub fn forget_revisions(&mut self) {
+        self.cancel_history();
+        self.revisions.forget();
+    }
+
+    /// Retains revisions for installed windows and an outstanding page.
+    pub fn observe_entries(&mut self, entries: &[Entry]) {
+        self.revisions.observe(entries);
+        if let Some(pending) = &mut self.pending_history {
+            pending.observe(entries);
+        }
+    }
+
+    /// Reconciles a page against installed windows and the outstanding request.
+    pub fn reconcile_page(&self, entries: &mut [Entry]) {
+        if let Some(pending) = &self.pending_history {
+            pending.reconcile(&self.revisions, entries);
+        } else {
+            self.revisions.reconcile(entries);
+        }
+    }
 }
 
 /// Search-centered transcript and its exclusive forward cursor.
@@ -134,6 +180,13 @@ impl EnvState {
         }
     }
 
+    /// Cancels the open thread's outstanding history page request.
+    pub fn cancel_pending_history(&mut self) {
+        if let Some((_, open)) = &mut self.open_thread {
+            open.cancel_history();
+        }
+    }
+
     /// Inserts a checkout slot for `project` while keeping [`Self::checkouts`]
     /// bounded to [`MAX_CHECKOUT_CACHE`].
     pub fn insert_checkout(&mut self, project: String, slot: AsyncSlot<Checkouts>) {
@@ -220,5 +273,60 @@ impl EnvState {
             .open_thread
             .get_or_insert_with(|| (id, OpenThread::default()))
             .1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_client::{
+        core::RevisionWindow,
+        protocol::{Entry, EntryData, EntryId, Prompt},
+    };
+
+    use super::*;
+
+    const FIRST: ThreadId = ThreadId::from_u128(1);
+    const SECOND: ThreadId = ThreadId::from_u128(2);
+    const ENTRY: EntryId = EntryId::from_u128(3);
+
+    fn entry(rev: u64) -> Entry {
+        Entry {
+            id: ENTRY,
+            rev,
+            full: None,
+            data: EntryData::Prompt {
+                prompt: Prompt::new("text"),
+            },
+        }
+    }
+
+    #[test]
+    fn replacing_the_open_thread_drops_its_revision_index() {
+        let mut cache = EnvState::default();
+        {
+            let open = cache.open_thread_mut(FIRST);
+            open.revisions
+                .set_window(RevisionWindow::Transcript, [ENTRY]);
+            open.revisions.observe([&entry(1)]);
+        }
+        // A normal selection installs the new thread before a reset can call
+        // `retain_open_thread`; dropping the old OpenThread must own cleanup.
+        cache.open_thread_mut(SECOND);
+        let open = cache.open_thread_mut(FIRST);
+        let mut page = [entry(0)];
+
+        assert!(!open.revisions.reconcile(&mut page));
+    }
+
+    #[test]
+    fn closing_a_history_window_releases_its_revisions() {
+        let mut cache = EnvState::default();
+        let open = cache.open_thread_mut(FIRST);
+        open.revisions.set_window(RevisionWindow::History, [ENTRY]);
+        open.revisions.observe([&entry(1)]);
+        open.revisions.clear_window(RevisionWindow::History);
+        let mut page = [entry(0)];
+
+        assert!(!open.revisions.reconcile(&mut page));
     }
 }

@@ -1,19 +1,19 @@
 //! JSON-RPC and binary transfers on one WebSocket.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex, atomic::AtomicU64},
 };
 
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{ContentResponse, decode_content_frame_offset, rpc::Response};
 
 use crate::{
     Endpoint, Error, PeerIdentity, Result,
-    protocol::{Hello, Method, Notification, StreamId},
+    protocol::{Hello, Method, Notification, StreamId, ThreadChange},
     transport::{self, Pending, RpcReply, Transport},
 };
 
@@ -55,39 +55,63 @@ pub struct Connection {
     pub same_host: bool,
 }
 
-/// Dropped notification identities. A pathological number of distinct stale
-/// identities can be coalesced into one invalidation.
+/// Dropped notification identities.
 #[derive(Debug, Default)]
 pub struct NotificationGap {
     streams: HashSet<StreamId>,
-    all: bool,
     pub harnesses: bool,
 }
 
 impl NotificationGap {
-    fn record(&mut self, note: Notification) {
-        let stream = match note {
-            Notification::WorkspaceDelta(delta) => delta.stream,
-            Notification::ThreadDelta(delta) => delta.stream,
-            Notification::GitDelta(delta) => delta.stream,
-            Notification::HarnessesChanged(_) => {
-                self.harnesses = true;
-                return;
-            }
+    /// Records a dropped frame.
+    ///
+    /// Returns whether the gap exceeded its bound. The caller must then end
+    /// this notification stream and reconnect so every subscription is rebuilt
+    /// from a fresh baseline.
+    fn record(&mut self, note: &Notification) -> bool {
+        let Some(stream) = note_stream(note) else {
+            self.harnesses = true;
+            return false;
         };
-        if !self.all {
-            self.streams.insert(stream);
-            if self.streams.len() > NOTIFICATION_CAPACITY {
-                self.streams.clear();
-                self.all = true;
-            }
-        }
+        self.streams.insert(stream);
+        self.streams.len() > NOTIFICATION_CAPACITY
     }
 
     /// Whether an update for this stream may have been dropped.
     #[must_use]
     pub fn affects(&self, stream: StreamId) -> bool {
-        self.all || self.streams.contains(&stream)
+        self.streams.contains(&stream)
+    }
+
+    /// Whether this queued update belongs to a subscription being replaced.
+    fn discards(&self, note: &Notification) -> bool {
+        note_stream(note).is_some_and(|stream| self.affects(stream))
+    }
+
+    /// Retires every subscription this gap invalidated. A stream ID identifies
+    /// one subscription, so a caller that repairs the gap must choose a new
+    /// one; notes still in flight for the lost subscription are not updates
+    /// the caller can apply.
+    fn retire(&self, retired: &mut HashSet<StreamId>) {
+        retired.extend(self.streams.iter().copied());
+    }
+}
+
+const fn note_stream(note: &Notification) -> Option<StreamId> {
+    match note {
+        Notification::WorkspaceDelta(delta) => Some(delta.stream),
+        Notification::ThreadDelta(delta) => Some(delta.stream),
+        Notification::GitDelta(delta) => Some(delta.stream),
+        Notification::HarnessesChanged(_) => None,
+    }
+}
+
+/// Whether a frame only advances its subscription's resume cursor.
+const fn cursor_only(note: &Notification) -> bool {
+    match note {
+        Notification::WorkspaceDelta(delta) => delta.change.is_empty(),
+        Notification::ThreadDelta(delta) => matches!(delta.change, ThreadChange::Cursor),
+        Notification::GitDelta(_) | Notification::HarnessesChanged(_) => false,
     }
 }
 
@@ -97,32 +121,221 @@ pub enum NotificationEvent {
     Lagged(NotificationGap),
 }
 
+/// Queued subscription updates for one connection.
+///
+/// A stream reported through [`NotificationEvent::Lagged`] is retired: its
+/// notes are discarded from then on. Resubscribing requires a new stream ID,
+/// because notes already in flight for the lost subscription cannot be
+/// distinguished from a continuation of its sequence.
 #[derive(Debug)]
 pub struct Notifications {
-    inbox: mpsc::Receiver<Notification>,
-    dropped: Arc<Mutex<NotificationGap>>,
+    queue: Arc<NotificationQueue>,
 }
 
 impl Notifications {
     /// Reads the next notification or invalidation. The queue can lag while
     /// RPC replies continue to be routed independently.
+    ///
+    /// Returns `None` when the connection closes or when notification gap
+    /// bookkeeping exceeds its bounds. In the latter case the caller must
+    /// reconnect to rebuild every subscription; no partially valid
+    /// notifications remain.
     pub async fn recv(&mut self) -> Option<NotificationEvent> {
-        {
-            let mut gap = self
-                .dropped
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if gap.all || gap.harnesses || !gap.streams.is_empty() {
-                return Some(NotificationEvent::Lagged(std::mem::take(&mut *gap)));
+        loop {
+            let ready = self.queue.ready.notified();
+            match self.poll() {
+                QueuePoll::Event(event) => return Some(event),
+                QueuePoll::Closed => return None,
+                QueuePoll::Waiting => ready.await,
             }
         }
-        self.inbox.recv().await.map(NotificationEvent::Note)
+    }
+
+    fn poll(&self) -> QueuePoll {
+        let mut state = self.queue.lock();
+        if state.reconnect {
+            return QueuePoll::Closed;
+        }
+        if state.gap_pending() {
+            return QueuePoll::Event(NotificationEvent::Lagged(std::mem::take(&mut state.gap)));
+        }
+        state.notes.pop_front().map_or_else(
+            || {
+                if state.closed {
+                    QueuePoll::Closed
+                } else {
+                    QueuePoll::Waiting
+                }
+            },
+            |note| QueuePoll::Event(NotificationEvent::Note(note)),
+        )
     }
 }
 
+enum QueuePoll {
+    Event(NotificationEvent),
+    Waiting,
+    Closed,
+}
+
+/// Everything admitted into the bounded notification queue.
+#[derive(Debug, Default)]
+struct QueueState {
+    notes: VecDeque<Notification>,
+    /// Streams a gap invalidated. Notes for them may still be in flight and
+    /// must never be mistaken for a later subscription's sequence.
+    retired: HashSet<StreamId>,
+    gap: NotificationGap,
+    closed: bool,
+    /// Notification gap bookkeeping exceeded its bounds. Deliver no notes;
+    /// the caller must reconnect and rebuild every subscription from fresh
+    /// baselines.
+    reconnect: bool,
+}
+
+impl QueueState {
+    fn gap_pending(&self) -> bool {
+        self.gap.harnesses || !self.gap.streams.is_empty()
+    }
+
+    fn retires(&self, note: &Notification) -> bool {
+        note_stream(note).is_some_and(|stream| self.retired.contains(&stream))
+    }
+
+    fn require_reconnect(&mut self) {
+        self.reconnect = true;
+        self.notes.clear();
+        self.retired.clear();
+        self.gap = NotificationGap::default();
+    }
+
+    /// Advances the trailing queued cursor-only frame for this stream to this
+    /// frame's sequence, preserving the queued frame's base so the receiver
+    /// can skip directly to the newest resume position.
+    ///
+    /// Cursor-only frames do not change model state. Coalescing them after the
+    /// last state-bearing frame for a stream keeps the queue bounded without
+    /// dropping any state change or breaking sequence acceptance.
+    fn coalesce_cursor(&mut self, note: &Notification) -> bool {
+        if !cursor_only(note) {
+            return false;
+        }
+        let Some(stream) = note_stream(note) else {
+            return false;
+        };
+        let Some(queued) = self
+            .notes
+            .iter_mut()
+            .rfind(|queued| note_stream(queued) == Some(stream))
+        else {
+            return false;
+        };
+        match (queued, note) {
+            (Notification::WorkspaceDelta(queued), Notification::WorkspaceDelta(note))
+                if queued.change.is_empty() && note.base == queued.seq && note.seq > queued.seq =>
+            {
+                queued.seq = note.seq;
+            }
+            (Notification::ThreadDelta(queued), Notification::ThreadDelta(note))
+                if matches!(queued.change, ThreadChange::Cursor)
+                    && note.base == queued.seq
+                    && note.seq > queued.seq =>
+            {
+                queued.seq = note.seq;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+struct NotificationQueue {
+    state: Mutex<QueueState>,
+    ready: Notify,
+    capacity: usize,
+}
+
+impl NotificationQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(QueueState::default()),
+            ready: Notify::new(),
+            capacity,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
 struct NotificationSender {
-    queue: mpsc::Sender<Notification>,
-    dropped: Arc<Mutex<NotificationGap>>,
+    queue: Arc<NotificationQueue>,
+    /// Whether this connection accepts subscription notifications. Peers only
+    /// carry replies, but their sender still closes the queue on disconnect.
+    deliver: bool,
+}
+
+impl NotificationSender {
+    fn push(&self, note: Notification) {
+        let mut state = self.queue.lock();
+        if state.closed || state.reconnect || state.retires(&note) {
+            return;
+        }
+        if state.coalesce_cursor(&note) {
+            return;
+        }
+        if state.notes.len() < self.queue.capacity {
+            state.notes.push_back(note);
+            drop(state);
+            self.queue.ready.notify_one();
+            return;
+        }
+        // The queue is full. Remember which subscriptions lost a frame and
+        // purge already-queued frames for them atomically with admission, so
+        // the surviving stream keeps its FIFO order and bounded storage.
+        if state.gap.record(&note) {
+            // A distinct-stream gap cannot be represented without retaining
+            // every stream ID. End the notification stream instead of silently
+            // dropping updates; the connection-level reconnect rebuilds every
+            // active subscription from fresh baselines.
+            state.require_reconnect();
+            drop(state);
+            self.queue.ready.notify_one();
+            return;
+        }
+        {
+            let QueueState {
+                notes,
+                retired,
+                gap,
+                closed: _,
+                reconnect: _,
+            } = &mut *state;
+            gap.retire(retired);
+            notes.retain(|note| !gap.discards(note));
+        }
+        // A sequence of small gaps can accumulate every distinct stream it
+        // retires. Bound that bookkeeping too; once it cannot be represented,
+        // reconnect and rebuild instead of growing state for the connection's
+        // lifetime.
+        if state.retired.len() > NOTIFICATION_CAPACITY {
+            state.require_reconnect();
+        }
+        drop(state);
+        self.queue.ready.notify_one();
+    }
+}
+
+impl Drop for NotificationSender {
+    fn drop(&mut self) {
+        self.queue.lock().closed = true;
+        self.queue.ready.notify_one();
+    }
 }
 
 const _: () = {
@@ -168,18 +381,17 @@ impl Client {
         environment: Option<&str>,
         peer: Option<PeerIdentity<'_>>,
     ) -> Result<Connection> {
-        let (queue, inbox) = mpsc::channel(NOTIFICATION_CAPACITY);
-        let dropped = Arc::new(Mutex::new(NotificationGap::default()));
+        let queue = NotificationQueue::new(NOTIFICATION_CAPACITY);
         let notifications = Notifications {
-            inbox,
-            dropped: Arc::clone(&dropped),
+            queue: Arc::clone(&queue),
         };
-        let notify_tx = peer
-            .is_none()
-            .then_some(NotificationSender { queue, dropped });
+        let notify_tx = NotificationSender {
+            queue,
+            deliver: peer.is_none(),
+        };
         let (transport, hello) =
             Transport::connect(endpoint, environment, peer, move |message, pending| {
-                dispatch(message, pending, notify_tx.as_ref())
+                dispatch(message, pending, &notify_tx)
             })
             .await?;
         let client = Self {
@@ -264,7 +476,7 @@ impl Client {
 fn dispatch(
     message: Message,
     pending: &Pending<u64, Reply>,
-    notifications: Option<&NotificationSender>,
+    notifications: &NotificationSender,
 ) -> bool {
     let text = match message {
         Message::Text(text) => text,
@@ -302,21 +514,9 @@ fn dispatch(
         let reply = serde_json::from_value::<Response<'_, Value>>(value)
             .map(|reply| reply.payload.into_result());
         pending.resolve(&id, Reply::Rpc(reply));
-    } else if let Some(notifications) = notifications
-        && value.get("method").is_some()
-    {
+    } else if notifications.deliver && value.get("method").is_some() {
         match serde_json::from_value(value) {
-            Ok(notification) => {
-                let mut gap = notifications
-                    .dropped
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Err(mpsc::error::TrySendError::Full(dropped)) =
-                    notifications.queue.try_send(notification)
-                {
-                    gap.record(dropped);
-                }
-            }
+            Ok(notification) => notifications.push(notification),
             Err(error) => tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "ignoring unknown notification"
@@ -324,4 +524,252 @@ fn dispatch(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{Delta, ThreadChange, WorkspaceChange};
+
+    use super::*;
+
+    fn note(stream: u64, seq: u64) -> Notification {
+        Notification::ThreadDelta(Delta {
+            stream: StreamId(stream),
+            base: seq - 1,
+            seq,
+            change: ThreadChange::Reset,
+        })
+    }
+
+    fn thread_cursor(stream: u64, base: u64, seq: u64) -> Notification {
+        Notification::ThreadDelta(Delta {
+            stream: StreamId(stream),
+            base,
+            seq,
+            change: ThreadChange::Cursor,
+        })
+    }
+
+    fn workspace_cursor(stream: u64, base: u64, seq: u64) -> Notification {
+        Notification::WorkspaceDelta(Delta {
+            stream: StreamId(stream),
+            base,
+            seq,
+            change: Vec::new(),
+        })
+    }
+
+    fn workspace_change(stream: u64, base: u64, seq: u64) -> Notification {
+        Notification::WorkspaceDelta(Delta {
+            stream: StreamId(stream),
+            base,
+            seq,
+            change: vec![WorkspaceChange::Resync],
+        })
+    }
+
+    fn queue(capacity: usize) -> (Arc<NotificationQueue>, Notifications, NotificationSender) {
+        let queue = NotificationQueue::new(capacity);
+        (
+            Arc::clone(&queue),
+            Notifications {
+                queue: Arc::clone(&queue),
+            },
+            NotificationSender {
+                queue,
+                deliver: true,
+            },
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gap_discards_only_queued_updates_for_lost_streams() {
+        let (_queue, mut notifications, sender) = queue(4);
+        for (stream, seq) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+            sender.push(note(stream, seq));
+        }
+        // The queue is full; admitting this frame records a gap for stream 1
+        // and purges the frames already queued for it.
+        sender.push(note(1, 3));
+        // Retired traffic is rejected immediately instead of refilling the
+        // queue while the consumer recovers.
+        sender.push(note(1, 4));
+        sender.push(note(2, 3));
+
+        let Some(NotificationEvent::Lagged(gap)) = notifications.recv().await else {
+            panic!("expected a lag marker");
+        };
+        assert!(gap.affects(StreamId(1)));
+        assert!(!gap.affects(StreamId(2)));
+
+        for seq in [1, 2, 3] {
+            let Some(NotificationEvent::Note(Notification::ThreadDelta(delta))) =
+                notifications.recv().await
+            else {
+                panic!("expected the preserved update for stream 2");
+            };
+            assert_eq!((delta.stream, delta.seq), (StreamId(2), seq));
+        }
+        drop(sender);
+        assert!(notifications.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retired_traffic_does_not_displace_a_replacement_preview() {
+        let (_queue, mut notifications, sender) = queue(2);
+        sender.push(note(1, 1));
+        sender.push(note(2, 1));
+        // Overflow a third subscription, then keep sending retired stream 1
+        // traffic and a replacement stream 3 preview before the consumer reads.
+        sender.push(note(1, 2));
+        for seq in 3..10 {
+            sender.push(note(1, seq));
+        }
+        sender.push(note(3, 1));
+
+        let Some(NotificationEvent::Lagged(gap)) = notifications.recv().await else {
+            panic!("expected a lag marker");
+        };
+        assert!(gap.affects(StreamId(1)));
+
+        let mut streams = Vec::new();
+        while let Some(event) = notifications.recv().await {
+            let NotificationEvent::Note(Notification::ThreadDelta(delta)) = event else {
+                panic!("a second gap displaced the replacement preview");
+            };
+            streams.push(delta.stream);
+            if delta.stream == StreamId(3) {
+                break;
+            }
+        }
+        assert_eq!(streams, [StreamId(2), StreamId(3)]);
+        drop(sender);
+        assert!(notifications.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cursor_only_frames_coalesce_without_filling_the_queue() {
+        let (_queue, mut notifications, sender) = queue(2);
+        // Two idle watches advance together. Without coalescing, the second
+        // pair overflows this queue even though neither frame changes state.
+        for seq in 1..=600 {
+            sender.push(thread_cursor(1, seq - 1, seq));
+            sender.push(workspace_cursor(2, seq - 1, seq));
+        }
+
+        let Some(NotificationEvent::Note(Notification::ThreadDelta(thread))) =
+            notifications.recv().await
+        else {
+            panic!("expected the coalesced thread cursor");
+        };
+        assert_eq!(
+            (thread.stream, thread.base, thread.seq),
+            (StreamId(1), 0, 600)
+        );
+        assert_eq!(thread.change, ThreadChange::Cursor);
+
+        let Some(NotificationEvent::Note(Notification::WorkspaceDelta(workspace))) =
+            notifications.recv().await
+        else {
+            panic!("expected the coalesced workspace cursor");
+        };
+        assert_eq!(
+            (workspace.stream, workspace.base, workspace.seq),
+            (StreamId(2), 0, 600)
+        );
+        assert_eq!(workspace.change, Vec::new());
+
+        drop(sender);
+        assert!(notifications.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cursor_only_frames_do_not_coalesce_across_state_or_gaps() {
+        let (_queue, mut notifications, sender) = queue(8);
+        sender.push(thread_cursor(1, 0, 1));
+        sender.push(note(1, 2));
+        sender.push(thread_cursor(1, 2, 3));
+        // Only the trailing cursor can advance: the reset frame still has to
+        // arrive at its own sequence before the cursor skips to four.
+        sender.push(thread_cursor(1, 3, 4));
+        sender.push(thread_cursor(1, 5, 6));
+        drop(sender);
+
+        let mut deltas = Vec::new();
+        while let Some(event) = notifications.recv().await {
+            let NotificationEvent::Note(Notification::ThreadDelta(delta)) = event else {
+                panic!("expected a thread delta");
+            };
+            deltas.push((delta.base, delta.seq, delta.change));
+        }
+        assert_eq!(
+            deltas,
+            [
+                (0, 1, ThreadChange::Cursor),
+                (1, 2, ThreadChange::Reset),
+                (2, 4, ThreadChange::Cursor),
+                (5, 6, ThreadChange::Cursor),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspace_cursors_do_not_coalesce_across_state() {
+        let (_queue, mut notifications, sender) = queue(8);
+        sender.push(workspace_cursor(1, 0, 1));
+        sender.push(workspace_change(1, 1, 2));
+        sender.push(workspace_cursor(1, 2, 3));
+        sender.push(workspace_cursor(1, 3, 4));
+        drop(sender);
+
+        let mut deltas = Vec::new();
+        while let Some(event) = notifications.recv().await {
+            let NotificationEvent::Note(Notification::WorkspaceDelta(delta)) = event else {
+                panic!("expected a workspace delta");
+            };
+            deltas.push((delta.base, delta.seq, delta.change));
+        }
+        assert_eq!(
+            deltas,
+            [
+                (0, 1, Vec::new()),
+                (1, 2, vec![WorkspaceChange::Resync]),
+                (2, 4, Vec::new()),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn accumulated_retired_streams_end_the_notification_stream() {
+        let (_queue, mut notifications, sender) = queue(1);
+        sender.push(note(1, 1));
+        for stream in 2..=NOTIFICATION_CAPACITY as u64 {
+            sender.push(note(stream, 1));
+        }
+        let Some(NotificationEvent::Lagged(gap)) = notifications.recv().await else {
+            panic!("expected a lag marker");
+        };
+        assert!(!gap.affects(StreamId(1)));
+
+        // The first gap retired 1023 distinct streams but preserved stream 1.
+        // Two more distinct streams exceed the same retirement bound even
+        // though each individual gap is small.
+        sender.push(note(NOTIFICATION_CAPACITY as u64 + 1, 1));
+        sender.push(note(NOTIFICATION_CAPACITY as u64 + 2, 1));
+        assert!(notifications.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn too_many_distinct_gaps_end_the_notification_stream() {
+        let (_queue, mut notifications, sender) = queue(1);
+        sender.push(note(1, 1));
+        for stream in 2..=(NOTIFICATION_CAPACITY as u64 + 2) {
+            sender.push(note(stream, 1));
+        }
+        // The bounded gap identity set cannot describe every lost stream, so
+        // the queue closes rather than silently admitting late traffic.
+        assert!(notifications.recv().await.is_none());
+        sender.push(note(1, 2));
+        assert!(notifications.recv().await.is_none());
+    }
 }

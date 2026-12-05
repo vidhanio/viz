@@ -6,8 +6,9 @@ use std::{mem, ops::Range, path::PathBuf};
 use rune::Tx;
 use viz_client::{
     Client,
+    core::RevisionWindow,
     protocol::{
-        CancelChild, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
+        CancelChild, ContentVariant, Entry, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
         FileContent, FileRoot, LineWindow, ListEntries, ReadFile, SendInput, ThreadId, VizUri,
         limits,
     },
@@ -118,7 +119,8 @@ impl Desktop {
         {
             let open = self.model.cache_mut().open_thread_mut(thread);
             open.history = None;
-            open.history_request = None;
+            open.cancel_history();
+            open.revisions.clear_window(RevisionWindow::History);
             self.model.timeline.bump_fold_rev();
             self.end_history_recall();
         }
@@ -196,10 +198,7 @@ impl Desktop {
                 self.model.history_request(),
                 Some(EntryAnchor::Around { .. })
             ) {
-                self.model
-                    .cache_mut()
-                    .open_thread_mut(thread)
-                    .history_request = None;
+                self.finish_history_request(thread);
             }
             self.reveal_message_direct(thread, target, tx);
         } else if self.model.connected() {
@@ -222,10 +221,7 @@ impl Desktop {
         };
         let ticket = self.model.ticket();
         let generation = watch.generation;
-        self.model
-            .cache_mut()
-            .open_thread_mut(thread)
-            .history_request = Some((anchor, ticket));
+        self.begin_history_request(thread, anchor, ticket);
         let sent = self.spawn_rpc(
             move |live| async move {
                 live.client
@@ -244,38 +240,70 @@ impl Desktop {
                     return;
                 }
                 let page = res.ok();
-                desktop.apply_history_loaded_direct(thread, (anchor, ticket), page, tx);
+                desktop.apply_history_loaded_direct(thread, anchor, ticket, page, tx);
             },
         );
         if !sent {
-            self.model
-                .cache_mut()
-                .open_thread_mut(thread)
-                .history_request = None;
+            self.finish_history_request(thread);
         }
+    }
+
+    /// Records an outstanding history read and retains every revision the
+    /// thread watch delivers until that page is installed.
+    fn begin_history_request(&mut self, thread: ThreadId, anchor: EntryAnchor, ticket: Ticket) {
+        self.model
+            .cache_mut()
+            .open_thread_mut(thread)
+            .begin_history(anchor, ticket);
+    }
+
+    /// Drops the outstanding request and its request-scoped revisions.
+    fn finish_history_request(&mut self, thread: ThreadId) {
+        let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) else {
+            return;
+        };
+        open.cancel_history();
+    }
+
+    /// Replaces the revision index's window references with the entries the
+    /// open thread currently shows, retaining the revisions the page used.
+    fn sync_revision_windows(&mut self, thread: ThreadId, page: &[Entry]) {
+        let Some((transcript, history)) = self.model.cache().open_thread(thread).map(|open| {
+            (
+                open.transcript.entry_ids().collect::<Vec<_>>(),
+                open.history
+                    .as_ref()
+                    .map(|window| window.transcript.entry_ids().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
+        }) else {
+            return;
+        };
+        let open = self.model.cache_mut().open_thread_mut(thread);
+        open.revisions
+            .set_window(RevisionWindow::Transcript, transcript);
+        open.revisions.set_window(RevisionWindow::History, history);
+        open.revisions.observe(page);
     }
 
     fn apply_history_loaded_direct(
         &mut self,
         thread: ThreadId,
-        request: (EntryAnchor, Ticket),
+        anchor: EntryAnchor,
+        ticket: Ticket,
         page: Option<EntryPage>,
         tx: &mut Tx,
     ) {
-        if self.model.selection.selected() != Some(thread)
-            || self
-                .model
-                .open_thread()
-                .and_then(|open| open.history_request)
-                != Some(request)
-        {
+        let matches = self
+            .model
+            .open_thread()
+            .and_then(|open| open.pending_history())
+            .is_some_and(|pending| pending.matches(anchor, ticket));
+        if self.model.selection.selected() != Some(thread) || !matches {
             return;
         }
-        self.model
-            .cache_mut()
-            .open_thread_mut(thread)
-            .history_request = None;
-        let Some(page) = page else {
+        let Some(mut page) = page else {
+            self.finish_history_request(thread);
             self.show_toast(
                 tx,
                 "Couldn’t load message history",
@@ -284,34 +312,49 @@ impl Desktop {
             );
             return;
         };
-        match request.0 {
+        {
+            // The page and the live watch travel over different streams, so the
+            // page may carry a row older than a revision the watch already
+            // applied. Reconcile before any anchor path builds a window from
+            // it.
+            let open = self.model.cache_mut().open_thread_mut(thread);
+            open.reconcile_page(&mut page.entries);
+            open.cancel_history();
+        }
+        match anchor {
             EntryAnchor::Before { entry } => {
-                let open = self.model.cache_mut().open_thread_mut(thread);
-                let transcript = open
-                    .history
-                    .as_mut()
-                    .map_or(&mut open.transcript, |window| &mut window.transcript);
-                transcript.prepend(&page);
-                if page.before == Some(entry) {
-                    transcript.before = None;
-                }
-                let next_after = open
-                    .history
-                    .as_ref()
-                    .filter(|window| window.at_bottom == Some(true))
-                    .and_then(|window| window.after);
+                let next_after = {
+                    let open = self.model.cache_mut().open_thread_mut(thread);
+                    let transcript = open
+                        .history
+                        .as_mut()
+                        .map_or(&mut open.transcript, |window| &mut window.transcript);
+                    transcript.prepend(&page);
+                    if page.before == Some(entry) {
+                        transcript.before = None;
+                    }
+                    open.history
+                        .as_ref()
+                        .filter(|window| window.at_bottom == Some(true))
+                        .and_then(|window| window.after)
+                };
+                self.sync_revision_windows(thread, &page.entries);
                 if let Some(after_entry) = next_after {
                     self.request_history_direct(thread, EntryAnchor::After { entry: after_entry });
                 }
             }
             EntryAnchor::Around { entry } => {
                 let transcript = Transcript::from_entries(&page.entries, page.before);
-                if let Some(target) = crate::state::message_row(&transcript, entry) {
+                let target = crate::state::message_row(&transcript, entry);
+                if target.is_some() {
                     self.model.cache_mut().open_thread_mut(thread).history = Some(HistoryWindow {
                         transcript,
                         after: page.after,
                         at_bottom: None,
                     });
+                }
+                self.sync_revision_windows(thread, &page.entries);
+                if let Some(target) = target {
                     self.model.timeline.far_from_bottom = false;
                     self.model.timeline.bump_fold_rev();
                     self.end_history_recall();
@@ -338,6 +381,9 @@ impl Desktop {
                 };
                 if reached_tail {
                     self.model.cache_mut().open_thread_mut(thread).history = None;
+                }
+                self.sync_revision_windows(thread, &page.entries);
+                if reached_tail {
                     self.model.timeline.bump_fold_rev();
                     self.end_history_recall();
                     tx.scroll_to_bottom(self.model.timeline_page_key());
@@ -1391,4 +1437,173 @@ async fn fetch_entry(
     })
     .await
     .map_err(|error| viz_client::report(&error))?
+}
+
+#[cfg(test)]
+mod tests {
+    //! A history page can be read before a tool record is replaced but arrive
+    //! after the live watch delivered the replacement. The page must not
+    //! overwrite the committed revision with the row it was built from.
+
+    use rune::Tx;
+    use viz_client::{
+        SessionEvent,
+        core::Change,
+        protocol::{
+            Entry, EntryAnchor, EntryData, EntryId, EntryPage, Prompt, ThreadChange, ThreadId,
+        },
+    };
+
+    use crate::{
+        app::Desktop,
+        state::{
+            SessionId, Ticket,
+            shell::{ActiveTarget, ThreadWatch, WatchPhase},
+        },
+    };
+
+    const THREAD: ThreadId = ThreadId::from_u128(11);
+    const ENTRY: EntryId = EntryId::from_u128(3);
+    const TOOL: EntryId = EntryId::from_u128(4);
+    const LATER: EntryId = EntryId::from_u128(12);
+
+    fn entry(rev: u64, text: &str) -> Entry {
+        entry_with(ENTRY, rev, text)
+    }
+
+    fn entry_with(id: EntryId, rev: u64, text: &str) -> Entry {
+        Entry {
+            id,
+            rev,
+            full: None,
+            data: EntryData::Prompt {
+                prompt: Prompt::new(text),
+            },
+        }
+    }
+
+    #[test]
+    fn a_page_delivered_after_a_live_revision_keeps_the_revision() {
+        let mut desktop = Desktop::detached();
+        desktop.model.connection.live.id = SessionId(1);
+        desktop.model.selection.target = ActiveTarget::Thread(THREAD);
+        desktop.model.selection.watch = WatchPhase::Live(ThreadWatch {
+            thread: THREAD,
+            generation: Ticket::default(),
+        });
+        let anchor = EntryAnchor::Around { entry: ENTRY };
+        let ticket = desktop.model.ticket();
+        desktop.begin_history_request(THREAD, anchor, ticket);
+        desktop.handle_session_event(
+            SessionEvent::Change {
+                session: SessionId(1),
+                generation: Ticket::default(),
+                change: Change::Thread {
+                    thread: THREAD,
+                    change: ThreadChange::Upsert(vec![entry(1, "new")]),
+                },
+            },
+            None,
+        );
+        desktop.apply_history_loaded_direct(
+            THREAD,
+            anchor,
+            ticket,
+            Some(EntryPage {
+                entries: vec![entry(0, "old")],
+                before: None,
+                after: None,
+            }),
+            &mut Tx::default(),
+        );
+
+        let open = desktop
+            .model
+            .cache()
+            .open_thread(THREAD)
+            .expect("open thread");
+        let window = open.history.as_ref().expect("history window");
+        assert_eq!(window.transcript.entry_revision(ENTRY), Some(1));
+    }
+
+    #[test]
+    fn a_session_change_cancels_an_outstanding_history_page() {
+        let mut desktop = Desktop::detached();
+        desktop.model.connection.live.id = SessionId(1);
+        desktop.model.selection.target = ActiveTarget::Thread(THREAD);
+        desktop.model.selection.watch = WatchPhase::Live(ThreadWatch {
+            thread: THREAD,
+            generation: Ticket::default(),
+        });
+        let anchor = EntryAnchor::Around { entry: ENTRY };
+        let ticket = desktop.model.ticket();
+        desktop.begin_history_request(THREAD, anchor, ticket);
+
+        desktop.handle_session_event(
+            SessionEvent::Disconnected {
+                error: viz_client::Error::Closed,
+                was_connected: true,
+            },
+            None,
+        );
+
+        assert!(desktop.model.history_request().is_none());
+    }
+
+    #[test]
+    fn a_page_keeps_a_revision_for_an_entry_it_had_not_referenced() {
+        let mut desktop = Desktop::detached();
+        desktop.model.connection.live.id = SessionId(1);
+        desktop.model.selection.target = ActiveTarget::Thread(THREAD);
+        desktop.model.selection.watch = WatchPhase::Live(ThreadWatch {
+            thread: THREAD,
+            generation: Ticket::default(),
+        });
+        desktop.handle_session_event(
+            SessionEvent::Change {
+                session: SessionId(1),
+                generation: Ticket::default(),
+                change: Change::Thread {
+                    thread: THREAD,
+                    change: ThreadChange::Upsert(vec![entry_with(LATER, 0, "later")]),
+                },
+            },
+            None,
+        );
+        let anchor = EntryAnchor::Around { entry: ENTRY };
+        let ticket = desktop.model.ticket();
+        desktop.begin_history_request(THREAD, anchor, ticket);
+        // This row is older than the installed transcript, so the live fold
+        // stages it instead of showing it.
+        desktop.handle_session_event(
+            SessionEvent::Change {
+                session: SessionId(1),
+                generation: Ticket::default(),
+                change: Change::Thread {
+                    thread: THREAD,
+                    change: ThreadChange::Upsert(vec![entry_with(TOOL, 1, "new tool")]),
+                },
+            },
+            None,
+        );
+        desktop.apply_history_loaded_direct(
+            THREAD,
+            anchor,
+            ticket,
+            Some(EntryPage {
+                entries: vec![entry(0, "anchor"), entry_with(TOOL, 0, "old tool")],
+                before: None,
+                after: None,
+            }),
+            &mut Tx::default(),
+        );
+
+        let open = desktop
+            .model
+            .cache()
+            .open_thread(THREAD)
+            .expect("open thread");
+        let window = open.history.as_ref().expect("history window");
+        assert_eq!(window.transcript.entry_revision(TOOL), Some(1));
+    }
 }

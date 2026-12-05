@@ -1,5 +1,5 @@
 {
-  "protocol": 20,
+  "protocol": 21,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -12634,6 +12634,19 @@
                   "kind",
                   "data"
                 ]
+              },
+              {
+                "description": "The subscription's cursor advanced without an in-scope change.\n\nSent with a journal watermark so an idle watch remains resumable after\nits own records have been pruned, without resending unrelated changes.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "cursor"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
               }
             ]
           },
@@ -16853,6 +16866,19 @@
             "required": [
               "kind",
               "data"
+            ]
+          },
+          {
+            "description": "The subscription's cursor advanced without an in-scope change.\n\nSent with a journal watermark so an idle watch remains resumable after\nits own records have been pruned, without resending unrelated changes.",
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "cursor"
+              }
+            },
+            "required": [
+              "kind"
             ]
           }
         ]

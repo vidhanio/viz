@@ -597,15 +597,24 @@ impl App {
                 }
                 ThreadChange::State(state) => self.set_state(*state),
                 ThreadChange::Live(delta) => self.transcript.live(delta),
-                ThreadChange::Reset => {}
+                ThreadChange::Reset | ThreadChange::Cursor => {}
             },
+            Change::ThreadRemoved { thread } if Some(thread) == self.thread => {
+                self.thread = None;
+                self.state = None;
+                self.transcript = crate::transcript::Transcript::default();
+                self.git = None;
+            }
             Change::Git { thread, status } if Some(thread) == self.thread => self.git = status,
             Change::Harnesses => {
                 let generation = self.next_harness_generation();
                 self.effects
                     .push(Effect::Job(Job::Harnesses { generation }));
             }
-            Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
+            Change::ThreadSnapshot { .. }
+            | Change::Thread { .. }
+            | Change::ThreadRemoved { .. }
+            | Change::Git { .. } => {}
         }
     }
 

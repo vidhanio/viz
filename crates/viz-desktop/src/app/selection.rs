@@ -237,6 +237,7 @@ impl Desktop {
 
     pub(crate) fn clear_selection(&mut self) {
         self.model.selection.watch = WatchPhase::Closed;
+        self.model.cache_mut().cancel_pending_history();
         let had_text = !self.widgets.draft.text.is_empty();
         self.leave_draft();
         reset_active_view(&mut self.model);
@@ -482,6 +483,7 @@ impl Desktop {
         self.leave_draft();
         self.abort_draft_writes();
         self.model.connection.reset_session(SessionId(0));
+        self.model.cache_mut().cancel_pending_history();
         self.model.connection.status = Status::Connecting;
         self.model.set_workspace_environment(environment.clone());
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
@@ -505,6 +507,7 @@ impl Desktop {
 
     /// Retries connecting to the server immediately.
     pub fn reconnect(&mut self, tx: &mut Tx) {
+        self.model.cache_mut().cancel_pending_history();
         self.model.connection.status = Status::Connecting;
         if let Some(session) = self.session() {
             session.reconnect();
