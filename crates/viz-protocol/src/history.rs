@@ -285,22 +285,64 @@ impl JsonSchema for StopReason {
 #[serde(rename_all = "camelCase")]
 pub struct RunEnd {
     pub stop_reason: Option<StopReason>,
+    /// The human-readable failure detail, when the run failed.
     pub error: Option<String>,
-    #[serde(default)]
-    pub error_kind: RunErrorKind,
+    /// The classified failure, when the run failed. Older end entries and
+    /// synthetic failures may have `error` without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RunFailure>,
     pub answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
 }
 
-/// Where the harness reported a failure that can be acted on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Why a run failed, in terms a caller can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum RunErrorKind {
-    #[default]
-    General,
-    UsageLimit,
+pub enum RunFailureReason {
+    /// A provider-side or network failure that may succeed when tried again.
+    Transient,
+    /// A provider rate limit, usually with a reset time.
+    RateLimited,
+    /// The account's quota is exhausted; retrying now cannot help.
+    QuotaExhausted,
+    /// The harness needs the user to sign in or renew credentials.
     Auth,
+    /// The provider or a sandbox policy refused the request.
+    Policy,
+    /// The prompt or the conversation no longer fits the context window.
+    ContextExhausted,
+    /// The harness declined the prompt as a matter of model or provider policy.
+    Refused,
+    /// The request was malformed or unsupported.
+    Invalid,
+    /// viz lost the harness or its transport before the turn settled.
+    HarnessLost,
+}
+
+/// How much of a failed run may have happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunFailureCertainty {
+    /// The prompt frame was never written to the harness, so nothing ran.
+    NotDelivered,
+    /// The harness rejected the prompt before it executed anything.
+    RejectedBeforeExecution,
+    /// The harness may have executed part of the prompt before failing.
+    PossiblyExecuted,
+    /// The turn completed, but its outcome is a failure, such as a refusal.
+    Completed,
+}
+
+/// The classification of a failed run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunFailure {
+    pub reason: RunFailureReason,
+    pub certainty: RunFailureCertainty,
+    /// When the provider said the failure clears, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
 }
 
 /// The last usage update inside a turn and the tokens reported at its end.

@@ -991,7 +991,7 @@ impl Transcript {
         if let Some(text) = &end.error {
             self.push_item(TimelineItem::Notice {
                 key: format!("e{id}"),
-                kind: end.error_kind,
+                failure: end.failure.clone(),
                 text: text.clone(),
             });
         } else if let Some(reason) = end

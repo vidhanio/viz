@@ -15,6 +15,16 @@ class AuthRequired(Exception):
     pass
 
 
+class TurnFailure(Exception):
+    """A JSON-RPC error response with optional structured provider data."""
+
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
 system_prompt = ""
 # The selected model; `deep` alone offers thinking levels.
 model = "echo"
@@ -23,6 +33,9 @@ SAVED = "saved-session"
 SAVED_TURNS = (("first saved", "first answer"), ("second saved", "second answer"))
 # Run after the current response is sent, as output with no prompt running.
 after_response = []
+# Failed prompt invocations seen anywhere under this checkout, so a resend is
+# visible to the smoke test even if it reopens the session first.
+ATTEMPTS = os.path.join(os.getcwd(), ".echo-acp-attempts")
 
 
 def config_options():
@@ -119,6 +132,16 @@ def dispatch(method, params):
             background(params["sessionId"])
         if prompt.startswith("hold "):
             hold(prompt.removeprefix("hold "))
+        if prompt == "rate-limit-reject":
+            claude_rate_limit(prompt)
+        elif prompt == "rate-limit-tool":
+            claude_rate_limit(prompt, params["sessionId"], with_tool=True)
+        elif prompt == "codex-reject":
+            codex_failure(prompt, "serverOverloaded")
+        elif prompt == "codex-tool":
+            codex_failure(
+                prompt, "rateLimitExceeded", params["sessionId"], with_tool=True
+            )
         send(
             {
                 "method": "session/update",
@@ -133,6 +156,66 @@ def dispatch(method, params):
         )
         return {"stopReason": "end_turn"}
     raise ValueError(f"unsupported ACP method: {method}")
+
+
+def prompt_attempt(prompt):
+    try:
+        with open(ATTEMPTS) as file:
+            attempts = json.load(file)
+    except FileNotFoundError:
+        attempts = {}
+    attempt = attempts.get(prompt, 0) + 1
+    attempts[prompt] = attempt
+    with open(ATTEMPTS, "w") as file:
+        json.dump(attempts, file)
+    return attempt
+
+
+def claude_rate_limit(prompt, session_id=None, with_tool=False):
+    """Raise claude-agent-acp's rate-limit error with a near-future reset.
+
+    The invocation count in ATTEMPTS is the smoke test's no-resend evidence.
+    """
+    prompt_attempt(prompt)
+    if with_tool:
+        failure_tool(session_id)
+    raise TurnFailure(
+        -32603,
+        "Internal error: turn failed: 429 rate limit",
+        {
+            "errorKind": "rate_limit",
+            "rateLimit": {"resetsAt": int(time.time()) + 3_600},
+        },
+    )
+
+
+def codex_failure(prompt, info, session_id=None, with_tool=False):
+    """Raise codex-acp's structured failure after the harness gave up."""
+    prompt_attempt(prompt)
+    if with_tool:
+        failure_tool(session_id)
+    raise TurnFailure(
+        -32603,
+        f"turn failed: {info}",
+        {
+            "message": f"provider said {info}",
+            "codexErrorInfo": info,
+        },
+    )
+
+
+def failure_tool(session_id):
+    """A completed tool call before a failure: the prompt may have done work."""
+    update(
+        session_id,
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "failure-tool",
+            "title": "failure probe",
+            "kind": "execute",
+            "status": "completed",
+        },
+    )
 
 
 def delegate():
@@ -373,6 +456,11 @@ for line in sys.stdin:
         result = dispatch(request["method"], request.get("params", {}))
     except AuthRequired as error:
         send({"id": request["id"], "error": {"code": -32000, "message": str(error)}})
+    except TurnFailure as error:
+        body = {"code": error.code, "message": error.message}
+        if error.data is not None:
+            body["data"] = error.data
+        send({"id": request["id"], "error": body})
     except ValueError as error:
         send({"id": request["id"], "error": {"code": -32601, "message": str(error)}})
     else:

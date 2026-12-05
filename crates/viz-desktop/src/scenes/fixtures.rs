@@ -243,7 +243,7 @@ pub(super) fn seed_worklog(s: &mut Desktop) {
                 usage: None,
                 stop_reason: Some(viz_client::protocol::StopReason::Cancelled),
                 error: None,
-                error_kind: viz_client::protocol::RunErrorKind::General,
+                failure: None,
                 answer: None,
             }),
         ],

@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -27,10 +27,10 @@ use viz_client::{
         JournalCursor, LaunchThread, ListChildren, ListEntries, ListHarnessSessions, ListHarnesses,
         ListQueue, ListRequests, ListThreads, LiveTurn, OptionRole, OptionValue, PROTOCOL_VERSION,
         Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild,
-        ReadThreadState, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView,
-        RunErrorKind, RunState, RunStatus, SendInput, StopScope, StopThread, StreamId,
-        ThreadChange, ThreadId, ToolCall, TranscriptEntry, UpdateProject, WaitThread, Watch,
-        WatchPage, WorktreeTarget, limits, rpc::ErrorCode, upgrade,
+        ReadThreadState, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RunEnd,
+        RunFailureCertainty, RunFailureReason, RunState, RunStatus, SendInput, StopScope,
+        StopThread, StreamId, ThreadChange, ThreadId, ToolCall, TranscriptEntry, UpdateProject,
+        WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode, upgrade,
     },
 };
 
@@ -203,6 +203,190 @@ async fn prompt_replay_and_approval() -> Result<()> {
     result.context("ACP smoke test timed out")?
 }
 
+/// ACP failures keep the harness's structured reason and reset time, and viz
+/// never resends the prompt after one: the fixture records one invocation.
+#[tokio::test]
+async fn provider_failures_settle_without_resending_the_prompt() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+
+        // claude-agent-acp gives up on a rate limit after retrying the model
+        // request. viz records the reset time and presents it as waiting.
+        let started = unix_ms();
+        let run = send(&client, thread, "rate-limit-reject").await?;
+        let (settled, end) = wait_failed(&client, thread, run).await?;
+        let failure = settled
+            .failure
+            .as_ref()
+            .context("the rate-limited run had no structured failure")?;
+        ensure!(
+            failure.reason == RunFailureReason::RateLimited
+                && failure.certainty == RunFailureCertainty::PossiblyExecuted,
+            "claude rate limit was classified as {failure:?}"
+        );
+        let retry_at = failure
+            .retry_at
+            .context("the rate-limited run lost its reset time")?;
+        ensure!(
+            (retry_at - (started + 3_600_000)).abs() < 120_000,
+            "reset time {retry_at} is not near one hour from {started}"
+        );
+        ensure!(
+            attempt_count(&daemon, "rate-limit-reject")? == 1,
+            "the prompt was resent after a rate limit: {end:?}"
+        );
+        ensure!(
+            viz_transcript::present::run_error_heading(end.failure.as_ref())
+                .starts_with("Waiting until "),
+            "a known reset did not read as waiting"
+        );
+
+        // A tool call before the failure means the prompt may already have
+        // done work. Claude's post-tool error still carries a reset time;
+        // codex's categories carry none.
+        for (prompt, reason, certainty, has_reset) in [
+            (
+                "codex-reject",
+                RunFailureReason::Transient,
+                RunFailureCertainty::PossiblyExecuted,
+                false,
+            ),
+            (
+                "rate-limit-tool",
+                RunFailureReason::RateLimited,
+                RunFailureCertainty::PossiblyExecuted,
+                true,
+            ),
+            (
+                "codex-tool",
+                RunFailureReason::RateLimited,
+                RunFailureCertainty::PossiblyExecuted,
+                false,
+            ),
+        ] {
+            // A failed turn can make the next prompt reopen the session with
+            // recovery context; each shape gets its own thread.
+            let thread = client.request(&LaunchThread::default()).await?.thread;
+            let run = send(&client, thread, prompt).await?;
+            let (settled, end) = wait_failed(&client, thread, run).await?;
+            let failure = settled
+                .failure
+                .as_ref()
+                .with_context(|| format!("{prompt} had no structured failure: {end:?}"))?;
+            ensure!(
+                failure.reason == reason,
+                "{prompt} was classified as {failure:?}"
+            );
+            ensure!(
+                failure.certainty == certainty,
+                "{prompt} certainty was {:?}",
+                failure.certainty
+            );
+            ensure!(
+                failure.retry_at.is_some() == has_reset,
+                "{prompt} reset time was {:?}",
+                failure.retry_at
+            );
+            ensure!(
+                attempt_count(&daemon, prompt)? == 1,
+                "{prompt} did not fail on exactly one invocation: {end:?}"
+            );
+        }
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("failure classification test timed out")?
+}
+
+fn unix_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the Unix epoch")
+            .as_millis(),
+    )
+    .expect("current Unix time fits an i64")
+}
+
+/// Reads the fixture's per-prompt invocation count. The count is written by
+/// the harness before it reports the injected failure, so a resend is visible
+/// even when it opens a fresh run, session, or scratch directory.
+fn attempt_count(daemon: &Daemon, prompt: &str) -> Result<u64> {
+    fn read(directory: &Path, prompt: &str, total: &mut u64) -> Result<()> {
+        for entry in fs::read_dir(directory)
+            .with_context(|| format!("reading fixture attempts under {}", directory.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                read(&path, prompt, total)?;
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == ".echo-acp-attempts")
+            {
+                let contents = fs::read_to_string(&path)
+                    .with_context(|| format!("reading fixture attempts from {}", path.display()))?;
+                let attempts: serde_json::Value = serde_json::from_str(&contents)?;
+                *total += attempts
+                    .get(prompt)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+            }
+        }
+        Ok(())
+    }
+
+    let mut total = 0;
+    read(daemon.root.path(), prompt, &mut total)?;
+    Ok(total)
+}
+
+async fn wait_failed(
+    client: &Driver,
+    thread: ThreadId,
+    run: viz_client::protocol::RunId,
+) -> Result<(viz_client::protocol::Run, RunEnd)> {
+    let outcome = client
+        .request(&WaitThread {
+            thread,
+            run: Some(run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    let settled = outcome.run.context("the run disappeared")?;
+    let RunState::Failed { error } = &settled.state else {
+        bail!("run did not fail: {:?}", settled.state);
+    };
+    let end = latest_run_end(client, thread).await?;
+    ensure!(
+        settled.failure == end.failure && error == &end.error,
+        "the failed run and its end entry disagree: {settled:?} vs {end:?}"
+    );
+    Ok((settled, end))
+}
+
+async fn latest_run_end(client: &Driver, thread: ThreadId) -> Result<RunEnd> {
+    let page = client
+        .request(&ListEntries {
+            thread,
+            anchor: EntryAnchor::Latest,
+            limit: Some(50),
+        })
+        .await?;
+    page.entries
+        .into_iter()
+        .filter_map(|entry| match entry.data {
+            EntryData::Run(end) => Some(end),
+            _ => None,
+        })
+        .next_back()
+        .context("the thread has no run end entry")
+}
+
 /// The WebSocket upgrade is the whole handshake: the server describes itself
 /// on the `101`, and refuses before any session a client that speaks another
 /// protocol, names an unknown environment, or is a peer asking to be proxied.
@@ -321,7 +505,11 @@ async fn authentication_failure_is_recorded(client: &Driver, thread: ThreadId) -
         .await?;
     ensure!(
         latest.entries.iter().any(|entry| {
-            matches!(&entry.data, EntryData::Run(end) if end.error_kind == RunErrorKind::Auth)
+            matches!(&entry.data, EntryData::Run(end) if end
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.reason == RunFailureReason::Auth
+                    && failure.certainty == RunFailureCertainty::PossiblyExecuted))
         }),
         "the ACP auth code did not reach the persisted transcript"
     );

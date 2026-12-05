@@ -177,7 +177,11 @@ fn cards_entries() -> Vec<EntryData> {
             usage: None,
             answer: None,
             error: Some("Usage limit reached for this 5-hour window. Resets at 19:00 UTC.".into()),
-            error_kind: viz_client::protocol::RunErrorKind::UsageLimit,
+            failure: Some(viz_client::protocol::RunFailure {
+                reason: viz_client::protocol::RunFailureReason::RateLimited,
+                certainty: viz_client::protocol::RunFailureCertainty::RejectedBeforeExecution,
+                retry_at: Some(1_767_294_000_000),
+            }),
         }),
         EntryData::Resumed,
         timed_text(

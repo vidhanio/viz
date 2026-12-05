@@ -1087,8 +1087,8 @@ fn render_turn_trailer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Th
             trailer = trailer.child(dividers::status_divider(key, reason, words, t));
         }
     }
-    for (key, kind, message) in &turn.notices {
-        if let Some(banner) = dividers::error_banner(s, key, *kind, message, is_latest, t) {
+    for (key, failure, message) in &turn.notices {
+        if let Some(banner) = dividers::error_banner(s, key, *failure, message, is_latest, t) {
             trailer = trailer.child(banner);
         }
     }
@@ -1197,7 +1197,7 @@ mod tests {
             usage: None,
             answer: None,
             error: None,
-            error_kind: viz_client::protocol::RunErrorKind::General,
+            failure: None,
         })
     }
 

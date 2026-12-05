@@ -7,8 +7,8 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{
-    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunId, RunState, StopScope, ThreadId,
-    ThreadStatus, limits,
+    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunEnd, RunFailure, RunFailureCertainty,
+    RunFailureReason, RunId, RunState, StopScope, ThreadId, ThreadStatus, limits,
 };
 
 use super::{
@@ -243,7 +243,8 @@ fn queue_rows(
     .collect()
 }
 
-const RUN_COLUMNS: &str = "id, kind, status, answer, error, usage";
+const RUN_COLUMNS: &str =
+    "id, kind, status, answer, error, usage, failure_reason, failure_certainty, retry_at";
 
 fn project_run(thread: ThreadId, row: &Row<'_>) -> rusqlite::Result<Result<Run, Error>> {
     let id: RunId = row.get(0)?;
@@ -252,6 +253,9 @@ fn project_run(thread: ThreadId, row: &Row<'_>) -> rusqlite::Result<Result<Run, 
     let answer: Option<String> = row.get(3)?;
     let error: Option<String> = row.get(4)?;
     let usage: Option<String> = row.get(5)?;
+    let failure_reason: Option<String> = row.get(6)?;
+    let failure_certainty: Option<String> = row.get(7)?;
+    let retry_at: Option<i64> = row.get(8)?;
     Ok((|| {
         Ok(Run {
             id,
@@ -261,6 +265,7 @@ fn project_run(thread: ThreadId, row: &Row<'_>) -> rusqlite::Result<Result<Run, 
             // Usage is shown, not relied on: one this version cannot read is
             // left out.
             usage: usage.and_then(|usage| serde_json::from_str(&usage).ok()),
+            failure: decode_failure(failure_reason, failure_certainty, retry_at)?,
         })
     })())
 }
@@ -544,6 +549,65 @@ pub(super) fn has_queue(db: &Connection, thread: ThreadId) -> Result<bool, Error
         .query_row([thread], |row| row.get(0))?)
 }
 
+const fn failure_name(reason: RunFailureReason) -> &'static str {
+    match reason {
+        RunFailureReason::Transient => "transient",
+        RunFailureReason::RateLimited => "rate_limited",
+        RunFailureReason::QuotaExhausted => "quota_exhausted",
+        RunFailureReason::Auth => "auth",
+        RunFailureReason::Policy => "policy",
+        RunFailureReason::ContextExhausted => "context_exhausted",
+        RunFailureReason::Refused => "refused",
+        RunFailureReason::Invalid => "invalid",
+        RunFailureReason::HarnessLost => "harness_lost",
+    }
+}
+
+const fn certainty_name(certainty: RunFailureCertainty) -> &'static str {
+    match certainty {
+        RunFailureCertainty::NotDelivered => "not_delivered",
+        RunFailureCertainty::RejectedBeforeExecution => "rejected_before_execution",
+        RunFailureCertainty::PossiblyExecuted => "possibly_executed",
+        RunFailureCertainty::Completed => "completed",
+    }
+}
+
+fn decode_failure(
+    reason: Option<String>,
+    certainty: Option<String>,
+    retry_at: Option<i64>,
+) -> Result<Option<RunFailure>, Error> {
+    let (reason, certainty) = match (reason, certainty) {
+        (None, None) => return Ok(None),
+        (Some(reason), Some(certainty)) => (reason, certainty),
+        _ => return Err(Error::corrupt("run failure lacks its reason or certainty")),
+    };
+    let reason = match reason.as_str() {
+        "transient" => RunFailureReason::Transient,
+        "rate_limited" => RunFailureReason::RateLimited,
+        "quota_exhausted" => RunFailureReason::QuotaExhausted,
+        "auth" => RunFailureReason::Auth,
+        "policy" => RunFailureReason::Policy,
+        "context_exhausted" => RunFailureReason::ContextExhausted,
+        "refused" => RunFailureReason::Refused,
+        "invalid" => RunFailureReason::Invalid,
+        "harness_lost" => RunFailureReason::HarnessLost,
+        other => return Err(Error::corrupt(format!("unknown failure reason {other}"))),
+    };
+    let certainty = match certainty.as_str() {
+        "not_delivered" => RunFailureCertainty::NotDelivered,
+        "rejected_before_execution" => RunFailureCertainty::RejectedBeforeExecution,
+        "possibly_executed" => RunFailureCertainty::PossiblyExecuted,
+        "completed" => RunFailureCertainty::Completed,
+        other => return Err(Error::corrupt(format!("unknown failure certainty {other}"))),
+    };
+    Ok(Some(RunFailure {
+        reason,
+        certainty,
+        retry_at,
+    }))
+}
+
 /// Ends `run` with its end entry, withdrawing its pending requests.
 pub(super) fn settle(
     db: &Connection,
@@ -559,8 +623,10 @@ pub(super) fn settle(
     let NewEntry::Run(end) = data else {
         unreachable!()
     };
+    let failure = end.failure.as_ref();
     db.prepare_cached(
-        "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5, usage = ?6
+        "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5, usage = ?6,
+         failure_reason = ?7, failure_certainty = ?8, retry_at = ?9
          WHERE id = ?1",
     )?
     .execute(params![
@@ -570,6 +636,9 @@ pub(super) fn settle(
         end.error,
         entry,
         end.usage.as_ref().map(store::json).transpose()?,
+        failure.map(|failure| failure_name(failure.reason)),
+        failure.map(|failure| certainty_name(failure.certainty)),
+        failure.and_then(|failure| failure.retry_at),
     ])?;
     store::withdraw_pending(
         db,
@@ -582,11 +651,41 @@ pub(super) fn settle(
     store::set_setup_failed(db, thread, false)
 }
 
-pub(super) fn mark_failed(db: &Connection, run: RunId, message: &str) -> Result<(), Error> {
-    db.execute(
-        "UPDATE runs SET status = 'failed', error = ?2 WHERE id = ?1 AND status = 'running'",
-        params![run, message],
-    )?;
+/// Last-resort terminal settlement after [`settle`] itself failed. It still
+/// writes an end entry so the transcript and thread status stay truthful.
+pub(super) fn mark_failed(
+    db: &Connection,
+    thread: ThreadId,
+    run: RunId,
+    message: &str,
+) -> Result<(), Error> {
+    let failure = RunFailure {
+        reason: RunFailureReason::HarnessLost,
+        certainty: RunFailureCertainty::PossiblyExecuted,
+        retry_at: None,
+    };
+    let reason = failure_name(failure.reason);
+    let certainty = certainty_name(failure.certainty);
+    let changed = db
+        .prepare_cached(
+            "UPDATE runs SET status = 'failed', error = ?2,
+             failure_reason = ?3, failure_certainty = ?4, retry_at = NULL
+             WHERE id = ?1 AND status = 'running'",
+        )?
+        .execute(params![run, message, reason, certainty])?;
+    if changed == 0 {
+        return Ok(());
+    }
+    let data = NewEntry::Run(RunEnd {
+        stop_reason: Some(viz_protocol::StopReason::Error),
+        error: Some(message.to_owned()),
+        failure: Some(failure),
+        answer: None,
+        usage: None,
+    });
+    let entry = store::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?)?;
+    db.prepare_cached("UPDATE runs SET end_entry = ?2 WHERE id = ?1")?
+        .execute(params![run, entry])?;
     store::withdraw_pending(db, Some(run), viz_protocol::Withdrawal::TurnEnded)?;
     Ok(())
 }

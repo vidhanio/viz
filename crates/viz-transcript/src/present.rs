@@ -5,8 +5,8 @@
 //! frontends without pulling UI toolkit dependencies into `viz-client`.
 
 use viz_protocol::{
-    CompactionStatus, FileOperation, Location, StopReason, ToolCall, ToolCallStatus, ToolPayload,
-    UsageCost,
+    CompactionStatus, FileOperation, Location, RunFailure, RunFailureCertainty, RunFailureReason,
+    StopReason, ToolCall, ToolCallStatus, ToolPayload, UsageCost,
 };
 
 /// Maximum characters kept for a single-line tool detail summary.
@@ -629,14 +629,43 @@ pub fn delegation_preview(task: &viz_protocol::ChildThread) -> Option<&str> {
         .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
 }
 
-/// Heading for an error recorded at the end of a run.
+/// Heading for an error recorded at the end of a run. A rate limit with a
+/// known reset reads as waiting, not as a bare failure.
 #[must_use]
-pub const fn run_error_heading(kind: viz_protocol::RunErrorKind) -> &'static str {
-    use viz_protocol::RunErrorKind;
-    match kind {
-        RunErrorKind::UsageLimit => "Usage limit reached",
-        RunErrorKind::Auth => "Authentication required",
-        RunErrorKind::General => "Run failed",
+pub fn run_error_heading(failure: Option<&RunFailure>) -> String {
+    let Some(failure) = failure else {
+        return "Run failed".to_owned();
+    };
+    match failure.reason {
+        RunFailureReason::RateLimited => failure.retry_at.and_then(format_clock_hm).map_or_else(
+            || "Rate limited".to_owned(),
+            |at| format!("Waiting until {at} UTC"),
+        ),
+        RunFailureReason::QuotaExhausted => "Needs you: quota exhausted".to_owned(),
+        RunFailureReason::Auth => "Needs you: sign in".to_owned(),
+        RunFailureReason::Policy => "Needs you: policy blocked this prompt".to_owned(),
+        RunFailureReason::ContextExhausted => "Context exhausted".to_owned(),
+        RunFailureReason::Transient => "Harness gave up".to_owned(),
+        RunFailureReason::Refused => "Prompt refused".to_owned(),
+        RunFailureReason::Invalid => "Run failed".to_owned(),
+        RunFailureReason::HarnessLost => "Harness lost".to_owned(),
+    }
+}
+
+/// What the user should know about a failure's certainty before acting.
+#[must_use]
+pub const fn run_failure_certainty_note(certainty: RunFailureCertainty) -> Option<&'static str> {
+    match certainty {
+        RunFailureCertainty::NotDelivered => {
+            Some("The prompt was never written to the harness; nothing ran.")
+        }
+        RunFailureCertainty::RejectedBeforeExecution => {
+            Some("The harness rejected the prompt before it ran.")
+        }
+        RunFailureCertainty::PossiblyExecuted => {
+            Some("The prompt may have run; check the work above before continuing.")
+        }
+        RunFailureCertainty::Completed => None,
     }
 }
 

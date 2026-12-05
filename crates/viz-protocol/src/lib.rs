@@ -57,9 +57,9 @@ pub use git::{
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
-    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, RunEnd, RunErrorKind,
-    SearchHit, SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage,
-    UsageCost,
+    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, RunEnd, RunFailure,
+    RunFailureCertainty, RunFailureReason, SearchHit, SearchHits, SearchThreads, StopReason,
+    TaskOutcome, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
@@ -106,7 +106,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";

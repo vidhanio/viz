@@ -23,7 +23,7 @@ use crate::{
     wire::{NewEntry, RunId, RunStatus, ToolCallStatus},
     workspace::decisions::{
         handoff::{self, Reason},
-        runs::{self as decisions, RunFailure, Settlement, Signals, Stop, TurnEnd},
+        runs::{self as decisions, RunError, Settlement, Signals, Stop, TurnEnd},
     },
 };
 
@@ -134,13 +134,19 @@ impl Workspace {
         let settlement = decisions::settle(
             signals,
             end.map_err(|error| {
-                let kind = match &error {
-                    Error::Harness(error) => viz_acp::run_error_kind(error),
-                    _ => viz_protocol::RunErrorKind::General,
+                let failure = match &error {
+                    Error::Harness(error) => viz_acp::run_failure(error),
+                    // A local failure may still have let the harness run the
+                    // prompt; it has no provider classification of its own.
+                    _ => viz_protocol::RunFailure {
+                        reason: viz_protocol::RunFailureReason::HarnessLost,
+                        certainty: viz_protocol::RunFailureCertainty::PossiblyExecuted,
+                        retry_at: None,
+                    },
                 };
-                RunFailure {
+                RunError {
                     message: viz_rpc::report(&error),
-                    kind,
+                    failure,
                 }
             }),
         );
@@ -215,7 +221,7 @@ impl Workspace {
             if let Err(error) = self
                 .db
                 .write(move |tx| {
-                    runs::mark_failed(tx, run, &message)?;
+                    runs::mark_failed(tx, thread, run, &message)?;
                     fallback(tx);
                     Ok(())
                 })

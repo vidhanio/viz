@@ -1,6 +1,12 @@
 //! ACP client handle and initialization handshake.
 
-use std::{fmt, future::Future, path::Path, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use agent_client_protocol::{JsonRpcRequest, schema::ProtocolVersion};
 use tokio::sync::mpsc;
@@ -175,11 +181,12 @@ impl Client {
         &self,
         request: crate::schema::PromptRequest,
         on_response: impl FnOnce() + Send + 'static,
+        queued: Arc<AtomicBool>,
     ) -> impl Future<Output = Result<crate::schema::PromptResponse>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
         async move {
             connection
-                .request(request, Some(Box::new(on_response)))
+                .request_tracked(request, Some(Box::new(on_response)), queued)
                 .await
         }
     }

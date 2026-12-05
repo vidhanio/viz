@@ -50,7 +50,7 @@ pub enum Error {
     Timeout(String),
     #[error("the turn was cancelled before it started")]
     Cancelled,
-    /// A prompt failed after reaching the harness.
+    /// A prompt failure classified for the run's end entry.
     #[error(transparent)]
     Turn(#[from] crate::TurnFailure),
     #[error("the ACP harness did not end the cancelled turn")]

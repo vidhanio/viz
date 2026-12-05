@@ -795,7 +795,7 @@ pub(super) fn run_end(
         usage,
         stop_reason,
         error: error.map(str::to_owned),
-        error_kind: viz_client::protocol::RunErrorKind::General,
+        failure: None,
         answer: None,
     })
 }

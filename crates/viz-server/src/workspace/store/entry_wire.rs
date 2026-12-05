@@ -144,7 +144,7 @@ fn minimal_data(data: &EntryData) -> EntryData {
         EntryData::Run(end) => EntryData::Run(viz_protocol::RunEnd {
             stop_reason: end.stop_reason.clone(),
             error: None,
-            error_kind: end.error_kind,
+            failure: end.failure.clone(),
             answer: None,
             usage: None,
         }),

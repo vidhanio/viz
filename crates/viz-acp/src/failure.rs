@@ -1,51 +1,190 @@
 //! Turns harness prompt errors into failures a caller can act on.
+//!
+//! Adapters put machine-readable failure data on the JSON-RPC error response:
+//! `claude-agent-acp` sends `errorKind` and `rateLimit.resetsAt`, and
+//! `codex-acp` sends `codexErrorInfo`. That data is authoritative; message
+//! text is only a fallback because it changes between provider releases and
+//! languages. Which part of the turn had already run comes from the turn loop,
+//! never from the error alone.
 
 use agent_client_protocol::ErrorCode;
 use serde_json::Value;
-use thiserror::Error;
-use viz_protocol::RunErrorKind;
+use viz_protocol::{RunFailure, RunFailureCertainty, RunFailureReason};
 
 use crate::Error;
 
-/// A failed ACP prompt after it was sent to the harness.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum TurnFailure {
-    /// The provider rejected the turn because its usage limit was reached.
-    #[error("{message}")]
-    UsageLimit {
-        message: String,
-        /// The harness's reset hint, with its original timezone and wording.
-        reset: Option<String>,
-    },
-    /// The harness needs the user to sign in or renew their credentials.
-    #[error("ACP authentication failed: {0}")]
-    Authentication(String),
-    /// The harness closed its transport before completing the turn.
-    #[error("ACP harness exited before completing the turn: {0}")]
-    HarnessCrash(String),
-    /// The harness could not complete the request or sent an invalid response.
-    #[error("ACP prompt failed: {0}")]
-    Protocol(String),
+/// How far a prompt got before its failure was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptProgress {
+    /// The prompt frame was never queued for the harness.
+    Unqueued,
+    /// The prompt frame was queued, but no update proves it executed.
+    Queued,
 }
 
-pub fn classify(error: Error, prose: &str) -> Error {
-    match error {
-        Error::Closed(message) => Error::Turn(TurnFailure::HarnessCrash(message)),
-        Error::Protocol { source, .. } => Error::Turn(protocol_failure(&source, prose)),
-        other => other,
+impl PromptProgress {
+    const fn certainty(self) -> RunFailureCertainty {
+        match self {
+            Self::Unqueued => RunFailureCertainty::NotDelivered,
+            Self::Queued => RunFailureCertainty::PossiblyExecuted,
+        }
     }
 }
 
-fn protocol_failure(source: &agent_client_protocol::Error, prose: &str) -> TurnFailure {
-    let detail = source.data.as_ref().and_then(error_detail);
-    let candidates = [Some(source.message.as_str()), detail, Some(prose)];
-    if let Some(limit) = candidates.into_iter().flatten().find_map(usage_limit) {
-        return limit;
+/// A classified failure from an ACP prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFailure {
+    /// What went wrong, in terms presentation and admission can use.
+    reason: RunFailureReason,
+    /// How much of the turn may have happened.
+    certainty: RunFailureCertainty,
+    /// When the provider said the failure clears, in Unix milliseconds.
+    retry_at: Option<i64>,
+    /// The human-readable detail for the run's end entry.
+    detail: String,
+}
+
+impl TurnFailure {
+    /// The wire classification of this failure.
+    #[must_use]
+    pub(crate) const fn failure(&self) -> RunFailure {
+        RunFailure {
+            reason: self.reason,
+            certainty: self.certainty,
+            retry_at: self.retry_at,
+        }
+    }
+}
+
+impl std::fmt::Display for TurnFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for TurnFailure {}
+
+/// Classifies a failed prompt.
+///
+/// `progress` comes from the turn loop: only a prompt that was never queued
+/// proves `not_delivered`. Once queued, the harness may have received and run
+/// it. The current adapters provide no signal that a queued prompt was rejected
+/// before execution, so this never returns
+/// [`RunFailureCertainty::RejectedBeforeExecution`].
+pub fn classify(error: Error, prose: &str, progress: PromptProgress) -> Error {
+    let certainty = progress.certainty();
+    match error {
+        Error::Closed(message) => Error::Turn(TurnFailure {
+            reason: RunFailureReason::HarnessLost,
+            certainty,
+            retry_at: None,
+            detail: format!("ACP harness exited before completing the turn: {message}"),
+        }),
+        Error::Protocol { source, .. } => Error::Turn(protocol_failure(&source, prose, certainty)),
+        Error::CancelTimeout => Error::Turn(TurnFailure {
+            reason: RunFailureReason::HarnessLost,
+            certainty: RunFailureCertainty::PossiblyExecuted,
+            retry_at: None,
+            detail: "the ACP harness did not end the cancelled turn".to_owned(),
+        }),
+        Error::Publish(source) => Error::Turn(TurnFailure {
+            reason: RunFailureReason::HarnessLost,
+            certainty: RunFailureCertainty::PossiblyExecuted,
+            retry_at: None,
+            detail: format!("publishing ACP updates: {source}"),
+        }),
+        Error::Turn(failure) => Error::Turn(failure),
+        other => {
+            let detail = other.to_string();
+            Error::Turn(TurnFailure {
+                reason: run_failure(&other).reason,
+                certainty,
+                retry_at: None,
+                detail,
+            })
+        }
+    }
+}
+
+/// Classifies any error that ended a run, including errors outside a prompt.
+#[must_use]
+pub fn run_failure(error: &Error) -> RunFailure {
+    match error {
+        Error::Turn(failure) => failure.failure(),
+        Error::Protocol { source, .. } => {
+            protocol_failure(source, "", RunFailureCertainty::PossiblyExecuted).failure()
+        }
+        Error::Closed(_message) => RunFailure {
+            reason: RunFailureReason::HarnessLost,
+            certainty: RunFailureCertainty::PossiblyExecuted,
+            retry_at: None,
+        },
+        Error::FrameTooLarge | Error::Json(_) | Error::Version(_) | Error::Unsupported(_) => {
+            RunFailure {
+                reason: RunFailureReason::Invalid,
+                certainty: RunFailureCertainty::NotDelivered,
+                retry_at: None,
+            }
+        }
+        Error::Cancelled => RunFailure {
+            reason: RunFailureReason::Refused,
+            certainty: RunFailureCertainty::NotDelivered,
+            retry_at: None,
+        },
+        Error::CancelTimeout | Error::Publish(_) | Error::Timeout(_) => RunFailure {
+            reason: RunFailureReason::HarnessLost,
+            certainty: RunFailureCertainty::PossiblyExecuted,
+            retry_at: None,
+        },
+        Error::Spawn { .. }
+        | Error::MissingPipe(_)
+        | Error::Path(_)
+        | Error::Io { .. }
+        | Error::Environment(_)
+        | Error::Unavailable(_)
+        | Error::Selection(_)
+        | Error::InvalidOption(_) => RunFailure {
+            reason: RunFailureReason::Invalid,
+            certainty: RunFailureCertainty::NotDelivered,
+            retry_at: None,
+        },
+    }
+}
+
+fn protocol_failure(
+    source: &agent_client_protocol::Error,
+    prose: &str,
+    certainty: RunFailureCertainty,
+) -> TurnFailure {
+    let detail = source
+        .data
+        .as_ref()
+        .and_then(error_detail)
+        .unwrap_or(&source.message);
+    if let Some(data) = source.data.as_ref() {
+        if let Some(failure) = claude_failure(data, detail, certainty) {
+            return failure;
+        }
+        if let Some(failure) = codex_failure(data, detail, certainty) {
+            return failure;
+        }
     }
     if source.code == ErrorCode::AUTH_REQUIRED {
-        TurnFailure::Authentication(detail.unwrap_or(&source.message).to_owned())
-    } else if let Some(message) = candidates.into_iter().flatten().find(|text| {
+        return TurnFailure {
+            reason: RunFailureReason::Auth,
+            certainty,
+            retry_at: None,
+            detail: detail.to_owned(),
+        };
+    }
+    let texts = [source.message.as_str(), detail, prose];
+    if let Some(failure) = texts
+        .into_iter()
+        .find_map(|text| usage_limit(text, certainty))
+    {
+        return failure;
+    }
+    if let Some(message) = texts.into_iter().find(|text| {
         let text = text.to_ascii_lowercase();
         [
             "authentication required",
@@ -57,42 +196,141 @@ fn protocol_failure(source: &agent_client_protocol::Error, prose: &str) -> TurnF
         .iter()
         .any(|phrase| text.contains(phrase))
     }) {
-        TurnFailure::Authentication(message.trim().to_owned())
-    } else {
-        let message = detail.unwrap_or(&source.message);
-        if message.eq_ignore_ascii_case("internal error") {
-            TurnFailure::Protocol(
-                "the harness returned an internal error without further details".to_owned(),
-            )
+        return TurnFailure {
+            reason: RunFailureReason::Auth,
+            certainty,
+            retry_at: None,
+            detail: message.trim().to_owned(),
+        };
+    }
+    let reason = match source.code {
+        ErrorCode::INTERNAL_ERROR => RunFailureReason::Transient,
+        ErrorCode::REQUEST_CANCELLED => RunFailureReason::Refused,
+        _ => RunFailureReason::Invalid,
+    };
+    TurnFailure {
+        reason,
+        certainty,
+        retry_at: None,
+        detail: if detail.eq_ignore_ascii_case("internal error") {
+            "the harness returned an internal error without further details".to_owned()
         } else {
-            TurnFailure::Protocol(message.to_owned())
-        }
+            detail.to_owned()
+        },
     }
 }
 
-/// The kind of run failure `error` is, for the run's end entry.
-#[must_use]
-pub fn run_error_kind(error: &Error) -> RunErrorKind {
-    let failure = match error {
-        Error::Turn(failure) => failure.clone(),
-        Error::Protocol { source, .. } => protocol_failure(source, ""),
-        _ => return RunErrorKind::General,
+/// Reads `claude-agent-acp`'s `errorKind` data.
+fn claude_failure(
+    data: &Value,
+    detail: &str,
+    certainty: RunFailureCertainty,
+) -> Option<TurnFailure> {
+    let kind = data.get("errorKind")?.as_str()?;
+    let reason = match kind {
+        "rate_limit" => RunFailureReason::RateLimited,
+        "billing_error" => RunFailureReason::QuotaExhausted,
+        "authentication_failed"
+        | "oauth_org_not_allowed"
+        | "verification_required"
+        | "cloud_credential_error" => RunFailureReason::Auth,
+        "account_on_hold" => RunFailureReason::Policy,
+        "max_output_tokens" => RunFailureReason::ContextExhausted,
+        "invalid_request" | "model_not_found" => RunFailureReason::Invalid,
+        "overloaded" | "server_error" | "unknown" => RunFailureReason::Transient,
+        _ => return None,
     };
-    match failure {
-        TurnFailure::UsageLimit { .. } => RunErrorKind::UsageLimit,
-        TurnFailure::Authentication(_) => RunErrorKind::Auth,
-        TurnFailure::HarnessCrash(_) | TurnFailure::Protocol(_) => RunErrorKind::General,
-    }
+    let retry_at = (reason == RunFailureReason::RateLimited)
+        .then(|| {
+            data.get("rateLimit")
+                .and_then(|limit| limit.get("resetsAt"))
+                .and_then(epoch_ms)
+        })
+        .flatten();
+    Some(TurnFailure {
+        reason,
+        certainty,
+        retry_at,
+        detail: detail.to_owned(),
+    })
+}
+
+/// Reads `codex-acp`'s `codexErrorInfo` data. It is either a category string
+/// or a single-key object describing a transport failure.
+fn codex_failure(
+    data: &Value,
+    detail: &str,
+    certainty: RunFailureCertainty,
+) -> Option<TurnFailure> {
+    let info = data.get("codexErrorInfo")?;
+    let (reason, status) = match info {
+        Value::String(kind) => (
+            match kind.as_str() {
+                "contextWindowExceeded" => RunFailureReason::ContextExhausted,
+                "sessionBudgetExceeded" | "usageLimitExceeded" => RunFailureReason::QuotaExhausted,
+                "rateLimitExceeded" => RunFailureReason::RateLimited,
+                "flexUnavailable"
+                | "serverOverloaded"
+                | "internalServerError"
+                | "httpConnectionFailed"
+                | "responseStreamConnectionFailed"
+                | "responseStreamDisconnected"
+                | "responseTooManyFailedAttempts"
+                | "other" => RunFailureReason::Transient,
+                "cyberPolicy"
+                | "misalignmentPolicyViolation"
+                | "tooManyDenials"
+                | "sandboxError" => RunFailureReason::Policy,
+                "unauthorized" => RunFailureReason::Auth,
+                "activeTurnNotSteerable" | "badRequest" | "threadRollbackFailed" => {
+                    RunFailureReason::Invalid
+                }
+                _ => return None,
+            },
+            None,
+        ),
+        Value::Object(categories) => {
+            let (kind, body) = categories.iter().next()?;
+            let status = body.get("httpStatusCode").and_then(Value::as_i64);
+            let reason = match kind.as_str() {
+                "httpConnectionFailed"
+                | "responseStreamConnectionFailed"
+                | "responseStreamDisconnected"
+                | "responseTooManyFailedAttempts" => RunFailureReason::Transient,
+                "activeTurnNotSteerable" => RunFailureReason::Invalid,
+                _ => return None,
+            };
+            (reason, status)
+        }
+        _ => return None,
+    };
+    let reason = match status {
+        Some(429) => RunFailureReason::RateLimited,
+        Some(401 | 403) => RunFailureReason::Auth,
+        _ => reason,
+    };
+    Some(TurnFailure {
+        reason,
+        certainty,
+        retry_at: None,
+        detail: detail.to_owned(),
+    })
 }
 
 fn error_detail(data: &Value) -> Option<&str> {
     data.as_str()
         .or_else(|| data.get("message").and_then(Value::as_str))
+        .or_else(|| data.get("additionalDetails").and_then(Value::as_str))
         .or_else(|| data.get("details").and_then(Value::as_str))
         .filter(|text| !text.trim().is_empty())
 }
 
-fn usage_limit(text: &str) -> Option<TurnFailure> {
+/// Converts the adapter's Unix-seconds reset timestamp to Unix milliseconds.
+fn epoch_ms(value: &Value) -> Option<i64> {
+    value.as_i64()?.checked_mul(1_000)
+}
+
+fn usage_limit(text: &str, certainty: RunFailureCertainty) -> Option<TurnFailure> {
     let message = text.lines().map(str::trim).find(|line| {
         let line = line.to_ascii_lowercase();
         let Some((_, limit)) = line
@@ -113,15 +351,154 @@ fn usage_limit(text: &str) -> Option<TurnFailure> {
         .and_then(|index| text[index..].lines().next())
         .map(str::trim)
         .map(str::to_owned);
-    let mut message = message
+    let mut detail = message
         .strip_prefix("Internal error: ")
         .unwrap_or(message)
         .to_owned();
     if let Some(reset) = &reset
-        && !message.contains(reset.as_str())
+        && !detail.contains(reset.as_str())
     {
-        message.push(' ');
-        message.push_str(reset);
+        detail.push(' ');
+        detail.push_str(reset);
     }
-    Some(TurnFailure::UsageLimit { message, reset })
+    Some(TurnFailure {
+        reason: RunFailureReason::RateLimited,
+        certainty,
+        retry_at: None,
+        detail,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(code: i32, message: &str, data: Value) -> agent_client_protocol::Error {
+        let mut error = agent_client_protocol::Error::new(ErrorCode::new(code), message);
+        error.data = Some(data);
+        error
+    }
+
+    fn failure(
+        code: i32,
+        message: &str,
+        data: Value,
+        certainty: RunFailureCertainty,
+    ) -> TurnFailure {
+        protocol_failure(&source(code, message, data), "", certainty)
+    }
+
+    #[test]
+    fn classifies_claude_rate_limit_with_reset() {
+        let failure = failure(
+            -32603,
+            "Internal error: turn failed: 429 rate limit",
+            serde_json::json!({
+                "errorKind": "rate_limit",
+                "rateLimit": { "resetsAt": 1_700_000_000 },
+            }),
+            RunFailureCertainty::PossiblyExecuted,
+        );
+        assert_eq!(failure.reason, RunFailureReason::RateLimited);
+        assert_eq!(failure.certainty, RunFailureCertainty::PossiblyExecuted);
+        assert_eq!(failure.retry_at, Some(1_700_000_000_000));
+        assert!(failure.detail.contains("429"));
+    }
+
+    #[test]
+    fn classifies_claude_auth_before_text_heuristics() {
+        let failure = failure(
+            -32000,
+            "Authentication required",
+            serde_json::json!({ "errorKind": "authentication_failed" }),
+            RunFailureCertainty::PossiblyExecuted,
+        );
+        assert_eq!(failure.reason, RunFailureReason::Auth);
+        assert_eq!(failure.certainty, RunFailureCertainty::PossiblyExecuted);
+    }
+
+    #[test]
+    fn classifies_codex_string_categories() {
+        for (kind, reason) in [
+            ("contextWindowExceeded", RunFailureReason::ContextExhausted),
+            ("sessionBudgetExceeded", RunFailureReason::QuotaExhausted),
+            ("usageLimitExceeded", RunFailureReason::QuotaExhausted),
+            ("rateLimitExceeded", RunFailureReason::RateLimited),
+            ("serverOverloaded", RunFailureReason::Transient),
+            ("cyberPolicy", RunFailureReason::Policy),
+            ("unauthorized", RunFailureReason::Auth),
+            ("badRequest", RunFailureReason::Invalid),
+        ] {
+            let classified = failure(
+                -32603,
+                "turn failed",
+                serde_json::json!({ "codexErrorInfo": kind, "message": "provider detail" }),
+                RunFailureCertainty::PossiblyExecuted,
+            );
+            assert_eq!(classified.reason, reason, "{kind}");
+            assert!(classified.detail.contains("provider detail"), "{kind}");
+        }
+    }
+
+    #[test]
+    fn classifies_codex_structured_transport_failures() {
+        let classified = failure(
+            -32603,
+            "turn failed",
+            serde_json::json!({
+                "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 429 } },
+            }),
+            RunFailureCertainty::PossiblyExecuted,
+        );
+        assert_eq!(classified.reason, RunFailureReason::RateLimited);
+
+        let classified = failure(
+            -32603,
+            "turn failed",
+            serde_json::json!({
+                "codexErrorInfo": { "responseStreamDisconnected": {} },
+            }),
+            RunFailureCertainty::PossiblyExecuted,
+        );
+        assert_eq!(classified.reason, RunFailureReason::Transient);
+    }
+
+    #[test]
+    fn falls_back_to_usage_limit_text() {
+        let failure = failure(
+            -32603,
+            "Internal error: You've hit your 5-hour limit · try again at 3pm",
+            Value::Null,
+            RunFailureCertainty::PossiblyExecuted,
+        );
+        assert_eq!(failure.reason, RunFailureReason::RateLimited);
+        assert!(failure.detail.contains("try again at 3pm"));
+    }
+
+    #[test]
+    fn queued_protocol_failure_is_possibly_executed() {
+        let error = Error::protocol(
+            "session/prompt",
+            source(-32603, "Internal error", Value::Null),
+        );
+        let Error::Turn(failure) = classify(error, "", PromptProgress::Queued) else {
+            panic!("a protocol failure must become a turn failure");
+        };
+        assert_eq!(failure.reason, RunFailureReason::Transient);
+        assert_eq!(failure.certainty, RunFailureCertainty::PossiblyExecuted);
+        assert!(failure.detail.contains("without further details"));
+    }
+
+    #[test]
+    fn unqueued_protocol_failure_is_not_delivered() {
+        let error = Error::protocol(
+            "session/prompt",
+            source(-32603, "Internal error", Value::Null),
+        );
+        let Error::Turn(failure) = classify(error, "", PromptProgress::Unqueued) else {
+            panic!("a protocol failure must become a turn failure");
+        };
+        assert_eq!(failure.reason, RunFailureReason::Transient);
+        assert_eq!(failure.certainty, RunFailureCertainty::NotDelivered);
+    }
 }

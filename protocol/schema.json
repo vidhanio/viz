@@ -1,5 +1,5 @@
 {
-  "protocol": 19,
+  "protocol": 20,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -1648,6 +1648,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "failure": {
+                "description": "The classified reason a settled run stopped, for presentation and\nadmission.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -1895,6 +1906,105 @@
               "totalTokens",
               "inputTokens",
               "outputTokens"
+            ]
+          },
+          "RunFailure": {
+            "description": "The classification of a failed run.",
+            "type": "object",
+            "properties": {
+              "reason": {
+                "$ref": "#/$defs/RunFailureReason"
+              },
+              "certainty": {
+                "$ref": "#/$defs/RunFailureCertainty"
+              },
+              "retryAt": {
+                "description": "When the provider said the failure clears, in Unix milliseconds.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              }
+            },
+            "required": [
+              "reason",
+              "certainty"
+            ]
+          },
+          "RunFailureReason": {
+            "description": "Why a run failed, in terms a caller can act on.",
+            "oneOf": [
+              {
+                "description": "A provider-side or network failure that may succeed when tried again.",
+                "type": "string",
+                "const": "transient"
+              },
+              {
+                "description": "A provider rate limit, usually with a reset time.",
+                "type": "string",
+                "const": "rate_limited"
+              },
+              {
+                "description": "The account's quota is exhausted; retrying now cannot help.",
+                "type": "string",
+                "const": "quota_exhausted"
+              },
+              {
+                "description": "The harness needs the user to sign in or renew credentials.",
+                "type": "string",
+                "const": "auth"
+              },
+              {
+                "description": "The provider or a sandbox policy refused the request.",
+                "type": "string",
+                "const": "policy"
+              },
+              {
+                "description": "The prompt or the conversation no longer fits the context window.",
+                "type": "string",
+                "const": "context_exhausted"
+              },
+              {
+                "description": "The harness declined the prompt as a matter of model or provider policy.",
+                "type": "string",
+                "const": "refused"
+              },
+              {
+                "description": "The request was malformed or unsupported.",
+                "type": "string",
+                "const": "invalid"
+              },
+              {
+                "description": "viz lost the harness or its transport before the turn settled.",
+                "type": "string",
+                "const": "harness_lost"
+              }
+            ]
+          },
+          "RunFailureCertainty": {
+            "description": "How much of a failed run may have happened.",
+            "oneOf": [
+              {
+                "description": "The prompt frame was never written to the harness, so nothing ran.",
+                "type": "string",
+                "const": "not_delivered"
+              },
+              {
+                "description": "The harness rejected the prompt before it executed anything.",
+                "type": "string",
+                "const": "rejected_before_execution"
+              },
+              {
+                "description": "The harness may have executed part of the prompt before failing.",
+                "type": "string",
+                "const": "possibly_executed"
+              },
+              {
+                "description": "The turn completed, but its outcome is a failure, such as a refusal.",
+                "type": "string",
+                "const": "completed"
+              }
             ]
           }
         }
@@ -11408,14 +11518,22 @@
                 ]
               },
               "error": {
+                "description": "The human-readable failure detail, when the run failed.",
                 "type": [
                   "string",
                   "null"
                 ]
               },
-              "errorKind": {
-                "$ref": "#/$defs/RunErrorKind",
-                "default": "general"
+              "failure": {
+                "description": "The classified failure, when the run failed. Older end entries and\nsynthetic failures may have `error` without it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "answer": {
                 "type": [
@@ -11439,13 +11557,103 @@
             "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
             "type": "string"
           },
-          "RunErrorKind": {
-            "description": "Where the harness reported a failure that can be acted on.",
-            "type": "string",
-            "enum": [
-              "general",
-              "usage_limit",
-              "auth"
+          "RunFailure": {
+            "description": "The classification of a failed run.",
+            "type": "object",
+            "properties": {
+              "reason": {
+                "$ref": "#/$defs/RunFailureReason"
+              },
+              "certainty": {
+                "$ref": "#/$defs/RunFailureCertainty"
+              },
+              "retryAt": {
+                "description": "When the provider said the failure clears, in Unix milliseconds.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              }
+            },
+            "required": [
+              "reason",
+              "certainty"
+            ]
+          },
+          "RunFailureReason": {
+            "description": "Why a run failed, in terms a caller can act on.",
+            "oneOf": [
+              {
+                "description": "A provider-side or network failure that may succeed when tried again.",
+                "type": "string",
+                "const": "transient"
+              },
+              {
+                "description": "A provider rate limit, usually with a reset time.",
+                "type": "string",
+                "const": "rate_limited"
+              },
+              {
+                "description": "The account's quota is exhausted; retrying now cannot help.",
+                "type": "string",
+                "const": "quota_exhausted"
+              },
+              {
+                "description": "The harness needs the user to sign in or renew credentials.",
+                "type": "string",
+                "const": "auth"
+              },
+              {
+                "description": "The provider or a sandbox policy refused the request.",
+                "type": "string",
+                "const": "policy"
+              },
+              {
+                "description": "The prompt or the conversation no longer fits the context window.",
+                "type": "string",
+                "const": "context_exhausted"
+              },
+              {
+                "description": "The harness declined the prompt as a matter of model or provider policy.",
+                "type": "string",
+                "const": "refused"
+              },
+              {
+                "description": "The request was malformed or unsupported.",
+                "type": "string",
+                "const": "invalid"
+              },
+              {
+                "description": "viz lost the harness or its transport before the turn settled.",
+                "type": "string",
+                "const": "harness_lost"
+              }
+            ]
+          },
+          "RunFailureCertainty": {
+            "description": "How much of a failed run may have happened.",
+            "oneOf": [
+              {
+                "description": "The prompt frame was never written to the harness, so nothing ran.",
+                "type": "string",
+                "const": "not_delivered"
+              },
+              {
+                "description": "The harness rejected the prompt before it executed anything.",
+                "type": "string",
+                "const": "rejected_before_execution"
+              },
+              {
+                "description": "The harness may have executed part of the prompt before failing.",
+                "type": "string",
+                "const": "possibly_executed"
+              },
+              {
+                "description": "The turn completed, but its outcome is a failure, such as a refusal.",
+                "type": "string",
+                "const": "completed"
+              }
             ]
           },
           "TurnUsage": {
@@ -15460,14 +15668,22 @@
                 ]
               },
               "error": {
+                "description": "The human-readable failure detail, when the run failed.",
                 "type": [
                   "string",
                   "null"
                 ]
               },
-              "errorKind": {
-                "$ref": "#/$defs/RunErrorKind",
-                "default": "general"
+              "failure": {
+                "description": "The classified failure, when the run failed. Older end entries and\nsynthetic failures may have `error` without it.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "answer": {
                 "type": [
@@ -15491,13 +15707,103 @@
             "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
             "type": "string"
           },
-          "RunErrorKind": {
-            "description": "Where the harness reported a failure that can be acted on.",
-            "type": "string",
-            "enum": [
-              "general",
-              "usage_limit",
-              "auth"
+          "RunFailure": {
+            "description": "The classification of a failed run.",
+            "type": "object",
+            "properties": {
+              "reason": {
+                "$ref": "#/$defs/RunFailureReason"
+              },
+              "certainty": {
+                "$ref": "#/$defs/RunFailureCertainty"
+              },
+              "retryAt": {
+                "description": "When the provider said the failure clears, in Unix milliseconds.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64"
+              }
+            },
+            "required": [
+              "reason",
+              "certainty"
+            ]
+          },
+          "RunFailureReason": {
+            "description": "Why a run failed, in terms a caller can act on.",
+            "oneOf": [
+              {
+                "description": "A provider-side or network failure that may succeed when tried again.",
+                "type": "string",
+                "const": "transient"
+              },
+              {
+                "description": "A provider rate limit, usually with a reset time.",
+                "type": "string",
+                "const": "rate_limited"
+              },
+              {
+                "description": "The account's quota is exhausted; retrying now cannot help.",
+                "type": "string",
+                "const": "quota_exhausted"
+              },
+              {
+                "description": "The harness needs the user to sign in or renew credentials.",
+                "type": "string",
+                "const": "auth"
+              },
+              {
+                "description": "The provider or a sandbox policy refused the request.",
+                "type": "string",
+                "const": "policy"
+              },
+              {
+                "description": "The prompt or the conversation no longer fits the context window.",
+                "type": "string",
+                "const": "context_exhausted"
+              },
+              {
+                "description": "The harness declined the prompt as a matter of model or provider policy.",
+                "type": "string",
+                "const": "refused"
+              },
+              {
+                "description": "The request was malformed or unsupported.",
+                "type": "string",
+                "const": "invalid"
+              },
+              {
+                "description": "viz lost the harness or its transport before the turn settled.",
+                "type": "string",
+                "const": "harness_lost"
+              }
+            ]
+          },
+          "RunFailureCertainty": {
+            "description": "How much of a failed run may have happened.",
+            "oneOf": [
+              {
+                "description": "The prompt frame was never written to the harness, so nothing ran.",
+                "type": "string",
+                "const": "not_delivered"
+              },
+              {
+                "description": "The harness rejected the prompt before it executed anything.",
+                "type": "string",
+                "const": "rejected_before_execution"
+              },
+              {
+                "description": "The harness may have executed part of the prompt before failing.",
+                "type": "string",
+                "const": "possibly_executed"
+              },
+              {
+                "description": "The turn completed, but its outcome is a failure, such as a refusal.",
+                "type": "string",
+                "const": "completed"
+              }
             ]
           },
           "TurnUsage": {
@@ -17962,14 +18268,22 @@
             ]
           },
           "error": {
+            "description": "The human-readable failure detail, when the run failed.",
             "type": [
               "string",
               "null"
             ]
           },
-          "errorKind": {
-            "$ref": "#/$defs/RunErrorKind",
-            "default": "general"
+          "failure": {
+            "description": "The classified failure, when the run failed. Older end entries and\nsynthetic failures may have `error` without it.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "answer": {
             "type": [
@@ -17993,13 +18307,103 @@
         "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
         "type": "string"
       },
-      "RunErrorKind": {
-        "description": "Where the harness reported a failure that can be acted on.",
-        "type": "string",
-        "enum": [
-          "general",
-          "usage_limit",
-          "auth"
+      "RunFailure": {
+        "description": "The classification of a failed run.",
+        "type": "object",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/RunFailureReason"
+          },
+          "certainty": {
+            "$ref": "#/$defs/RunFailureCertainty"
+          },
+          "retryAt": {
+            "description": "When the provider said the failure clears, in Unix milliseconds.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        },
+        "required": [
+          "reason",
+          "certainty"
+        ]
+      },
+      "RunFailureReason": {
+        "description": "Why a run failed, in terms a caller can act on.",
+        "oneOf": [
+          {
+            "description": "A provider-side or network failure that may succeed when tried again.",
+            "type": "string",
+            "const": "transient"
+          },
+          {
+            "description": "A provider rate limit, usually with a reset time.",
+            "type": "string",
+            "const": "rate_limited"
+          },
+          {
+            "description": "The account's quota is exhausted; retrying now cannot help.",
+            "type": "string",
+            "const": "quota_exhausted"
+          },
+          {
+            "description": "The harness needs the user to sign in or renew credentials.",
+            "type": "string",
+            "const": "auth"
+          },
+          {
+            "description": "The provider or a sandbox policy refused the request.",
+            "type": "string",
+            "const": "policy"
+          },
+          {
+            "description": "The prompt or the conversation no longer fits the context window.",
+            "type": "string",
+            "const": "context_exhausted"
+          },
+          {
+            "description": "The harness declined the prompt as a matter of model or provider policy.",
+            "type": "string",
+            "const": "refused"
+          },
+          {
+            "description": "The request was malformed or unsupported.",
+            "type": "string",
+            "const": "invalid"
+          },
+          {
+            "description": "viz lost the harness or its transport before the turn settled.",
+            "type": "string",
+            "const": "harness_lost"
+          }
+        ]
+      },
+      "RunFailureCertainty": {
+        "description": "How much of a failed run may have happened.",
+        "oneOf": [
+          {
+            "description": "The prompt frame was never written to the harness, so nothing ran.",
+            "type": "string",
+            "const": "not_delivered"
+          },
+          {
+            "description": "The harness rejected the prompt before it executed anything.",
+            "type": "string",
+            "const": "rejected_before_execution"
+          },
+          {
+            "description": "The harness may have executed part of the prompt before failing.",
+            "type": "string",
+            "const": "possibly_executed"
+          },
+          {
+            "description": "The turn completed, but its outcome is a failure, such as a refusal.",
+            "type": "string",
+            "const": "completed"
+          }
         ]
       },
       "TurnUsage": {

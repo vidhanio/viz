@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -231,7 +231,21 @@ impl Connection {
         request: R,
         on_response: Option<ResponseHook>,
     ) -> Result<R::Response> {
-        self.request_inner(request, on_response, None).await
+        self.request_inner(request, on_response, None, None).await
+    }
+
+    /// Like [`Self::request`], but flags `queued` once the request frame has
+    /// been accepted by the outgoing queue. A failure before that point proves
+    /// the harness never saw the request; acceptance does not prove the writer
+    /// wrote it to the harness.
+    pub async fn request_tracked<R: JsonRpcRequest>(
+        &self,
+        request: R,
+        on_response: Option<ResponseHook>,
+        queued: Arc<AtomicBool>,
+    ) -> Result<R::Response> {
+        self.request_inner(request, on_response, None, Some(queued))
+            .await
     }
 
     pub async fn load(
@@ -239,7 +253,7 @@ impl Connection {
         request: crate::schema::LoadSessionRequest,
         session: &str,
     ) -> Result<crate::schema::LoadSessionResponse> {
-        self.request_inner(request, None, Some(session)).await
+        self.request_inner(request, None, Some(session), None).await
     }
 
     async fn request_inner<R: JsonRpcRequest>(
@@ -247,6 +261,7 @@ impl Connection {
         request: R,
         on_response: Option<ResponseHook>,
         load_session: Option<&str>,
+        queued: Option<Arc<AtomicBool>>,
     ) -> Result<R::Response> {
         let (load, activity) = load_session.map_or_else(
             || (None, None),
@@ -284,6 +299,9 @@ impl Connection {
         }
         self.send(&message).await?;
         guard.sent = true;
+        if let Some(queued) = queued {
+            queued.store(true, Ordering::Release);
+        }
         let result = if let Some(activity) = activity {
             tokio::select! {
                 biased;

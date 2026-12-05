@@ -233,7 +233,7 @@ impl Transcript {
     }
 }
 
-pub use viz_protocol::RunErrorKind as ErrorKind;
+pub use viz_protocol::RunFailureReason as FailureReason;
 
 /// One folded transcript row.
 #[derive(Debug, Clone)]
@@ -298,8 +298,8 @@ pub enum TimelineItem {
     Notice {
         /// Stable element key.
         key: String,
-        /// Classified error kind.
-        kind: ErrorKind,
+        /// The classified failure, when the server recorded one.
+        failure: Option<viz_protocol::RunFailure>,
         /// Why the reply ended with an error.
         text: String,
     },

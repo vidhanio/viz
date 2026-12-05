@@ -53,7 +53,7 @@ use client::Client;
 pub use config::HarnessConfig;
 use connection::UpdateSink;
 pub use error::Error;
-pub use failure::{TurnFailure, run_error_kind};
+pub use failure::{TurnFailure, run_failure};
 pub use housekeeping::{
     Housekeeping, LoadedTurn, SavedSession, housekeep, load_history, saved_sessions,
 };

@@ -3,7 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Delta, Empty, GitStatus, RunId, StreamId, ThreadChange, ThreadId, ThreadState};
+use super::{
+    Delta, Empty, GitStatus, RunFailure, RunId, StreamId, ThreadChange, ThreadId, ThreadState,
+};
 
 /// `thread.watch` params: read a baseline and start receiving thread deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -134,6 +136,10 @@ pub struct Run {
     pub state: RunState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::TurnUsage>,
+    /// The classified reason a settled run stopped, for presentation and
+    /// admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RunFailure>,
 }
 
 /// The current state of a run and any result carried by that state.

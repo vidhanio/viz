@@ -279,6 +279,8 @@ fn migrations() -> Migrations<'static> {
             "../../migrations/0008_delegation_cancellations.sql"
         )),
         M::up(include_str!("../../migrations/0009_change_journal.sql")),
+        M::up(include_str!("../../migrations/0010_run_failures.sql")),
+        M::up(include_str!("../../migrations/0011_legacy_run_failure.sql")),
     ])
 }
 
@@ -398,5 +400,125 @@ mod tests {
         assert!(matches!(&replay[..], [
             super::super::journal::Payload::Directory(viz_protocol::WorkspaceChange::DraftRemoved { draft })
         ] if *draft == id));
+    }
+
+    #[test]
+    fn mark_failed_appends_an_end_entry_only_when_it_wins() {
+        use viz_protocol::{RunId, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut connection = connect(&dir.path().join("db.sqlite3"), false).unwrap();
+        migrate(&mut connection).unwrap();
+        let thread = ThreadId::new();
+        let run = RunId::new();
+        connection
+            .execute(
+                "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, session)
+                 VALUES (?1, 'test', 0, 'echo', '/tmp', 0, '{}')",
+                rusqlite::params![thread],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO runs (id, thread, kind, status, prompt)
+                 VALUES (?1, ?2, 'prompt', 'running', 'prompt')",
+                rusqlite::params![run, thread],
+            )
+            .unwrap();
+
+        crate::workspace::runs::mark_failed(&connection, thread, run, "harness lost").unwrap();
+        let count = |connection: &Connection| -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM entries WHERE kind = 'run' AND thread = ?1",
+                    [thread],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count(&connection), 1);
+
+        crate::workspace::runs::mark_failed(&connection, thread, run, "harness lost").unwrap();
+        assert_eq!(
+            count(&connection),
+            1,
+            "a losing fallback settlement must not append another end entry"
+        );
+        let (status, ended): (String, bool) = connection
+            .query_row(
+                "SELECT status, end_entry IS NOT NULL FROM runs WHERE id = ?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert!(ended);
+    }
+
+    #[test]
+    fn migrates_legacy_usage_and_auth_failures_to_structured_failures() {
+        use viz_protocol::{EntryId, RunId, ThreadId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut connection = connect(&dir.path().join("db.sqlite3"), false).unwrap();
+        migrations().to_version(&mut connection, 10).unwrap();
+        let thread = ThreadId::new();
+        connection
+            .execute(
+                "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, session)
+                 VALUES (?1, 'test', 0, 'echo', '/tmp', 0, '{}')",
+                rusqlite::params![thread],
+            )
+            .unwrap();
+        let cases = [("usage_limit", "rate_limited"), ("auth", "auth")];
+        let mut rows = Vec::new();
+        for (legacy, expected) in cases {
+            let entry = EntryId::new();
+            let run = RunId::new();
+            let data = format!(
+                r#"{{"kind":"run","data":{{"stopReason":"error","error":"old failure","errorKind":"{legacy}","answer":null}}}}"#
+            );
+            connection
+                .execute(
+                    "INSERT INTO entries (id, thread, data, kind) VALUES (?1, ?2, ?3, 'run')",
+                    rusqlite::params![entry, thread, data],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO runs (id, thread, kind, status, prompt, end_entry)
+                     VALUES (?1, ?2, 'prompt', 'failed', 'prompt', ?3)",
+                    rusqlite::params![run, thread, entry],
+                )
+                .unwrap();
+            rows.push((entry, run, expected));
+        }
+
+        migrate(&mut connection).unwrap();
+
+        for (entry, run, expected) in rows {
+            let (reason, certainty, legacy_field): (String, String, Option<String>) = connection
+                .query_row(
+                    "SELECT json_extract(data, '$.data.failure.reason'),
+                            json_extract(data, '$.data.failure.certainty'),
+                            json_extract(data, '$.data.errorKind')
+                     FROM entries WHERE id = ?1",
+                    [entry],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(reason, expected);
+            assert_eq!(certainty, "possibly_executed");
+            assert!(legacy_field.is_none());
+            let (reason, certainty): (String, String) = connection
+                .query_row(
+                    "SELECT failure_reason, failure_certainty FROM runs WHERE id = ?1",
+                    [run],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(reason, expected);
+            assert_eq!(certainty, "possibly_executed");
+        }
     }
 }

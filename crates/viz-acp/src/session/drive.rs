@@ -5,7 +5,10 @@ use std::{
     future::{Future, Ready},
     mem,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -20,6 +23,7 @@ use super::{
 use crate::{
     Body, Client, Error, LiveTurn, ObservedUpdate, Output, StoredAttachment, ToolCall, Transcript,
     error::Result,
+    failure::PromptProgress,
     prompt::{build_prompt, load_attachments},
     schema::{ContentBlock, PromptRequest, PromptResponse, StopReason},
     turn::{Action, IdleEnd, Signal, Turn},
@@ -225,11 +229,13 @@ impl Session {
         let (sender, receiver) = update_channel();
         let pending = self.begin_prompt(sender);
         let state = Arc::clone(&self.state);
+        let queued = Arc::new(AtomicBool::new(false));
         let response = self.agent.prompt_with_boundary(
             PromptRequest::new(self.id.clone(), blocks),
             move || {
                 lock(&state).turn = None;
             },
+            Arc::clone(&queued),
         );
         tokio::pin!(response);
         let mut guard = ActivePrompt {
@@ -270,7 +276,18 @@ impl Session {
             Err(Error::CancelTimeout | Error::Closed(_)) if ran.cancelling => {
                 PromptResponse::new(StopReason::Cancelled)
             }
-            Err(error) => return Err(crate::failure::classify(error, transcript.last_prose())),
+            Err(error) => {
+                let progress = if queued.load(Ordering::Acquire) {
+                    PromptProgress::Queued
+                } else {
+                    PromptProgress::Unqueued
+                };
+                return Err(crate::failure::classify(
+                    error,
+                    transcript.last_prose(),
+                    progress,
+                ));
+            }
         };
         ran.published?;
         Ok((

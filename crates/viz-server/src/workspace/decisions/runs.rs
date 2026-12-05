@@ -14,7 +14,9 @@
 //! an end entry. A run found running at startup was interrupted, and is never
 //! replayed.
 
-use viz_protocol::{RunEnd, RunErrorKind, RunId, RunStatus, StopScope};
+use viz_protocol::{
+    RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, RunId, RunStatus, StopScope,
+};
 
 /// The dispatch information needed to accept a new input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,16 +155,18 @@ pub(crate) struct Signals {
     pub(crate) steered: bool,
 }
 
-pub(crate) struct RunFailure {
+/// A failed turn: the human-readable detail and the harness's structured
+/// reason and certainty.
+pub(crate) struct RunError {
     pub(crate) message: String,
-    pub(crate) kind: RunErrorKind,
+    pub(crate) failure: RunFailure,
 }
 
 /// Settle a run at the end of its turn. The shell's own reasons win over
 /// whatever the harness made of them, except that a turn which finished before
 /// steering reached it counts as finished.
 #[must_use]
-pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunFailure>) -> Settlement {
+pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunError>) -> Settlement {
     if signals.closing {
         return Settlement::interrupted();
     }
@@ -180,7 +184,7 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunFailure>) -> Set
         usage,
     } = match turn {
         Ok(end) => end,
-        Err(failure) => return Settlement::failed(failure.message, failure.kind),
+        Err(failure) => return Settlement::failed(failure.message, failure.failure),
     };
     let (status, error) = match stop {
         Stop::Cancelled if signals.steered => {
@@ -195,10 +199,20 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunFailure>) -> Set
         }
         Stop::Finished => (EndStatus::Completed, None),
         Stop::Cancelled => (EndStatus::Cancelled, None),
-        Stop::Refused => (
-            EndStatus::Failed,
-            Some("ACP runner refused the prompt".into()),
-        ),
+        Stop::Refused => {
+            let mut settlement = Settlement::failed(
+                "ACP runner refused the prompt".into(),
+                RunFailure {
+                    reason: RunFailureReason::Refused,
+                    certainty: RunFailureCertainty::Completed,
+                    retry_at: None,
+                },
+            );
+            settlement.end.stop_reason = reason;
+            settlement.end.answer = Some(answer);
+            settlement.end.usage = usage;
+            return settlement;
+        }
     };
     Settlement {
         status,
@@ -206,7 +220,7 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunFailure>) -> Set
             stop_reason: reason,
             answer: Some(answer),
             error,
-            error_kind: RunErrorKind::General,
+            failure: None,
             usage,
         },
     }
@@ -223,11 +237,22 @@ impl Settlement {
     /// Recover an in-flight run without resending the prompt.
     #[must_use]
     pub(crate) fn interrupted() -> Self {
-        Self::stopped(
-            EndStatus::Interrupted,
-            viz_protocol::StopReason::Interrupted,
-            Some("server was interrupted during the ACP turn; the prompt was not resent"),
-        )
+        Self {
+            status: EndStatus::Interrupted,
+            end: RunEnd {
+                stop_reason: Some(viz_protocol::StopReason::Interrupted),
+                error: Some(
+                    "server was interrupted during the ACP turn; the prompt was not resent".into(),
+                ),
+                failure: Some(RunFailure {
+                    reason: RunFailureReason::HarnessLost,
+                    certainty: RunFailureCertainty::PossiblyExecuted,
+                    retry_at: None,
+                }),
+                answer: None,
+                usage: None,
+            },
+        }
     }
 
     /// A turn that completed outside viz, with its answer.
@@ -238,7 +263,7 @@ impl Settlement {
             end: RunEnd {
                 stop_reason: Some(viz_protocol::StopReason::EndTurn),
                 error: None,
-                error_kind: RunErrorKind::General,
+                failure: None,
                 answer: Some(answer),
                 usage: None,
             },
@@ -250,17 +275,21 @@ impl Settlement {
     pub(crate) fn orphaned() -> Self {
         Self::failed(
             "the run's outcome could not be stored".into(),
-            RunErrorKind::General,
+            RunFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+            },
         )
     }
 
-    const fn failed(error: String, error_kind: RunErrorKind) -> Self {
+    const fn failed(error: String, failure: RunFailure) -> Self {
         Self {
             status: EndStatus::Failed,
             end: RunEnd {
                 stop_reason: Some(viz_protocol::StopReason::Error),
                 error: Some(error),
-                error_kind,
+                failure: Some(failure),
                 answer: None,
                 usage: None,
             },
@@ -273,7 +302,7 @@ impl Settlement {
             end: RunEnd {
                 stop_reason: Some(reason),
                 error: error.map(str::to_owned),
-                error_kind: RunErrorKind::General,
+                failure: None,
                 answer: None,
                 usage: None,
             },
@@ -290,5 +319,50 @@ pub(crate) const fn is_open(status: RunStatus) -> bool {
         | RunStatus::Failed
         | RunStatus::Cancelled
         | RunStatus::Interrupted => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_preserves_the_harness_answer_usage_and_stop_reason() {
+        let usage = viz_protocol::TurnUsage {
+            context: None,
+            cost: None,
+            tokens: None,
+        };
+        let settlement = settle(
+            Signals {
+                closing: false,
+                stopped: false,
+                steered: false,
+            },
+            Ok(TurnEnd {
+                answer: "I can't help with that.".into(),
+                stop: Stop::Refused,
+                reason: Some(viz_protocol::StopReason::Refusal),
+                usage: Some(usage.clone()),
+            }),
+        );
+
+        assert_eq!(settlement.status, EndStatus::Failed);
+        assert_eq!(
+            settlement.end.stop_reason,
+            Some(viz_protocol::StopReason::Refusal)
+        );
+        assert_eq!(
+            settlement.end.answer.as_deref(),
+            Some("I can't help with that.")
+        );
+        assert_eq!(settlement.end.usage, Some(usage));
+        let failure = settlement
+            .end
+            .failure
+            .as_ref()
+            .expect("a refusal has a structured failure");
+        assert_eq!(failure.reason, RunFailureReason::Refused);
+        assert_eq!(failure.certainty, RunFailureCertainty::Completed);
     }
 }

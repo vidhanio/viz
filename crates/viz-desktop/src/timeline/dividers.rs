@@ -9,7 +9,7 @@ use viz_client::protocol::{CompactionStatus, ContentKind};
 use crate::{
     app::Desktop,
     motion,
-    state::{CompactionRow, ErrorKind, MediaRow},
+    state::{CompactionRow, FailureReason, MediaRow},
     theme::{
         CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S4, S6, S8, S12,
         Size, Theme,
@@ -305,7 +305,7 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
 pub fn error_banner(
     s: &Desktop,
     key: &str,
-    kind: ErrorKind,
+    failure: Option<&viz_client::protocol::RunFailure>,
     message: &str,
     latest: bool,
     t: &Theme,
@@ -313,14 +313,30 @@ pub fn error_banner(
     if s.model.timeline.dismissed_errors.contains(key) {
         return None;
     }
-    let tone = match kind {
-        ErrorKind::UsageLimit => Tone::Warning,
-        ErrorKind::Auth | ErrorKind::General => Tone::Danger,
+    let tone = match failure.map(|failure| failure.reason) {
+        Some(
+            FailureReason::Transient
+            | FailureReason::RateLimited
+            | FailureReason::QuotaExhausted
+            | FailureReason::ContextExhausted,
+        ) => Tone::Warning,
+        Some(
+            FailureReason::Auth
+            | FailureReason::Policy
+            | FailureReason::Refused
+            | FailureReason::Invalid
+            | FailureReason::HarnessLost,
+        )
+        | None => Tone::Danger,
     };
     let ink = tone.color(t);
     let dismiss_key = key.to_owned();
     let mut actions = row().gap(S2).center_y();
-    if latest && s.model.connected() && !s.model.busy() && kind != ErrorKind::Auth {
+    if latest
+        && s.model.connected()
+        && !s.model.busy()
+        && failure.map(|failure| failure.reason) != Some(FailureReason::Auth)
+    {
         actions = actions.child(
             rune_kit::Button::new("Continue")
                 .variant(ButtonVariant::GhostMuted)
@@ -350,7 +366,7 @@ pub fn error_banner(
         .min_w(0.0)
         .gap(S2)
         .child(
-            text(viz_transcript::present::run_error_heading(kind))
+            text(viz_transcript::present::run_error_heading(failure))
                 .font(t.small_medium)
                 .color(t.text),
         )
@@ -359,7 +375,14 @@ pub fn error_banner(
                 .font(t.small)
                 .color(t.muted)
                 .wrap_anywhere()
-        }));
+        }))
+        .children(
+            failure
+                .and_then(|failure| {
+                    viz_transcript::present::run_failure_certainty_note(failure.certainty)
+                })
+                .map(|note| text(note).font(t.small).color(t.muted).wrap_anywhere()),
+        );
     Some(
         col().key(key.to_owned()).w_full().py(S6).child(
             row()

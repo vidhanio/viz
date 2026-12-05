@@ -180,7 +180,7 @@ pub(super) fn sample_page(attachments: &[&str]) -> viz_client::protocol::EntryPa
                 usage: None,
                 stop_reason: Some(viz_client::protocol::StopReason::EndTurn),
                 error: None,
-                error_kind: viz_client::protocol::RunErrorKind::General,
+                failure: None,
                 answer: Some(
                     "The export drops the final newline when it joins blocks. I’ll fix that at the boundary."
                         .into(),

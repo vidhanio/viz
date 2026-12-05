@@ -4,7 +4,7 @@
 use viz_client::protocol::CompactionStatus;
 use viz_transcript::present::WorkSummaryCounts;
 
-use super::{ErrorKind, Model, RunSummaryRow, TimelineItem, ToolBadge, Transcript};
+use super::{Model, RunSummaryRow, TimelineItem, ToolBadge, Transcript};
 
 /// One contiguous burst of reasoning and tool calls inside a turn.
 #[derive(Debug, Clone)]
@@ -81,7 +81,11 @@ pub struct TurnView<'a> {
     /// Non-default stop-reason dividers inside this turn.
     pub statuses: Vec<(&'a str, &'a viz_client::protocol::StopReason, &'a str)>,
     /// Inline error banners produced by this turn.
-    pub notices: Vec<(&'a str, ErrorKind, &'a str)>,
+    pub notices: Vec<(
+        &'a str,
+        Option<&'a viz_client::protocol::RunFailure>,
+        &'a str,
+    )>,
     /// Settled turn boundary carrying answer text, stop reason, and usage.
     pub end: Option<&'a RunSummaryRow>,
     /// Whether this turn was interrupted/cancelled by the user.
@@ -245,8 +249,8 @@ impl ProjectedTurn {
                 .notices
                 .iter()
                 .filter_map(|&idx| match item_at(idx)? {
-                    TimelineItem::Notice { key, kind, text } => {
-                        Some((key.as_str(), *kind, text.as_str()))
+                    TimelineItem::Notice { key, failure, text } => {
+                        Some((key.as_str(), failure.as_ref(), text.as_str()))
                     }
                     _ => None,
                 })
