@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{
-    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunEnd, RunFailure, RunFailureCertainty,
+    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunFailure, RunFailureCertainty,
     RunFailureReason, RunId, RunState, StopScope, ThreadId, ThreadStatus, limits,
 };
 
@@ -651,14 +651,8 @@ pub(super) fn settle(
     store::set_setup_failed(db, thread, false)
 }
 
-/// Last-resort terminal settlement after [`settle`] itself failed. It still
-/// writes an end entry so the transcript and thread status stay truthful.
-pub(super) fn mark_failed(
-    db: &Connection,
-    thread: ThreadId,
-    run: RunId,
-    message: &str,
-) -> Result<(), Error> {
+/// Releases the running slot when normal settlement cannot write an end entry.
+pub(super) fn mark_failed(db: &Connection, run: RunId, message: &str) -> Result<(), Error> {
     let failure = RunFailure {
         reason: RunFailureReason::HarnessLost,
         certainty: RunFailureCertainty::PossiblyExecuted,
@@ -673,20 +667,9 @@ pub(super) fn mark_failed(
              WHERE id = ?1 AND status = 'running'",
         )?
         .execute(params![run, message, reason, certainty])?;
-    if changed == 0 {
-        return Ok(());
+    if changed != 0 {
+        store::withdraw_pending(db, Some(run), viz_protocol::Withdrawal::TurnEnded)?;
     }
-    let data = NewEntry::Run(RunEnd {
-        stop_reason: Some(viz_protocol::StopReason::Error),
-        error: Some(message.to_owned()),
-        failure: Some(failure),
-        answer: None,
-        usage: None,
-    });
-    let entry = store::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?)?;
-    db.prepare_cached("UPDATE runs SET end_entry = ?2 WHERE id = ?1")?
-        .execute(params![run, entry])?;
-    store::withdraw_pending(db, Some(run), viz_protocol::Withdrawal::TurnEnded)?;
     Ok(())
 }
 

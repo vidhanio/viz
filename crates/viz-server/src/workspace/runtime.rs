@@ -221,7 +221,7 @@ impl Workspace {
             if let Err(error) = self
                 .db
                 .write(move |tx| {
-                    runs::mark_failed(tx, thread, run, &message)?;
+                    runs::mark_failed(tx, run, &message)?;
                     fallback(tx);
                     Ok(())
                 })

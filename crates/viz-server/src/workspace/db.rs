@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_failed_appends_an_end_entry_only_when_it_wins() {
+    fn fallback_settles_when_the_end_entry_cannot_be_written() {
         use viz_protocol::{RunId, ThreadId};
 
         let dir = tempfile::tempdir().unwrap();
@@ -426,24 +426,13 @@ mod tests {
             )
             .unwrap();
 
-        crate::workspace::runs::mark_failed(&connection, thread, run, "harness lost").unwrap();
-        let count = |connection: &Connection| -> i64 {
-            connection
-                .query_row(
-                    "SELECT count(*) FROM entries WHERE kind = 'run' AND thread = ?1",
-                    [thread],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(count(&connection), 1);
-
-        crate::workspace::runs::mark_failed(&connection, thread, run, "harness lost").unwrap();
-        assert_eq!(
-            count(&connection),
-            1,
-            "a losing fallback settlement must not append another end entry"
-        );
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_run_end BEFORE INSERT ON entries WHEN NEW.kind = 'run'
+                 BEGIN SELECT RAISE(ABORT, 'end entry unavailable'); END;",
+            )
+            .unwrap();
+        crate::workspace::runs::mark_failed(&connection, run, "harness lost").unwrap();
         let (status, ended): (String, bool) = connection
             .query_row(
                 "SELECT status, end_entry IS NOT NULL FROM runs WHERE id = ?1",
@@ -452,7 +441,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status, "failed");
-        assert!(ended);
+        assert!(!ended);
     }
 
     #[test]
