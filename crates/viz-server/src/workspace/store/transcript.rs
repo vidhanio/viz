@@ -16,7 +16,7 @@ use super::{
 use crate::{
     acp::Output,
     error::Error,
-    wire::{Entry, EntryId, EntryPage, NewEntry, SearchHit, ThreadId, ToolCallStatus},
+    wire::{Entry, EntryId, EntryPage, NewEntry, SearchHit, ThreadId},
     workspace::{Workspace, attachments, blobs::BlobStore, reconcile::BlobPermit},
 };
 
@@ -176,14 +176,11 @@ pub(super) fn entry_payload(
     .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))
 }
 
-type ToolPatch = (String, ToolCallStatus);
-
 /// One transcript output, staged and ready to commit with
 /// [`Publication::publish`].
 pub(in crate::workspace) struct Publication {
     entry: Option<PublicationEntry>,
     revision: Option<(EntryId, PreparedEntry, Option<String>)>,
-    patch: Option<ToolPatch>,
 }
 
 struct PublicationEntry {
@@ -257,31 +254,19 @@ impl Publisher {
                     unreachable!("a pending tool target is a tool entry");
                 };
                 let updated = report.apply((**record).clone());
-                let patch = Some((updated.id.clone(), updated.status));
                 if updated != **record {
                     **record = updated;
                     *prepared =
                         PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone()))
                             .await?;
                 }
-                self.staged.push(Publication {
-                    entry: None,
-                    revision: None,
-                    patch,
-                });
             }
             Some(Target::Stored(prior, original)) => {
                 let Body::Tool(record) = &mut original.body else {
                     unreachable!("a stored tool target is a tool entry");
                 };
                 let updated = report.apply((**record).clone());
-                let patch = Some((updated.id.clone(), updated.status));
                 if updated == **record {
-                    self.staged.push(Publication {
-                        entry: None,
-                        revision: None,
-                        patch,
-                    });
                     return Ok(());
                 }
                 let title = (updated.title != record.title).then(|| updated.title.clone());
@@ -292,7 +277,6 @@ impl Publisher {
                 self.staged.push(Publication {
                     entry: None,
                     revision: Some((prior, revised, title)),
-                    patch,
                 });
             }
             None => {
@@ -310,20 +294,15 @@ impl Publisher {
     }
 
     async fn push_entry(&mut self, blobs: &BlobStore, entry: TranscriptEntry) -> Result<(), Error> {
-        let patch = match &entry.body {
-            Body::Tool(call) => {
-                self.tools
-                    .insert(call.id.clone(), Target::Pending(self.staged.len()));
-                Some((call.id.clone(), call.status))
-            }
-            _ => None,
-        };
+        if let Body::Tool(call) = &entry.body {
+            self.tools
+                .insert(call.id.clone(), Target::Pending(self.staged.len()));
+        }
         let data = NewEntry::Transcript(entry);
         let prepared = PreparedEntry::stage(blobs, &data).await?;
         self.staged.push(Publication {
             entry: Some(PublicationEntry { data, prepared }),
             revision: None,
-            patch,
         });
         Ok(())
     }
@@ -378,7 +357,7 @@ impl Publication {
         db: &Connection,
         thread: ThreadId,
         session: &str,
-    ) -> Result<Option<ToolPatch>, Error> {
+    ) -> Result<(), Error> {
         if let Some((id, prepared, title)) = &self.revision {
             let (blob, bytes) = prepared.record_blob(db)?;
             let seq: i64 = db
@@ -408,7 +387,7 @@ impl Publication {
                 index(db, seq, text)?;
             }
         }
-        Ok(self.patch.clone())
+        Ok(())
     }
 }
 

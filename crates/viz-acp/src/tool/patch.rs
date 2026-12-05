@@ -87,6 +87,12 @@ pub struct ToolPatch {
 }
 
 impl ToolPatch {
+    /// The status this report sets, if it sets one.
+    #[must_use]
+    pub fn status(&self) -> Option<ToolCallStatus> {
+        self.fields.status().map(tool_status)
+    }
+
     /// The stored call with this report applied.
     #[must_use]
     pub fn apply(self, mut call: ToolCall) -> ToolCall {
@@ -137,15 +143,7 @@ impl ToolReport for ToolCall {
                 .and_then(|kind| kind.as_str().map(str::to_owned));
         }
         if let Some(status) = fields.status {
-            self.set_status(
-                match status {
-                    AcpStatus::InProgress => ToolCallStatus::InProgress,
-                    AcpStatus::Completed => ToolCallStatus::Completed,
-                    AcpStatus::Failed => ToolCallStatus::Failed,
-                    _ => ToolCallStatus::Pending,
-                },
-                observed_at,
-            );
+            self.set_status(tool_status(status), observed_at);
         }
         self.started_at.get_or_insert(observed_at);
         if let Some(input) = fields.raw_input {
@@ -366,4 +364,13 @@ fn exit_code(output: &Value) -> Option<i64> {
             .iter()
             .find_map(|key| output.get(*key).and_then(read))
     })
+}
+
+const fn tool_status(status: AcpStatus) -> ToolCallStatus {
+    match status {
+        AcpStatus::InProgress => ToolCallStatus::InProgress,
+        AcpStatus::Completed => ToolCallStatus::Completed,
+        AcpStatus::Failed => ToolCallStatus::Failed,
+        _ => ToolCallStatus::Pending,
+    }
 }

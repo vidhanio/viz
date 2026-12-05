@@ -58,11 +58,6 @@ pub struct Outcome {
     pub usage: Option<TurnUsage>,
 }
 
-/// The calls a turn's tool reports patched, with their status afterwards.
-/// A turn can report on a tool an earlier turn opened, which only the store
-/// that applied the report knows is still running.
-pub type Patched = Vec<(String, ToolCallStatus)>;
-
 /// An idle turn's input: output the harness sends with no prompt running.
 #[derive(Debug)]
 pub struct Follow {
@@ -108,7 +103,7 @@ impl Session {
     pub async fn prompt<F, Fut, E>(&mut self, input: Prompt<'_>, mut updates: F) -> Result<Outcome>
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
+        Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
         if !self.is_alive() {
@@ -173,7 +168,7 @@ impl Session {
     pub async fn follow<F, Fut, E>(&self, input: Follow, mut updates: F) -> Result<Outcome>
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
+        Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
         let pending = self.idle_updates();
@@ -222,7 +217,7 @@ impl Session {
     ) -> Result<(Outcome, bool)>
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
+        Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
         let mut transcript = Transcript::new(input.turn).with_usage(self.latest_usage());
@@ -320,12 +315,14 @@ impl Session {
     ) -> Ran
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<Patched, E>> + Send,
+        Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
         R: Future<Output = Result<PromptResponse>>,
     {
         let idle = response.is_none();
-        let mut open = OpenTools::default();
+        // Calls an earlier turn opened that this turn reported on and that are
+        // still open.
+        let mut reopened = HashSet::new();
         let mut saw_update = false;
         let ended = loop {
             let signal = tokio::select! {
@@ -354,16 +351,20 @@ impl Session {
                     saw_update |= pending.len() > before;
                     if !pending.is_empty() {
                         let entries = transcript.apply(mem::take(&mut pending));
+                        self.track_tools(&entries, &mut reopened);
                         let publishing = self.publish_batch(entries, transcript.live(), updates);
                         match self
                             .publish_during_turn(publishing, cancel, &mut turn, idle)
                             .await
                         {
-                            Ok(patched) => open.update(patched),
+                            Ok(()) => {}
                             Err(error) => break Ended::Failed(error),
                         }
                     }
-                    turn.after_publish(transcript.has_open_tools() || open.any(), Instant::now())
+                    turn.after_publish(
+                        transcript.has_open_tools() || !reopened.is_empty(),
+                        Instant::now(),
+                    )
                 }
                 action => action,
             };
@@ -381,10 +382,10 @@ impl Session {
         saw_update |= pending.len() > before;
         let mut entries = transcript.apply(pending);
         entries.extend(transcript.finish());
+        self.track_tools(&entries, &mut reopened);
         self.fill_terminals(&mut entries);
         let published = updates(entries, None, self.take_snapshot())
             .await
-            .map(drop)
             .map_err(|error| Error::Publish(Box::new(error)));
         Ran {
             ended,
@@ -401,7 +402,7 @@ impl Session {
         updates: &mut impl FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut,
     ) -> Fut
     where
-        Fut: Future<Output = std::result::Result<Patched, E>>,
+        Fut: Future<Output = std::result::Result<(), E>>,
     {
         self.fill_terminals(&mut entries);
         self.fill_live_terminals(&mut live);
@@ -413,11 +414,11 @@ impl Session {
     /// on the cancellation instead.
     async fn publish_during_turn<E>(
         &self,
-        publishing: impl Future<Output = std::result::Result<Patched, E>>,
+        publishing: impl Future<Output = std::result::Result<(), E>>,
         cancel: &CancellationToken,
         turn: &mut Turn,
         idle: bool,
-    ) -> Result<Patched>
+    ) -> Result<()>
     where
         E: std::error::Error + Send + Sync + 'static,
     {
@@ -475,6 +476,33 @@ impl Session {
         }
     }
 
+    /// Records which calls are open in the session, which outlives turns, and
+    /// keeps `reopened` to the calls from earlier turns that this turn reported
+    /// on and that are still open. A report without a status leaves a call as
+    /// it was.
+    fn track_tools(&self, entries: &[Output], reopened: &mut HashSet<String>) {
+        let mut state = lock(&self.state);
+        for output in entries {
+            match output {
+                Output::Entry(entry) => {
+                    if let Body::Tool(tool) = &entry.body {
+                        state.set_tool_open(&tool.id, is_open(tool.status));
+                    }
+                }
+                Output::ToolPatch(patch) => {
+                    if let Some(status) = patch.status() {
+                        state.set_tool_open(&patch.id, is_open(status));
+                    }
+                    if state.is_tool_open(&patch.id) {
+                        reopened.insert(patch.id.clone());
+                    } else {
+                        reopened.remove(&patch.id);
+                    }
+                }
+            }
+        }
+    }
+
     fn begin_prompt(&self, sender: UpdateSender) -> Vec<ObservedUpdate> {
         let mut state = lock(&self.state);
         state.turn = Some(sender);
@@ -497,24 +525,8 @@ impl Drop for ActivePrompt<'_> {
     }
 }
 
-/// Tool calls from earlier turns that this turn's reports left open.
-#[derive(Debug, Default)]
-struct OpenTools(HashSet<String>);
-
-impl OpenTools {
-    fn update(&mut self, patched: Patched) {
-        for (id, status) in patched {
-            if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) {
-                self.0.insert(id);
-            } else {
-                self.0.remove(&id);
-            }
-        }
-    }
-
-    fn any(&self) -> bool {
-        !self.0.is_empty()
-    }
+const fn is_open(status: ToolCallStatus) -> bool {
+    matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress)
 }
 
 /// The prompt's answer, or never for an idle turn.

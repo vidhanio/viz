@@ -9,7 +9,7 @@ pub(crate) use viz_protocol::{
     EntryId, EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn, Notification,
     OptionValue, PROTOCOL_VERSION, Project, PromptAttachment, Run, RunId, RunKind, RunStatus,
     SearchHit, SetupFailure, SlashCommand as Command, ThreadId, ThreadState, ThreadSummary,
-    ThreadWorktree, ToolCallStatus, WaitResult,
+    ThreadWorktree, WaitResult,
     rpc::{Id, IncomingRequest as Request},
 };
 

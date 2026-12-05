@@ -20,7 +20,7 @@ use crate::{
         Follow, Outcome, Output, Prompt, Session, SessionSnapshot, StopReason, stop_reason_name,
     },
     error::Error,
-    wire::{NewEntry, RunId, RunStatus, ToolCallStatus},
+    wire::{NewEntry, RunId, RunStatus},
     workspace::decisions::{
         handoff::{self, Reason},
         runs::{self as decisions, RunError, Settlement, Signals, Stop, TurnEnd},
@@ -301,14 +301,14 @@ impl Workspace {
         mut entries: Vec<Output>,
         mut live: Option<viz_acp::LiveTurn>,
         snapshot: Option<SessionSnapshot>,
-    ) -> Result<Vec<(String, ToolCallStatus)>, Error> {
+    ) -> Result<(), Error> {
         let current = move |ws: &Self| {
             ws.workers
                 .get(thread)
                 .is_some_and(|driver| driver.is_current(run))
         };
         if !current(self) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let extracted = attachments::extract_media_blobs(self, &mut entries, live.as_mut()).await?;
         let mut publisher = Publisher::default();
@@ -321,7 +321,7 @@ impl Workspace {
         self.db
             .write(move |tx| {
                 if !current(&ws) {
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 let persisted = !prepared.is_empty() || snapshot.is_some();
                 attachments::link_media_blobs(tx, thread, &extracted)?;
@@ -329,9 +329,8 @@ impl Workspace {
                     Some(snapshot) => persist_snapshot(tx, thread, snapshot, None)?,
                     None => false,
                 };
-                let mut patches = Vec::new();
                 for entry in &prepared {
-                    patches.extend(entry.publish(tx, thread, &session)?);
+                    entry.publish(tx, thread, &session)?;
                 }
                 tx.after(move || {
                     drop((prepared, extracted));
@@ -344,7 +343,7 @@ impl Workspace {
                         ws.live_delta(thread, delta);
                     }
                 });
-                Ok(patches)
+                Ok(())
             })
             .await
     }

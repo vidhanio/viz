@@ -2,7 +2,7 @@
 //! fold.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     mem,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -263,9 +263,24 @@ pub(super) struct State {
     pub(super) turn: Option<UpdateSender>,
     /// Installed after opening so session/load replay is discarded.
     idle: Option<UpdateSender>,
+    /// Tool calls whose last report left them pending or in progress. A turn
+    /// can report on a call an earlier turn opened.
+    open_tools: HashSet<String>,
 }
 
 impl State {
+    pub(super) fn set_tool_open(&mut self, id: &str, open: bool) {
+        if open {
+            self.open_tools.insert(id.to_owned());
+        } else {
+            self.open_tools.remove(id);
+        }
+    }
+
+    pub(super) fn is_tool_open(&self, id: &str) -> bool {
+        self.open_tools.contains(id)
+    }
+
     pub(super) fn bind(
         &mut self,
         session_id: &str,
