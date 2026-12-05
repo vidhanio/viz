@@ -16,6 +16,7 @@ viz is a single-user workspace for running ACP harnesses, reviewing work across 
 ## Development
 
 - Prefer direct, conventional Rust with clear ownership and narrow APIs. Use established crates for hard problems and workspace dependencies for shared versions. Improve existing surfaces, remove redundant code, and choose good defaults.
+- Get the structure right instead of guarding a weak one. Model the domain in types so invalid states are unrepresentable, keep each rule in one place, and trust the invariants that types and transactions guarantee. Don't write defensive code: no checks for impossible states, fallback paths, just-in-case retries or clones, or swallowed errors. Add no knobs, traits, or abstractions without a present caller, and leave work that another component owns (harnesses, systemd, SQLite, `viz-rpc`) to it.
 - Fix queries, I/O, and render work at the source. Cache across expensive network, process, or decode boundaries only when bounded and explicitly invalidated.
 - Change the implementation directly during active single-user development. The protocol iterates quickly too: change wire types, RPCs, and migrations freely when a feature needs them, without compatibility shims. Use doc comments to explain concrete invariants and failure modes.
 - Commit after each completed change once verification passes, without waiting to be asked.
