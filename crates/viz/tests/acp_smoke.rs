@@ -2,7 +2,9 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
+    fmt::Write as _,
+    fs,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
@@ -27,9 +29,10 @@ use viz_client::{
         JournalCursor, LaunchThread, ListChildren, ListEntries, ListHarnessSessions, ListHarnesses,
         ListQueue, ListRequests, ListThreads, LiveTurn, OptionRole, OptionValue, PROTOCOL_VERSION,
         Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild,
-        ReadThreadState, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RunEnd,
-        RunFailureCertainty, RunFailureReason, RunState, RunStatus, SendInput, StopScope,
-        StopThread, StreamId, ThreadChange, ThreadId, ToolCall, TranscriptEntry, UpdateProject,
+        ReadThreadState, ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody,
+        RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunState,
+        RunStatus, SendInput, SetupFailureReason, StopScope, StopThread, StreamId, ThreadChange,
+        ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateProject,
         UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
         upgrade,
     },
@@ -49,23 +52,55 @@ impl Daemon {
     }
 
     fn named(environment: &str) -> Result<Self> {
+        Self::setup(environment, false)
+    }
+
+    /// A daemon with one harness that exits until `fixed` exists, for setup
+    /// failure and retry tests.
+    fn broken() -> Result<Self> {
+        Self::setup("broken", true)
+    }
+
+    fn setup(environment: &str, broken: bool) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let socket = root.path().join("viz.sock");
         let state = root.path().join("state");
         let database = state.join(environment).join("workspace.sqlite3");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.path().join("config.toml");
-        fs::write(
-            &config,
-            format!(
-                "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n\
-                 [server.harnesses.echo]\ncommand = \"python3\"\nargs = [ {} ]\n",
-                toml_string(&socket)?,
-                toml_string(&state)?,
-                toml_string(root.path())?,
+        let mut contents = format!(
+            "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n",
+            toml_string(&socket)?,
+            toml_string(&state)?,
+            toml_string(root.path())?,
+        );
+        let _ = write!(
+            contents,
+            "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [ {} ]\n",
+            toml_string(&fixture)?,
+        );
+        if broken {
+            contents.push_str(
+                "[server.harnesses.missing]\ncommand = \"/nonexistent/viz-missing-harness\"\n",
+            );
+            let script = root.path().join("broken-harness.sh");
+            fs::write(
+                &script,
+                "#!/bin/sh\nprintf 'attempt\\n' >> \"$1\"\n\
+                 if [ -e \"$2\" ]; then exec python3 \"$3\"; fi\n\
+                 if [ -e \"$4\" ]; then sleep 5; fi\nexit 1\n",
+            )?;
+            let _ = write!(
+                contents,
+                "[server.harnesses.broken]\ncommand = \"sh\"\nargs = [ {}, {}, {}, {}, {} ]\n",
+                toml_string(&script)?,
+                toml_string(&root.path().join("attempts"))?,
+                toml_string(&root.path().join("fixed"))?,
                 toml_string(&fixture)?,
-            ),
-        )?;
+                toml_string(&root.path().join("stall"))?,
+            );
+        }
+        fs::write(&config, contents)?;
         Ok(Self {
             root,
             config,
@@ -1896,6 +1931,392 @@ async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result
     result.context("checkout default test timed out")?
 }
 
+/// A setup failure stays durable across a daemon restart, and an explicit
+/// retry opens the session without waiting for a prompt.
+#[tokio::test]
+async fn setup_failure_survives_restart_and_retry_opens_without_a_prompt() -> Result<()> {
+    let daemon = Daemon::broken()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(60), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let thread = client
+            .request(&LaunchThread {
+                placement: Placement {
+                    harness: Some("broken".into()),
+                    ..Placement::default()
+                },
+                ..LaunchThread::default()
+            })
+            .await?
+            .thread;
+
+        let state = wait_for_state(&client, thread, Duration::from_secs(20), |state| {
+            state.setup_failure.is_some()
+        })
+        .await?;
+        ensure!(
+            state.status == ThreadStatus::Failed,
+            "a failed setup must show as failed: {:?}",
+            state.status
+        );
+        let failure = state
+            .setup_failure
+            .as_ref()
+            .context("the failed state lost its setup failure")?;
+        ensure!(
+            failure.reason == SetupFailureReason::Spawn,
+            "a harness that exits before initializing is a spawn failure: {failure:?}"
+        );
+        ensure!(
+            failure.detail.contains("closed") || failure.detail.contains("exited"),
+            "the failure detail does not name the harness exit: {failure:?}"
+        );
+
+        let attempts_path = daemon.root.path().join("attempts");
+        wait_for_attempts(&attempts_path, 1).await?;
+        ensure!(
+            attempts(&attempts_path)? == 1,
+            "setup is not retried automatically: {}",
+            attempts(&attempts_path)?
+        );
+
+        stop(&mut server).await?;
+        drop(client);
+        server = daemon.spawn()?;
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            state
+                .setup_failure
+                .as_ref()
+                .is_some_and(|failure| failure.reason == SetupFailureReason::Spawn),
+            "the restart lost the setup failure: {:?}",
+            state.setup_failure
+        );
+        ensure!(
+            state.status == ThreadStatus::Failed,
+            "the restart lost the failed status: {:?}",
+            state.status
+        );
+
+        fs::write(daemon.root.path().join("fixed"), "")?;
+        client.request(&RetrySetup { thread }).await?;
+        wait_for_attempts(&attempts_path, 2).await?;
+        let state = wait_for_state(&client, thread, Duration::from_secs(20), |state| {
+            state.setup_failure.is_none()
+        })
+        .await?;
+        ensure!(
+            state.status != ThreadStatus::Failed,
+            "retrying setup left the thread failed: {:?}",
+            state.status
+        );
+        ensure!(
+            attempts(&attempts_path)? == 2,
+            "the retry did not run setup again exactly once: {}",
+            attempts(&attempts_path)?
+        );
+        let answer = complete(&client, thread, "after retry").await?;
+        ensure!(
+            answer == "echo: after retry",
+            "the retried setup did not answer: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("setup failure restart test timed out")?
+}
+
+/// A prompt launch records its setup failure through the same boundary as
+/// background preparation, and settling the failed run does not erase it.
+#[tokio::test]
+async fn prompt_launch_records_setup_failure() -> Result<()> {
+    let daemon = Daemon::broken()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(60), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("hello")),
+                placement: Placement {
+                    harness: Some("broken".into()),
+                    ..Placement::default()
+                },
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+        let run = launched
+            .run
+            .context("a prompt launch did not start a run")?;
+        let outcome = client
+            .request(&WaitThread {
+                thread,
+                run: Some(run),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let failed = matches!(
+            outcome.run.as_ref().map(|run| &run.state),
+            Some(RunState::Failed { .. })
+        );
+        ensure!(
+            failed,
+            "the prompt did not fail when setup failed: {:?}",
+            outcome.run
+        );
+
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        let failure = state
+            .setup_failure
+            .as_ref()
+            .context("the prompt path lost its setup failure after settlement")?;
+        ensure!(
+            failure.reason == SetupFailureReason::Spawn,
+            "the prompt path misclassified its setup failure: {failure:?}"
+        );
+        let attempts_path = daemon.root.path().join("attempts");
+        wait_for_attempts(&attempts_path, 1).await?;
+        ensure!(
+            attempts(&attempts_path)? == 1,
+            "the prompt path retried setup automatically: {}",
+            attempts(&attempts_path)?
+        );
+
+        fs::write(daemon.root.path().join("fixed"), "")?;
+        client.request(&RetrySetup { thread }).await?;
+        wait_for_attempts(&attempts_path, 2).await?;
+        wait_for_state(&client, thread, Duration::from_secs(20), |state| {
+            state.setup_failure.is_none()
+        })
+        .await?;
+        let answer = complete(&client, thread, "after prompt retry").await?;
+        ensure!(
+            answer.ends_with("after prompt retry"),
+            "the retried prompt setup did not answer: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("prompt setup failure test timed out")?
+}
+
+/// A retry killed while the harness is still opening leaves the failure
+/// actionable for the restarted daemon.
+#[tokio::test]
+async fn setup_retry_survives_crash_before_the_session_opens() -> Result<()> {
+    let daemon = Daemon::broken()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(60), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let thread = client
+            .request(&LaunchThread {
+                placement: Placement {
+                    harness: Some("broken".into()),
+                    ..Placement::default()
+                },
+                ..LaunchThread::default()
+            })
+            .await?
+            .thread;
+        wait_for_state(&client, thread, Duration::from_secs(20), |state| {
+            state.setup_failure.is_some()
+        })
+        .await?;
+        let attempts_path = daemon.root.path().join("attempts");
+        wait_for_attempts(&attempts_path, 1).await?;
+
+        fs::write(daemon.root.path().join("stall"), "")?;
+        client.request(&RetrySetup { thread }).await?;
+        wait_for_attempts(&attempts_path, 2).await?;
+        stop(&mut server).await?;
+        drop(client);
+        server = daemon.spawn()?;
+
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            state.setup_failure.is_some(),
+            "the retry cleared the failure before the session opened: {:?}",
+            state.setup_failure
+        );
+        ensure!(
+            state.status == ThreadStatus::Failed,
+            "the crash left the thread in the wrong status: {:?}",
+            state.status
+        );
+
+        fs::remove_file(daemon.root.path().join("stall"))?;
+        fs::write(daemon.root.path().join("fixed"), "")?;
+        client.request(&RetrySetup { thread }).await?;
+        wait_for_attempts(&attempts_path, 3).await?;
+        let state = wait_for_state(&client, thread, Duration::from_secs(20), |state| {
+            state.setup_failure.is_none()
+        })
+        .await?;
+        ensure!(
+            state.status != ThreadStatus::Failed,
+            "the post-crash retry left the thread failed: {:?}",
+            state.status
+        );
+        let answer = complete(&client, thread, "after crash retry").await?;
+        ensure!(
+            answer == "echo: after crash retry",
+            "the post-crash retry did not answer: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("setup retry crash test timed out")?
+}
+
+/// A missing harness executable is a configuration error, not a transient
+/// spawn failure.
+#[tokio::test]
+async fn permanent_spawn_failure_is_an_invalid_option() -> Result<()> {
+    let daemon = Daemon::broken()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let thread = client
+            .request(&LaunchThread {
+                placement: Placement {
+                    harness: Some("missing".into()),
+                    ..Placement::default()
+                },
+                ..LaunchThread::default()
+            })
+            .await?
+            .thread;
+        let state = wait_for_state(&client, thread, Duration::from_secs(20), |state| {
+            state.setup_failure.is_some()
+        })
+        .await?;
+        let failure = state
+            .setup_failure
+            .as_ref()
+            .context("a missing harness did not record a setup failure")?;
+        ensure!(
+            failure.reason == SetupFailureReason::InvalidOption,
+            "a missing executable must be an invalid option: {failure:?}"
+        );
+        ensure!(
+            failure.detail.contains("viz-missing-harness"),
+            "the failure detail does not name the missing executable: {failure:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("permanent spawn failure test timed out")?
+}
+
+/// An interrupt's queue hold survives a restart, and releasing it runs each
+/// queued input without waiting for another message.
+#[tokio::test]
+async fn held_queue_survives_restart_and_can_be_released() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(60), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let interrupted = send(&client, thread, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = send(&client, thread, "first").await?;
+        let second = send(&client, thread, "second").await?;
+        client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::Turn,
+            })
+            .await?;
+        fs::write(&release, "")?;
+        let outcome = client
+            .request(&WaitThread {
+                thread,
+                run: Some(interrupted),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        ensure!(!outcome.timed_out, "the interrupted turn did not end");
+        let state =
+            wait_for_state(&client, thread, Duration::from_secs(10), |state| state.held).await?;
+        ensure!(
+            state
+                .queue
+                .iter()
+                .map(|input| input.run)
+                .collect::<Vec<_>>()
+                == [first, second],
+            "the held queue changed before the restart: {:?}",
+            state.queue
+        );
+
+        stop(&mut server).await?;
+        drop(client);
+        server = daemon.spawn()?;
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            state.held,
+            "the restart lost the queue hold: {:?}",
+            state.held
+        );
+        ensure!(
+            state
+                .queue
+                .iter()
+                .map(|input| input.run)
+                .collect::<Vec<_>>()
+                == [first, second],
+            "the restart lost the held inputs: {:?}",
+            state.queue
+        );
+
+        client.request(&ReleaseQueue { thread }).await?;
+        let first_answer = wait_answer(&client, thread, first).await?;
+        ensure!(
+            first_answer.ends_with("first"),
+            "the first released input did not run: {first_answer:?}"
+        );
+        let second_answer = wait_answer(&client, thread, second).await?;
+        ensure!(
+            second_answer.ends_with("second"),
+            "the second released input did not run: {second_answer:?}"
+        );
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            !state.held && state.queue.is_empty(),
+            "the queue stayed held after release: {:?}",
+            state.held
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("queue hold restart test timed out")?
+}
+
 /// Interrupting a turn holds the queue; the next input runs merged with it.
 #[tokio::test]
 async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
@@ -1934,7 +2355,7 @@ async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
         let waiting: Vec<_> = state.queue.iter().map(|input| input.run).collect();
         ensure!(
             state.held && waiting == [first, second],
-            "the interrupt did not hold the queue: held {}, {waiting:?}",
+            "the interrupt did not hold the queue: held {:?}, {waiting:?}",
             state.held
         );
 
@@ -1999,6 +2420,48 @@ async fn wait_answer(
             answer: Some(answer),
         }) => Ok(answer),
         other => bail!("queued run did not complete with an answer: {other:?}"),
+    }
+}
+
+fn attempts(path: &Path) -> Result<usize> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(contents.lines().count()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn wait_for_attempts(path: &Path, expected: usize) -> Result<()> {
+    let deadline = time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let count = attempts(path)?;
+        if count >= expected {
+            return Ok(());
+        }
+        if time::Instant::now() >= deadline {
+            bail!("harness attempts did not reach {expected}: {count}");
+        }
+        time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Polls a thread's state until `ready` accepts it.
+async fn wait_for_state(
+    client: &Driver,
+    thread: ThreadId,
+    timeout: Duration,
+    ready: impl Fn(&ThreadState) -> bool,
+) -> Result<ThreadState> {
+    let deadline = time::Instant::now() + timeout;
+    loop {
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        if ready(&state) {
+            return Ok(state);
+        }
+        if time::Instant::now() >= deadline {
+            bail!("thread state did not reach the expected state: {state:?}");
+        }
+        time::sleep(Duration::from_millis(25)).await;
     }
 }
 

@@ -9,7 +9,8 @@ use crate::{
     acp::{Desired, Selection},
     error::Error,
     wire::{
-        AttachmentCapabilities, Command, ConfigOption, ThreadId, ThreadState, ThreadSummary, Usage,
+        AttachmentCapabilities, Command, ConfigOption, SetupFailure, ThreadId, ThreadState,
+        ThreadSummary, Usage,
     },
     workspace::decisions::{
         lifecycle as triage,
@@ -121,13 +122,14 @@ pub(in crate::workspace) struct StoredThread {
     session: String,
     pub(in crate::workspace) model: Option<String>,
     pub(in crate::workspace) thinking: Option<String>,
-    pub(in crate::workspace) setup_failed: bool,
+    /// Why setup failed, as JSON. Its presence is the failure flag.
+    setup_failure: Option<String>,
     pub(in crate::workspace) last_input_at: Option<i64>,
 }
 
 const COLUMNS: &str = "id, title, user_title, harness, cwd, project, worktree, parent, \
-     parent_environment, archived, unread, updated_at, session, model, thinking, setup_failed, \
-     settled_at, last_input_at";
+     parent_environment, archived, unread, updated_at, session, model, thinking, settled_at, \
+     last_input_at, setup_failure";
 
 impl StoredThread {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -143,7 +145,7 @@ impl StoredThread {
             parent_environment: row.get(8)?,
             lifecycle: Lifecycle {
                 standing: row
-                    .get::<_, Option<i64>>(16)?
+                    .get::<_, Option<i64>>(15)?
                     .map_or(Standing::Open, |at| Standing::Settled { at }),
                 archived: row.get(9)?,
                 unread: row.get(10)?,
@@ -152,8 +154,8 @@ impl StoredThread {
             session: row.get(12)?,
             model: row.get(13)?,
             thinking: row.get(14)?,
-            setup_failed: row.get(15)?,
-            last_input_at: row.get(17)?,
+            last_input_at: row.get(16)?,
+            setup_failure: row.get(17)?,
         })
     }
 
@@ -166,6 +168,19 @@ impl StoredThread {
 
     pub(in crate::workspace) fn require(db: &Connection, id: ThreadId) -> Result<Self, Error> {
         Self::find(db, id)?.ok_or(Error::NoThread(id))
+    }
+
+    /// Whether setup failed and has not succeeded since.
+    pub(in crate::workspace) const fn setup_failed(&self) -> bool {
+        self.setup_failure.is_some()
+    }
+
+    /// The recorded setup failure, decoded from its column.
+    fn setup_failure(&self) -> Result<Option<SetupFailure>, Error> {
+        self.setup_failure
+            .as_deref()
+            .map(super::from_json)
+            .transpose()
     }
 
     pub(in crate::workspace) fn lifecycle(&self) -> Lifecycle {
@@ -311,14 +326,16 @@ pub(in crate::workspace) fn set_title(
     Ok(())
 }
 
-pub(in crate::workspace) fn set_setup_failed(
+/// Records why setup failed. The detail's presence is the thread's failure
+/// state.
+pub(in crate::workspace) fn record_setup_failure(
     db: &Connection,
     thread: ThreadId,
-    failed: bool,
+    failure: &SetupFailure,
 ) -> Result<(), Error> {
     db.execute(
-        "UPDATE threads SET setup_failed = ?2 WHERE id = ?1",
-        params![thread, failed],
+        "UPDATE threads SET setup_failure = ?2 WHERE id = ?1",
+        params![thread, json(failure)?],
     )?;
     Ok(())
 }
@@ -426,10 +443,11 @@ pub(in crate::workspace) fn state_row(
 ) -> Result<(ThreadState, Option<String>), Error> {
     let record = StoredThread::require(db, thread)?;
     let session = record.saved_session();
-    let status = super::super::runs::read_status(db, thread, record.setup_failed)?;
+    let status = super::super::runs::read_status(db, thread, record.setup_failed())?;
     let requests = super::requests::pending_requests(db, thread)?;
     let queue = super::super::runs::read_queue(db, thread)?;
     let held = !queue.is_empty() && super::super::runs::is_held(db, thread)?;
+    let setup_failure = record.setup_failure()?;
     Ok((
         ThreadState {
             harness: record.harness,
@@ -449,6 +467,7 @@ pub(in crate::workspace) fn state_row(
             queue: queue.into_iter().map(Into::into).collect(),
             queue_next: None,
             held,
+            setup_failure,
         },
         record.worktree,
     ))

@@ -480,6 +480,35 @@ impl Workspace {
             .await
     }
 
+    /// Asks the worker to open the session again. The surfaced failure stays
+    /// until an open succeeds, so a retry that crashes or fails remains
+    /// actionable.
+    pub(crate) async fn retry_setup(self: &Arc<Self>, thread: ThreadId) -> Result<(), Error> {
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                store::require_thread(tx, thread)?;
+                tx.after(move || ws.kick(thread, true));
+                Ok(())
+            })
+            .await
+    }
+
+    /// Starts a held queue now instead of waiting for the next input.
+    pub(crate) async fn release_queue(self: &Arc<Self>, thread: ThreadId) -> Result<(), Error> {
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                runs::release(tx, thread)?;
+                tx.after(move || {
+                    ws.relist(thread);
+                    ws.kick(thread, false);
+                });
+                Ok(())
+            })
+            .await
+    }
+
     pub(super) async fn update(
         self: &Arc<Self>,
         args: UpdateThread,

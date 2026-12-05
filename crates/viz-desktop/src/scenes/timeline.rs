@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 
 use viz_client::protocol::{
     Attention, Body, ChildThread, EntryData, EntryId, Exit, LiveTurn, ProjectId, Prompt, PromptRef,
-    RunEnd, RunStatus, SearchMatch, Segment, Shelf, Standing, ThreadId, ThreadStatus,
-    ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry, TurnTokens, TurnUsage,
-    UsageCost,
+    QueuedInputSummary, RunEnd, RunId, RunStatus, SearchMatch, Segment, SetupFailure,
+    SetupFailureReason, Shelf, Standing, ThreadId, ThreadStatus, ToolCallStatus, ToolContent,
+    ToolDiff, ToolPayload, TranscriptEntry, TurnTokens, TurnUsage, UsageCost,
 };
 
 use super::{
@@ -258,6 +258,42 @@ pub(super) fn queued(s: &mut Desktop) {
             attachments: 0,
         })
         .collect();
+    }
+    s.finish_scene();
+}
+
+/// Thread whose harness could not start, with the durable reason, detail,
+/// and "Retry setup" action.
+pub(super) fn setup_failure(s: &mut Desktop) {
+    seed_populated(s);
+    if let Some(state) = &mut s.model.cache_mut().open_thread_mut(THREAD).state {
+        state.status = ThreadStatus::Failed;
+        state.setup_failure = Some(SetupFailure {
+            reason: SetupFailureReason::Spawn,
+            detail: "starting ACP harness broken-harness: No such file or directory".into(),
+        });
+    }
+    s.finish_scene();
+}
+
+/// Interrupted thread whose queue is held until release or the next input.
+pub(super) fn queue_held(s: &mut Desktop) {
+    seed_populated(s);
+    if let Some(state) = &mut s.model.cache_mut().open_thread_mut(THREAD).state {
+        state.status = ThreadStatus::Idle;
+        state.queue = [
+            "Run the export tests with CRLF input too.",
+            "Then check the Markdown table alignment.",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| QueuedInputSummary {
+            run: RunId::from_u128(910 + index as u128),
+            text: text.into(),
+            attachments: 0,
+        })
+        .collect();
+        state.held = true;
     }
     s.finish_scene();
 }

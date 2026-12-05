@@ -16,12 +16,12 @@ use viz_client::{
         AnswerChild, AnswerRequest, CancelChild, ChildThread, DelegateThread, EntryAnchor,
         EntryData, FormValue, HarnessRequestId, IdempotencyKey, ListChildren, ListEntries,
         ListEnvironments, ListHarnesses, ListProjects, ListThreads, Placement, Prompt, ReadChild,
-        ReadChildQuestion, ReadThreadState, RequestAnswer, RequestBody, RequestState, RunRequest,
-        RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitThread,
-        question_fields,
+        ReadChildQuestion, ReadThreadState, ReleaseQueue, RequestAnswer, RequestBody, RequestState,
+        RetrySetup, RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId,
+        WaitThread, question_fields,
     },
 };
-use viz_transcript::present::delegation_status;
+use viz_transcript::present::{delegation_status, setup_failure_heading};
 
 use crate::{
     complete,
@@ -179,6 +179,17 @@ pub enum ThreadCommand {
         /// Also drop queued messages.
         #[arg(long)]
         all: bool,
+    },
+    /// Retry opening a thread's ACP session after setup failed.
+    RetrySetup {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
+    },
+    /// Run a queue held by an interrupt instead of waiting for the next
+    /// message.
+    ReleaseQueue {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
     },
     /// Answer the question a thread is waiting on.
     Answer {
@@ -365,30 +376,7 @@ pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> Res
             project,
             limit,
         } => list_threads(client, archived, project, limit, out).await,
-        ThreadCommand::Show { thread } => {
-            let mut state = client.request(&ReadThreadState { thread }).await?.state;
-            client.hydrate_thread_state(thread, &mut state).await?;
-            for request in &mut state.requests {
-                hydrate_question(client, request).await?;
-            }
-            out.print(&state, |w| {
-                writeln!(w, "thread:  {thread}")?;
-                writeln!(
-                    w,
-                    "status:  {}",
-                    format!("{:?}", state.status).to_lowercase()
-                )?;
-                writeln!(w, "harness: {}", state.harness)?;
-                writeln!(w, "cwd:     {}", state.cwd)?;
-                if state.held {
-                    writeln!(w, "queue:   held until the next message")?;
-                }
-                for request in pending(&state.requests) {
-                    write_question(w, request)?;
-                }
-                Ok(())
-            })
-        }
+        ThreadCommand::Show { thread } => show_thread(client, thread, out).await,
         ThreadCommand::Read {
             thread,
             limit,
@@ -437,10 +425,54 @@ pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> Res
                 .await?;
             out.print(&thread, |w| writeln!(w, "stopped {thread}"))
         }
+        ThreadCommand::RetrySetup { thread } => {
+            client.request(&RetrySetup { thread }).await?;
+            out.print(&thread, |w| writeln!(w, "retrying setup {thread}"))
+        }
+        ThreadCommand::ReleaseQueue { thread } => {
+            client.request(&ReleaseQueue { thread }).await?;
+            out.print(&thread, |w| writeln!(w, "released queue {thread}"))
+        }
         ThreadCommand::Answer { thread, answer } => {
             answer_thread(client, thread, answer, out).await
         }
     }
+}
+
+async fn show_thread(client: &Driver, thread: ThreadId, out: Output) -> Result<()> {
+    let mut state = client.request(&ReadThreadState { thread }).await?.state;
+    client.hydrate_thread_state(thread, &mut state).await?;
+    for request in &mut state.requests {
+        hydrate_question(client, request).await?;
+    }
+    out.print(&state, |w| {
+        writeln!(w, "thread:  {thread}")?;
+        writeln!(
+            w,
+            "status:  {}",
+            format!("{:?}", state.status).to_lowercase()
+        )?;
+        writeln!(w, "harness: {}", state.harness)?;
+        writeln!(w, "cwd:     {}", state.cwd)?;
+        if let Some(failure) = &state.setup_failure {
+            writeln!(
+                w,
+                "setup:   {}: {}",
+                setup_failure_heading(failure.reason),
+                failure.detail
+            )?;
+        }
+        if state.held {
+            writeln!(
+                w,
+                "queue:   held until the next message or `viz thread release-queue`"
+            )?;
+        }
+        for request in pending(&state.requests) {
+            write_question(w, request)?;
+        }
+        Ok(())
+    })
 }
 
 async fn list_threads(

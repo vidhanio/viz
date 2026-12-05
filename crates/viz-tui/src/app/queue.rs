@@ -138,6 +138,7 @@ mod tests {
             queue: vec![queued("first", 1).into(), queued("second", 2).into()],
             queue_next: None,
             held: false,
+            setup_failure: None,
         });
         app.take_effects();
         app.editor.insert("typed");

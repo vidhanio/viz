@@ -23,7 +23,7 @@ pub(super) struct StoredActivity {
 
 impl StoredActivity {
     pub(super) fn into_activity(self, thread: &StoredThread) -> (Activity, ThreadStatus) {
-        let status = threads::status(self.working, thread.setup_failed, self.last);
+        let status = threads::status(self.working, thread.setup_failed(), self.last);
         (
             Activity {
                 working: self.working,

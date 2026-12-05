@@ -38,6 +38,8 @@ pub const SCENES: &[Scene] = &[
     ("timeline-working", timeline::working),
     ("timeline-queued", timeline::queued),
     ("timeline-status", timeline::status_line),
+    ("timeline-setup-failure", timeline::setup_failure),
+    ("timeline-queue-held", timeline::queue_held),
     ("file-preview", timeline::file_preview),
     ("entry-output", timeline::entry_output),
     ("user-markdown", timeline::user_markdown),

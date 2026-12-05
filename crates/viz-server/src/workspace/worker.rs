@@ -30,10 +30,7 @@ use crate::{
     acp::Housekeeping,
     error::Error,
     wire::NewEntry,
-    workspace::decisions::{
-        lifecycle::on_run_end,
-        runs::{Claim, Settlement},
-    },
+    workspace::decisions::runs::{Claim, Settlement},
 };
 
 const MAX_RETRY: Duration = Duration::from_mins(1);
@@ -413,7 +410,10 @@ impl Workspace {
                 () = driver.queued.notified() => ready = true,
                 () = std::future::ready(()), if ready => {
                     let prepare = driver.prepare.swap(false, Ordering::Relaxed);
-                    ready = match self.step(thread, driver, &mut worker.slot, prepare).await {
+                    ready = match self
+                        .step(thread, driver, &mut worker.slot, prepare)
+                        .await
+                    {
                         Ok(more) => {
                             retry = Retry::default();
                             more
@@ -571,24 +571,10 @@ impl Workspace {
         if !prepare {
             return Ok(false);
         }
-        let result = self.session(thread, slot, &driver.lifetime).await.map(drop);
-        if let Err(error) = result
-            && !driver.lifetime.is_cancelled()
-        {
-            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "ACP thread setup failed");
-            let updates = Arc::clone(&self.updates);
-            let ws = Arc::clone(self);
-            self.db
-                .write(move |tx| {
-                    store::set_setup_failed(tx, thread, true)?;
-                    let (current, _) = store::lifecycle(tx, thread)?;
-                    let next = on_run_end(&current, updates.is_watched(thread));
-                    store::save_lifecycle(tx, thread, &next)?;
-                    tx.after(move || ws.relist(thread));
-                    Ok(())
-                })
-                .await?;
-        }
+        // `session` records and logs setup failures before returning them. The
+        // background preparation reports the failure through thread state; it
+        // does not retry setup behind the user's back.
+        let _ = self.session(thread, slot, &driver.lifetime).await;
         Ok(true)
     }
 }

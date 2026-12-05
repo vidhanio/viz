@@ -1,5 +1,5 @@
 {
-  "protocol": 21,
+  "protocol": 22,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -2159,9 +2159,21 @@
                 ]
               },
               "held": {
-                "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
+                "description": "The queue is held after an interrupt: it runs merged with the next\ninput once one is sent, or when the queue is released.",
                 "type": "boolean",
                 "default": false
+              },
+              "setup_failure": {
+                "description": "Why setup failed, until a session opens successfully or the thread moves\nto another checkout.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SetupFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               }
             },
             "required": [
@@ -3836,6 +3848,59 @@
               "text",
               "attachments"
             ]
+          },
+          "SetupFailure": {
+            "description": "A durable setup failure. It stays on the thread until a session opens\nsuccessfully or the thread moves to another checkout.",
+            "type": "object",
+            "properties": {
+              "reason": {
+                "description": "What kind of failure this is.",
+                "$ref": "#/$defs/SetupFailureReason"
+              },
+              "detail": {
+                "description": "The underlying error, for display and diagnosis.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "detail"
+            ]
+          },
+          "SetupFailureReason": {
+            "description": "Why opening a thread's ACP session failed, as far as the server can tell.\n\nEvery failure surfaces immediately with an explicit retry action. The\nreason tells the user what to check: configuration, capability, or\nauthentication errors need a change before a retry can succeed, while a\nspawn or timeout may succeed on a later retry.",
+            "oneOf": [
+              {
+                "description": "The harness process could not start, or exited before initializing.",
+                "type": "string",
+                "const": "spawn"
+              },
+              {
+                "description": "Initializing the harness or opening its session timed out.",
+                "type": "string",
+                "const": "timeout"
+              },
+              {
+                "description": "The harness lacks a capability the thread needs, or speaks an\nunsupported protocol version.",
+                "type": "string",
+                "const": "unsupported"
+              },
+              {
+                "description": "The configured harness or option is invalid.",
+                "type": "string",
+                "const": "invalid_option"
+              },
+              {
+                "description": "The harness rejected the credentials.",
+                "type": "string",
+                "const": "auth"
+              },
+              {
+                "description": "The server could not classify the failure.",
+                "type": "string",
+                "const": "unknown"
+              }
+            ]
           }
         }
       }
@@ -5150,6 +5215,72 @@
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Empty",
+        "description": "Empty successful response or notification params.",
+        "type": "object"
+      }
+    },
+    "thread.retrySetup": {
+      "scopes": [
+        "operator"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RetrySetup",
+        "description": "Retry opening a thread's ACP session after a setup failure.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "description": "The thread whose setup failed.",
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Empty",
+        "description": "Empty successful response or notification params.",
+        "type": "object"
+      }
+    },
+    "thread.releaseQueue": {
+      "scopes": [
+        "operator"
+      ],
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ReleaseQueue",
+        "description": "Release queued inputs held by an interrupt so they run now.",
+        "type": "object",
+        "properties": {
+          "thread": {
+            "description": "The thread whose held queue to release.",
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "$defs": {
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           }
         }
       },
@@ -11933,9 +12064,21 @@
                 ]
               },
               "held": {
-                "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
+                "description": "The queue is held after an interrupt: it runs merged with the next\ninput once one is sent, or when the queue is released.",
                 "type": "boolean",
                 "default": false
+              },
+              "setup_failure": {
+                "description": "Why setup failed, until a session opens successfully or the thread moves\nto another checkout.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SetupFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
               }
             },
             "required": [
@@ -12567,6 +12710,59 @@
               "run",
               "text",
               "attachments"
+            ]
+          },
+          "SetupFailure": {
+            "description": "A durable setup failure. It stays on the thread until a session opens\nsuccessfully or the thread moves to another checkout.",
+            "type": "object",
+            "properties": {
+              "reason": {
+                "description": "What kind of failure this is.",
+                "$ref": "#/$defs/SetupFailureReason"
+              },
+              "detail": {
+                "description": "The underlying error, for display and diagnosis.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "detail"
+            ]
+          },
+          "SetupFailureReason": {
+            "description": "Why opening a thread's ACP session failed, as far as the server can tell.\n\nEvery failure surfaces immediately with an explicit retry action. The\nreason tells the user what to check: configuration, capability, or\nauthentication errors need a change before a retry can succeed, while a\nspawn or timeout may succeed on a later retry.",
+            "oneOf": [
+              {
+                "description": "The harness process could not start, or exited before initializing.",
+                "type": "string",
+                "const": "spawn"
+              },
+              {
+                "description": "Initializing the harness or opening its session timed out.",
+                "type": "string",
+                "const": "timeout"
+              },
+              {
+                "description": "The harness lacks a capability the thread needs, or speaks an\nunsupported protocol version.",
+                "type": "string",
+                "const": "unsupported"
+              },
+              {
+                "description": "The configured harness or option is invalid.",
+                "type": "string",
+                "const": "invalid_option"
+              },
+              {
+                "description": "The harness rejected the credentials.",
+                "type": "string",
+                "const": "auth"
+              },
+              {
+                "description": "The server could not classify the failure.",
+                "type": "string",
+                "const": "unknown"
+              }
             ]
           },
           "ThreadChange": {
@@ -18709,9 +18905,21 @@
             ]
           },
           "held": {
-            "description": "The queue is held after an interrupt: it runs, merged with the next\ninput, once one is sent.",
+            "description": "The queue is held after an interrupt: it runs merged with the next\ninput once one is sent, or when the queue is released.",
             "type": "boolean",
             "default": false
+          },
+          "setup_failure": {
+            "description": "Why setup failed, until a session opens successfully or the thread moves\nto another checkout.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SetupFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -19343,6 +19551,59 @@
           "run",
           "text",
           "attachments"
+        ]
+      },
+      "SetupFailure": {
+        "description": "A durable setup failure. It stays on the thread until a session opens\nsuccessfully or the thread moves to another checkout.",
+        "type": "object",
+        "properties": {
+          "reason": {
+            "description": "What kind of failure this is.",
+            "$ref": "#/$defs/SetupFailureReason"
+          },
+          "detail": {
+            "description": "The underlying error, for display and diagnosis.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "detail"
+        ]
+      },
+      "SetupFailureReason": {
+        "description": "Why opening a thread's ACP session failed, as far as the server can tell.\n\nEvery failure surfaces immediately with an explicit retry action. The\nreason tells the user what to check: configuration, capability, or\nauthentication errors need a change before a retry can succeed, while a\nspawn or timeout may succeed on a later retry.",
+        "oneOf": [
+          {
+            "description": "The harness process could not start, or exited before initializing.",
+            "type": "string",
+            "const": "spawn"
+          },
+          {
+            "description": "Initializing the harness or opening its session timed out.",
+            "type": "string",
+            "const": "timeout"
+          },
+          {
+            "description": "The harness lacks a capability the thread needs, or speaks an\nunsupported protocol version.",
+            "type": "string",
+            "const": "unsupported"
+          },
+          {
+            "description": "The configured harness or option is invalid.",
+            "type": "string",
+            "const": "invalid_option"
+          },
+          {
+            "description": "The harness rejected the credentials.",
+            "type": "string",
+            "const": "auth"
+          },
+          {
+            "description": "The server could not classify the failure.",
+            "type": "string",
+            "const": "unknown"
+          }
         ]
       },
       "LiveDelta": {

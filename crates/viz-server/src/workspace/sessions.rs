@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use viz_protocol::ThreadId;
+use viz_protocol::{RunFailureReason, SetupFailure, SetupFailureReason, ThreadId};
 
 use super::{
     Workspace, runs,
@@ -16,7 +16,7 @@ use crate::{
     acp::{Catalog, Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
     error::Error,
     wire::OptionValue,
-    workspace::decisions::{options::Labels, titles},
+    workspace::decisions::{lifecycle::on_run_end, options::Labels, titles},
 };
 
 #[derive(Default)]
@@ -62,7 +62,45 @@ fn resolved_handoff(
 }
 
 impl Workspace {
+    /// Opens the thread's ACP session and records a durable setup failure when
+    /// preparation fails. Prompt launches and background preparation share
+    /// this boundary, so both leave the same actionable state.
     pub(super) async fn session<'slot>(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        slot: &'slot mut SessionSlot,
+        cancel: &CancellationToken,
+    ) -> Result<Bound<'slot>, Error> {
+        match self.open_session(thread, slot, cancel).await {
+            Ok(bound) => Ok(bound),
+            Err(error) => {
+                if !cancel.is_cancelled() {
+                    tracing::warn!(
+                        %thread,
+                        error = %viz_rpc::Report(&error),
+                        "ACP thread setup failed"
+                    );
+                    // The durable failure is the actionable outcome; if
+                    // recording it fails, log and report that failure instead
+                    // of the setup error.
+                    if let Err(record) = self
+                        .record_setup_failure(thread, setup_failure(&error))
+                        .await
+                    {
+                        tracing::error!(
+                            %thread,
+                            error = %viz_rpc::Report(&record),
+                            "recording ACP setup failure"
+                        );
+                        return Err(record);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn open_session<'slot>(
         self: &Arc<Self>,
         thread: ThreadId,
         slot: &'slot mut SessionSlot,
@@ -228,6 +266,27 @@ impl Workspace {
                 update_catalog(tx, &harness, &snapshot)?;
                 let relist = persist_snapshot(tx, thread, snapshot, Some(&desired))?;
                 tx.after(move || ws.session_changed(thread, relist));
+                Ok(())
+            })
+            .await
+    }
+
+    /// Publishes a setup failure durably and reflects it in the thread's
+    /// lifecycle.
+    async fn record_setup_failure(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        failure: SetupFailure,
+    ) -> Result<(), Error> {
+        let updates = Arc::clone(&self.updates);
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                store::record_setup_failure(tx, thread, &failure)?;
+                let (current, _) = store::lifecycle(tx, thread)?;
+                let next = on_run_end(&current, updates.is_watched(thread));
+                store::save_lifecycle(tx, thread, &next)?;
+                tx.after(move || ws.relist(thread));
                 Ok(())
             })
             .await
@@ -432,9 +491,10 @@ pub(super) fn persist_snapshot(
     let relist = title != record.title
         || model != record.model.as_deref()
         || thinking != record.thinking.as_deref()
-        || record.setup_failed;
+        || record.setup_failed();
     db.execute(
-        "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5, setup_failed = 0
+        "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5,
+            setup_failure = NULL
          WHERE id = ?1",
         params![thread, store::json(&session)?, title, model, thinking],
     )?;
@@ -455,5 +515,38 @@ impl SavedRef {
             session: binding.session.session_id.clone()?,
             cwd: PathBuf::from(&binding.checkout.cwd),
         })
+    }
+}
+
+/// Classifies a session setup error. A spawn failure with a permanent OS cause
+/// is a configuration error: retrying it cannot help until the user fixes it.
+fn setup_failure(error: &Error) -> SetupFailure {
+    use std::io::ErrorKind;
+
+    use viz_acp::Error as Acp;
+    let reason = match error {
+        Error::Harness(Acp::Spawn { source, .. })
+            if matches!(
+                source.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput
+            ) =>
+        {
+            SetupFailureReason::InvalidOption
+        }
+        Error::Harness(Acp::Spawn { .. } | Acp::Closed(_)) => SetupFailureReason::Spawn,
+        Error::Harness(Acp::Timeout(_)) => SetupFailureReason::Timeout,
+        Error::Harness(Acp::Unsupported(_) | Acp::Version(_)) => SetupFailureReason::Unsupported,
+        Error::Harness(Acp::InvalidOption(_) | Acp::Selection(_)) => {
+            SetupFailureReason::InvalidOption
+        }
+        Error::Harness(acp) if viz_acp::run_failure(acp).reason == RunFailureReason::Auth => {
+            SetupFailureReason::Auth
+        }
+        Error::Invalid(_) => SetupFailureReason::InvalidOption,
+        _ => SetupFailureReason::Unknown,
+    };
+    SetupFailure {
+        reason,
+        detail: viz_rpc::report(error),
     }
 }

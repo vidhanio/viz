@@ -109,6 +109,20 @@ pub struct StopThread {
     pub scope: StopScope,
 }
 
+/// Retry opening a thread's ACP session after a setup failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RetrySetup {
+    /// The thread whose setup failed.
+    pub thread: ThreadId,
+}
+
+/// Release queued inputs held by an interrupt so they run now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReleaseQueue {
+    /// The thread whose held queue to release.
+    pub thread: ThreadId,
+}
+
 /// What [`StopThread`] stops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]

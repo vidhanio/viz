@@ -41,6 +41,7 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
     let mut cursor: Option<(usize, u16)> = None;
 
     bottom.extend(status(app, width));
+    bottom.extend(setup_failure(app, width));
     bottom.extend(agents(app, width));
     bottom.extend(request(app, width));
 
@@ -130,6 +131,31 @@ fn status(app: &App, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     };
     vec![line]
+}
+
+fn setup_failure(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(failure) = app
+        .state
+        .as_ref()
+        .and_then(|state| state.setup_failure.as_ref())
+    else {
+        return Vec::new();
+    };
+    let heading = present::setup_failure_heading(failure.reason);
+    let detail = failure.detail.replace('\n', " ");
+    let detail = detail.trim();
+    let hint = " · run `viz thread retry-setup`";
+    let room = usize::from(width).saturating_sub(heading.width() + hint.width() + 5);
+    let mut spans = vec![
+        Span::styled("! ", theme::error()),
+        Span::styled(heading.to_owned(), theme::error()),
+    ];
+    if !detail.is_empty() {
+        spans.push(Span::styled(" · ", theme::dim()));
+        spans.push(Span::styled(truncate(detail, room), theme::dim()));
+    }
+    spans.push(Span::styled(hint, theme::dim()));
+    vec![Line::from(spans)]
 }
 
 fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
@@ -344,10 +370,12 @@ fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
             ])
         })
         .collect();
-    lines.push(Line::from(Span::styled(
-        "    queued until the turn stops · alt+↑ edit · /queue",
-        theme::dim(),
-    )));
+    let hint = if app.state.as_ref().is_some_and(|state| state.held) {
+        "    held after an interrupt · run `viz thread release-queue` or send a message"
+    } else {
+        "    queued until the turn stops · alt+↑ edit · /queue"
+    };
+    lines.push(Line::from(Span::styled(hint, theme::dim())));
     lines
 }
 

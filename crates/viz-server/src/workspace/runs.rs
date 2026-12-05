@@ -136,6 +136,13 @@ fn set_held(db: &Connection, thread: ThreadId, held: bool) -> Result<(), Error> 
     Ok(())
 }
 
+/// Releases a held queue so its inputs run as they are. Idempotent: releasing
+/// a queue that is not held does nothing.
+pub(super) fn release(db: &Connection, thread: ThreadId) -> Result<(), Error> {
+    store::require_thread(db, thread)?;
+    set_held(db, thread, false)
+}
+
 /// Takes the held user inputs out of the queue, oldest first, and releases
 /// the hold. The caller sends them on merged with the new input.
 pub(super) fn take_held(db: &Connection, thread: ThreadId) -> Result<Vec<Prompt>, Error> {
@@ -647,8 +654,7 @@ pub(super) fn settle(
     )?;
     store::touch(db, thread, |current| {
         lifecycle::on_run_end(current, watched)
-    })?;
-    store::set_setup_failed(db, thread, false)
+    })
 }
 
 /// Releases the running slot when normal settlement cannot write an end entry.

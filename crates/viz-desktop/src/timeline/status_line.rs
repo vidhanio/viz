@@ -5,9 +5,10 @@
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
 use viz_client::protocol::{
-    Attention, RunStatus, Shelf, Standing, ThreadId, ThreadSummary, TriageAction,
+    Attention, ReleaseQueue, RetrySetup, RunStatus, Shelf, Standing, ThreadId, ThreadSummary,
+    TriageAction,
 };
-use viz_transcript::present::relative_ago;
+use viz_transcript::present::{relative_ago, setup_failure_heading};
 
 use crate::{
     app::Desktop,
@@ -30,6 +31,11 @@ pub fn has_timeline_status(m: &crate::state::Model) -> bool {
     {
         return true;
     }
+    if m.thread_state()
+        .is_some_and(|state| state.setup_failure.is_some() || state.held)
+    {
+        return true;
+    }
     if has_delegated_work(m, selected) {
         return true;
     }
@@ -48,6 +54,12 @@ pub fn timeline_status(s: &Desktop, t: &Theme) -> Option<El> {
     let mut lines = Vec::new();
 
     if let Some(line) = attention_line(s, selected, t) {
+        lines.push(line);
+    }
+    if let Some(line) = setup_line(s, selected, t) {
+        lines.push(line);
+    }
+    if let Some(line) = queue_hold_line(s, selected, t) {
         lines.push(line);
     }
     if let Some(line) = work_line(s, selected, t) {
@@ -112,6 +124,69 @@ fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
             false,
             move |s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_open_thread_link(target, None, tx);
+            },
+            t,
+        )],
+        t,
+    ))
+}
+
+fn setup_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
+    let failure = s.model.thread_state()?.setup_failure.as_ref()?;
+    let title = setup_failure_heading(failure.reason);
+    let detail = failure.detail.trim();
+    Some(status_line(
+        "status-setup-failure",
+        Some("alert"),
+        icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(t.danger)),
+        title.to_owned(),
+        (!detail.is_empty()).then(|| detail.to_owned()),
+        vec![inline_action(
+            "retry-setup",
+            "Retry setup",
+            !s.model.connected(),
+            move |s: &mut Desktop, tx: &mut Tx| {
+                s.spawn_rpc_toast("Could not retry setup", Some(tx), move |live| async move {
+                    live.client
+                        .request(&RetrySetup { thread: selected })
+                        .await
+                        .map(drop)
+                });
+            },
+            t,
+        )],
+        t,
+    ))
+}
+
+fn queue_hold_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
+    let state = s.model.thread_state()?;
+    if !state.held {
+        return None;
+    }
+    let count = state.queue.len();
+    let queued = if count == 1 { "input" } else { "inputs" };
+    Some(status_line(
+        "status-queue-held",
+        Some("status"),
+        icon_box(icon(&ui::CIRCLE_STOP, ICON_MD).color(t.warning)),
+        "Queue held after an interrupt".to_owned(),
+        Some(format!("{count} {queued} waiting for release")),
+        vec![inline_action(
+            "release-queue",
+            "Release queue",
+            !s.model.connected(),
+            move |s: &mut Desktop, tx: &mut Tx| {
+                s.spawn_rpc_toast(
+                    "Could not release queue",
+                    Some(tx),
+                    move |live| async move {
+                        live.client
+                            .request(&ReleaseQueue { thread: selected })
+                            .await
+                            .map(drop)
+                    },
+                );
             },
             t,
         )],

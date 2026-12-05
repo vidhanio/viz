@@ -81,9 +81,9 @@ pub use requests::{
     FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
     ListQueue, ListRequests, ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult,
-    QueuePage, QueuedInput, ReadFile, RemoveProject, RemoveQueuedInput, RemoveWorktree,
-    RequestPage, SearchFiles, SendInput, Sent, StopScope, StopThread, UpdateProject, UpdateThread,
-    Worktree, WorktreeList,
+    QueuePage, QueuedInput, ReadFile, ReleaseQueue, RemoveProject, RemoveQueuedInput,
+    RemoveWorktree, RequestPage, RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread,
+    UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -93,7 +93,8 @@ pub use stream::{
 pub use threads::{
     CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread, Launched,
     ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement, QueuedInputSummary,
-    SlashCommand, ThreadList, ThreadState, ThreadStatus, ThreadSummary,
+    SetupFailure, SetupFailureReason, SlashCommand, ThreadList, ThreadState, ThreadStatus,
+    ThreadSummary,
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
@@ -106,7 +107,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -280,6 +281,8 @@ macro_rules! with_methods {
             workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
             workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
             workspace $crate::StopThread => "thread.stop", Empty, OP_PEER;
+            workspace $crate::RetrySetup => "thread.retrySetup", Empty, OP;
+            workspace $crate::ReleaseQueue => "thread.releaseQueue", Empty, OP;
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
             workspace $crate::ReadDraft => "draft.read", Option<Draft>, OP;

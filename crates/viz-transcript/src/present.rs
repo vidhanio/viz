@@ -6,7 +6,7 @@
 
 use viz_protocol::{
     CompactionStatus, FileOperation, Location, RunFailure, RunFailureCertainty, RunFailureReason,
-    StopReason, ToolCall, ToolCallStatus, ToolPayload, UsageCost,
+    SetupFailureReason, StopReason, ToolCall, ToolCallStatus, ToolPayload, UsageCost,
 };
 
 /// Maximum characters kept for a single-line tool detail summary.
@@ -627,6 +627,19 @@ pub fn delegation_preview(task: &viz_protocol::ChildThread) -> Option<&str> {
         .as_deref()
         .or(task.result.as_deref())
         .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+}
+
+/// Heading for a durable setup failure reason.
+#[must_use]
+pub const fn setup_failure_heading(reason: SetupFailureReason) -> &'static str {
+    match reason {
+        SetupFailureReason::Spawn => "Harness failed to start",
+        SetupFailureReason::Timeout => "Setup timed out",
+        SetupFailureReason::Unsupported => "Harness is unsupported",
+        SetupFailureReason::InvalidOption => "Invalid harness setup",
+        SetupFailureReason::Auth => "Harness needs authentication",
+        SetupFailureReason::Unknown => "Setup failed",
+    }
 }
 
 /// Heading for an error recorded at the end of a run. A rate limit with a

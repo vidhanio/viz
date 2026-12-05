@@ -305,6 +305,40 @@ pub enum CommandSource {
     Mcp,
 }
 
+/// Why opening a thread's ACP session failed, as far as the server can tell.
+///
+/// Every failure surfaces immediately with an explicit retry action. The
+/// reason tells the user what to check: configuration, capability, or
+/// authentication errors need a change before a retry can succeed, while a
+/// spawn or timeout may succeed on a later retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupFailureReason {
+    /// The harness process could not start, or exited before initializing.
+    Spawn,
+    /// Initializing the harness or opening its session timed out.
+    Timeout,
+    /// The harness lacks a capability the thread needs, or speaks an
+    /// unsupported protocol version.
+    Unsupported,
+    /// The configured harness or option is invalid.
+    InvalidOption,
+    /// The harness rejected the credentials.
+    Auth,
+    /// The server could not classify the failure.
+    Unknown,
+}
+
+/// A durable setup failure. It stays on the thread until a session opens
+/// successfully or the thread moves to another checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct SetupFailure {
+    /// What kind of failure this is.
+    pub reason: SetupFailureReason,
+    /// The underlying error, for display and diagnosis.
+    pub detail: String,
+}
+
 /// The current application state of a watched thread.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct ThreadState {
@@ -341,10 +375,14 @@ pub struct ThreadState {
     /// Cursor for the last queued input in this page; `None` when complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_next: Option<RunId>,
-    /// The queue is held after an interrupt: it runs, merged with the next
-    /// input, once one is sent.
+    /// The queue is held after an interrupt: it runs merged with the next
+    /// input once one is sent, or when the queue is released.
     #[serde(default)]
     pub held: bool,
+    /// Why setup failed, until a session opens successfully or the thread moves
+    /// to another checkout.
+    #[serde(default)]
+    pub setup_failure: Option<SetupFailure>,
 }
 
 /// A display preview. Dequeue returns the original prompt for editing.

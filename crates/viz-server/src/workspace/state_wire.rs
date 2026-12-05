@@ -142,6 +142,7 @@ mod tests {
             queue,
             queue_next: None,
             held: false,
+            setup_failure: None,
         }
     }
 

@@ -54,7 +54,7 @@ fn card(input: &QueuedInputSummary, held: bool, connected: bool, t: &Theme) -> E
     let display = input.text.clone();
     let attachments = input.attachments;
     let state = if held {
-        "Held · sends with your next message"
+        "Held after an interrupt · release or send to run"
     } else {
         "Queued"
     };

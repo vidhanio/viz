@@ -285,6 +285,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0009_change_journal.sql")),
         M::up(include_str!("../../migrations/0010_run_failures.sql")),
         M::up(include_str!("../../migrations/0011_legacy_run_failure.sql")),
+        M::up(include_str!("../../migrations/0012_setup_failures.sql")),
     ])
 }
 

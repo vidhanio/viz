@@ -8,9 +8,9 @@ use viz_protocol::{
     HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
     ListHarnessSessions, ListHarnesses, ListProjects, ListQueue, ListRequests, ListThreads,
     ListWorktrees, MoveThread, ProjectResult, ReadDraft, ReadFile, ReadGitDiff, ReadThreadState,
-    RemoveProject, RemoveQueuedInput, RemoveWorktree, SaveDraft, SearchFiles, SearchHits,
-    SearchThreads, SendInput, StopThread, ThreadStateResult, TriageThread, UpdateProject,
-    UpdateThread, WaitThread,
+    ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RetrySetup, SaveDraft,
+    SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult, TriageThread,
+    UpdateProject, UpdateThread, WaitThread,
 };
 
 use super::{
@@ -154,6 +154,14 @@ handlers! {
         CancelDelivery, |workspace, ctx, input| { workspace.cancel_delivery(ctx.clone(), input).await }
         StopThread, |workspace, StopThread { thread, scope }| {
             workspace.stop(thread, scope).await?;
+            Ok(Empty {})
+        }
+        RetrySetup, |workspace, RetrySetup { thread }| {
+            workspace.retry_setup(thread).await?;
+            Ok(Empty {})
+        }
+        ReleaseQueue, |workspace, ReleaseQueue { thread }| {
+            workspace.release_queue(thread).await?;
             Ok(Empty {})
         }
         UpdateThread, |workspace, input| {

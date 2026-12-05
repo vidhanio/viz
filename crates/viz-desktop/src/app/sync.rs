@@ -849,6 +849,7 @@ mod tests {
                 queue: Vec::new(),
                 queue_next: None,
                 held: false,
+                setup_failure: None,
             },
         })
     }

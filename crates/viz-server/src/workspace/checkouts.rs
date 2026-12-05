@@ -295,7 +295,8 @@ impl Workspace {
                 });
                 session.session_id = None;
                 tx.execute(
-                    "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failed = 0, session = ?4
+                    "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure = NULL,
+                        session = ?4
                      WHERE id = ?1",
                     rusqlite::params![
                         thread,
