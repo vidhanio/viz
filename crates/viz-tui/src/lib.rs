@@ -700,6 +700,7 @@ async fn execute(client: Client, job: Job) -> Outcome {
                 &StopThread {
                     thread,
                     scope: viz_client::protocol::StopScope::Turn,
+                    request_id: None,
                 },
             )
             .await

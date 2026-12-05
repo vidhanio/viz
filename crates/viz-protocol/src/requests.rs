@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
     Harness, HarnessRequestId, OptionValue, Project, QueuedInputSummary, RunId, RunRequest,
-    ThreadId, ThreadWorktree, WorktreeTarget,
+    RunState, ThreadId, ThreadWorktree, WorktreeTarget,
 };
 
 /// A tri-state field patch: omit to keep, `null` to clear, or a value to set.
@@ -100,13 +100,31 @@ pub struct ConfigureThread {
 }
 
 /// Stop work on a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StopThread {
     /// The thread to stop.
     pub thread: ThreadId,
     /// What to stop; the running turn when omitted.
     #[serde(default)]
     pub scope: StopScope,
+    /// Idempotency key: a retry with the same id returns the same receipt.
+    #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<crate::IdempotencyKey>,
+}
+
+/// `thread.stop` result: the run the stop addressed and its state afterwards.
+///
+/// `Running` means the stop intent committed and the harness has not ended
+/// yet. A terminal state means the addressed run is no longer open: either
+/// settlement committed first, or this stop cancelled a queued run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stopped {
+    /// The run the stop addressed: the running attempt when there is one, or
+    /// the thread's latest run when none is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<RunState>,
 }
 
 /// Retry opening a thread's ACP session after a setup failure.

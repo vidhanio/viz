@@ -21,7 +21,6 @@ use viz_protocol::{OptionValue, RunId, ThreadId};
 
 use super::{
     Workspace, runs,
-    runtime::turn_end,
     sessions::{self, SessionSlot},
     store::{self, PreparedEntry},
     worktree::Placement,
@@ -29,7 +28,6 @@ use super::{
 use crate::{
     acp::Housekeeping,
     error::Error,
-    wire::NewEntry,
     workspace::decisions::runs::{Claim, Settlement},
 };
 
@@ -511,9 +509,7 @@ impl Workspace {
             let ws = Arc::clone(self);
             self.db
                 .write(move |tx| {
-                    let settlement = Settlement::orphaned();
-                    let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-                    runs::settle(tx, thread, run, settlement, &prepared, false)?;
+                    runs::settle_simple(tx, thread, run, Settlement::orphaned(), false)?;
                     tx.after(move || ws.settled(thread));
                     Ok(())
                 })
@@ -562,7 +558,7 @@ impl Workspace {
             let result = driver
                 .interpret(&turn, Box::pin(self.prompt(thread, slot, claim, &turn)))
                 .await;
-            if let Err(error) = self.finish(thread, driver, &turn, turn_end(result)).await {
+            if let Err(error) = self.finish(thread, driver, &turn, result).await {
                 self.abandon(thread, driver, turn.run, &error).await;
                 return Err(error);
             }

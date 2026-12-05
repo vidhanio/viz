@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub use drive::{Follow, Outcome, Prompt, stop_reason_name};
+pub use drive::{FinalOutput, Finished, Follow, Outcome, Prompt, stop_reason_name};
 pub use state::{SessionSink, SessionSnapshot, is_replay_agent_update};
 use state::{State, UpdateReceiver, lock, update_sink};
 use tokio::sync::watch;

@@ -149,8 +149,6 @@ pub(crate) enum Stop {
 pub(crate) struct Signals {
     /// The server is shutting down.
     pub(crate) closing: bool,
-    /// The run was stopped, or its thread deleted.
-    pub(crate) stopped: bool,
     /// A steering input was waiting.
     pub(crate) steered: bool,
 }
@@ -164,18 +162,13 @@ pub(crate) struct RunError {
 
 /// Settle a run at the end of its turn. The shell's own reasons win over
 /// whatever the harness made of them, except that a turn which finished before
-/// steering reached it counts as finished.
+/// steering reached it counts as finished. A user stop is not a signal: it is
+/// durable state read inside the settlement transaction, so a stop and a turn
+/// end cannot both be missed.
 #[must_use]
 pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunError>) -> Settlement {
     if signals.closing {
         return Settlement::interrupted();
-    }
-    if signals.stopped {
-        return Settlement::stopped(
-            EndStatus::Cancelled,
-            viz_protocol::StopReason::Cancelled,
-            None,
-        );
     }
     let TurnEnd {
         answer,
@@ -223,6 +216,7 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunError>) -> Settl
             failure: None,
             usage,
         },
+        late_outcome: None,
     }
 }
 
@@ -231,6 +225,9 @@ pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunError>) -> Settl
 pub(crate) struct Settlement {
     pub(crate) status: EndStatus,
     pub(crate) end: RunEnd,
+    /// The harness outcome that lost to a stop, kept as evidence. It is not
+    /// the run's outcome: the run was stopped, not answered.
+    pub(crate) late_outcome: Option<RunEnd>,
 }
 
 impl Settlement {
@@ -252,6 +249,7 @@ impl Settlement {
                 answer: None,
                 usage: None,
             },
+            late_outcome: None,
         }
     }
 
@@ -267,6 +265,7 @@ impl Settlement {
                 answer: Some(answer),
                 usage: None,
             },
+            late_outcome: None,
         }
     }
 
@@ -293,6 +292,35 @@ impl Settlement {
                 answer: None,
                 usage: None,
             },
+            late_outcome: None,
+        }
+    }
+
+    /// End a running run whose settlement failed after its end entry could
+    /// not be written.
+    #[must_use]
+    pub(crate) const fn unrecorded(error: String) -> Self {
+        Self::failed(
+            error,
+            RunFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+            },
+        )
+    }
+
+    /// End a run because a stop committed before its settlement, retaining
+    /// the harness outcome that arrived too late as evidence.
+    #[must_use]
+    pub(crate) fn stopped_by_user(late_outcome: Option<RunEnd>) -> Self {
+        Self {
+            late_outcome,
+            ..Self::stopped(
+                EndStatus::Cancelled,
+                viz_protocol::StopReason::Cancelled,
+                None,
+            )
         }
     }
 
@@ -306,6 +334,7 @@ impl Settlement {
                 answer: None,
                 usage: None,
             },
+            late_outcome: None,
         }
     }
 }
@@ -336,7 +365,6 @@ mod tests {
         let settlement = settle(
             Signals {
                 closing: false,
-                stopped: false,
                 steered: false,
             },
             Ok(TurnEnd {

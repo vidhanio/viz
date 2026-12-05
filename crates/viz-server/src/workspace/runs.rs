@@ -7,15 +7,18 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{
-    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunFailure, RunFailureCertainty,
+    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunEnd, RunFailure, RunFailureCertainty,
     RunFailureReason, RunId, RunState, StopScope, ThreadId, ThreadStatus, limits,
 };
 
 use super::{
     Workspace,
-    store::{self, PreparedEntry, StoredThread},
+    attachments::ExtractedMedia,
+    sessions::persist_snapshot,
+    store::{self, PreparedEntry, Publication, StoredThread},
 };
 use crate::{
+    acp::SessionSnapshot,
     error::Error,
     wire::{EntryId, NewEntry, Run, RunKind, RunStatus},
     workspace::decisions::{
@@ -615,8 +618,123 @@ fn decode_failure(
     }))
 }
 
-/// Ends `run` with its end entry, withdrawing its pending requests.
-pub(super) fn settle(
+/// Records the stop intent for a running run. It is written in the same
+/// transaction that withdraws the run's requests and signals its worker.
+pub(super) fn request_stop(db: &Connection, run: RunId) -> Result<(), Error> {
+    db.prepare_cached(
+        "UPDATE runs SET stop_requested_at = ?2
+         WHERE id = ?1 AND status = 'running'",
+    )?
+    .execute(params![run, store::now()])?;
+    Ok(())
+}
+
+/// Whether a stop intent committed before this transaction.
+pub(super) fn stop_requested(db: &Connection, run: RunId) -> Result<bool, Error> {
+    Ok(db
+        .prepare_cached("SELECT stop_requested_at IS NOT NULL FROM runs WHERE id = ?1")?
+        .query_row([run], |row| row.get(0))?)
+}
+
+/// The final transcript batch that settles with a turn.
+pub(super) struct SettlementBatch<'a> {
+    pub(super) session: &'a str,
+    pub(super) publications: &'a [Publication],
+    pub(super) media: &'a [ExtractedMedia],
+    pub(super) snapshot: Option<SessionSnapshot>,
+    /// The settlement implied by the harness response and the shell signals.
+    pub(super) natural: Settlement,
+    /// The end entry staged from `natural`.
+    pub(super) natural_end: &'a PreparedEntry,
+    pub(super) watched: bool,
+}
+
+/// Commits a turn's final transcript, session snapshot, and settlement in one
+/// writer transaction.
+///
+/// A response that lost to a stop is still published: its transcript entries
+/// are the evidence of what the harness said. Returns whether the thread's
+/// summary needs relisting from the snapshot.
+pub(super) fn settle_turn(
+    db: &Connection,
+    thread: ThreadId,
+    run: RunId,
+    batch: SettlementBatch<'_>,
+) -> Result<bool, Error> {
+    super::attachments::link_media_blobs(db, thread, batch.media)?;
+    let relist = match batch.snapshot {
+        Some(snapshot) => persist_snapshot(db, thread, snapshot, None)?,
+        None => false,
+    };
+    for publication in batch.publications {
+        publication.publish(db, thread, batch.session)?;
+    }
+    let late_outcome = Some(batch.natural.end.clone());
+    settle_run(
+        db,
+        thread,
+        run,
+        batch.natural,
+        batch.natural_end,
+        batch.watched,
+        late_outcome,
+    )?;
+    Ok(relist)
+}
+
+/// The stop intent that committed before this transaction, as the settlement
+/// it dictates.
+///
+/// This is the one place first-commit-wins is decided. Stop intents and
+/// settlements are serialized by the single SQLite writer, so reading the
+/// column inside the settlement transaction orders them; every path that ends
+/// a running run goes through here.
+fn committed_stop(
+    db: &Connection,
+    run: RunId,
+    late_outcome: Option<RunEnd>,
+) -> Result<Option<Settlement>, Error> {
+    Ok(stop_requested(db, run)?.then(|| Settlement::stopped_by_user(late_outcome)))
+}
+
+/// Settles a run, choosing between the turn's natural outcome and a stop
+/// intent that committed first.
+///
+/// If the stop won, the run ends cancelled even when the harness had answered;
+/// that outcome is retained in `runs.late_outcome` and its final transcript
+/// entries still commit as evidence. If this transaction commits first, the
+/// response decides the outcome, and a later stop finds no running row and
+/// changes nothing.
+fn settle_run(
+    db: &Connection,
+    thread: ThreadId,
+    run: RunId,
+    natural: Settlement,
+    natural_end: &PreparedEntry,
+    watched: bool,
+    late_outcome: Option<RunEnd>,
+) -> Result<(), Error> {
+    if let Some(settlement) = committed_stop(db, run, late_outcome)? {
+        let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
+        settle(db, thread, run, settlement, &prepared, watched)
+    } else {
+        settle(db, thread, run, natural, natural_end, watched)
+    }
+}
+
+/// Settles a run outside a turn, creating its end entry in the transaction.
+pub(super) fn settle_simple(
+    db: &Connection,
+    thread: ThreadId,
+    run: RunId,
+    natural: Settlement,
+    watched: bool,
+) -> Result<(), Error> {
+    let prepared = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
+    settle_run(db, thread, run, natural, &prepared, watched, None)
+}
+
+fn settle(
     db: &Connection,
     thread: ThreadId,
     run: RunId,
@@ -624,8 +742,13 @@ pub(super) fn settle(
     prepared: &PreparedEntry,
     watched: bool,
 ) -> Result<(), Error> {
-    let ended: RunStatus = settlement.status.into();
-    let data = NewEntry::Run(settlement.end);
+    let Settlement {
+        status,
+        end,
+        late_outcome,
+    } = settlement;
+    let ended: RunStatus = status.into();
+    let data = NewEntry::Run(end);
     let entry = store::append_entry(db, thread, &data, prepared)?;
     let NewEntry::Run(end) = data else {
         unreachable!()
@@ -633,7 +756,7 @@ pub(super) fn settle(
     let failure = end.failure.as_ref();
     db.prepare_cached(
         "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5, usage = ?6,
-         failure_reason = ?7, failure_certainty = ?8, retry_at = ?9
+         failure_reason = ?7, failure_certainty = ?8, retry_at = ?9, late_outcome = ?10
          WHERE id = ?1",
     )?
     .execute(params![
@@ -646,6 +769,7 @@ pub(super) fn settle(
         failure.map(|failure| failure_name(failure.reason)),
         failure.map(|failure| certainty_name(failure.certainty)),
         failure.and_then(|failure| failure.retry_at),
+        late_outcome.as_ref().map(store::json).transpose()?,
     ])?;
     store::withdraw_pending(
         db,
@@ -657,24 +781,42 @@ pub(super) fn settle(
     })
 }
 
-/// Releases the running slot when normal settlement cannot write an end entry.
-pub(super) fn mark_failed(db: &Connection, run: RunId, message: &str) -> Result<(), Error> {
-    let failure = RunFailure {
-        reason: RunFailureReason::HarnessLost,
-        certainty: RunFailureCertainty::PossiblyExecuted,
-        retry_at: None,
-    };
-    let reason = failure_name(failure.reason);
-    let certainty = certainty_name(failure.certainty);
+/// Ends a running run whose settlement could not write an end entry, after
+/// the same stop verdict every other settlement path reads.
+pub(super) fn mark_unsettled(db: &Connection, run: RunId, message: &str) -> Result<(), Error> {
+    let settlement = committed_stop(db, run, None)?
+        .unwrap_or_else(|| Settlement::unrecorded(message.to_owned()));
+    release_without_entry(db, run, settlement)
+}
+
+/// Writes a terminal state without an end entry. The caller has already
+/// applied the stop verdict.
+fn release_without_entry(db: &Connection, run: RunId, settlement: Settlement) -> Result<(), Error> {
+    let Settlement { status, end, .. } = settlement;
+    let RunEnd { error, failure, .. } = end;
+    let ended: RunStatus = status.into();
+    let failure = failure.as_ref();
     let changed = db
         .prepare_cached(
-            "UPDATE runs SET status = 'failed', error = ?2,
-             failure_reason = ?3, failure_certainty = ?4, retry_at = NULL
+            "UPDATE runs SET status = ?2, answer = NULL, error = ?3, end_entry = NULL,
+             usage = NULL, failure_reason = ?4, failure_certainty = ?5, retry_at = ?6,
+             late_outcome = NULL
              WHERE id = ?1 AND status = 'running'",
         )?
-        .execute(params![run, message, reason, certainty])?;
+        .execute(params![
+            run,
+            encode_status(ended),
+            error,
+            failure.map(|failure| failure_name(failure.reason)),
+            failure.map(|failure| certainty_name(failure.certainty)),
+            failure.and_then(|failure| failure.retry_at),
+        ])?;
     if changed != 0 {
-        store::withdraw_pending(db, Some(run), viz_protocol::Withdrawal::TurnEnded)?;
+        store::withdraw_pending(
+            db,
+            Some(run),
+            crate::workspace::decisions::requests::on_settle(ended),
+        )?;
     }
     Ok(())
 }
@@ -689,9 +831,7 @@ pub(super) fn recover(db: &Connection) -> Result<(), Error> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (run, thread) in running {
-        let settlement = Settlement::interrupted();
-        let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-        settle(db, thread, run, settlement, &prepared, false)?;
+        settle_simple(db, thread, run, Settlement::interrupted(), false)?;
     }
     Ok(())
 }
@@ -756,6 +896,9 @@ pub(super) fn cancel(
 ) -> Result<decisions::Cancellation, Error> {
     let cancellation = decisions::cancel(queue(db, thread)?, active_run_from(db, thread)?, scope);
     cancel_queued(db, &cancellation.queued, "cancelled before dispatch")?;
+    if let Some(active) = cancellation.active {
+        request_stop(db, active)?;
+    }
     match scope {
         StopScope::Turn => {
             let waiting = !read_queue(db, thread)?.is_empty();

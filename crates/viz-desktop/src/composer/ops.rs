@@ -85,6 +85,7 @@ impl Desktop {
                     .request(&StopThread {
                         thread: id,
                         scope: StopScope::Turn,
+                        request_id: None,
                     })
                     .await
             });

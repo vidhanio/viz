@@ -31,10 +31,10 @@ use viz_client::{
         Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild,
         ReadThreadState, ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody,
         RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunState,
-        RunStatus, SendInput, SetupFailureReason, StopScope, StopThread, StreamId, ThreadChange,
-        ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateProject,
-        UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
-        upgrade,
+        RunStatus, SendInput, SetupFailureReason, StopReason, StopScope, StopThread, StreamId,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
+        UpdateProject, UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits,
+        rpc::ErrorCode, upgrade,
     },
 };
 
@@ -1278,6 +1278,7 @@ async fn hold_queue(
                 .request(&StopThread {
                     thread,
                     scope: StopScope::Turn,
+                    request_id: None,
                 })
                 .await?;
         }
@@ -1383,6 +1384,7 @@ async fn queued_inputs_beyond_the_state_page_are_reachable() -> Result<()> {
             .request(&StopThread {
                 thread,
                 scope: StopScope::All,
+                request_id: None,
             })
             .await?;
         Ok(())
@@ -2247,6 +2249,7 @@ async fn held_queue_survives_restart_and_can_be_released() -> Result<()> {
             .request(&StopThread {
                 thread,
                 scope: StopScope::Turn,
+                request_id: None,
             })
             .await?;
         fs::write(&release, "")?;
@@ -2339,6 +2342,7 @@ async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
             .request(&StopThread {
                 thread,
                 scope: StopScope::Turn,
+                request_id: None,
             })
             .await?;
         fs::write(&release, "")?;
@@ -2375,6 +2379,113 @@ async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("interrupt test timed out")?
+}
+
+/// A stop committed while the harness is still working wins the run. The
+/// response that arrives afterwards stays in the transcript as evidence, and
+/// the cancellation reaches the harness while that response is outstanding.
+#[tokio::test]
+async fn stop_wins_over_a_late_response() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let path = daemon.root.path().join("slow");
+        let run = send(&client, thread, &format!("slow {}", path.display())).await?;
+        let started = daemon.root.path().join("slow.started");
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let key = IdempotencyKey::generate();
+        let stopped = client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::Run { run },
+                request_id: Some(key.clone()),
+            })
+            .await?;
+        ensure!(
+            stopped.run == Some(run) && stopped.state == Some(RunState::Running),
+            "the stop did not commit against the running attempt: {stopped:?}"
+        );
+
+        let outcome = client
+            .request(&WaitThread {
+                thread,
+                run: Some(run),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        ensure!(!outcome.timed_out, "the stopped attempt never ended");
+        let state = outcome.run.context("no run in the wait result")?.state;
+        ensure!(
+            state == RunState::Cancelled,
+            "the late response reclassified the run as {state:?}"
+        );
+
+        let cancels = fs::read_to_string(daemon.root.path().join("slow.cancels"))?;
+        ensure!(
+            !cancels.is_empty(),
+            "the winning stop did not reach the harness: {cancels:?}"
+        );
+
+        let page = client
+            .request(&ListEntries {
+                thread,
+                anchor: EntryAnchor::Latest,
+                limit: Some(10),
+            })
+            .await?;
+        let answer = page.entries.iter().any(|entry| {
+            matches!(&entry.data, EntryData::Transcript(entry)
+                if matches!(&entry.body, Body::Text(text)
+                    if text.text.starts_with("echo: slow")))
+        });
+        ensure!(answer, "the late response was discarded instead of kept");
+        let end = page
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                EntryData::Run(end) => Some(end),
+                _ => None,
+            })
+            .context("the stopped run has no end entry")?;
+        ensure!(
+            end.stop_reason == Some(StopReason::Cancelled) && end.answer.is_none(),
+            "the late response settled the run: {end:?}"
+        );
+
+        let replay = client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::Run { run },
+                request_id: Some(key),
+            })
+            .await?;
+        ensure!(
+            replay == stopped,
+            "replaying the idempotency key did not return its receipt"
+        );
+        let later = client
+            .request(&StopThread {
+                thread,
+                scope: StopScope::Run { run },
+                request_id: Some(IdempotencyKey::generate()),
+            })
+            .await?;
+        ensure!(
+            later.state == Some(RunState::Cancelled),
+            "a later stop changed the settled outcome: {later:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("late-response stop test timed out")?
 }
 
 async fn send(

@@ -152,9 +152,8 @@ handlers! {
             workspace.wait_run(thread, run, Duration::from_millis(timeout)).await
         }
         CancelDelivery, |workspace, ctx, input| { workspace.cancel_delivery(ctx.clone(), input).await }
-        StopThread, |workspace, StopThread { thread, scope }| {
-            workspace.stop(thread, scope).await?;
-            Ok(Empty {})
+        StopThread, |workspace, ctx, input| {
+            workspace.stop(ctx.principal.clone(), input).await
         }
         RetrySetup, |workspace, RetrySetup { thread }| {
             workspace.retry_setup(thread).await?;

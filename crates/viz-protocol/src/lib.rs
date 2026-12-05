@@ -83,7 +83,7 @@ pub use requests::{
     ListQueue, ListRequests, ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult,
     QueuePage, QueuedInput, ReadFile, ReleaseQueue, RemoveProject, RemoveQueuedInput,
     RemoveWorktree, RequestPage, RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread,
-    UpdateProject, UpdateThread, Worktree, WorktreeList,
+    Stopped, UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -107,7 +107,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -280,7 +280,7 @@ macro_rules! with_methods {
             workspace $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
             workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
             workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
-            workspace $crate::StopThread => "thread.stop", Empty, OP_PEER;
+            workspace $crate::StopThread => "thread.stop", Stopped, OP_PEER;
             workspace $crate::RetrySetup => "thread.retrySetup", Empty, OP;
             workspace $crate::ReleaseQueue => "thread.releaseQueue", Empty, OP;
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;

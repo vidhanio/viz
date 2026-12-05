@@ -58,6 +58,26 @@ pub struct Outcome {
     pub usage: Option<TurnUsage>,
 }
 
+/// A turn's result and the final transcript output that belongs with it.
+#[derive(Debug)]
+pub struct Finished {
+    /// The harness's answer, or why the turn failed after it began.
+    pub outcome: Result<Outcome>,
+    /// Entries and session state to commit with the outcome in one writer
+    /// transaction.
+    pub output: FinalOutput,
+}
+
+/// The final transcript batch and session snapshot of a turn.
+#[derive(Debug)]
+pub struct FinalOutput {
+    /// The ACP session the entries belong to.
+    pub session: String,
+    /// Final entries, in commit order, with no live tail.
+    pub entries: Vec<Output>,
+    /// Session state to persist with the entries.
+    pub snapshot: Option<SessionSnapshot>,
+}
 /// An idle turn's input: output the harness sends with no prompt running.
 #[derive(Debug)]
 pub struct Follow {
@@ -70,14 +90,14 @@ pub struct Follow {
     pub steer: CancellationToken,
 }
 
-/// How [`Session::run_turn`] ended, and what the end of the turn published.
+/// How [`Session::run_turn`] ended, with what the end of the turn produced.
 struct Ran {
     ended: Ended,
     /// `session/cancel` was sent.
     cancelling: bool,
     saw_update: bool,
-    /// The final publish, which runs even after the turn failed.
-    published: Result<()>,
+    entries: Vec<Output>,
+    snapshot: Option<SessionSnapshot>,
 }
 
 enum Ended {
@@ -89,18 +109,20 @@ enum Ended {
 }
 
 impl Session {
-    /// Runs one prompt turn. `updates` receives the entries the turn commits,
-    /// in order, with the live tail that follows them and a snapshot when
-    /// session state changed since its previous call; calls are serial, batched
-    /// about every 75 ms, and the last one has no live tail. It is called for
-    /// the end of the turn even after an earlier call failed. ACP prompts have
-    /// no idempotency key, so a turn is never retried.
+    /// Runs one prompt turn. `updates` receives the entries committed during
+    /// the turn, in order, with the live tail that follows them and a snapshot
+    /// when session state changed since its previous call; calls are serial,
+    /// batched about every 75 ms. The final entries are returned in
+    /// [`Finished::output`] instead, so the caller can commit them with the
+    /// settlement. ACP prompts have no idempotency key, so a turn is never
+    /// retried.
     ///
     /// # Errors
     ///
-    /// When the turn fails, the harness closes, or `updates` fails; the session
-    /// is then no longer alive.
-    pub async fn prompt<F, Fut, E>(&mut self, input: Prompt<'_>, mut updates: F) -> Result<Outcome>
+    /// When the turn could not begin. A turn that began returns failures in
+    /// [`Finished::outcome`] with its final entries, so they can be settled;
+    /// the session is then no longer alive.
+    pub async fn prompt<F, Fut, E>(&mut self, input: Prompt<'_>, mut updates: F) -> Result<Finished>
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
         Fut: Future<Output = std::result::Result<(), E>> + Send,
@@ -145,27 +167,17 @@ impl Session {
         }
         self.broken = true;
         self.instructions = None;
-        let (outcome, settled) = match self.prompt_turn(input, blocks, &mut updates).await {
-            Err(Error::FrameTooLarge) => {
-                self.broken = self.agent.is_closed();
-                return Err(Error::FrameTooLarge);
-            }
-            result => result?,
-        };
+        let (finished, settled) = self.prompt_turn(input, blocks, &mut updates).await;
         self.broken = !settled || self.agent.is_closed();
-        Ok(outcome)
+        Ok(finished)
     }
 
     /// Follows output the harness sends with no prompt running, as one turn:
-    /// the same fold, batching, terminal output, and publishing as
-    /// [`Self::prompt`], ending once the harness goes quiet. Works on a
-    /// session whose transport has closed, to save what it buffered.
-    ///
-    /// # Errors
-    ///
-    /// When tools stay open too long or the harness closes (the harness is
-    /// then stopped), or when `updates` fails.
-    pub async fn follow<F, Fut, E>(&self, input: Follow, mut updates: F) -> Result<Outcome>
+    /// the same fold, batching, and terminal output as [`Self::prompt`],
+    /// ending once the harness goes quiet. The final entries are returned
+    /// for the caller to commit with the settlement. Works on a session whose
+    /// transport has closed, to save what it buffered.
+    pub async fn follow<F, Fut, E>(&self, input: Follow, mut updates: F) -> Finished
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
         Fut: Future<Output = std::result::Result<(), E>> + Send,
@@ -200,13 +212,19 @@ impl Session {
         if !matches!(stop_reason, Ok(StopReason::EndTurn)) {
             self.disconnect().await;
         }
-        let stop_reason = stop_reason?;
-        ran.published?;
-        Ok(Outcome {
+        let outcome = stop_reason.map(|stop_reason| Outcome {
             answer: transcript.answer().to_owned(),
             stop_reason,
             usage: None,
-        })
+        });
+        Finished {
+            outcome,
+            output: FinalOutput {
+                session: self.id.clone(),
+                entries: ran.entries,
+                snapshot: ran.snapshot,
+            },
+        }
     }
 
     async fn prompt_turn<F, Fut, E>(
@@ -214,7 +232,7 @@ impl Session {
         input: Prompt<'_>,
         blocks: Vec<ContentBlock>,
         updates: &mut F,
-    ) -> Result<(Outcome, bool)>
+    ) -> (Finished, bool)
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
         Fut: Future<Output = std::result::Result<(), E>> + Send,
@@ -266,6 +284,13 @@ impl Session {
             state.turn_usage.take()
         };
         self.prompted |= ran.saw_update || result.is_ok();
+        let answer = transcript.answer().to_owned();
+        let prose = transcript.last_prose().to_owned();
+        let output = FinalOutput {
+            session: self.id.clone(),
+            entries: ran.entries,
+            snapshot: ran.snapshot,
+        };
         let response = match result {
             Ok(response) => response,
             Err(Error::CancelTimeout | Error::Closed(_)) if ran.cancelling => {
@@ -277,22 +302,26 @@ impl Session {
                 } else {
                     PromptProgress::Unqueued
                 };
-                return Err(crate::failure::classify(
-                    error,
-                    transcript.last_prose(),
-                    progress,
-                ));
+                return (
+                    Finished {
+                        outcome: Err(crate::failure::classify(error, &prose, progress)),
+                        output,
+                    },
+                    settled,
+                );
             }
         };
-        ran.published?;
-        Ok((
-            Outcome {
-                answer: transcript.answer().to_owned(),
-                stop_reason: response.stop_reason,
-                usage: turn_usage(usage, response.usage),
+        (
+            Finished {
+                outcome: Ok(Outcome {
+                    answer,
+                    stop_reason: response.stop_reason,
+                    usage: turn_usage(usage, response.usage),
+                }),
+                output,
             },
             settled,
-        ))
+        )
     }
 
     /// The one turn loop. Folds `source`'s updates into `transcript` and
@@ -330,6 +359,7 @@ impl Session {
                 result = answer(&mut response) => break Ended::Answer(result),
                 () = cancel.cancelled(), if !turn.cancelling() => Signal::Cancel,
                 () = wait_until(turn.cancel_deadline()) => Signal::CancelExpired,
+                () = wait_until(turn.cancel_retry_deadline()) => Signal::CancelRetry,
                 () = steer.cancelled(), if turn.accepts_steer() => Signal::Steer,
                 () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
                 () = wait_until(turn.idle_deadline()) => Signal::IdleExpired,
@@ -384,14 +414,12 @@ impl Session {
         entries.extend(transcript.finish());
         self.track_tools(&entries, &mut reopened);
         self.fill_terminals(&mut entries);
-        let published = updates(entries, None, self.take_snapshot())
-            .await
-            .map_err(|error| Error::Publish(Box::new(error)));
         Ran {
             ended,
             cancelling: turn.cancelling(),
             saw_update,
-            published,
+            entries,
+            snapshot: self.take_snapshot(),
         }
     }
 

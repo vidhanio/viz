@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 const BATCH: Duration = Duration::from_millis(75);
 /// A cancelled prompt must settle before the session can be reused.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// How often the cancellation is re-delivered while that grace runs. ACP
+/// cancel is a notification with no acknowledgement, so one write can be lost
+/// or ignored before the harness ends.
+const CANCEL_RETRY: Duration = Duration::from_millis(250);
 /// An idle turn with no open tools ends after this long without updates.
 const QUIET: Duration = Duration::from_secs(4);
 /// An idle turn must return control even if its tools never finish.
@@ -23,6 +27,7 @@ pub enum Phase {
     Steering,
     Cancelling {
         deadline: Instant,
+        retry: Instant,
     },
 }
 
@@ -32,6 +37,8 @@ pub enum Signal {
     BatchReady,
     Steer,
     Cancel,
+    /// Re-deliver the cancellation; the harness has not ended yet.
+    CancelRetry,
     CancelExpired,
     /// The idle turn's deadline passed.
     IdleExpired,
@@ -102,7 +109,14 @@ impl Turn {
 
     pub const fn cancel_deadline(&self) -> Option<Instant> {
         match self.phase {
-            Phase::Cancelling { deadline } => Some(deadline),
+            Phase::Cancelling { deadline, .. } => Some(deadline),
+            Phase::Running | Phase::Steering => None,
+        }
+    }
+
+    pub const fn cancel_retry_deadline(&self) -> Option<Instant> {
+        match self.phase {
+            Phase::Cancelling { retry, .. } => Some(retry),
             Phase::Running | Phase::Steering => None,
         }
     }
@@ -140,6 +154,11 @@ impl Turn {
                 self.cancel(now);
                 Action::Cancel
             }
+            Signal::CancelRetry if self.cancelling() => {
+                self.retry(now);
+                Action::Cancel
+            }
+            Signal::CancelRetry => Action::Wait,
             Signal::CancelExpired => Action::Timeout,
             Signal::IdleExpired => match self.idle {
                 Some(Idle {
@@ -178,7 +197,14 @@ impl Turn {
     fn cancel(&mut self, now: Instant) {
         self.phase = Phase::Cancelling {
             deadline: now + CANCEL_GRACE,
+            retry: now + CANCEL_RETRY,
         };
+    }
+
+    fn retry(&mut self, now: Instant) {
+        if let Phase::Cancelling { retry, .. } = &mut self.phase {
+            *retry = now + CANCEL_RETRY;
+        }
     }
 }
 
@@ -230,6 +256,24 @@ mod tests {
         assert_eq!(
             Turn::idle(now, false).advance(Signal::Cancel, now),
             Action::End(IdleEnd::Cancelled)
+        );
+    }
+
+    /// A cancellation is re-delivered until the grace expires, because ACP's
+    /// cancel is a notification with no acknowledgement.
+    #[test]
+    fn cancellation_is_redelivered_before_the_grace_expires() {
+        let now = Instant::now();
+        let mut turn = Turn::prompt(now, false);
+        assert_eq!(turn.advance(Signal::Cancel, now), Action::Cancel);
+        assert_eq!(turn.cancel_retry_deadline(), Some(now + CANCEL_RETRY));
+
+        let retry = now + CANCEL_RETRY;
+        assert_eq!(turn.advance(Signal::CancelRetry, retry), Action::Cancel);
+        assert_eq!(turn.cancel_retry_deadline(), Some(retry + CANCEL_RETRY));
+        assert_eq!(
+            turn.advance(Signal::CancelExpired, now + CANCEL_GRACE),
+            Action::Timeout
         );
     }
 }

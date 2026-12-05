@@ -146,6 +146,7 @@ impl Workspace {
                 if !driver.is_current(run)
                     || driver.stopping(run)
                     || runs::status(tx, thread, run)? != Some(RunStatus::Running)
+                    || runs::stop_requested(tx, run)?
                 {
                     return Ok(Admitted::Refuse);
                 }
@@ -200,6 +201,17 @@ impl Workspace {
         self.db
             .read(move |db| store::read_request_body(db, thread, id, offset, len))
             .await
+    }
+
+    /// Test seam for the admission race: a durable stop is enough to refuse
+    /// a question even when the driver has not observed its signal yet.
+    #[cfg(test)]
+    pub(super) async fn admits_for_test(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        body: RequestBody,
+    ) -> bool {
+        matches!(self.admit(thread, body).await, Ok(Admitted::Wait(..)))
     }
 
     /// Resolves a pending request even if the RPC caller disconnects while

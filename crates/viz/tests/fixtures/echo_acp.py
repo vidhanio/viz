@@ -2,6 +2,7 @@
 
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -142,6 +143,8 @@ def dispatch(method, params):
             codex_failure(
                 prompt, "rateLimitExceeded", params["sessionId"], with_tool=True
             )
+        if prompt.startswith("slow "):
+            slow_response(prompt.removeprefix("slow "))
         send(
             {
                 "method": "session/update",
@@ -370,6 +373,34 @@ def hold(path):
     open(f"{path}.started", "w").close()
     while not os.path.exists(path):
         time.sleep(0.01)
+
+
+def slow_response(path):
+    """Delays its response while counting session/cancel notifications.
+
+    A real harness may be mid-command and not process the notification at
+    once. Writing `<path>.started` lets the test stop after the prompt reached
+    the harness, and counting cancellations proves they were re-delivered
+    while the response was outstanding.
+    """
+    open(f"{path}.started", "w").close()
+    deadline = time.monotonic() + 1.6
+    cancels = 0
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([sys.stdin], [], [], 0.02)
+        if not ready:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("method") == "session/cancel":
+            cancels += 1
+            with open(f"{path}.cancels", "a") as file:
+                file.write(f"{cancels}\n")
 
 
 def ask(session_id):

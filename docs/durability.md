@@ -56,10 +56,10 @@ Research reports R1–R5 (kept with the planning thread) and a design review est
    terminals and `initialize` state (`viz-acp/src/client.rs:58`). Turns install process-local routing
    hooks (`session/drive.rs:224`), and request ids are per-process (`connection.rs:432`). None of it
    can be rebuilt from outside the process.
-4. **Commit boundaries are in the wrong places.** The final transcript batch and settlement are
-   separate transactions. An answer is sent to the harness inside the write closure before commit
-   (`workspace/requests.rs:195`). `finish` samples the in-memory stop signal before its settlement
-   transaction (`workspace/runtime.rs:121`).
+4. **Launch keys are global.** `launch_requests.request_id` is one global primary key, not scoped to
+   the caller (`workspace/thread.rs:344`). The final transcript batch and settlement now share one
+   transaction, and a stop is durable state read inside it (`workspace/runtime.rs:120`,
+   `workspace/runs.rs:692`).
 5. **Recovery is giving up.** `runs::recover` marks every running run interrupted and withdraws every
    question (`workspace/runs.rs:543`). Setup failures leave a `setup_failed` flag nothing clears.
 6. **Errors are flattened.** `RunErrorKind` is `General | UsageLimit | Auth`. The structured
@@ -146,9 +146,9 @@ leaves it ambiguous.
   events in the stream.
 - **Stop.** The **first SQLite commit** wins: either the stop intent for this exact attempt, or the
   settlement that ingests the prompt response. A response already in the spool can lose to a stop
-  that committed first. The response is kept as evidence. A winning stop is re-delivered until
-  execution ends or becomes unconfirmable, and the attempt keeps its execution slot until then. Later
-  output never reclassifies the run or triggers recovery.
+  that committed first. The response is kept in `runs.late_outcome` as evidence. A winning stop is
+  re-delivered until execution ends or becomes unconfirmable, and the attempt keeps its execution
+  slot until then. Later output never reclassifies the run or triggers recovery.
 
 ### Worker lifecycle and placement
 

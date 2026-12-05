@@ -271,6 +271,7 @@ impl Desktop {
                             .request(&StopThread {
                                 thread: id,
                                 scope: StopScope::All,
+                                request_id: None,
                             })
                             .await
                     });

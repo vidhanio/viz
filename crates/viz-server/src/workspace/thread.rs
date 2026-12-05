@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use viz_protocol::{
     CancelDelivery, CancelledDelivery, LaunchThread, Launched, Patch, Prompt, RunId, SendInput,
-    Sent, StopScope, ThreadId, ThreadUpdated, UpdateThread, Withdrawal,
+    Sent, StopScope, StopThread, Stopped, ThreadId, ThreadUpdated, UpdateThread, Withdrawal,
 };
 
 use super::{
@@ -38,6 +38,36 @@ fn launched(db: &Connection, request_id: Option<&str>) -> Result<Option<Launched
             })
         })
         .optional()?)
+}
+
+/// The receipt a keyed stop committed, with its exact input.
+fn stop_receipt(
+    db: &Connection,
+    principal: &Principal,
+    request_id: &str,
+) -> Result<Option<(ThreadId, StopScope, Stopped)>, Error> {
+    let stored = db
+        .prepare_cached(
+            "SELECT thread, scope, response FROM stop_receipts
+             WHERE principal = ?1 AND request_id = ?2",
+        )?
+        .query_row(params![principal.key(), request_id], |row| {
+            Ok((
+                row.get::<_, ThreadId>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?;
+    stored
+        .map(|(thread, scope, response)| {
+            Ok((
+                thread,
+                store::from_json(&scope)?,
+                store::from_json(&response)?,
+            ))
+        })
+        .transpose()
 }
 
 /// Checked inside the writer transaction so a delayed request cannot commit
@@ -403,6 +433,9 @@ impl Workspace {
         ctx: CallCtx,
         input: CancelDelivery,
     ) -> Result<CancelledDelivery, Error> {
+        let principal = ctx.principal.clone();
+        let principal_key = principal.key();
+        let delegator = ctx.delegator().map(str::to_owned);
         let launched = self
             .db
             .write(move |tx| {
@@ -417,7 +450,7 @@ impl Workspace {
                 if let Some(found) = committed {
                     let binding = StoredThread::require(tx, found.thread)?.into_binding();
                     if binding.parent != Some(input.parent)
-                        || binding.parent_environment.as_deref() != ctx.delegator()
+                        || binding.parent_environment.as_deref() != delegator.as_deref()
                     {
                         return Err(Error::invalid("delivery does not belong to this parent"));
                     }
@@ -425,31 +458,61 @@ impl Workspace {
                 tx.execute(
                     "INSERT OR IGNORE INTO cancelled_deliveries (principal, child, request_id)
                  VALUES (?1, ?2, ?3)",
-                    params![ctx.principal.key(), input.thread, key],
+                    params![principal_key, input.thread, key],
                 )?;
                 Ok(committed)
             })
             .await?;
         if let Some(child) = launched {
-            match self.stop(child.thread, StopScope::All).await {
+            match self
+                .stop(
+                    ctx.principal.clone(),
+                    StopThread {
+                        thread: child.thread,
+                        scope: StopScope::All,
+                        request_id: None,
+                    },
+                )
+                .await
+            {
                 Err(Error::NoThread(_)) => return Ok(CancelledDelivery { launched: None }),
-                result => result?,
+                result => {
+                    result?;
+                }
             }
         }
         Ok(CancelledDelivery { launched })
     }
 
-    /// Stops what `scope` covers. Returns once the stop is committed; the
-    /// harness may still be ending its turn, which a thread watch or
-    /// `thread.wait` observes.
+    /// Stops what `args.scope` covers, recording the stop intent for the
+    /// running attempt. Returns once that intent is committed; the harness may
+    /// still be ending its turn, which a thread watch or `thread.wait`
+    /// observes.
     pub(crate) async fn stop(
         self: &Arc<Self>,
-        thread: ThreadId,
-        scope: StopScope,
-    ) -> Result<(), Error> {
+        principal: Principal,
+        args: StopThread,
+    ) -> Result<Stopped, Error> {
+        let StopThread {
+            thread,
+            scope,
+            request_id,
+        } = args;
+        let request_id = request_id.map(|key| key.as_str().to_owned());
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
+                if let Some(key) = request_id.as_deref()
+                    && let Some((stored_thread, stored_scope, receipt)) =
+                        stop_receipt(tx, &principal, key)?
+                {
+                    if stored_thread != thread || stored_scope != scope {
+                        return Err(Error::invalid(
+                            "requestId was already used for a different stop",
+                        ));
+                    }
+                    return Ok(receipt);
+                }
                 store::require_thread(tx, thread)?;
                 if let StopScope::Run { run } = scope
                     && runs::read_run(tx, thread, Some(run))?.is_none()
@@ -457,12 +520,46 @@ impl Workspace {
                     return Err(Error::NoRun { thread, run });
                 }
                 let cancellation = runs::cancel(tx, thread, scope)?;
-                if let Some(active) = cancellation.active {
+                let active = cancellation.active;
+                if let Some(active) = active {
                     store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled)?;
+                }
+                // A turn stop addresses the attempt that was running, not a
+                // later queued run. Only when nothing was running does the
+                // response fall back to the thread's latest run.
+                let addressed = match scope {
+                    StopScope::Run { run } => Some(run),
+                    StopScope::Turn | StopScope::All => active,
+                };
+                let addressed = match addressed {
+                    Some(run) => runs::read_run(tx, thread, Some(run))?,
+                    None => runs::read_run(tx, thread, None)?,
+                };
+                let stopped = match addressed {
+                    Some(run) => Stopped {
+                        run: Some(run.id),
+                        state: Some(run.state),
+                    },
+                    None => Stopped {
+                        run: None,
+                        state: None,
+                    },
+                };
+                if let Some(key) = request_id.as_deref() {
+                    tx.execute(
+                        "INSERT INTO stop_receipts (principal, request_id, thread, scope, response)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            principal.key(),
+                            key,
+                            thread,
+                            store::json(&scope)?,
+                            store::json(&stopped)?
+                        ],
+                    )?;
                 }
                 let delegations =
                     scope == StopScope::All && delegations::stop_delegations_of(tx, thread)?;
-                let active = cancellation.active;
                 tx.after(move || {
                     if let Some(active) = active {
                         ws.requests.release_run(active);
@@ -475,7 +572,7 @@ impl Workspace {
                     }
                     ws.settled(thread);
                 });
-                Ok(())
+                Ok(stopped)
             })
             .await
     }

@@ -286,6 +286,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0010_run_failures.sql")),
         M::up(include_str!("../../migrations/0011_legacy_run_failure.sql")),
         M::up(include_str!("../../migrations/0012_setup_failures.sql")),
+        M::up(include_str!("../../migrations/0013_stop_intents.sql")),
     ])
 }
 
@@ -411,6 +412,16 @@ mod tests {
     fn fallback_settles_when_the_end_entry_cannot_be_written() {
         use viz_protocol::{RunId, ThreadId};
 
+        type Fallback = (
+            String,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        );
+
         let dir = tempfile::tempdir().unwrap();
         let mut connection = connect(&dir.path().join("db.sqlite3"), false).unwrap();
         migrate(&mut connection).unwrap();
@@ -437,16 +448,33 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'end entry unavailable'); END;",
             )
             .unwrap();
-        crate::workspace::runs::mark_failed(&connection, run, "harness lost").unwrap();
-        let (status, ended): (String, bool) = connection
+        crate::workspace::runs::mark_unsettled(&connection, run, "harness lost").unwrap();
+        let (status, ended, error, reason, certainty, retry_at, late): Fallback = connection
             .query_row(
-                "SELECT status, end_entry IS NOT NULL FROM runs WHERE id = ?1",
+                "SELECT status, end_entry IS NOT NULL, error, failure_reason, failure_certainty,
+                        retry_at, late_outcome
+                 FROM runs WHERE id = ?1",
                 [run],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .unwrap();
         assert_eq!(status, "failed");
         assert!(!ended);
+        assert_eq!(error.as_deref(), Some("harness lost"));
+        assert_eq!(reason.as_deref(), Some("harness_lost"));
+        assert_eq!(certainty.as_deref(), Some("possibly_executed"));
+        assert!(retry_at.is_none());
+        assert!(late.is_none());
     }
 
     #[test]

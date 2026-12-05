@@ -421,6 +421,7 @@ pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> Res
                 .request(&StopThread {
                     thread,
                     scope: if all { StopScope::All } else { StopScope::Turn },
+                    request_id: None,
                 })
                 .await?;
             out.print(&thread, |w| writeln!(w, "stopped {thread}"))
