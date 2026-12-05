@@ -16,7 +16,7 @@ The guarantees differ by what failed, and the design keeps them separate:
 | Event | Contract |
 |---|---|
 | viz daemon restart, crash, or upgrade | **Continuity.** The same live harness turn keeps running, its pending question stays answerable, and it settles exactly once. Clients and peers resume. |
-| Provider rate limit, overload, network failure before execution | **Retried.** Classified, scheduled, and admitted against capacity. |
+| Provider rate limit, overload, network failure | **Retried by the harness**, one request at a time inside the turn; viz admits sessions against shared quota and shows a harness that gave up as waiting, not failed. |
 | Worker or harness death, OOM, user-manager stop, reboot | **Recovery with explicit uncertainty.** The logical task survives. A linked recovery attempt restores context and shows what was confirmed and what may or may not have happened. It continues automatically only where its recovery policy allows. |
 | Auth failure, exhausted quota, refused prompt, ambiguous outcome | **Surfaced as an action**, not buried as a failed run. |
 
@@ -26,6 +26,20 @@ Two rules underlie every row:
   a cache, a spool, or evidence.
 - **Absence of evidence is not evidence of absence.** A prompt with no output may still have run a
   tool. viz never infers that something did not execute because nothing was observed.
+
+## Who owns what
+
+viz only takes on what nothing else can do. Each concern stays with the component that already owns
+it:
+
+| Concern | Owner | viz's part |
+|---|---|---|
+| Retrying a failed model request (rate limits, overload, network) | **The harness**, which can retry one request mid-turn and honor `retry-after` | Configure it (e.g. dsh's per-provider `retryPolicy`); record the reason when the harness gives up |
+| Process supervision, readiness, liveness, memory limits, OOM | **systemd** (transient units, `Type=notify`, cgroups, `MemoryHigh`, systemd-oomd) | Start units, record generations |
+| Durable, torn-write-safe local storage | **SQLite** | Use it, including for worker spools |
+| Connections and typed requests | **`viz-rpc`** (`AGENTS.md`: the one implementation of connections) | The worker protocol is viz-rpc methods |
+| Per-turn undo inside one harness | **The harness** where it exists (e.g. Claude Code checkpoints) | Cross-harness review artifacts only |
+| Capacity across sessions sharing a quota, durable workspace state, receipts, recovery after harness death, honest status | **viz**: nothing else sees every session or owns the workspace | All of this document |
 
 ## Why work is lost today
 
@@ -51,6 +65,8 @@ Research reports R1–R5 (kept with the planning thread) and a design review est
 6. **Errors are flattened.** `RunErrorKind` is `General | UsageLimit | Auth`. The structured
    `errorKind`, `rateLimit.resetsAt` and `codexErrorInfo` that the installed Claude and Codex adapters
    send are discarded, and every transport close becomes a harness crash (`viz-acp/src/failure.rs:30`).
+   Harness retry policies are left at defaults too short for shared quotas: dsh gives up after about
+   15 seconds of rate limiting, so a busy hour turns into failed runs.
 7. **Waiting is a shell process.** A parent waiting on a child runs `viz agent wait` inside its turn
    (`crates/viz/src/cli.rs:562`). It dies with the parent's harness. Delegation settlement relists
    the parent without making it runnable in the same transaction (`workspace/delegations.rs:369`).
@@ -69,8 +85,9 @@ the daemon:
   connection, negotiated capabilities, pending requests in both directions, the transcript fold,
   timers, and the terminal host.
 - The daemon keeps scheduling, admission, authorization, SQLite, and canonical history.
-- The worker exposes a versioned **semantic event stream** and **keyed commands** over a private Unix
-  socket. Attach resumes the stream from a cursor; it never re-runs `initialize`, `session/load`, or
+- The worker exposes a versioned **semantic event stream** and **keyed commands** as `viz-rpc`
+  methods and notifications over a private Unix socket, reusing viz's one transport rather than a new
+  codec. Attach resumes the stream from a cursor; it never re-runs `initialize`, `session/load`, or
   `session/resume` on the live connection.
 - While the daemon is away, a turn keeps progressing until it needs a daemon-owned decision (a
   question answer, an authorization). That request waits in the worker and survives.
@@ -87,9 +104,11 @@ request opened/withdrawn/answered, terminal created/output/exited, timer decisio
 coalescing outcomes are decided once, in the worker, and recorded), turn boundaries, prompt response,
 and failure. Because the fold runs in the worker, replay never re-derives decisions from timestamps.
 
-- The worker appends events to a **spool**: length-prefixed, checksummed frames, private permissions,
-  bounded per worker and per environment, with space reserved for failure reporting. A torn tail is
-  quarantined; an interior gap becomes a visible interruption.
+- The worker appends events to a **spool**: its own SQLite database (WAL), private permissions, one
+  row per event, bounded per worker and per environment with space reserved for failure reporting.
+  SQLite already provides torn-write safety, checksummed recovery and atomic appends; a hand-rolled
+  framed log would re-implement them. A spool that fails integrity checks becomes a visible
+  interruption.
 - The daemon commits each **contiguous prefix** of a worker's events, their effects, and the cursor
   in one SQLite transaction. Event identity makes ingestion idempotent across reattaches.
 - The worker deletes spool segments only after the daemon acknowledges a cursor whose commit is
@@ -132,8 +151,9 @@ leaves it ambiguous.
 ### Worker lifecycle and placement
 
 - **Generations.** Before spawning, the daemon commits a launch intent with a new worker generation.
-  Spawning is idempotent by generation. Worker metadata and sockets are discovery aids that must
-  match a recorded generation and workspace.
+  Spawning is idempotent by generation. The generations table is the only registry: unit and socket
+  names derive from the generation, and systemd answers liveness. There are no metadata files to keep
+  consistent.
 - **Startup reconciliation** runs before any cleanup, worktree release, reconfiguration, or admission.
   Every recorded generation is classified as **live**, **starting**, **unreachable**,
   **incompatible**, or **confirmed dead**. Spools are drained first, so a worker that finished during
@@ -141,7 +161,8 @@ leaves it ambiguous.
   capacity reservations held by surviving workers are restored. An unresolved generation blocks any
   replacement until it is reconciled or deliberately fenced and stopped.
 - **Linux placement.** Each worker is a sibling transient user service (`systemd-run --user`,
-  `Type=exec`, `Restart=no`, unit-wide cleanup), with a readiness handshake on its socket. Launch
+  `Type=notify`, `Restart=no`, unit-wide cleanup) that signals readiness with `sd_notify` once its
+  socket is listening, as the daemon already does. Launch
   context and secrets go over the control channel, not the command line. A disposable test on this
   machine confirmed a sibling transient service survives the stop of the service that launched it.
   Surviving logout requires linger, which is currently off (`Linger=no`). Enable it declaratively in
@@ -156,13 +177,14 @@ leaves it ambiguous.
   `setsid` alone gives no logout, cgroup, or orphan-cleanup guarantee. Until then they get the
   recovery contract.
 
-### Idle eviction
+### No idle eviction
 
-Implicit eviction is **off by default**. A harness may be closed when idle only if its configuration
-opts in, and even then live descendants, open host terminals, or a pending request veto it. A
-process-group or cgroup scan is a veto, never proof of quiescence: it races fresh forks and misses
-descendants that call `setsid`. An idle worker costs a few megabytes; memory pressure, not a timer, is
-the reason to reclaim one.
+viz stops closing idle harnesses. Harnesses do real work between turns (background shells and
+monitors that later wake the harness), viz cannot observe that work, and guessing it from process
+scans races fresh forks and misses descendants that call `setsid`. An idle harness costs memory, and
+memory is the operating system's job: each worker unit gets `MemoryHigh`/`MemoryMax` and systemd-oomd
+handles pressure. A harness that is killed that way takes the recovery path like any other worker
+loss. Closing a session stays an explicit user action.
 
 ## Runs, attempts, and recovery
 
@@ -173,15 +195,22 @@ records independently:
   context exhausted, refused, invalid, harness or worker lost;
 - **execution certainty**: not delivered, delivered with no effect possible (adapter rejected it
   pre-execution), possibly executed, completed;
-- **attempt count** and **retry eligibility**, with one persisted retry decision per attempt, made in
-  the settlement transaction so a crash neither drops nor duplicates it.
+- **attempt count**.
+
+The failure reason comes from what the harness reports when it gives up. It drives presentation and
+admission, not retries.
 
 Policy:
 
-- **Retry** only failures that are safe by certainty: not delivered, or rejected pre-execution.
-  Schedule with bounded backoff, or until `resetsAt` when known. A retry delay releases execution
-  capacity.
-- **Surface** quota exhaustion, auth, unknown outcomes, and exhausted recovery budgets as actions.
+- **Model-request retries are the harness's job.** A harness can retry one failed request mid-turn,
+  with the turn intact and `retry-after` honored; viz can only resend whole prompts, which is unsafe
+  once anything ran. Harnesses are configured to retry patiently (dsh: a per-provider `retryPolicy`;
+  Claude Code and Codex retry internally). viz never resends a prompt because of a provider error.
+- **viz resends a prompt only when its own delivery failed**: the worker never accepted it or never
+  wrote it to the harness. That is viz's failure, not the provider's, and it is certain.
+- **Surface** rate limits the harness gave up on (with the reset time), quota exhaustion, auth, unknown
+  outcomes, and exhausted recovery budgets as actions, shown as "waiting until …" or "needs you"
+  rather than a generic failure.
 - **Recover** after confirmed worker or host loss by appending a linked recovery attempt to the same
   logical task, so anyone waiting on the task sees the eventual result, not the interruption. Drain
   available evidence, restore the session (`session/resume`, else `session/load`, else a transcript
@@ -189,16 +218,19 @@ Policy:
   within the task's recovery policy. Repeating an ambiguous external effect requires reconciliation
   or approval.
 
-**Admission.** Start with static limits: active attempts per **credential or quota group** (a group
-can span models and hosts), and a separate limit on resident processes. Cooldowns from rate limits
-apply to the group. A parent that waits on children **parks durably and releases its permit**,
-otherwise a full pool of waiting parents deadlocks. Adaptive limits come later, once provider
-feedback is measured.
+**Admission.** This is the one provider concern only viz can own: no single harness sees the other
+sessions sharing its quota. Start with static limits on active attempts per **quota group** (declared
+in config; a group can span harnesses, models and hosts). A harness that gave up on a rate limit
+puts its group in a cooldown until the reported reset. A parent that waits on children **parks
+durably and releases its permit**, otherwise a full pool of waiting parents deadlocks. There is no
+resident-process limit: idle processes are a memory question for the operating system (see "No idle
+eviction").
 
-**Checkpoints.** For managed worktrees, viz can record a baseline and result tree per attempt when
-the checkout is quiescent, under an explicit file policy and retention. A checkpoint describes
-captured repository content: it misses in-flight writes, external effects, and excluded files.
-Restoring one is an explicit user operation.
+**Checkpoints.** Harnesses may checkpoint their own edits (Claude Code can rewind a session); those
+stay the harness's. viz's checkpoints are cross-harness review artifacts: for managed worktrees, a
+baseline and result tree per attempt when the checkout is quiescent, under an explicit file policy
+and retention. A checkpoint misses in-flight writes, external effects, and excluded files. Restoring
+one is an explicit user operation.
 
 ## Durable dependencies and receipts
 
@@ -207,7 +239,8 @@ Restoring one is an explicit user operation.
   in one transaction, once per dependency or joined batch. A live `viz agent wait` reconnects and
   reads the same result; a parked parent continues even after its shell or worker is gone.
 - **Receipts.** Every mutating RPC (launch, send, answer, stop, delegate, cancel) carries a key bound
-  to an authenticated stable environment and caller identity, the operation, and an input digest.
+  to the caller's stable environment id (viz is single-user, so the environment is the caller), the
+  operation, and an input digest.
   Reusing a key with different input is rejected. Receipts replace the global `launch_requests`. The
   CLI takes `--request-id` and prints the key on uncertain outcomes; clients persist pending keys on
   the saved draft.
@@ -231,7 +264,7 @@ Durability is the foundation for the experience that makes viz worth using with 
 
 1. **One fleet inbox, ordered by what you can do.** Answer, review, authenticate, reconnect, and
    reconcile at the top. Each item shows the last confirmed progress, the current wait reason, the
-   next retry, and the blocking dependency, with a direct action. You never open a transcript to find
+   reset time it is waiting for, and the blocking dependency, with a direct action. You never open a transcript to find
    out why something stopped.
 2. **Durable fan-out, join, and handoff.** A parent declares a batch with a budget and a cancellation
    scope, parks, and receives one structured bundle: results, diffs, checks, provenance. When an
@@ -246,9 +279,9 @@ Durability is the foundation for the experience that makes viz worth using with 
 
 | Phase | Delivers |
 |---|---|
-| P0 | Implicit idle eviction off by default (opt-in per harness, with vetoes). Explicit commit boundaries for answers (receipt + outbox) and stop (first commit wins). Submission receipts. Actionable setup failures; `queue_held` kept but visible with a release action. Retry only proven-safe pre-dispatch failures, using the structured error data adapters already send. |
+| P0 | Idle eviction removed. Harness retry policies configured (dsh `retryPolicy`). Structured failure reasons from what harnesses report, shown as waiting/needs-you. Static admission by quota group. Explicit commit boundaries for answers (receipt + outbox) and stop (first commit wins). Submission receipts. Actionable setup failures; `queue_held` kept but visible with a release action. |
 | P1 | Linux daemon restart and upgrade continuity, end to end, for one harness session including a pending question and a host terminal: `viz worker`, generations, transient-unit placement, adoption, startup reconciliation, the event spool, atomic prefix intake, keyed outbound operations. |
-| P2 | Attempts and logical tasks, failure reason and certainty, static admission by quota group with parked parents, durable dependencies replacing shell waits. |
+| P2 | Attempts and logical tasks with execution certainty, parked parents releasing admission, durable dependencies replacing shell waits. |
 | P3 | Recovery attempts after worker or host loss, the fleet inbox, the reconciliation screen, optional checkpoints. |
 | P4 | Receipts on every mutation with stable environment ids, peer unknown-outcome handling, durable fan-out and join, adaptive admission, macOS supervision. |
 
@@ -266,12 +299,13 @@ coverage.
   uninterrupted run; follow-up dispatch still works.
 - **Cases:** a worker that exits during the outage with a response in its spool; partial frames and a
   torn spool tail; cancel/finish races; spool exhaustion; a second upgrade while the first old worker
-  is still alive; idle eviction vetoed by a background child.
+  is still alive.
 - **Power loss** is simulated separately from `SIGKILL` (drop unsynced spool and WAL state) and must
   land in the recovery path, never in a silently wrong history.
 - **Provider failures:** fixture modes emit Claude- and Codex-shaped rate limits with `resetsAt`,
-  quota exhaustion, overloads and auth errors; runs retry, wait, or surface as the policy says, and a
-  quota group of 5 with 20 queued attempts never exceeds 5 active.
+  quota exhaustion, overloads and auth errors after the harness has given up; viz never resends the
+  prompt, shows the run as waiting or needing you with the right reason, and cools down the quota
+  group. A quota group of 5 with 20 queued attempts never exceeds 5 active.
 
 ## Rejected alternatives
 
@@ -283,14 +317,19 @@ coverage.
   lifecycle or resource management.
 - **Inferring non-execution from silence** to make automatic retries look safe: it repeats side
   effects.
+- **Retrying provider errors in viz:** viz can only resend whole prompts; the harness retries the one
+  failed request with the turn intact.
+- **Idle eviction with process scans:** guesses at harness-internal work; memory limits and
+  systemd-oomd own memory pressure.
+- **A custom spool file format or worker codec:** SQLite and `viz-rpc` already solve torn writes,
+  framing and typed requests.
+- **Worker metadata files for discovery:** a second registry next to the generations table and
+  systemd.
 - **Live migration of running agents between machines:** needs provider session state ACP does not
   expose. Portable handoffs and recovery deliver most of the value.
 
 ## Open questions
 
-- Worker protocol shape: reuse viz's JSON-RPC framing on the control socket, or a smaller dedicated
-  protocol.
 - Spool budgets and retention defaults, and whether to keep the last turn's raw events for diagnosis.
 - `systemd-run` subprocess versus a D-Bus client for transient units (start with the subprocess).
-- Which harnesses can attest "safe to close", which would let eviction be on by default for them.
 - How the fleet inbox and reconciliation screen fit the existing TUI and desktop layouts.
