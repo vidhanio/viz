@@ -116,11 +116,22 @@ impl ThreadInbox {
                         Some(ThreadMsg::Close(reply)) => self.close(reply),
                         Some(mut message) => {
                             // The claim can commit before an idle configuration
-                            // reaches this task. Let this caller answer the turn.
-                            if turn.is_some() && let ThreadMsg::Configure { reply, .. } = &mut message
+                            // reaches this task. Save it as the thread's choice,
+                            // as a configuration made during the turn is, before
+                            // answering, so a restart restores it.
+                            if turn.is_some()
+                                && let ThreadMsg::Configure { option, value, reply } = &mut message
                                 && let Some(reply) = reply.take()
                             {
-                                let _ = reply.send(Ok(()));
+                                let (option, value) = (option.clone(), value.clone());
+                                let saved = ws
+                                    .db
+                                    .write(move |tx| sessions::defer_option(tx, thread, &option, value))
+                                    .await;
+                                if let Ok(relist) = saved {
+                                    ws.session_changed(thread, relist);
+                                }
+                                let _ = reply.send(saved.map(drop));
                             }
                             self.deferred.push_back(message);
                         }
