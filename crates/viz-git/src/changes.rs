@@ -946,7 +946,7 @@ async fn push_untracked_diff(
             stats: None,
         },
         old_mode: None,
-        new_mode: Some(0o100_644),
+        new_mode: None,
         content: DiffContent::Unavailable,
     };
     let cost = diff_cost(&placeholder);
