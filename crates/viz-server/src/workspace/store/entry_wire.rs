@@ -250,16 +250,20 @@ pub(in crate::workspace) fn live_preview(mut live: LiveTurn) -> LiveTurn {
     for entry in &mut live.entries {
         let _ = project_transcript(entry, ENTRY_BUDGET);
     }
+    // Entries are in start order, and the newest ones are what a live watcher
+    // is waiting for, so keep the longest suffix that fits. A dropped prefix
+    // reaches clients as `LiveDelta::remove`.
     let mut budget = limits::FIRST_PAGE_WIRE_BYTES;
-    live.entries.retain(|entry| {
+    let mut kept = 0;
+    for entry in live.entries.iter().rev() {
         let bytes = serialized_len(entry) + 1;
-        if bytes <= budget {
-            budget -= bytes;
-            true
-        } else {
-            false
+        if bytes > budget {
+            break;
         }
-    });
+        budget -= bytes;
+        kept += 1;
+    }
+    live.entries.drain(..live.entries.len() - kept);
     live
 }
 
@@ -634,7 +638,7 @@ pub(in crate::workspace) async fn read_entry_chunk(
 #[cfg(test)]
 mod tests {
     use viz_protocol::{
-        ContentBlock, ContentKind, EntryData, EntryId, FileTarget, Location, SearchMatch,
+        ContentBlock, ContentKind, EntryData, EntryId, FileTarget, LiveTurn, Location, SearchMatch,
         ToolPayload, TranscriptEntry,
     };
 
@@ -806,6 +810,45 @@ mod tests {
         assert_eq!(tool.title, "Read file");
         assert_eq!(tool.status, viz_protocol::ToolCallStatus::Completed);
         assert_eq!(tool.content.len(), 0);
+    }
+
+    #[test]
+    fn live_preview_keeps_the_newest_entries_that_fit() {
+        let entries = (0..16)
+            .map(|index| TranscriptEntry {
+                key: format!("entry-{index}"),
+                order: index,
+                body: Body::Text(Segment {
+                    text: "x".repeat(120 * 1024),
+                    message: format!("message-{index}"),
+                    started_at: None,
+                    ended_at: None,
+                }),
+            })
+            .collect::<Vec<_>>();
+        let newest = entries.last().unwrap().key.clone();
+        let live = live_preview(LiveTurn {
+            turn: "turn".to_owned(),
+            entries,
+        });
+        assert_eq!(
+            live.entries.last().map(|entry| entry.key.as_str()),
+            Some(newest.as_str()),
+            "the newest entry was dropped from the live preview"
+        );
+        assert!(
+            live.entries.len() < 16,
+            "the fixture did not exceed one live page"
+        );
+        let bytes = live
+            .entries
+            .iter()
+            .map(|entry| serialized_len(entry) + 1)
+            .sum::<usize>();
+        assert!(
+            bytes <= limits::FIRST_PAGE_WIRE_BYTES,
+            "the live preview kept {bytes} bytes"
+        );
     }
 
     #[test]
