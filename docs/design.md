@@ -67,23 +67,41 @@ continuity of terminal commands at the cost of a second state machine with its o
 storage, liveness checks, and version skew. Continuing from durable state is simpler and
 works the same after a reboot, which process continuity never could.
 
+## Ownership in the server
+
+| Live thing | Owner | Others reach it by |
+| --- | --- | --- |
+| A thread's ACP session, its turn's cancel and steer handles, and the reply channels of the harness's open questions | that thread's task | waking it; it reads its rows |
+| The set of thread tasks | the supervisor task, which spawns a thread's task when its rows show work and drops it when it exits | `Wake`, `Configure`, `Rebind`, `Close` messages |
+| A peer link | its link task | its channel |
+| A client connection | its session task | its channel |
+
+What a thread task acts on is a row, never a flag set in memory: the queue head and admission
+(runs, thread capacity wait), a stop (`runs.stop_requested_at`), a steer (a queued steering input),
+an answer (a request row in the answered state, delivered to the harness and then closed), and a
+worktree removal in progress (a removal intent the run claim refuses to start under). Every effect
+other code wants from a thread is "commit the row, then wake the thread".
+
 ## Where the code is not there yet
 
 These are the known gaps, roughly in the order they should close.
 
-- **Shared maps behind mutexes in the server.** `Workers` (drivers by thread),
-  `Requests` (question waiters), `git::Reservations`, `harnesses::Checks`, notification
-  views, and delegation sets are each a `Mutex<HashMap>` shared through `Arc<Workspace>`.
-  They become state owned by per-thread tasks and one supervisor that spawns a thread's
-  task when its rows say it has work (rule 2).
-- **Question delivery through an in-memory waiter.** An answer becomes an intent row the
-  thread task delivers (rule 3), so an answer committed while the harness is busy, or
-  across a restart, is never lost in a map.
-- **The journal's branch cache.** `Journal` caches each checkout's branch and misses
-  `git switch`. Read the branch when projecting, or let the git watcher commit it
-  (rule 4).
-- **viz-acp's session state behind a mutex.** The ACP session's state, terminals, and
-  pending tables are shared between the connection reader and callers. The session
-  becomes one task owning its state, with callers sending it commands (rule 2).
-- **No daemon autostart.** A client that finds no daemon should start one, so opening
-  viz after a reboot is all it takes to resume work (rule 7).
+- **Thread runtime behind shared maps.** `Workers` (drivers by thread, with an `active` watch and
+  atomics shared with RPC handlers), `Requests` (question waiters), and `git::Reservations` are
+  each shared through `Arc<Workspace>`. They become the thread tasks and supervisor above.
+- **Question delivery through an in-memory waiter.** An answer becomes a row the thread task
+  delivers (rule 3), so an answer committed while the harness is busy, or across a restart, is
+  never lost in a map, and the RPC no longer waits on delivery.
+- **Leases for files whose rows are not committed yet.** `ResourceLeases` keeps staged blobs and
+  scratch directories from garbage collection with counted in-memory permits. A staged row
+  committed before the file is written (and collected after a TTL when nothing adopted it) makes
+  them facts.
+- **Smaller shared sets.** Harness catalogue checks in flight (`harnesses::Checks`), watched
+  threads (`notifications::Views`), and delegated runs being driven (`Delegations::driving`) each
+  belong to one task (or a row: a failed check's time).
+- **Branch changes are not journaled.** Projections read a checkout's branch from Git, so
+  snapshots are right, but a `git switch` alone does not notify clients until another change
+  touches the thread. The git watcher should commit the branch it observes (rule 5).
+- **viz-acp's session state behind a mutex.** The ACP session's state, terminals, and pending
+  tables are shared between the connection reader and callers. The session becomes one task
+  owning its state, with callers sending it commands (rule 2).
