@@ -5,9 +5,9 @@
 //! for direct RPCs, and pushes sequenced [`SessionEvent`] updates to a caller
 //! callback (such as a GUI `AppHandle`).
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     Client, Driver, Endpoint, Error, Reconnect,
@@ -87,8 +87,9 @@ enum Control {
 #[derive(Clone)]
 pub struct SessionHandle {
     control: Option<mpsc::UnboundedSender<Control>>,
-    live: Arc<RwLock<Option<LiveConnection>>>,
-    runtime: Arc<RwLock<Option<tokio::runtime::Handle>>>,
+    /// The connection the session loop has up, which it alone publishes.
+    live: watch::Receiver<Option<LiveConnection>>,
+    runtime: Arc<OnceLock<tokio::runtime::Handle>>,
 }
 
 impl std::fmt::Debug for SessionHandle {
@@ -112,8 +113,8 @@ impl SessionHandle {
     pub fn detached() -> Self {
         Self {
             control: None,
-            live: Arc::new(RwLock::new(None)),
-            runtime: Arc::new(RwLock::new(None)),
+            live: watch::channel(None).1,
+            runtime: Arc::default(),
         }
     }
 
@@ -127,9 +128,8 @@ impl SessionHandle {
         selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> Self {
-        let (handle, rx) = Self::channel();
-        handle.set_runtime(tokio::runtime::Handle::current());
-        let live = Arc::clone(&handle.live);
+        let (handle, rx, live) = Self::channel();
+        let _ = handle.runtime.set(tokio::runtime::Handle::current());
         tokio::spawn(async move {
             run_loop(Ok(endpoint), rx, live, None, selected, &on_event).await;
         });
@@ -146,9 +146,8 @@ impl SessionHandle {
         selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> (Self, std::sync::mpsc::Receiver<()>) {
-        let (handle, rx) = Self::channel();
+        let (handle, rx, live) = Self::channel();
         let (first_tx, first_rx) = std::sync::mpsc::channel();
-        let live = Arc::clone(&handle.live);
         let runtime = Arc::clone(&handle.runtime);
         std::thread::spawn(move || {
             match tokio::runtime::Builder::new_current_thread()
@@ -156,10 +155,7 @@ impl SessionHandle {
                 .build()
             {
                 Ok(rt) => {
-                    *runtime
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(rt.handle().clone());
+                    let _ = runtime.set(rt.handle().clone());
                     rt.block_on(run_loop(
                         endpoint,
                         rx,
@@ -184,38 +180,31 @@ impl SessionHandle {
         (handle, first_rx)
     }
 
-    fn channel() -> (Self, mpsc::UnboundedReceiver<Control>) {
+    fn channel() -> (
+        Self,
+        mpsc::UnboundedReceiver<Control>,
+        watch::Sender<Option<LiveConnection>>,
+    ) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (live, watched) = watch::channel(None);
         let handle = Self {
             control: Some(tx),
-            ..Self::detached()
+            live: watched,
+            runtime: Arc::default(),
         };
-        (handle, rx)
-    }
-
-    fn set_runtime(&self, runtime: tokio::runtime::Handle) {
-        *self
-            .runtime
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime);
+        (handle, rx, live)
     }
 
     /// Returns the currently active connection handles, if connected.
     #[must_use]
     pub fn live(&self) -> Option<LiveConnection> {
-        self.live
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.live.borrow().clone()
     }
 
     /// Returns a handle to the background Tokio runtime, if started.
     #[must_use]
     pub fn runtime(&self) -> Option<tokio::runtime::Handle> {
-        self.runtime
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.runtime.get().cloned()
     }
 
     /// Watches `thread` on the active (or next) session, tagging the baseline
@@ -260,10 +249,8 @@ impl SessionHandle {
     }
 }
 
-fn set_live(slot: &RwLock<Option<LiveConnection>>, value: Option<LiveConnection>) {
-    *slot
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+fn set_live(slot: &watch::Sender<Option<LiveConnection>>, value: Option<LiveConnection>) {
+    slot.send_replace(value);
 }
 
 fn signal(first: &mut Option<std::sync::mpsc::Sender<()>>) {
@@ -285,7 +272,7 @@ enum Ended {
 async fn run_loop(
     endpoint: std::result::Result<Endpoint, String>,
     mut rx: mpsc::UnboundedReceiver<Control>,
-    live: Arc<RwLock<Option<LiveConnection>>>,
+    live: watch::Sender<Option<LiveConnection>>,
     mut first: Option<std::sync::mpsc::Sender<()>>,
     mut selected: Option<ThreadId>,
     on_event: &(dyn Fn(SessionEvent) + Send + Sync),
@@ -420,7 +407,7 @@ async fn drive_session(
     session_id: SessionId,
     driver: &mut Driver,
     rx: &mut mpsc::UnboundedReceiver<Control>,
-    live: &RwLock<Option<LiveConnection>>,
+    live: &watch::Sender<Option<LiveConnection>>,
     selected: &mut Option<ThreadId>,
     first: &mut Option<std::sync::mpsc::Sender<()>>,
     on_event: &(dyn Fn(SessionEvent) + Send + Sync),
