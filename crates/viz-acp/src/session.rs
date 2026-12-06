@@ -652,7 +652,7 @@ impl Session {
             transcript,
             queued,
             response,
-            has_updates: !pending.is_empty(),
+            pending,
         }
     }
 
@@ -672,19 +672,20 @@ impl Session {
             id: &self.id,
             settled: false,
         };
+        let mut started = self.start_prompt(input.turn, blocks).await;
+        let (turn, pending) = started.begin(Instant::now());
         let StartedPrompt {
             mut transcript,
             queued,
             mut response,
-            has_updates,
-        } = self.start_prompt(input.turn, blocks).await;
-        let turn = Turn::prompt(Instant::now(), has_updates);
+            ..
+        } = started;
         let ran = self
             .run_turn(
                 turn,
                 &mut transcript,
                 QueueKind::Prompt,
-                Vec::new(),
+                pending,
                 Some(response.as_mut()),
                 (&input.cancel, &input.steer),
                 updates,
@@ -1036,6 +1037,10 @@ fn send_reply<T>(reply: oneshot::Sender<T>, value: T) {
 
 /// Joins a system prompt's text for harnesses that only accept instructions
 /// as prompt text.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
 fn instruction_text(setup: &mut SessionSetup) -> Option<String> {
     setup.system_prompt.take().map(|prompt| {
         prompt
@@ -1043,11 +1048,8 @@ fn instruction_text(setup: &mut SessionSetup) -> Option<String> {
             .iter()
             .filter_map(|block| match block {
                 ContentBlock::Text(text) => Some(text.text.as_str()),
-                ContentBlock::Image(_)
-                | ContentBlock::Audio(_)
-                | ContentBlock::ResourceLink(_)
-                | ContentBlock::Resource(_)
-                | _ => None,
+                // System instructions only take text blocks.
+                _ => None,
             })
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -1161,6 +1163,10 @@ enum TurnDelivery {
     ActiveOrIdle,
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
 const fn classify(update: &SessionUpdate) -> (bool, TurnDelivery) {
     match update {
         SessionUpdate::AgentMessageChunk(_)
@@ -1176,15 +1182,8 @@ const fn classify(update: &SessionUpdate) -> (bool, TurnDelivery) {
         | SessionUpdate::AvailableCommandsUpdate(_)
         | SessionUpdate::SessionInfoUpdate(_)
         | SessionUpdate::CurrentModeUpdate(_) => (true, TurnDelivery::None),
-        SessionUpdate::UserMessageChunk(_)
-        | SessionUpdate::PlanRemoved(_)
-        | SessionUpdate::Notice(_)
-        | SessionUpdate::PromptSuggestionsUpdate(_)
-        | SessionUpdate::CursorUpdate(_)
-        | SessionUpdate::SubagentUpdate(_)
-        | SessionUpdate::SessionMessage(_)
-        | SessionUpdate::SessionMessageChunk(_)
-        | _ => (false, TurnDelivery::None),
+        // ACP may add notification kinds that are not turn output.
+        _ => (false, TurnDelivery::None),
     }
 }
 
@@ -1279,17 +1278,7 @@ impl SessionSink {
                 send_reply(reply, !state.idle.0.is_empty());
             }
             SessionCommand::Begin(kind, reply) => {
-                if matches!(kind, QueueKind::Prompt) {
-                    state.prompting = true;
-                    state.turn_usage = None;
-                }
-                send_reply(
-                    reply,
-                    BeginTurn {
-                        updates: state.idle.drain(),
-                        usage: state.usage.as_ref().map(|usage| usage.used),
-                    },
-                );
+                send_reply(reply, state.begin(kind));
             }
             SessionCommand::Drain(kind, reply) => {
                 send_reply(
@@ -1385,6 +1374,19 @@ impl SessionSink {
 }
 
 impl State {
+    /// Starts filling a turn from updates buffered while no turn ran. The
+    /// caller owns the returned batch and must apply all of it to that turn.
+    fn begin(&mut self, kind: QueueKind) -> BeginTurn {
+        if matches!(kind, QueueKind::Prompt) {
+            self.prompting = true;
+            self.turn_usage = None;
+        }
+        BeginTurn {
+            updates: self.idle.drain(),
+            usage: self.usage.as_ref().map(|usage| usage.used),
+        }
+    }
+
     pub(super) fn prepare(&mut self, batch: &mut Batch, host: &Host) {
         self.track_tools(&batch.entries, &mut batch.reopened);
         let session = crate::schema::SessionId::new(self.session_id().to_owned());
@@ -1482,6 +1484,10 @@ impl State {
         }
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+    )]
     fn apply_report(&mut self, update: SessionUpdate) -> bool {
         match update {
             SessionUpdate::ConfigOptionUpdate(update) => set_options(self, update.config_options),
@@ -1506,23 +1512,8 @@ impl State {
                 }
                 self.usage = Some(update);
             }
-            SessionUpdate::UserMessageChunk(_)
-            | SessionUpdate::AgentMessageChunk(_)
-            | SessionUpdate::AgentThoughtChunk(_)
-            | SessionUpdate::ToolCall(_)
-            | SessionUpdate::ToolCallUpdate(_)
-            | SessionUpdate::Plan(_)
-            | SessionUpdate::PlanUpdate(_)
-            | SessionUpdate::PlanRemoved(_)
-            | SessionUpdate::Notice(_)
-            | SessionUpdate::CompactionUpdate(_)
-            | SessionUpdate::CompactionSummaryChunk(_)
-            | SessionUpdate::PromptSuggestionsUpdate(_)
-            | SessionUpdate::CursorUpdate(_)
-            | SessionUpdate::SubagentUpdate(_)
-            | SessionUpdate::SessionMessage(_)
-            | SessionUpdate::SessionMessageChunk(_)
-            | _ => return false,
+            // ACP may add notifications with no session-level state.
+            _ => return false,
         }
         true
     }
@@ -1626,7 +1617,17 @@ struct StartedPrompt {
     transcript: Transcript,
     queued: oneshot::Receiver<()>,
     response: PromptResponseFuture,
-    has_updates: bool,
+    /// Idle output drained when the turn started; it belongs to this turn.
+    pending: Vec<ObservedUpdate>,
+}
+
+impl StartedPrompt {
+    /// Takes the turn's starting state together, so buffered updates cannot be
+    /// left behind while the turn is built.
+    fn begin(&mut self, now: Instant) -> (Turn, Vec<ObservedUpdate>) {
+        let pending = mem::take(&mut self.pending);
+        (Turn::prompt(now, !pending.is_empty()), pending)
+    }
 }
 
 /// One batch's state inside the turn loop.
@@ -1910,6 +1911,31 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Updates buffered while the session was idle belong to the prompt that
+    /// drains them, including one that arrives as the prompt begins.
+    #[test]
+    fn idle_updates_drained_at_prompt_start_join_the_prompt_turn() {
+        let mut state = State::default();
+        state.idle.push(ObservedUpdate {
+            update: SessionUpdate::AgentMessageChunk(crate::schema::ContentChunk::new(
+                ContentBlock::from("buffered"),
+            )),
+            observed_at: 1,
+        });
+        let (_accepted, queued) = oneshot::channel();
+        let mut started = StartedPrompt {
+            transcript: Transcript::new("turn".to_owned()),
+            queued,
+            response: Box::pin(async { Err(Error::Closed("test".to_owned())) }),
+            pending: state.begin(QueueKind::Prompt).updates,
+        };
+
+        let now = Instant::now();
+        let (turn, pending) = started.begin(now);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(turn.batch_deadline(), Some(now + BATCH));
+    }
 
     /// An idle turn waits out its tools, longer than its quiet period, and
     /// times out only if they stay open.
