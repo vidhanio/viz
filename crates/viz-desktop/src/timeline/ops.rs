@@ -1155,7 +1155,9 @@ impl Desktop {
                 let variant = if matches!(preview_request, AttachmentRead::Preview(_)) {
                     ContentVariant::Original
                 } else {
-                    ContentVariant::Preview { max_px: 1024 }
+                    ContentVariant::Preview {
+                        max_px: limits::ATTACHMENT_PREVIEW_PX,
+                    }
                 };
                 live.client
                     .get_attachment(thread, &id_req, variant, limits::ATTACHMENT_TOTAL_BYTES)

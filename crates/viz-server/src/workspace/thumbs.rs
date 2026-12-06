@@ -13,12 +13,6 @@ use image::{
 
 use crate::error::Error;
 
-/// Standard preview dimension persisted alongside oversized image attachments.
-pub(crate) const ATTACHMENT_PREVIEW_PX: u32 = viz_protocol::limits::ATTACHMENT_PREVIEW_PX;
-/// Sentinel stored in `blobs.preview_mime` when the original blob already fits
-/// within [`ATTACHMENT_PREVIEW_PX`] and should be served directly via
-/// `read_range`.
-pub(crate) const PREVIEW_ORIGINAL_SENTINEL: &str = "original";
 /// Header bytes read when probing image dimensions before deciding whether to
 /// decode.
 pub(crate) const HEADER_PROBE_BYTES: usize = 64 * viz_protocol::limits::KIB;

@@ -28,21 +28,30 @@ use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::{RwLock, RwLockReadGuard};
 use viz_protocol::ThreadId;
 
-use super::{Workspace, db::Database, worktree};
+use super::{Workspace, db::Database, store, worktree};
 use crate::error::Error;
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
+/// File previews are memoized by a revision that stops being requested once
+/// the file changes, so age bounds them. Attachment previews go with their
+/// source blob through the foreign key instead.
+const FILE_PREVIEW_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Deletes blob rows nothing references and no lease holds, then returns the
 /// blobs that remain. A preview goes once the blob it previews has.
 fn collect_blob_rows(db: &Connection, active: &HashSet<String>) -> Result<HashSet<String>, Error> {
+    db.execute(
+        "DELETE FROM previews
+         WHERE source_file IS NOT NULL AND created_at < ?1",
+        [store::now() - FILE_PREVIEW_TTL_MS],
+    )?;
     loop {
         let orphans = db
             .prepare_cached(
                 "SELECT id FROM blobs
                  WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-                   AND NOT EXISTS (SELECT 1 FROM blobs AS parent WHERE parent.preview = blobs.id)
+                   AND NOT EXISTS (SELECT 1 FROM previews WHERE previews.blob = blobs.id)
                    AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)",
             )?
             .query_map([], |row| row.get::<_, String>(0))?

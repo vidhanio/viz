@@ -17,6 +17,7 @@ mod harnesses;
 mod import;
 pub(crate) mod journal;
 mod notifications;
+mod previews;
 mod project_wire;
 mod projects;
 mod reconcile;
@@ -541,9 +542,8 @@ impl Workspace {
         attachments::stage_committed(self, principal_key, name, mime, blob_id, size, permit).await
     }
 
-    /// Reads one content-plane chunk for a thread-owned attachment, serving
-    /// originals and persisted 1024 px previews directly via `read_range`
-    /// without an in-RAM thumbnail cache.
+    /// Reads one content-plane chunk for a thread-owned attachment, serving a
+    /// persisted preview for oversized raster images.
     pub(crate) async fn read_attachment_chunk(
         &self,
         thread: ThreadId,
@@ -563,70 +563,26 @@ impl Workspace {
                 Ok((bytes, total, info.reference.mime))
             }
             viz_protocol::ContentVariant::Preview { max_px } => {
-                let clamped = thumbs::clamp_px(max_px);
-                if clamped == thumbs::ATTACHMENT_PREVIEW_PX {
-                    if let Some((preview_blob, preview_mime)) = attachments::ensure_preview(
-                        self,
-                        info.reference.blob.as_str(),
-                        &info.reference.mime,
-                        info.size,
+                if let Some(chunk) = self
+                    .preview_chunk(
+                        previews::Source::Blob {
+                            id: info.reference.blob.as_str(),
+                            size: info.size,
+                            mime: &info.reference.mime,
+                        },
+                        max_px,
+                        offset,
+                        len,
                     )
                     .await?
-                        && let Ok((bytes, total)) =
-                            self.blobs.read_range(&preview_blob, offset, len).await
-                    {
-                        return Ok((bytes, total, preview_mime));
-                    }
-                    let (bytes, total) = self
-                        .blobs
-                        .read_range(info.reference.blob.as_str(), offset, len)
-                        .await?;
-                    return Ok((bytes, total, info.reference.mime));
-                }
-                if !thumbs::is_raster_image_mime(&info.reference.mime) {
-                    let (bytes, total) = self
-                        .blobs
-                        .read_range(info.reference.blob.as_str(), offset, len)
-                        .await?;
-                    return Ok((bytes, total, info.reference.mime));
-                }
-                let (header, _) = self
-                    .blobs
-                    .read_range(info.reference.blob.as_str(), 0, thumbs::HEADER_PROBE_BYTES)
-                    .await?;
-                if let Some((width, height)) = thumbs::probe_dimensions(&header)
-                    && width <= clamped
-                    && height <= clamped
                 {
-                    let (bytes, total) = self
-                        .blobs
-                        .read_range(info.reference.blob.as_str(), offset, len)
-                        .await?;
-                    return Ok((bytes, total, info.reference.mime));
+                    return Ok(chunk);
                 }
-                let raw = self
+                let (bytes, total) = self
                     .blobs
-                    .read(
-                        info.reference.blob.as_str(),
-                        info.size
-                            .min(viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64),
-                    )
+                    .read_range(info.reference.blob.as_str(), offset, len)
                     .await?;
-                let original_mime = info.reference.mime.clone();
-                let rendered = tokio::task::spawn_blocking(move || {
-                    thumbs::render_if_larger(&original_mime, &raw, clamped)
-                })
-                .await
-                .map_err(Error::worker("thumbnail"))??;
-                if let Some(preview) = rendered {
-                    Ok(slice_preview(&preview, offset, len))
-                } else {
-                    let (bytes, total) = self
-                        .blobs
-                        .read_range(info.reference.blob.as_str(), offset, len)
-                        .await?;
-                    Ok((bytes, total, info.reference.mime))
-                }
+                Ok((bytes, total, info.reference.mime))
             }
         }
     }
@@ -657,9 +613,8 @@ impl Workspace {
             .map_err(Error::file("resolve the path"))
     }
 
-    /// Reads one content-plane chunk for a regular file on the server. Mutable
-    /// images probe header dimensions first and pass through via `read_range`
-    /// when already within `max_px`, without an in-RAM cache.
+    /// Reads one content-plane chunk for a regular file on the server, serving
+    /// a persisted, revision-keyed preview for oversized raster images.
     pub(crate) async fn read_file_chunk(
         &self,
         root: Option<viz_protocol::FileRoot>,
@@ -669,64 +624,50 @@ impl Workspace {
         len: usize,
     ) -> Result<(Vec<u8>, u64, String, u64), Error> {
         let resolved = self.resolve_file_path(root, path).await?;
-        tokio::task::spawn_blocking(move || {
-            let mut file =
-                files::RegularFile::open(&resolved).map_err(Error::file("open the file"))?;
-            let rev = file.revision();
-            match variant {
-                viz_protocol::ContentVariant::Original => {
-                    let (bytes, total) = file
-                        .read_range(offset, len)
-                        .map_err(Error::file("read the file"))?;
-                    let mime = if offset == 0 {
-                        files::sniff_mime(&resolved, &bytes)
-                    } else {
-                        mime_guess::from_path(&resolved)
-                            .first_raw()
-                            .unwrap_or("application/octet-stream")
-                    };
-                    Ok((bytes, total, mime.to_owned(), rev))
-                }
-                viz_protocol::ContentVariant::Preview { max_px } => {
-                    let clamped = thumbs::clamp_px(max_px);
-                    let (header, total) = file
-                        .read_range(0, thumbs::HEADER_PROBE_BYTES)
-                        .map_err(Error::file("inspect the image"))?;
-                    let mime = files::sniff_mime(&resolved, &header);
-                    if !thumbs::is_raster_image_mime(mime)
-                        || thumbs::probe_dimensions(&header)
-                            .is_some_and(|(w, h)| w <= clamped && h <= clamped)
-                    {
-                        let end = offset.saturating_add(len as u64);
-                        if end <= header.len() as u64 {
-                            let start = usize::try_from(offset).unwrap_or(header.len());
-                            let finish = usize::try_from(end).unwrap_or(header.len());
-                            return Ok((
-                                header[start..finish].to_vec(),
-                                total,
-                                mime.to_owned(),
-                                rev,
-                            ));
-                        }
-                        let (bytes, total) = file
-                            .read_range(offset, len)
-                            .map_err(Error::file("read the image"))?;
-                        return Ok((bytes, total, mime.to_owned(), rev));
-                    }
-                    let raw = file
-                        .read_exact_bounded(viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64)
-                        .map_err(Error::file("read the image"))?;
-                    let (bytes, total, mime) = thumbs::render_if_larger(mime, &raw, clamped)?
-                        .map_or_else(
-                            || slice_bytes(&raw, mime.to_owned(), offset, len),
-                            |preview| slice_preview(&preview, offset, len),
-                        );
-                    Ok((bytes, total, mime, rev))
-                }
-            }
+        let read_path = resolved.clone();
+        let chunk = tokio::task::spawn_blocking(move || {
+            read_file_chunk_blocking(&read_path, variant, offset, len)
         })
         .await
-        .map_err(Error::worker("file reader"))?
+        .map_err(Error::worker("file reader"))??;
+        let FileChunk {
+            bytes,
+            total,
+            mime,
+            revision,
+            preview_px,
+        } = chunk;
+        let Some(clamped) = preview_px else {
+            return Ok((bytes, total, mime, revision));
+        };
+        let _files = self.leases.read_blob_files().await;
+        if let Some((bytes, total, mime)) = self
+            .preview_chunk(
+                previews::Source::File {
+                    path: &resolved,
+                    revision,
+                    mime: &mime,
+                },
+                clamped,
+                offset,
+                len,
+            )
+            .await?
+        {
+            return Ok((bytes, total, mime, revision));
+        }
+        // The source fits once decoded after all; serve its original bytes.
+        let (bytes, total) = tokio::task::spawn_blocking(move || {
+            let mut file =
+                files::RegularFile::open(&resolved).map_err(Error::file("open the image"))?;
+            previews::verify_revision(file.revision(), revision)
+                .map_err(Error::file("open the image"))?;
+            file.read_range(offset, len)
+                .map_err(Error::file("read the image"))
+        })
+        .await
+        .map_err(Error::worker("file reader"))??;
+        Ok((bytes, total, mime, revision))
     }
 
     fn attachment_dir(&self, thread: ThreadId) -> PathBuf {
@@ -785,19 +726,87 @@ async fn projects(rows: Vec<store::ProjectRow>) -> Vec<crate::wire::Project> {
     projects
 }
 
-fn slice_preview(
-    rendered: &thumbs::RenderedPreview,
+/// Reads one chunk of a regular file, requesting a server-side render when
+/// its header says the image is larger than the requested dimension.
+fn read_file_chunk_blocking(
+    read_path: &Path,
+    variant: viz_protocol::ContentVariant,
     offset: u64,
     len: usize,
-) -> (Vec<u8>, u64, String) {
-    slice_bytes(&rendered.bytes, rendered.mime.clone(), offset, len)
+) -> Result<FileChunk, Error> {
+    let mut file = files::RegularFile::open(read_path).map_err(Error::file("open the file"))?;
+    let revision = file.revision();
+    match variant {
+        viz_protocol::ContentVariant::Original => {
+            let (bytes, total) = file
+                .read_range(offset, len)
+                .map_err(Error::file("read the file"))?;
+            let mime = if offset == 0 {
+                files::sniff_mime(read_path, &bytes)
+            } else {
+                mime_guess::from_path(read_path)
+                    .first_raw()
+                    .unwrap_or("application/octet-stream")
+            };
+            Ok(FileChunk {
+                bytes,
+                total,
+                mime: mime.to_owned(),
+                revision,
+                preview_px: None,
+            })
+        }
+        viz_protocol::ContentVariant::Preview { max_px } => {
+            let clamped = thumbs::clamp_px(max_px);
+            let (header, total) = file
+                .read_range(0, thumbs::HEADER_PROBE_BYTES)
+                .map_err(Error::file("inspect the image"))?;
+            let mime = files::sniff_mime(read_path, &header);
+            if !thumbs::is_raster_image_mime(mime)
+                || thumbs::probe_dimensions(&header)
+                    .is_some_and(|(w, h)| w <= clamped && h <= clamped)
+            {
+                let end = offset.saturating_add(len as u64);
+                if end <= header.len() as u64 {
+                    let start = usize::try_from(offset).unwrap_or(header.len());
+                    let finish = usize::try_from(end).unwrap_or(header.len());
+                    return Ok(FileChunk {
+                        bytes: header[start..finish].to_vec(),
+                        total,
+                        mime: mime.to_owned(),
+                        revision,
+                        preview_px: None,
+                    });
+                }
+                let (bytes, total) = file
+                    .read_range(offset, len)
+                    .map_err(Error::file("read the image"))?;
+                Ok(FileChunk {
+                    bytes,
+                    total,
+                    mime: mime.to_owned(),
+                    revision,
+                    preview_px: None,
+                })
+            } else {
+                Ok(FileChunk {
+                    bytes: Vec::new(),
+                    total,
+                    mime: mime.to_owned(),
+                    revision,
+                    preview_px: Some(clamped),
+                })
+            }
+        }
+    }
 }
 
-fn slice_bytes(bytes: &[u8], mime: String, offset: u64, len: usize) -> (Vec<u8>, u64, String) {
-    let total = bytes.len() as u64;
-    let start = usize::try_from(offset)
-        .unwrap_or(bytes.len())
-        .min(bytes.len());
-    let end = start.saturating_add(len).min(bytes.len());
-    (bytes[start..end].to_vec(), total, mime)
+/// A file chunk prepared on the blocking pool, with a render request when the
+/// preview needs a server-side downscale.
+struct FileChunk {
+    bytes: Vec<u8>,
+    total: u64,
+    mime: String,
+    revision: u64,
+    preview_px: Option<u32>,
 }

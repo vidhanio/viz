@@ -74,7 +74,7 @@ pub const MIN_PREVIEW_PX: u32 = 64;
 /// Maximum thumbnail dimension accepted by [`crate::ContentVariant::Preview`].
 pub const MAX_PREVIEW_PX: u32 = 2048;
 
-/// Standard preview dimension persisted alongside oversized image attachments.
+/// Standard preview dimension for image attachments.
 pub const ATTACHMENT_PREVIEW_PX: u32 = 1024;
 
 /// Maximum `limit` accepted by paginated list and search RPCs.

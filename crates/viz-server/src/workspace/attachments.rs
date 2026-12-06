@@ -14,7 +14,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     reconcile::{BlobPermit, ResourceLeases},
-    store, thumbs,
+    store,
 };
 use crate::{
     acp::Output,
@@ -50,8 +50,7 @@ pub(super) struct ExtractedMedia {
 }
 
 /// Records a disk-streamed upload from `ContentRequest::UploadStage` in
-/// `blobs`, pre-renders a compact 1024 px preview blob for large raster images,
-/// and grants `principal_key` a temporary stage lease so a subsequent
+/// `blobs` and grants `principal_key` a temporary stage lease so a subsequent
 /// `thread.launch`, `thread.send`, or `thread.delegate` can claim the blob
 /// without re-sending bytes.
 pub(super) async fn stage_committed(
@@ -78,9 +77,6 @@ pub(super) async fn stage_committed(
             Ok(())
         })
         .await?;
-    if thumbs::is_raster_image_mime(&mime) {
-        let _ = ensure_preview(workspace, &blob_id, &mime, size).await;
-    }
     Ok(BlobInfo {
         reference: BlobRef {
             blob: digest(blob_id)?,
@@ -89,105 +85,6 @@ pub(super) async fn stage_committed(
         },
         size,
     })
-}
-
-/// Ensures a persisted 1024 px preview blob exists for oversized raster
-/// attachments, returning `Ok(Some((preview_blob_id, preview_mime)))` when a
-/// downscaled blob should be served or `Ok(None)` when the original blob
-/// already fits (or is non-raster) and should be served directly via
-/// `read_range`.
-pub(super) async fn ensure_preview(
-    workspace: &Workspace,
-    blob_id: &str,
-    original_mime: &str,
-    size: u64,
-) -> Result<Option<(String, String)>, Error> {
-    if !thumbs::is_raster_image_mime(original_mime) {
-        return Ok(None);
-    }
-    let id = blob_id.to_owned();
-    let stored = workspace
-        .db
-        .read(move |db| {
-            Ok(db
-                .query_row(
-                    "SELECT preview, preview_mime FROM blobs WHERE id = ?1",
-                    [id],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<String>>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                        ))
-                    },
-                )
-                .optional()?)
-        })
-        .await?;
-    if let Some((preview, preview_mime)) = stored {
-        if preview_mime.as_deref() == Some(thumbs::PREVIEW_ORIGINAL_SENTINEL) {
-            return Ok(None);
-        }
-        if let (Some(preview), Some(preview_mime)) = (preview, preview_mime) {
-            return Ok(Some((preview, preview_mime)));
-        }
-    }
-    let (header, _) = workspace
-        .blobs
-        .read_range(blob_id, 0, thumbs::HEADER_PROBE_BYTES)
-        .await?;
-    if let Some((width, height)) = thumbs::probe_dimensions(&header)
-        && width <= thumbs::ATTACHMENT_PREVIEW_PX
-        && height <= thumbs::ATTACHMENT_PREVIEW_PX
-    {
-        mark_preview_original(workspace, blob_id).await?;
-        return Ok(None);
-    }
-    let raw = workspace
-        .blobs
-        .read(blob_id, size.min(TOTAL_LIMIT as u64))
-        .await?;
-    let mime_owned = original_mime.to_owned();
-    let rendered = tokio::task::spawn_blocking(move || {
-        thumbs::render_if_larger(&mime_owned, &raw, thumbs::ATTACHMENT_PREVIEW_PX)
-    })
-    .await
-    .map_err(Error::worker("thumbnail"))??;
-    let Some(rendered) = rendered else {
-        mark_preview_original(workspace, blob_id).await?;
-        return Ok(None);
-    };
-    let (preview_id, preview_size, permit) = workspace.blobs.put(rendered.bytes).await?;
-    let now = store::now();
-    let parent = blob_id.to_owned();
-    let (preview, kind) = (preview_id.clone(), rendered.mime.clone());
-    let preview_mime = rendered.mime;
-    workspace
-        .db
-        .write(move |tx| {
-            record_blob(tx, &preview, preview_size, &kind, now)?;
-            tx.execute(
-                "UPDATE blobs SET preview = ?2, preview_mime = ?3 WHERE id = ?1",
-                params![parent, preview, kind],
-            )?;
-            Ok(())
-        })
-        .await?;
-    drop(permit);
-    Ok(Some((preview_id, preview_mime)))
-}
-
-async fn mark_preview_original(workspace: &Workspace, blob_id: &str) -> Result<(), Error> {
-    let id = blob_id.to_owned();
-    workspace
-        .db
-        .write(move |tx| {
-            tx.execute(
-                "UPDATE blobs SET preview = NULL, preview_mime = ?2 WHERE id = ?1",
-                params![id, thumbs::PREVIEW_ORIGINAL_SENTINEL],
-            )?;
-            Ok(())
-        })
-        .await
 }
 
 /// Links each referenced blob and charges it against the prompt attachment
