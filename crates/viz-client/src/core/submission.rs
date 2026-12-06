@@ -108,7 +108,7 @@ impl Submission {
                     | ErrorCode::METHOD_NOT_FOUND,
                 ..
             } => SubmissionOutcome::Rejected(crate::report(&error)),
-            Error::Closed => SubmissionOutcome::Unknown,
+            Error::Closed(_) => SubmissionOutcome::Unknown,
             error => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,

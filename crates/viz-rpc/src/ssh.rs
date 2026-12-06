@@ -3,17 +3,15 @@
 use std::{
     io,
     pin::Pin,
-    process::Stdio,
-    sync::{Arc, Mutex},
+    process::{ExitStatus, Stdio},
     task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf, join},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex as AsyncMutex,
-    task::JoinHandle,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, error::ProtocolError};
@@ -24,17 +22,21 @@ const STDERR_LIMIT: usize = 8192;
 
 pub struct SshStream {
     io: Join<ChildStdout, ChildStdin>,
-    _process: Arc<SshProcess>,
+    _process: SshProcess,
 }
 
+#[derive(Clone)]
 pub struct SshProcess {
-    child: AsyncMutex<Child>,
-    stderr: Arc<Mutex<Vec<u8>>>,
-    reader: AsyncMutex<JoinHandle<()>>,
+    diagnostics: mpsc::Sender<oneshot::Sender<Diagnostics>>,
+}
+
+struct Diagnostics {
+    status: Option<ExitStatus>,
+    stderr: Vec<u8>,
 }
 
 impl SshStream {
-    pub fn spawn(destination: &str, executable: Option<&str>) -> Result<(Self, Arc<SshProcess>)> {
+    pub fn spawn(destination: &str, executable: Option<&str>) -> Result<(Self, SshProcess)> {
         let executable =
             shlex::try_quote(executable.unwrap_or("viz")).map_err(|error| Error::Ssh {
                 message: format!("invalid remote executable: {error}"),
@@ -85,27 +87,14 @@ impl SshStream {
             })?;
         let stdin = child.stdin.take().expect("piped SSH stdin");
         let stdout = child.stdout.take().expect("piped SSH stdout");
-        let mut pipe = child.stderr.take().expect("piped SSH stderr");
-        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let tail = Arc::clone(&stderr);
-        let reader = tokio::spawn(async move {
-            let mut bytes = [0; 1024];
-            while let Ok(size @ 1..) = pipe.read(&mut bytes).await {
-                let mut tail = tail.lock().expect("SSH stderr lock poisoned");
-                let excess = (tail.len() + size).saturating_sub(STDERR_LIMIT);
-                tail.drain(..excess);
-                tail.extend_from_slice(&bytes[..size]);
-            }
-        });
-        let process = Arc::new(SshProcess {
-            child: AsyncMutex::new(child),
-            stderr,
-            reader: AsyncMutex::new(reader),
-        });
+        let pipe = child.stderr.take().expect("piped SSH stderr");
+        let (diagnostics, requests) = mpsc::channel(1);
+        let process = SshProcess { diagnostics };
+        tokio::spawn(supervise(child, pipe, requests));
         Ok((
             Self {
                 io: join(stdout, stdin),
-                _process: Arc::clone(&process),
+                _process: process.clone(),
             },
             process,
         ))
@@ -113,21 +102,15 @@ impl SshStream {
 }
 
 impl SshProcess {
-    pub async fn upgrade_error(&self, destination: &str, error: WebSocketError) -> Error {
-        let status = timeout(Duration::from_millis(250), async {
-            self.child.lock().await.wait().await
-        })
-        .await
-        .ok()
-        .and_then(std::result::Result::ok);
-        let _ = timeout(Duration::from_millis(100), async {
-            (&mut *self.reader.lock().await).await
-        })
-        .await;
-        let stderr = {
-            let tail = self.stderr.lock().expect("SSH stderr lock poisoned");
-            String::from_utf8_lossy(&tail).into_owned()
-        };
+    pub async fn upgrade_error(self, destination: &str, error: WebSocketError) -> Error {
+        let (reply, result) = oneshot::channel();
+        self.diagnostics
+            .send(reply)
+            .await
+            .expect("the SSH task lives while its handle is held");
+        let Diagnostics { status, stderr } =
+            result.await.expect("the SSH task returns diagnostics");
+        let stderr = String::from_utf8_lossy(&stderr);
         let diagnostic = stderr.trim();
         let lower = diagnostic.to_ascii_lowercase();
         let unexpected = matches!(
@@ -167,9 +150,48 @@ impl SshProcess {
     }
 }
 
-impl Drop for SshProcess {
-    fn drop(&mut self) {
-        self.reader.get_mut().abort();
+/// The stream owns stdin and stdout. The process task owns the child and
+/// drains stderr until the stream is dropped or the failed dial requests its
+/// tail.
+async fn supervise(
+    mut child: Child,
+    mut pipe: ChildStderr,
+    mut requests: mpsc::Receiver<oneshot::Sender<Diagnostics>>,
+) {
+    let mut stderr = Vec::new();
+    let mut pipe_open = true;
+    let reply = loop {
+        tokio::select! {
+            request = requests.recv() => match request {
+                Some(reply) => break reply,
+                None => return,
+            },
+            open = capture_stderr(&mut pipe, &mut stderr), if pipe_open => pipe_open = open,
+        }
+    };
+    let (status, _) = tokio::join!(
+        timeout(Duration::from_millis(250), child.wait()),
+        timeout(Duration::from_millis(350), async {
+            while pipe_open {
+                pipe_open = capture_stderr(&mut pipe, &mut stderr).await;
+            }
+        }),
+    );
+    let _ = reply.send(Diagnostics {
+        status: status.ok().and_then(std::result::Result::ok),
+        stderr,
+    });
+}
+
+async fn capture_stderr(pipe: &mut ChildStderr, tail: &mut Vec<u8>) -> bool {
+    let mut bytes = [0; 1024];
+    if let Ok(size @ 1..) = pipe.read(&mut bytes).await {
+        let excess = (tail.len() + size).saturating_sub(STDERR_LIMIT);
+        tail.drain(..excess);
+        tail.extend_from_slice(&bytes[..size]);
+        true
+    } else {
+        false
     }
 }
 

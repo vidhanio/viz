@@ -56,8 +56,8 @@ pub enum Error {
     #[error("writing downloaded content")]
     WriteContent(#[source] std::io::Error),
     /// The connection closed.
-    #[error("connection to the server closed")]
-    Closed,
+    #[error("connection to the server closed: {0}")]
+    Closed(std::sync::Arc<str>),
     /// The peer reported a different environment from the configured
     /// destination.
     #[error("expected environment {expected}, server reported {actual}")]

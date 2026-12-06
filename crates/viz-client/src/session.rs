@@ -468,7 +468,9 @@ async fn drive_session(
         tokio::select! {
             incoming = driver.recv() => {
                 let Some(incoming) = incoming else {
-                    return Ended::Lost(Error::Closed);
+                    let reason = driver.requests().close_reason()
+                        .unwrap_or_else(|| "the notification stream ended".into());
+                    return Ended::Lost(Error::Closed(reason));
                 };
                 match driver.accept(incoming).await {
                     Ok(Some(change)) => {
@@ -546,9 +548,14 @@ async fn handle_control(
                         change,
                     });
                 }
-                Ok(None) => return Some(Ended::Lost(Error::Closed)),
+                Ok(None) => {
+                    return Some(Ended::Lost(Error::Closed("the subscription ended".into())));
+                }
                 Err(error) => {
-                    let closed = matches!(error, Error::Closed);
+                    let closed = match &error {
+                        Error::Closed(reason) => Some(Error::Closed(reason.clone())),
+                        _ => None,
+                    };
                     on_event(SessionEvent::WatchThreadFailed {
                         session: session_id,
                         thread,
@@ -556,8 +563,8 @@ async fn handle_control(
                         generation,
                         error,
                     });
-                    if closed {
-                        return Some(Ended::Lost(Error::Closed));
+                    if let Some(closed) = closed {
+                        return Some(Ended::Lost(closed));
                     }
                 }
             }
@@ -565,8 +572,8 @@ async fn handle_control(
         Control::UnwatchThread => {
             *selected = None;
             *thread_gen = Ticket::default();
-            if matches!(driver.unwatch_thread().await, Err(Error::Closed)) {
-                return Some(Ended::Lost(Error::Closed));
+            if let Err(error @ Error::Closed(_)) = driver.unwatch_thread().await {
+                return Some(Ended::Lost(error));
             }
         }
         Control::WatchGit(thread, generation) => {
@@ -581,7 +588,7 @@ async fn handle_control(
                     change,
                 }),
                 Ok(None) => {}
-                Err(Error::Closed) => return Some(Ended::Lost(Error::Closed)),
+                Err(error @ Error::Closed(_)) => return Some(Ended::Lost(error)),
                 Err(error) => {
                     *git_watched = None;
                     on_event(SessionEvent::WatchGitFailed {
@@ -595,9 +602,9 @@ async fn handle_control(
         }
         Control::UnwatchGit => {
             if git_watched.take().is_some()
-                && matches!(driver.unwatch_git().await, Err(Error::Closed))
+                && let Err(error @ Error::Closed(_)) = driver.unwatch_git().await
             {
-                return Some(Ended::Lost(Error::Closed));
+                return Some(Ended::Lost(error));
             }
         }
         Control::SwitchEnvironment {

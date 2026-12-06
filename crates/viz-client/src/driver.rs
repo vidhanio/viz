@@ -252,7 +252,9 @@ impl Driver {
                     more,
                 } => {
                     let Some(replay) = &mut replay else {
-                        return Err(crate::Error::Closed);
+                        return Err(crate::Error::Closed(
+                            "the subscription has no baseline".into(),
+                        ));
                     };
                     replay.apply(changes);
                     if more {
@@ -304,7 +306,7 @@ impl Driver {
                 if let Some(followup) = next.command.take()
                     && let Err(error) = self.execute(followup).await
                 {
-                    if matches!(error, crate::Error::Closed) {
+                    if matches!(error, crate::Error::Closed(_)) {
                         self.core.apply(Event::Disconnected);
                         return Err(error);
                     }
@@ -317,7 +319,7 @@ impl Driver {
             }
             Ok(None) => Ok(None),
             Err(error) => {
-                if matches!(error, crate::Error::Closed) {
+                if matches!(error, crate::Error::Closed(_)) {
                     self.core.apply(Event::Disconnected);
                 } else if let Some(thread) = recovering
                     && matches!(
@@ -347,7 +349,9 @@ impl Driver {
     /// Returns a watch error unless the selected thread has been deleted.
     pub async fn restore_watches(&mut self, selected: Option<ThreadId>) -> Result<RestoredWatches> {
         let Some(Change::WorkspaceSnapshot(workspace)) = self.watch_workspace().await? else {
-            return Err(crate::Error::Closed);
+            return Err(crate::Error::Closed(
+                "the subscription has no baseline".into(),
+            ));
         };
         let thread = if let Some(id) = selected {
             match self.watch_thread(id).await {
@@ -357,7 +361,11 @@ impl Driver {
                     ..
                 }) => None,
                 Err(error) => return Err(error),
-                Ok(_) => return Err(crate::Error::Closed),
+                Ok(_) => {
+                    return Err(crate::Error::Closed(
+                        "the subscription has no baseline".into(),
+                    ));
+                }
             }
         } else {
             None

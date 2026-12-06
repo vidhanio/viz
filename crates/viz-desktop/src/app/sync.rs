@@ -523,7 +523,7 @@ impl Desktop {
                             request.body = RequestBodyView::Inline(body);
                         }
                     }
-                    Err(error) if !matches!(error, viz_client::Error::Closed) => {
+                    Err(error) if !matches!(error, viz_client::Error::Closed(_)) => {
                         desktop.show_toast(
                             tx,
                             "Couldn’t load question",

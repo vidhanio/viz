@@ -313,7 +313,7 @@ async fn execute_rpc<M: Method>(
     match timeout(wait, client.request(params)).await {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(error)) => {
-            if matches!(error, viz_rpc::Error::Closed) {
+            if matches!(error, viz_rpc::Error::Closed(_)) {
                 client.close();
             }
             Err(error.into())

@@ -1,23 +1,15 @@
 //! Shared WebSocket dialing, the upgrade handshake, and request correlation.
 
-use std::{
-    collections::HashMap,
-    fmt,
-    hash::Hash,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, future::poll_fn, sync::Arc, task::ready, time::Duration};
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
-    sync::{Notify, mpsc, oneshot},
-    time::{Instant, MissedTickBehavior, interval_at, timeout},
+    sync::{Semaphore, SemaphorePermit, mpsc, oneshot, watch},
+    time::{Instant, MissedTickBehavior, interval_at, sleep_until},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -29,14 +21,17 @@ use tokio_tungstenite::{
         protocol::WebSocketConfig,
     },
 };
-use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Hello, HostId, Method, PROTOCOL_VERSION, RPC_PATH,
-    rpc::{Id, Request, RpcError},
+    ContentRequest, Hello, HostId, Method, PROTOCOL_VERSION, RPC_PATH, encode_content_frame,
+    rpc::{ErrorCode, Id, Request, RpcError},
     upgrade,
 };
 
-use crate::{Endpoint, Error, Result, ssh::SshStream};
+use crate::{
+    Endpoint, Error, Result,
+    client::{NotificationQueue, Notifications, Reply, dispatch},
+    ssh::SshStream,
+};
 
 /// Time between WebSocket keepalive pings.
 pub const SOCKET_PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -205,15 +200,6 @@ fn rejected(response: &UpgradeResponse, expected: Option<&str>) -> Error {
     }
 }
 
-pub fn request<M: Method>(id: u64, params: &M) -> Result<Message> {
-    serde_json::to_string(&Request::new(Id::Number(id), M::NAME, params))
-        .map(Message::text)
-        .map_err(|source| Error::Encode {
-            method: M::NAME,
-            source,
-        })
-}
-
 pub fn rpc_error(method: &'static str, error: RpcError) -> Error {
     Error::Rpc {
         method,
@@ -225,229 +211,406 @@ pub fn rpc_error(method: &'static str, error: RpcError) -> Error {
     }
 }
 
-/// Correlates frames with callers and wakes them on disconnect.
-#[derive(Debug)]
-pub struct Transport<V> {
-    outgoing: mpsc::Sender<Message>,
-    bulk: mpsc::Sender<Message>,
-    pending: Arc<Pending<u64, V>>,
-    next: Arc<AtomicU64>,
-    cancel: CancellationToken,
+pub type RpcReply = serde_json::Result<Result<Value, RpcError>>;
+
+type ReplySender = oneshot::Sender<Result<Reply>>;
+
+struct Call {
+    assigned: oneshot::Sender<u64>,
+    reply: ReplySender,
 }
 
-impl<V> Clone for Transport<V> {
-    fn clone(&self) -> Self {
-        Self {
-            outgoing: self.outgoing.clone(),
-            bulk: self.bulk.clone(),
-            pending: Arc::clone(&self.pending),
-            next: Arc::clone(&self.next),
-            cancel: self.cancel.clone(),
+struct PendingCall<'a> {
+    assigned: oneshot::Receiver<u64>,
+    control: &'a mpsc::UnboundedSender<Control>,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        // Closing first rules out assignment racing with cancellation.
+        self.assigned.close();
+        if let Ok(id) = self.assigned.try_recv() {
+            let _ = self.control.send(Control::Abandon(id));
         }
     }
 }
 
-impl<V: Send + 'static> Transport<V> {
+enum RequestFrame {
+    Rpc {
+        method: &'static str,
+        params: Box<RawValue>,
+    },
+    Content {
+        method: &'static str,
+        header: Box<dyn FnOnce(u64) -> ContentRequest + Send>,
+        payload: Bytes,
+    },
+}
+
+impl RequestFrame {
+    fn encode(self, id: u64) -> Result<Message> {
+        match self {
+            Self::Rpc { method, params } => {
+                serde_json::to_string(&Request::new(Id::Number(id), method, &params))
+                    .map(Message::text)
+                    .map_err(|source| Error::Encode { method, source })
+            }
+            Self::Content {
+                method,
+                header,
+                payload,
+            } => encode_content_frame(&header(id), &payload)
+                .map(|frame| Message::Binary(Bytes::from(frame)))
+                .map_err(|error| Error::Rpc {
+                    method,
+                    code: ErrorCode::INVALID_PARAMS,
+                    message: crate::report(&error),
+                    git_failure: None,
+                }),
+        }
+    }
+}
+
+enum Control {
+    Close(Arc<str>),
+    Abandon(u64),
+    StartUpload(oneshot::Sender<u64>),
+}
+
+enum Bulk {
+    Call(RequestFrame, Call),
+    AbortUpload(u64),
+}
+
+/// Sends commands to the one task owning this WebSocket.
+#[derive(Debug, Clone)]
+pub struct Transport(Arc<Handle>);
+
+#[derive(Debug)]
+struct Handle {
+    rpc: mpsc::Sender<(RequestFrame, Call)>,
+    bulk: mpsc::UnboundedSender<Bulk>,
+    bulk_slots: Arc<Semaphore>,
+    control: mpsc::UnboundedSender<Control>,
+    status: watch::Receiver<Option<Arc<str>>>,
+    reads: Semaphore,
+}
+
+impl Transport {
     pub async fn connect(
         endpoint: &Endpoint,
         environment: Option<&str>,
         peer: Option<PeerIdentity<'_>>,
-        mut dispatch: impl FnMut(Message, &Pending<u64, V>) -> bool + Send + 'static,
-    ) -> Result<(Self, Hello)> {
-        let (ws, hello) = dial(endpoint, environment, peer).await?;
-        let pending = Arc::new(Pending(Mutex::new(Some(HashMap::new()))));
-        let calls = Arc::clone(&pending);
-        let (outgoing, mut rx) = mpsc::channel::<Message>(256);
-        let (bulk, mut chunks) = mpsc::channel::<Message>(16);
-        let (mut sink, mut stream) = ws.split();
-        let cancel = CancellationToken::new();
-        let stop = cancel.clone();
-        tokio::spawn(async move {
-            let flush = Notify::new();
-            let reader = async {
-                while let Ok(Some(Ok(message))) = timeout(SOCKET_IDLE_TIMEOUT, stream.next()).await
-                {
-                    match message {
-                        Message::Close(_) => break,
-                        Message::Ping(_) => flush.notify_one(),
-                        Message::Pong(_) => {}
-                        message => {
-                            if !dispatch(message, &calls) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            };
-            let writer = async {
-                let mut timer =
-                    interval_at(Instant::now() + SOCKET_PING_INTERVAL, SOCKET_PING_INTERVAL);
-                timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                loop {
-                    let message = tokio::select! {
-                        biased;
-                        _ = timer.tick() => Some(Message::Ping(bytes::Bytes::new())),
-                        () = flush.notified() => None,
-                        outgoing = rx.recv() => {
-                            let Some(message) = outgoing else { break };
-                            Some(message)
-                        }
-                        frame = chunks.recv() => {
-                            let Some(message) = frame else { break };
-                            Some(message)
-                        }
-                    };
-                    let closing = message.as_ref().is_some_and(Message::is_close);
-                    let result = timeout(SOCKET_WRITE_TIMEOUT, async {
-                        match message {
-                            Some(message) => sink.send(message).await,
-                            None => sink.flush().await,
-                        }
-                    })
-                    .await;
-                    if !matches!(result, Ok(Ok(()))) || closing {
-                        break;
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => {},
-                () = reader => {},
-                () = writer => {},
+    ) -> Result<(Self, Notifications, Hello)> {
+        let (socket, hello) = dial(endpoint, environment, peer).await?;
+        let (rpc, requests) = mpsc::channel(256);
+        let (bulk, chunks) = mpsc::unbounded_channel();
+        let (control, commands) = mpsc::unbounded_channel();
+        let (status, closed) = watch::channel(None);
+        let bulk_slots = Arc::new(Semaphore::new(16));
+        let (notifications, notes) = NotificationQueue::new(peer.is_none());
+        tokio::spawn(
+            Actor {
+                requests,
+                chunks,
+                commands,
+                status,
+                bulk_slots: Arc::clone(&bulk_slots),
+                notes,
+                pending: HashMap::new(),
+                next_id: 1,
+                next_upload: 1,
             }
-            drop(rx);
-            calls.clear();
-            stop.cancel();
-        });
+            .run(socket),
+        );
         Ok((
-            Self {
-                outgoing,
+            Self(Arc::new(Handle {
+                rpc,
                 bulk,
-                pending,
-                next: Arc::new(AtomicU64::new(1)),
-                cancel,
-            },
+                bulk_slots,
+                control,
+                status: closed,
+                reads: Semaphore::new(6),
+            })),
+            notifications,
             hello,
         ))
     }
 
     pub fn is_closed(&self) -> bool {
-        self.cancel.is_cancelled() || self.outgoing.is_closed()
+        self.0.status.borrow().is_some() || self.0.status.has_changed().is_err()
     }
 
-    pub async fn closed(&self) {
-        self.cancel.cancelled().await;
+    pub async fn closed(&self) -> Error {
+        let mut status = self.0.status.clone();
+        let _ = status.wait_for(Option::is_some).await;
+        self.close_error()
     }
 
-    pub fn next_id(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed)
+    pub fn close_reason(&self) -> Option<Arc<str>> {
+        self.0.status.borrow().clone()
     }
 
-    pub async fn call(&self, id: u64, message: Message) -> Result<V> {
-        self.call_with_on_sent(id, message, || {}).await
+    fn close_error(&self) -> Error {
+        Error::Closed(
+            self.close_reason()
+                .unwrap_or_else(|| "the connection task exited".into()),
+        )
     }
 
-    pub async fn call_with_on_sent(
-        &self,
-        id: u64,
-        message: Message,
-        on_sent: impl FnOnce(),
-    ) -> Result<V> {
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .0
-            .lock()
-            .expect("pending calls lock poisoned")
-            .as_mut()
-            .ok_or(Error::Closed)?
-            .insert(id, tx);
-        let _guard = PendingGuard {
-            pending: &self.pending,
-            key: id,
-        };
-        self.lane(&message)
-            .send(message)
-            .await
-            .map_err(|_| Error::Closed)?;
-        on_sent();
-        rx.await.map_err(|_| Error::Closed)
+    pub fn close(&self, reason: impl Into<Arc<str>>) {
+        let _ = self.0.control.send(Control::Close(reason.into()));
     }
 
-    pub fn close(&self) {
-        if !self.is_closed() {
-            let _ = self.outgoing.try_send(Message::Close(None));
-        }
-        self.cancel.cancel();
-        self.pending.clear();
-    }
-
-    /// Best-effort fire-and-forget frame dispatch used by RAII cleanup guards
-    /// such as an upload abort.
-    pub fn send_fire_and_forget(&self, message: Message) {
-        if self.is_closed() {
-            return;
-        }
-        let lane = self.lane(&message);
-        if let Err(mpsc::error::TrySendError::Full(message)) = lane.try_send(message)
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let outgoing = lane.clone();
-            handle.spawn(async move {
-                let _ = outgoing.send(message).await;
-            });
-        }
-    }
-
-    fn lane(&self, message: &Message) -> &mpsc::Sender<Message> {
-        if message.is_binary() {
-            &self.bulk
-        } else {
-            &self.outgoing
-        }
-    }
-}
-
-pub type RpcReply = serde_json::Result<Result<Value, RpcError>>;
-
-/// The map is absent after the connection closes, including for late callers.
-pub struct Pending<K, V>(Mutex<Option<HashMap<K, oneshot::Sender<V>>>>);
-
-impl<K, V> fmt::Debug for Pending<K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Pending").finish_non_exhaustive()
-    }
-}
-
-impl<K, V> Pending<K, V> {
-    fn clear(&self) {
-        self.0.lock().expect("pending calls lock poisoned").take();
-    }
-}
-
-impl<K: Eq + Hash, V> Pending<K, V> {
-    fn take(&self, key: &K) -> Option<oneshot::Sender<V>> {
+    pub async fn start_upload(&self) -> Result<u64> {
+        let (reply, result) = oneshot::channel();
         self.0
-            .lock()
-            .expect("pending calls lock poisoned")
-            .as_mut()?
-            .remove(key)
+            .control
+            .send(Control::StartUpload(reply))
+            .map_err(|_| self.close_error())?;
+        result.await.map_err(|_| self.close_error())
     }
 
-    pub fn resolve(&self, key: &K, value: V) {
-        if let Some(tx) = self.take(key) {
-            let _ = tx.send(value);
+    pub async fn read_permit(&self) -> SemaphorePermit<'_> {
+        self.0
+            .reads
+            .acquire()
+            .await
+            .expect("read semaphore stays open")
+    }
+
+    /// Uses the bulk FIFO so an abort follows all previously admitted chunks.
+    /// Calls take permits to bound the queued bytes.
+    pub fn abort_upload(&self, upload: u64) {
+        let _ = self.0.bulk.send(Bulk::AbortUpload(upload));
+    }
+
+    pub async fn request<M: Method>(&self, params: &M) -> Result<Reply> {
+        let params = serde_json::value::to_raw_value(params).map_err(|source| Error::Encode {
+            method: M::NAME,
+            source,
+        })?;
+        self.call(RequestFrame::Rpc {
+            method: M::NAME,
+            params,
+        })
+        .await
+    }
+
+    pub async fn content(
+        &self,
+        method: &'static str,
+        header: impl FnOnce(u64) -> ContentRequest + Send + 'static,
+        payload: Bytes,
+    ) -> Result<Reply> {
+        self.call(RequestFrame::Content {
+            method,
+            header: Box::new(header),
+            payload,
+        })
+        .await
+    }
+
+    async fn call(&self, frame: RequestFrame) -> Result<Reply> {
+        let (assigned, id) = oneshot::channel();
+        let (reply, result) = oneshot::channel();
+        let call = Call { assigned, reply };
+        let mut pending = PendingCall {
+            assigned: id,
+            control: &self.0.control,
+        };
+        match frame {
+            RequestFrame::Rpc { .. } => {
+                self.0
+                    .rpc
+                    .send((frame, call))
+                    .await
+                    .map_err(|_| self.close_error())?;
+            }
+            RequestFrame::Content { .. } => {
+                let slot = tokio::select! {
+                    slot = self.0.bulk_slots.acquire() => slot.expect("bulk semaphore stays open"),
+                    () = self.0.bulk.closed() => return Err(self.close_error()),
+                };
+                self.0
+                    .bulk
+                    .send(Bulk::Call(frame, call))
+                    .map_err(|_| self.close_error())?;
+                // The actor returns the slot once it takes the queued call.
+                slot.forget();
+            }
+        }
+        let result = result.await;
+        // Consume the assignment so a completed call sends no abandonment.
+        let _ = pending.assigned.try_recv();
+        result.map_err(|_| self.close_error())?
+    }
+}
+
+struct Actor {
+    requests: mpsc::Receiver<(RequestFrame, Call)>,
+    chunks: mpsc::UnboundedReceiver<Bulk>,
+    commands: mpsc::UnboundedReceiver<Control>,
+    status: watch::Sender<Option<Arc<str>>>,
+    bulk_slots: Arc<Semaphore>,
+    notes: NotificationQueue,
+    pending: HashMap<u64, ReplySender>,
+    next_id: u64,
+    next_upload: u64,
+}
+
+impl Actor {
+    async fn run(mut self, socket: Socket) {
+        let reason = self.serve(socket).await;
+        self.status.send_replace(Some(Arc::clone(&reason)));
+        for (_, reply) in self.pending.drain() {
+            let _ = reply.send(Err(Error::Closed(Arc::clone(&reason))));
+        }
+        drop((self.commands, self.requests, self.chunks));
+        self.notes.drain().await;
+    }
+
+    async fn serve(&mut self, socket: Socket) -> Arc<str> {
+        let (mut sink, mut stream) = socket.split();
+        let mut keepalive =
+            interval_at(Instant::now() + SOCKET_PING_INTERVAL, SOCKET_PING_INTERVAL);
+        keepalive.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let idle = sleep_until(Instant::now() + SOCKET_IDLE_TIMEOUT);
+        let write_limit = sleep_until(Instant::now());
+        tokio::pin!(idle, write_limit);
+        let mut outgoing = None;
+        let mut flushing = false;
+        let mut pong = false;
+        loop {
+            self.notes.respond();
+            if !flushing && pong {
+                pong = false;
+                flushing = true;
+                write_limit
+                    .as_mut()
+                    .reset(Instant::now() + SOCKET_WRITE_TIMEOUT);
+            }
+            tokio::select! {
+                command = self.commands.recv() => match command {
+                    Some(Control::Close(reason)) => return reason,
+                    Some(Control::Abandon(id)) => { self.pending.remove(&id); }
+                    Some(Control::StartUpload(reply)) => {
+                        let id = self.next_upload;
+                        self.next_upload += 1;
+                        let _ = reply.send(id);
+                    }
+                    None => return "the client dropped the connection".into(),
+                },
+                () = &mut idle => return "the WebSocket read deadline elapsed".into(),
+                () = &mut write_limit, if flushing => {
+                    return "the WebSocket write deadline elapsed".into();
+                }
+                result = poll_fn(|cx| {
+                    // Keep the frame and flush state across polls so reads
+                    // and close commands can proceed during backpressure.
+                    if outgoing.is_some() {
+                        ready!(sink.poll_ready_unpin(cx))?;
+                        sink.start_send_unpin(outgoing.take().expect("ready frame"))?;
+                    }
+                    sink.poll_flush_unpin(cx)
+                }), if flushing => {
+                    if let Err(error) = result {
+                        return format!("writing to the WebSocket: {error}").into();
+                    }
+                    flushing = false;
+                }
+                () = self.notes.request() => {}
+                _ = keepalive.tick(), if !flushing => {
+                    outgoing = Some(Message::Ping(Bytes::new()));
+                }
+                frame = stream.next() => {
+                    idle.as_mut().reset(Instant::now() + SOCKET_IDLE_TIMEOUT);
+                    match self.receive(frame) {
+                        Ok(flush_pong) => pong |= flush_pong,
+                        Err(reason) => return reason,
+                    }
+                }
+                request = self.requests.recv(), if !flushing => {
+                    let Some((frame, call)) = request else {
+                        return "the client dropped the connection".into();
+                    };
+                    outgoing = self.prepare(frame, call);
+                }
+                chunk = self.chunks.recv(), if !flushing => {
+                    match chunk {
+                        Some(Bulk::Call(frame, call)) => {
+                            self.bulk_slots.add_permits(1);
+                            outgoing = self.prepare(frame, call);
+                        }
+                        Some(Bulk::AbortUpload(upload)) => {
+                            let id = self.allocate_id();
+                            let frame = encode_content_frame(&ContentRequest::UploadAbort { id, upload }, &[])
+                                .expect("an upload abort has a fixed-size header");
+                            outgoing = Some(Message::Binary(Bytes::from(frame)));
+                        }
+                        None => return "the client dropped the connection".into(),
+                    }
+                }
+            }
+            if outgoing.is_some() && !flushing {
+                flushing = true;
+                write_limit
+                    .as_mut()
+                    .reset(Instant::now() + SOCKET_WRITE_TIMEOUT);
+            }
         }
     }
-}
 
-struct PendingGuard<'a, K: Eq + Hash, V> {
-    pending: &'a Pending<K, V>,
-    key: K,
-}
+    /// Tungstenite queues a pong when reading a ping. The writer still
+    /// needs to flush it when there are no outgoing calls.
+    fn receive(&mut self, frame: Option<Result<Message, WsError>>) -> Result<bool, Arc<str>> {
+        let message = match frame {
+            Some(Ok(message)) => message,
+            Some(Err(error)) => return Err(format!("reading from the WebSocket: {error}").into()),
+            None => return Err("the server closed the WebSocket".into()),
+        };
+        match message {
+            Message::Close(frame) => {
+                Err(frame.filter(|frame| !frame.reason.is_empty()).map_or_else(
+                    || "the server closed the WebSocket".into(),
+                    |frame| frame.reason.as_str().into(),
+                ))
+            }
+            Message::Ping(_) => Ok(true),
+            Message::Pong(_) => Ok(false),
+            message => {
+                if let Some((id, value)) = dispatch(message, &mut self.notes)
+                    .map_err(|error| format!("invalid binary content frame: {error}"))?
+                    && let Some(reply) = self.pending.remove(&id)
+                {
+                    let _ = reply.send(Ok(value));
+                }
+                Ok(false)
+            }
+        }
+    }
 
-impl<K: Eq + Hash, V> Drop for PendingGuard<'_, K, V> {
-    fn drop(&mut self) {
-        self.pending.take(&self.key);
+    const fn allocate_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn prepare(&mut self, frame: RequestFrame, call: Call) -> Option<Message> {
+        let id = self.allocate_id();
+        match frame.encode(id) {
+            Ok(message) => {
+                // An admitted call still goes out if its receiver was
+                // dropped. It no longer needs a reply entry in that case.
+                if call.assigned.send(id).is_ok() {
+                    self.pending.insert(id, call.reply);
+                }
+                Some(message)
+            }
+            Err(error) => {
+                let _ = call.reply.send(Err(error));
+                None
+            }
+        }
     }
 }

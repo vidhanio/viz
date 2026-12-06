@@ -1,20 +1,17 @@
 //! JSON-RPC and binary transfers on one WebSocket.
 
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex, atomic::AtomicU64},
-};
+use std::collections::{HashSet, VecDeque};
 
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{ContentResponse, decode_content_frame_offset, rpc::Response};
 
 use crate::{
     Endpoint, Error, PeerIdentity, Result,
     protocol::{Hello, Method, Notification, StreamId, ThreadChange},
-    transport::{self, Pending, RpcReply, Transport},
+    transport::{self, RpcReply, Transport},
 };
 
 /// The receive pump never waits for subscription consumers.
@@ -23,14 +20,7 @@ const NOTIFICATION_CAPACITY: usize = 1024;
 /// A connected client. Cheap to clone; calls may run concurrently.
 #[derive(Debug, Clone)]
 pub struct Client {
-    pub(super) transport: Transport<Reply>,
-    pub(super) transfers: Arc<Transfers>,
-}
-
-#[derive(Debug)]
-pub struct Transfers {
-    pub(super) next_upload: AtomicU64,
-    pub(super) reads: Semaphore,
+    pub(super) transport: Transport,
 }
 
 #[derive(Debug)]
@@ -129,7 +119,8 @@ pub enum NotificationEvent {
 /// distinguished from a continuation of its sequence.
 #[derive(Debug)]
 pub struct Notifications {
-    queue: Arc<NotificationQueue>,
+    requests: mpsc::UnboundedSender<oneshot::Sender<NotificationEvent>>,
+    pending: Option<oneshot::Receiver<NotificationEvent>>,
 }
 
 impl Notifications {
@@ -141,41 +132,17 @@ impl Notifications {
     /// reconnect to rebuild every subscription; no partially valid
     /// notifications remain.
     pub async fn recv(&mut self) -> Option<NotificationEvent> {
-        loop {
-            let ready = self.queue.ready.notified();
-            match self.poll() {
-                QueuePoll::Event(event) => return Some(event),
-                QueuePoll::Closed => return None,
-                QueuePoll::Waiting => ready.await,
-            }
+        if self.pending.is_none() {
+            let (reply, result) = oneshot::channel();
+            self.requests.send(reply).ok()?;
+            self.pending = Some(result);
         }
+        // A cancelled recv leaves its demand (and any delivered event) here
+        // for the next recv. There is at most one outstanding demand.
+        let event = self.pending.as_mut()?.await.ok();
+        self.pending = None;
+        event
     }
-
-    fn poll(&self) -> QueuePoll {
-        let mut state = self.queue.lock();
-        if state.reconnect {
-            return QueuePoll::Closed;
-        }
-        if state.gap_pending() {
-            return QueuePoll::Event(NotificationEvent::Lagged(std::mem::take(&mut state.gap)));
-        }
-        state.notes.pop_front().map_or_else(
-            || {
-                if state.closed {
-                    QueuePoll::Closed
-                } else {
-                    QueuePoll::Waiting
-                }
-            },
-            |note| QueuePoll::Event(NotificationEvent::Note(note)),
-        )
-    }
-}
-
-enum QueuePoll {
-    Event(NotificationEvent),
-    Waiting,
-    Closed,
 }
 
 /// Everything admitted into the bounded notification queue.
@@ -186,14 +153,20 @@ struct QueueState {
     /// must never be mistaken for a later subscription's sequence.
     retired: HashSet<StreamId>,
     gap: NotificationGap,
-    closed: bool,
-    /// Notification gap bookkeeping exceeded its bounds. Deliver no notes;
-    /// the caller must reconnect and rebuild every subscription from fresh
-    /// baselines.
+    /// Gap bookkeeping exceeded its bounds. The caller must rebuild every
+    /// subscription from fresh baselines.
     reconnect: bool,
 }
 
 impl QueueState {
+    fn pop(&mut self) -> Option<NotificationEvent> {
+        if self.gap_pending() {
+            Some(NotificationEvent::Lagged(std::mem::take(&mut self.gap)))
+        } else {
+            self.notes.pop_front().map(NotificationEvent::Note)
+        }
+    }
+
     fn gap_pending(&self) -> bool {
         self.gap.harnesses || !self.gap.streams.is_empty()
     }
@@ -249,92 +222,87 @@ impl QueueState {
     }
 }
 
-#[derive(Debug)]
-struct NotificationQueue {
-    state: Mutex<QueueState>,
-    ready: Notify,
+pub struct NotificationQueue {
+    state: QueueState,
+    requests: mpsc::UnboundedReceiver<oneshot::Sender<NotificationEvent>>,
+    waiting: Option<oneshot::Sender<NotificationEvent>>,
     capacity: usize,
-}
-
-impl NotificationQueue {
-    fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(QueueState::default()),
-            ready: Notify::new(),
-            capacity,
-        })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-#[derive(Debug)]
-struct NotificationSender {
-    queue: Arc<NotificationQueue>,
-    /// Whether this connection accepts subscription notifications. Peers only
-    /// carry replies, but their sender still closes the queue on disconnect.
     deliver: bool,
 }
 
-impl NotificationSender {
-    fn push(&self, note: Notification) {
-        let mut state = self.queue.lock();
-        if state.closed || state.reconnect || state.retires(&note) {
-            return;
+impl NotificationQueue {
+    pub(super) fn new(deliver: bool) -> (Notifications, Self) {
+        let (requests, inbox) = mpsc::unbounded_channel();
+        (
+            Notifications {
+                requests,
+                pending: None,
+            },
+            Self {
+                state: QueueState::default(),
+                requests: inbox,
+                waiting: None,
+                capacity: NOTIFICATION_CAPACITY,
+                deliver,
+            },
+        )
+    }
+
+    pub(super) async fn request(&mut self) {
+        if self.waiting.is_none() && !self.requests.is_closed() {
+            self.waiting = self.requests.recv().await;
+        } else {
+            std::future::pending::<()>().await;
         }
-        if state.coalesce_cursor(&note) {
-            return;
-        }
-        if state.notes.len() < self.queue.capacity {
-            state.notes.push_back(note);
-            drop(state);
-            self.queue.ready.notify_one();
-            return;
-        }
-        // The queue is full. Remember which subscriptions lost a frame and
-        // purge already-queued frames for them atomically with admission, so
-        // the surviving stream keeps its FIFO order and bounded storage.
-        if state.gap.record(&note) {
-            // A distinct-stream gap cannot be represented without retaining
-            // every stream ID. End the notification stream instead of silently
-            // dropping updates; the connection-level reconnect rebuilds every
-            // active subscription from fresh baselines.
-            state.require_reconnect();
-            drop(state);
-            self.queue.ready.notify_one();
-            return;
-        }
+    }
+
+    pub(super) fn respond(&mut self) {
+        if self.state.reconnect {
+            self.requests.close();
+            self.waiting = None;
+            while self.requests.try_recv().is_ok() {}
+        } else if self.waiting.is_some()
+            && let Some(event) = self.state.pop()
         {
-            let QueueState {
-                notes,
-                retired,
-                gap,
-                closed: _,
-                reconnect: _,
-            } = &mut *state;
-            gap.retire(retired);
-            notes.retain(|note| !gap.discards(note));
+            let reply = self.waiting.take().expect("notification demand");
+            let _ = reply.send(event);
         }
-        // A sequence of small gaps can accumulate every distinct stream it
-        // retires. Bound that bookkeeping too; once it cannot be represented,
-        // reconnect and rebuild instead of growing state for the connection's
-        // lifetime.
+    }
+
+    /// The socket is gone, but its consumer can still read admitted events.
+    pub(super) async fn drain(mut self) {
+        let mut demand = self.waiting.take();
+        while let Some(event) = self.state.pop() {
+            let Some(reply) = (match demand.take() {
+                Some(reply) => Some(reply),
+                None => self.requests.recv().await,
+            }) else {
+                break;
+            };
+            let _ = reply.send(event);
+        }
+    }
+
+    fn push(&mut self, note: Notification) {
+        let state = &mut self.state;
+        if state.reconnect || state.retires(&note) || state.coalesce_cursor(&note) {
+            return;
+        }
+        if state.notes.len() < self.capacity {
+            state.notes.push_back(note);
+            return;
+        }
+        // Retire lost streams and purge their queued frames together, so
+        // every surviving stream keeps its FIFO order and bounded storage.
+        if state.gap.record(&note) {
+            state.require_reconnect();
+            return;
+        }
+        state.gap.retire(&mut state.retired);
+        state.notes.retain(|note| !state.gap.discards(note));
         if state.retired.len() > NOTIFICATION_CAPACITY {
             state.require_reconnect();
         }
-        drop(state);
-        self.queue.ready.notify_one();
-    }
-}
-
-impl Drop for NotificationSender {
-    fn drop(&mut self) {
-        self.queue.lock().closed = true;
-        self.queue.ready.notify_one();
     }
 }
 
@@ -381,26 +349,9 @@ impl Client {
         environment: Option<&str>,
         peer: Option<PeerIdentity<'_>>,
     ) -> Result<Connection> {
-        let queue = NotificationQueue::new(NOTIFICATION_CAPACITY);
-        let notifications = Notifications {
-            queue: Arc::clone(&queue),
-        };
-        let notify_tx = NotificationSender {
-            queue,
-            deliver: peer.is_none(),
-        };
-        let (transport, hello) =
-            Transport::connect(endpoint, environment, peer, move |message, pending| {
-                dispatch(message, pending, &notify_tx)
-            })
-            .await?;
-        let client = Self {
-            transport,
-            transfers: Arc::new(Transfers {
-                next_upload: AtomicU64::new(1),
-                reads: Semaphore::new(6),
-            }),
-        };
+        let (transport, notifications, hello) =
+            Transport::connect(endpoint, environment, peer).await?;
+        let client = Self { transport };
         tracing::debug!(%endpoint, environment = %hello.environment, "connected to viz server");
         // The first lookup reads the machine id (or spawns a helper on macOS
         // and Windows); later calls hit the process-wide cache.
@@ -423,14 +374,20 @@ impl Client {
         self.transport.is_closed()
     }
 
+    /// The reason published by the connection task when it closed.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<std::sync::Arc<str>> {
+        self.transport.close_reason()
+    }
+
     /// Completes once this connection closes.
     pub async fn closed(&self) {
-        self.transport.closed().await;
+        let _ = self.transport.closed().await;
     }
 
     /// Closes this WebSocket and fails calls that are still pending.
     pub fn close(&self) {
-        self.transport.close();
+        self.transport.close("the client closed the WebSocket");
     }
 
     /// Calls the method `params` belong to and decodes its result.
@@ -456,14 +413,11 @@ impl Client {
 
     async fn request_wire<M: Method>(&self, params: &M) -> Result<M::WireResponse> {
         let method = M::NAME;
-        let id = self.transport.next_id();
-        let reply = self
-            .transport
-            .call(id, transport::request(id, params)?)
-            .await?;
+        let reply = self.transport.request(params).await?;
         let Reply::Rpc(reply) = reply else {
-            self.close();
-            return Err(Error::Closed);
+            self.transport
+                .close("received a binary reply to an RPC request");
+            return Err(self.transport.closed().await);
         };
         let reply = reply
             .map_err(|source| Error::Decode { method, source })?
@@ -473,32 +427,20 @@ impl Client {
 }
 
 /// Routes each parsed frame to its call or the bounded notification queue.
-fn dispatch(
+pub fn dispatch(
     message: Message,
-    pending: &Pending<u64, Reply>,
-    notifications: &NotificationSender,
-) -> bool {
+    notifications: &mut NotificationQueue,
+) -> Result<Option<(u64, Reply)>, viz_protocol::ContentFrameError> {
     let text = match message {
         Message::Text(text) => text,
         Message::Binary(bytes) => {
-            return match decode_content_frame_offset::<ContentResponse>(&bytes) {
-                Ok((response, start)) => {
-                    pending.resolve(
-                        &response.id(),
-                        Reply::Content(response, bytes.slice(start..)),
-                    );
-                    true
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = &error as &dyn std::error::Error,
-                        "invalid binary content frame from server"
-                    );
-                    false
-                }
-            };
+            let (response, start) = decode_content_frame_offset::<ContentResponse>(&bytes)?;
+            return Ok(Some((
+                response.id(),
+                Reply::Content(response, bytes.slice(start..)),
+            )));
         }
-        _ => return true,
+        _ => return Ok(None),
     };
     let value: Value = match serde_json::from_str(text.as_str()) {
         Ok(value) => value,
@@ -507,14 +449,15 @@ fn dispatch(
                 error = &error as &dyn std::error::Error,
                 "server sent invalid JSON"
             );
-            return true;
+            return Ok(None);
         }
     };
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
         let reply = serde_json::from_value::<Response<'_, Value>>(value)
             .map(|reply| reply.payload.into_result());
-        pending.resolve(&id, Reply::Rpc(reply));
-    } else if notifications.deliver && value.get("method").is_some() {
+        return Ok(Some((id, Reply::Rpc(reply))));
+    }
+    if notifications.deliver && value.get("method").is_some() {
         match serde_json::from_value(value) {
             Ok(notification) => notifications.push(notification),
             Err(error) => tracing::debug!(
@@ -523,7 +466,7 @@ fn dispatch(
             ),
         }
     }
-    true
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -568,72 +511,62 @@ mod tests {
         })
     }
 
-    fn queue(capacity: usize) -> (Arc<NotificationQueue>, Notifications, NotificationSender) {
-        let queue = NotificationQueue::new(capacity);
-        (
-            Arc::clone(&queue),
-            Notifications {
-                queue: Arc::clone(&queue),
-            },
-            NotificationSender {
-                queue,
-                deliver: true,
-            },
-        )
+    fn queue(capacity: usize) -> NotificationQueue {
+        let (_, mut queue) = NotificationQueue::new(true);
+        queue.capacity = capacity;
+        queue
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_gap_discards_only_queued_updates_for_lost_streams() {
-        let (_queue, mut notifications, sender) = queue(4);
+    #[test]
+    fn a_gap_discards_only_queued_updates_for_lost_streams() {
+        let mut queue = queue(4);
         for (stream, seq) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
-            sender.push(note(stream, seq));
+            queue.push(note(stream, seq));
         }
         // The queue is full; admitting this frame records a gap for stream 1
         // and purges the frames already queued for it.
-        sender.push(note(1, 3));
+        queue.push(note(1, 3));
         // Retired traffic is rejected immediately instead of refilling the
         // queue while the consumer recovers.
-        sender.push(note(1, 4));
-        sender.push(note(2, 3));
+        queue.push(note(1, 4));
+        queue.push(note(2, 3));
 
-        let Some(NotificationEvent::Lagged(gap)) = notifications.recv().await else {
+        let Some(NotificationEvent::Lagged(gap)) = queue.state.pop() else {
             panic!("expected a lag marker");
         };
         assert!(gap.affects(StreamId(1)));
         assert!(!gap.affects(StreamId(2)));
 
         for seq in [1, 2, 3] {
-            let Some(NotificationEvent::Note(Notification::ThreadDelta(delta))) =
-                notifications.recv().await
+            let Some(NotificationEvent::Note(Notification::ThreadDelta(delta))) = queue.state.pop()
             else {
                 panic!("expected the preserved update for stream 2");
             };
             assert_eq!((delta.stream, delta.seq), (StreamId(2), seq));
         }
-        drop(sender);
-        assert!(notifications.recv().await.is_none());
+        assert!(queue.state.pop().is_none());
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn retired_traffic_does_not_displace_a_replacement_preview() {
-        let (_queue, mut notifications, sender) = queue(2);
-        sender.push(note(1, 1));
-        sender.push(note(2, 1));
+    #[test]
+    fn retired_traffic_does_not_displace_a_replacement_preview() {
+        let mut queue = queue(2);
+        queue.push(note(1, 1));
+        queue.push(note(2, 1));
         // Overflow a third subscription, then keep sending retired stream 1
         // traffic and a replacement stream 3 preview before the consumer reads.
-        sender.push(note(1, 2));
+        queue.push(note(1, 2));
         for seq in 3..10 {
-            sender.push(note(1, seq));
+            queue.push(note(1, seq));
         }
-        sender.push(note(3, 1));
+        queue.push(note(3, 1));
 
-        let Some(NotificationEvent::Lagged(gap)) = notifications.recv().await else {
+        let Some(NotificationEvent::Lagged(gap)) = queue.state.pop() else {
             panic!("expected a lag marker");
         };
         assert!(gap.affects(StreamId(1)));
 
         let mut streams = Vec::new();
-        while let Some(event) = notifications.recv().await {
+        while let Some(event) = queue.state.pop() {
             let NotificationEvent::Note(Notification::ThreadDelta(delta)) = event else {
                 panic!("a second gap displaced the replacement preview");
             };
@@ -643,22 +576,20 @@ mod tests {
             }
         }
         assert_eq!(streams, [StreamId(2), StreamId(3)]);
-        drop(sender);
-        assert!(notifications.recv().await.is_none());
+        assert!(queue.state.pop().is_none());
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn cursor_only_frames_coalesce_without_filling_the_queue() {
-        let (_queue, mut notifications, sender) = queue(2);
+    #[test]
+    fn cursor_only_frames_coalesce_without_filling_the_queue() {
+        let mut queue = queue(2);
         // Two idle watches advance together. Without coalescing, the second
         // pair overflows this queue even though neither frame changes state.
         for seq in 1..=600 {
-            sender.push(thread_cursor(1, seq - 1, seq));
-            sender.push(workspace_cursor(2, seq - 1, seq));
+            queue.push(thread_cursor(1, seq - 1, seq));
+            queue.push(workspace_cursor(2, seq - 1, seq));
         }
 
-        let Some(NotificationEvent::Note(Notification::ThreadDelta(thread))) =
-            notifications.recv().await
+        let Some(NotificationEvent::Note(Notification::ThreadDelta(thread))) = queue.state.pop()
         else {
             panic!("expected the coalesced thread cursor");
         };
@@ -669,7 +600,7 @@ mod tests {
         assert_eq!(thread.change, ThreadChange::Cursor);
 
         let Some(NotificationEvent::Note(Notification::WorkspaceDelta(workspace))) =
-            notifications.recv().await
+            queue.state.pop()
         else {
             panic!("expected the coalesced workspace cursor");
         };
@@ -679,24 +610,22 @@ mod tests {
         );
         assert_eq!(workspace.change, Vec::new());
 
-        drop(sender);
-        assert!(notifications.recv().await.is_none());
+        assert!(queue.state.pop().is_none());
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn cursor_only_frames_do_not_coalesce_across_state_or_gaps() {
-        let (_queue, mut notifications, sender) = queue(8);
-        sender.push(thread_cursor(1, 0, 1));
-        sender.push(note(1, 2));
-        sender.push(thread_cursor(1, 2, 3));
+    #[test]
+    fn cursor_only_frames_do_not_coalesce_across_state_or_gaps() {
+        let mut queue = queue(8);
+        queue.push(thread_cursor(1, 0, 1));
+        queue.push(note(1, 2));
+        queue.push(thread_cursor(1, 2, 3));
         // Only the trailing cursor can advance: the reset frame still has to
         // arrive at its own sequence before the cursor skips to four.
-        sender.push(thread_cursor(1, 3, 4));
-        sender.push(thread_cursor(1, 5, 6));
-        drop(sender);
+        queue.push(thread_cursor(1, 3, 4));
+        queue.push(thread_cursor(1, 5, 6));
 
         let mut deltas = Vec::new();
-        while let Some(event) = notifications.recv().await {
+        while let Some(event) = queue.state.pop() {
             let NotificationEvent::Note(Notification::ThreadDelta(delta)) = event else {
                 panic!("expected a thread delta");
             };
@@ -713,17 +642,16 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn workspace_cursors_do_not_coalesce_across_state() {
-        let (_queue, mut notifications, sender) = queue(8);
-        sender.push(workspace_cursor(1, 0, 1));
-        sender.push(workspace_change(1, 1, 2));
-        sender.push(workspace_cursor(1, 2, 3));
-        sender.push(workspace_cursor(1, 3, 4));
-        drop(sender);
+    #[test]
+    fn workspace_cursors_do_not_coalesce_across_state() {
+        let mut queue = queue(8);
+        queue.push(workspace_cursor(1, 0, 1));
+        queue.push(workspace_change(1, 1, 2));
+        queue.push(workspace_cursor(1, 2, 3));
+        queue.push(workspace_cursor(1, 3, 4));
 
         let mut deltas = Vec::new();
-        while let Some(event) = notifications.recv().await {
+        while let Some(event) = queue.state.pop() {
             let NotificationEvent::Note(Notification::WorkspaceDelta(delta)) = event else {
                 panic!("expected a workspace delta");
             };
@@ -739,14 +667,14 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn accumulated_retired_streams_end_the_notification_stream() {
-        let (_queue, mut notifications, sender) = queue(1);
-        sender.push(note(1, 1));
+    #[test]
+    fn accumulated_retired_streams_end_the_notification_stream() {
+        let mut queue = queue(1);
+        queue.push(note(1, 1));
         for stream in 2..=NOTIFICATION_CAPACITY as u64 {
-            sender.push(note(stream, 1));
+            queue.push(note(stream, 1));
         }
-        let Some(NotificationEvent::Lagged(gap)) = notifications.recv().await else {
+        let Some(NotificationEvent::Lagged(gap)) = queue.state.pop() else {
             panic!("expected a lag marker");
         };
         assert!(!gap.affects(StreamId(1)));
@@ -754,22 +682,24 @@ mod tests {
         // The first gap retired 1023 distinct streams but preserved stream 1.
         // Two more distinct streams exceed the same retirement bound even
         // though each individual gap is small.
-        sender.push(note(NOTIFICATION_CAPACITY as u64 + 1, 1));
-        sender.push(note(NOTIFICATION_CAPACITY as u64 + 2, 1));
-        assert!(notifications.recv().await.is_none());
+        queue.push(note(NOTIFICATION_CAPACITY as u64 + 1, 1));
+        queue.push(note(NOTIFICATION_CAPACITY as u64 + 2, 1));
+        assert!(queue.state.reconnect);
+        assert!(queue.state.pop().is_none());
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn too_many_distinct_gaps_end_the_notification_stream() {
-        let (_queue, mut notifications, sender) = queue(1);
-        sender.push(note(1, 1));
+    #[test]
+    fn too_many_distinct_gaps_end_the_notification_stream() {
+        let mut queue = queue(1);
+        queue.push(note(1, 1));
         for stream in 2..=(NOTIFICATION_CAPACITY as u64 + 2) {
-            sender.push(note(stream, 1));
+            queue.push(note(stream, 1));
         }
         // The bounded gap identity set cannot describe every lost stream, so
         // the queue closes rather than silently admitting late traffic.
-        assert!(notifications.recv().await.is_none());
-        sender.push(note(1, 2));
-        assert!(notifications.recv().await.is_none());
+        assert!(queue.state.reconnect);
+        assert!(queue.state.pop().is_none());
+        queue.push(note(1, 2));
+        assert!(queue.state.pop().is_none());
     }
 }

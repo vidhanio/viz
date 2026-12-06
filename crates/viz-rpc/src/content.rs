@@ -1,14 +1,13 @@
 //! Pull-based binary chunks for workspace files, attachments, and entries.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesOrdered};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
-use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{
     BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, HarnessRequestId,
-    RequestBody, ThreadId, encode_content_frame, limits, rpc::ErrorCode,
+    RequestBody, ThreadId, limits, rpc::ErrorCode,
 };
 
 use crate::{Client, Error, Result, client::Reply};
@@ -50,13 +49,16 @@ impl Client {
         variant: ContentVariant,
         max_bytes: usize,
     ) -> Result<DownloadedContent> {
-        self.pull_stream(max_bytes, |id, offset, len| ContentRequest::GetAttachment {
-            id,
-            thread,
-            attachment: attachment.to_owned(),
-            variant,
-            offset,
-            len,
+        let attachment = attachment.to_owned();
+        self.pull_stream(max_bytes, move |id, offset, len| {
+            ContentRequest::GetAttachment {
+                id,
+                thread,
+                attachment: attachment.clone(),
+                variant,
+                offset,
+                len,
+            }
         })
         .await
     }
@@ -75,10 +77,11 @@ impl Client {
         variant: ContentVariant,
         max_bytes: usize,
     ) -> Result<DownloadedContent> {
-        self.pull_stream(max_bytes, |id, offset, len| ContentRequest::GetFile {
+        let path = path.to_owned();
+        self.pull_stream(max_bytes, move |id, offset, len| ContentRequest::GetFile {
             id,
             root: root.clone(),
-            path: path.to_owned(),
+            path: path.clone(),
             variant,
             offset,
             len,
@@ -98,12 +101,13 @@ impl Client {
         path: &str,
         destination: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
+        let path = path.to_owned();
         let (_, total, written) = self
-            .pull_stream_to(u64::MAX, destination, |id, offset, len| {
+            .pull_stream_to(u64::MAX, destination, move |id, offset, len| {
                 ContentRequest::GetFile {
                     id,
                     root: root.clone(),
-                    path: path.to_owned(),
+                    path: path.clone(),
                     variant: ContentVariant::Original,
                     offset,
                     len,
@@ -151,16 +155,18 @@ impl Client {
         entry: EntryId,
         max_bytes: usize,
     ) -> Result<(u64, Vec<u8>)> {
-        self.get_revisioned_json("content.get_entry", max_bytes, |id, rev, offset, len| {
-            ContentRequest::GetEntry {
+        self.get_revisioned_json(
+            "content.get_entry",
+            max_bytes,
+            move |id, rev, offset, len| ContentRequest::GetEntry {
                 id,
                 thread,
                 entry,
                 rev,
                 offset,
                 len,
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -180,13 +186,13 @@ impl Client {
             .get_json_once(
                 "content.get_request",
                 limits::REQUEST_BODY_BYTES,
-                &|id, _, offset, len| ContentRequest::GetRequest {
+                &Arc::new(move |id, _, offset, len| ContentRequest::GetRequest {
                     id,
                     thread,
                     request,
                     offset,
                     len,
-                },
+                }),
             )
             .await?;
         serde_json::from_slice(&bytes).map_err(|source| Error::Decode {
@@ -209,19 +215,14 @@ impl Client {
         len: u32,
     ) -> Result<(Vec<u8>, u64)> {
         const METHOD: &str = "content.get_request";
-        let id = self.transport.next_id();
         let (response, payload) = self
-            .call(
-                METHOD,
-                &ContentRequest::GetRequest {
-                    id,
-                    thread,
-                    request,
-                    offset,
-                    len,
-                },
-                &[],
-            )
+            .read_chunk(METHOD, move |id| ContentRequest::GetRequest {
+                id,
+                thread,
+                request,
+                offset,
+                len,
+            })
             .await?;
         match response {
             ContentResponse::Chunk {
@@ -252,9 +253,10 @@ impl Client {
         &self,
         method: &'static str,
         max_bytes: usize,
-        build: impl Fn(u64, Option<u64>, u64, u32) -> ContentRequest + Send + Sync,
+        build: impl Fn(u64, Option<u64>, u64, u32) -> ContentRequest + Send + Sync + 'static,
     ) -> Result<(u64, Vec<u8>)> {
         const ATTEMPTS: usize = 3;
+        let build = Arc::new(build);
         for _ in 1..ATTEMPTS {
             match self.get_json_once(method, max_bytes, &build).await {
                 Err(Error::Rpc {
@@ -276,11 +278,13 @@ impl Client {
         &self,
         method: &'static str,
         max_bytes: usize,
-        build: &(impl Fn(u64, Option<u64>, u64, u32) -> ContentRequest + Send + Sync),
+        build: &Arc<impl Fn(u64, Option<u64>, u64, u32) -> ContentRequest + Send + Sync + 'static>,
     ) -> Result<(Option<u64>, Vec<u8>)> {
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
-        let first_req = build(self.transport.next_id(), None, 0, chunk_len);
-        let (resp, payload) = self.call(method, &first_req, &[]).await?;
+        let first = Arc::clone(build);
+        let (resp, payload) = self
+            .read_chunk(method, move |id| first(id, None, 0, chunk_len))
+            .await?;
         let (total_size, rev, eof) = match resp {
             ContentResponse::Chunk {
                 total_size,
@@ -338,13 +342,14 @@ impl Client {
                 git_failure: None,
             });
         }
+        let build = Arc::clone(build);
         self.pull_remaining(
             method,
             total_size,
             rev,
             (max_bytes as u64, bytes.len() as u64),
             &mut bytes,
-            |id, offset, len| build(id, rev, offset, len),
+            Arc::new(move |id, offset, len| build(id, rev, offset, len)),
         )
         .await?;
         Ok((rev, bytes))
@@ -360,34 +365,56 @@ impl Client {
     /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
     /// connection closes.
     pub async fn stage_blob(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
-        let guard = self.stream_upload_chunks(bytes).await?;
-        let id = self.transport.next_id();
-        let stage = ContentRequest::UploadStage {
-            id,
-            upload: guard.upload,
-            expected_size: bytes.len() as u64,
-            name: name.to_owned(),
-            mime: mime.to_owned(),
-        };
-        self.finish_upload(&stage, "content.upload_stage", guard)
-            .await
+        let mut guard = self.stream_upload_chunks(bytes).await?;
+        let upload = guard.upload;
+        let name = name.to_owned();
+        let mime = mime.to_owned();
+        let expected_size = bytes.len() as u64;
+        let method = "content.upload_stage";
+        let (resp, _) = self
+            .call(
+                method,
+                move |id| ContentRequest::UploadStage {
+                    id,
+                    upload,
+                    expected_size,
+                    name,
+                    mime,
+                },
+                Bytes::new(),
+            )
+            .await?;
+        guard.disarm();
+        drop(guard);
+        match resp {
+            ContentResponse::Uploaded { info, .. } => Ok(info),
+            _ => Err(Error::Rpc {
+                method,
+                code: ErrorCode::INTERNAL,
+                message: "unexpected content finish response".into(),
+                git_failure: None,
+            }),
+        }
     }
 
     async fn stream_upload_chunks(&self, bytes: &[u8]) -> Result<UploadGuard<'_>> {
-        let upload = self.transfers.next_upload.fetch_add(1, Ordering::Relaxed);
+        let upload = self.transport.start_upload().await?;
         let mut guard = UploadGuard::new(self, upload);
         let mut offset = 0usize;
         while offset < bytes.len() {
             let end = (offset + limits::CONTENT_CHUNK_BYTES).min(bytes.len());
-            let id = self.transport.next_id();
-            let req = ContentRequest::UploadChunk {
-                id,
-                upload,
-                offset: offset as u64,
-            };
+            let chunk_offset = offset as u64;
             guard.arm();
             let (resp, _) = self
-                .call("content.upload", &req, &bytes[offset..end])
+                .call(
+                    "content.upload",
+                    move |id| ContentRequest::UploadChunk {
+                        id,
+                        upload,
+                        offset: chunk_offset,
+                    },
+                    Bytes::copy_from_slice(&bytes[offset..end]),
+                )
                 .await?;
             match resp {
                 ContentResponse::UploadAck { .. } => offset = end,
@@ -404,30 +431,10 @@ impl Client {
         Ok(guard)
     }
 
-    async fn finish_upload(
-        &self,
-        req: &ContentRequest,
-        method: &'static str,
-        mut guard: UploadGuard<'_>,
-    ) -> Result<BlobInfo> {
-        let (resp, _) = self
-            .call_with_on_sent(method, req, &[], || guard.disarm())
-            .await?;
-        match resp {
-            ContentResponse::Uploaded { info, .. } => Ok(info),
-            _ => Err(Error::Rpc {
-                method,
-                code: ErrorCode::INTERNAL,
-                message: "unexpected content finish response".into(),
-                git_failure: None,
-            }),
-        }
-    }
-
     async fn pull_stream(
         &self,
         max_bytes: usize,
-        build: impl FnMut(u64, u64, u32) -> ContentRequest,
+        build: impl Fn(u64, u64, u32) -> ContentRequest + Send + Sync + 'static,
     ) -> Result<DownloadedContent> {
         let mut bytes = Vec::new();
         let (mime, total_size, _) = self
@@ -444,12 +451,14 @@ impl Client {
         &self,
         max_bytes: u64,
         destination: &mut (impl AsyncWrite + Unpin),
-        mut build: impl FnMut(u64, u64, u32) -> ContentRequest,
+        build: impl Fn(u64, u64, u32) -> ContentRequest + Send + Sync + 'static,
     ) -> Result<(String, u64, u64)> {
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
-        let first_id = self.transport.next_id();
-        let first_req = build(first_id, 0, chunk_len);
-        let (resp, payload) = self.call("content.get", &first_req, &[]).await?;
+        let build = Arc::new(build);
+        let first = Arc::clone(&build);
+        let (resp, payload) = self
+            .read_chunk("content.get", move |id| first(id, 0, chunk_len))
+            .await?;
         let (total_size, mime, rev, eof) = match resp {
             ContentResponse::Chunk {
                 total_size,
@@ -530,7 +539,7 @@ impl Client {
         expected_rev: Option<u64>,
         (max_bytes, mut written): (u64, u64),
         destination: &mut (impl AsyncWrite + Unpin),
-        mut build: impl FnMut(u64, u64, u32) -> ContentRequest,
+        build: Arc<impl Fn(u64, u64, u32) -> ContentRequest + Send + Sync + 'static>,
     ) -> Result<u64> {
         let chunk_len = u32::try_from(limits::CONTENT_CHUNK_BYTES).unwrap_or(u32::MAX);
         let chunk_step = u64::from(chunk_len);
@@ -539,8 +548,15 @@ impl Client {
         let mut saw_eof = false;
         loop {
             while in_flight.len() < PULL_PIPELINE && next_offset < total_size {
-                let req = build(self.transport.next_id(), next_offset, chunk_len);
-                in_flight.push_back(self.fetch_chunk(method, next_offset, req));
+                let build = Arc::clone(&build);
+                let offset = next_offset;
+                in_flight.push_back(async move {
+                    (
+                        offset,
+                        self.read_chunk(method, move |id| build(id, offset, chunk_len))
+                            .await,
+                    )
+                });
                 next_offset = next_offset.saturating_add(chunk_step);
             }
             let Some((expected, result)) = in_flight.next().await else {
@@ -619,60 +635,44 @@ impl Client {
         Ok(written)
     }
 
-    async fn fetch_chunk(
+    async fn read_chunk(
         &self,
         method: &'static str,
-        expected: u64,
-        req: ContentRequest,
-    ) -> (u64, Result<(ContentResponse, Bytes)>) {
-        (expected, self.call(method, &req, &[]).await)
+        header: impl FnOnce(u64) -> ContentRequest + Send + 'static,
+    ) -> Result<(ContentResponse, Bytes)> {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let _permit = self.transport.read_permit().await;
+            self.call_content(method, header, Bytes::new()).await
+        })
+        .await
+        .map_err(|_| Error::ContentTimeout(method))?
     }
 
     async fn call(
         &self,
         method: &'static str,
-        header: &ContentRequest,
-        payload: &[u8],
+        header: impl FnOnce(u64) -> ContentRequest + Send + 'static,
+        payload: Bytes,
     ) -> Result<(ContentResponse, Bytes)> {
-        self.call_with_on_sent(method, header, payload, || {}).await
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.call_content(method, header, payload),
+        )
+        .await
+        .map_err(|_| Error::ContentTimeout(method))?
     }
 
-    async fn call_with_on_sent(
+    async fn call_content(
         &self,
         method: &'static str,
-        header: &ContentRequest,
-        payload: &[u8],
-        on_sent: impl FnOnce(),
+        header: impl FnOnce(u64) -> ContentRequest + Send + 'static,
+        payload: Bytes,
     ) -> Result<(ContentResponse, Bytes)> {
-        let frame = encode_content_frame(header, payload).map_err(|error| Error::Rpc {
-            method,
-            code: ErrorCode::INVALID_PARAMS,
-            message: crate::report(&error),
-            git_failure: None,
-        })?;
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let _permit = match header {
-                ContentRequest::GetAttachment { .. }
-                | ContentRequest::GetFile { .. }
-                | ContentRequest::GetEntry { .. }
-                | ContentRequest::GetRequest { .. } => Some(
-                    self.transfers
-                        .reads
-                        .acquire()
-                        .await
-                        .map_err(|_| Error::Closed)?,
-                ),
-                _ => None,
-            };
-            self.transport
-                .call_with_on_sent(header.id(), Message::Binary(Bytes::from(frame)), on_sent)
-                .await
-        })
-        .await
-        .map_err(|_| Error::ContentTimeout(method))??;
+        let reply = self.transport.content(method, header, payload).await?;
         let Reply::Content(response, payload) = reply else {
-            self.close();
-            return Err(Error::Closed);
+            self.transport
+                .close("received an RPC reply to a binary content request");
+            return Err(self.transport.closed().await);
         };
         match response {
             ContentResponse::Error { code, message, .. } => Err(Error::Rpc {
@@ -687,8 +687,8 @@ impl Client {
 }
 
 /// Sends a best-effort [`ContentRequest::UploadAbort`] if a multi-chunk upload
-/// is cancelled or fails before its `UploadStage` frame is sent,
-/// preventing leaked server temp files and upload-slot exhaustion.
+/// is cancelled or fails. The abort follows any stage already queued, so
+/// cancellation discards partial uploads without affecting committed blobs.
 struct UploadGuard<'a> {
     client: &'a Client,
     upload: u64,
@@ -718,14 +718,6 @@ impl Drop for UploadGuard<'_> {
         if !self.armed {
             return;
         }
-        let abort = ContentRequest::UploadAbort {
-            id: self.client.transport.next_id(),
-            upload: self.upload,
-        };
-        if let Ok(frame) = encode_content_frame(&abort, &[]) {
-            self.client
-                .transport
-                .send_fire_and_forget(Message::Binary(Bytes::from(frame)));
-        }
+        self.client.transport.abort_upload(self.upload);
     }
 }

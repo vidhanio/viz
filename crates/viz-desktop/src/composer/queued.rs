@@ -178,7 +178,7 @@ impl Desktop {
                         tx.focus("draft", false);
                     }
                 }
-                Err(viz_client::Error::Closed) => {}
+                Err(viz_client::Error::Closed(_)) => {}
                 Err(error) => desktop.show_toast(
                     tx,
                     "Couldn’t edit the queued message",

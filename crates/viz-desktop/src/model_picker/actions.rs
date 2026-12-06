@@ -88,7 +88,7 @@ impl Desktop {
                 desktop.model.connection.live.harness_request = None;
                 match res {
                     Ok(reply) => refresh_harnesses(&mut desktop.model, ticket, reply.harnesses),
-                    Err(viz_client::Error::Closed) => {}
+                    Err(viz_client::Error::Closed(_)) => {}
                     Err(err) => desktop.show_toast(
                         tx,
                         "Couldn’t load harnesses",
@@ -493,7 +493,7 @@ impl Desktop {
                     menu.loading_levels = None;
                 }
                 if let Err(err) = res
-                    && !matches!(err, viz_client::Error::Closed)
+                    && !matches!(err, viz_client::Error::Closed(_))
                 {
                     desktop.show_toast(
                         tx,

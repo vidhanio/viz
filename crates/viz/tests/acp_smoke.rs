@@ -3085,7 +3085,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
         // A turn still running when the daemon stops.
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
-        send(&client, selected, &format!("hold {}", release.display())).await?;
+        let run = send(&client, selected, &format!("hold {}", release.display())).await?;
         while !started.exists() {
             time::sleep(Duration::from_millis(25)).await;
         }
@@ -3099,7 +3099,33 @@ async fn daemon_restart_restores_selection() -> Result<()> {
             .context("connecting did not record the environment")?
             .to_owned();
 
+        let requests = client.requests();
+        let wait = WaitThread {
+            thread: selected,
+            run: Some(run),
+            timeout_ms: Some(60_000),
+        };
+        let waiting = requests.request(&wait);
+        tokio::pin!(waiting);
+        let list = ListThreads::default();
+        // WaitThread stays pending while the harness is held. The next control
+        // reply proves its request went out before shutdown.
+        tokio::select! {
+            biased;
+            reply = &mut waiting => bail!("the held turn's wait returned before shutdown: {reply:?}"),
+            reply = requests.request(&list) => { reply?; }
+        }
         terminate(&mut server, &mut client).await?;
+        let Err(Error::Closed(pending)) = waiting.await else {
+            bail!("the pending request did not fail on disconnect");
+        };
+        let Err(Error::Closed(late)) = requests.request(&list).await else {
+            bail!("the late request did not fail on disconnect");
+        };
+        ensure!(
+            pending == late && !pending.is_empty(),
+            "pending and late requests got different close reasons: {pending:?}, {late:?}"
+        );
         drop(client);
 
         server = daemon.spawn()?;
@@ -3646,34 +3672,9 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
     stop(&mut server).await
 }
 
-/// Blocks a session's event callback until released, so a test can overflow
-/// the session's notification queue deterministically.
-#[derive(Default)]
-struct Gate {
-    open: std::sync::Mutex<bool>,
-    ready: std::sync::Condvar,
-}
-
-impl Gate {
-    fn block(&self) {
-        let mut open = self.open.lock().expect("gate lock");
-        while !*open {
-            open = self.ready.wait(open).expect("gate wait");
-        }
-        drop(open);
-    }
-
-    fn release(&self) {
-        *self.open.lock().expect("gate lock") = true;
-        self.ready.notify_all();
-    }
-}
-
 #[allow(clippy::too_many_lines, reason = "one end-to-end recovery scenario")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_deleted_thread_does_not_tear_down_the_session() -> Result<()> {
-    use std::sync::Arc;
-
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(60), async {
@@ -3693,17 +3694,20 @@ async fn a_recovery_deleted_thread_does_not_tear_down_the_session() -> Result<()
         // Pause the session's event consumer so the watched thread's updates
         // overflow its notification inbox; deleting the thread then makes the
         // automatic recovery request fail with NOT_FOUND.
-        let gate = Arc::new(Gate::default());
+        let (release_events, events_allowed) = tokio::sync::watch::channel(false);
         let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let callback_gate = Arc::clone(&gate);
-        let (session, _first) =
-            SessionHandle::spawn(Ok(endpoint.clone()), Some(watched.thread), move |event| {
-                let block = !matches!(event, SessionEvent::Endpoint(_));
-                let _ = events_tx.send(event);
-                if block {
-                    callback_gate.block();
-                }
-            });
+        let session = SessionHandle::start(endpoint.clone(), Some(watched.thread), move |event| {
+            let connected = matches!(event, SessionEvent::Connected { .. });
+            let _ = events_tx.send(event);
+            if connected {
+                // Keep the socket actor running while the consumer is paused.
+                let mut events_allowed = events_allowed.clone();
+                tokio::task::block_in_place(|| {
+                    let _ = tokio::runtime::Handle::current()
+                        .block_on(events_allowed.wait_for(|allowed| *allowed));
+                });
+            }
+        });
         loop {
             match events.recv().await {
                 Some(SessionEvent::Connected { .. }) => break,
@@ -3722,7 +3726,7 @@ async fn a_recovery_deleted_thread_does_not_tear_down_the_session() -> Result<()
                 .request(&WaitThread {
                     thread: held.thread,
                     run: held.run,
-                    timeout_ms: Some(30_000),
+                    timeout_ms: Some(60_000),
                 })
                 .await
         });
@@ -3743,7 +3747,7 @@ async fn a_recovery_deleted_thread_does_not_tear_down_the_session() -> Result<()
                 remove_worktree: false,
             })
             .await?;
-        gate.release();
+        release_events.send_replace(true);
 
         loop {
             match time::timeout(Duration::from_secs(10), events.recv()).await {

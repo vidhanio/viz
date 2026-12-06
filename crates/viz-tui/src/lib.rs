@@ -207,7 +207,7 @@ async fn initial_connection(
             _ => {}
         }
     }
-    Err(Error::Closed.into())
+    Err(Error::Closed("the session ended".into()).into())
 }
 
 struct Session<'a> {
@@ -307,7 +307,7 @@ impl Session<'_> {
                     None => return Ok(()),
                 },
                 incoming = self.events.recv() => {
-                    self.session_event(incoming.ok_or(Error::Closed)?);
+                    self.session_event(incoming.ok_or_else(|| Error::Closed("the session ended".into()))?);
                 }
                 Some((session, outcome)) = outcomes.recv() => {
                     if self.active == Some(session) {
@@ -788,7 +788,7 @@ async fn write_draft(
             ticket,
             revision,
         },
-        Err(Error::Closed) => return Outcome::Done,
+        Err(Error::Closed(_)) => return Outcome::Done,
         Err(error) => app::DraftOutcome::Failed {
             draft,
             ticket,

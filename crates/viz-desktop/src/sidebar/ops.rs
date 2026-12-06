@@ -251,7 +251,7 @@ impl Desktop {
                         );
                     }
                 }
-                Err(viz_client::Error::Closed) => {}
+                Err(viz_client::Error::Closed(_)) => {}
                 Err(err) => desktop.show_toast(
                     tx,
                     "Request failed",

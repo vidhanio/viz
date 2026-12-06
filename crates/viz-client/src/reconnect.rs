@@ -126,36 +126,36 @@ mod tests {
         });
         assert_eq!(scheduled(&reconnect), None);
         reconnect.reset();
-        reconnect.failed(&Error::Closed);
+        reconnect.failed(&Error::Closed("test disconnect".into()));
         assert_eq!(scheduled(&reconnect), Some(INITIAL_DELAY));
     }
 
     #[tokio::test(start_paused = true)]
     async fn selecting_an_environment_restarts_the_series() {
         let mut reconnect = reconnect();
-        reconnect.failed(&Error::Closed);
-        reconnect.failed(&Error::Closed);
+        reconnect.failed(&Error::Closed("test disconnect".into()));
+        reconnect.failed(&Error::Closed("test disconnect".into()));
         reconnect.select_environment("remote".into());
         assert_eq!(reconnect.environment(), Some("remote"));
         assert_eq!(scheduled(&reconnect), None);
-        reconnect.failed(&Error::Closed);
+        reconnect.failed(&Error::Closed("test disconnect".into()));
         assert_eq!(scheduled(&reconnect), Some(INITIAL_DELAY));
     }
 
     #[tokio::test(start_paused = true)]
     async fn only_stable_sessions_restart_the_series() {
         let mut reconnect = reconnect();
-        reconnect.failed(&Error::Closed);
-        reconnect.failed(&Error::Closed);
+        reconnect.failed(&Error::Closed("test disconnect".into()));
+        reconnect.failed(&Error::Closed("test disconnect".into()));
 
         reconnect.connected_at = Some(Instant::now());
         tokio::time::advance(STABLE_AFTER / 2).await;
-        reconnect.lost(&Error::Closed);
+        reconnect.lost(&Error::Closed("test disconnect".into()));
         assert_eq!(scheduled(&reconnect), Some(Duration::from_secs(12)));
 
         reconnect.connected_at = Some(Instant::now());
         tokio::time::advance(STABLE_AFTER).await;
-        reconnect.lost(&Error::Closed);
+        reconnect.lost(&Error::Closed("test disconnect".into()));
         assert_eq!(scheduled(&reconnect), Some(INITIAL_DELAY));
     }
 }

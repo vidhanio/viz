@@ -330,7 +330,7 @@ impl Desktop {
     {
         let sent = self.spawn_rpc(rpc, move |desktop, tx, res| {
             if let Err(err) = res
-                && !matches!(err, viz_client::Error::Closed)
+                && !matches!(err, viz_client::Error::Closed(_))
             {
                 desktop.show_toast(
                     tx,
@@ -743,7 +743,7 @@ impl Desktop {
                                 .loaded(id, body, &current);
                             desktop.draft_action(action);
                         }
-                        Err(viz_client::Error::Closed) => {}
+                        Err(viz_client::Error::Closed(_)) => {}
                         Err(error) => desktop.show_toast(
                             tx,
                             "Couldn’t load draft",
@@ -873,7 +873,7 @@ impl Desktop {
                             .saved(id, ticket, revision, &current);
                         desktop.draft_action(action);
                     }
-                    Err(viz_client::Error::Closed) => {}
+                    Err(viz_client::Error::Closed(_)) => {}
                     Err(error) => {
                         if desktop.model.cache_mut().local.sync.failed(id, ticket) {
                             desktop.show_toast(

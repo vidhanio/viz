@@ -41,7 +41,7 @@ impl Desktop {
                 desktop.model.requests.sending.remove(&id);
                 match res {
                     Ok(_) => desktop.model.requests.mark_resolved(id),
-                    Err(err) if !matches!(err, viz_client::Error::Closed) => {
+                    Err(err) if !matches!(err, viz_client::Error::Closed(_)) => {
                         desktop.show_toast(
                             tx,
                             "Couldn’t answer request",

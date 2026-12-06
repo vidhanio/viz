@@ -1530,7 +1530,7 @@ mod tests {
 
         desktop.handle_session_event(
             SessionEvent::Disconnected {
-                error: viz_client::Error::Closed,
+                error: viz_client::Error::Closed("the session ended".into()),
                 was_connected: true,
             },
             None,

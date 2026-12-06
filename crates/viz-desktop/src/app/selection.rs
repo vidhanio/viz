@@ -543,7 +543,7 @@ impl Desktop {
                         ws.edits.acknowledge(op_id, reply.rev, ws.rev);
                     }
                 }
-                Err(viz_client::Error::Closed) => {}
+                Err(viz_client::Error::Closed(_)) => {}
                 Err(err) => {
                     if let Some(op_id) = op_id {
                         desktop.model.cache_mut().workspace.edits.finish(op_id);

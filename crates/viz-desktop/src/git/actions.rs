@@ -177,7 +177,7 @@ impl Desktop {
                     desktop.model.git.mutation_request = None;
                 }
                 if let Err(error) = result
-                    && !matches!(error, viz_client::Error::Closed)
+                    && !matches!(error, viz_client::Error::Closed(_))
                 {
                     desktop.show_toast(
                         tx,
