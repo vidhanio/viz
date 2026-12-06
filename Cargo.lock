@@ -6006,6 +6006,7 @@ dependencies = [
  "ignore",
  "notify",
  "nucleo-matcher",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
