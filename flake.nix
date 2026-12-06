@@ -216,6 +216,7 @@
               pkgs.nil
               pkgs.python3
               pkgs.sccache
+              pkgs.sqlx-cli
               config.treefmt.build.wrapper
             ]
             ++ linkedLibs;

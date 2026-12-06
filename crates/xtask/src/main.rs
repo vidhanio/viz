@@ -13,8 +13,11 @@ use std::{
 /// into `[workspace.lints]` and delete the per-crate ratchet list.
 const RATCHETED_CRATES: &[&str] = &[
     "viz-acp",
+    "viz-config",
     "viz-draft-markdown",
     "viz-git",
+    "viz-protocol",
+    "viz-rpc",
     "viz-tui",
     "xtask",
 ];
