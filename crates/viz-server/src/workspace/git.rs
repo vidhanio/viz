@@ -166,7 +166,10 @@ impl Workspace {
     pub(crate) async fn git_status(&self, repo: &Repository) -> Result<GitStatus, Error> {
         let checkout = checkout_path(repo)?;
         let (branch, changes) =
-            tokio::try_join!(repo.branch(&self.closing), repo.changes(&self.closing),)?;
+            tokio::try_join!(
+            repo.branch(&self.closing),
+            repo.changes(limits::GIT_DIFF_BYTES, &self.closing),
+        )?;
         Ok(GitStatus {
             checkout: store::path_text(checkout)?.to_owned(),
             branch,

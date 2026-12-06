@@ -61,6 +61,7 @@ const fn git_failure(error: &Error) -> Option<viz_protocol::GitFailure> {
         Git::Cancelled => Failure::Cancelled,
         Git::Bare | Git::NotRepository => Failure::NotRepository,
         Git::Invalid(_) => Failure::Invalid,
+        Git::Hook(_) => Failure::Hook,
         Git::Git { .. } | Git::Io(_) | Git::Worker(_) | Git::Watch(_) => Failure::Unavailable,
     })
 }

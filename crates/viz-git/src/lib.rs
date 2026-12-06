@@ -7,10 +7,13 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Output, Stdio},
 };
 
-use tokio::{io::AsyncReadExt as _, process::Command};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
+    process::Command,
+};
 use tokio_util::sync::CancellationToken;
 
 mod branches;
@@ -48,6 +51,8 @@ pub enum Error {
     Conflicted,
     #[error("worktree has local changes")]
     Dirty,
+    #[error("post-checkout hook failed: {0}")]
+    Hook(String),
     #[error("invalid {0}")]
     Invalid(&'static str),
     #[error("repository has no working tree")]
@@ -76,22 +81,6 @@ impl Repository {
     /// Returns an error if `HEAD` cannot be read.
     pub async fn branch(&self, cancel: &CancellationToken) -> Result<Option<String>, Error> {
         repository::branch(self, cancel).await
-    }
-
-    /// Staged and unstaged changes within shared file and byte budgets.
-    ///
-    /// # Errors
-    /// Returns an error when Git cannot report status or diffs.
-    pub async fn changes(&self, cancel: &CancellationToken) -> Result<Changes, Error> {
-        changes::changes(self, cancel).await
-    }
-
-    /// Staged and unstaged patches within a shared byte budget.
-    ///
-    /// # Errors
-    /// Returns an error when Git cannot report status or diffs.
-    pub async fn diff(&self, max_bytes: usize, cancel: &CancellationToken) -> Result<Diff, Error> {
-        changes::diff(self, max_bytes, cancel).await
     }
 
     /// Local and remote-tracking branches with checkout information.
@@ -202,18 +191,32 @@ async fn require_clean(repo: &Repository, cancel: &CancellationToken) -> Result<
         }
     }
     let mut command = command(repo.open_path());
-    command.args(["status", "--porcelain=v2", "-z", "--untracked-files=normal"]);
+    command.args([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=normal",
+        "--no-renames",
+    ]);
     let output = run(command, cancel).await?;
-    if output.is_empty() {
-        return Ok(());
+    let mut conflicted = false;
+    let mut dirty = false;
+    for entry in output.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with(b"u ") {
+            conflicted = true;
+        } else {
+            dirty = true;
+        }
     }
-    if output
-        .split(|byte| *byte == 0)
-        .any(|entry| entry.starts_with(b"u "))
-    {
+    if conflicted {
         Err(Error::Conflicted)
-    } else {
+    } else if dirty {
         Err(Error::Dirty)
+    } else {
+        Ok(())
     }
 }
 
@@ -235,14 +238,19 @@ fn command(dir: &Path) -> Command {
 }
 
 async fn run(mut command: Command, cancel: &CancellationToken) -> Result<Vec<u8>, Error> {
-    let output = tokio::select! {
-        () = cancel.cancelled() => return Err(Error::Cancelled),
-        output = command.output() => output?,
-    };
+    let output = output(&mut command, cancel).await?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
         Err(failure(&command, &output.stderr))
+    }
+}
+
+async fn output(command: &mut Command, cancel: &CancellationToken) -> Result<Output, Error> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::Cancelled),
+        output = command.output() => Ok(output?),
     }
 }
 
@@ -253,30 +261,66 @@ async fn run_limited(
     limit: usize,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, bool), Error> {
+    let output = bounded(&mut command, limit, cancel).await?;
+    if output.status.success() {
+        Ok((output.stdout, output.truncated))
+    } else {
+        Err(failure(&command, &output.stderr))
+    }
+}
+
+struct BoundedOutput {
+    stdout: Vec<u8>,
+    truncated: bool,
+    stderr: Vec<u8>,
+    status: ExitStatus,
+}
+
+async fn bounded(
+    command: &mut Command,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<BoundedOutput, Error> {
     let mut child = command.spawn()?;
-    let stdout = child.stdout.take().expect("git stdout is piped");
-    let mut buffer = Vec::new();
-    let mut limited = stdout.take((limit as u64).saturating_add(1));
-    let read = tokio::select! {
-        () = cancel.cancelled() => return Err(Error::Cancelled),
-        read = limited.read_to_end(&mut buffer) => read?,
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(Error::Invalid("git stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or(Error::Invalid("git stderr pipe"))?;
+    let read = async {
+        let (stdout, stdout_truncated) = read_bounded(stdout, limit).await?;
+        let (stderr, _) = read_bounded(stderr, MAX_ERROR_CHARS * 4).await?;
+        Ok::<_, std::io::Error>((stdout, stdout_truncated, stderr))
     };
-    drop(limited);
-    let truncated = read > limit;
+    let (read, status) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::Cancelled),
+        result = async { tokio::join!(read, child.wait()) } => result,
+    };
+    let (stdout, truncated, stderr) = read?;
+    Ok(BoundedOutput {
+        stdout,
+        truncated,
+        stderr,
+        status: status?,
+    })
+}
+
+async fn read_bounded<R: AsyncRead + Unpin>(
+    pipe: R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buffer = Vec::new();
+    let mut pipe = pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1));
+    pipe.read_to_end(&mut buffer).await?;
+    let truncated = buffer.len() > limit;
     buffer.truncate(limit);
-    if truncated {
-        drop(child);
-        return Ok((buffer, true));
-    }
-    let status = child.wait().await?;
-    if status.success() {
-        return Ok((buffer, false));
-    }
-    let mut stderr = Vec::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_end(&mut stderr).await?;
-    }
-    Err(failure(&command, &stderr))
+    let mut rest = pipe.into_inner();
+    tokio::io::copy(&mut rest, &mut tokio::io::sink()).await?;
+    Ok((buffer, truncated))
 }
 
 fn failure(command: &Command, stderr: &[u8]) -> Error {
