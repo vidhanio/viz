@@ -174,11 +174,12 @@ impl Outline {
     /// off).
     #[must_use]
     pub fn in_code(&self, text: &str, caret: usize) -> bool {
-        let caret = text.floor_char_boundary(caret.min(text.len()));
         if self.in_fence(caret) || self.in_inline_code(caret) {
             return true;
         }
-        let before = &text[..caret];
+        let Some(before) = text.get(..caret) else {
+            return false;
+        };
         let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
         before[line_start..]
             .match_indices('`')
@@ -568,7 +569,12 @@ fn heading(text: &str, range: Range<usize>, level: HeadingLevel, out: &mut Vec<S
     if hashes == 0 {
         return;
     }
-    let prefix = indent + hashes + usize::from(slice.len() > indent + hashes);
+    let prefix = indent
+        + hashes
+        + usize::from(matches!(
+            slice.as_bytes().get(indent + hashes),
+            Some(b' ' | b'\t')
+        ));
     syntax(out, range.start..range.start + prefix);
     let text = range.start + prefix..range.start + slice.trim_end_matches(['\r', '\n']).len();
     add(out, text, SpanKind::Heading(level as u8));
@@ -616,7 +622,13 @@ fn task_marker(text: &str, range: Range<usize>, checked: bool, out: &mut Vec<Spa
     add(out, range.clone(), SpanKind::TaskMarker { checked });
     if checked {
         let end = line_end(text, range.end);
-        add(out, range.end..end, SpanKind::TaskDone);
+        let body_start = range.end
+            + text[range.end..end]
+                .bytes()
+                .take_while(|&byte| matches!(byte, b' ' | b'\t'))
+                .count();
+        let body_end = text[body_start..end].trim_end_matches('\r').len() + body_start;
+        add(out, body_start..body_end, SpanKind::TaskDone);
     }
 }
 
