@@ -11,7 +11,13 @@ use std::{
 /// Once the remaining workspace crates (`viz-client`, `viz-server`,
 /// `viz-desktop`, `viz`) finish simplification, promote these lints directly
 /// into `[workspace.lints]` and delete the per-crate ratchet list.
-const RATCHETED_CRATES: &[&str] = &["viz-draft-markdown", "viz-git", "viz-tui", "xtask"];
+const RATCHETED_CRATES: &[&str] = &[
+    "viz-acp",
+    "viz-draft-markdown",
+    "viz-git",
+    "viz-tui",
+    "xtask",
+];
 
 const STRICT_LINTS: &[&str] = &[
     "allow_attributes",
