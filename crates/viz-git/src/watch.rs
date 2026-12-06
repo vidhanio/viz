@@ -16,7 +16,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Identity, Repository, command, failure};
+use crate::{Error, Identity, Repository, bytes_path, command, failure, run};
 
 /// Receives coalesced status invalidations while the watcher is alive.
 #[derive(Debug)]
@@ -53,8 +53,11 @@ impl Repository {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let identity = self.identity().clone();
-        let watched_identity = identity.clone();
+        let target = Target {
+            identity: self.identity().clone(),
+            submodules: submodules(self, cancel).await?,
+        };
+        let watched_identity = target.identity.clone();
         let (watcher, events) = tokio::task::spawn_blocking(move || {
             let (callback, events) = mpsc::unbounded_channel();
             let mut watcher = notify::recommended_watcher(move |event| {
@@ -69,9 +72,37 @@ impl Repository {
         })
         .await??;
         let (changes, receiver) = mpsc::channel(1);
-        tokio::spawn(change_loop(watcher, events, changes, debounce, identity));
+        tokio::spawn(change_loop(watcher, events, changes, debounce, target));
         Ok(StatusWatch { changes: receiver })
     }
+}
+
+#[derive(Debug)]
+struct Target {
+    identity: Identity,
+    submodules: Vec<PathBuf>,
+}
+
+async fn submodules(repo: &Repository, cancel: &CancellationToken) -> Result<Vec<PathBuf>, Error> {
+    if repo.identity().checkout.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut git = command(repo.open_path());
+    git.args(["ls-files", "--stage", "-z"]);
+    let output = run(git, cancel).await?;
+    Ok(parse_submodules(&output))
+}
+
+fn parse_submodules(output: &[u8]) -> Vec<PathBuf> {
+    output
+        .split(|byte| *byte == b'\0')
+        .filter_map(|record| {
+            let mut fields = record.splitn(2, |byte| *byte == b'\t');
+            let meta = fields.next()?;
+            let path = fields.next()?;
+            meta.starts_with(b"160000 ").then(|| bytes_path(path))
+        })
+        .collect()
 }
 
 /// Watch the checkout, or the metadata directory for a bare repository. A
@@ -91,7 +122,8 @@ enum Relevance {
     Ignore,
 }
 
-fn classify(path: &Path, identity: &Identity) -> Relevance {
+fn classify(path: &Path, target: &Target) -> Relevance {
+    let identity = &target.identity;
     if let Ok(relative) = path.strip_prefix(&identity.git_dir) {
         return metadata(relative);
     }
@@ -100,11 +132,36 @@ fn classify(path: &Path, identity: &Identity) -> Relevance {
     }
     if let Some(checkout) = &identity.checkout
         && let Ok(relative) = path.strip_prefix(checkout)
-        && let Ok(relative) = relative.strip_prefix(".git")
     {
-        return metadata(relative);
+        if let Ok(relative) = relative.strip_prefix(".git") {
+            return metadata(relative);
+        }
+        if let Some(relative) = nested_git(relative) {
+            return if relative.as_os_str().is_empty() {
+                Relevance::Ignore
+            } else {
+                metadata(relative)
+            };
+        }
+        if target
+            .submodules
+            .iter()
+            .any(|submodule| path.starts_with(submodule))
+        {
+            return Relevance::Metadata;
+        }
     }
     Relevance::Worktree
+}
+
+fn nested_git(path: &Path) -> Option<&Path> {
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        if component.as_os_str() == OsStr::new(".git") {
+            return Some(components.as_path());
+        }
+    }
+    None
 }
 
 fn metadata(path: &Path) -> Relevance {
@@ -142,7 +199,7 @@ struct Batch {
 }
 
 impl Batch {
-    fn add(&mut self, event: notify::Result<Event>, identity: &Identity) {
+    fn add(&mut self, event: notify::Result<Event>, target: &Target) {
         let event = match event {
             Ok(event) => event,
             Err(error) => {
@@ -158,7 +215,7 @@ impl Batch {
             return;
         }
         for path in event.paths {
-            match classify(&path, identity) {
+            match classify(&path, target) {
                 Relevance::Metadata => self.wake = true,
                 Relevance::Worktree => {
                     self.paths.insert(path);
@@ -168,7 +225,7 @@ impl Batch {
         }
     }
 
-    async fn send(self, identity: &Identity, changes: &mpsc::Sender<Result<(), Error>>) {
+    async fn send(self, target: &Target, changes: &mpsc::Sender<Result<(), Error>>) {
         if let Some(error) = self.error {
             send(changes, Err(error));
             return;
@@ -179,7 +236,7 @@ impl Batch {
             }
             return;
         }
-        let ignored = match &identity.checkout {
+        let ignored = match &target.identity.checkout {
             Some(root) => match ignored_paths(root, &self.paths).await {
                 Ok(ignored) => ignored,
                 Err(error) => {
@@ -222,9 +279,12 @@ async fn ignored_paths(root: &Path, paths: &HashSet<PathBuf>) -> Result<HashSet<
             .stdout
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
-            .map(crate::bytes_path)
+            .map(bytes_path)
             .collect()),
         Some(1) => Ok(HashSet::new()),
+        Some(128) if String::from_utf8_lossy(&output.stderr).contains("is in submodule") => {
+            Ok(HashSet::new())
+        }
         _ => Err(failure(&git, &output.stderr)),
     }
 }
@@ -234,7 +294,7 @@ async fn change_loop(
     mut events: mpsc::UnboundedReceiver<notify::Result<Event>>,
     changes: mpsc::Sender<Result<(), Error>>,
     debounce: Duration,
-    identity: Identity,
+    target: Target,
 ) {
     loop {
         if changes.is_closed() {
@@ -251,7 +311,7 @@ async fn change_loop(
         let started = Instant::now();
         let mut last = started;
         let mut batch = Batch::default();
-        batch.add(first, &identity);
+        batch.add(first, &target);
         loop {
             let deadline = (started + debounce.saturating_mul(4)).min(last + debounce);
             tokio::select! {
@@ -263,10 +323,10 @@ async fn change_loop(
                         return;
                     };
                     last = Instant::now();
-                    batch.add(event, &identity);
+                    batch.add(event, &target);
                 }
             }
         }
-        batch.send(&identity, &changes).await;
+        batch.send(&target, &changes).await;
     }
 }
