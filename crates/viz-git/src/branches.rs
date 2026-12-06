@@ -1,13 +1,13 @@
 //! Branches and the linked worktree registry.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
 };
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Repository, command, run, run_optional, trim_newline};
+use crate::{Error, Repository, command, run, trim_newline};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
@@ -43,7 +43,7 @@ pub enum WorktreeRemoval {
 #[derive(Debug, Default)]
 struct Refs {
     branches: Vec<Branch>,
-    default_heads: HashMap<String, String>,
+    default: Option<String>,
 }
 
 pub async fn branches(repo: &Repository, cancel: &CancellationToken) -> Result<Branches, Error> {
@@ -53,17 +53,23 @@ pub async fn branches(repo: &Repository, cancel: &CancellationToken) -> Result<B
     let current = repo.identity.checkout.as_deref();
     let elsewhere = worktrees
         .iter()
-        .filter(|entry| current != Some(normalized(&entry.path).as_path()))
+        .filter(|entry| current != Some(entry.path.as_path()))
         .filter_map(|entry| entry.branch.clone())
         .collect::<HashSet<_>>();
     let Refs {
         mut branches,
-        default_heads,
+        default,
     } = refs;
     for branch in &mut branches {
         branch.checked_out_elsewhere = !branch.remote && elsewhere.contains(&branch.name);
     }
-    let default = default_branch(&default_heads, configured, &branches);
+    let default = default.or_else(|| {
+        configured.filter(|name| {
+            branches
+                .iter()
+                .any(|branch| !branch.remote && &branch.name == name)
+        })
+    });
     Ok(Branches {
         entries: branches,
         default,
@@ -87,21 +93,14 @@ pub async fn add_worktree_from(
     base: &str,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    validate_branch(repo, branch, cancel).await?;
     if !path.is_absolute() {
         return Err(Error::Invalid("absolute worktree path"));
-    }
-    if branch_exists(repo, branch, cancel).await? {
-        return Err(Error::Invalid("branch already exists"));
     }
     let mut git = command(repo.open_path());
     git.args(["worktree", "add", "-b", branch, "--"])
         .arg(path)
         .arg(base);
-    if let Err(error) = run(git, cancel).await {
-        rollback(repo, path, branch).await;
-        return Err(error);
-    }
+    run(git, cancel).await?;
     Ok(())
 }
 
@@ -110,13 +109,6 @@ pub async fn discard_branch(
     branch: &str,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    let worktrees = worktrees(repo, cancel).await?;
-    if worktrees
-        .iter()
-        .any(|worktree| worktree.branch.as_deref() == Some(branch))
-    {
-        return Err(Error::Invalid("branch checked out in a worktree"));
-    }
     let mut git = command(repo.open_path());
     git.args(["branch", "-D", "--", branch]);
     run(git, cancel).await?;
@@ -129,67 +121,20 @@ pub async fn remove_worktree_with(
     mode: WorktreeRemoval,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    let path = tokio::fs::canonicalize(path).await?;
-    let target = Repository::discover(&path, cancel).await?;
-    let identity = target.identity();
-    if !identity.linked
-        || identity.common_dir != repo.identity.common_dir
-        || identity.checkout.as_deref() != Some(path.as_path())
-    {
-        return Err(Error::Invalid("linked worktree"));
-    }
     if mode == WorktreeRemoval::Clean {
-        target.require_clean(cancel).await?;
+        Repository::discover(path, cancel)
+            .await?
+            .require_clean(cancel)
+            .await?;
     }
     let mut git = command(repo.open_path());
     git.args(["worktree", "remove"]);
     if mode == WorktreeRemoval::Discard {
         git.arg("--force");
     }
-    git.arg("--").arg(&path);
+    git.arg("--").arg(path);
     run(git, cancel).await?;
     Ok(())
-}
-
-async fn validate_branch(
-    repo: &Repository,
-    branch: &str,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
-    let mut git = command(repo.open_path());
-    git.args(["check-ref-format", "--branch", branch]);
-    match run(git, cancel).await {
-        Ok(_) => Ok(()),
-        Err(Error::Git { .. }) => Err(Error::Invalid("branch name")),
-        Err(error) => Err(error),
-    }
-}
-
-async fn branch_exists(
-    repo: &Repository,
-    branch: &str,
-    cancel: &CancellationToken,
-) -> Result<bool, Error> {
-    let reference = format!("refs/heads/{branch}");
-    let mut git = command(repo.open_path());
-    git.args(["show-ref", "--verify", "--quiet", &reference]);
-    Ok(run_optional(git, cancel).await?.is_some())
-}
-
-async fn rollback(repo: &Repository, path: &Path, branch: &str) {
-    let cancel = CancellationToken::new();
-    let mut remove = command(repo.open_path());
-    remove
-        .args(["worktree", "remove", "--force", "--"])
-        .arg(path);
-    if let Err(error) = run(remove, &cancel).await {
-        tracing::warn!(path = %path.display(), %error, "rolling back a failed worktree add");
-    }
-    let mut delete = command(repo.open_path());
-    delete.args(["branch", "-D", "--", branch]);
-    if let Err(error) = run(delete, &cancel).await {
-        tracing::warn!(%branch, %error, "rolling back a failed worktree branch");
-    }
 }
 
 async fn for_each_ref(repo: &Repository, cancel: &CancellationToken) -> Result<Refs, Error> {
@@ -219,7 +164,7 @@ fn parse_refs(output: &[u8]) -> Result<Refs, Error> {
             return Err(Error::Invalid("git for-each-ref output"));
         };
         if !symref.is_empty() {
-            record_default(&mut refs.default_heads, name, symref);
+            record_default(&mut refs.default, name, symref);
             continue;
         }
         let remote = name.starts_with(b"refs/remotes/");
@@ -240,36 +185,19 @@ fn parse_refs(output: &[u8]) -> Result<Refs, Error> {
     Ok(refs)
 }
 
-fn record_default(defaults: &mut HashMap<String, String>, name: &[u8], symref: &[u8]) {
+fn record_default(default: &mut Option<String>, name: &[u8], symref: &[u8]) {
     let Some(remote) = name
         .strip_prefix(b"refs/remotes/")
         .and_then(|name| name.strip_suffix(b"/HEAD"))
     else {
         return;
     };
-    let remote = String::from_utf8_lossy(remote).into_owned();
-    let prefix = format!("refs/remotes/{remote}/");
-    if let Some(branch) = symref.strip_prefix(prefix.as_bytes()) {
-        defaults.insert(remote, String::from_utf8_lossy(branch).into_owned());
+    let prefix = format!("refs/remotes/{}/", String::from_utf8_lossy(remote));
+    if let Some(branch) = symref.strip_prefix(prefix.as_bytes())
+        && (remote == b"origin" || default.is_none())
+    {
+        *default = Some(String::from_utf8_lossy(branch).into_owned());
     }
-}
-
-fn default_branch(
-    default_heads: &HashMap<String, String>,
-    configured: Option<String>,
-    branches: &[Branch],
-) -> Option<String> {
-    default_heads
-        .iter()
-        .min_by_key(|(remote, _)| (remote.as_str() != "origin", remote.as_str()))
-        .map(|(_, branch)| branch.clone())
-        .or_else(|| {
-            configured.filter(|name| {
-                branches
-                    .iter()
-                    .any(|branch| !branch.remote && &branch.name == name)
-            })
-        })
 }
 
 async fn configured_default(
@@ -311,8 +239,4 @@ fn parse_worktrees(output: &[u8]) -> Vec<Worktree> {
         entries.push(entry);
     }
     entries
-}
-
-fn normalized(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

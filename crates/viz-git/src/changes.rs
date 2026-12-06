@@ -568,15 +568,11 @@ impl Parser {
     }
 
     fn reset(&mut self) {
-        self.old = None;
-        self.new = None;
-        self.old_mode = None;
-        self.new_mode = None;
-        self.kind_hint = None;
-        self.binary = false;
-        self.hunks.clear();
-        self.hunk = None;
-        self.started = false;
+        let files = std::mem::take(&mut self.files);
+        *self = Self {
+            files,
+            ..Self::default()
+        };
     }
 }
 

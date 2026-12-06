@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, bytes_path, command, run, run_optional, trim_newline};
+use crate::{Error, bytes_path, command, run, trim_newline};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -68,13 +68,10 @@ pub async fn branch(
     cancel: &CancellationToken,
 ) -> Result<Option<String>, Error> {
     let mut git = command(repo.open_path());
-    git.args(["symbolic-ref", "--short", "-q", "HEAD"]);
-    let Some(output) = run_optional(git, cancel).await? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        String::from_utf8_lossy(trim_newline(&output)).into_owned(),
-    ))
+    git.args(["branch", "--show-current"]);
+    let output = run(git, cancel).await?;
+    let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+    Ok((!name.is_empty()).then_some(name))
 }
 
 /// Fast synchronous `HEAD` branch inspection without opening the repository or

@@ -246,23 +246,6 @@ async fn run(mut command: Command, cancel: &CancellationToken) -> Result<Vec<u8>
     }
 }
 
-/// Runs a command whose exit code 1 means "no value", as `symbolic-ref -q`
-/// and `show-ref --verify --quiet` do.
-async fn run_optional(
-    mut command: Command,
-    cancel: &CancellationToken,
-) -> Result<Option<Vec<u8>>, Error> {
-    let output = tokio::select! {
-        () = cancel.cancelled() => return Err(Error::Cancelled),
-        output = command.output() => output?,
-    };
-    match output.status.code() {
-        Some(0) => Ok(Some(output.stdout)),
-        Some(1) => Ok(None),
-        _ => Err(failure(&command, &output.stderr)),
-    }
-}
-
 /// Runs a command, reading at most `limit` stdout bytes. The flag reports
 /// whether more output was cut off.
 async fn run_limited(
@@ -309,15 +292,8 @@ fn failure(command: &Command, stderr: &[u8]) -> Error {
 }
 
 fn bytes_path(bytes: &[u8]) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt as _;
-        OsString::from_vec(bytes.to_vec()).into()
-    }
-    #[cfg(not(unix))]
-    {
-        String::from_utf8_lossy(bytes).into_owned().into()
-    }
+    use std::os::unix::ffi::OsStringExt as _;
+    OsString::from_vec(bytes.to_vec()).into()
 }
 
 fn trim_newline(bytes: &[u8]) -> &[u8] {
