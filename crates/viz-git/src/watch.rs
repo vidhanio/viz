@@ -5,6 +5,10 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,7 +20,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Identity, Repository, bytes_path, command, failure, read_bounded, run};
+use crate::{
+    BoundedRead, Error, Identity, Repository, bytes_path, command, failure, read_bounded, run,
+};
 
 /// Receives coalesced status invalidations while the watcher is alive.
 #[derive(Debug)]
@@ -57,22 +63,36 @@ impl Repository {
             identity: self.identity().clone(),
             submodules: submodules(self, cancel).await?,
         };
-        let watched_identity = target.identity.clone();
+        let specs = watch_paths(&target, cancel).await?;
+        let initial_paths = specs.iter().map(|spec| spec.path.clone()).collect();
+        let overflow = Arc::new(AtomicBool::new(false));
+        let callback_overflow = Arc::clone(&overflow);
         let (watcher, events) = tokio::task::spawn_blocking(move || {
-            let (callback, events) = mpsc::unbounded_channel();
-            let mut watcher = notify::recommended_watcher(move |event| {
-                if callback.send(event).is_err() {
-                    tracing::debug!("status watch receiver closed");
-                }
-            })?;
-            for root in roots(&watched_identity) {
-                watcher.watch(&root, RecursiveMode::Recursive)?;
+            let (callback, events) = mpsc::channel(EVENT_QUEUE);
+            let mut watcher =
+                notify::recommended_watcher(move |event| match callback.try_send(event) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        callback_overflow.store(true, Ordering::Release);
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        tracing::debug!("status watch receiver closed");
+                    }
+                })?;
+            for spec in specs {
+                watcher.watch(&spec.path, spec.mode)?;
             }
             Ok::<_, Error>((watcher, events))
         })
         .await??;
         let (changes, receiver) = mpsc::channel(1);
-        tokio::spawn(change_loop(watcher, events, changes, debounce, target));
+        let state = WatchState {
+            watcher,
+            watched: initial_paths,
+            target,
+            changes,
+        };
+        tokio::spawn(change_loop(state, events, debounce, overflow));
         Ok(StatusWatch { changes: receiver })
     }
 }
@@ -105,14 +125,100 @@ fn parse_submodules(output: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Watch the checkout, or the metadata directory for a bare repository. A
-/// linked worktree needs both.
-fn roots(identity: &Identity) -> Vec<PathBuf> {
-    match &identity.checkout {
-        Some(checkout) if identity.common_dir.starts_with(checkout) => vec![checkout.clone()],
-        Some(checkout) => vec![identity.common_dir.clone(), checkout.clone()],
-        None => vec![identity.common_dir.clone()],
+const EVENT_QUEUE: usize = 256;
+
+#[derive(Debug)]
+struct WatchSpec {
+    path: PathBuf,
+    mode: RecursiveMode,
+}
+
+async fn watch_paths(target: &Target, cancel: &CancellationToken) -> Result<Vec<WatchSpec>, Error> {
+    let mut paths = metadata_paths(&target.identity);
+    if let Some(checkout) = &target.identity.checkout {
+        paths.extend(checkout_paths(checkout, cancel).await?);
     }
+    let mut seen = HashSet::new();
+    paths.retain(|spec| seen.insert(spec.path.clone()));
+    Ok(paths)
+}
+
+fn metadata_paths(identity: &Identity) -> Vec<WatchSpec> {
+    let mut paths = vec![WatchSpec {
+        path: identity.common_dir.clone(),
+        mode: RecursiveMode::NonRecursive,
+    }];
+    let refs = identity.common_dir.join("refs");
+    if refs.is_dir() {
+        paths.push(WatchSpec {
+            path: refs,
+            mode: RecursiveMode::Recursive,
+        });
+    }
+    let info = identity.common_dir.join("info");
+    if info.is_dir() {
+        paths.push(WatchSpec {
+            path: info,
+            mode: RecursiveMode::NonRecursive,
+        });
+    }
+    let worktrees = identity.common_dir.join("worktrees");
+    if worktrees.is_dir() {
+        paths.push(WatchSpec {
+            path: worktrees.clone(),
+            mode: RecursiveMode::Recursive,
+        });
+    }
+    if identity.git_dir != identity.common_dir && !identity.git_dir.starts_with(&worktrees) {
+        paths.push(WatchSpec {
+            path: identity.git_dir.clone(),
+            mode: RecursiveMode::NonRecursive,
+        });
+    }
+    paths
+}
+
+async fn checkout_paths(root: &Path, cancel: &CancellationToken) -> Result<Vec<WatchSpec>, Error> {
+    let mut paths = vec![WatchSpec {
+        path: root.to_path_buf(),
+        mode: RecursiveMode::NonRecursive,
+    }];
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut entries = tokio::fs::read_dir(&directory).await?;
+        let mut children = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_type().await?.is_dir() && entry.file_name() != OsStr::new(".git") {
+                children.push(entry.path());
+            }
+        }
+        let relative = children
+            .iter()
+            .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
+            .collect::<HashSet<_>>();
+        let ignored = if relative.is_empty() {
+            HashSet::new()
+        } else {
+            ignored_paths(root, &relative).await?
+        };
+        for child in children {
+            let Ok(relative) = child.strip_prefix(root) else {
+                continue;
+            };
+            if ignored.contains(relative) {
+                continue;
+            }
+            pending.push(child.clone());
+            paths.push(WatchSpec {
+                path: child,
+                mode: RecursiveMode::NonRecursive,
+            });
+        }
+    }
+    Ok(paths)
 }
 
 #[derive(Debug)]
@@ -146,7 +252,7 @@ fn classify(path: &Path, target: &Target) -> Relevance {
         if target
             .submodules
             .iter()
-            .any(|submodule| path.starts_with(submodule))
+            .any(|submodule| relative.starts_with(submodule))
         {
             return Relevance::Metadata;
         }
@@ -202,6 +308,13 @@ fn metadata(path: &Path) -> Relevance {
 const MAX_IGNORE_PATHS: usize = 256;
 const MAX_IGNORE_BYTES: usize = 1024 * 1024;
 
+struct WatchState {
+    watcher: RecommendedWatcher,
+    watched: HashSet<PathBuf>,
+    target: Target,
+    changes: mpsc::Sender<Result<(), Error>>,
+}
+
 #[derive(Debug, Default)]
 struct Batch {
     paths: HashSet<PathBuf>,
@@ -243,36 +356,73 @@ impl Batch {
         }
     }
 
-    async fn send(self, target: &Target, changes: &mpsc::Sender<Result<(), Error>>) {
+    async fn send(self, state: &mut WatchState) {
         if let Some(error) = self.error {
-            send(changes, Err(error));
+            send(&state.changes, Err(error));
             return;
         }
         if self.paths.is_empty() {
             if self.wake {
-                send(changes, Ok(()));
+                send(&state.changes, Ok(()));
             }
             return;
         }
-        let ignored = match &target.identity.checkout {
+        let ignored = match &state.target.identity.checkout {
             Some(root) => {
                 let checked = tokio::select! {
                     biased;
-                    () = changes.closed() => return,
+                    () = state.changes.closed() => return,
                     checked = ignored_paths(root, &self.paths) => checked,
                 };
                 match checked {
                     Ok(ignored) => ignored,
                     Err(error) => {
-                        send(changes, Err(error));
+                        send(&state.changes, Err(error));
                         return;
                     }
                 }
             }
             None => HashSet::new(),
         };
+        watch_new_directories(&self.paths, &ignored, state).await;
         if self.wake || self.paths.iter().any(|path| !ignored.contains(path)) {
-            send(changes, Ok(()));
+            send(&state.changes, Ok(()));
+        }
+    }
+}
+
+async fn watch_new_directories(
+    paths: &HashSet<PathBuf>,
+    ignored: &HashSet<PathBuf>,
+    state: &mut WatchState,
+) {
+    for path in paths {
+        if ignored.contains(path) || state.watched.contains(path) {
+            continue;
+        }
+        let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let cancel = CancellationToken::new();
+        let specs = match checkout_paths(path, &cancel).await {
+            Ok(specs) => specs,
+            Err(error) => {
+                tracing::debug!(%error, path = %path.display(), "failed to scan new directory");
+                continue;
+            }
+        };
+        for spec in specs {
+            if state.watched.contains(&spec.path) {
+                continue;
+            }
+            if let Err(error) = state.watcher.watch(&spec.path, spec.mode) {
+                tracing::debug!(%error, path = %spec.path.display(), "failed to watch new directory");
+            } else {
+                state.watched.insert(spec.path);
+            }
         }
     }
 }
@@ -308,13 +458,23 @@ async fn ignored_paths(root: &Path, paths: &HashSet<PathBuf>) -> Result<HashSet<
         }
         stdin.shutdown().await
     };
-    let read_stdout = async move { read_bounded(stdout, MAX_IGNORE_BYTES).await };
-    let read_stderr = async move {
-        let (stderr, _) = read_bounded(stderr, crate::MAX_ERROR_CHARS * 4).await?;
-        Ok::<_, std::io::Error>(stderr)
-    };
-    let ((), (stdout, truncated), stderr, status) =
-        tokio::try_join!(write, read_stdout, read_stderr, child.wait())?;
+    let (write, stdout, stderr, status) = tokio::join!(
+        write,
+        read_bounded(stdout, MAX_IGNORE_BYTES),
+        read_bounded(stderr, crate::MAX_ERROR_CHARS * 4),
+        child.wait(),
+    );
+    let status = status?;
+    let BoundedRead {
+        bytes: stdout,
+        truncated,
+    } = stdout?;
+    let BoundedRead { bytes: stderr, .. } = stderr?;
+    match write {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => return Err(error.into()),
+    }
     if truncated {
         return Ok(HashSet::new());
     }
@@ -333,19 +493,21 @@ async fn ignored_paths(root: &Path, paths: &HashSet<PathBuf>) -> Result<HashSet<
 }
 
 async fn change_loop(
-    _watcher: RecommendedWatcher,
-    mut events: mpsc::UnboundedReceiver<notify::Result<Event>>,
-    changes: mpsc::Sender<Result<(), Error>>,
+    mut state: WatchState,
+    mut events: mpsc::Receiver<notify::Result<Event>>,
     debounce: Duration,
-    target: Target,
+    overflow: Arc<AtomicBool>,
 ) {
     loop {
-        if changes.is_closed() {
+        if state.changes.is_closed() {
             return;
+        }
+        if overflow.swap(false, Ordering::AcqRel) {
+            send(&state.changes, Ok(()));
         }
         let first = tokio::select! {
             biased;
-            () = changes.closed() => return,
+            () = state.changes.closed() => return,
             event = events.recv() => event,
         };
         let Some(first) = first else {
@@ -354,22 +516,25 @@ async fn change_loop(
         let started = Instant::now();
         let mut last = started;
         let mut batch = Batch::default();
-        batch.add(first, &target);
+        batch.add(first, &state.target);
         loop {
             let deadline = (started + debounce.saturating_mul(4)).min(last + debounce);
             tokio::select! {
                 biased;
-                () = changes.closed() => return,
+                () = state.changes.closed() => return,
                 () = tokio::time::sleep_until(deadline) => break,
                 event = events.recv() => {
                     let Some(event) = event else {
                         return;
                     };
                     last = Instant::now();
-                    batch.add(event, &target);
+                    batch.add(event, &state.target);
                 }
             }
         }
-        batch.send(&target, &changes).await;
+        if overflow.swap(false, Ordering::AcqRel) {
+            batch.wake = true;
+        }
+        batch.send(&mut state).await;
     }
 }

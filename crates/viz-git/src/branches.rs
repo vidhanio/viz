@@ -13,9 +13,7 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    Error, Repository, bytes_path, command, failure, output, read_bounded, run, trim_newline,
-};
+use crate::{Error, Repository, bytes_path, command, failure, read_bounded, run, trim_newline};
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
 const HOOK_DIAGNOSTIC_LIMIT: usize = crate::MAX_ERROR_CHARS * 4;
@@ -123,12 +121,21 @@ impl Repository {
             return Err(Error::Invalid("absolute worktree path"));
         }
         let base_oid = resolve_base(self, base, cancel).await?;
-        if !claim_branch(self, branch, &base_oid, cancel).await? {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let claimed = claim_branch(self, branch, &base_oid).await?;
+        if cancel.is_cancelled() {
+            if claimed {
+                rollback_claim(self, branch, &base_oid).await;
+            }
+            return Err(Error::Cancelled);
+        }
+        if !claimed {
             return Err(Error::Invalid("branch already exists"));
         }
         if let Err(error) = reserve_path(path).await {
-            let cancel = CancellationToken::new();
-            delete_branch(self, branch, &base_oid, &cancel).await;
+            rollback_claim(self, branch, &base_oid).await;
             return Err(error);
         }
         let result = async {
@@ -207,18 +214,18 @@ async fn resolve_base(
     Ok(oid)
 }
 
-async fn claim_branch(
-    repo: &Repository,
-    branch: &str,
-    base_oid: &str,
-    cancel: &CancellationToken,
-) -> Result<bool, Error> {
-    if cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
+// Claiming runs without cancellation so a completed update can be rolled
+// back by reference value instead of being left behind as unconfirmed work.
+async fn claim_branch(repo: &Repository, branch: &str, base_oid: &str) -> Result<bool, Error> {
     let mut git = command(repo.open_path());
-    git.args(["update-ref", &branch_ref(branch), base_oid, ""]);
-    let output = output(&mut git, cancel).await?;
+    git.args([
+        "update-ref",
+        "--no-deref",
+        &branch_ref(branch),
+        base_oid,
+        "",
+    ]);
+    let output = git.output().await?;
     if output.status.success() {
         return Ok(true);
     }
@@ -257,6 +264,11 @@ async fn add_worktree(
 async fn rollback_add(repo: &Repository, path: &Path, branch: &str, base_oid: &str) {
     let cancel = CancellationToken::new();
     remove_worktree(repo, path, &cancel).await;
+    rollback_claim(repo, branch, base_oid).await;
+}
+
+async fn rollback_claim(repo: &Repository, branch: &str, base_oid: &str) {
+    let cancel = CancellationToken::new();
     delete_branch(repo, branch, base_oid, &cancel).await;
 }
 
@@ -280,9 +292,15 @@ async fn delete_branch(
     cancel: &CancellationToken,
 ) {
     let mut git = command(repo.open_path());
-    git.args(["update-ref", "-d", &branch_ref(branch), base_oid]);
+    git.args([
+        "update-ref",
+        "--no-deref",
+        "-d",
+        &branch_ref(branch),
+        base_oid,
+    ]);
     if let Err(error) = run(git, cancel).await {
-        tracing::warn!(%error, "failed to delete claimed branch after add failure");
+        tracing::warn!(%error, "failed to delete claimed branch");
     }
 }
 
@@ -337,30 +355,28 @@ async fn run_hook(git: Command, cancel: &CancellationToken) -> Result<HookResult
         .stderr()
         .take()
         .ok_or(Error::Invalid("git stderr pipe"))?;
-    let reader = tokio::spawn(async move {
-        let (stderr, _) = read_bounded(stderr, HOOK_DIAGNOSTIC_LIMIT).await?;
-        Ok::<_, std::io::Error>(stderr)
-    });
-    let status = tokio::select! {
+    let completed = tokio::select! {
         biased;
         () = cancel.cancelled() => {
             stop_hook(&mut child).await;
-            reader.abort();
             return Err(Error::Cancelled);
         }
-        result = tokio::time::timeout(HOOK_TIMEOUT, child.wait()) => {
-            let Ok(status) = result else {
-                stop_hook(&mut child).await;
-                reader.abort();
-                return Err(Error::Hook(format!(
-                    "timed out after {} seconds",
-                    HOOK_TIMEOUT.as_secs()
-                )));
-            };
-            status?
-        }
+        result = tokio::time::timeout(HOOK_TIMEOUT, async {
+            let (status, stderr) = tokio::try_join!(
+                child.wait(),
+                read_bounded(stderr, HOOK_DIAGNOSTIC_LIMIT),
+            )?;
+            Ok::<_, std::io::Error>((status, stderr.bytes))
+        }) => result,
     };
-    let stderr = reader.await??;
+    let Ok(completed) = completed else {
+        stop_hook(&mut child).await;
+        return Err(Error::Hook(format!(
+            "timed out after {} seconds",
+            HOOK_TIMEOUT.as_secs()
+        )));
+    };
+    let (status, stderr) = completed?;
     Ok(HookResult { status, stderr })
 }
 

@@ -141,26 +141,32 @@ async fn bounded(
             read_bounded(stdout, limit),
             read_bounded(stderr, MAX_ERROR_CHARS * 4),
         )?;
-        Ok::<_, std::io::Error>((stdout.0, stdout.1, stderr.0))
+        Ok::<_, std::io::Error>((stdout, stderr))
     };
     let (read, status) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(Error::Cancelled),
         result = async { tokio::join!(read, child.wait()) } => result,
     };
-    let (stdout, truncated, stderr) = read?;
+    let (stdout, stderr) = read?;
     Ok(BoundedOutput {
-        stdout,
-        truncated,
-        stderr,
+        stdout: stdout.bytes,
+        truncated: stdout.truncated,
+        stderr: stderr.bytes,
         status: status?,
     })
+}
+
+#[derive(Debug)]
+pub(crate) struct BoundedRead {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 
 pub(crate) async fn read_bounded<R: AsyncRead + Unpin>(
     pipe: R,
     limit: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
+) -> std::io::Result<BoundedRead> {
     let mut buffer = Vec::new();
     let mut pipe = pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1));
     pipe.read_to_end(&mut buffer).await?;
@@ -168,7 +174,10 @@ pub(crate) async fn read_bounded<R: AsyncRead + Unpin>(
     buffer.truncate(limit);
     let mut rest = pipe.into_inner();
     tokio::io::copy(&mut rest, &mut tokio::io::sink()).await?;
-    Ok((buffer, truncated))
+    Ok(BoundedRead {
+        bytes: buffer,
+        truncated,
+    })
 }
 
 fn failure(command: &Command, stderr: &[u8]) -> Error {
