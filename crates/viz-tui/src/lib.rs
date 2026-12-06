@@ -76,6 +76,7 @@ struct Running {
     app: App,
     events: mpsc::UnboundedReceiver<SessionEvent>,
     updates: mpsc::UnboundedReceiver<(viz_client::core::SessionId, Update)>,
+    prompt: Option<String>,
 }
 
 async fn setup(start: Start) -> Result<Running, TuiError> {
@@ -125,13 +126,11 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
         start.resume_latest,
     );
     app.open(thread, start.pick);
-    if let Some(prompt) = start.prompt {
-        app.submit_text(&prompt);
-    }
     Ok(Running {
         app,
         events,
         updates: updates_rx,
+        prompt: start.prompt,
     })
 }
 
@@ -144,9 +143,13 @@ pub async fn run(start: Start) -> Result<(), TuiError> {
         mut app,
         events,
         updates,
+        prompt,
     } = setup(start).await?;
     theme::detect();
     let mut terminal = Terminal::enter()?;
+    if let Some(prompt) = prompt {
+        app.submit_text(&prompt);
+    }
     let result = Session {
         app: &mut app,
         terminal: &mut terminal,
@@ -155,7 +158,7 @@ pub async fn run(start: Start) -> Result<(), TuiError> {
     }
     .run()
     .await;
-    let final_rows = view::final_transcript(&app, terminal.width());
+    let final_rows = view::final_transcript(&mut app, terminal.width());
     terminal.leave(final_rows, &[])?;
     result
 }
@@ -252,11 +255,7 @@ impl Session<'_> {
                 () = tokio::time::sleep(FRAME.saturating_sub(drawn.elapsed())), if dirty => {}
                 () = sleep_until(app::draft::draft_due(self.app)) => app::draft::flush_draft(self.app),
             }
-            let (next, quit) = self.action(action, input).await?;
-            input = next;
-            if quit {
-                return Ok(());
-            }
+            input = self.action(action, input).await?;
             dirty = true;
         }
     }
@@ -265,12 +264,8 @@ impl Session<'_> {
         &mut self,
         action: Action,
         input: EventStream,
-    ) -> Result<(EventStream, bool), TuiError> {
+    ) -> Result<EventStream, TuiError> {
         match action {
-            Action::Quit => {
-                self.save_draft_before_quit().await;
-                Ok((input, true))
-            }
             Action::Edit(text) => {
                 drop(input);
                 let edited = self.edit(&text).await;
@@ -281,7 +276,7 @@ impl Session<'_> {
                         .app
                         .on_failed("open the editor", &viz_client::report(&error)),
                 }
-                Ok((EventStream::new(), false))
+                Ok(EventStream::new())
             }
             Action::PasteClipboard => {
                 drop(input);
@@ -289,9 +284,9 @@ impl Session<'_> {
                 let content = attachments::read_clipboard(remaining, self.app.ctx.same_host).await;
                 self.app.on_clipboard(content);
                 app::draft::track_draft(self.app);
-                Ok((EventStream::new(), false))
+                Ok(EventStream::new())
             }
-            Action::None => Ok((input, false)),
+            Action::None => Ok(input),
         }
     }
 

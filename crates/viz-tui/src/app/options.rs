@@ -12,8 +12,8 @@ use viz_client::{
 };
 use viz_transcript::present;
 
-use super::{App, Choice, Pick, THREADS, Update};
-use crate::picker::{Item, Picker, truncate};
+use super::{App, Choice, Pick, THREADS, Update, Waiting};
+use crate::picker::{Item, Picker, TabMode, truncate};
 
 pub const HARNESS_MODELS: &str = "Harness & Model";
 
@@ -247,7 +247,7 @@ pub(super) fn open_harness_model_picker(app: &mut App) {
     app.model_tab = active;
     let items = harness_model_items(app, active);
     let picker = if tabs.len() > 2 {
-        Picker::new(HARNESS_MODELS, items).with_tabs(tabs, active)
+        Picker::new(HARNESS_MODELS, items).with_tabs(TabMode::Models, tabs, active)
     } else {
         Picker::new(HARNESS_MODELS, items)
     };
@@ -834,10 +834,12 @@ fn import_item(app: &App, session: &HarnessSession) -> Item<Choice> {
 
 pub fn open_environments(app: &mut App) {
     if app.environments.is_empty() {
+        app.waiting = Waiting::Environments;
         app.fetch_environments();
         app.flash("Loading environments…");
         return;
     }
+    app.waiting = Waiting::None;
     let items: Vec<Item<Choice>> = app
         .environments
         .iter()
@@ -964,7 +966,7 @@ pub fn open_threads(app: &mut App) {
     app.resume_view = views[active_tab];
     let tabs: Vec<String> = views.iter().map(|v| v.label().to_owned()).collect();
     let items = resume_items(app, app.resume_view);
-    app.pick = Some(Picker::new(THREADS, items).with_tabs(tabs, active_tab));
+    app.pick = Some(Picker::new(THREADS, items).with_tabs(TabMode::Threads, tabs, active_tab));
 }
 
 pub(super) fn resume_items(app: &App, view: ResumeView) -> Vec<Item<Choice>> {
@@ -1072,22 +1074,26 @@ pub(super) fn cycle_tab(app: &mut App, backwards: bool) {
     let next =
         usize::try_from((pick.active_tab.cast_signed() + delta).rem_euclid(count.cast_signed()))
             .unwrap_or(0);
-    let title = pick.title.clone();
+    let mode = pick.mode;
     pick.active_tab = next;
-    if title == THREADS {
-        let views = resume_views(app);
-        if let Some(&view) = views.get(next) {
-            app.resume_view = view;
-            let items = resume_items(app, view);
+    match mode {
+        TabMode::None => {}
+        TabMode::Threads => {
+            let views = resume_views(app);
+            if let Some(&view) = views.get(next) {
+                app.resume_view = view;
+                let items = resume_items(app, view);
+                if let Some(pick) = &mut app.pick {
+                    pick.replace_items(items);
+                }
+            }
+        }
+        TabMode::Models => {
+            app.model_tab = next;
+            let items = harness_model_items(app, next);
             if let Some(pick) = &mut app.pick {
                 pick.replace_items(items);
             }
-        }
-    } else if title == HARNESS_MODELS {
-        app.model_tab = next;
-        let items = harness_model_items(app, next);
-        if let Some(pick) = &mut app.pick {
-            pick.replace_items(items);
         }
     }
 }

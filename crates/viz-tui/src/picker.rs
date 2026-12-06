@@ -5,6 +5,14 @@ use super::theme;
 
 const VISIBLE: usize = 10;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabMode {
+    #[default]
+    None,
+    Threads,
+    Models,
+}
+
 #[derive(Debug, Clone)]
 pub struct Item<T> {
     pub label: String,
@@ -16,6 +24,7 @@ pub struct Item<T> {
 #[derive(Debug)]
 pub struct Picker<T> {
     pub title: String,
+    pub mode: TabMode,
     pub tabs: Vec<String>,
     pub active_tab: usize,
     pub items: Vec<Item<T>>,
@@ -29,6 +38,7 @@ impl<T> Picker<T> {
         let selected = items.iter().position(|item| item.current).unwrap_or(0);
         let mut picker = Self {
             title: title.into(),
+            mode: TabMode::None,
             tabs: Vec::new(),
             active_tab: 0,
             matches: (0..items.len()).collect(),
@@ -40,7 +50,8 @@ impl<T> Picker<T> {
         picker
     }
 
-    pub fn with_tabs(mut self, tabs: Vec<String>, active_tab: usize) -> Self {
+    pub fn with_tabs(mut self, mode: TabMode, tabs: Vec<String>, active_tab: usize) -> Self {
+        self.mode = mode;
         self.tabs = tabs;
         self.active_tab = active_tab;
         self

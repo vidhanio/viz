@@ -72,7 +72,7 @@ pub const HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+c", "Clear the prompt; press twice to quit"),
     ("ctrl+d", "Quit when the prompt is empty"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
-    ("ctrl+v", "Paste an image or file from the clipboard"),
+    ("ctrl+v", "Paste text or file paths from the clipboard"),
     ("shift+tab", "Cycle the thinking level"),
     ("ctrl+p", "Cycle the model"),
     ("ctrl+l", "Choose harness and model"),

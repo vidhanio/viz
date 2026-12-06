@@ -38,6 +38,15 @@ struct Note {
     lines: Vec<Line<'static>>,
 }
 
+#[derive(Debug)]
+struct CachedRows {
+    revision: u64,
+    width: u16,
+    options: render::Options,
+    cwd: Option<String>,
+    rows: Vec<RenderedRow>,
+}
+
 #[derive(Clone, Copy)]
 pub enum Render<'a> {
     Committed,
@@ -48,6 +57,7 @@ pub enum Render<'a> {
 pub struct Transcript {
     core: ClientTranscript,
     notes: Vec<Note>,
+    rendered: std::collections::HashMap<String, CachedRows>,
     requested_hydrates: std::collections::HashMap<EntryId, u64>,
     history: History,
     older: Vec<Entry>,
@@ -178,7 +188,7 @@ impl Transcript {
     }
 
     pub fn render_rows(
-        &self,
+        &mut self,
         width: u16,
         options: render::Options,
         cwd: Option<&str>,
@@ -186,35 +196,43 @@ impl Transcript {
     ) -> Vec<RenderedRow> {
         let include_live = matches!(view, Render::Live(_));
         let mut out = Vec::new();
-        for note in self.notes.iter().filter(|note| note.after.is_none()) {
-            push_lines(&mut out, &note.lines, width);
-        }
+        push_notes(&mut out, &self.notes, None, width);
         let history_len = if include_live {
             self.core.displayed_history().len()
         } else {
             self.core.items.len()
         };
         for index in 0..history_len {
-            let item = &self.core.items[index];
-            let lines = render::item(item, options, cwd, width);
-            push_lines(&mut out, &lines, width);
-            for note in self
-                .notes
-                .iter()
-                .filter(|note| note.after.as_deref() == Some(item.key()))
-            {
-                push_lines(&mut out, &note.lines, width);
+            let key = self.core.items[index].key().to_owned();
+            let revision = self.core.item_rev(index);
+            let cached = self.rendered.get(&key).is_some_and(|cached| {
+                cached.revision == revision
+                    && cached.width == width
+                    && cached.options == options
+                    && cached.cwd.as_deref() == cwd
+            });
+            if cached {
+                push_rows(&mut out, &self.rendered[&key].rows);
+            } else {
+                let lines = render::item(&self.core.items[index], options, cwd, width);
+                let rows = encode_rows(&wrap::lines(&lines, width), width);
+                push_rows(&mut out, &rows);
+                self.rendered.insert(
+                    key.clone(),
+                    CachedRows {
+                        revision,
+                        width,
+                        options,
+                        cwd: cwd.map(str::to_owned),
+                        rows,
+                    },
+                );
             }
+            push_notes(&mut out, &self.notes, Some(&key), width);
         }
         if include_live && history_len < self.core.items.len() {
             let hidden = self.core.items[history_len].key();
-            for note in self
-                .notes
-                .iter()
-                .filter(|note| note.after.as_deref() == Some(hidden))
-            {
-                push_lines(&mut out, &note.lines, width);
-            }
+            push_notes(&mut out, &self.notes, Some(hidden), width);
         }
         if let Render::Live(pending_prompt) = view {
             if let Some(prompt) = pending_prompt {
@@ -229,16 +247,26 @@ impl Transcript {
     }
 }
 
+fn push_notes(out: &mut Vec<RenderedRow>, notes: &[Note], after: Option<&str>, width: u16) {
+    for note in notes.iter().filter(|note| note.after.as_deref() == after) {
+        push_lines(out, &note.lines, width);
+    }
+}
+
 fn push_lines(out: &mut Vec<RenderedRow>, lines: &[Line<'_>], width: u16) {
     if lines.is_empty() {
         return;
     }
     let rows = encode_rows(&wrap::lines(lines, width), width);
+    push_rows(out, &rows);
+}
+
+fn push_rows(out: &mut Vec<RenderedRow>, rows: &[RenderedRow]) {
     if rows.is_empty() {
         return;
     }
     if !out.is_empty() {
         out.push(RenderedRow::blank());
     }
-    out.extend(rows);
+    out.extend_from_slice(rows);
 }

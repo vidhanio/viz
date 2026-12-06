@@ -49,7 +49,7 @@ use super::{
     completion::{self, Action as CompletionAction, Completion},
     editor::{Editor, Trigger},
     osc,
-    picker::Picker,
+    picker::{Picker, TabMode},
     render, theme,
     transcript::{Ingested, Transcript},
 };
@@ -70,7 +70,6 @@ pub use viz_client::placement::LaunchSettings as Settings;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
-    Quit,
     Edit(String),
     PasteClipboard,
 }
@@ -206,20 +205,6 @@ pub struct Answering {
     pub error: Option<String>,
 }
 
-enum PickUpdate {
-    Worktrees(Vec<Worktree>),
-    Branches {
-        branches: Vec<GitBranch>,
-        default: Option<String>,
-    },
-    Dirty(String),
-    Sessions(options::ImportPage),
-    Search {
-        query: String,
-        hits: Vec<SearchHit>,
-    },
-}
-
 pub struct Connect {
     pub session: viz_client::core::SessionId,
     pub environments: Vec<Environment>,
@@ -248,6 +233,7 @@ pub struct App {
     pub transcript: Transcript,
     pub editor: Editor,
     pub pick: Option<Pick>,
+    pub waiting: Waiting,
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
     pub loading_request: Option<HarnessRequestId>,
@@ -274,6 +260,7 @@ pub struct App {
     pub last_answer: Option<String>,
     pub cost: Option<UsageCost>,
     pub notice: Option<(String, Instant)>,
+    pub title_shown: Option<String>,
     pub editor_width: u16,
     pub draft: draft::DraftState,
     pub handle: SessionHandle,
@@ -298,6 +285,13 @@ pub enum Quit {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Waiting {
+    #[default]
+    None,
+    Environments,
+}
+
 impl App {
     pub fn new(
         ctx: Context,
@@ -317,6 +311,7 @@ impl App {
             transcript: Transcript::default(),
             editor: Editor::default(),
             pick: None,
+            waiting: Waiting::None,
             completion: None,
             answering: None,
             loading_request: None,
@@ -346,6 +341,7 @@ impl App {
             last_answer: None,
             cost: None,
             notice: None,
+            title_shown: None,
             editor_width: 80,
             draft: draft::DraftState::default(),
             handle,
@@ -428,7 +424,7 @@ impl App {
                 if self
                     .pick
                     .as_ref()
-                    .is_some_and(|picker| picker.title == THREADS)
+                    .is_some_and(|picker| picker.mode == TabMode::Threads)
                 {
                     options::open_threads(self);
                 }
@@ -675,15 +671,13 @@ impl App {
                 entry,
                 data,
             } => self.on_hydrated(thread, entry, data),
-            Update::Worktrees(worktrees) => self.on_picker_update(PickUpdate::Worktrees(worktrees)),
+            Update::Worktrees(worktrees) => options::pick_worktree(self, &worktrees),
             Update::Branches { branches, default } => {
-                self.on_picker_update(PickUpdate::Branches { branches, default });
+                options::pick_branches(self, branches, default.as_deref());
             }
-            Update::WorktreeDirty { path } => self.on_picker_update(PickUpdate::Dirty(path)),
-            Update::HarnessSessions(page) => self.on_picker_update(PickUpdate::Sessions(page)),
-            Update::Search { query, hits } => {
-                self.on_picker_update(PickUpdate::Search { query, hits });
-            }
+            Update::WorktreeDirty { path } => options::confirm_force_remove_worktree(self, path),
+            Update::HarnessSessions(page) => options::show_import_sessions(self, page),
+            Update::Search { query, hits } => options::pick_search(self, &query, hits),
             Update::WorktreeRemoved { path } => {
                 self.say(Line::styled(
                     format!("Removed worktree {path}"),
@@ -704,18 +698,6 @@ impl App {
     fn on_diff(&mut self, thread: ThreadId, diff: &GitDiff) {
         if self.thread == Some(thread) {
             command::show_patches(self, diff);
-        }
-    }
-
-    fn on_picker_update(&mut self, update: PickUpdate) {
-        match update {
-            PickUpdate::Worktrees(worktrees) => options::pick_worktree(self, &worktrees),
-            PickUpdate::Branches { branches, default } => {
-                options::pick_branches(self, branches, default.as_deref());
-            }
-            PickUpdate::Dirty(path) => options::confirm_force_remove_worktree(self, path),
-            PickUpdate::Sessions(page) => options::show_import_sessions(self, page),
-            PickUpdate::Search { query, hits } => options::pick_search(self, &query, hits),
         }
     }
 
@@ -743,11 +725,8 @@ impl App {
     }
 
     fn on_environments(&mut self, environments: Vec<Environment>) {
-        let open = self.environments.is_empty()
-            && self
-                .notice
-                .as_ref()
-                .is_some_and(|(message, _)| message == "Loading environments…");
+        let open = self.waiting == Waiting::Environments;
+        self.waiting = Waiting::None;
         self.environments = environments;
         if open {
             options::open_environments(self);
@@ -792,6 +771,7 @@ impl App {
 
     fn open_pending(&mut self) {
         let Some(thread) = self.thread else {
+            self.loading_request = None;
             self.answering = None;
             return;
         };
@@ -803,9 +783,8 @@ impl App {
         let id = request.id;
         let Some(body) = request.body.inline().cloned() else {
             self.answering = None;
-            if self.loading_request != Some(id) {
+            if self.loading_request != Some(id) && self.fetch_request_body(thread, id) {
                 self.loading_request = Some(id);
-                self.fetch_request_body(thread, id);
             }
             return;
         };
@@ -833,10 +812,13 @@ impl App {
         request: HarnessRequestId,
         body: Result<RequestBody, String>,
     ) {
-        if self.thread != Some(thread) || self.loading_request != Some(request) {
+        if self.loading_request != Some(request) {
             return;
         }
         self.loading_request = None;
+        if self.thread != Some(thread) {
+            return;
+        }
         match body {
             Ok(body) => {
                 if let Some(stored) = self.state.as_mut().and_then(|state| {
@@ -916,7 +898,10 @@ impl App {
         let title = self
             .title()
             .map_or_else(|| "viz".to_owned(), |title| format!("viz · {title}"));
-        out.push(osc::title(&title));
+        if self.title_shown.as_deref() != Some(title.as_str()) {
+            out.push(osc::title(&title));
+            self.title_shown = Some(title);
+        }
         out
     }
 
@@ -990,18 +975,33 @@ impl App {
         });
     }
 
-    fn fetch_request_body(&mut self, thread: ThreadId, request: HarnessRequestId) {
-        self.fetch("load the question", move |client| async move {
-            let body = match client.get_request_body(thread, request).await {
-                Ok(body) => Ok(body),
-                Err(error) => Err(viz_client::report(&error)),
-            };
-            Ok(Update::RequestBody {
-                thread,
-                request,
-                body,
-            })
+    fn fetch_request_body(&mut self, thread: ThreadId, request: HarnessRequestId) -> bool {
+        let Some(live) = self.live() else {
+            self.on_failed("load the question", "not connected");
+            return false;
+        };
+        let updates = self.updates.clone();
+        tokio::spawn(async move {
+            let body = live
+                .client
+                .get_request_body(thread, request)
+                .await
+                .map_err(|error| viz_client::report(&error));
+            if updates
+                .send((
+                    live.session,
+                    Update::RequestBody {
+                        thread,
+                        request,
+                        body,
+                    },
+                ))
+                .is_err()
+            {
+                tracing::debug!("the TUI event loop has ended");
+            }
         });
+        true
     }
 
     fn load_history(&mut self, thread: ThreadId, before: EntryId) {
@@ -1303,7 +1303,8 @@ impl App {
             return Action::None;
         }
         if self.quit_armed.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
-            return Action::Quit;
+            self.quit = Quit::Quit;
+            return Action::None;
         }
         self.quit_armed = Some(Instant::now());
         self.flash("Press ctrl+c again to quit");
@@ -1355,7 +1356,7 @@ impl App {
         } else if key.code == KeyCode::End {
             self.editor.line_end();
         } else if key.code == KeyCode::Backspace {
-            if alt {
+            if ctrl || alt {
                 self.editor.delete_word_back();
             } else {
                 self.editor.backspace();
@@ -1366,6 +1367,8 @@ impl App {
             } else {
                 self.editor.delete();
             }
+        } else if key.code == KeyCode::Char('d') && alt {
+            self.editor.delete_word_forward();
         } else if key.code == KeyCode::Tab {
             self.editor_tab();
         } else if let KeyCode::Char(ch) = key.code
@@ -1424,9 +1427,10 @@ impl App {
             'j' => self.editor_newline(),
             'd' => {
                 if self.editor.is_empty() {
-                    return Some(Action::Quit);
+                    self.quit = Quit::Quit;
+                } else {
+                    self.editor.delete();
                 }
-                self.editor.delete();
             }
             'g' => {
                 self.completion = None;

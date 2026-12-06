@@ -83,7 +83,7 @@ pub fn document(app: &mut App, width: u16) -> Document {
     }
 }
 
-pub fn final_transcript(app: &App, width: u16) -> Vec<RenderedRow> {
+pub fn final_transcript(app: &mut App, width: u16) -> Vec<RenderedRow> {
     let cwd = app.state.as_ref().map(|state| state.cwd.clone());
     app.transcript.render_rows(
         width,

@@ -7223,12 +7223,9 @@ name = "viz-tui"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "bytes",
  "crossterm",
  "futures-util",
- "percent-encoding",
  "ratatui",
- "rustix 1.1.6",
  "serde_json",
  "shlex",
  "similar",
