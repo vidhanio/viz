@@ -437,20 +437,10 @@ async fn request_chunk(
             "no request {request} in thread {thread}"
         )));
     }
-    let body = server
+    server
         .peers
-        .request_body(&environment, thread, request)
-        .await?;
-    let bytes = serde_json::to_vec(&body)?;
-    let total = bytes.len() as u64;
-    if offset > total {
-        return Err(Error::invalid("request body offset is past end of row"));
-    }
-    let from = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let through = from.saturating_add(len).min(bytes.len());
-    Ok((bytes[from..through].to_vec(), total))
+        .request_chunk(&environment, thread, request, offset, len)
+        .await
 }
 
 async fn send_json_chunk_reply(

@@ -15,7 +15,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{HarnessRequestId, Method, RequestBody, ThreadId};
+use viz_protocol::{HarnessRequestId, Method, ThreadId};
 use viz_rpc::{Client, Endpoint, PeerIdentity};
 
 use crate::{
@@ -186,14 +186,16 @@ impl Peers {
         list
     }
 
-    /// Reads a pending request's full body from a remote environment. The
-    /// peer's content plane enforces the same size bound as a local read.
-    pub(crate) async fn request_body(
+    /// Reads one chunk of a pending request's body from a remote environment.
+    /// The peer's content plane enforces the same size bound as a local read.
+    pub(crate) async fn request_chunk(
         &self,
         id: &str,
         thread: ThreadId,
         request: HarnessRequestId,
-    ) -> Result<RequestBody, Error> {
+        offset: u64,
+        len: usize,
+    ) -> Result<(Vec<u8>, u64), Error> {
         let peer = self.require(id)?;
         let _permit = peer
             .permits
@@ -201,8 +203,9 @@ impl Peers {
             .await
             .map_err(|error| Self::finish_error(id, error.into()))?;
         let client = Self::finish(id, peer.connect(true).await)?;
+        let len = u32::try_from(len).map_err(Error::corrupt)?;
         client
-            .get_request_body(thread, request)
+            .get_request_chunk(thread, request, offset, len)
             .await
             .map_err(|error| Self::finish_error(id, error.into()))
     }

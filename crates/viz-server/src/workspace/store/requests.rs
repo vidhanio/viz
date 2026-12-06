@@ -181,24 +181,26 @@ pub(in crate::workspace) fn read_request_body(
     offset: u64,
     len: usize,
 ) -> Result<Option<(Vec<u8>, u64)>, Error> {
-    let body = db
+    let start = offset
+        .checked_add(1)
+        .and_then(|start| i64::try_from(start).ok())
+        .ok_or_else(|| Error::invalid("request body offset is past end of row"))?;
+    let len = i64::try_from(len).map_err(Error::corrupt)?;
+    let row = db
         .query_row(
-            "SELECT body FROM run_requests WHERE id = ?1 AND thread = ?2",
-            params![id, thread],
-            |row| row.get::<_, String>(0),
+            "SELECT length(CAST(body AS BLOB)),
+                    substr(CAST(body AS BLOB), ?3, ?4)
+             FROM run_requests WHERE id = ?1 AND thread = ?2",
+            params![id, thread, start, len],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .optional()?;
-    let Some(body) = body else {
+    let Some((total, bytes)) = row else {
         return Ok(None);
     };
-    let bytes = body.into_bytes();
-    let total = bytes.len() as u64;
+    let total = total.cast_unsigned();
     if offset > total {
         return Err(Error::invalid("request body offset is past end of row"));
     }
-    let from = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let through = from.saturating_add(len).min(bytes.len());
-    Ok(Some((bytes[from..through].to_vec(), total)))
+    Ok(Some((bytes, total)))
 }

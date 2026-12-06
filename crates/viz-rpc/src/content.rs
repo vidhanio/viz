@@ -7,8 +7,8 @@ use futures_util::{StreamExt, stream::FuturesOrdered};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use viz_protocol::{
-    BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, RequestBody,
-    ThreadId, encode_content_frame, limits, rpc::ErrorCode,
+    BlobInfo, ContentRequest, ContentResponse, ContentVariant, EntryId, FileRoot, HarnessRequestId,
+    RequestBody, ThreadId, encode_content_frame, limits, rpc::ErrorCode,
 };
 
 use crate::{Client, Error, Result, client::Reply};
@@ -174,7 +174,7 @@ impl Client {
     pub async fn get_request_body(
         &self,
         thread: ThreadId,
-        request: crate::protocol::HarnessRequestId,
+        request: HarnessRequestId,
     ) -> Result<RequestBody> {
         let (_, bytes) = self
             .get_json_once(
@@ -193,6 +193,59 @@ impl Client {
             method: "content.get_request",
             source,
         })
+    }
+
+    /// Reads one chunk of a pending request body without fetching the rest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] on server rejection, a malformed or out-of-order
+    /// reply, or [`Error::Closed`] if the connection closes.
+    pub async fn get_request_chunk(
+        &self,
+        thread: ThreadId,
+        request: HarnessRequestId,
+        offset: u64,
+        len: u32,
+    ) -> Result<(Vec<u8>, u64)> {
+        const METHOD: &str = "content.get_request";
+        let id = self.transport.next_id();
+        let (response, payload) = self
+            .call(
+                METHOD,
+                &ContentRequest::GetRequest {
+                    id,
+                    thread,
+                    request,
+                    offset,
+                    len,
+                },
+                &[],
+            )
+            .await?;
+        match response {
+            ContentResponse::Chunk {
+                total_size,
+                offset: start,
+                ..
+            } => {
+                if start != offset {
+                    return Err(Error::Rpc {
+                        method: METHOD,
+                        code: ErrorCode::INTERNAL,
+                        message: "out-of-order content chunk offset".into(),
+                        git_failure: None,
+                    });
+                }
+                Ok((payload.to_vec(), total_size))
+            }
+            _ => Err(Error::Rpc {
+                method: METHOD,
+                code: ErrorCode::INTERNAL,
+                message: "unexpected content chunk response".into(),
+                git_failure: None,
+            }),
+        }
     }
 
     async fn get_revisioned_json(
