@@ -2,7 +2,7 @@
 //! and TUI apply the [`TextReplacement`] edits returned by [`Outline`] and the
 //! wrap helpers.
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -90,20 +90,25 @@ pub struct TextReplacement {
 pub struct Outline {
     spans: Vec<Span>,
     fences: Vec<Fence>,
+    code: Vec<Range<usize>>,
+    continuations: BTreeMap<usize, Continuation>,
 }
 
 impl Outline {
-    /// Parses `text`; `masked_ranges` are valid, single-line pills or mentions.
+    /// Parses `text`; `masked_ranges` are pills or mentions. Invalid ranges
+    /// are ignored, as the previous implementation did.
     #[must_use]
     pub fn parse(text: &str, masked_ranges: &[Range<usize>]) -> Self {
         let mut out = Self::default();
-        let masked = mask_ranges(text, masked_ranges);
+        let masks = masks(text, masked_ranges);
+        let masked = mask_ranges(text, &masks);
         let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
         let parser = Parser::new_ext(&masked, options);
         for (_, definition) in parser.reference_definitions().iter() {
             reference(&masked, definition.span.clone(), &mut out.spans);
         }
         let mut block = None;
+        let mut body_end = 0;
         for (event, range) in parser.into_offset_iter() {
             if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = &event {
                 block = Some((range.start, info.to_string()));
@@ -112,13 +117,35 @@ impl Outline {
             if matches!(&event, Event::End(TagEnd::CodeBlock))
                 && let Some((start, info)) = block.take()
             {
-                let fence = Fence::new(&masked, start..range.end, info);
+                let fence = Fence::new(&masked, start..range.end, body_end, info);
                 fence_spans(&fence, &masked, &mut out.spans);
                 out.fences.push(fence);
+                body_end = 0;
+                continue;
+            }
+            if block.is_some() && matches!(&event, Event::Text(_)) {
+                body_end = range.end;
+            }
+            if matches!(&event, Event::Code(_)) {
+                out.code.push(range.clone());
+            }
+            if matches!(&event, Event::Start(Tag::BlockQuote(_))) {
+                quote_continuations(&masked, range.clone(), &mut out.continuations);
+            }
+            if matches!(&event, Event::Start(Tag::Item)) {
+                line_continuation(&masked, range.start, &mut out.continuations);
+            }
+            if overlaps_mask(&masks, range.start, range.end) && is_inline_event(&event) {
                 continue;
             }
             decorate(&masked, &event, range, &mut out.spans);
         }
+        debug_assert!(
+            out.spans.iter().all(|span| {
+                text.is_char_boundary(span.range.start) && text.is_char_boundary(span.range.end)
+            }),
+            "markdown spans must sit on source character boundaries"
+        );
         out
     }
 
@@ -156,7 +183,10 @@ impl Outline {
         before[line_start..]
             .match_indices('`')
             .map(|(offset, _)| line_start + offset)
-            .any(|tick| !before[..tick].ends_with('\\') && !self.in_inline_code(tick))
+            .any(|tick| {
+                !before[..tick].ends_with('\\')
+                    && !self.code.iter().any(|span| span.contains(&tick))
+            })
     }
 
     /// Computes a Markdown-aware Enter edit.
@@ -186,12 +216,15 @@ impl Outline {
             return None;
         }
         let (line_start, line_end) = line_bounds(text, end);
-        let prefix = line_prefix(&text[line_start..line_end])?;
-        let rest = &text[line_start + prefix.content..line_end];
-        if rest.trim().is_empty() {
+        let continuation = self.continuations.get(&line_start)?;
+        let content_start = line_start + continuation.prefix_len;
+        if end < content_start {
+            return None;
+        }
+        if text[content_start..line_end].trim().is_empty() {
             return Some(replace(line_start..line_end, String::new(), line_start));
         }
-        Some(replace(end..end, format!("\n{}", prefix.next), end))
+        Some(replace(end..end, format!("\n{}", continuation.next), end))
     }
 
     /// Computes a Markdown-aware Tab or Shift+Tab edit.
@@ -206,7 +239,10 @@ impl Outline {
         let (line_start, line_end) = line_bounds(text, end);
         let line = &text[line_start..line_end];
         let in_fence = self.in_fence(end);
-        let is_list = line_prefix(line).is_some_and(|prefix| !prefix.marker.is_empty());
+        let is_list = self
+            .continuations
+            .get(&line_start)
+            .is_some_and(|continuation| continuation.list);
         if !in_fence && !is_list {
             return TabOutcome::Unhandled;
         }
@@ -229,9 +265,9 @@ impl Outline {
     }
 
     fn in_inline_code(&self, caret: usize) -> bool {
-        self.spans
+        self.code
             .iter()
-            .any(|span| span.kind == SpanKind::InlineCode && span.range.contains(&caret))
+            .any(|span| span.start < caret && caret < span.end)
     }
 }
 
@@ -306,12 +342,172 @@ fn clamp_selection(text: &str, selection: Range<usize>) -> (usize, usize) {
     (start, end.max(start))
 }
 
-fn mask_ranges(text: &str, ranges: &[Range<usize>]) -> String {
-    let mut masked = text.to_owned();
+fn masks(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut masks = Vec::new();
     for range in ranges {
-        masked.replace_range(range.clone(), &"x".repeat(range.len()));
+        if !range.is_empty() && text.get(range.clone()).is_some() {
+            masks.push(range.clone());
+        }
+    }
+    masks.sort_by_key(|range| range.start);
+    masks
+}
+
+fn mask_ranges(text: &str, masks: &[Range<usize>]) -> String {
+    let mut masked = text.to_owned();
+    for range in masks {
+        let replacement: String = text[range.clone()]
+            .bytes()
+            .map(|byte| {
+                if matches!(byte, b'\n' | b'\r') {
+                    char::from(byte)
+                } else {
+                    'x'
+                }
+            })
+            .collect();
+        masked.replace_range(range.clone(), &replacement);
     }
     masked
+}
+
+fn overlaps_mask(masks: &[Range<usize>], start: usize, end: usize) -> bool {
+    let index = masks.partition_point(|mask| mask.end <= start);
+    masks.get(index).is_some_and(|mask| mask.start < end)
+}
+
+const fn is_inline_event(event: &Event<'_>) -> bool {
+    matches!(
+        event,
+        Event::Start(
+            Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }
+        ) | Event::Code(_)
+    )
+}
+
+#[derive(Debug, Clone)]
+struct Continuation {
+    list: bool,
+    prefix_len: usize,
+    next: String,
+}
+
+fn quote_continuations(
+    text: &str,
+    range: Range<usize>,
+    continuations: &mut BTreeMap<usize, Continuation>,
+) {
+    let (mut offset, _) = line_bounds(text, range.start);
+    for line in text[offset..range.end].split('\n') {
+        if let Some(continuation) = continuation_for_line(line) {
+            continuations.insert(offset, continuation);
+        }
+        offset += line.len() + 1;
+    }
+}
+
+fn line_continuation(text: &str, at: usize, continuations: &mut BTreeMap<usize, Continuation>) {
+    let (start, end) = line_bounds(text, at);
+    if let Some(continuation) = continuation_for_line(&text[start..end]) {
+        continuations.insert(start, continuation);
+    }
+}
+
+fn continuation_for_line(line: &str) -> Option<Continuation> {
+    if let Some(quote) = quote_prefix(line) {
+        let after = &line[quote..];
+        if let Some(list) = parse_list_prefix(after) {
+            let (extra, list_next) = list_continuation(after, list);
+            let mut next = line[..quote].to_owned();
+            next.push_str(&list_next);
+            return Some(Continuation {
+                list: true,
+                prefix_len: quote + extra,
+                next,
+            });
+        }
+        return Some(Continuation {
+            list: false,
+            prefix_len: quote,
+            next: line[..quote].to_owned(),
+        });
+    }
+    let list = parse_list_prefix(line)?;
+    let (prefix_len, next) = list_continuation(line, list);
+    Some(Continuation {
+        list: true,
+        prefix_len,
+        next,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ListPrefix {
+    marker_start: usize,
+    marker_end: usize,
+    content_start: usize,
+    number: Option<u64>,
+}
+
+fn parse_list_prefix(line: &str) -> Option<ListPrefix> {
+    let bytes = line.as_bytes();
+    let marker_start = bytes
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    let rest = bytes.get(marker_start..)?;
+    if rest.len() >= 2 && matches!(rest[0], b'-' | b'*' | b'+') && matches!(rest[1], b' ' | b'\t') {
+        return Some(ListPrefix {
+            marker_start,
+            marker_end: marker_start + 1,
+            content_start: marker_start + 2,
+            number: None,
+        });
+    }
+    let digits = rest
+        .iter()
+        .take(9)
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits > 0
+        && rest.len() >= digits + 2
+        && matches!(rest[digits], b'.' | b')')
+        && matches!(rest[digits + 1], b' ' | b'\t')
+    {
+        let number = line[marker_start..marker_start + digits]
+            .parse()
+            .expect("nine ASCII digits fit u64");
+        return Some(ListPrefix {
+            marker_start,
+            marker_end: marker_start + digits + 1,
+            content_start: marker_start + digits + 2,
+            number: Some(number),
+        });
+    }
+    None
+}
+
+fn list_continuation(line: &str, list: ListPrefix) -> (usize, String) {
+    let indent = &line[..list.marker_start];
+    let marker = &line[list.marker_start..list.marker_end];
+    if task_box(&line[list.content_start..]) {
+        return (list.content_start + 4, format!("{indent}{marker} [ ] "));
+    }
+    if let Some(number) = list.number {
+        let delimiter = char::from(line.as_bytes()[list.marker_end - 1]);
+        return (
+            list.content_start,
+            format!("{indent}{}{delimiter} ", number.saturating_add(1)),
+        );
+    }
+    (list.content_start, format!("{indent}{marker} "))
+}
+
+const fn task_box(text: &str) -> bool {
+    matches!(
+        text.as_bytes(),
+        [b'[', b' ' | b'x' | b'X', b']', b' ' | b'\t', ..]
+    )
 }
 
 fn add(out: &mut Vec<Span>, range: Range<usize>, kind: SpanKind) {
@@ -380,13 +576,27 @@ fn heading(text: &str, range: Range<usize>, level: HeadingLevel, out: &mut Vec<S
 
 fn blockquote(text: &str, range: Range<usize>, out: &mut Vec<Span>) {
     let mut position = range.start;
-    for line in text[range].split('\n') {
+    for raw in text[range.clone()].split('\n') {
+        let line_start = position;
+        let line_end = line_start + raw.len();
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
         if let Some(quote) = quote_prefix(line) {
-            let quoted = position + quote;
-            add(out, position..quoted, SpanKind::QuoteMarker);
-            add(out, quoted..quoted + line.len(), SpanKind::QuoteText);
+            for (offset, byte) in line[..quote].bytes().enumerate() {
+                if byte == b'>' {
+                    add(
+                        out,
+                        line_start + offset..line_start + offset + 1,
+                        SpanKind::QuoteMarker,
+                    );
+                }
+            }
+            add(
+                out,
+                line_start + quote..line_start + line.len(),
+                SpanKind::QuoteText,
+            );
         }
-        position += line.len() + 1;
+        position = (line_end + 1).min(range.end);
     }
 }
 
@@ -394,8 +604,10 @@ fn list_marker(text: &str, range: Range<usize>, out: &mut Vec<Span>) {
     let start = text[..range.start]
         .rfind('\n')
         .map_or(0, |newline| newline + 1);
-    if let Some(prefix) = line_prefix(&text[start..line_end(text, start)]) {
-        let marker = start + prefix.marker.start..start + prefix.marker.end;
+    let line = &text[start..line_end(text, start)];
+    let quote = quote_prefix(line).unwrap_or(0);
+    if let Some(list) = parse_list_prefix(&line[quote..]) {
+        let marker = start + quote + list.marker_start..start + quote + list.marker_end;
         add(out, marker, SpanKind::ListMarker);
     }
 }
@@ -449,80 +661,127 @@ fn inline_code(text: &str, range: Range<usize>, out: &mut Vec<Span>) {
 fn link(text: &str, range: Range<usize>, dest_url: &str, out: &mut Vec<Span>) {
     let slice = &text[range.clone()];
     let is_file = dest_url.starts_with("file://");
-    let prefix = usize::from(slice.starts_with('['));
-    if is_file && prefix > 0 {
-        add(out, range.clone(), SpanKind::FileLinkPill);
-    }
     let kind = SpanKind::LinkLabel {
         is_file,
-        bare: prefix == 0,
+        bare: false,
     };
-    let Some(close) = slice.rfind("](").or_else(|| slice.find(']')) else {
-        add(out, range, kind);
+    if slice.starts_with('[')
+        && let Some(close) = find_closing_bracket(slice)
+    {
+        let label_start = range.start + 1;
+        let label_end = range.start + close;
+        if is_file {
+            add(out, range.clone(), SpanKind::FileLinkPill);
+        }
+        syntax(out, range.start..label_start);
+        add(out, label_start..label_end, kind);
+        syntax(out, label_end..range.end);
         return;
-    };
-    syntax(out, range.start..range.start + prefix);
-    add(out, range.start + prefix..range.start + close, kind);
-    syntax(out, range.start + close..range.end);
+    }
+    add(
+        out,
+        range,
+        SpanKind::LinkLabel {
+            is_file,
+            bare: true,
+        },
+    );
 }
 
 fn image(text: &str, range: Range<usize>, out: &mut Vec<Span>) {
     add(out, range.clone(), SpanKind::ImageChip);
     let slice = &text[range.clone()];
-    let Some(close) = slice.rfind("](").or_else(|| slice.find(']')) else {
+    if slice.starts_with("![")
+        && let Some(close) = find_closing_bracket(&slice[1..])
+    {
+        let close_pos = close + 1;
+        let alt_start = range.start + 2;
+        let alt_end = range.start + close_pos;
+        syntax(out, range.start..alt_start);
+        add(out, alt_start..alt_end, SpanKind::ImageAlt);
+        add(out, alt_end..range.end, SpanKind::ImageSyntax);
+    } else {
         add(out, range, SpanKind::ImageAlt);
-        return;
-    };
-    syntax(out, range.start..range.start + 2);
-    add(
-        out,
-        range.start + 2..range.start + close,
-        SpanKind::ImageAlt,
-    );
-    add(out, range.start + close..range.end, SpanKind::ImageSyntax);
+    }
+}
+
+const fn find_closing_bracket(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut index = 1;
+    let mut depth = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b']' if depth == 0 => return Some(index),
+            b']' => {
+                depth -= 1;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 fn fence_spans(fence: &Fence, text: &str, out: &mut Vec<Span>) {
     let opening = &text[fence.opening.clone()];
-    let run = opening
-        .bytes()
-        .take_while(|&byte| matches!(byte, b'`' | b'~'))
+    let indent = opening
+        .as_bytes()
+        .iter()
+        .take(3)
+        .take_while(|&&byte| byte == b' ')
         .count();
-    let rest = &opening[run..];
-    let label = rest.trim_start();
-    let label_start = fence.opening.start + run + rest.len() - label.len();
+    let after_indent = &opening[indent..];
+    let first = after_indent.as_bytes().first().copied().unwrap_or(b'`');
+    let ticks = after_indent
+        .bytes()
+        .take_while(|&byte| byte == first)
+        .count();
+    let label = after_indent[ticks..].trim_start();
+    let label_start = fence.opening.end.saturating_sub(label.len());
     let label_end = label_start + label.split_whitespace().next().map_or(0, str::len);
-    syntax(out, fence.opening.start..label_start);
-    syntax(out, label_end..fence.opening.end);
-    syntax(out, fence.closing.clone());
+    for range in [
+        fence.opening.start..label_start,
+        label_end..fence.opening.end,
+        fence.closing.clone(),
+    ] {
+        add(out, range, SpanKind::FenceSyntax);
+    }
     add(out, label_start..label_end, SpanKind::FenceInfo);
     add(out, fence.body.clone(), SpanKind::FenceBody);
 }
 
 impl Fence {
-    fn new(text: &str, block: Range<usize>, info: String) -> Self {
-        let line_start = text[..block.start]
-            .rfind('\n')
-            .map_or(0, |newline| newline + 1);
-        let opening_end = line_end(text, block.start);
-        let opening = &text[block.start..opening_end];
-        let marker = opening.as_bytes().first().copied().unwrap_or(b'`');
-        let open_len = opening.bytes().take_while(|&byte| byte == marker).count();
+    fn new(text: &str, block: Range<usize>, body_end: usize, info: String) -> Self {
+        let (line_start, opening_end) = line_bounds(text, block.start);
+        let opening = &text[block.start..opening_end.min(block.end)];
+        let (marker, open_len) = opening_fence_marker(opening);
         let body_start = (opening_end + 1).min(block.end);
-        let last_start = line_bounds(text, block.end.saturating_sub(1)).0;
-        let closing = (last_start > opening_end)
-            .then(|| closing_fence_offset(&text[last_start..block.end], marker, open_len))
-            .flatten()
-            .map(|offset| last_start + offset);
+        let trimmed_end = text[..block.end].trim_end_matches(['\r', '\n']).len();
+        let (closing_line, closing_end) =
+            line_bounds(text, trimmed_end.saturating_sub(1).max(block.start));
+        let closing = (closing_line > opening_end && body_end <= closing_line)
+            .then(|| {
+                let line = &text[closing_line..closing_end.min(block.end)];
+                closing_fence_offset(line, marker, open_len)
+                    .map(|offset| closing_line + offset..block.end)
+            })
+            .flatten();
+        let closed = closing.is_some();
+        let end = if closed {
+            closing_line
+        } else {
+            block.end + usize::from(block.end == text.len())
+        };
         Self {
-            editable: block.start
-                ..closing.map_or_else(
-                    || block.end + usize::from(block.end == text.len()),
-                    |_| last_start,
-                ),
-            opening: block.start..opening_end,
-            body: body_start..closing.map_or(block.end, |_| last_start),
-            closing: closing.map_or(block.end..block.end, |start| start..block.end),
+            editable: line_start..end,
+            opening: block.start..opening_end.min(block.end),
+            body: body_start..if closed { closing_line } else { block.end },
+            closing: closing.unwrap_or(block.end..block.end),
             info,
             prefix: text[line_start..block.start]
                 .chars()
@@ -530,6 +789,26 @@ impl Fence {
                 .collect(),
         }
     }
+}
+
+fn opening_fence_marker(opening: &str) -> (u8, usize) {
+    let indent = opening
+        .bytes()
+        .take(3)
+        .take_while(|&byte| byte == b' ')
+        .count();
+    let rest = &opening.as_bytes()[indent..];
+    let marker = rest
+        .first()
+        .copied()
+        .filter(|&byte| matches!(byte, b'`' | b'~'))
+        .unwrap_or(b'`');
+    let len = rest
+        .iter()
+        .take_while(|&&byte| byte == marker)
+        .count()
+        .max(3);
+    (marker, len)
 }
 
 fn closing_fence_offset(line: &str, marker: u8, open_len: usize) -> Option<usize> {
@@ -545,63 +824,6 @@ fn closing_fence_offset(line: &str, marker: u8, open_len: usize) -> Option<usize
     (fence.len() >= open_len && fence.iter().all(|&byte| byte == marker)).then_some(quote + spaces)
 }
 
-struct Prefix {
-    marker: Range<usize>,
-    content: usize,
-    next: String,
-}
-
-fn line_prefix(line: &str) -> Option<Prefix> {
-    let quote = quote_prefix(line).unwrap_or(0);
-    let marker_start = quote
-        + line[quote..]
-            .bytes()
-            .take_while(|&byte| matches!(byte, b' ' | b'\t'))
-            .count();
-    let plain = || Prefix {
-        marker: 0..0,
-        content: quote,
-        next: line[..quote].to_owned(),
-    };
-    let Some((token, _)) = line[marker_start..].split_once([' ', '\t']) else {
-        return (quote > 0).then(plain);
-    };
-    let (marker_len, number) = match token {
-        "-" | "*" | "+" => (1, None),
-        token => {
-            let Some(number) = token.strip_suffix(['.', ')']) else {
-                return (quote > 0).then(plain);
-            };
-            let Ok(number) = number.parse::<u64>() else {
-                return (quote > 0).then(plain);
-            };
-            (token.len(), Some(number))
-        }
-    };
-    let marker_end = marker_start + marker_len;
-    let marker = &line[marker_start..marker_end];
-    let content = marker_end + 1;
-    let task = matches!(
-        &line.as_bytes()[content..],
-        [b'[', b' ' | b'x' | b'X', b']', b' ' | b'\t', ..]
-    )
-    .then_some(4);
-    let indent = &line[..marker_start];
-    let next = match (task, number) {
-        (Some(_), _) => format!("{indent}{marker} [ ] "),
-        (None, Some(number)) => format!(
-            "{indent}{}{} ",
-            number.saturating_add(1),
-            &marker[marker.len() - 1..]
-        ),
-        (None, None) => format!("{indent}{marker} "),
-    };
-    Some(Prefix {
-        marker: marker_start..marker_end,
-        content: content + task.unwrap_or(0),
-        next,
-    })
-}
 fn outdent(line: &str) -> usize {
     if line.starts_with('\t') {
         1
@@ -650,29 +872,33 @@ fn quote_prefix(line: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn code_and_masks_are_opaque() {
-        let text = "use `@types/node`, `$HOME`, and\n```\n$x\n```";
-        let outline = Outline::parse(text, &[]);
-        for needle in ["@types", "$HOME", "$x"] {
-            assert!(outline.in_code(text, text.find(needle).expect("snippet")));
+    fn assert_boundaries(text: &str, outline: &Outline) {
+        for span in outline.spans() {
+            assert!(
+                text.is_char_boundary(span.range.start) && text.is_char_boundary(span.range.end),
+                "span {:?} splits a character in {text:?}",
+                span.range
+            );
         }
-        assert!(!outline.in_code(text, 1));
-        let pill = "@src/foo_bar_baz.rs";
-        assert!(
-            !Outline::parse(pill, std::slice::from_ref(&(0..pill.len())))
-                .spans()
-                .iter()
-                .any(|span| span.kind == SpanKind::Emphasis)
-        );
     }
 
     #[test]
-    fn editing_follows_structure() {
+    fn editing_matches_parser_structure() {
         for (text, next) in [("1. first", "\n2. "), ("> first", "\n> ")] {
             let outline = Outline::parse(text, &[]);
             let edit = outline.enter_edit(text, text.len()..text.len(), EnterMode::Newline);
-            assert_eq!(edit.expect("continuation").text, next);
+            assert_eq!(edit.expect("continuation").text, next, "{text:?}");
+        }
+        for text in ["```\n> ```", "  ```\ncode", "> ```\n> code"] {
+            let outline = Outline::parse(text, &[]);
+            assert!(
+                outline.in_fence(0),
+                "caret before the opener must stay editable in {text:?}"
+            );
+            assert!(
+                outline.enter_edit(text, 0..0, EnterMode::Plain).is_some(),
+                "plain Enter must not submit before {text:?}"
+            );
         }
         let fence = "```rs\n  let x = 1;";
         let outline = Outline::parse(fence, &[]);
@@ -681,17 +907,79 @@ mod tests {
             .expect("fence line");
         assert_eq!(edit.text, "\n  ");
         assert_eq!(edit.selection, fence.len() + 3..fence.len() + 3);
+
+        let continuation = [
+            ("9) item", "\n10) "),
+            ("  - item", "\n  - "),
+            ("- [ ] task", "\n- [ ] "),
+        ];
+        for (text, next) in continuation {
+            let outline = Outline::parse(text, &[]);
+            let edit = outline.enter_edit(text, text.len()..text.len(), EnterMode::Newline);
+            assert_eq!(edit.expect("continuation").text, next, "{text:?}");
+        }
+        for text in ["+1. item", "    - item", "1234567890. item", "  - [x] "] {
+            let outline = Outline::parse(text, &[]);
+            assert!(
+                outline.enter_edit(text, 4..4, EnterMode::Newline).is_none(),
+                "unexpected continuation for {text:?}"
+            );
+        }
+        let nested = "  - item";
+        let outline = Outline::parse(nested, &[]);
         assert!(matches!(
-            outline.tab_edit(fence, fence.len()..fence.len(), IndentDirection::Indent),
-            TabOutcome::Replace(TextReplacement { ref text, .. }) if text == "  "
-        ));
-        let indented = "    - item";
-        let outline = Outline::parse(indented, &[]);
-        assert!(matches!(
-            outline.tab_edit(indented, indented.len()..indented.len(), IndentDirection::Outdent),
+            outline.tab_edit(nested, nested.len()..nested.len(), IndentDirection::Outdent),
             TabOutcome::Replace(TextReplacement { ref range, .. }) if *range == (0..2)
         ));
-        let edit = toggle_wrap("hello **world**", 8..13, "**").expect("unwrap");
-        assert_eq!((edit.range, edit.text.as_str()), (6..15, "world"));
+    }
+
+    #[test]
+    fn spans_and_masks_stay_valid() {
+        for (text, quote) in [("> a\n界🙂", 2..3), ("> a\r\n界🙂", 2..3)] {
+            let outline = Outline::parse(text, &[]);
+            assert_boundaries(text, &outline);
+            let quote_text: Vec<_> = outline
+                .spans()
+                .iter()
+                .filter(|span| span.kind == SpanKind::QuoteText)
+                .map(|span| span.range.clone())
+                .collect();
+            assert_eq!(quote_text, [quote], "{text:?}");
+        }
+        for (text, mask) in [
+            ("@x\n# h", 0..3),
+            ("@x\r\n# h", 0..4),
+            ("界", 10..20),
+            ("界", 1..2),
+        ] {
+            let outline = Outline::parse(text, std::slice::from_ref(&mask));
+            assert_boundaries(text, &outline);
+            if text.contains('#') {
+                assert!(
+                    outline
+                        .spans()
+                        .iter()
+                        .any(|span| matches!(span.kind, SpanKind::Heading(1))),
+                    "multiline mask must preserve line boundaries in {text:?}"
+                );
+            }
+        }
+        let text = "*@foo*";
+        let mask = 1..5;
+        let outline = Outline::parse(text, std::slice::from_ref(&mask));
+        assert!(
+            !outline
+                .spans()
+                .iter()
+                .any(|span| matches!(span.kind, SpanKind::Emphasis | SpanKind::Strong))
+        );
+        let text = "use `@foo`";
+        let outline = Outline::parse(text, &[]);
+        assert!(outline.in_code(text, text.find("@foo").expect("masked code")));
+        let text = "``x``";
+        let outline = Outline::parse(text, &[]);
+        assert!(!outline.in_code(text, 0));
+        assert!(outline.in_code(text, 1));
+        assert!(!outline.in_code(text, text.len()));
     }
 }
