@@ -94,9 +94,6 @@ fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selectio
     (model.is_some() || thinking.is_some()).then_some(Selection { model, thinking })
 }
 
-/// The hidden instruction a resumed run sends the agent.
-const RESUME_PROMPT: &str = "Continue from where you left off.";
-
 impl Workspace {
     /// Launches a thread; a worktree target is resolved, and a new worktree
     /// created, before the thread is recorded, and removed again if the
@@ -766,7 +763,7 @@ impl Workspace {
 fn merge_held(held: &[Prompt], prompt: Option<Prompt>) -> (Prompt, Origin) {
     if held.is_empty() {
         return prompt.map_or_else(
-            || (Prompt::new(RESUME_PROMPT), Origin::Resume),
+            || (Prompt::new(runs::RESUME_PROMPT), Origin::Resume),
             |prompt| (prompt, Origin::Prompt),
         );
     }

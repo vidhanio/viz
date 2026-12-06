@@ -147,8 +147,6 @@ pub(crate) enum Stop {
 /// Why the shell may have ended the turn itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Signals {
-    /// The server is shutting down.
-    pub(crate) closing: bool,
     /// A steering input was waiting.
     pub(crate) steered: bool,
 }
@@ -167,9 +165,6 @@ pub(crate) struct RunError {
 /// end cannot both be missed.
 #[must_use]
 pub(crate) fn settle(signals: Signals, turn: Result<TurnEnd, RunError>) -> Settlement {
-    if signals.closing {
-        return Settlement::interrupted();
-    }
     let TurnEnd {
         answer,
         stop,
@@ -363,10 +358,7 @@ mod tests {
             tokens: None,
         };
         let settlement = settle(
-            Signals {
-                closing: false,
-                steered: false,
-            },
+            Signals { steered: false },
             Ok(TurnEnd {
                 answer: "I can't help with that.".into(),
                 stop: Stop::Refused,

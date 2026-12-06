@@ -822,19 +822,38 @@ fn release_without_entry(db: &Connection, run: RunId, settlement: Settlement) ->
 }
 
 /// Ends the runs a stopped server left running, and withdraws every request.
+/// Settles the runs a stopped daemon left running and queues a continuation
+/// for each one the user had not stopped, so work in progress resumes on its
+/// own once the daemon is back. The harness reloads its saved session and is
+/// asked to continue; questions it was waiting on are withdrawn, and it asks
+/// again if it still needs them.
 pub(super) fn recover(db: &Connection) -> Result<(), Error> {
     store::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted)?;
     let running = db
-        .prepare("SELECT id, thread FROM runs WHERE status = 'running'")?
-        .query_map([], |row| {
-            Ok((row.get::<_, RunId>(0)?, row.get::<_, ThreadId>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (run, thread) in running {
+        .prepare(
+            "SELECT id, thread, stop_requested_at IS NOT NULL FROM runs WHERE status = 'running'",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<(RunId, ThreadId, bool)>>>()?;
+    let resume = Prompt::new(RESUME_PROMPT);
+    for (run, thread, stopped) in running {
         settle_simple(db, thread, run, Settlement::interrupted(), false)?;
+        if !stopped {
+            enqueue(
+                db,
+                thread,
+                NewRun {
+                    origin: Origin::Resume,
+                    ..NewRun::new(&resume)
+                },
+            )?;
+        }
     }
     Ok(())
 }
+
+/// The hidden instruction a resumed run sends the agent.
+pub(super) const RESUME_PROMPT: &str = "Continue from where you left off.";
 
 pub(super) fn queued_threads(db: &Connection) -> Result<HashSet<ThreadId>, Error> {
     Ok(db

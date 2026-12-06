@@ -2639,7 +2639,8 @@ async fn wait_for_state(
 }
 
 /// A terminating daemon closes the connection, and a restart over the same
-/// state restores the selected thread or falls back when it was deleted.
+/// state restores the selected thread or falls back when it was deleted, and
+/// continues the turn it interrupted without being asked.
 #[tokio::test]
 async fn daemon_restart_restores_selection() -> Result<()> {
     let daemon = Daemon::new()?;
@@ -2660,6 +2661,13 @@ async fn daemon_restart_restores_selection() -> Result<()> {
                 remove_worktree: false,
             })
             .await?;
+        // A turn still running when the daemon stops.
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        send(&client, selected, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(25)).await;
+        }
         let watches = client.restore_watches(Some(selected)).await?;
         ensure!(
             matches!(watches.thread, Some((id, _)) if id == selected),
@@ -2680,12 +2688,28 @@ async fn daemon_restart_restores_selection() -> Result<()> {
             "reconnect changed the environment across the restart"
         );
         restore_after_restart(&mut client, selected, deleted).await?;
-        // The fixture cannot reload sessions, so the server must prime a new
-        // one with the transcript it persisted before the restart.
-        let answer = complete(&client, selected, "again").await?;
+        // The harness from before the restart may still be holding.
+        fs::write(&release, "")?;
+        // The interrupted turn continues on its own. The fixture cannot
+        // reload sessions, so the server primes a new one with the transcript
+        // it persisted before the restart.
+        let resumed = client
+            .request(&WaitThread {
+                thread: selected,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let Some(RunState::Completed {
+            answer: Some(answer),
+        }) = resumed.run.clone().map(|run| run.state)
+        else {
+            bail!("the interrupted turn did not resume to completion: {resumed:?}");
+        };
         ensure!(
-            answer.contains("User: durable") && answer.ends_with("again"),
-            "the restarted harness did not receive the persisted transcript: {answer:?}"
+            answer.contains("User: durable")
+                && answer.ends_with("Continue from where you left off."),
+            "the resumed turn did not continue the persisted transcript: {answer:?}"
         );
         Ok(())
     })

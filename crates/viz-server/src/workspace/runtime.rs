@@ -136,9 +136,25 @@ impl Workspace {
             ),
             Err(error) => (Err(run_error(&error)), None),
         };
+        if self.closing.is_cancelled() {
+            // Shutdown cut the turn short. It stays running, exactly as after
+            // a crash, so startup recovery is the one place that settles it
+            // and queues its continuation. Its last output is kept.
+            if let Some(output) = output {
+                self.publish(
+                    thread,
+                    run,
+                    &output.session,
+                    output.entries,
+                    None,
+                    output.snapshot,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
         let settlement = decisions::settle(
             Signals {
-                closing: self.closing.is_cancelled(),
                 steered: turn.steer.is_cancelled(),
             },
             end,
@@ -664,10 +680,7 @@ mod tests {
 
     fn finished() -> Settlement {
         decisions::settle(
-            Signals {
-                closing: false,
-                steered: false,
-            },
+            Signals { steered: false },
             Ok(TurnEnd {
                 answer: "the answer".to_owned(),
                 stop: Stop::Finished,
@@ -877,10 +890,7 @@ mod tests {
             retry_at: Some(1_800_000_000_000),
         };
         let natural = decisions::settle(
-            Signals {
-                closing: false,
-                steered: false,
-            },
+            Signals { steered: false },
             Err(RunError {
                 message: "the harness hit its rate limit".to_owned(),
                 failure: failure.clone(),
