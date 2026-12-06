@@ -212,49 +212,13 @@ fn provider_failure(
     claude_failure(data, detail, certainty).or_else(|| codex_failure(data, detail, certainty))
 }
 
-/// Classifies failure kinds that both adapters report. Their key sets are
-/// disjoint, so one table is the single authority for both providers.
-fn kind_reason(kind: &str) -> Option<RunFailureReason> {
-    Some(match kind {
-        // `claude-agent-acp` `errorKind`.
-        "rate_limit" | "rateLimitExceeded" => RunFailureReason::RateLimited,
-        "billing_error" | "sessionBudgetExceeded" | "usageLimitExceeded" => {
-            RunFailureReason::QuotaExhausted
-        }
-        "authentication_failed"
-        | "oauth_org_not_allowed"
-        | "verification_required"
-        | "cloud_credential_error"
-        | "unauthorized" => RunFailureReason::Auth,
-        "account_on_hold" | "cyberPolicy" | "misalignmentPolicyViolation" | "tooManyDenials"
-        | "sandboxError" => RunFailureReason::Policy,
-        "max_output_tokens" | "contextWindowExceeded" => RunFailureReason::ContextExhausted,
-        "invalid_request" | "model_not_found" | "activeTurnNotSteerable" | "badRequest"
-        | "threadRollbackFailed" => RunFailureReason::Invalid,
-        // `codex-acp` transport categories.
-        "flexUnavailable"
-        | "serverOverloaded"
-        | "internalServerError"
-        | "httpConnectionFailed"
-        | "responseStreamConnectionFailed"
-        | "responseStreamDisconnected"
-        | "responseTooManyFailedAttempts"
-        | "other"
-        // Claude's catch-all transient kinds.
-        | "overloaded"
-        | "server_error"
-        | "unknown" => RunFailureReason::Transient,
-        _ => return None,
-    })
-}
-
 /// Reads `claude-agent-acp`'s `errorKind` data.
 fn claude_failure(
     data: &Value,
     detail: &str,
     certainty: RunFailureCertainty,
 ) -> Option<TurnFailure> {
-    let reason = kind_reason(data.get("errorKind")?.as_str()?)?;
+    let reason = claude_kind(data.get("errorKind")?.as_str()?)?;
     let retry_at = (reason == RunFailureReason::RateLimited)
         .then(|| {
             data.get("rateLimit")
@@ -270,6 +234,24 @@ fn claude_failure(
     })
 }
 
+/// The categories `claude-agent-acp` reports. Codex-only categories are
+/// deliberately absent, so another adapter's field cannot be read as Claude's.
+fn claude_kind(kind: &str) -> Option<RunFailureReason> {
+    Some(match kind {
+        "rate_limit" => RunFailureReason::RateLimited,
+        "billing_error" => RunFailureReason::QuotaExhausted,
+        "authentication_failed"
+        | "oauth_org_not_allowed"
+        | "verification_required"
+        | "cloud_credential_error" => RunFailureReason::Auth,
+        "account_on_hold" => RunFailureReason::Policy,
+        "max_output_tokens" => RunFailureReason::ContextExhausted,
+        "invalid_request" | "model_not_found" => RunFailureReason::Invalid,
+        "overloaded" | "server_error" | "unknown" => RunFailureReason::Transient,
+        _ => return None,
+    })
+}
+
 /// Reads `codex-acp`'s `codexErrorInfo` data. It is either a category string
 /// or a single-key object describing a transport failure.
 fn codex_failure(
@@ -277,25 +259,64 @@ fn codex_failure(
     detail: &str,
     certainty: RunFailureCertainty,
 ) -> Option<TurnFailure> {
-    let (kind, status) = match data.get("codexErrorInfo")? {
-        Value::String(kind) => (kind.as_str(), None),
+    let (reason, status) = match data.get("codexErrorInfo")? {
+        Value::String(kind) => (codex_string_kind(kind)?, None),
         Value::Object(categories) => {
             let (kind, body) = categories.iter().next()?;
+            let reason = codex_object_kind(kind)?;
             let status = body.get("httpStatusCode").and_then(Value::as_i64);
-            (kind.as_str(), status)
+            (reason, status)
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => return None,
     };
     let reason = match status {
         Some(429) => RunFailureReason::RateLimited,
         Some(401 | 403) => RunFailureReason::Auth,
-        _ => kind_reason(kind)?,
+        _ => reason,
     };
     Some(TurnFailure {
         reason,
         certainty,
         retry_at: None,
         detail: detail.to_owned(),
+    })
+}
+
+/// The string categories `codex-acp` reports.
+fn codex_string_kind(kind: &str) -> Option<RunFailureReason> {
+    Some(match kind {
+        "contextWindowExceeded" => RunFailureReason::ContextExhausted,
+        "sessionBudgetExceeded" | "usageLimitExceeded" => RunFailureReason::QuotaExhausted,
+        "rateLimitExceeded" => RunFailureReason::RateLimited,
+        "flexUnavailable"
+        | "serverOverloaded"
+        | "internalServerError"
+        | "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected"
+        | "responseTooManyFailedAttempts"
+        | "other" => RunFailureReason::Transient,
+        "cyberPolicy" | "misalignmentPolicyViolation" | "tooManyDenials" | "sandboxError" => {
+            RunFailureReason::Policy
+        }
+        "unauthorized" => RunFailureReason::Auth,
+        "activeTurnNotSteerable" | "badRequest" | "threadRollbackFailed" => {
+            RunFailureReason::Invalid
+        }
+        _ => return None,
+    })
+}
+
+/// The object categories `codex-acp` reports with an HTTP status. Validate the
+/// category before the status, so an unknown key with `429` falls through.
+fn codex_object_kind(kind: &str) -> Option<RunFailureReason> {
+    Some(match kind {
+        "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected"
+        | "responseTooManyFailedAttempts" => RunFailureReason::Transient,
+        "activeTurnNotSteerable" => RunFailureReason::Invalid,
+        _ => return None,
     })
 }
 
@@ -477,6 +498,35 @@ mod tests {
             RunFailureCertainty::PossiblyExecuted,
         );
         assert_eq!(classified.reason, RunFailureReason::Transient);
+    }
+
+    #[test]
+    fn unknown_codex_object_category_does_not_use_http_status() {
+        assert!(
+            provider_failure(
+                &serde_json::json!({
+                    "codexErrorInfo": { "unknownCategory": { "httpStatusCode": 429 } },
+                }),
+                "",
+                RunFailureCertainty::PossiblyExecuted,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_categories_do_not_cross_match() {
+        for data in [
+            serde_json::json!({ "errorKind": "badRequest" }),
+            serde_json::json!({ "errorKind": "rateLimitExceeded" }),
+            serde_json::json!({ "codexErrorInfo": "rate_limit" }),
+            serde_json::json!({ "codexErrorInfo": "invalid_request" }),
+        ] {
+            assert!(
+                provider_failure(&data, "", RunFailureCertainty::PossiblyExecuted).is_none(),
+                "{data}"
+            );
+        }
     }
 
     #[test]
