@@ -52,12 +52,10 @@ impl Desktop {
             branches_rev,
             ..GitState::default()
         };
-        if let Some(session) = self.session() {
-            if let Some((thread, _)) = &self.model.git.watch {
-                session.watch_git(*thread, serial);
-            } else if had_watch {
-                session.unwatch_git();
-            }
+        if let Some((thread, _)) = &self.model.git.watch {
+            self.session().watch_git(*thread, serial);
+        } else if had_watch {
+            self.session().unwatch_git();
         }
     }
 

@@ -166,9 +166,7 @@ impl Desktop {
         } else {
             self.show_thread(thread, false, tx);
         }
-        if let Some(session) = self.session() {
-            session.watch_thread(thread, generation);
-        }
+        self.session().watch_thread(thread, generation);
     }
 
     /// Switches visible selection to `thread`, swapping saved drafts and
@@ -229,9 +227,7 @@ impl Desktop {
 
     pub(crate) fn cancel_watch(&mut self) {
         self.model.selection.watch = WatchPhase::Closed;
-        if let Some(session) = self.session() {
-            session.unwatch_thread();
-        }
+        self.session().unwatch_thread();
     }
 
     pub(crate) fn clear_selection(&mut self) {
@@ -253,9 +249,7 @@ impl Desktop {
         self.load_harnesses();
         self.model.selection.switch = PaneSwitch::Fade;
         self.clear_selection();
-        if let Some(session) = self.session() {
-            session.unwatch_thread();
-        }
+        self.session().unwatch_thread();
         self.model.selection.target = ActiveTarget::Draft(Box::new(thread));
         if let Some(tx) = tx.as_deref_mut() {
             tx.focus("draft", false);
@@ -275,9 +269,7 @@ impl Desktop {
         };
         self.model.selection.switch = PaneSwitch::Fade;
         self.clear_selection();
-        if let Some(session) = self.session() {
-            session.unwatch_thread();
-        }
+        self.session().unwatch_thread();
         self.load_harnesses();
         let mut draft = self
             .model
@@ -465,9 +457,7 @@ impl Desktop {
         self.widgets.draft.clear();
         self.update_draft_outline();
         self.widgets.palette_query.clear();
-        if let Some(session) = self.session() {
-            session.switch_environment(environment, thread);
-        }
+        self.session().switch_environment(environment, thread);
         self.finish_mutation(tx, false);
     }
 
@@ -475,9 +465,7 @@ impl Desktop {
     pub fn reconnect(&mut self, tx: &mut Tx) {
         self.model.cache_mut().cancel_pending_history();
         self.model.connection.status = Status::Connecting;
-        if let Some(session) = self.session() {
-            session.reconnect();
-        }
+        self.session().reconnect();
         self.finish_mutation(Some(tx), false);
     }
 

@@ -379,9 +379,7 @@ impl Desktop {
                 self.select_thread(id, tx);
             } else {
                 self.clear_selection();
-                if let Some(session) = self.session() {
-                    session.unwatch_thread();
-                }
+                self.session().unwatch_thread();
             }
         }
     }
@@ -436,9 +434,7 @@ impl Desktop {
                 if let Some(tx) = tx {
                     tx.animated();
                 }
-                if let Some(session) = self.session() {
-                    session.unwatch_thread();
-                }
+                self.session().unwatch_thread();
             }
         }
     }
@@ -669,10 +665,8 @@ impl Desktop {
                 if self.model.selection.selected().is_some() {
                     self.clear_selection();
                 }
-                if previous.is_some()
-                    && let Some(session) = self.session()
-                {
-                    session.unwatch_thread();
+                if previous.is_some() {
+                    self.session().unwatch_thread();
                 }
             }
         }
@@ -707,7 +701,7 @@ impl Desktop {
             Failed if ran => "Failed",
             _ => return,
         };
-        if let Some(rt) = self.session().and_then(viz_client::SessionHandle::runtime) {
+        if let Some(rt) = self.session().runtime() {
             crate::platform::spawn_notify(&rt, thread.id, thread_title(thread), body);
         }
     }

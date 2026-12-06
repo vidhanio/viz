@@ -2,11 +2,7 @@
 //! owns the client replica (`model`), Rune widget controllers (`widgets`), and
 //! direct RPC/platform helpers.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use rune::{AppHandle, ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
@@ -223,8 +219,8 @@ pub struct Desktop {
     pub model: Model,
     /// Rune widget controllers synced with [`Self::model`].
     pub widgets: ShellWidgets,
-    session_slot: Arc<OnceLock<SessionHandle>>,
-    ui_slot: Arc<OnceLock<AppHandle<Self>>>,
+    session: SessionHandle,
+    ui: Option<AppHandle<Self>>,
     configure_lock: Arc<tokio::sync::Mutex<()>>,
     /// Pending debounced `SaveDraft` / `DeleteDraft` tasks, aborted when a
     /// newer edit supersedes them for the same draft.
@@ -240,18 +236,15 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    /// Constructs a live desktop shell bound to shared session and UI handle
-    /// slots.
+    /// Constructs a desktop shell driving `session` and posting async
+    /// completions through `ui`.
     #[must_use]
-    pub fn new(
-        session_slot: Arc<OnceLock<SessionHandle>>,
-        ui_slot: Arc<OnceLock<AppHandle<Self>>>,
-    ) -> Self {
+    pub fn new(session: SessionHandle, ui: Option<AppHandle<Self>>) -> Self {
         let mut desktop = Self {
             model: Model::new(viz_client::time::now_ms()),
             widgets: ShellWidgets::default(),
-            session_slot,
-            ui_slot,
+            session,
+            ui,
             configure_lock: Arc::new(tokio::sync::Mutex::new(())),
             draft_write_tasks: std::collections::HashMap::new(),
             prefs_saver: None,
@@ -267,19 +260,19 @@ impl Desktop {
     /// and headless scenes.
     #[must_use]
     pub fn detached() -> Self {
-        Self::new(Arc::new(OnceLock::new()), Arc::new(OnceLock::new()))
+        Self::new(SessionHandle::detached(), None)
     }
 
-    /// Active [`SessionHandle`], when attached to a live server runtime.
+    /// The session this shell drives; detached in scenes and tests.
     #[must_use]
-    pub fn session(&self) -> Option<&SessionHandle> {
-        self.session_slot.get()
+    pub const fn session(&self) -> &SessionHandle {
+        &self.session
     }
 
     /// Rune [`AppHandle`] for posting async completions back to the UI thread.
     #[must_use]
     pub fn ui(&self) -> Option<AppHandle<Self>> {
-        self.ui_slot.get().cloned()
+        self.ui.clone()
     }
 
     /// Serializes `thread.configure` RPCs in arrival order.
@@ -299,9 +292,7 @@ impl Desktop {
         Fut: Future<Output = T> + Send + 'static,
         F: FnOnce(&mut Self, &mut Tx, T) + Send + 'static,
     {
-        let Some(handle) = self.session() else {
-            return false;
-        };
+        let handle = self.session();
         let Some(live) = handle.live() else {
             return false;
         };
@@ -363,7 +354,7 @@ impl Desktop {
         F: FnOnce() -> T + Send + 'static,
         Done: FnOnce(&mut Self, &mut Tx, T) + Send + 'static,
     {
-        let Some(rt) = self.session().and_then(SessionHandle::runtime) else {
+        let Some(rt) = self.session().runtime() else {
             return false;
         };
         let Some(ui) = self.ui() else {
@@ -849,9 +840,7 @@ impl Desktop {
         if let Some(previous) = self.draft_write_tasks.remove(&id) {
             previous.abort();
         }
-        let Some(handle) = self.session() else {
-            return;
-        };
+        let handle = self.session();
         let Some(live) = handle.live() else {
             return;
         };

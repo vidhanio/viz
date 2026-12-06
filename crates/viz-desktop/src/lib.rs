@@ -43,11 +43,7 @@ mod state;
 
 mod timeline;
 
-use std::{
-    path::Path,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
@@ -325,10 +321,6 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
         }
     };
     rune::text::set_icon_swap(Some(ui::swap_kit_icon));
-    let session_slot = Arc::new(OnceLock::new());
-    let ui_slot = Arc::new(OnceLock::new());
-    let session_slot_init = Arc::clone(&session_slot);
-    let ui_slot_init = Arc::clone(&ui_slot);
     let app = App::new(AppSpec {
         min_size: Some((720.0, 480.0)),
         fonts: &[],
@@ -351,18 +343,10 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
         )),
         ..Chrome::DEFAULT
     })
-    .centered()
-    .init(move || {
-        let mut desktop = Desktop::new(session_slot_init, ui_slot_init);
-        if !preview {
-            desktop.restore_prefs();
-        }
-        desktop
-    })
-    .on_focus(Desktop::set_focus)
-    .on_popup_menu(shell::open_popup_menu);
+    .centered();
+    // The handle exists before the state it reaches, so the session's
+    // events and the shell can both be wired up front.
     let ui = app.handle();
-    let _ = ui_slot.set(ui.clone());
     if let Some(detail) = theme_error {
         ui.update(move |s, tx| {
             s.show_toast(
@@ -373,15 +357,28 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
             );
         });
     }
-    if !preview {
+    let session = if preview {
+        SessionHandle::detached()
+    } else {
         platform::install_notifications(ui.clone());
+        let events = ui.clone();
         let (session, connected) = SessionHandle::spawn(endpoint, None, move |event| {
-            ui.update(move |s, tx| s.on_session_event(event, tx));
+            events.update(move |s, tx| s.on_session_event(event, tx));
         });
-        let _ = session_slot.set(session);
         if headless {
             _ = connected.recv_timeout(HEADLESS_CONNECT_WAIT);
         }
-    }
+        session
+    };
+    let app = app
+        .init(move || {
+            let mut desktop = Desktop::new(session, Some(ui));
+            if !preview {
+                desktop.restore_prefs();
+            }
+            desktop
+        })
+        .on_focus(Desktop::set_focus)
+        .on_popup_menu(shell::open_popup_menu);
     app.run();
 }

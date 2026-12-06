@@ -5,8 +5,6 @@
 //! for direct RPCs, and pushes sequenced [`SessionEvent`] updates to a caller
 //! callback (such as a GUI `AppHandle`).
 
-use std::sync::{Arc, OnceLock};
-
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -86,16 +84,22 @@ enum Control {
 /// Handle to a background [`Driver`] + [`Reconnect`] loop.
 #[derive(Clone)]
 pub struct SessionHandle {
-    control: Option<mpsc::UnboundedSender<Control>>,
+    /// The loop this handle drives; `None` when detached.
+    attached: Option<Attached>,
     /// The connection the session loop has up, which it alone publishes.
     live: watch::Receiver<Option<LiveConnection>>,
-    runtime: Arc<OnceLock<tokio::runtime::Handle>>,
+}
+
+#[derive(Clone)]
+struct Attached {
+    control: mpsc::UnboundedSender<Control>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for SessionHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionHandle")
-            .field("attached", &self.control.is_some())
+            .field("attached", &self.attached.is_some())
             .field("connected", &self.live().is_some())
             .finish_non_exhaustive()
     }
@@ -107,14 +111,19 @@ impl Default for SessionHandle {
     }
 }
 
+/// What a session loop needs from the handle that starts it.
+struct LoopEnds {
+    control: mpsc::UnboundedReceiver<Control>,
+    live: watch::Sender<Option<LiveConnection>>,
+}
+
 impl SessionHandle {
     /// Inert handle with no background thread, for headless scenes and tests.
     #[must_use]
     pub fn detached() -> Self {
         Self {
-            control: None,
+            attached: None,
             live: watch::channel(None).1,
-            runtime: Arc::default(),
         }
     }
 
@@ -128,15 +137,15 @@ impl SessionHandle {
         selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> Self {
-        let (handle, rx, live) = Self::channel();
-        let _ = handle.runtime.set(tokio::runtime::Handle::current());
+        let (handle, ends) = Self::attach(tokio::runtime::Handle::current());
         tokio::spawn(async move {
-            run_loop(Ok(endpoint), rx, live, None, selected, &on_event).await;
+            run_loop(Ok(endpoint), ends, None, selected, &on_event).await;
         });
         handle
     }
 
-    /// Starts the background Tokio thread driving `endpoint`.
+    /// Starts a background thread with its own Tokio runtime driving
+    /// `endpoint`.
     ///
     /// The returned receiver fires once the first connection attempt completes
     /// (whether connected or failed), which headless tooling uses to wait for
@@ -146,53 +155,51 @@ impl SessionHandle {
         selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> (Self, std::sync::mpsc::Receiver<()>) {
-        let (handle, rx, live) = Self::channel();
         let (first_tx, first_rx) = std::sync::mpsc::channel();
-        let runtime = Arc::clone(&handle.runtime);
-        std::thread::spawn(move || {
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => {
-                    let _ = runtime.set(rt.handle().clone());
-                    rt.block_on(run_loop(
-                        endpoint,
-                        rx,
-                        live,
-                        Some(first_tx),
-                        selected,
-                        &on_event,
-                    ));
-                }
-                Err(error) => {
-                    tracing::error!(
-                        error = &error as &dyn std::error::Error,
-                        "could not start the connection runtime"
-                    );
-                    on_event(SessionEvent::Fatal(format!(
-                        "Couldn’t start the connection thread: {error}"
-                    )));
-                    let _ = first_tx.send(());
-                }
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "could not start the connection runtime"
+                );
+                on_event(SessionEvent::Fatal(format!(
+                    "Couldn’t start the connection thread: {error}"
+                )));
+                let _ = first_tx.send(());
+                return (Self::detached(), first_rx);
             }
+        };
+        let (handle, ends) = Self::attach(runtime.handle().clone());
+        std::thread::spawn(move || {
+            runtime.block_on(run_loop(
+                endpoint,
+                ends,
+                Some(first_tx),
+                selected,
+                &on_event,
+            ));
         });
         (handle, first_rx)
     }
 
-    fn channel() -> (
-        Self,
-        mpsc::UnboundedReceiver<Control>,
-        watch::Sender<Option<LiveConnection>>,
-    ) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn attach(runtime: tokio::runtime::Handle) -> (Self, LoopEnds) {
+        let (control, control_rx) = mpsc::unbounded_channel();
         let (live, watched) = watch::channel(None);
         let handle = Self {
-            control: Some(tx),
+            attached: Some(Attached { control, runtime }),
             live: watched,
-            runtime: Arc::default(),
         };
-        (handle, rx, live)
+        (
+            handle,
+            LoopEnds {
+                control: control_rx,
+                live,
+            },
+        )
     }
 
     /// Returns the currently active connection handles, if connected.
@@ -204,7 +211,9 @@ impl SessionHandle {
     /// Returns a handle to the background Tokio runtime, if started.
     #[must_use]
     pub fn runtime(&self) -> Option<tokio::runtime::Handle> {
-        self.runtime.get().cloned()
+        self.attached
+            .as_ref()
+            .map(|attached| attached.runtime.clone())
     }
 
     /// Watches `thread` on the active (or next) session, tagging the baseline
@@ -243,8 +252,8 @@ impl SessionHandle {
     }
 
     fn send(&self, control: Control) {
-        if let Some(tx) = &self.control {
-            let _ = tx.send(control);
+        if let Some(attached) = &self.attached {
+            let _ = attached.control.send(control);
         }
     }
 }
@@ -271,8 +280,10 @@ enum Ended {
 
 async fn run_loop(
     endpoint: std::result::Result<Endpoint, String>,
-    mut rx: mpsc::UnboundedReceiver<Control>,
-    live: watch::Sender<Option<LiveConnection>>,
+    LoopEnds {
+        control: mut rx,
+        live,
+    }: LoopEnds,
     mut first: Option<std::sync::mpsc::Sender<()>>,
     mut selected: Option<ThreadId>,
     on_event: &(dyn Fn(SessionEvent) + Send + Sync),
