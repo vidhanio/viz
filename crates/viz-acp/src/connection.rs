@@ -32,7 +32,6 @@ use crate::{
 };
 
 const MAX_ACP_LINE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_INCOMING_REQUESTS: usize = 32;
 pub const OUTGOING_CAPACITY: usize = 128;
 const OUTGOING_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -537,7 +536,7 @@ impl Actor {
             Ok(RawJsonRpcMessage::Request(request)) => {
                 if let Some(reply) = self
                     .incoming
-                    .dispatch(&mut self.host, request, MAX_INCOMING_REQUESTS)
+                    .dispatch(&mut self.host, request)
                     .await
                 {
                     Self::reply(&self.outgoing, reply).await?;

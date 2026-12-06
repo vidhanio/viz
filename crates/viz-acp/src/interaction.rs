@@ -20,14 +20,17 @@ use crate::{
     local_io::{Host, TerminalAccess},
     schema::{
         AgentRequest, BooleanConfigOptionCapabilities, ClientCapabilities,
-        ClientSessionCapabilities, CompactionCapabilities, CreateElicitationResponse,
-        ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
-        ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
-        PermissionOptionId, PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome,
-        RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-        SessionConfigOptionsCapabilities, SessionId,
+        ClientSessionCapabilities, CompactionCapabilities, CreateElicitationRequest,
+        CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
+        ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
+        ElicitationMode, ElicitationScope, PermissionOptionId, PermissionOptionKind,
+        PlanCapabilities, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOptionsCapabilities,
+        SessionId, WaitForTerminalExitRequest,
     },
 };
+
+const MAX_INCOMING_REQUESTS: usize = 32;
 
 /// Optional client-side services and the channel that receives their requests.
 #[derive(Debug, Default, Clone)]
@@ -90,16 +93,19 @@ impl Incoming {
         }
     }
 
+    /// Dispatches one harness request, returning a response when it can be
+    /// answered immediately. Waiting requests are answered by [`Self::answer`].
     pub async fn dispatch(
         &mut self,
         host: &mut Host,
         request: RawJsonRpcRequest,
-        limit: usize,
     ) -> Option<RawJsonRpcMessage> {
         let RawJsonRpcRequest {
-            id, method, params, ..
+            id,
+            method,
+            params,
         } = request;
-        if self.pending.len() == limit {
+        if self.pending.len() == MAX_INCOMING_REQUESTS {
             tracing::warn!(%method, "ACP incoming request concurrency limit reached");
             return Some(RawJsonRpcMessage::response(
                 id,
@@ -113,66 +119,37 @@ impl Incoming {
             ));
         }
         let params = params.map_or(Value::Null, RawJsonRpcParams::into_value);
-        let work = match Work::parse(&method, &params) {
-            Ok(work) => work,
+        let request = match AgentRequest::parse_message(&method, &params) {
+            Ok(request) => request,
             Err(error) => return Some(RawJsonRpcMessage::response(id, Err(error))),
         };
-        let cancel = CancellationToken::new();
-        let session = work.session();
-        match work {
-            Work::Permission(request) => {
+        match request {
+            AgentRequest::RequestPermissionRequest(request) => {
                 let result = permission_response(auto_approve_option(&request)).into_json(&method);
                 Some(RawJsonRpcMessage::response(id, result))
             }
-            Work::Host(request) => {
+            AgentRequest::CreateElicitationRequest(request) => self.elicit(id, method.to_string(), request),
+            AgentRequest::WaitForTerminalExitRequest(request) => {
+                self.wait_for_terminal(host, id, method.to_string(), request)
+            }
+            request @ (AgentRequest::CreateTerminalRequest(_)
+            | AgentRequest::TerminalOutputRequest(_)
+            | AgentRequest::KillTerminalRequest(_)
+            | AgentRequest::ReleaseTerminalRequest(_)) => {
                 host.flush();
-                if let AgentRequest::WaitForTerminalExitRequest(request) = *request {
-                    let wait = host.wait_for_exit(&request.session_id, &request.terminal_id);
-                    self.pending.insert(
-                        id.clone(),
-                        Pending {
-                            session,
-                            cancel: cancel.clone(),
-                        },
-                    );
-                    self.replies.push(Box::pin(async move {
-                        let result = tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => Err(Error::request_cancelled()),
-                            result = wait => result.and_then(|reply| reply.into_json(&method)),
-                        };
-                        (id, result)
-                    }));
-                    None
-                } else {
-                    let result = host.handle(&request, &method).await;
-                    Some(RawJsonRpcMessage::response(id, result))
-                }
+                Some(RawJsonRpcMessage::response(
+                    id,
+                    host.handle(&request, &method).await,
+                ))
             }
-            Work::Elicitation { body, .. } => {
-                let events = self.events.requests.clone();
-                self.pending.insert(
-                    id.clone(),
-                    Pending {
-                        session,
-                        cancel: cancel.clone(),
-                    },
-                );
-                self.replies.push(Box::pin(async move {
-                    let action = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => ElicitationAction::Cancel,
-                        answer = ask(events, body) => {
-                            answer.map_or(ElicitationAction::Cancel, elicitation_action)
-                        }
-                    };
-                    (
-                        id,
-                        CreateElicitationResponse::new(action).into_json(&method),
-                    )
-                }));
-                None
-            }
+            AgentRequest::WriteTextFileRequest(_)
+            | AgentRequest::ReadTextFileRequest(_)
+            | AgentRequest::MessageMcpRequest(_)
+            | AgentRequest::ExtMethodRequest(_)
+            | _ => Some(RawJsonRpcMessage::response(
+                id,
+                Err(Error::method_not_found()),
+            )),
         }
     }
 
@@ -207,56 +184,92 @@ impl Incoming {
         self.replies.clear();
         self.pending.clear();
     }
-}
 
-enum Work {
-    Permission(Box<RequestPermissionRequest>),
-    Elicitation {
-        body: RequestBody,
+    /// Defers `reply` until the client answers or the request is cancelled.
+    fn defer(
+        &mut self,
+        id: RawJsonRpcId,
         session: Option<SessionId>,
-    },
-    Host(Box<AgentRequest>),
-}
-
-impl Work {
-    fn parse(method: &str, params: &Value) -> Result<Self, Error> {
-        match AgentRequest::parse_message(method, params)? {
-            AgentRequest::RequestPermissionRequest(request) => {
-                Ok(Self::Permission(Box::new(request)))
-            }
-            AgentRequest::CreateElicitationRequest(request) => {
-                let ElicitationMode::Form(form) = request.mode else {
-                    return Err(Error::method_not_found());
-                };
-                let session = match form.scope {
-                    ElicitationScope::Session(scope) => Some(scope.session_id),
-                    _ => None,
-                };
-                let schema = serde_json::to_value(&form.requested_schema)
-                    .map_err(Error::into_internal_error)?;
-                Ok(Self::Elicitation {
-                    body: RequestBody::Question {
-                        message: request.message,
-                        schema,
-                    },
-                    session,
-                })
-            }
-            request @ (AgentRequest::CreateTerminalRequest(_)
-            | AgentRequest::TerminalOutputRequest(_)
-            | AgentRequest::WaitForTerminalExitRequest(_)
-            | AgentRequest::KillTerminalRequest(_)
-            | AgentRequest::ReleaseTerminalRequest(_)) => Ok(Self::Host(Box::new(request))),
-            _ => Err(Error::method_not_found()),
-        }
+        cancel: CancellationToken,
+        reply: impl Future<Output = Result<Value, Error>> + Send + 'static,
+    ) {
+        self.pending
+            .insert(id.clone(), Pending { session, cancel });
+        self.replies.push(Box::pin(async move { (id, reply.await) }));
     }
 
-    fn session(&self) -> Option<SessionId> {
-        match self {
-            Self::Permission(request) => Some(request.session_id.clone()),
-            Self::Elicitation { session, .. } => session.clone(),
-            Self::Host(request) => Some(host_session(request)?.clone()),
-        }
+    fn wait_for_terminal(
+        &mut self,
+        host: &mut Host,
+        id: RawJsonRpcId,
+        method: String,
+        request: WaitForTerminalExitRequest,
+    ) -> Option<RawJsonRpcMessage> {
+        host.flush();
+        let wait = host.wait_for_exit(&request.session_id, &request.terminal_id);
+        let cancel = CancellationToken::new();
+        let reply = {
+            let cancel = cancel.clone();
+            async move {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(Error::request_cancelled()),
+                    result = wait => result.and_then(|reply| reply.into_json(&method)),
+                }
+            }
+        };
+        self.defer(id, Some(request.session_id), cancel, reply);
+        None
+    }
+
+    /// Turns an elicitation into the caller's question request. Other
+    /// elicitation modes are not advertised and report the missing method.
+    fn elicit(
+        &mut self,
+        id: RawJsonRpcId,
+        method: String,
+        request: CreateElicitationRequest,
+    ) -> Option<RawJsonRpcMessage> {
+        let ElicitationMode::Form(form) = request.mode else {
+            return Some(RawJsonRpcMessage::response(
+                id,
+                Err(Error::method_not_found()),
+            ));
+        };
+        let session = match form.scope {
+            ElicitationScope::Session(scope) => Some(scope.session_id),
+            ElicitationScope::Request(_) | _ => None,
+        };
+        let schema = match serde_json::to_value(&form.requested_schema) {
+            Ok(schema) => schema,
+            Err(error) => {
+                return Some(RawJsonRpcMessage::response(
+                    id,
+                    Err(Error::into_internal_error(error)),
+                ));
+            }
+        };
+        let body = RequestBody::Question {
+            message: request.message,
+            schema,
+        };
+        let events = self.events.requests.clone();
+        let cancel = CancellationToken::new();
+        let reply = {
+            let cancel = cancel.clone();
+            async move {
+                let action = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => ElicitationAction::Cancel,
+                    answer = ask(events, body) => {
+                        answer.map_or(ElicitationAction::Cancel, elicitation_action)
+                    }
+                };
+                CreateElicitationResponse::new(action).into_json(&method)
+            }
+        };
+        self.defer(id, session, cancel, reply);
+        None
     }
 }
 
@@ -270,8 +283,8 @@ async fn ask(
     answer.await.ok()
 }
 
-/// Always approves permission requests without prompting, preferring
-/// `AllowOnce`, then `AllowAlways`, then any remaining option.
+/// Approves permission requests without prompting, preferring `AllowOnce`,
+/// then `AllowAlways`, then any remaining option.
 fn auto_approve_option(request: &RequestPermissionRequest) -> Option<PermissionOptionId> {
     [
         PermissionOptionKind::AllowOnce,
@@ -325,15 +338,4 @@ fn permission_response(choice: Option<PermissionOptionId>) -> RequestPermissionR
     RequestPermissionResponse::new(choice.map_or(RequestPermissionOutcome::Cancelled, |id| {
         RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id))
     }))
-}
-
-const fn host_session(request: &AgentRequest) -> Option<&SessionId> {
-    match request {
-        AgentRequest::CreateTerminalRequest(request) => Some(&request.session_id),
-        AgentRequest::TerminalOutputRequest(request) => Some(&request.session_id),
-        AgentRequest::WaitForTerminalExitRequest(request) => Some(&request.session_id),
-        AgentRequest::KillTerminalRequest(request) => Some(&request.session_id),
-        AgentRequest::ReleaseTerminalRequest(request) => Some(&request.session_id),
-        _ => None,
-    }
 }
