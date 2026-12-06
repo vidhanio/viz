@@ -1,6 +1,6 @@
 //! Starts this machine's server when a client finds none, so opening viz is
 //! all it takes to get going again after a reboot: the server continues the
-//! turns it was running (see docs/design.md).
+//! turns it was running (see AGENTS.md).
 
 use std::{
     fs::File,

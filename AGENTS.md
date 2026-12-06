@@ -1,39 +1,70 @@
 # AGENTS.md
 
-viz is a single-user workspace for running ACP harnesses, reviewing work across Git checkouts, and delegating across environments. Each environment owns its SQLite state and connects to peers over SSH. Harnesses own model execution.
+`viz` is a single-user workspace for running ACP harnesses, reviewing work across Git checkouts, and delegating across environments. Each environment owns its SQLite state and connects to peers over SSH. Harnesses own model execution.
 
-## Architecture
+This file is the single architectural source of truth (no separate `docs/` directory). Keep it short and map-like; whenever a rule can be enforced mechanically, put it in Rust types, SQLite constraints, Clippy, or `crates/viz/tests/arch.rs` rather than prose.
 
-- **Binary.** `viz` is the only executable. It parses flags, loads logging, and calls `viz-server`, `viz-desktop`, and `viz-tui`, which are libraries; it also holds the one-shot client commands (`viz config`, `viz status`, `viz send`).
-- **Server** owns durable workspace state and business rules, including threads, runs, tasks, projects, saved drafts, attachments, lifecycle, and canonical history. It validates commands, commits changes, and publishes authoritative results and updates.
-- **Transport** (`viz-rpc`) is the one implementation of local and SSH connections, control and content channels, and typed requests. The server uses it to reach peers, so it never depends on client code.
-- **Client library** (`viz-client`) is the one way clients use viz. It builds reconnect, subscriptions, and recovery on that transport and re-exports it, defines the pure read model for subscribers, and owns every rule more than one client needs: launch settings (`placement::LaunchSettings`), submitting a prompt once (`core::Submission`), thread watches (`core::WatchPhase`), draft sync, ranking, and attachment loading. A client keeps one disposable replica and rebuilds it from the server.
-- **Transcript** (`viz-transcript`) folds entries into the transcript read model and owns shared client presentation text (`viz_transcript::present` for canonical tool-call labels, durations, work summaries, and status copy). It depends only on the protocol, so editing it rebuilds neither the client nor the server.
-- **Desktop crates** are `viz-desktop-ui` (design system, Rune only) and `viz-desktop` (the app: screen state in `state`, views, actions, widget controllers).
-- **TUI, desktop, and CLI** are wrappers around the client library: they translate user intent into its calls and present the results. They own only transient interaction state such as selection, focus, edits in progress, layout, and display preferences. When two of them would compute the same answer, the rule belongs in `viz-client` (or its wording in `viz_transcript::present`); server policy belongs in the server.
-- **Protocol** defines shared wire types. Update the server, client, consumers, and generated schema together when changing the contract.
+## Repository Map
 
-## Development
+| Crate | Owns | Must NOT depend on |
+|---|---|---|
+| `viz-protocol` | Shared wire types, IDs, RPC contracts | Any other `viz-*` crate |
+| `viz-transcript` | Transcript fold + canonical presentation copy (`present`) | Anything beyond `viz-protocol` |
+| `viz-config` | Configuration parsing and endpoint resolution | Client/server/UI crates |
+| `viz-rpc` | Local Unix socket + SSH transport and JSON-RPC framing | `viz-client`, `viz-server`, UI |
+| `viz-git` | Git checkout, diff, branch, worktree, and watch operations via `git` CLI | Client/server/UI |
+| `viz-acp` | ACP harness subprocess supervision, protocol sessions, failure classification | Client/server/UI |
+| `viz-draft-markdown` | Shared Markdown draft highlighting and editing (used identically by desktop and TUI) | Client/server/UI |
+| `viz-server` | Durable SQLite state (`sqlx`), business rules, live task owners, peer routing | `viz-client`, UI |
+| `viz-client` | Connection loop, reconnect/re-snapshot, replica fold, and every rule shared by >1 client | `viz-server`, UI |
+| `viz-desktop-ui` | Design system (`theme`, `motion`, `keymap`, Rune widgets, icons) | `viz-desktop`, `viz-client`, `viz-server` |
+| `viz-desktop` | Rune desktop app (transient UI state + view + widget controllers) | `viz-server` |
+| `viz-tui` | Ratatui terminal frontend (transient UI state + view) | `viz-server` |
+| `viz` | Single binary: CLI, daemon entrypoint, desktop/TUI launch, `tests/arch.rs`, E2E/simulation tests | — |
+| `xtask` | Developer and agent verification entrypoint (`cargo xtask verify`) | Workspace library crates |
 
-- Prefer direct, conventional Rust with clear ownership and narrow APIs. Use established crates for hard problems and workspace dependencies for shared versions. Improve existing surfaces, remove redundant code, and choose good defaults.
-- Get the structure right instead of guarding a weak one. Model the domain in types so invalid states are unrepresentable, keep each rule in one place, and trust the invariants that types and transactions guarantee. Don't write defensive code: no checks for impossible states, fallback paths, just-in-case retries or clones, or swallowed errors. Add no knobs, traits, or abstractions without a present caller, and leave work that another component owns (harnesses, systemd, SQLite, `viz-rpc`) to it.
-- Follow [the design](docs/design.md): facts are rows; every live thing (a process, a socket) has one owning task that others message; effects are committed intents keyed by existing ids; values are derived, not cached. No shared maps behind mutexes, no caches that need invalidating, no special recovery paths: if one seems necessary, the state is in the wrong place.
-- Fix queries, I/O, and render work at the source. Memoize only by immutable input (a revision, a digest), so nothing ever needs invalidating.
-- Change the implementation directly during active single-user development. The protocol iterates quickly too: change wire types, RPCs, and migrations freely when a feature needs them, without compatibility shims. Use doc comments to explain concrete invariants and failure modes.
-- Commit after each completed change once verification passes, without waiting to be asked.
-- Use linear Conventional Commits. Record the reasons and alternatives for substantive decisions in the commit body. Keep local configuration and secrets out of Git.
+Crate guides: [crates/viz-server/AGENTS.md](crates/viz-server/AGENTS.md) (migrations, sandboxes) · [crates/viz-desktop/AGENTS.md](crates/viz-desktop/AGENTS.md) (Rune UI, headless scenes) · [config.example.toml](config.example.toml).
+
+## Core Design Invariants
+
+**SQLite is the program; processes are disposable. Store as little state as possible — defer to `.git` and the ACP harness as source of truth whenever they already own it.**
+
+1. **Facts are rows.** Anything a restart must not forget is committed in SQLite before it has an effect. Memory holds only open processes, sockets, and the channels that reach them.
+2. **One owner per live thing (no shared mutexes).** Every live resource — a thread's ACP session and terminals, the thread supervisor, a peer link, a client connection, the SQLite writer, the delegation supervisor, the branch watcher, blob reconciliation — is owned by one task that others message. Never introduce `Arc<Mutex<_>>` or `Arc<RwLock<_>>` (enforced by `crates/viz/tests/arch.rs`).
+3. **Intent, effect, outcome.** External effects (prompts, cancels, answers, git mutations, delegations, blob collection) commit an intent keyed by an existing ID, execute after commit, and commit an outcome. First commit wins; retrying after a crash is idempotent.
+4. **Derive; never invalidate.** Compute values from rows (or from `.git` / ACP) on demand. Memoize only by immutable keys (revisions, content digests). Never keep a cache that requires invalidation.
+5. **Changes come from commits.** SQLite triggers write the change journal in the same transaction. Clients fold a snapshot plus changes; on any gap or lag, the client reconnects and re-snapshots (one recovery path).
+6. **Crash, restart, reboot, and upgrade are one event.** On startup, the server settles interrupted runs and queues continuations for runs the user did not stop. Graceful shutdown simply exits.
+7. **Minimal owned state:**
+   - **Projects** are focused: auto-generated UUID, `name`, and `path`. `.git` is the source of truth for worktrees and branches; ACP harnesses are the source of truth for session options, commands, and saved sessions.
+   - **Clients** (`viz-desktop`, `viz-tui`, CLI) are thin wrappers over `viz-client`; shared rules live in `viz-client`, shared presentation copy in `viz-transcript::present`, and server policy in `viz-server`.
+
+## Invariant Hierarchy & Coding Rules
+
+Push every invariant as high as possible:
+
+1. **Rust types first:** Model states as data-carrying enums (discriminated unions) and validated newtypes parsed at boundaries; exhaustive `match` on owned enums; RAII guards (`Drop`) for process groups and cleanup; no `bool` flags or sentinel values standing in for enums.
+2. **SQLite constraints second:** `STRICT` tables, partial `UNIQUE` indexes for cardinality invariants, cross-column `CHECK` constraints, `BEFORE UPDATE` `RAISE(ABORT, ...)` triggers for illegal transitions, and compile-time typed `sqlx` queries.
+3. **Mechanical lints & arch tests third:** Fix code, never silence lints; an `#[expect(..., reason = "...")]` must carry a concrete reason. No swallowed errors, no `unwrap`/`panic!`/`unreachable!` in place of types, no `#[rustfmt::skip]`.
+4. **Anti-golf (readable beats short):** Simplicity comes from deleting concepts, layers, and duplication — never from compressing names, packing tuples, chaining obscure combinators, or stripping invariant doc comments.
+5. **Active single-user development:** Change wire types, RPCs, CLI flags, and migrations directly without compatibility shims. Commit after each verified change with linear Conventional Commits (recording rationale and alternatives in the commit body).
 
 ## Verification
 
-Use the dev shell and run `treefmt --fail-on-change` and `cargo clippy --workspace --all-targets -- -D warnings`. A crate you simplify must also pass `scripts/clippy-strict -p <crate>`: exhaustive enum matches, no swallowed errors or panics in place of types, and low size and nesting thresholds. Fix the code, not the lint; an `#[expect]` needs a reason a reviewer would accept. Before the final commit, run `nix build .#viz` to check the packaged build; the flake only sees files Git tracks, so `git add` new files first. For manual runs, use `scripts/sandbox` (see [server guidance](crates/viz-server/AGENTS.md)); never test against the real daemon or its state. Use real harnesses for provider-specific behavior.
+Run everything inside the Nix dev shell (`direnv exec . ...`):
+
+```sh
+cargo xtask verify                # treefmt, strict clippy, workspace clippy, arch + crate tests
+cargo xtask verify -p <crate>     # focused verification for one or more crates
+```
+
+Before the final commit of a wave, also run `nix build .#viz` (`git add` new files first so the flake sees them). For manual daemon testing, always use `scripts/sandbox` (never touch the real daemon or `~/.local/state/viz`).
 
 ## Tests
 
-Code is context: every test is read by the next person or agent changing the code, so a test has to earn its place the same way the code does.
+Every test must earn its context cost. Only two test categories belong in this repo:
 
-- **End to end first.** The main suite is `crates/viz/tests/acp_smoke.rs`: real `viz` binaries against isolated temporary state, driven through `viz-client`, with the deterministic ACP fixture (`crates/viz/tests/fixtures/echo_acp.py`) standing in for a harness. Cover a feature with one scenario there that exercises its high-level behavior and the invariants a user relies on (a turn settles once, a stop wins, history survives a reconnect). Extend the fixture rather than mocking around it.
-- **Unit tests only for real rules:** an invariant, a tricky decision, or a protocol across a process boundary, where a focused test is clearer than a scenario.
-- **No tautologies.** Don't restate the implementation, a table, a constant, wording, or a default, and don't test what the type system already guarantees. Delete such tests when you find them.
-- **No spirals.** Don't chase every edge case with another test or another guard. If edge cases pile up, the structure is wrong: fix the model so they cannot happen, and keep one test for the invariant that results.
+1. **End-to-end & simulation tests:** Real user workflows and multi-step state-machine invariants (`crates/viz/tests/acp_smoke.rs` using `crates/viz/tests/fixtures/echo_acp.py`, plus deterministic in-process simulations and `insta` golden snapshots for desktop scene trees). Cover each feature with focused scenarios proving user-visible guarantees (a turn settles once, a stop wins, history survives reconnect).
+2. **Property tests (`proptest`):** Parsers, transcript folds, Markdown outline/editing, Git raw+patch cutoffs, and wire round-trips — proving invariants over arbitrary inputs instead of hand-writing edge-case tables.
 
-See [server guidance](crates/viz-server/AGENTS.md) for migrations and protocol generation, [desktop guidance](crates/viz-desktop/AGENTS.md) for scene verification, and [config.example.toml](config.example.toml) for configuration.
+**No tautologies, no spirals:** Never write unit tests that restate implementations, constants, wording, defaults, or compiler guarantees. Delete them when found. If edge cases pile up, fix the data model so they cannot happen.
