@@ -82,12 +82,11 @@ pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
 /// Mounts the selected plan's menu in the window overlay layer.
 pub fn mount_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
     if let Some(key) = &s.model.timeline.open_plan_menu
-        && let Some(TimelineItem::Plan(plan)) = s
-            .model
-            .transcript()
+        && let Some(transcript) = s.model.transcript()
+        && let Some(TimelineItem::Plan(plan)) = transcript
             .items
             .iter()
-            .chain(&s.model.transcript().acp_partial)
+            .chain(&transcript.acp_partial)
             .find(|item| item.key() == key)
     {
         let copy_text = serialize_plan(&plan.content);

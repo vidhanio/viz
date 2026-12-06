@@ -175,8 +175,8 @@ handlers! {
         TriageThread, |workspace, input| {
             workspace.triage(input).await
         }
-        ConfigureThread, |workspace, ConfigureThread { thread, option, value }| {
-            workspace.configure(thread, option, value).await?;
+        ConfigureThread, |workspace, ConfigureThread { thread, changes }| {
+            workspace.configure(thread, changes).await?;
             Ok(Empty {})
         }
         DeleteThread, |workspace, input| {

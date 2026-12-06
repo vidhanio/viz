@@ -198,7 +198,7 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         false
     };
     let palette = poll_palette(s, clock, tx);
-    let has_tool_timeout = s.model.transcript().acp_partial.iter().any(|item| {
+    let has_tool_timeout = s.model.transcript().into_iter().flat_map(|transcript| &transcript.acp_partial).any(|item| {
         matches!(item, state::TimelineItem::Tool(tool) if tool.status == state::ToolBadge::Running
             && tool.record.started_at.is_some() && tool.timeout_ms.is_some())
     });

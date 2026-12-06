@@ -88,11 +88,19 @@ pub struct UpdateThread {
     pub project: Patch<String>,
 }
 
-/// Set a thread's configuration option.
+/// Apply one ordered batch of configuration changes to a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigureThread {
     /// The thread to configure.
     pub thread: ThreadId,
+    /// Changes to apply in order. A model may introduce the options that follow
+    /// it.
+    pub changes: Vec<OptionChange>,
+}
+
+/// The value selected for one harness option.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OptionChange {
     /// The option id.
     pub option: String,
     /// The new option value.

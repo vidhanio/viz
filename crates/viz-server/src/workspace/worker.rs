@@ -12,15 +12,16 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use viz_acp::{ClientRequest, TerminalAccess};
-use viz_protocol::{HarnessRequestId, OptionValue, RunId, RunStatus, ThreadId};
+use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
 
 use super::{
     Workspace, admission, git,
     requests::Replies,
     runs,
     sessions::{self, SessionSlot},
-    store::{self, PreparedEntry},
+    store::{self, Configuration, PreparedEntry},
     worktree::Placement,
 };
 use crate::{
@@ -33,8 +34,7 @@ pub(super) enum ThreadMsg {
     Wake,
     Prepare,
     Configure {
-        option: String,
-        value: OptionValue,
+        id: Uuid,
         reply: Option<oneshot::Sender<Result<(), Error>>>,
     },
     Rebind {
@@ -115,23 +115,13 @@ impl ThreadInbox {
                         Some(ThreadMsg::Wake) => wake = true,
                         Some(ThreadMsg::Close(reply)) => self.close(reply),
                         Some(mut message) => {
-                            // The claim can commit before an idle configuration
-                            // reaches this task. Save it as the thread's choice,
-                            // as a configuration made during the turn is, before
-                            // answering, so a restart restores it.
+                            // The claim may have won the race with an idle
+                            // configuration. Its intent is already durable.
                             if turn.is_some()
-                                && let ThreadMsg::Configure { option, value, reply } = &mut message
+                                && let ThreadMsg::Configure { reply, .. } = &mut message
                                 && let Some(reply) = reply.take()
                             {
-                                let (option, value) = (option.clone(), value.clone());
-                                let saved = ws
-                                    .db
-                                    .write(move |tx| sessions::defer_option(tx, thread, &option, value))
-                                    .await;
-                                if let Ok(relist) = saved {
-                                    ws.session_changed(thread, relist);
-                                }
-                                let _ = reply.send(saved.map(drop));
+                                let _ = reply.send(Ok(()));
                             }
                             self.deferred.push_back(message);
                         }
@@ -291,48 +281,33 @@ impl Workspace {
         self.db.shutdown().await;
     }
 
-    /// Save active-turn settings without waiting on the turn they configure.
+    /// Accepts a configuration batch in one commit. During a turn the
+    /// receipt acknowledges that commit; an idle caller waits for ACP.
     pub(super) async fn configure(
         self: &Arc<Self>,
         thread: ThreadId,
-        option: String,
-        value: OptionValue,
+        changes: Vec<OptionChange>,
     ) -> Result<(), Error> {
+        if changes.is_empty() {
+            return Err(Error::invalid("configuration requires at least one change"));
+        }
         let ws = Arc::clone(self);
+        let id = Uuid::new_v4();
         let (reply, result) = oneshot::channel();
         self.db
             .write(move |tx| {
-                let options = store::StoredThread::require(tx, thread)?
-                    .saved_session()
-                    .options;
-                if !options.is_empty()
-                    && !options
-                        .iter()
-                        .any(|known| known.id == option && known.accepts(&value))
-                {
-                    return Err(Error::invalid(format!("invalid value for option {option}")));
-                }
-                let deferred = if runs::active_run_from(tx, thread)?.is_some() {
-                    Some(sessions::defer_option(tx, thread, &option, value.clone())?)
-                } else {
-                    None
-                };
+                let relist =
+                    sessions::stage_configuration(tx, thread, Configuration { id, changes })?;
+                let active = runs::active_run_from(tx, thread)?.is_some();
                 tx.after(move || {
-                    let reply = if let Some(relist) = deferred {
-                        ws.session_changed(thread, relist);
+                    ws.session_changed(thread, relist);
+                    let reply = if active {
                         let _ = reply.send(Ok(()));
                         None
                     } else {
                         Some(reply)
                     };
-                    ws.post(
-                        thread,
-                        ThreadMsg::Configure {
-                            option,
-                            value,
-                            reply,
-                        },
-                    );
+                    ws.post(thread, ThreadMsg::Configure { id, reply });
                 });
                 Ok(())
             })
@@ -428,24 +403,12 @@ impl Workspace {
         message: ThreadMsg,
     ) -> bool {
         match message {
-            ThreadMsg::Configure {
-                option,
-                value,
-                reply,
-            } => {
-                let lifetime = mailbox.lifetime.clone();
-                let (result, _) = mailbox
-                    .drive(
-                        self,
-                        thread,
-                        None,
-                        Box::pin(self.configure_session(thread, slot, &lifetime, &option, value)),
-                    )
-                    .await;
+            ThreadMsg::Configure { id, reply } => {
+                let result = self.apply_configuration(thread, mailbox, slot, id).await;
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 } else if let Err(error) = result {
-                    tracing::warn!(%thread, %option, error = %viz_rpc::Report(&error), "applying a deferred option");
+                    tracing::warn!(%thread, error = %viz_rpc::Report(&error), "applying a deferred configuration");
                 }
             }
             ThreadMsg::Rebind {
@@ -482,6 +445,32 @@ impl Workspace {
             }
         }
         false
+    }
+
+    async fn apply_configuration(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        mailbox: &mut ThreadInbox,
+        slot: &mut SessionSlot,
+        id: Uuid,
+    ) -> Result<(), Error> {
+        let Some(batch) = self
+            .db
+            .read(move |db| sessions::configuration(db, thread, id))
+            .await?
+        else {
+            return Err(Error::unavailable("thread configuration was removed"));
+        };
+        let lifetime = mailbox.lifetime.clone();
+        let (result, _) = mailbox
+            .drive(
+                self,
+                thread,
+                None,
+                Box::pin(self.configure_session(thread, slot, &lifetime, batch)),
+            )
+            .await;
+        result
     }
 
     async fn step(

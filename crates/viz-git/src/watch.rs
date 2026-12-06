@@ -10,14 +10,13 @@ use std::{
     collections::HashSet,
     ffi::OsStr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use gix::{bstr::ByteSlice, index::entry::Mode, worktree::stack::state::ignore::Source};
 use ignore::WalkBuilder;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Error, Repository, blocking};
@@ -31,78 +30,44 @@ struct WatchState {
     metadata_dirty: bool,
     rescan_dirs: bool,
     rescan_refs: bool,
-    error: Option<notify::Error>,
     checkout_paths: HashSet<PathBuf>,
 }
 
-struct WatchInbox {
-    state: Mutex<WatchState>,
-    wake: Notify,
-}
+impl WatchState {
+    fn push(&mut self, event: notify::Event, metadata: &[PathBuf; 2]) {
+        if matches!(event.kind, EventKind::Access(_)) {
+            return;
+        }
+        if event.need_rescan() || event.paths.is_empty() {
+            self.metadata_dirty = true;
+            self.rescan_dirs = true;
+            self.rescan_refs = true;
+            return;
+        }
+        for path in event.paths {
+            if let Some(rel) = metadata.iter().find_map(|dir| path.strip_prefix(dir).ok()) {
+                if affects_metadata(rel) && path.extension().is_none_or(|ext| ext != "lock") {
+                    self.metadata_dirty = true;
+                    self.rescan_dirs |= matches!(
+                        rel.to_str(),
+                        Some("index" | "info" | "info/exclude" | "config" | "config.worktree")
+                    );
+                    self.rescan_refs |= rel
+                        .components()
+                        .next()
+                        .is_some_and(|c| c.as_os_str() == "refs");
+                }
+            } else if self.checkout_paths.len() < MAX_PENDING_PATHS {
+                self.checkout_paths.insert(path);
+            } else {
+                self.metadata_dirty = true;
+                self.rescan_dirs = true;
+            }
+        }
+    }
 
-impl WatchInbox {
-    fn push(&self, event: Result<notify::Event, notify::Error>, metadata: &[PathBuf; 2]) {
-        let mut state = self.state.lock().expect("status watch state poisoned");
-        let mut notify_now = false;
-        match event {
-            Err(error) => {
-                state.error.get_or_insert(error);
-                notify_now = true;
-            }
-            Ok(event) => {
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                if event.need_rescan() || event.paths.is_empty() {
-                    state.metadata_dirty = true;
-                    state.rescan_dirs = true;
-                    state.rescan_refs = true;
-                    notify_now = true;
-                } else {
-                    for path in event.paths {
-                        if let Some(rel) =
-                            metadata.iter().find_map(|dir| path.strip_prefix(dir).ok())
-                        {
-                            if affects_metadata(rel)
-                                && path.extension().is_none_or(|ext| ext != "lock")
-                            {
-                                state.metadata_dirty = true;
-                                state.rescan_dirs |= matches!(
-                                    rel.to_str(),
-                                    Some(
-                                        "index"
-                                            | "info"
-                                            | "info/exclude"
-                                            | "config"
-                                            | "config.worktree"
-                                    )
-                                );
-                                if rel
-                                    .components()
-                                    .next()
-                                    .is_some_and(|c| c.as_os_str() == "refs")
-                                {
-                                    state.rescan_refs = true;
-                                }
-                                notify_now = true;
-                            }
-                        } else {
-                            if state.checkout_paths.len() < MAX_PENDING_PATHS {
-                                state.checkout_paths.insert(path);
-                            } else {
-                                state.metadata_dirty = true;
-                                state.rescan_dirs = true;
-                            }
-                            notify_now = true;
-                        }
-                    }
-                }
-            }
-        }
-        drop(state);
-        if notify_now {
-            self.wake.notify_one();
-        }
+    fn has_changes(&self) -> bool {
+        self.metadata_dirty || !self.checkout_paths.is_empty()
     }
 }
 
@@ -112,36 +77,13 @@ struct WatchInner {
     checkout: Option<PathBuf>,
     refs_dir: PathBuf,
     watched_dirs: HashSet<PathBuf>,
-    pending_relevant: bool,
 }
 
 /// Receives coalesced, ignore-filtered status invalidations while the watcher
 /// is alive.
+#[derive(Debug)]
 pub struct StatusWatch {
-    inner: Arc<Mutex<WatchInner>>,
-    inbox: Arc<WatchInbox>,
-    debounce: Duration,
-    /// The first and last relevant events survive a cancelled wait when the
-    /// caller's select loop handles a workspace event during debounce.
-    burst: Option<(Instant, Instant)>,
-}
-
-const _: () = {
-    const fn assert_send<T: Send>() {}
-    assert_send::<StatusWatch>();
-};
-
-impl std::fmt::Debug for StatusWatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let watched_dirs = self
-            .inner
-            .lock()
-            .map_or(0, |inner| inner.watched_dirs.len());
-        f.debug_struct("StatusWatch")
-            .field("debounce", &self.debounce)
-            .field("watched_dirs", &watched_dirs)
-            .finish_non_exhaustive()
-    }
+    changes: mpsc::Receiver<Result<(), Error>>,
 }
 
 impl Repository {
@@ -157,16 +99,12 @@ impl Repository {
         cancel: &CancellationToken,
     ) -> Result<StatusWatch, Error> {
         let identity = self.identity().clone();
-        blocking(cancel, move |_| {
+        let (inner, metadata, events) = blocking(cancel, move |_| {
             let repo = gix::open(identity.checkout.as_deref().unwrap_or(&identity.git_dir))?;
-            let inbox = Arc::new(WatchInbox {
-                state: Mutex::new(WatchState::default()),
-                wake: Notify::new(),
-            });
-            let callback_inbox = Arc::clone(&inbox);
+            let (callback, events) = mpsc::unbounded_channel();
             let metadata = [identity.git_dir.clone(), identity.common_dir.clone()];
             let mut watcher = notify::recommended_watcher(move |event| {
-                callback_inbox.push(event, &metadata);
+                let _ = callback.send(event);
             })?;
 
             let mut watched_dirs = HashSet::new();
@@ -196,21 +134,19 @@ impl Repository {
             if refs_dir.is_dir() {
                 watcher.watch(&refs_dir, RecursiveMode::Recursive)?;
             }
-            Ok(StatusWatch {
-                inner: Arc::new(Mutex::new(WatchInner {
-                    watcher,
-                    repo,
-                    checkout: identity.checkout,
-                    refs_dir,
-                    watched_dirs,
-                    pending_relevant: false,
-                })),
-                inbox,
-                debounce,
-                burst: None,
-            })
+            let inner = WatchInner {
+                watcher,
+                repo,
+                checkout: identity.checkout,
+                refs_dir,
+                watched_dirs,
+            };
+            Ok((inner, metadata, events))
         })
-        .await
+        .await?;
+        let (changes, receiver) = mpsc::channel(1);
+        tokio::spawn(watch_changes(inner, metadata, events, changes, debounce));
+        Ok(StatusWatch { changes: receiver })
     }
 }
 
@@ -284,66 +220,99 @@ impl StatusWatch {
     /// Returns an error if cancelled or if the underlying filesystem watcher
     /// reports an error.
     pub async fn changed(&mut self, cancel: &CancellationToken) -> Result<(), Error> {
-        let inbox = Arc::clone(&self.inbox);
-        loop {
-            let inner = Arc::clone(&self.inner);
-            let pending_inbox = Arc::clone(&self.inbox);
-            blocking(cancel, move |_| {
-                process_pending_locked(&inner, &pending_inbox)
-            })
-            .await?;
-            let relevant = take_pending_relevant(&self.inner);
-            if relevant {
-                let now = Instant::now();
-                self.burst.get_or_insert((now, now)).1 = now;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::Cancelled),
+            change = self.changes.recv() => change.unwrap_or_else(|| {
+                Err(notify::Error::generic("status watch owner exited").into())
+            }),
+        }
+    }
+}
+
+async fn watch_changes(
+    mut inner: WatchInner,
+    metadata: [PathBuf; 2],
+    mut events: mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
+    changes: mpsc::Sender<Result<(), Error>>,
+    debounce: Duration,
+) {
+    let mut burst: Option<(Instant, Instant)> = None;
+    let mut first_error = None;
+    loop {
+        let flush = async {
+            if first_error.is_none()
+                && let Some((first, last)) = burst
+            {
+                let deadline = (first + debounce.saturating_mul(4)).min(last + debounce);
+                tokio::time::sleep_until(deadline).await;
             }
-            let flush = async {
-                if let Some((first, last)) = self.burst {
-                    let deadline =
-                        (first + self.debounce.saturating_mul(4)).min(last + self.debounce);
-                    tokio::time::sleep_until(deadline).await;
+            changes.reserve().await
+        };
+        let event = tokio::select! {
+            biased;
+            () = changes.closed() => return,
+            permit = flush, if first_error.is_some() || burst.is_some() => {
+                let Ok(permit) = permit else { return };
+                if let Some(error) = first_error.take() {
+                    permit.send(Err(error));
                 } else {
-                    std::future::pending::<()>().await;
+                    permit.send(Ok(()));
+                    burst = None;
                 }
-            };
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(Error::Cancelled),
-                () = flush => {
-                    self.burst = None;
-                    return Ok(());
+                continue;
+            }
+            event = events.recv() => event.expect("the watcher owns the event sender"),
+        };
+
+        let mut pending = WatchState::default();
+        // Drain the events already waiting. A continuous producer cannot
+        // postpone processing a batch or checking the debounce deadline.
+        let waiting =
+            (0..events.len()).map(|_| events.try_recv().expect("the owner alone drains events"));
+        for event in std::iter::once(event).chain(waiting) {
+            match event {
+                Ok(event) => pending.push(event, &metadata),
+                Err(error) => {
+                    first_error.get_or_insert(Error::Watch(error));
                 }
-                () = inbox.wake.notified() => {}
+            }
+        }
+        if !pending.has_changes() {
+            continue;
+        }
+
+        // Transfer ownership while doing filesystem I/O on the blocking pool.
+        let result = tokio::task::spawn_blocking(move || {
+            let result = inner.process_pending(pending);
+            (inner, result)
+        })
+        .await;
+        let (owner, result) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = changes
+                    .send(Err(first_error.unwrap_or_else(|| error.into())))
+                    .await;
+                return;
+            }
+        };
+        inner = owner;
+        match result {
+            Ok(true) => {
+                let now = Instant::now();
+                burst.get_or_insert((now, now)).1 = now;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
             }
         }
     }
 }
 
-fn take_pending_relevant(inner: &Mutex<WatchInner>) -> bool {
-    std::mem::take(
-        &mut inner
-            .lock()
-            .expect("status watch inner poisoned")
-            .pending_relevant,
-    )
-}
-
-fn process_pending_locked(inner: &Mutex<WatchInner>, inbox: &WatchInbox) -> Result<(), Error> {
-    inner
-        .lock()
-        .expect("status watch inner poisoned")
-        .process_pending(inbox)
-}
-
 impl WatchInner {
-    fn process_pending(&mut self, inbox: &WatchInbox) -> Result<(), Error> {
-        let pending = {
-            let mut state = inbox.state.lock().expect("status watch state poisoned");
-            if let Some(error) = state.error.take() {
-                return Err(Error::Watch(error));
-            }
-            std::mem::take(&mut *state)
-        };
+    fn process_pending(&mut self, pending: WatchState) -> Result<bool, Error> {
         if pending.rescan_refs && self.refs_dir.is_dir() {
             self.watcher
                 .watch(&self.refs_dir, RecursiveMode::Recursive)?;
@@ -380,8 +349,7 @@ impl WatchInner {
             }
         }
 
-        self.pending_relevant |= relevant;
-        Ok(())
+        Ok(relevant)
     }
 
     /// Whether a change at `abs` (`rel` in the checkout) can't affect status:

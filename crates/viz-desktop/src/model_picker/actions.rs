@@ -2,7 +2,9 @@
 //! [`Desktop`].
 
 use rune::Tx;
-use viz_client::protocol::{ConfigureThread, Harness, HarnessOptions, ListHarnesses, OptionValue};
+use viz_client::protocol::{
+    ConfigureThread, Harness, HarnessOptions, ListHarnesses, OptionChange, OptionValue,
+};
 
 use crate::{
     app::Desktop,
@@ -361,7 +363,7 @@ impl Desktop {
     }
 
     fn choose_model_and_advance(&mut self, row: &ModelRef, tx: &mut Tx) {
-        if !self.choose_model(row, tx) {
+        if !self.choose_model(row, None, tx) {
             return;
         }
         self.model.composer.model_menu.highlight = Some(row.clone());
@@ -376,7 +378,7 @@ impl Desktop {
         }
     }
 
-    fn choose_model(&mut self, row: &ModelRef, tx: &mut Tx) -> bool {
+    fn choose_model(&mut self, row: &ModelRef, effort: Option<OptionChange>, tx: &mut Tx) -> bool {
         let Some(scope) = picker_scope(&self.model) else {
             return false;
         };
@@ -399,17 +401,35 @@ impl Desktop {
             if scope.harness != row.harness {
                 return false;
             }
-            let changed = scope
+            let switching_model = scope
                 .options
                 .iter()
                 .any(|option| option.id == id && option.value != chosen);
-            if changed {
+            let changes: Vec<_> = switching_model
+                .then_some(OptionChange {
+                    option: id,
+                    value: chosen,
+                })
+                .into_iter()
+                .chain(effort)
+                .collect();
+            if !changes.is_empty() {
                 let ticket = self.model.ticket();
-                self.model.composer.model_menu.loading_levels = Some((ticket, row.value.clone()));
-                self.spawn_configure_thread(ticket, thread, id, chosen, tx);
+                if switching_model {
+                    self.model.composer.model_menu.loading_levels =
+                        Some((ticket, row.value.clone()));
+                }
+                self.spawn_configure_thread(ticket, ConfigureThread { thread, changes }, tx);
             }
             return true;
         }
+        let effort = match effort {
+            Some(OptionChange { option, value }) if scope.selected().as_ref() == Some(row) => {
+                self.apply_model_option(option, value, tx);
+                return true;
+            }
+            effort => effort,
+        };
         let harnesses = self.model.harnesses().to_vec();
         let project = self
             .model
@@ -428,6 +448,9 @@ impl Desktop {
             return true;
         };
         draft.launch.set(&harness.options, &id, chosen);
+        if let Some(OptionChange { option, value }) = effort {
+            draft.launch.set(&harness.options, &option, value);
+        }
         if draft.launch.unseen_levels(harness).is_some() {
             let ticket = self.model.ticket();
             self.model.composer.model_menu.loading_levels = Some((ticket, row.value.clone()));
@@ -439,18 +462,20 @@ impl Desktop {
     }
 
     fn choose_model_level(&mut self, row: &ModelRef, option: String, value: String, tx: &mut Tx) {
-        let selected = picker_scope(&self.model).and_then(|scope| scope.selected());
-        if selected.as_ref() != Some(row) && !self.choose_model(row, tx) {
-            return;
+        let effort = OptionChange {
+            option,
+            value: OptionValue::Select(value),
+        };
+        if self.choose_model(row, Some(effort), tx) {
+            self.model_picker_close(Some(tx));
         }
-        self.apply_model_option(option, OptionValue::Select(value), tx);
-        self.model_picker_close(Some(tx));
     }
 
     fn apply_model_option(&mut self, option: String, value: OptionValue, tx: &mut Tx) {
         if let Some(thread) = self.model.selection.selected() {
             let ticket = self.model.ticket();
-            self.spawn_configure_thread(ticket, thread, option, value, tx);
+            let changes = vec![OptionChange { option, value }];
+            self.spawn_configure_thread(ticket, ConfigureThread { thread, changes }, tx);
         } else {
             let catalog = self
                 .model
@@ -466,23 +491,11 @@ impl Desktop {
     fn spawn_configure_thread(
         &mut self,
         ticket: crate::state::Ticket,
-        thread: viz_client::protocol::ThreadId,
-        option: String,
-        value: OptionValue,
+        request: ConfigureThread,
         tx: &mut Tx,
     ) {
-        let lock = self.configure_lock();
         let sent = self.spawn_rpc(
-            move |live| async move {
-                let _guard = lock.lock().await;
-                live.client
-                    .request(&ConfigureThread {
-                        thread,
-                        option,
-                        value,
-                    })
-                    .await
-            },
+            move |live| async move { live.client.request(&request).await },
             move |desktop, tx, res| {
                 let menu = &mut desktop.model.composer.model_menu;
                 if menu

@@ -29,6 +29,7 @@ class TurnFailure(Exception):
 system_prompt = ""
 # The selected model; `deep` alone offers thinking levels.
 model = "echo"
+effort = "high"
 # A session saved before viz saw it, which `session/load` replays.
 SAVED = "saved-session"
 SAVED_TURNS = (("first saved", "first answer"), ("second saved", "second answer"))
@@ -65,7 +66,7 @@ def config_options():
                 "name": "Effort",
                 "category": "thought_level",
                 "type": "select",
-                "currentValue": "high",
+                "currentValue": effort,
                 "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}],
             }
         )
@@ -73,7 +74,7 @@ def config_options():
 
 
 def dispatch(method, params):
-    global system_prompt, model
+    global system_prompt, model, effort
     if method == "initialize":
         return {
             "protocolVersion": params["protocolVersion"],
@@ -84,8 +85,14 @@ def dispatch(method, params):
             },
         }
     if method in ("session/new", "session/set_config_option"):
-        if method == "session/set_config_option" and params["configId"] == "model":
-            model = params["value"]
+        if method == "session/set_config_option":
+            if params["configId"] == "model":
+                model = params["value"]
+                effort = "high"
+            elif params["configId"] == "effort":
+                if model != "deep":
+                    raise ValueError("effort requires deep")
+                effort = params["value"]
         response = {"configOptions": config_options()}
         if method == "session/new":
             response["sessionId"] = "echo-session"
@@ -108,6 +115,8 @@ def dispatch(method, params):
         prompt = "".join(
             block["text"] for block in params["prompt"] if block["type"] == "text"
         )
+        if prompt == "configured":
+            prompt = f"{model}/{effort}" if model == "deep" else model
         if prompt == "delegate":
             delegate()
         if prompt == "context":

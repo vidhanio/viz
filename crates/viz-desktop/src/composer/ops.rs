@@ -733,8 +733,8 @@ impl Desktop {
 fn thread_prompt_history(model: &Model, thread: ThreadId) -> Vec<Prompt> {
     let mut history: Vec<_> = model
         .transcript()
-        .items
-        .iter()
+        .into_iter()
+        .flat_map(|transcript| &transcript.items)
         .filter_map(|item| match item {
             TimelineItem::User(user) if !user.prompt.text.trim().is_empty() => {
                 Some(user.prompt.clone())

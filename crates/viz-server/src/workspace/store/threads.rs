@@ -2,7 +2,8 @@
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use viz_protocol::{Lifecycle, OptionRole, OptionValue, Standing, ThreadUpdated};
+use uuid::Uuid;
+use viz_protocol::{Lifecycle, OptionChange, OptionRole, OptionValue, Standing, ThreadUpdated};
 
 use super::{super::git, json, lifecycle, now};
 use crate::{
@@ -31,6 +32,14 @@ pub(in crate::workspace) enum Handoff {
     Reopened,
 }
 
+/// An accepted configuration batch, pending until its thread task reports the
+/// outcome.
+#[derive(Debug, Serialize, Deserialize)]
+pub(in crate::workspace) struct Configuration {
+    pub id: Uuid,
+    pub changes: Vec<OptionChange>,
+}
+
 /// What the server keeps about a thread's ACP session.
 ///
 /// The harness's options and commands are a cache of what it last reported;
@@ -45,6 +54,8 @@ pub(in crate::workspace) struct SavedSession {
     #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) commands: Vec<Command>,
     pub(in crate::workspace) desired: Desired,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(in crate::workspace) configurations: Vec<Configuration>,
     pub(in crate::workspace) images: bool,
     #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) usage: Option<Usage>,
@@ -137,7 +148,7 @@ pub(in crate::workspace) struct StoredThread {
     pub(in crate::workspace) id: ThreadId,
     pub(in crate::workspace) title: String,
     pub(in crate::workspace) user_title: bool,
-    harness: String,
+    pub(in crate::workspace) harness: String,
     pub(in crate::workspace) cwd: String,
     pub(in crate::workspace) project: Option<String>,
     pub(in crate::workspace) worktree: Option<String>,
@@ -302,6 +313,28 @@ fn decode_session(thread: ThreadId, text: &str) -> SavedSession {
             ..SavedSession::default()
         }
     })
+}
+
+pub(in crate::workspace) fn pending_configurations(
+    db: &Connection,
+) -> Result<Vec<(ThreadId, Uuid)>, Error> {
+    let mut query = db.prepare(
+        "SELECT id, session FROM threads WHERE json_array_length(session, '$.configurations') > 0",
+    )?;
+    let mut rows = query.query([])?;
+    let mut pending = Vec::new();
+    while let Some(row) = rows.next()? {
+        let thread = row.get(0)?;
+        let session: String = row.get(1)?;
+        let saved = decode_session(thread, &session);
+        pending.extend(
+            saved
+                .configurations
+                .into_iter()
+                .map(|batch| (thread, batch.id)),
+        );
+    }
+    Ok(pending)
 }
 
 pub(in crate::workspace) fn thread_exists(db: &Connection, id: ThreadId) -> Result<bool, Error> {
@@ -486,6 +519,7 @@ pub(in crate::workspace) fn state_row(
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread)?;
     let session = record.saved_session();
+    let projected = super::super::sessions::projected_options(db, &record.harness, &session)?;
     let status = super::super::runs::read_status(db, thread, record.setup_failed())?;
     let requests = super::requests::pending_requests(db, thread)?;
     let queue = super::super::runs::read_queue(db, thread)?;
@@ -500,7 +534,7 @@ pub(in crate::workspace) fn state_row(
         }),
         cwd: record.cwd,
         status,
-        options: session.options,
+        options: projected.unwrap_or(session.options),
         commands: session.commands,
         attachments: AttachmentCapabilities {
             images: session.images,

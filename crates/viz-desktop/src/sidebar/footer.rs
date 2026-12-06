@@ -22,7 +22,9 @@ pub(super) fn footer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
     let m = &s.model;
     let multi = m.connection.environments.len() > 1;
     let transcript = m.transcript();
-    let main_has_retry = transcript.items.is_empty() && transcript.before.is_none() && !m.busy();
+    let main_has_retry = transcript
+        .is_none_or(|thread| thread.items.is_empty() && thread.before.is_none())
+        && !m.busy();
     let show_retry = matches!(m.connection.status, Status::Error(_)) && !main_has_retry;
 
     let mut bar = row()

@@ -33,7 +33,7 @@ pub mod timeline;
 pub use viz_transcript as transcript;
 pub mod turns;
 
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::collections::BTreeMap;
 
 use viz_client::protocol::{
     ChildThread, Harness, Project, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
@@ -315,19 +315,14 @@ impl Model {
         self.cache().open_thread(id)
     }
 
-    /// Transcript of the selected thread, or an empty transcript when none is
-    /// selected or loaded.
+    /// Transcript of the selected thread, if loaded.
     #[must_use]
-    pub fn transcript(&self) -> &Transcript {
-        static EMPTY: OnceLock<Transcript> = OnceLock::new();
-        self.open_thread().map_or_else(
-            || EMPTY.get_or_init(Transcript::default),
-            |open| {
-                open.history
-                    .as_ref()
-                    .map_or(&open.transcript, |window| &window.transcript)
-            },
-        )
+    pub fn transcript(&self) -> Option<&Transcript> {
+        self.open_thread().map(|open| {
+            open.history
+                .as_ref()
+                .map_or(&open.transcript, |window| &window.transcript)
+        })
     }
 
     /// Watched thread state for the selected thread, if received.

@@ -9,8 +9,9 @@ use viz_client::{
     options::{ModelLevels, OptionRole, model_name, select_option},
     protocol::{
         Attention, ConfigOption, ConfigureThread, DeleteThread, EnvironmentStatus, GitBranch,
-        Harness, HarnessSession, ImportSession, MoveThread, OptionChoice, OptionKind, OptionValue,
-        RemoveWorktree, SearchHit, Shelf, ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
+        Harness, HarnessSession, ImportSession, MoveThread, OptionChange, OptionChoice, OptionKind,
+        OptionValue, RemoveWorktree, SearchHit, Shelf, ThreadStatus, ThreadSummary, Worktree,
+        WorktreeTarget,
     },
 };
 use viz_transcript::present;
@@ -140,8 +141,7 @@ impl App {
             self.effects
                 .push(Effect::Job(Job::Configure(ConfigureThread {
                     thread,
-                    option: id,
-                    value,
+                    changes: vec![OptionChange { option: id, value }],
                 })));
             return;
         }

@@ -81,10 +81,10 @@ pub use requests::{
     BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread, Empty, FileBody,
     FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
     HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
-    ListQueue, ListRequests, ListWorktrees, MoveThread, Moved, Patch, ProjectList, ProjectResult,
-    QueuePage, QueuedInput, ReadFile, ReleaseQueue, RemoveProject, RemoveQueuedInput,
-    RemoveWorktree, RequestPage, RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread,
-    Stopped, UpdateProject, UpdateThread, Worktree, WorktreeList,
+    ListQueue, ListRequests, ListWorktrees, MoveThread, Moved, OptionChange, Patch, ProjectList,
+    ProjectResult, QueuePage, QueuedInput, ReadFile, ReleaseQueue, RemoveProject,
+    RemoveQueuedInput, RemoveWorktree, RequestPage, RetrySetup, SearchFiles, SendInput, Sent,
+    StopScope, StopThread, Stopped, UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -108,7 +108,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";

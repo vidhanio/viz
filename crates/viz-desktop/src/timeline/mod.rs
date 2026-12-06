@@ -117,7 +117,7 @@ impl RowKey {
 struct TimelineScope {
     epoch: u64,
     page: String,
-    transcript_instance: u64,
+    transcript_instance: Option<u64>,
 }
 
 /// Indexed timeline rows maintained incrementally across state transitions:
@@ -253,16 +253,25 @@ impl RowIndex {
         self.tail_rows.clear();
     }
 
-    fn rebuild_all(&mut self, s: &Desktop, has_status: bool) {
+    fn rebuild_all(
+        &mut self,
+        s: &Desktop,
+        transcript: &crate::state::Transcript,
+        has_status: bool,
+    ) {
         self.clear();
-        self.reindex_from_tail(s, has_status);
+        self.reindex_from_tail(s, transcript, has_status);
     }
 
     /// Rebuilds rows from existing pre-projected turns after a fold toggle
     /// without re-scanning transcript items, changed files, or tool diffs.
-    fn rebuild_rows_for_folds(&mut self, s: &Desktop, has_status: bool) {
+    fn rebuild_rows_for_folds(
+        &mut self,
+        s: &Desktop,
+        transcript: &crate::state::Transcript,
+        has_status: bool,
+    ) {
         self.prefix_rows.clear();
-        let transcript = s.model.transcript();
         for (turn_idx, entry) in self.prefix_turns.iter_mut().enumerate() {
             entry.row_start = self.prefix_rows.len();
             push_turn_rows(
@@ -286,9 +295,13 @@ impl RowIndex {
     ///
     /// Returns the starting item index that was re-indexed so callers only
     /// refresh `tool_diffs` for newly indexed items.
-    fn reindex_from_tail(&mut self, s: &Desktop, has_status: bool) -> usize {
+    fn reindex_from_tail(
+        &mut self,
+        s: &Desktop,
+        transcript: &crate::state::Transcript,
+        has_status: bool,
+    ) -> usize {
         let m = &s.model;
-        let transcript = m.transcript();
         let history_len = transcript.displayed_history().len();
         while self.prefix_item_end() > history_len {
             if let Some(popped) = self.prefix_turns.pop() {
@@ -333,11 +346,24 @@ impl RowIndex {
     }
 
     fn build(&self, s: &Desktop, index: usize, t: &'static Theme) -> El {
-        let transcript = s.model.transcript();
         let Some(spec) = self.get(index) else {
             return rune::el();
         };
-        let kind = spec.kind;
+        match spec.kind {
+            RowKind::BareWorking => lane(bare_working(t)),
+            RowKind::StatusLines => status_line::timeline_status(s, t).map_or_else(
+                || lane(rune::el().key("thread-status-lines").h(0.0).a11y_hidden()),
+                lane,
+            ),
+            kind => self.build_turn_row(s, kind, t),
+        }
+    }
+
+    fn build_turn_row(&self, s: &Desktop, kind: RowKind, t: &'static Theme) -> El {
+        let transcript = s
+            .model
+            .transcript()
+            .expect("turn rows belong to a loaded transcript");
         match kind {
             RowKind::Item(item_index, pos) => {
                 let Some(item) = item_by_index(transcript, item_index) else {
@@ -421,18 +447,16 @@ impl RowIndex {
                 };
                 work_log::thought_live_preview_row(entry, t)
             }
-            RowKind::BareWorking => lane(bare_working(t)),
-            RowKind::StatusLines => status_line::timeline_status(s, t).map_or_else(
-                || lane(rune::el().key("thread-status-lines").h(0.0).a11y_hidden()),
-                lane,
-            ),
+            RowKind::BareWorking | RowKind::StatusLines => unreachable!(),
         }
     }
 }
 
 fn push_bookends(m: &crate::state::Model, has_status: bool, rows: &mut Vec<RowSpec>) {
     let transcript = m.transcript();
-    if transcript.items.is_empty() && transcript.acp_partial.is_empty() && m.busy() {
+    if transcript.is_none_or(|thread| thread.items.is_empty() && thread.acp_partial.is_empty())
+        && m.busy()
+    {
         rows.push(RowSpec {
             key: RowKey::BareWorking,
             kind: RowKind::BareWorking,
@@ -709,11 +733,11 @@ pub fn sync_rows(s: &mut Desktop) {
     let scope = TimelineScope {
         epoch: m.connection.epoch,
         page: m.timeline_page_key(),
-        transcript_instance: thread.instance,
+        transcript_instance: thread.map(|thread| thread.instance),
     };
-    let committed_full_rev = thread.committed_full_rev;
-    let committed_append_rev = thread.committed_append_rev;
-    let live_rev = thread.live_rev;
+    let committed_full_rev = thread.map_or(0, |thread| thread.committed_full_rev);
+    let committed_append_rev = thread.map_or(0, |thread| thread.committed_append_rev);
+    let live_rev = thread.map_or(0, |thread| thread.live_rev);
     let fold_rev = m.timeline.fold_rev;
     let busy = m.busy();
 
@@ -731,22 +755,26 @@ pub fn sync_rows(s: &mut Desktop) {
     let mut index = std::mem::take(&mut s.widgets.timeline_rows.index);
     let mut tool_diffs = std::mem::take(&mut s.widgets.timeline_rows.tool_diffs);
 
-    if !same_scope {
-        tool_diffs.clear();
-        index.rebuild_all(s, has_status);
-        tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
-    } else if !same_committed_full || s.model.transcript().acp_start < index.prefix_item_end() {
-        index.rebuild_all(s, has_status);
-        tool_diffs = rebuild_tool_diffs_all(s.model.transcript(), &mut tool_diffs);
-    } else if same_committed && same_live && !same_folds {
-        index.rebuild_rows_for_folds(s, has_status);
-    } else if !same_folds {
-        index.rebuild_rows_for_folds(s, has_status);
-        let start = index.reindex_from_tail(s, has_status);
-        sync_tool_diffs_range(s.model.transcript(), start, &mut tool_diffs);
+    if let Some(thread) = thread {
+        if !same_scope {
+            tool_diffs.clear();
+        }
+        if !same_committed_full || thread.acp_start < index.prefix_item_end() {
+            index.rebuild_all(s, thread, has_status);
+            tool_diffs = rebuild_tool_diffs_all(thread, &mut tool_diffs);
+        } else if same_committed && same_live && !same_folds {
+            index.rebuild_rows_for_folds(s, thread, has_status);
+        } else {
+            if !same_folds {
+                index.rebuild_rows_for_folds(s, thread, has_status);
+            }
+            let start = index.reindex_from_tail(s, thread, has_status);
+            sync_tool_diffs_range(thread, start, &mut tool_diffs);
+        }
     } else {
-        let start = index.reindex_from_tail(s, has_status);
-        sync_tool_diffs_range(s.model.transcript(), start, &mut tool_diffs);
+        tool_diffs.clear();
+        index.clear();
+        push_bookends(&s.model, has_status, &mut index.tail_rows);
     }
 
     let state = &mut s.widgets.timeline_rows;
@@ -856,7 +884,9 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
         return false;
     }
     let paging = range.start <= 2
-        && s.model.transcript().before.is_some()
+        && s.model
+            .transcript()
+            .is_some_and(|thread| thread.before.is_some())
         && s.model.history_request().is_none();
     if paging {
         s.timeline_load_earlier();
@@ -877,7 +907,7 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
             else {
                 return None;
             };
-            let item = item_by_index(s.model.transcript(), item_index)?;
+            let item = item_by_index(s.model.transcript()?, item_index)?;
             let thread = s.model.selection.selected()?;
             let (entry, full) = item.partial_entry()?;
             let open = match item {
@@ -916,9 +946,11 @@ fn visible_images(s: &mut Desktop, range: std::ops::Range<usize>) -> Vec<String>
     };
     let index = &s.widgets.timeline_rows.index;
     let clamped = range.start.min(index.len())..range.end.min(index.len());
-    let transcript = s.model.transcript();
     let media = &mut s.widgets.open_thread_media;
     media.sync(s.model.active_env_key(), Some(thread));
+    let Some(transcript) = s.model.transcript() else {
+        return Vec::new();
+    };
     clamped
         .filter_map(|row| match index.get(row)?.kind {
             RowKind::Item(item, _) => match item_by_index(transcript, item)? {
@@ -941,8 +973,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
     let thread = m.transcript();
     plan_card::mount_menu(s, t, layer);
     let has_status = status_line::has_timeline_status(m);
-    let is_empty = thread.items.is_empty()
-        && thread.before.is_none()
+    let is_empty = thread.is_none_or(|thread| thread.items.is_empty() && thread.before.is_none())
         && !m.busy()
         && !has_status
         && crate::state::requests::pending(m).next().is_none();

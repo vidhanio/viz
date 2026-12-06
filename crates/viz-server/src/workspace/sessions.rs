@@ -6,16 +6,19 @@ use std::{path::PathBuf, sync::Arc};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{RunFailureReason, SetupFailure, SetupFailureReason, ThreadId};
+use uuid::Uuid;
+use viz_protocol::{
+    ConfigOption, OptionChange, OptionRole, OptionValue, RunFailureReason, SetupFailure,
+    SetupFailureReason, ThreadId,
+};
 
 use super::{
     Workspace, runs,
-    store::{self, Binding, Handoff, StoredThread},
+    store::{self, Binding, Configuration, Handoff, SavedSession, StoredThread},
 };
 use crate::{
     acp::{Catalog, Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
     error::Error,
-    wire::OptionValue,
     workspace::decisions::{lifecycle::on_run_end, options::Labels, titles},
 };
 
@@ -244,21 +247,50 @@ impl Workspace {
         thread: ThreadId,
         slot: &mut SessionSlot,
         cancel: &CancellationToken,
-        option: &str,
-        value: OptionValue,
+        configuration: Configuration,
     ) -> Result<(), Error> {
-        let Bound {
-            session,
-            harness,
-            desired,
-        } = self.session(thread, slot, cancel).await?;
-        let desired = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(Error::unavailable("ACP configuration cancelled")),
-            result = session.configure(option, value, &desired) => result?,
+        let bound = self.session(thread, slot, cancel).await;
+        let (snapshot, outcome) = match bound {
+            Ok(Bound {
+                session,
+                harness,
+                desired,
+            }) => {
+                let outcome = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(Error::unavailable("ACP configuration cancelled")),
+                    result = session.configure(&configuration.changes, desired) => result.map_err(Error::from),
+                };
+                (Some((harness, session.snapshot().await)), outcome)
+            }
+            Err(error) => (None, Err(error)),
         };
-        self.persist_configured_session(thread, &harness, session, &desired)
-            .await
+        if cancel.is_cancelled() {
+            return Err(Error::unavailable("ACP configuration cancelled"));
+        }
+        let (desired, result) = match outcome {
+            Ok(desired) => (Some(desired), Ok(())),
+            Err(error) => (None, Err(error)),
+        };
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                let record = StoredThread::require(tx, thread)?;
+                let mut saved = record.saved_session();
+                saved
+                    .configurations
+                    .retain(|batch| batch.id != configuration.id);
+                let relist = if let Some((harness, snapshot)) = snapshot {
+                    update_catalog(tx, &harness, &snapshot)?;
+                    save_snapshot(tx, &record, saved, snapshot, desired.as_ref())?
+                } else {
+                    save_configuration_queue(tx, &record, &saved)?
+                };
+                tx.after(move || ws.session_changed(thread, relist));
+                Ok(())
+            })
+            .await?;
+        result
     }
 
     async fn persist_configured_session(
@@ -442,28 +474,109 @@ fn slash_command(command: viz_acp::Command) -> viz_protocol::SlashCommand {
     }
 }
 
-/// Saves `value` as the thread's choice for `option` while a turn holds the
-/// session, showing it in the thread's options until the harness reports
-/// otherwise. Returns whether the thread's summary labels changed.
-pub(super) fn defer_option(
+/// Validates all changes against the options available at their position in
+/// the batch, then records the intent before the owner can apply it.
+pub(super) fn stage_configuration(
     db: &Connection,
     thread: ThreadId,
-    option: &str,
-    value: OptionValue,
+    batch: Configuration,
 ) -> Result<bool, Error> {
     let record = StoredThread::require(db, thread)?;
     let mut session = record.saved_session();
-    if let Some(shown) = session.options.iter_mut().find(|shown| shown.id == option) {
-        shown.value = value.clone();
+    let catalog = load_catalog(db, &record.harness)?;
+    let mut options = session.options.clone();
+    for pending in &session.configurations {
+        for change in &pending.changes {
+            project_option(&mut options, catalog.as_ref(), change);
+        }
     }
-    session.desired.insert(option.to_owned(), value);
-    let Labels { model, thinking } = Labels::from_options(&session.options);
-    let relist = model != record.model.as_deref() || thinking != record.thinking.as_deref();
+    for change in &batch.changes {
+        if !project_option(&mut options, catalog.as_ref(), change) {
+            return Err(Error::invalid(format!(
+                "invalid value for option {}",
+                change.option
+            )));
+        }
+    }
+    session.configurations.push(batch);
+    write_configuration_queue(db, &record, &session, Labels::from_options(&options))
+}
+
+fn project_option(
+    options: &mut Vec<ConfigOption>,
+    catalog: Option<&Catalog>,
+    change: &OptionChange,
+) -> bool {
+    let Some(option) = options.iter_mut().find(|option| option.id == change.option) else {
+        return false;
+    };
+    if !option.accepts(&change.value) {
+        return false;
+    }
+    let model_changed = option.role() == OptionRole::Model && option.value != change.value;
+    option.value = change.value.clone();
+    if model_changed && let OptionValue::Select(model) = &change.value {
+        options.retain(|option| option.role() != OptionRole::Thinking);
+        options.extend(catalog.and_then(|catalog| catalog.thinking_for(model)));
+    }
+    true
+}
+
+/// The controls shown to the client while the owner is applying accepted
+/// choices. The saved harness snapshot remains the starting point.
+pub(super) fn projected_options(
+    db: &Connection,
+    harness: &str,
+    session: &SavedSession,
+) -> Result<Option<Vec<ConfigOption>>, Error> {
+    if session.configurations.is_empty() {
+        return Ok(None);
+    }
+    let catalog = load_catalog(db, harness)?;
+    let mut options = session.options.clone();
+    for batch in &session.configurations {
+        for change in &batch.changes {
+            project_option(&mut options, catalog.as_ref(), change);
+        }
+    }
+    Ok(Some(options))
+}
+
+fn save_configuration_queue(
+    db: &Connection,
+    record: &StoredThread,
+    session: &SavedSession,
+) -> Result<bool, Error> {
+    let projected = projected_options(db, &record.harness, session)?;
+    let labels = Labels::from_options(projected.as_deref().unwrap_or(&session.options));
+    write_configuration_queue(db, record, session, labels)
+}
+
+fn write_configuration_queue(
+    db: &Connection,
+    record: &StoredThread,
+    session: &SavedSession,
+    Labels { model, thinking }: Labels<'_>,
+) -> Result<bool, Error> {
     db.execute(
         "UPDATE threads SET session = ?2, model = ?3, thinking = ?4 WHERE id = ?1",
-        params![thread, store::json(&session)?, model, thinking],
+        params![record.id, store::json(session)?, model, thinking],
     )?;
-    Ok(relist)
+    Ok(model != record.model.as_deref() || thinking != record.thinking.as_deref())
+}
+
+pub(super) fn configuration(
+    db: &Connection,
+    thread: ThreadId,
+    id: Uuid,
+) -> Result<Option<Configuration>, Error> {
+    Ok(StoredThread::find(db, thread)?.and_then(|record| {
+        record
+            .saved_session()
+            .configurations
+            .into_iter()
+            .find(|batch| id == batch.id)
+    }))
 }
 
 /// Saves what the harness last reported about the session, returning whether
@@ -477,7 +590,17 @@ pub(super) fn persist_snapshot(
     let Some(record) = StoredThread::find(db, thread)? else {
         return Ok(false);
     };
-    let mut session = record.saved_session();
+    let session = record.saved_session();
+    save_snapshot(db, &record, session, snapshot, desired)
+}
+
+fn save_snapshot(
+    db: &Connection,
+    record: &StoredThread,
+    mut session: SavedSession,
+    snapshot: SessionSnapshot,
+    desired: Option<&Desired>,
+) -> Result<bool, Error> {
     let title = titles::observed(
         record.title.clone(),
         record.user_title,
@@ -497,7 +620,9 @@ pub(super) fn persist_snapshot(
         session.desired = desired.clone();
         session.selection = None;
     }
-    let Labels { model, thinking } = Labels::from_options(&session.options);
+    let projected = projected_options(db, &record.harness, &session)?;
+    let Labels { model, thinking } =
+        Labels::from_options(projected.as_deref().unwrap_or(&session.options));
     let relist = title != record.title
         || model != record.model.as_deref()
         || thinking != record.thinking.as_deref()
@@ -506,7 +631,7 @@ pub(super) fn persist_snapshot(
         "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5,
             setup_failure = NULL
          WHERE id = ?1",
-        params![thread, store::json(&session)?, title, model, thinking],
+        params![record.id, store::json(&session)?, title, model, thinking],
     )?;
     Ok(relist)
 }

@@ -2,7 +2,7 @@
 //! owns the client replica (`model`), Rune widget controllers (`widgets`), and
 //! direct RPC/platform helpers.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use rune::{AppHandle, ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
@@ -221,7 +221,6 @@ pub struct Desktop {
     pub widgets: ShellWidgets,
     session: SessionHandle,
     ui: Option<AppHandle<Self>>,
-    configure_lock: Arc<tokio::sync::Mutex<()>>,
     /// Pending debounced `SaveDraft` / `DeleteDraft` tasks, aborted when a
     /// newer edit supersedes them for the same draft.
     draft_write_tasks:
@@ -245,7 +244,6 @@ impl Desktop {
             widgets: ShellWidgets::default(),
             session,
             ui,
-            configure_lock: Arc::new(tokio::sync::Mutex::new(())),
             draft_write_tasks: std::collections::HashMap::new(),
             prefs_saver: None,
             persisted: Prefs::default(),
@@ -273,12 +271,6 @@ impl Desktop {
     #[must_use]
     pub fn ui(&self) -> Option<AppHandle<Self>> {
         self.ui.clone()
-    }
-
-    /// Serializes `thread.configure` RPCs in arrival order.
-    #[must_use]
-    pub fn configure_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(&self.configure_lock)
     }
 
     /// Spawns an async RPC against the currently connected [`viz_client`]

@@ -1,5 +1,5 @@
 {
-  "protocol": 26,
+  "protocol": 27,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -5106,32 +5106,48 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "ConfigureThread",
-        "description": "Set a thread's configuration option.",
+        "description": "Apply one ordered batch of configuration changes to a thread.",
         "type": "object",
         "properties": {
           "thread": {
             "description": "The thread to configure.",
             "$ref": "#/$defs/ThreadId"
           },
-          "option": {
-            "description": "The option id.",
-            "type": "string"
-          },
-          "value": {
-            "description": "The new option value.",
-            "$ref": "#/$defs/OptionValue"
+          "changes": {
+            "description": "Changes to apply in order. A model may introduce the options that follow\nit.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/OptionChange"
+            }
           }
         },
         "required": [
           "thread",
-          "option",
-          "value"
+          "changes"
         ],
         "$defs": {
           "ThreadId": {
             "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "OptionChange": {
+            "description": "The value selected for one harness option.",
+            "type": "object",
+            "properties": {
+              "option": {
+                "description": "The option id.",
+                "type": "string"
+              },
+              "value": {
+                "description": "The new option value.",
+                "$ref": "#/$defs/OptionValue"
+              }
+            },
+            "required": [
+              "option",
+              "value"
+            ]
           },
           "OptionValue": {
             "description": "Config option value, stored as a string choice or a boolean.",

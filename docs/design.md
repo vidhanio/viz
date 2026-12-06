@@ -91,3 +91,14 @@ the journal.
 
 A blob stage excludes collection of its digest. Collection commits its intent before unlinking
 and closes it after unlinking. Startup and periodic reconciliation finish the same intents.
+
+## Where the code is not there yet
+
+No structural shared-state gaps remain. The remaining synchronization primitives have narrow roles.
+
+- SQLite's idle reader pool uses a mutex to hand out and return connections.
+- The UUIDv7 context and transcript ID counter coordinate ID generation.
+- The ACP handle allocates request IDs with a counter.
+- Gitoxide reads an atomic interrupt flag during blocking operations.
+- One-time cells hold host identity, theme data, and key bindings.
+- Server notifications wake owners and coordinate shutdown and flushing.

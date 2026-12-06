@@ -23,18 +23,18 @@ use viz_client::{
     driver::Driver,
     placement::LaunchSettings,
     protocol::{
-        AnswerRequest, Body, CancelDelivery, CapacityWait, ChildThread, ContentVariant,
-        CreateProject, DefaultCheckout, DelegateThread, DeleteThread, DirectoryEdit, Entry,
-        EntryAnchor, EntryData, FormValue, Harness, HarnessOptions, IdempotencyKey, ImportSession,
-        JournalCursor, LaunchThread, Launched, ListChildren, ListEntries, ListHarnessSessions,
-        ListHarnesses, ListQueue, ListRequests, ListThreads, LiveTurn, OptionRole, OptionValue,
-        PROTOCOL_VERSION, Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH,
-        ReadChild, ReadThreadState, ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody,
-        RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId,
-        RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope, StopThread,
-        StreamId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
-        UpdateProject, UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits,
-        rpc::ErrorCode, upgrade,
+        AnswerRequest, Body, CancelDelivery, CapacityWait, ChildThread, ConfigureThread,
+        ContentVariant, CreateProject, DefaultCheckout, DelegateThread, DeleteThread,
+        DirectoryEdit, Entry, EntryAnchor, EntryData, FormValue, Harness, HarnessOptions,
+        IdempotencyKey, ImportSession, JournalCursor, LaunchThread, Launched, ListChildren,
+        ListEntries, ListHarnessSessions, ListHarnesses, ListQueue, ListRequests, ListThreads,
+        LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch, Placement,
+        ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild, ReadThreadState,
+        ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
+        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        SetupFailureReason, StopReason, StopScope, StopThread, StreamId, ThreadChange, ThreadId,
+        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateProject, UpdateThread,
+        WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode, upgrade,
     },
 };
 
@@ -2043,11 +2043,66 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
             listed.iter().find(|harness| harness.id == "echo") == Some(&probed),
             "the probe returned {probed:?}, but the list holds {listed:?}"
         );
-        Ok(())
+        check_model_configuration(&client, daemon.root.path()).await
     })
     .await;
     stop(&mut server).await?;
     result.context("model probe test timed out")?
+}
+
+async fn check_model_configuration(client: &Driver, root: &Path) -> Result<()> {
+    let launched = client
+        .request(&LaunchThread {
+            prompt: Some(Prompt::new("configured")),
+            ..LaunchThread::default()
+        })
+        .await?;
+    let thread = launched.thread;
+    ensure!(
+        wait_answer(client, thread, launched.run.context("missing launch run")?).await?
+            == "echo: echo"
+    );
+
+    let configure = |level: &str| ConfigureThread {
+        thread,
+        changes: [("model", "deep"), ("effort", level)]
+            .into_iter()
+            .map(|(option, value)| OptionChange {
+                option: option.to_owned(),
+                value: OptionValue::Select(value.to_owned()),
+            })
+            .collect(),
+    };
+    ensure!(
+        client.request(&configure("invalid")).await.is_err(),
+        "the server accepted an invalid final choice"
+    );
+    ensure!(
+        complete(client, thread, "configured").await? == "echo: echo",
+        "the rejected batch changed the running model"
+    );
+    let release = root.join("configuration-hold");
+    let run = send(client, thread, &format!("hold {}", release.display())).await?;
+    while !release.with_extension("started").exists() {
+        time::sleep(Duration::from_millis(10)).await;
+    }
+    client.request(&configure("low")).await?;
+    let state = client.request(&ReadThreadState { thread }).await?.state;
+    for (id, value) in [("model", "deep"), ("effort", "low")] {
+        ensure!(
+            state.options.iter().any(|option| {
+                option.id == id && option.value == OptionValue::Select(value.to_owned())
+            }),
+            "the committed batch did not show {id}={value}"
+        );
+    }
+    fs::write(&release, [])?;
+    wait_answer(client, thread, run).await?;
+    ensure!(
+        complete(client, thread, "configured").await? == "echo: deep/low",
+        "the thread owner did not apply both changes in order"
+    );
+    Ok(())
 }
 
 async fn patch_directories(

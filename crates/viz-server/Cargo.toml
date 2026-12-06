@@ -44,7 +44,7 @@ tokio = { workspace = true, features = [
 tokio-tungstenite.workspace = true
 tokio-util = { workspace = true, features = ["compat", "rt"] }
 tracing.workspace = true
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
 viz-acp.workspace = true
 viz-git.workspace = true
 viz-protocol = { workspace = true, features = ["sqlite"] }

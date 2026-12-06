@@ -171,7 +171,9 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    let transcript = s.model.transcript();
+                    let Some(transcript) = s.model.transcript() else {
+                        return;
+                    };
                     let diff = transcript
                         .acp_partial
                         .iter()

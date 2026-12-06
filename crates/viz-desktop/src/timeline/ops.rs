@@ -55,8 +55,8 @@ impl Desktop {
             if let Some((entry, full)) = self
                 .model
                 .transcript()
-                .items
-                .iter()
+                .into_iter()
+                .flat_map(|transcript| &transcript.items)
                 .find(|item| item.key() == target)
                 .and_then(TimelineItem::partial_entry)
                 && full <= limits::AUTO_HYDRATE_ENTRY_BYTES
@@ -156,7 +156,7 @@ impl Desktop {
         let anchor = if earlier {
             self.model
                 .transcript()
-                .before
+                .and_then(|transcript| transcript.before)
                 .map(|entry| EntryAnchor::Before { entry })
         } else {
             self.model
@@ -194,7 +194,11 @@ impl Desktop {
             return;
         }
         self.model.palette.message_jump = None;
-        if let Some(target) = crate::state::message_row(self.model.transcript(), entry) {
+        if let Some(target) = self
+            .model
+            .transcript()
+            .and_then(|transcript| crate::state::message_row(transcript, entry))
+        {
             if matches!(
                 self.model.history_request(),
                 Some(EntryAnchor::Around { .. })
@@ -937,11 +941,16 @@ impl Desktop {
                 .finish_entry(thread, entry, self.model.selection.selected());
         let action = self.model.timeline.entry_actions.remove(&(thread, entry));
         let oversized = self.model.selection.selected() == Some(thread)
-            && self.model.transcript().items.iter().any(|item| {
-                item.partial_entry().is_some_and(|(id, size)| {
-                    id == entry && size > limits::AUTO_HYDRATE_ENTRY_BYTES
-                })
-            });
+            && self
+                .model
+                .transcript()
+                .into_iter()
+                .flat_map(|transcript| &transcript.items)
+                .any(|item| {
+                    item.partial_entry().is_some_and(|(id, size)| {
+                        id == entry && size > limits::AUTO_HYDRATE_ENTRY_BYTES
+                    })
+                });
         match result {
             Ok((rev, loaded)) => {
                 if let Some(EntryAction::Preview(request)) = action {

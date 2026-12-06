@@ -157,7 +157,7 @@ fn collapsible_section(
 }
 
 fn plan(s: &Desktop, t: &Theme) -> Option<El> {
-    let transcript = s.model.transcript();
+    let transcript = s.model.transcript()?;
     let steps = transcript
         .displayed_history()
         .iter()

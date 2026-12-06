@@ -249,7 +249,18 @@ impl Workspace {
     ) -> Result<(), Error> {
         self.recover_worktree_removals().await?;
         self.jobs.spawn(supervisor);
-        let queued = self.db.read(runs::queued_threads).await?;
+        let (configurations, queued) = self
+            .db
+            .read(|db| {
+                Ok((
+                    store::pending_configurations(db)?,
+                    runs::queued_threads(db)?,
+                ))
+            })
+            .await?;
+        for (thread, id) in configurations {
+            self.post(thread, worker::ThreadMsg::Configure { id, reply: None });
+        }
         for thread in queued {
             self.wake(thread);
         }

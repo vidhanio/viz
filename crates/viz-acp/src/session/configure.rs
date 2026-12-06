@@ -1,6 +1,6 @@
 //! Applies settings to a bound session and reconciles the reported values.
 
-use viz_protocol::{ConfigOption, OptionValue};
+use viz_protocol::{ConfigOption, OptionChange, OptionValue};
 
 use super::{Session, SessionCommand};
 use crate::{
@@ -81,40 +81,40 @@ impl Session {
         Ok(reconcile(&self.options().await, &preferred))
     }
 
-    /// Sets option `id`, reapplying the preferred effort after a model change.
-    /// `desired` is the thread's saved settings; returns them updated, to
-    /// persist.
+    /// Applies changes in order, looking up each option after all earlier
+    /// changes. A model-only change retains the preferred effort.
     ///
     /// # Errors
     /// Returns an error for an invalid option or a failed setting request.
     pub async fn configure(
         &self,
-        id: &str,
-        value: OptionValue,
-        desired: &Desired,
+        changes: &[OptionChange],
+        mut desired: Desired,
     ) -> Result<Desired> {
-        let options = self.options().await;
-        let setting = options
-            .iter()
-            .find(|option| option.id == id)
-            .ok_or_else(|| Error::Unavailable(format!("option {id}")))?;
-        if !setting.accepts(&value) {
-            return Err(Error::InvalidOption(id.to_owned()));
-        }
-        let is_model = setting.role() == viz_protocol::OptionRole::Model;
-        let mut desired = desired.clone();
-        desired.insert(id.to_owned(), value.clone());
-        self.set_option(id, &value).await?;
-        if is_model
-            && let Some(thinking) =
-                thinking_option(&self.options().await).map(|option| option.id.clone())
-        {
-            let preferred = desired
-                .get(&thinking)
-                .cloned()
-                .or_else(|| self.config.effort.clone().map(OptionValue::Select));
-            if let Some(preferred) = preferred {
-                self.set_option(&thinking, &preferred).await?;
+        for (index, OptionChange { option, value }) in changes.iter().enumerate() {
+            let options = self.options().await;
+            let setting = options
+                .iter()
+                .find(|known| known.id == *option)
+                .ok_or_else(|| Error::Unavailable(format!("option {option}")))?;
+            if !setting.accepts(value) {
+                return Err(Error::InvalidOption(option.clone()));
+            }
+            desired.insert(option.clone(), value.clone());
+            self.set_option(option, value).await?;
+            if setting.role() == viz_protocol::OptionRole::Model
+                && let Some(thinking) = thinking_option(&self.options().await)
+                && !changes[index + 1..]
+                    .iter()
+                    .any(|change| change.option == thinking.id)
+            {
+                let preferred = desired
+                    .get(&thinking.id)
+                    .cloned()
+                    .or_else(|| self.config.effort.clone().map(OptionValue::Select));
+                if let Some(preferred) = preferred {
+                    self.set_option(&thinking.id, &preferred).await?;
+                }
             }
         }
         Ok(reconcile(&self.options().await, &desired))

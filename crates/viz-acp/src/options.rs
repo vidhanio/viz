@@ -120,6 +120,17 @@ impl Catalog {
         self.profiles.iter().any(|profile| profile.model == model)
     }
 
+    /// Thinking option reported for this model, if one was offered.
+    #[must_use]
+    pub fn thinking_for(&self, model: &str) -> Option<ConfigOption> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.model == model)?
+            .thinking
+            .as_ref()
+            .map(thinking_config)
+    }
+
     /// The options a new thread starts with: `selected` model (else the
     /// configured one, else the template's), its thinking levels, and the
     /// configured defaults.
@@ -152,27 +163,11 @@ impl Catalog {
                 _ => option.clone(),
             })
             .collect();
-        if let Some(thinking) = profile.and_then(|profile| profile.thinking.as_ref()) {
-            options.push(ConfigOption {
-                id: thinking.id.clone(),
-                name: thinking.name.clone(),
-                description: thinking.description.clone(),
-                category: Some(THOUGHT_LEVEL.to_owned()),
-                kind: OptionKind::Select,
-                value: thinking.value.clone(),
-                choices: thinking
-                    .choices
-                    .iter()
-                    .map(|choice| OptionChoice {
-                        value: choice.value.clone(),
-                        name: choice.name.clone(),
-                        description: choice.description.clone(),
-                        group: None,
-                        thinking: None,
-                    })
-                    .collect(),
-            });
-        }
+        options.extend(
+            profile
+                .and_then(|profile| profile.thinking.as_ref())
+                .map(thinking_config),
+        );
         let preferred = defaults(config, None, &options);
         for option in &mut options {
             if option.category.as_deref() != Some(MODEL)
@@ -182,6 +177,28 @@ impl Catalog {
             }
         }
         with_model_profiles(options, &self.profiles, config.effort.as_deref())
+    }
+}
+
+fn thinking_config(thinking: &DependentOption) -> ConfigOption {
+    ConfigOption {
+        id: thinking.id.clone(),
+        name: thinking.name.clone(),
+        description: thinking.description.clone(),
+        category: Some(THOUGHT_LEVEL.to_owned()),
+        kind: OptionKind::Select,
+        value: thinking.value.clone(),
+        choices: thinking
+            .choices
+            .iter()
+            .map(|choice| OptionChoice {
+                value: choice.value.clone(),
+                name: choice.name.clone(),
+                description: choice.description.clone(),
+                group: None,
+                thinking: None,
+            })
+            .collect(),
     }
 }
 
