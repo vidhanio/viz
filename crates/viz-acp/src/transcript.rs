@@ -32,13 +32,74 @@ impl From<Entry> for Output {
     }
 }
 
+/// One uncommitted entry's identity and typed payload.
+#[derive(Debug, Clone)]
+struct Pending<T> {
+    key: String,
+    order: u64,
+    body: T,
+}
+
+impl<T: IntoBody + Clone> Pending<T> {
+    /// The preview entry a live turn shows.
+    fn entry(&self) -> Entry {
+        Entry {
+            key: self.key.clone(),
+            order: self.order,
+            body: self.body.clone().into_body(),
+        }
+    }
+
+    /// The committed entry, consuming the pending payload.
+    fn into_entry(self) -> Entry {
+        Entry {
+            key: self.key,
+            order: self.order,
+            body: self.body.into_body(),
+        }
+    }
+}
+
+/// Converts a turn-local payload into its stored transcript body.
+trait IntoBody {
+    fn into_body(self) -> Body;
+}
+
+impl IntoBody for ToolCall {
+    fn into_body(self) -> Body {
+        Body::Tool(Box::new(self))
+    }
+}
+
+impl IntoBody for Compaction {
+    fn into_body(self) -> Body {
+        Body::Compaction(self)
+    }
+}
+
+/// A live text run and which kind of message it belongs to.
+#[derive(Debug, Clone)]
+struct TextSegment {
+    kind: TextKind,
+    segment: Segment,
+}
+
+impl IntoBody for TextSegment {
+    fn into_body(self) -> Body {
+        match self.kind {
+            TextKind::Text => Body::Text(self.segment),
+            TextKind::Thought => Body::Thought(self.segment),
+        }
+    }
+}
+
 /// Folds a turn in observation order, using only the time on each update.
 #[derive(Debug)]
 pub struct Transcript {
     turn: String,
-    tools: Vec<Entry>,
+    tools: Vec<Pending<ToolCall>>,
     /// Compactions still under way.
-    compactions: Vec<Entry>,
+    compactions: Vec<Pending<Compaction>>,
     /// Compactions committed this turn; harnesses repeat terminal reports.
     finished_compactions: HashSet<String>,
     /// Latest reported context window usage (`used` tokens) observed in this
@@ -48,7 +109,7 @@ pub struct Transcript {
     answer: String,
     prior_prose: String,
     next_order: u64,
-    text: Option<Entry>,
+    text: Option<Pending<TextSegment>>,
     message: Option<(TextKind, String)>,
 }
 
@@ -106,6 +167,10 @@ impl Transcript {
         output
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+    )]
     fn observe(&mut self, update: SessionUpdate, observed_at: i64, output: &mut Vec<Output>) {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
@@ -145,19 +210,8 @@ impl Transcript {
             SessionUpdate::CompactionSummaryChunk(chunk) => {
                 self.summary_chunk(chunk, observed_at);
             }
-            SessionUpdate::UserMessageChunk(_)
-            | SessionUpdate::PlanRemoved(_)
-            | SessionUpdate::AvailableCommandsUpdate(_)
-            | SessionUpdate::CurrentModeUpdate(_)
-            | SessionUpdate::ConfigOptionUpdate(_)
-            | SessionUpdate::SessionInfoUpdate(_)
-            | SessionUpdate::Notice(_)
-            | SessionUpdate::PromptSuggestionsUpdate(_)
-            | SessionUpdate::CursorUpdate(_)
-            | SessionUpdate::SubagentUpdate(_)
-            | SessionUpdate::SessionMessage(_)
-            | SessionUpdate::SessionMessageChunk(_)
-            | _ => {}
+            // ACP may add notification kinds this fold does not own.
+            _ => {}
         }
     }
 
@@ -166,11 +220,7 @@ impl Transcript {
     fn tool_update(&mut self, update: ToolCallUpdate, observed_at: i64, output: &mut Vec<Output>) {
         let id = update.tool_call_id.0.to_string();
         let fields: ToolFields = update.into();
-        if self
-            .tools
-            .iter()
-            .any(|entry| matches!(&entry.body, Body::Tool(call) if call.id == id))
-        {
+        if self.tools.iter().any(|pending| pending.body.id == id) {
             self.report_tool(id, fields, observed_at, output);
             return;
         }
@@ -227,9 +277,10 @@ impl Transcript {
             return;
         }
         let index = self.compaction_index(id, observed_at);
-        if let Some(compaction) = compaction_mut(&mut self.compactions[index]) {
-            compaction.summary.push_str(&text_of(vec![chunk.content]));
-        }
+        self.compactions[index]
+            .body
+            .summary
+            .push_str(&text_of(vec![chunk.content]));
     }
 
     fn compaction_update(
@@ -247,15 +298,13 @@ impl Transcript {
         }
         let (meta_before, meta_after) = compaction_meta(update.meta);
         let latest_usage = self.latest_usage;
-        let index = self.compaction_index(id.clone(), observed_at);
-        let Some(compaction) = compaction_mut(&mut self.compactions[index]) else {
-            return;
-        };
+        let index = self.compaction_index(id, observed_at);
+        let compaction = &mut self.compactions[index].body;
         compaction.status = status;
         apply_compaction_tokens(compaction, meta_before, meta_after, latest_usage);
         apply_compaction_text(compaction, update.summary, update.error);
         if status != CompactionStatus::InProgress {
-            self.commit_compaction(&id, output);
+            self.commit_compaction(index, output);
         }
     }
 
@@ -265,11 +314,9 @@ impl Transcript {
         let index = self
             .compactions
             .iter()
-            .position(
-                |entry| matches!(&entry.body, Body::Compaction(compaction) if compaction.id == id),
-            )
+            .position(|pending| pending.body.id == id)
             .unwrap_or_else(|| {
-                let entry = self.next_entry(Body::Compaction(Compaction {
+                let pending = self.next_pending(Compaction {
                     id,
                     status: CompactionStatus::InProgress,
                     summary: String::new(),
@@ -278,26 +325,19 @@ impl Transcript {
                     tokens_after: None,
                     started_at: observed_at,
                     ended_at: observed_at,
-                }));
-                self.compactions.push(entry);
+                });
+                self.compactions.push(pending);
                 self.compactions.len() - 1
             });
-        if let Some(compaction) = compaction_mut(&mut self.compactions[index]) {
-            compaction.ended_at = observed_at;
-        }
+        self.compactions[index].body.ended_at = observed_at;
         index
     }
 
-    fn commit_compaction(&mut self, id: &str, output: &mut Vec<Output>) {
-        let index = self.compactions.iter().position(
-            |entry| matches!(&entry.body, Body::Compaction(compaction) if compaction.id == id),
-        );
-        let Some(index) = index else {
-            return;
-        };
+    fn commit_compaction(&mut self, index: usize, output: &mut Vec<Output>) {
         self.commit_text(output);
-        output.push(Output::from(self.compactions.remove(index)));
-        self.finished_compactions.insert(id.to_owned());
+        let pending = self.compactions.remove(index);
+        self.finished_compactions.insert(pending.body.id.clone());
+        output.push(Output::from(pending.into_entry()));
     }
 
     /// The uncommitted entries in start order.
@@ -306,9 +346,9 @@ impl Transcript {
         let mut entries: Vec<_> = self
             .tools
             .iter()
-            .chain(self.compactions.iter())
-            .chain(self.text.iter())
-            .cloned()
+            .map(Pending::entry)
+            .chain(self.compactions.iter().map(Pending::entry))
+            .chain(self.text.iter().map(Pending::entry))
             .collect();
         entries.sort_unstable_by_key(|entry| entry.order);
         LiveTurn {
@@ -328,8 +368,16 @@ impl Transcript {
         self.patched_tools.clear();
         let mut output = Vec::new();
         self.commit_text(&mut output);
-        output.extend(self.tools.drain(..).map(Output::from));
-        output.extend(self.compactions.drain(..).map(Output::from));
+        output.extend(
+            self.tools
+                .drain(..)
+                .map(|pending| Output::from(pending.into_entry())),
+        );
+        output.extend(
+            self.compactions
+                .drain(..)
+                .map(|pending| Output::from(pending.into_entry())),
+        );
         output
     }
 
@@ -337,6 +385,16 @@ impl Transcript {
         let order = self.next_order;
         self.next_order += 1;
         Entry {
+            key: format!("{}:{order}", self.turn),
+            order,
+            body,
+        }
+    }
+
+    fn next_pending<T>(&mut self, body: T) -> Pending<T> {
+        let order = self.next_order;
+        self.next_order += 1;
+        Pending {
             key: format!("{}:{order}", self.turn),
             order,
             body,
@@ -390,10 +448,8 @@ impl Transcript {
         let mut current = self.text.take();
         let mut remaining = text;
         while !remaining.is_empty() {
-            let entry = current.get_or_insert_with(|| self.new_segment(kind, observed_at));
-            let Some(segment) = segment_mut(entry) else {
-                return;
-            };
+            let pending = current.get_or_insert_with(|| self.new_segment(kind, observed_at));
+            let segment = &mut pending.body.segment;
             let room = TEXT_RUN.saturating_sub(segment.text.len()).max(1);
             let split = text_split(remaining, room);
             let (head, tail) = remaining.split_at(split);
@@ -402,31 +458,27 @@ impl Transcript {
             remaining = tail;
             let full = segment.text.len() >= TEXT_RUN;
             if full && let Some(committed) = current.take() {
-                output.push(Output::from(committed));
+                output.push(Output::from(committed.into_entry()));
             }
         }
         self.text = current;
     }
 
-    fn new_segment(&mut self, kind: TextKind, observed_at: i64) -> Entry {
-        let segment = Segment {
-            text: String::new(),
-            message: String::new(),
-            started_at: Some(observed_at),
-            ended_at: Some(observed_at),
-        };
-        let body = match kind {
-            TextKind::Text => Body::Text(segment),
-            TextKind::Thought => Body::Thought(segment),
-        };
-        let mut entry = self.next_entry(body);
+    fn new_segment(&mut self, kind: TextKind, observed_at: i64) -> Pending<TextSegment> {
+        let mut pending = self.next_pending(TextSegment {
+            kind,
+            segment: Segment {
+                text: String::new(),
+                message: String::new(),
+                started_at: Some(observed_at),
+                ended_at: Some(observed_at),
+            },
+        });
         let message = self
             .message
-            .get_or_insert_with(|| (kind, entry.key.clone()));
-        if let Some(segment) = segment_mut(&mut entry) {
-            segment.message.clone_from(&message.1);
-        }
-        entry
+            .get_or_insert_with(|| (kind, pending.key.clone()));
+        pending.body.segment.message.clone_from(&message.1);
+        pending
     }
 
     fn tool_boundary(&mut self, output: &mut Vec<Output>) {
@@ -447,21 +499,18 @@ impl Transcript {
         let index = self
             .tools
             .iter()
-            .position(|entry| matches!(&entry.body, Body::Tool(call) if call.id == id))
+            .position(|pending| pending.body.id == id)
             .unwrap_or_else(|| {
-                let entry = self.next_entry(Body::Tool(Box::new(ToolCall::new(id))));
-                self.tools.push(entry);
+                let pending = self.next_pending(ToolCall::new(id));
+                self.tools.push(pending);
                 self.tools.len() - 1
             });
-        let settled = if let Some(call) = tool_mut(&mut self.tools[index]) {
-            report(call, fields, observed_at);
-            call.status.is_settled()
-        } else {
-            false
-        };
+        let call = &mut self.tools[index].body;
+        report(call, fields, observed_at);
+        let settled = call.status.is_settled();
         if settled {
             self.commit_text(output);
-            output.push(Output::from(self.tools.remove(index)));
+            output.push(Output::from(self.tools.remove(index).into_entry()));
         }
     }
 
@@ -471,30 +520,11 @@ impl Transcript {
     }
 
     fn commit_text(&mut self, output: &mut Vec<Output>) {
-        output.extend(self.text.take().map(Output::from));
-    }
-}
-
-fn tool_mut(entry: &mut Entry) -> Option<&mut ToolCall> {
-    match &mut entry.body {
-        Body::Tool(call) => Some(call),
-        Body::Text(_) | Body::Thought(_) | Body::Media(_) | Body::Plan(_) | Body::Compaction(_) => {
-            None
-        }
-    }
-}
-
-const fn compaction_mut(entry: &mut Entry) -> Option<&mut Compaction> {
-    match &mut entry.body {
-        Body::Compaction(compaction) => Some(compaction),
-        Body::Text(_) | Body::Thought(_) | Body::Media(_) | Body::Plan(_) | Body::Tool(_) => None,
-    }
-}
-
-const fn segment_mut(entry: &mut Entry) -> Option<&mut Segment> {
-    match &mut entry.body {
-        Body::Text(segment) | Body::Thought(segment) => Some(segment),
-        Body::Media(_) | Body::Tool(_) | Body::Plan(_) | Body::Compaction(_) => None,
+        output.extend(
+            self.text
+                .take()
+                .map(|pending| Output::from(pending.into_entry())),
+        );
     }
 }
 
@@ -513,13 +543,18 @@ fn text_split(remaining: &str, room: usize) -> usize {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
 const fn compaction_status(status: &AcpCompaction) -> Option<CompactionStatus> {
     match status {
         AcpCompaction::InProgress => Some(CompactionStatus::InProgress),
         AcpCompaction::Completed => Some(CompactionStatus::Completed),
         AcpCompaction::Failed => Some(CompactionStatus::Failed),
         AcpCompaction::Cancelled => Some(CompactionStatus::Cancelled),
-        AcpCompaction::Other(_) | _ => None,
+        // Future ACP compaction states are not part of viz's protocol.
+        _ => None,
     }
 }
 
@@ -578,21 +613,26 @@ fn apply_compaction_text(
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
 fn text_of(blocks: Vec<ContentBlock>) -> String {
     blocks
         .into_iter()
         .filter_map(|block| match block {
             ContentBlock::Text(text) => Some(text.text),
-            ContentBlock::Image(_)
-            | ContentBlock::Audio(_)
-            | ContentBlock::ResourceLink(_)
-            | ContentBlock::Resource(_)
-            | _ => None,
+            // Only text contributes to a summary or instruction.
+            _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
 fn plan_items(entries: Vec<crate::schema::PlanEntry>) -> PlanContent {
     let entries = entries
         .into_iter()
@@ -601,12 +641,12 @@ fn plan_items(entries: Vec<crate::schema::PlanEntry>) -> PlanContent {
             priority: match entry.priority {
                 PlanEntryPriority::High => PlanPriority::High,
                 PlanEntryPriority::Low => PlanPriority::Low,
-                PlanEntryPriority::Medium | _ => PlanPriority::Medium,
+                _ => PlanPriority::Medium,
             },
             status: match entry.status {
                 PlanEntryStatus::InProgress => PlanStatus::InProgress,
                 PlanEntryStatus::Completed => PlanStatus::Completed,
-                PlanEntryStatus::Pending | _ => PlanStatus::Pending,
+                _ => PlanStatus::Pending,
             },
         })
         .collect();
