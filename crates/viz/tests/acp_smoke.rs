@@ -1183,6 +1183,54 @@ async fn peer_auth_failure_is_permanent_through_the_gateway() -> Result<()> {
     result.context("peer authentication test timed out")?
 }
 
+/// A complete but malformed pre-handshake line means the remote command is
+/// misconfigured, so it is reported as permanent instead of retried.
+#[tokio::test]
+async fn malformed_ssh_handshake_is_permanent() -> Result<()> {
+    let origin = Daemon::new()?;
+    let bin = origin.root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let ssh = bin.join("ssh");
+    fs::write(
+        &ssh,
+        "#!/bin/sh\nprintf 'not a handshake reply\\n'\nsleep 30\n",
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let mut config = fs::read_to_string(&origin.config)?;
+    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
+    fs::write(&origin.config, config)?;
+    let paths = std::iter::once(bin)
+        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
+        .collect::<Vec<_>>();
+    let mut server = origin
+        .command()?
+        .env("PATH", env::join_paths(paths)?)
+        .spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let gateway = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let error = Client::connect(&origin.endpoint(), Some("peer"))
+            .await
+            .expect_err("a malformed handshake was accepted");
+        ensure!(
+            error.is_permanent(),
+            "a malformed SSH handshake was retryable: {error}"
+        );
+        ensure!(
+            matches!(
+                &error,
+                Error::Ssh { message, permanent: true }
+                    if message.contains("invalid handshake")
+            ),
+            "the malformed handshake lost its classification: {error}"
+        );
+        drop(gateway);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("malformed SSH handshake test timed out")?
+}
+
 /// A selected remote environment proxies calls, but its catalog comes from the
 /// gateway, and the gateway refuses a peer that answers as another environment.
 #[tokio::test]
@@ -1264,6 +1312,65 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("gateway catalog test timed out")?
+}
+
+/// Closing a proxied client reaches the peer as EOF through SSH, rather than
+/// leaving the transport input owned and the remote session alive.
+#[tokio::test]
+async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    let bin = origin.root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let ssh = bin.join("ssh");
+    // Forward the handshake and traffic through a pipeline whose left side
+    // records EOF. If shutdown leaves the SSH input owned, the marker never
+    // appears even though the proxied client has closed.
+    fs::write(
+        &ssh,
+        "#!/bin/sh\n\
+         { while IFS= read -r line; do printf '%s\\n' \"$line\"; done; \
+           : > \"$VIZ_TEST_EOF_MARKER\"; } | \
+         exec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let mut config = fs::read_to_string(&origin.config)?;
+    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
+    fs::write(&origin.config, config)?;
+    let paths = std::iter::once(bin)
+        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
+        .collect::<Vec<_>>();
+    let marker = origin.root.path().join("ssh-eof");
+    let mut server = origin
+        .command()?
+        .env("PATH", env::join_paths(paths)?)
+        .env("VIZ_TEST_BINARY", env!("CARGO_BIN_EXE_viz"))
+        .env("VIZ_TEST_PEER", &peer.config)
+        .env("VIZ_TEST_EOF_MARKER", &marker)
+        .spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let gateway = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
+        ensure!(
+            remote.hello.environment == "peer",
+            "proxy reached the wrong server"
+        );
+        remote.client.request(&ListThreads::default()).await?;
+        drop(remote);
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() {
+            ensure!(
+                time::Instant::now() < deadline,
+                "the peer transport never saw EOF after the proxied client closed"
+            );
+            time::sleep(Duration::from_millis(25)).await;
+        }
+        drop(gateway);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("SSH proxy EOF test timed out")?
 }
 
 /// The child ID returned while the peer host is unreachable is the ID the

@@ -133,16 +133,15 @@ impl Workspace {
         Ok(RequestPage { requests, next })
     }
 
-    /// Reads one byte range of a request's serialized body.
-    pub(crate) async fn read_request_chunk_optional(
+    /// Reads a request's serialized body, bounded to `limit` bytes.
+    pub(crate) async fn read_request_body(
         &self,
         thread: ThreadId,
         id: HarnessRequestId,
-        offset: u64,
-        len: usize,
+        limit: usize,
     ) -> Result<Option<(Vec<u8>, u64)>, Error> {
         self.db
-            .read(move |db| store::read_request_body(db, thread, id, offset, len))
+            .read(move |db| store::read_request_body(db, thread, id, limit))
             .await
     }
 

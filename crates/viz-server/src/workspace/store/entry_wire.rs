@@ -592,49 +592,38 @@ fn truncate_tail(text: &mut String, limit: usize) -> bool {
     true
 }
 
-/// Reads a byte range from one immutable payload at the requested revision.
-/// Inline entries are bounded, and oversized entries are read directly from
-/// disk.
-pub(in crate::workspace) async fn read_entry_chunk(
+/// Reads one immutable entry payload, bounded to `limit` bytes.
+///
+/// Inline entries are copied up to `limit`; oversized entries are read
+/// directly from disk. The total size is returned so the caller can reject a
+/// value it could not receive whole.
+pub(in crate::workspace) async fn read_entry(
     workspace: &Workspace,
     thread: ThreadId,
     entry: EntryId,
-    expected_rev: Option<u64>,
-    offset: u64,
-    len: usize,
+    limit: usize,
 ) -> Result<(Vec<u8>, u64, u64), Error> {
     let blobs = workspace.blobs.clone();
     let (stored, file) = workspace
         .db
         .read(move |db| {
             let stored = entry_payload(db, thread, entry)?;
-            if expected_rev.is_some_and(|wanted| wanted != stored.rev) {
-                return Err(Error::unavailable(
-                    "entry changed between reads; restart at offset zero",
-                ));
-            }
             let file = stored.open(&blobs)?;
             Ok((stored, file))
         })
         .await?;
     let rev = stored.rev;
-    let (chunk, total_size) = if let Some(file) = file {
-        file.range(offset, len)
+    let (bytes, total_size) = if let Some(file) = file {
+        file.range(0, limit)
             .await
             .map_err(|error| Error::EntryPayload(Box::new(error)))?
     } else {
         let bytes = stored.data.into_bytes();
         let total = bytes.len() as u64;
-        let from = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let through = from.saturating_add(len).min(bytes.len());
-        (bytes[from..through].to_vec(), total)
+        let through = limit.min(bytes.len());
+        (bytes[..through].to_vec(), total)
     };
-    if offset > total_size {
-        return Err(Error::invalid("entry offset is past end of row"));
-    }
-    Ok((chunk, total_size, rev))
+    Ok((bytes, total_size, rev))
 }
 
 #[cfg(test)]

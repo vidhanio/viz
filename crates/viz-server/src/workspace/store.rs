@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(super) use self::{
-    entry_wire::{live_preview, read_entry_chunk, serialized_len, truncate_owned},
+    entry_wire::{live_preview, read_entry, serialized_len, truncate_owned},
     lifecycle::lifecycle,
     projects::{StoredProject, directory, path_text, project_rows},
     requests::{

@@ -27,7 +27,8 @@ viz-config.workspace = true
 viz-protocol.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "test-util"] }
 
 [lints]
 workspace = true

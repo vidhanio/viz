@@ -206,35 +206,26 @@ pub(in crate::workspace) fn withdraw_pending(
     Ok(threads)
 }
 
-/// Reads one byte range of a request body. `None` means the row does not
-/// exist in `thread`.
+/// Reads a request body bounded to `limit` bytes. `None` means the row does
+/// not exist in `thread`.
 pub(in crate::workspace) fn read_request_body(
     db: &Connection,
     thread: ThreadId,
     id: HarnessRequestId,
-    offset: u64,
-    len: usize,
+    limit: usize,
 ) -> Result<Option<(Vec<u8>, u64)>, Error> {
-    let start = offset
-        .checked_add(1)
-        .and_then(|start| i64::try_from(start).ok())
-        .ok_or_else(|| Error::invalid("request body offset is past end of row"))?;
-    let len = i64::try_from(len).map_err(Error::corrupt)?;
+    let limit = i64::try_from(limit).map_err(Error::corrupt)?;
     let row = db
         .query_row(
             "SELECT length(CAST(body AS BLOB)),
-                    substr(CAST(body AS BLOB), ?3, ?4)
+                    substr(CAST(body AS BLOB), 1, ?3)
              FROM run_requests WHERE id = ?1 AND thread = ?2",
-            params![id, thread, start, len],
+            params![id, thread, limit],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .optional()?;
     let Some((total, bytes)) = row else {
         return Ok(None);
     };
-    let total = total.cast_unsigned();
-    if offset > total {
-        return Err(Error::invalid("request body offset is past end of row"));
-    }
-    Ok(Some((bytes, total)))
+    Ok(Some((bytes, total.cast_unsigned())))
 }

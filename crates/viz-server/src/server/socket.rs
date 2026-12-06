@@ -17,7 +17,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, Empty, JournalCursor, Snapshot, StreamId, ThreadChange, ThreadSnapshot, Unwatch,
+    Delta, Empty, JournalCursor, Method as _, ReadAttachment, ReadEntry, ReadFileBytes,
+    ReadRequestBody, Snapshot, StageBlob, StreamId, ThreadChange, ThreadSnapshot, Unwatch,
     UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, limits,
 };
 
@@ -37,8 +38,14 @@ type Result<T, E = SessionError> = std::result::Result<T, E>;
 const MAX_SERVICE_REQUESTS: usize = 32;
 const MAX_THREAD_WATCHES: usize = 32;
 const MAX_CHECKOUT_WATCHES: usize = 32;
-/// Lines buffered for the writer before producers wait for capacity.
-const WRITE_QUEUE: usize = 8;
+/// Replies buffered for the writer; covers every accepted service call plus
+/// inline responses. A slower client is closed rather than parking a producer.
+const REPLY_QUEUE: usize = MAX_SERVICE_REQUESTS * 2;
+/// Notifications buffered for the writer. A slow reader gets a generous burst
+/// before the connection closes.
+const NOTIFICATION_QUEUE: usize = 1024;
+/// One deadline covers accepted work and the final reply drain after EOF.
+const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
 struct NotificationFrame<'a, T> {
@@ -70,21 +77,62 @@ fn delta_line<T: Serialize>(
     })
 }
 
-async fn send_note(outgoing: &mpsc::Sender<String>, value: Notification) -> Result<()> {
+/// The two bounded queues owned by one connection's writer.
+#[derive(Clone)]
+struct Wire {
+    replies: mpsc::Sender<String>,
+    notes: mpsc::Sender<String>,
+    /// Wakes the session when a bounded queue overflows.
+    closed: CancellationToken,
+}
+
+impl Wire {
+    /// Queues a reply without waiting for a stalled writer.
+    fn reply(&self, line: String) -> Result<()> {
+        self.enqueue(&self.replies, line, "reply")
+    }
+
+    /// Queues a notification without waiting for a stalled writer.
+    fn note(&self, line: String) -> Result<()> {
+        self.enqueue(&self.notes, line, "notification")
+    }
+
+    /// Reserves reply capacity before a call is accepted.
+    fn reserve_reply(&self) -> Result<mpsc::OwnedPermit<String>> {
+        self.replies.clone().try_reserve_owned().map_err(|_error| {
+            self.closed.cancel();
+            SessionError::Closed
+        })
+    }
+
+    /// Tries one bounded queue, closing the connection when it is full.
+    fn enqueue(&self, queue: &mpsc::Sender<String>, line: String, kind: &str) -> Result<()> {
+        match queue.try_send(line) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!(kind, "closing a connection whose writer queue is full");
+                self.closed.cancel();
+                Err(SessionError::Closed)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.closed.cancel();
+                Err(SessionError::Closed)
+            }
+        }
+    }
+}
+
+fn send_note(wire: &Wire, value: Notification) -> Result<()> {
     #[derive(Serialize)]
     struct Note {
         jsonrpc: &'static str,
         #[serde(flatten)]
         notification: Notification,
     }
-    queue(
-        outgoing,
-        json_line(&Note {
-            jsonrpc: "2.0",
-            notification: value,
-        })?,
-    )
-    .await
+    wire.note(json_line(&Note {
+        jsonrpc: "2.0",
+        notification: value,
+    })?)
 }
 
 struct WatchCursor {
@@ -131,21 +179,46 @@ pub(super) async fn local_session(
     ctx: CallCtx,
 ) -> Result<()> {
     let (read, write) = tokio::io::split(stream);
-    let (outgoing, lines) = mpsc::channel(WRITE_QUEUE);
-    let writer = tokio::spawn(write_lines(write, lines));
-    session(read, &server, &ctx, outgoing, writer).await
+    let (replies, reply_lines) = mpsc::channel(REPLY_QUEUE);
+    let (notes, note_lines) = mpsc::channel(NOTIFICATION_QUEUE);
+    let wire = Wire {
+        replies,
+        notes,
+        closed: CancellationToken::new(),
+    };
+    let writer = tokio::spawn(write_lines(write, reply_lines, note_lines));
+    session(read, &server, &ctx, wire, writer).await
 }
 
-/// Writes queued lines until the session closes.
+/// Writes replies before notifications until both queues close.
 ///
-/// The writer is a separate task, so a blocked socket write cannot itself
-/// stall request parsing; producers apply backpressure through the queue.
-/// There is deliberately no write timeout.
+/// The writer is a separate task, so a blocked socket write cannot stall
+/// request parsing; producers use non-blocking bounded queues and the session
+/// aborts this writer when a slow peer or shutdown needs it. There is
+/// deliberately no write timeout.
 async fn write_lines(
     mut write: WriteHalf<BufReader<UnixStream>>,
-    mut lines: mpsc::Receiver<String>,
+    mut replies: mpsc::Receiver<String>,
+    mut notes: mpsc::Receiver<String>,
 ) -> std::io::Result<()> {
-    while let Some(line) = lines.recv().await {
+    let mut replies_open = true;
+    let mut notes_open = true;
+    while replies_open || notes_open {
+        let line = tokio::select! {
+            biased;
+            line = replies.recv(), if replies_open => if let Some(line) = line {
+                line
+            } else {
+                replies_open = false;
+                continue;
+            },
+            line = notes.recv(), if notes_open => if let Some(line) = line {
+                line
+            } else {
+                notes_open = false;
+                continue;
+            },
+        };
         write.write_all(line.as_bytes()).await?;
         write.write_all(b"\n").await?;
     }
@@ -154,7 +227,7 @@ async fn write_lines(
 
 /// Serves requests until the client closes stdin or the connection ends.
 ///
-/// The writer task is scoped here: on a clean EOF it gets up to two seconds to
+/// The writer task is scoped here: on a clean EOF it gets one deadline to
 /// finish replies for accepted requests, then the session aborts it.
 /// Per-connection state that survives across requests.
 struct SessionState {
@@ -175,81 +248,115 @@ impl SessionState {
     }
 
     /// Handles one request line, including reporting a parse failure.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the bulk permit is moved into the spawned PendingCall"
+    )]
     async fn dispatch(
         &mut self,
         line: &str,
         server: &Arc<Server>,
         ctx: &CallCtx,
-        outgoing: &mpsc::Sender<String>,
+        wire: &Wire,
     ) -> Result<()> {
         let request = match parse_request(line.as_bytes()) {
             Ok(request) => request,
             Err(error) => {
-                send_response(outgoing, Id::Null, Err(error.into())).await?;
+                send_response(wire, Id::Null, Err(error.into()))?;
                 return Ok(());
             }
         };
+        let id = request.id.clone().into_owned();
         match route(request.method_name()) {
             Some(Route::Subscription(call)) => {
                 let raw = raw_params(&request).to_owned();
                 let result = call(&mut self.subscriptions, ctx, &raw).await;
-                send_response(outgoing, request.id.into_owned(), result).await?;
-                self.subscriptions.refresh_previews(outgoing).await?;
+                send_response(wire, id, result)?;
+                self.subscriptions.refresh_previews(wire)?;
             }
             Some(Route::Checkout(call)) => {
                 let raw = raw_params(&request).to_owned();
                 let result = call(&mut self.checkout, ctx, &raw).await;
-                send_response(outgoing, request.id.into_owned(), result).await?;
-                self.start_git_watch(server, outgoing);
+                send_response(wire, id, result)?;
+                self.start_git_watch(server, wire);
             }
             Some(Route::Service(_)) if self.jobs.len() >= MAX_SERVICE_REQUESTS => {
                 send_response(
-                    outgoing,
-                    request.id.into_owned(),
+                    wire,
+                    id,
                     Err(Error::unavailable("too many requests in flight")),
-                )
-                .await?;
+                )?;
             }
             Some(Route::Service(call)) => {
+                let bulk = if is_bulk(request.method_name()) {
+                    if let Ok(permit) = server.bulk.clone().try_acquire_owned() {
+                        Some(permit)
+                    } else {
+                        send_response(
+                            wire,
+                            id,
+                            Err(Error::unavailable("too many bulk transfers in flight")),
+                        )?;
+                        return Ok(());
+                    }
+                } else {
+                    None
+                };
+                // Reserve before cloning parameters or spawning: an accepted
+                // call owns a reply slot even when the peer stops reading.
+                let permit = wire.reserve_reply()?;
                 let raw = raw_params(&request).to_owned();
                 let pending = PendingCall {
-                    id: request.id.into_owned(),
+                    id,
                     method: request.method.into_owned(),
                     raw,
                     call,
+                    permit,
+                    _bulk: bulk,
                 };
                 let server = Arc::clone(server);
-                let outgoing = outgoing.clone();
                 let ctx = ctx.clone();
                 self.jobs
-                    .spawn(async move { client_call(&server, &ctx, &outgoing, pending).await });
+                    .spawn(async move { client_call(&server, &ctx, pending).await });
             }
             None => {
                 let error = unknown(request.method_name());
-                send_response(outgoing, request.id.into_owned(), Err(error)).await?;
+                send_response(wire, id, Err(error))?;
             }
         }
         Ok(())
     }
 
     /// Starts the watcher requested by the checkout call just handled.
-    fn start_git_watch(&mut self, server: &Arc<Server>, outgoing: &mpsc::Sender<String>) {
+    fn start_git_watch(&mut self, server: &Arc<Server>, wire: &Wire) {
         let Some(job) = self.checkout.pending.take() else {
             return;
         };
         let thread = job.thread;
         let handle = self
             .git_jobs
-            .spawn(watch_checkout(Arc::clone(server), outgoing.clone(), job));
+            .spawn(watch_checkout(Arc::clone(server), wire.clone(), job));
         self.checkout.watches.insert(thread, handle);
     }
+}
+
+/// Methods whose whole request or response can hold a large payload.
+fn is_bulk(method: &str) -> bool {
+    matches!(
+        method,
+        ReadAttachment::NAME
+            | ReadEntry::NAME
+            | ReadFileBytes::NAME
+            | ReadRequestBody::NAME
+            | StageBlob::NAME
+    )
 }
 
 async fn session(
     read: ReadHalf<BufReader<UnixStream>>,
     server: &Arc<Server>,
     ctx: &CallCtx,
-    outgoing: mpsc::Sender<String>,
+    wire: Wire,
     mut writer: tokio::task::JoinHandle<std::io::Result<()>>,
 ) -> Result<()> {
     let mut shutdown = Shutdown::ConnectionClosed;
@@ -260,6 +367,7 @@ async fn session(
         loop {
             tokio::select! {
                 () = server.stop.cancelled() => return Ok(()),
+                () = wire.closed.cancelled() => return Err(SessionError::Closed),
                 result = &mut writer => {
                     return match result {
                         Ok(Ok(())) => Ok(()),
@@ -278,9 +386,9 @@ async fn session(
                     }
                 }
                 event = events.recv() => match event {
-                    Ok(change) => state.subscriptions.publish(change, &outgoing).await?,
+                    Ok(change) => state.subscriptions.publish(change, &wire)?,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        state.subscriptions.invalidate(&outgoing).await?;
+                        state.subscriptions.invalidate(&wire)?;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 },
@@ -289,14 +397,14 @@ async fn session(
                         shutdown = Shutdown::InputClosed;
                         break;
                     };
-                    state.dispatch(&line, server, ctx, &outgoing).await?;
+                    state.dispatch(&line, server, ctx, &wire).await?;
                 }
             }
         }
         Ok(())
     }
     .await;
-    finish(shutdown, state, outgoing, writer).await;
+    finish(shutdown, state, wire, writer).await;
     result
 }
 
@@ -310,47 +418,77 @@ enum Shutdown {
 }
 
 /// Releases request, sender, and writer resources after the read loop ends.
+///
+/// A clean EOF keeps accepted requests alive and gives the writer one overall
+/// deadline to flush replies. A failed connection aborts immediately because
+/// no reader is waiting. Either way a stalled writer cannot park the session.
 async fn finish(
     shutdown: Shutdown,
     mut state: SessionState,
-    outgoing: mpsc::Sender<String>,
+    wire: Wire,
     mut writer: tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
-    let input_closed = matches!(shutdown, Shutdown::InputClosed);
-    if input_closed {
-        // A clean EOF only stops reading new requests. Requests already
-        // accepted still own their replies, so let them finish rather than
-        // committing work whose caller never hears the answer.
-        while let Some(result) = state.jobs.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(error = %error, "accepted request failed after stdin closed");
-                }
-                Err(error) => {
-                    tracing::debug!(error = %error, "accepted request stopped after stdin closed");
-                }
+    if matches!(shutdown, Shutdown::ConnectionClosed) {
+        writer.abort();
+        let cleanup = async {
+            state.jobs.abort_all();
+            while let Some(result) = state.jobs.join_next().await {
+                log_finished_job(
+                    result,
+                    "accepted request stopped after the connection closed",
+                );
             }
-        }
-    }
-    // Socket failures and stops have no reader waiting for replies. Abort
-    // remaining work and reap it so its writer senders are gone before the
-    // queue is closed.
-    state.jobs.abort_all();
-    while state.jobs.join_next().await.is_some() {}
-    state.git_jobs.abort_all();
-    while state.git_jobs.join_next().await.is_some() {}
-    drop(state);
-    // Closing the last sender is what tells the writer to finish its queue.
-    drop(outgoing);
-    if input_closed
-        && tokio::time::timeout(Duration::from_secs(2), &mut writer)
+            state.git_jobs.abort_all();
+            while state.git_jobs.join_next().await.is_some() {}
+            drop(state);
+            drop(wire);
+            if let Err(error) = writer.await {
+                tracing::debug!(%error, "session writer stopped after disconnect");
+            }
+        };
+        if tokio::time::timeout(EOF_DRAIN_TIMEOUT, cleanup)
             .await
             .is_err()
+        {
+            tracing::debug!("timed out releasing a disconnected session");
+        }
+        return;
+    }
+    let drain = async {
+        while let Some(result) = state.jobs.join_next().await {
+            log_finished_job(result, "accepted request failed after stdin closed");
+        }
+        // Checkout watchers never finish on their own; stop them before the
+        // channel closes so their senders release the writer.
+        state.git_jobs.abort_all();
+        while state.git_jobs.join_next().await.is_some() {}
+        drop(state);
+        // Closing the last senders tells the writer to finish its queues.
+        drop(wire);
+        match (&mut writer).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(%error, "session writer failed after stdin closed"),
+            Err(error) => tracing::debug!(%error, "session writer stopped after stdin closed"),
+        }
+    };
+    if tokio::time::timeout(EOF_DRAIN_TIMEOUT, drain)
+        .await
+        .is_err()
     {
-        tracing::debug!("timed out draining replies after stdin closed");
+        tracing::debug!("timed out draining accepted work after stdin closed");
     }
     writer.abort();
+}
+
+fn log_finished_job(
+    result: std::result::Result<Result<()>, tokio::task::JoinError>,
+    message: &'static str,
+) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(error = %error, "{message}"),
+        Err(error) => tracing::debug!(error = %error, "{message}"),
+    }
 }
 
 /// Reports a finished client call; a failed call ends the session rather than
@@ -363,34 +501,27 @@ fn reap(result: Option<std::result::Result<Result<()>, tokio::task::JoinError>>)
     }
 }
 
-async fn send_response(
-    outgoing: &mpsc::Sender<String>,
+fn send_response(
+    wire: &Wire,
     id: Id<'_>,
     result: std::result::Result<Box<RawValue>, Error>,
 ) -> Result<()> {
+    wire.reply(response_line(id, result)?)
+}
+
+/// Encodes one reply, replacing an oversized body with a protocol error.
+fn response_line(id: Id<'_>, result: std::result::Result<Box<RawValue>, Error>) -> Result<String> {
     let line = encode_reply(id.clone(), result.map_err(|error| rpc_error(&error)))?;
-    let line = if line.len() > limits::MAX_LINE_BYTES {
-        encode_reply::<serde_json::Value>(
+    if line.len() > limits::MAX_LINE_BYTES {
+        Ok(encode_reply::<serde_json::Value>(
             id,
             Err(rpc_error(&Error::unavailable(
                 "response exceeds the wire budget",
             ))),
-        )?
+        )?)
     } else {
-        line
-    };
-    queue(outgoing, line).await
-}
-
-/// Waits for room in the bounded writer queue.
-///
-/// A notification burst backs up here instead of filling a reply slot or
-/// dropping updates. A closed writer ends the session.
-async fn queue(outgoing: &mpsc::Sender<String>, line: String) -> Result<()> {
-    outgoing
-        .send(line)
-        .await
-        .map_err(|_error| SessionError::Closed)
+        Ok(line)
+    }
 }
 
 /// One parsed service request waiting for its reply.
@@ -399,19 +530,20 @@ struct PendingCall {
     method: String,
     raw: String,
     call: super::ServiceCall<Server>,
+    /// Reply capacity reserved before the call was accepted.
+    permit: mpsc::OwnedPermit<String>,
+    /// Held for the whole transfer so bulk requests stay bounded.
+    _bulk: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-async fn client_call(
-    server: &Server,
-    ctx: &CallCtx,
-    outgoing: &mpsc::Sender<String>,
-    pending: PendingCall,
-) -> Result<()> {
+async fn client_call(server: &Server, ctx: &CallCtx, pending: PendingCall) -> Result<()> {
     let PendingCall {
         id,
         method,
         raw,
         call,
+        permit,
+        _bulk,
     } = pending;
     let result = call(server, ctx, &raw).await;
     let result = if viz_protocol::publishes_revision(&method) {
@@ -422,7 +554,8 @@ async fn client_call(
     } else {
         result
     };
-    send_response(outgoing, id, result).await
+    permit.send(response_line(id, result)?);
+    Ok(())
 }
 
 pub(super) struct Subscriptions {
@@ -468,39 +601,31 @@ impl Subscriptions {
         );
     }
 
-    async fn publish(&mut self, change: Change, notes: &mpsc::Sender<String>) -> Result<()> {
+    fn publish(&mut self, change: Change, wire: &Wire) -> Result<()> {
         match change {
-            Change::Committed(record) => self.publish_committed(&record, notes).await,
-            Change::Watermark(seq) => self.publish_watermark(seq, notes).await,
-            Change::Live { thread, update } => self.publish_live(thread, &update, notes).await,
-            Change::Thread(thread) | Change::Settled(thread) => {
-                self.refresh_preview(thread, notes).await
-            }
+            Change::Committed(record) => self.publish_committed(&record, wire),
+            Change::Watermark(seq) => self.publish_watermark(seq, wire),
+            Change::Live { thread, update } => self.publish_live(thread, &update, wire),
+            Change::Thread(thread) | Change::Settled(thread) => self.refresh_preview(thread, wire),
             Change::Harnesses if self.workspace.is_some() => {
-                send_note(notes, Notification::HarnessesChanged(Empty {})).await
+                send_note(wire, Notification::HarnessesChanged(Empty {}))
             }
             Change::Harnesses => Ok(()),
         }
     }
 
-    async fn publish_committed(
-        &mut self,
-        record: &Record,
-        notes: &mpsc::Sender<String>,
-    ) -> Result<()> {
+    fn publish_committed(&mut self, record: &Record, wire: &Wire) -> Result<()> {
         let Some(thread) = record.thread else {
             if let Some(watch) = &mut self.workspace
                 && record.seq > watch.seq
             {
-                notes
-                    .send(delta_line(
-                        "workspace.delta",
-                        watch.stream,
-                        watch.seq,
-                        record.seq,
-                        &[record.change.as_ref()],
-                    )?)
-                    .await?;
+                wire.note(delta_line(
+                    "workspace.delta",
+                    watch.stream,
+                    watch.seq,
+                    record.seq,
+                    &[record.change.as_ref()],
+                )?)?;
                 watch.seq = record.seq;
             }
             return Ok(());
@@ -509,15 +634,13 @@ impl Subscriptions {
             && record.seq > watch.cursor.seq
         {
             let cursor = &mut watch.cursor;
-            notes
-                .send(delta_line(
-                    "thread.delta",
-                    cursor.stream,
-                    cursor.seq,
-                    record.seq,
-                    &record.change,
-                )?)
-                .await?;
+            wire.note(delta_line(
+                "thread.delta",
+                cursor.stream,
+                cursor.seq,
+                record.seq,
+                &record.change,
+            )?)?;
             cursor.seq = record.seq;
         }
         if matches!(&record.binding, BindingChange::Removed) {
@@ -526,45 +649,36 @@ impl Subscriptions {
         Ok(())
     }
 
-    async fn publish_watermark(&mut self, seq: u64, notes: &mpsc::Sender<String>) -> Result<()> {
+    fn publish_watermark(&mut self, seq: u64, wire: &Wire) -> Result<()> {
         self.observed = seq;
         if let Some(watch) = &mut self.workspace
             && seq > watch.seq
         {
-            notes
-                .send(delta_line(
-                    "workspace.delta",
-                    watch.stream,
-                    watch.seq,
-                    seq,
-                    &[] as &[WorkspaceChange; 0],
-                )?)
-                .await?;
+            wire.note(delta_line(
+                "workspace.delta",
+                watch.stream,
+                watch.seq,
+                seq,
+                &[] as &[WorkspaceChange; 0],
+            )?)?;
             watch.seq = seq;
         }
         for watch in self.watches.values_mut() {
             if seq > watch.cursor.seq {
-                notes
-                    .send(delta_line(
-                        "thread.delta",
-                        watch.cursor.stream,
-                        watch.cursor.seq,
-                        seq,
-                        &ThreadChange::Cursor,
-                    )?)
-                    .await?;
+                wire.note(delta_line(
+                    "thread.delta",
+                    watch.cursor.stream,
+                    watch.cursor.seq,
+                    seq,
+                    &ThreadChange::Cursor,
+                )?)?;
                 watch.cursor.seq = seq;
             }
         }
         Ok(())
     }
 
-    async fn publish_live(
-        &mut self,
-        thread: ThreadId,
-        update: &LiveUpdate,
-        notes: &mpsc::Sender<String>,
-    ) -> Result<()> {
+    fn publish_live(&mut self, thread: ThreadId, update: &LiveUpdate, wire: &Wire) -> Result<()> {
         let Some(watch) = self.watches.get_mut(&thread) else {
             return Ok(());
         };
@@ -578,9 +692,9 @@ impl Subscriptions {
             watch.live_revision = update.revision;
             delta.clone().apply(&mut watch.live);
             watch.live_version = update.next;
-            send_preview(notes, &watch.cursor, delta).await?;
+            send_preview(wire, &watch.cursor, delta)?;
         } else {
-            self.refresh_preview(thread, notes).await?;
+            self.refresh_preview(thread, wire)?;
         }
         Ok(())
     }
@@ -636,52 +750,44 @@ impl Subscriptions {
         }))
     }
 
-    async fn refresh_previews(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
+    fn refresh_previews(&mut self, wire: &Wire) -> Result<()> {
         for (&thread, watch) in &mut self.watches {
-            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
+            refresh_preview(&self.server.workspace, self.observed, thread, watch, wire)?;
         }
         Ok(())
     }
 
-    async fn refresh_preview(
-        &mut self,
-        thread: ThreadId,
-        notes: &mpsc::Sender<String>,
-    ) -> Result<()> {
+    fn refresh_preview(&mut self, thread: ThreadId, wire: &Wire) -> Result<()> {
         if let Some(watch) = self.watches.get_mut(&thread) {
-            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
+            refresh_preview(&self.server.workspace, self.observed, thread, watch, wire)?;
         }
         Ok(())
     }
 
-    async fn invalidate_directory(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
+    fn invalidate_directory(&mut self, wire: &Wire) -> Result<()> {
         if let Some(watch) = self.workspace.take() {
-            notes
-                .send(delta_line(
-                    "workspace.delta",
-                    watch.stream,
-                    watch.seq,
-                    watch.seq,
-                    &[WorkspaceChange::Resync],
-                )?)
-                .await?;
+            wire.note(delta_line(
+                "workspace.delta",
+                watch.stream,
+                watch.seq,
+                watch.seq,
+                &[WorkspaceChange::Resync],
+            )?)?;
         }
         Ok(())
     }
 
-    async fn invalidate(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
-        self.invalidate_directory(notes).await?;
+    fn invalidate(&mut self, wire: &Wire) -> Result<()> {
+        self.invalidate_directory(wire)?;
         for (_, watch) in self.watches.drain() {
             let cursor = watch.cursor;
-            notes
-                .send(delta_line(
-                    "thread.delta",
-                    cursor.stream,
-                    cursor.seq,
-                    cursor.seq,
-                    &ThreadChange::Reset,
-                )?)
-                .await?;
+            wire.note(delta_line(
+                "thread.delta",
+                cursor.stream,
+                cursor.seq,
+                cursor.seq,
+                &ThreadChange::Reset,
+            )?)?;
         }
         Ok(())
     }
@@ -780,12 +886,12 @@ impl SessionHandler<WatchWorkspace> for Subscriptions {
     }
 }
 
-async fn refresh_preview(
+fn refresh_preview(
     workspace: &crate::workspace::Workspace,
     observed: u64,
     thread: ThreadId,
     watch: &mut ThreadWatch,
-    notes: &mpsc::Sender<String>,
+    wire: &Wire,
 ) -> Result<()> {
     let (revision, version, committed, live) = workspace.live_snapshot(thread);
     if committed > observed.max(watch.cursor.seq) {
@@ -795,27 +901,20 @@ async fn refresh_preview(
     if live != watch.live {
         let delta = viz_protocol::LiveDelta::between(watch.live.as_ref(), live.as_ref());
         watch.live = live;
-        send_preview(notes, &watch.cursor, delta).await?;
+        send_preview(wire, &watch.cursor, delta)?;
     }
     watch.live_version = version;
     Ok(())
 }
 
-async fn send_preview(
-    notes: &mpsc::Sender<String>,
-    cursor: &WatchCursor,
-    delta: viz_protocol::LiveDelta,
-) -> Result<()> {
-    notes
-        .send(delta_line(
-            "thread.delta",
-            cursor.stream,
-            cursor.seq,
-            cursor.seq,
-            &ThreadChange::Live(delta),
-        )?)
-        .await?;
-    Ok(())
+fn send_preview(wire: &Wire, cursor: &WatchCursor, delta: viz_protocol::LiveDelta) -> Result<()> {
+    wire.note(delta_line(
+        "thread.delta",
+        cursor.stream,
+        cursor.seq,
+        cursor.seq,
+        &ThreadChange::Live(delta),
+    )?)
 }
 
 struct CheckoutWatch {
@@ -887,11 +986,8 @@ impl SessionHandler<UnwatchGit> for CheckoutWatches {
 }
 
 /// Sends the empty snapshot that ends a removed checkout watch.
-async fn send_checkout_stopped(
-    outgoing: &mpsc::Sender<String>,
-    snapshot: &mut viz_protocol::GitSnapshot,
-) {
-    if let Err(error) = send_note(outgoing, git_delta(snapshot, None)).await {
+fn send_checkout_stopped(wire: &Wire, snapshot: &mut viz_protocol::GitSnapshot) {
+    if let Err(error) = send_note(wire, git_delta(snapshot, None)) {
         tracing::debug!(
             error = &error as &dyn std::error::Error,
             "checkout watcher could not send a Git delta"
@@ -909,7 +1005,7 @@ fn checkout_timer() -> tokio::time::Interval {
 
 async fn watch_checkout(
     server: Arc<Server>,
-    outgoing: mpsc::Sender<String>,
+    wire: Wire,
     CheckoutWatch {
         thread,
         mut repo,
@@ -921,7 +1017,7 @@ async fn watch_checkout(
     let cancel = server.stop.child_token();
     let mut watch = open_checkout_watch(&repo, thread, &cancel).await;
     let mut timer = checkout_timer();
-    if !push_git_status(&server, &outgoing, &repo, &mut previous).await {
+    if !push_git_status(&server, &wire, &repo, &mut previous).await {
         return;
     }
     loop {
@@ -939,7 +1035,7 @@ async fn watch_checkout(
                         match &record.binding {
                             BindingChange::Directory(path) if path != &cwd => {}
                             BindingChange::Removed => {
-                                send_checkout_stopped(&outgoing, &mut previous).await;
+                                send_checkout_stopped(&wire, &mut previous);
                                 break;
                             }
                             BindingChange::Unchanged | BindingChange::Directory(_) => continue,
@@ -956,12 +1052,12 @@ async fn watch_checkout(
                         watch = open_checkout_watch(&repo, thread, &cancel).await;
                     }
                 } else {
-                    send_checkout_stopped(&outgoing, &mut previous).await;
+                    send_checkout_stopped(&wire, &mut previous);
                     break;
                 }
             }
         }
-        if !push_git_status(&server, &outgoing, &repo, &mut previous).await {
+        if !push_git_status(&server, &wire, &repo, &mut previous).await {
             break;
         }
     }
@@ -1009,7 +1105,7 @@ async fn open_checkout_watch(
 
 async fn push_git_status(
     server: &Server,
-    outgoing: &mpsc::Sender<String>,
+    wire: &Wire,
     repo: &viz_git::Repository,
     previous: &mut viz_protocol::GitSnapshot,
 ) -> bool {
@@ -1017,9 +1113,7 @@ async fn push_git_status(
     if status == previous.state {
         return true;
     }
-    send_note(outgoing, git_delta(previous, status))
-        .await
-        .is_ok()
+    send_note(wire, git_delta(previous, status)).is_ok()
 }
 
 fn git_delta(

@@ -373,16 +373,14 @@ impl Workspace {
             .await
     }
 
-    /// Reads one binary chunk of a stored transcript entry.
-    pub(crate) async fn read_entry_chunk(
+    /// Reads one stored transcript entry, bounded to `limit` bytes.
+    pub(crate) async fn read_entry(
         &self,
         thread: ThreadId,
         entry: EntryId,
-        rev: Option<u64>,
-        offset: u64,
-        len: usize,
+        limit: usize,
     ) -> Result<(Vec<u8>, u64, u64), Error> {
-        store::read_entry_chunk(self, thread, entry, rev, offset, len).await
+        store::read_entry(self, thread, entry, limit).await
     }
 
     pub(crate) async fn watch_snapshot(
@@ -522,28 +520,26 @@ impl Workspace {
         })
     }
 
-    /// Reads one content-plane chunk for a thread-owned attachment, serving a
-    /// persisted preview for oversized raster images.
-    pub(crate) async fn read_attachment_chunk(
+    /// Reads one thread-owned attachment, bounded to `limit` bytes and
+    /// serving a persisted preview for oversized raster images.
+    pub(crate) async fn read_attachment(
         &self,
         thread: ThreadId,
         attachment: &str,
         variant: viz_protocol::ContentVariant,
-        offset: u64,
-        len: usize,
+        limit: usize,
     ) -> Result<(Vec<u8>, u64, String), Error> {
         if let viz_protocol::ContentVariant::Preview { max_px } = variant {
             let info = self.stat_blob(thread, attachment).await?;
             if let Some(chunk) = self
-                .preview_chunk(
+                .preview(
                     previews::Source::Blob {
                         id: info.reference.blob.as_str(),
                         size: info.size,
                         mime: &info.reference.mime,
                     },
                     max_px,
-                    offset,
-                    len,
+                    limit,
                 )
                 .await?
             {
@@ -562,7 +558,7 @@ impl Workspace {
                 ))
             })
             .await?;
-        let (bytes, total) = file.range(offset, len).await?;
+        let (bytes, total) = file.range(0, limit).await?;
         Ok((bytes, total, mime))
     }
 
@@ -592,47 +588,44 @@ impl Workspace {
             .map_err(Error::file("resolve the path"))
     }
 
-    /// Reads one content-plane chunk for a regular file on the server, serving
-    /// a persisted, revision-keyed preview for oversized raster images.
-    pub(crate) async fn read_file_chunk(
+    /// Reads one regular file on the server, bounded to `limit` bytes and
+    /// serving a persisted, revision-keyed preview for oversized raster images.
+    pub(crate) async fn read_file(
         &self,
         root: Option<viz_protocol::FileRoot>,
         path: &str,
         variant: viz_protocol::ContentVariant,
-        offset: u64,
-        len: usize,
-    ) -> Result<(Vec<u8>, u64, String, u64), Error> {
+        limit: usize,
+    ) -> Result<(Vec<u8>, u64, String), Error> {
         let resolved = self.resolve_file_path(root, path).await?;
         let read_path = resolved.clone();
-        let chunk = tokio::task::spawn_blocking(move || {
-            read_file_chunk_blocking(&read_path, variant, offset, len)
-        })
-        .await
-        .map_err(Error::worker("file reader"))??;
-        let FileChunk {
+        let read =
+            tokio::task::spawn_blocking(move || read_file_blocking(&read_path, variant, limit))
+                .await
+                .map_err(Error::worker("file reader"))??;
+        let FileRead {
             bytes,
             total,
             mime,
             revision,
             preview_px,
-        } = chunk;
+        } = read;
         let Some(clamped) = preview_px else {
-            return Ok((bytes, total, mime, revision));
+            return Ok((bytes, total, mime));
         };
         if let Some((bytes, total, mime)) = self
-            .preview_chunk(
+            .preview(
                 previews::Source::File {
                     path: &resolved,
                     revision,
                     mime: &mime,
                 },
                 clamped,
-                offset,
-                len,
+                limit,
             )
             .await?
         {
-            return Ok((bytes, total, mime, revision));
+            return Ok((bytes, total, mime));
         }
         // The source fits once decoded after all; serve its original bytes.
         let (bytes, total) = tokio::task::spawn_blocking(move || {
@@ -640,12 +633,12 @@ impl Workspace {
                 files::RegularFile::open(&resolved).map_err(Error::file("open the image"))?;
             previews::verify_revision(file.revision(), revision)
                 .map_err(Error::file("open the image"))?;
-            file.read_range(offset, len)
+            file.read_range(0, limit)
                 .map_err(Error::file("read the image"))
         })
         .await
         .map_err(Error::worker("file reader"))??;
-        Ok((bytes, total, mime, revision))
+        Ok((bytes, total, mime))
     }
 
     fn attachment_dir(&self, thread: ThreadId) -> PathBuf {
@@ -696,29 +689,22 @@ impl Workspace {
     }
 }
 
-/// Reads one chunk of a regular file, requesting a server-side render when
-/// its header says the image is larger than the requested dimension.
-fn read_file_chunk_blocking(
+/// Reads one bounded regular file, requesting a server-side render when its
+/// header says the image is larger than the requested dimension.
+fn read_file_blocking(
     read_path: &Path,
     variant: viz_protocol::ContentVariant,
-    offset: u64,
-    len: usize,
-) -> Result<FileChunk, Error> {
+    limit: usize,
+) -> Result<FileRead, Error> {
     let mut file = files::RegularFile::open(read_path).map_err(Error::file("open the file"))?;
     let revision = file.revision();
     match variant {
         viz_protocol::ContentVariant::Original => {
             let (bytes, total) = file
-                .read_range(offset, len)
+                .read_range(0, limit)
                 .map_err(Error::file("read the file"))?;
-            let mime = if offset == 0 {
-                files::sniff_mime(read_path, &bytes)
-            } else {
-                mime_guess::from_path(read_path)
-                    .first_raw()
-                    .unwrap_or("application/octet-stream")
-            };
-            Ok(FileChunk {
+            let mime = files::sniff_mime(read_path, &bytes);
+            Ok(FileRead {
                 bytes,
                 total,
                 mime: mime.to_owned(),
@@ -736,22 +722,10 @@ fn read_file_chunk_blocking(
                 || thumbs::probe_dimensions(&header)
                     .is_some_and(|(w, h)| w <= clamped && h <= clamped)
             {
-                let end = offset.saturating_add(len as u64);
-                if end <= header.len() as u64 {
-                    let start = usize::try_from(offset).unwrap_or(header.len());
-                    let finish = usize::try_from(end).unwrap_or(header.len());
-                    return Ok(FileChunk {
-                        bytes: header[start..finish].to_vec(),
-                        total,
-                        mime: mime.to_owned(),
-                        revision,
-                        preview_px: None,
-                    });
-                }
                 let (bytes, total) = file
-                    .read_range(offset, len)
+                    .read_range(0, limit)
                     .map_err(Error::file("read the image"))?;
-                Ok(FileChunk {
+                Ok(FileRead {
                     bytes,
                     total,
                     mime: mime.to_owned(),
@@ -759,7 +733,7 @@ fn read_file_chunk_blocking(
                     preview_px: None,
                 })
             } else {
-                Ok(FileChunk {
+                Ok(FileRead {
                     bytes: Vec::new(),
                     total,
                     mime: mime.to_owned(),
@@ -771,9 +745,9 @@ fn read_file_chunk_blocking(
     }
 }
 
-/// A file chunk prepared on the blocking pool, with a render request when the
-/// preview needs a server-side downscale.
-struct FileChunk {
+/// A bounded file read prepared on the blocking pool, with a render request
+/// when the preview needs a server-side downscale.
+struct FileRead {
     bytes: Vec<u8>,
     total: u64,
     mime: String,

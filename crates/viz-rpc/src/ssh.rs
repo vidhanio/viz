@@ -4,15 +4,14 @@ use std::{
     io,
     pin::Pin,
     process::Stdio,
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, Join, ReadBuf, join},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
@@ -22,26 +21,25 @@ use crate::{Error, Result};
 /// The last part of SSH's standard error kept for handshake diagnostics.
 const STDERR_LIMIT: usize = 8192;
 
-/// One SSH child's standard input and output, joined into a byte stream.
+/// One SSH child's standard output and optional standard input.
 ///
 /// Keeping the process handle alive here means dropping the stream also drops
 /// the SSH child (`kill_on_drop`), while [`SshProcess`] clones can still
-/// explain a failed handshake.
+/// explain a failed handshake. Shutdown drops the input handle so the child
+/// sees EOF while the process handle remains owned.
 pub struct SshStream {
-    io: Join<ChildStdout, ChildStdin>,
+    stdout: ChildStdout,
+    stdin: Option<ChildStdin>,
     _process: SshProcess,
 }
 
-/// The one stderr capture task, taken when a handshake fails.
-type StderrCapture = Arc<Mutex<Option<JoinHandle<Vec<u8>>>>>;
+/// Where a killed child's exit status and stderr tail are returned.
+type FailureReply = oneshot::Sender<(Option<std::process::ExitStatus>, Vec<u8>)>;
 
-/// A cloneable handle to an SSH child and its captured stderr.
+/// A cloneable handle to the task that owns an SSH child and its stderr.
 #[derive(Clone)]
 pub struct SshProcess {
-    /// Shared so a failed handshake can kill and reap the child.
-    child: Arc<Mutex<Child>>,
-    /// The stderr reader task, taken once to collect the tail.
-    stderr: StderrCapture,
+    commands: mpsc::Sender<FailureReply>,
 }
 
 impl SshStream {
@@ -69,13 +67,13 @@ impl SshStream {
         let stdin = child.stdin.take().expect("piped SSH stdin");
         let stdout = child.stdout.take().expect("piped SSH stdout");
         let pipe = child.stderr.take().expect("piped SSH stderr");
-        let process = SshProcess {
-            child: Arc::new(Mutex::new(child)),
-            stderr: Arc::new(Mutex::new(Some(tokio::spawn(capture(pipe))))),
-        };
+        let (commands, receiver) = mpsc::channel(1);
+        tokio::spawn(supervise(child, tokio::spawn(capture(pipe)), receiver));
+        let process = SshProcess { commands };
         Ok((
             Self {
-                io: join(stdout, stdin),
+                stdout,
+                stdin: Some(stdin),
                 _process: process.clone(),
             },
             process,
@@ -119,19 +117,14 @@ impl SshProcess {
     /// authentication is marked permanent; those need the user to fix the
     /// remote configuration rather than retry.
     pub async fn failure(self, destination: &str, detail: &str) -> Error {
-        let mut child = self.child.lock().await;
-        if let Err(error) = child.start_kill() {
-            tracing::debug!(error = %error, "killing the SSH process");
+        let (reply, response) = oneshot::channel();
+        if self.commands.send(reply).await.is_err() {
+            return Error::Ssh {
+                message: format!("{destination}: {detail}"),
+                permanent: false,
+            };
         }
-        drop(child);
-        let stderr = self.stderr.lock().await.take();
-        let wait = async {
-            let mut child = self.child.lock().await;
-            child.wait().await
-        };
-        let (status, stderr) =
-            tokio::join!(timeout(Duration::from_millis(250), wait), drain(stderr),);
-        let status = status.ok().and_then(std::result::Result::ok);
+        let (status, stderr) = response.await.unwrap_or_default();
         let diagnostic = String::from_utf8_lossy(&stderr);
         let diagnostic = diagnostic.trim();
         let lower = diagnostic.to_ascii_lowercase();
@@ -160,15 +153,30 @@ impl SshProcess {
     }
 }
 
-/// Waits briefly for the stderr reader task, returning no tail on timeout.
-async fn drain(handle: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    match handle {
-        Some(handle) => timeout(Duration::from_millis(350), handle)
-            .await
-            .ok()
-            .and_then(std::result::Result::ok)
-            .unwrap_or_default(),
-        None => Vec::new(),
+/// Owns one SSH child, killing and reaping it on failure or when every handle
+/// is dropped.
+async fn supervise(
+    mut child: Child,
+    stderr: JoinHandle<Vec<u8>>,
+    mut commands: mpsc::Receiver<FailureReply>,
+) {
+    let Some(reply) = commands.recv().await else {
+        return;
+    };
+    if let Err(error) = child.start_kill() {
+        tracing::debug!(%error, "killing the SSH process");
+    }
+    let status = timeout(Duration::from_millis(250), child.wait())
+        .await
+        .ok()
+        .and_then(std::result::Result::ok);
+    let stderr = timeout(Duration::from_millis(350), stderr)
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .unwrap_or_default();
+    if reply.send((status, stderr)).is_err() {
+        tracing::debug!("SSH failure had no waiter");
     }
 }
 
@@ -186,28 +194,49 @@ async fn capture(mut pipe: ChildStderr) -> Vec<u8> {
 
 impl AsyncRead for SshStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        Pin::new(&mut self.get_mut().stdout).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for SshStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        self.get_mut().stdin.as_mut().map_or_else(
+            || {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the SSH input has already been shut down",
+                )))
+            },
+            |stdin| Pin::new(stdin).poll_write(cx, buf),
+        )
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut()
+            .stdin
+            .as_mut()
+            .map_or(Poll::Ready(Ok(())), |stdin| Pin::new(stdin).poll_flush(cx))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(mut stdin) = this.stdin.take() else {
+            return Poll::Ready(Ok(()));
+        };
+        match Pin::new(&mut stdin).poll_shutdown(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => {
+                this.stdin = Some(stdin);
+                Poll::Pending
+            }
+        }
     }
 }

@@ -206,7 +206,8 @@ enum Failed {
     Io(std::io::Error),
     Eof,
     Timeout,
-    Json(serde_json::Error),
+    Encode(serde_json::Error),
+    Malformed(serde_json::Error),
     Error(Error),
 }
 
@@ -240,14 +241,35 @@ impl Opened {
                 self.io_failure("the server did not answer the handshake")
                     .await
             }
-            Failed::Json(source) => match self.ssh {
+            Failed::Encode(source) => Error::Decode {
+                method: HELLO,
+                source,
+            },
+            Failed::Malformed(source) => match self.ssh {
                 Some(SshDial {
                     destination,
                     process,
                 }) => {
-                    process
+                    let error = process
                         .failure(&destination, &format!("invalid handshake: {source}"))
-                        .await
+                        .await;
+                    match error {
+                        // A complete line that is not a handshake reply is a
+                        // remote configuration or command error: retrying the
+                        // same SSH destination cannot repair it.
+                        Error::Ssh { message, .. } => Error::Ssh {
+                            message,
+                            permanent: true,
+                        },
+                        error @ (Error::Connect { .. }
+                        | Error::Rpc { .. }
+                        | Error::Encode { .. }
+                        | Error::Decode { .. }
+                        | Error::WriteContent(_)
+                        | Error::Closed(_)
+                        | Error::Environment { .. }
+                        | Error::Protocol { .. }) => error,
+                    }
                 }
                 None => Error::Decode {
                     method: HELLO,
@@ -414,6 +436,7 @@ impl Client {
             calls: call_rx,
             control: control_rx,
             writer: outgoing,
+            permit: None,
             status: transport.status.clone(),
             notifications: notes,
             deliver,
@@ -514,16 +537,17 @@ async fn handshake(
         HELLO,
         request,
     ))
-    .map_err(Failed::Json)?;
+    .map_err(Failed::Encode)?;
     lines.write(&line).await.map_err(Failed::Io)?;
     let line = lines.next().await.map_err(Failed::Io)?.ok_or(Failed::Eof)?;
-    let ReplyHeader { id } = serde_json::from_str::<ReplyHeader>(&line).map_err(Failed::Json)?;
+    let ReplyHeader { id } =
+        serde_json::from_str::<ReplyHeader>(&line).map_err(Failed::Malformed)?;
     if id.and_then(|id| id.as_u64()) != Some(0) {
         return Err(Failed::Error(Error::Closed(
             "the server answered another handshake id".into(),
         )));
     }
-    let response: Response<'_, Hello> = serde_json::from_str(&line).map_err(Failed::Json)?;
+    let response: Response<'_, Hello> = serde_json::from_str(&line).map_err(Failed::Malformed)?;
     let hello = response
         .payload
         .into_result()
@@ -592,6 +616,8 @@ struct Actor {
     control: mpsc::UnboundedReceiver<Control>,
     /// Sends encoded lines to the independent writer task.
     writer: mpsc::Sender<String>,
+    /// Capacity reserved for the next call, held while no call is ready.
+    permit: Option<mpsc::OwnedPermit<String>>,
     /// Publishes the close reason to all clones.
     status: watch::Sender<Option<Arc<str>>>,
     /// Bounded notification queue; overflow closes the connection.
@@ -621,12 +647,16 @@ impl Actor {
         writer.abort();
     }
 
-    /// Runs the read loop. Control is biased so close and cancellation are
-    /// processed before another queued read or write.
+    /// Runs the read loop while admitting calls only when the writer has room.
+    ///
+    /// Reserving capacity before dequeuing another call means a burst of
+    /// ordinary calls waits in the admission queue instead of overflowing the
+    /// writer and closing a healthy connection. Reserving does not stop this
+    /// loop from polling replies and control, so a stalled write is observed
+    /// rather than parked.
     async fn serve(&mut self) -> Arc<str> {
         loop {
             tokio::select! {
-                biased;
                 control = self.control.recv() => match control {
                     Some(Control::Close(reason)) => return reason,
                     Some(Control::Cancel(id)) => {
@@ -637,7 +667,13 @@ impl Actor {
                     }
                     None => return "the client was dropped".into(),
                 },
-                call = self.calls.recv() => {
+                permit = self.writer.clone().reserve_owned(), if self.permit.is_none() => {
+                    match permit {
+                        Ok(permit) => self.permit = Some(permit),
+                        Err(_) => return "the connection writer stopped".into(),
+                    }
+                },
+                call = self.calls.recv(), if self.permit.is_some() => {
                     let Some(call) = call else {
                         return "the client was dropped".into();
                     };
@@ -645,11 +681,8 @@ impl Actor {
                         continue;
                     }
                     self.pending.insert(call.id, Pending { method: call.method, reply: call.reply });
-                    // Never wait for the writer here: reads and close must
-                    // keep making progress even if a write is blocked.
-                    if self.writer.try_send(call.line).is_err() {
-                        return "the connection writer queue is full".into();
-                    }
+                    let permit = self.permit.take().expect("a writer permit is reserved");
+                    permit.send(call.line);
                 },
                 line = self.reader.next() => match line {
                     Ok(Some(line)) => {

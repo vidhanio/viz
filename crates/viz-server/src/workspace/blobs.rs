@@ -47,20 +47,54 @@ impl StagedBlob {
     }
 }
 
+/// A temporary upload that removes its file unless publication consumes it.
+///
+/// The guard lives on the blocking thread that writes the file, so dropping
+/// the async future still leaves the write guarded until it finishes.
+struct TempUpload {
+    path: PathBuf,
+    remove: bool,
+}
+
+impl TempUpload {
+    const fn new(path: PathBuf) -> Self {
+        Self { path, remove: true }
+    }
+
+    /// Keeps the file after it has been renamed into the content store.
+    const fn keep(&mut self) {
+        self.remove = false;
+    }
+}
+
+impl Drop for TempUpload {
+    fn drop(&mut self) {
+        if !self.remove {
+            return;
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::debug!(error = %error, path = %self.path.display(), "removing a temporary upload");
+            }
+        }
+    }
+}
+
 impl BlobStore {
-    /// Writes complete bytes to a private temporary file, hashing them once.
-    async fn write_temp(&self, stage: &str, bytes: Vec<u8>) -> Result<PathBuf, Error> {
-        let temp_path = self.root.join("uploads").join(stage);
-        let path = temp_path.clone();
+    /// Writes complete bytes to a guarded private temporary file.
+    async fn write_temp(&self, stage: &str, bytes: Vec<u8>) -> Result<TempUpload, Error> {
+        let temp = TempUpload::new(self.root.join("uploads").join(stage));
         tokio::task::spawn_blocking(move || {
             let mut file = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .mode(0o600)
-                .open(&path)?;
+                .open(&temp.path)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            Ok::<_, io::Error>(path)
+            Ok::<_, io::Error>(temp)
         })
         .await
         .map_err(Error::worker("blob writer"))?
@@ -81,17 +115,14 @@ impl BlobStore {
         &self.root
     }
 
-    /// Reserves a stage id before its bytes are written, so collection leaves
-    /// the temporary file alone while it is being published.
-    async fn stage(
-        &self,
-        blob: Option<String>,
-        principal: Option<String>,
-    ) -> Result<String, Error> {
+    /// Reserves a known digest and its principal in one transaction before
+    /// writing, so collection skips the stage while its bytes are in flight.
+    async fn reserve(&self, blob: String, principal: Option<String>) -> Result<String, Error> {
         let stage = Uuid::new_v4().to_string();
         self.db
-            .write(move |tx| {
-                tx.execute(
+            .write(move |transaction| {
+                require_available_digest(transaction, &blob)?;
+                transaction.execute(
                     "INSERT INTO blob_stages \
                      (id, blob, created_at, principal) VALUES (?1, ?2, ?3, ?4)",
                     params![stage, blob, store::now(), principal],
@@ -101,14 +132,36 @@ impl BlobStore {
             .await
     }
 
+    /// Writes and publishes one temporary upload, keeping the published file
+    /// guarded until the caller records its reference.
+    async fn write_and_publish(
+        &self,
+        stage: &str,
+        id: &str,
+        bytes: Vec<u8>,
+    ) -> Result<TempUpload, Error> {
+        let temp = self.write_temp(stage, bytes).await?;
+        self.publish(id, temp).await
+    }
+
     /// Stages the digest before writing its bytes so collection skips it.
     pub(super) async fn put(&self, bytes: Vec<u8>) -> Result<StagedBlob, Error> {
         let id = sha256_hex(&bytes);
         let size = bytes.len() as u64;
-        let stage = self.stage(Some(id.clone()), None).await?;
-        let path = self.write_temp(&stage, bytes).await?;
-        let blob = StagedBlob { id, size, stage };
-        self.publish(&blob.id, path).await?;
+        let stage = self.reserve(id.clone(), None).await?;
+        let blob = StagedBlob {
+            id: id.clone(),
+            size,
+            stage: stage.clone(),
+        };
+        let mut temp = match self.write_and_publish(&stage, &id, bytes).await {
+            Ok(temp) => temp,
+            Err(error) => {
+                self.discard(&stage).await;
+                return Err(error);
+            }
+        };
+        temp.keep();
         Ok(blob)
     }
 
@@ -129,103 +182,54 @@ impl BlobStore {
             )));
         }
         let id = sha256_hex(&bytes);
-        let stage = self.stage(None, Some(principal.to_owned())).await?;
-        let failed_stage = stage.clone();
-        let path = match self.write_temp(&stage, bytes).await {
-            Ok(path) => path,
-            Err(error) => {
-                self.discard(&failed_stage).await;
-                return Err(error);
-            }
+        let stage = self.reserve(id.clone(), Some(principal.to_owned())).await?;
+        let blob = StagedBlob {
+            id: id.clone(),
+            size,
+            stage: stage.clone(),
         };
-        let blob = match self
-            .db
-            .write({
-                let id = id.clone();
-                move |transaction| {
-                    require_available_digest(transaction, &id)?;
-                    if transaction.execute(
-                        "UPDATE blob_stages SET blob = ?2, created_at = ?3 WHERE id = ?1",
-                        params![stage, id, store::now()],
-                    )? == 0
-                    {
-                        return Err(Error::unavailable("blob stage expired"));
-                    }
-                    Ok(StagedBlob {
-                        id: id.clone(),
-                        size,
-                        stage,
-                    })
-                }
-            })
-            .await
-        {
-            Ok(blob) => blob,
-            Err(error) => {
-                self.discard(&failed_stage).await;
-                return Err(error);
-            }
-        };
-        self.commit_upload(blob, path, mime).await
+        let result = async {
+            let mut temp = self.write_and_publish(&stage, &id, bytes).await?;
+            let blob = self.mark_ready(blob, mime).await?;
+            temp.keep();
+            Ok(blob)
+        }
+        .await;
+        if result.is_err() {
+            self.discard(&stage).await;
+        }
+        result
     }
 
-    /// Publishes staged bytes, then marks the stage ready in one transaction.
-    ///
-    /// A failure removes the upload and its stage reservation so the caller
-    /// can retry without waiting for the collection sweep.
-    async fn commit_upload(
-        &self,
-        blob: StagedBlob,
-        path: PathBuf,
-        mime: &str,
-    ) -> Result<StagedBlob, Error> {
-        if let Err(error) = self.publish(&blob.id, path).await {
-            self.discard(&blob.stage).await;
-            return Err(error);
-        }
-        let stage = blob.stage.clone();
+    /// Marks one published stage ready and records its blob row in one
+    /// transaction, replacing an older ready stage for the same digest and
+    /// principal.
+    async fn mark_ready(&self, blob: StagedBlob, mime: &str) -> Result<StagedBlob, Error> {
         let mime = mime.to_owned();
-        let ready = self
-            .db
-            .write(move |tx| {
-                tx.execute(
+        self.db
+            .write(move |transaction| {
+                transaction.execute(
                     "DELETE FROM blob_stages WHERE blob = ?1 AND ready = 1
-                 AND principal = (SELECT principal FROM blob_stages WHERE id = ?2)",
+                     AND principal = (SELECT principal FROM blob_stages WHERE id = ?2)",
                     params![blob.id, blob.stage],
                 )?;
-                if tx.execute(
+                if transaction.execute(
                     "UPDATE blob_stages SET ready = 1, created_at = ?2 WHERE id = ?1",
                     params![blob.stage, store::now()],
                 )? == 0
                 {
                     return Err(Error::unavailable("blob stage expired"));
                 }
-                attachments::record_blob(tx, &blob.id, blob.size, &mime, store::now())?;
+                attachments::record_blob(transaction, &blob.id, blob.size, &mime, store::now())?;
                 Ok(blob)
             })
-            .await;
-        match ready {
-            Ok(blob) => Ok(blob),
-            Err(error) => {
-                self.discard(&stage).await;
-                Err(error)
-            }
-        }
+            .await
     }
 
-    /// Removes an upload and its stage reservation after a failed publication.
-    ///
-    /// Cleanup errors are logged rather than masking the publication error;
-    /// the collection sweep remains responsible for leftovers.
+    /// Removes a failed stage's reservation. The temporary-file guard already
+    /// removed its file, and the collection sweep remains responsible for
+    /// leftovers from a crashed process.
     async fn discard(&self, stage: &str) {
-        let path = self.root.join("uploads").join(stage);
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::debug!(error = %error, stage, "removing a discarded upload");
-            }
-        }
         let failed_stage = stage.to_owned();
         let result = self
             .db
@@ -243,16 +247,21 @@ impl BlobStore {
     }
 
     /// Moves a written temporary file to its digest path and syncs the shard.
-    async fn publish(&self, id: &str, temp_path: PathBuf) -> Result<(), Error> {
+    ///
+    /// The returned guard still removes the published file if its reference is
+    /// not recorded; dropping the blocking task's result also removes it.
+    async fn publish(&self, id: &str, mut temp: TempUpload) -> Result<TempUpload, Error> {
         let path = blob_path(&self.root, id)?;
         tokio::task::spawn_blocking(move || {
-            let parent = path.parent().expect("blob shard");
-            ensure_private_dir(parent)?;
+            let parent = path.parent().expect("blob shard").to_path_buf();
+            ensure_private_dir(&parent)?;
             // Concurrent publishers of the same digest replace it atomically
             // with identical bytes. Expiry can leave an orphan, but a writer
             // whose stage expired cannot commit a reference to it.
-            fs::rename(temp_path, &path)?;
-            sync_dir(parent)
+            fs::rename(&temp.path, &path)?;
+            temp.path = path;
+            sync_dir(&parent)?;
+            Ok::<_, io::Error>(temp)
         })
         .await
         .map_err(Error::worker("blob publisher"))?

@@ -9,7 +9,7 @@ use viz_protocol::limits;
 use super::{Workspace, blobs::BlobFile, files, store, thumbs};
 use crate::error::Error;
 
-/// A source whose preview chunks are served from the preview store.
+/// A source whose previews are served from the preview store.
 pub(super) enum Source<'a> {
     /// A recorded attachment blob.
     Blob {
@@ -32,17 +32,16 @@ pub(super) enum Source<'a> {
 }
 
 impl Workspace {
-    /// Serves one chunk of a preview at `max_px`, rendering and persisting it
-    /// on the first request for this source and dimension.
+    /// Serves a preview at `max_px`, bounded to `limit` bytes, rendering and
+    /// persisting it on the first request for this source and dimension.
     ///
     /// `Ok(None)` means the source is not a raster image or already fits, so
     /// the caller must serve the original bytes.
-    pub(super) async fn preview_chunk(
+    pub(super) async fn preview(
         &self,
         source: Source<'_>,
         max_px: u32,
-        offset: u64,
-        len: usize,
+        limit: usize,
     ) -> Result<Option<(Vec<u8>, u64, String)>, Error> {
         let mime = source.mime();
         if !thumbs::is_raster_image_mime(mime) {
@@ -59,7 +58,7 @@ impl Workspace {
             )
             .await?
         {
-            let (bytes, total) = preview.range(offset, len).await?;
+            let (bytes, total) = preview.range(0, limit).await?;
             return Ok(Some((bytes, total, preview_mime)));
         }
         let file = if let Source::Blob { id, .. } = source {
@@ -84,7 +83,7 @@ impl Workspace {
                 rendered,
             )
             .await?;
-        let (bytes, total) = preview.range(offset, len).await?;
+        let (bytes, total) = preview.range(0, limit).await?;
         Ok(Some((bytes, total, preview_mime)))
     }
 
@@ -262,7 +261,7 @@ mod tests {
     use crate::{config::Config, workspace::blobs::blob_path};
 
     #[tokio::test]
-    async fn later_chunks_are_served_from_the_stored_render() {
+    async fn stored_preview_survives_source_removal() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let config = Config {
             environment: "test".to_owned(),
@@ -299,7 +298,7 @@ mod tests {
             mime: "image/png",
         };
         let first = ws
-            .preview_chunk(source(), 512, 0, 256 * 1024)
+            .preview(source(), 512, 256 * 1024)
             .await
             .expect("first preview")
             .expect("oversized image renders");
@@ -311,7 +310,7 @@ mod tests {
         )
         .expect("move source away");
         let second = ws
-            .preview_chunk(source(), 512, 0, 256 * 1024)
+            .preview(source(), 512, 256 * 1024)
             .await
             .expect("cached preview")
             .expect("preview stays available");

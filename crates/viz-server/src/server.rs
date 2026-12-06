@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
@@ -35,6 +35,8 @@ type Result<T, E = SessionError> = std::result::Result<T, E>;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Whole-value transfers allowed in flight across every connection.
+const MAX_BULK_REQUESTS: usize = 2;
 
 /// Why one client connection ended.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +63,8 @@ pub(crate) struct Server {
     delegations: Arc<Delegations>,
     environment: String,
     host: HostId,
+    /// Bounds memory held by concurrent whole-value transfers.
+    bulk: Arc<Semaphore>,
     stop: CancellationToken,
 }
 
@@ -81,6 +85,7 @@ impl Server {
             host: host
                 .and_then(|value| HostId::try_from(value).ok())
                 .unwrap_or_else(|| HostId::from(uuid::Uuid::new_v4())),
+            bulk: Arc::new(Semaphore::new(MAX_BULK_REQUESTS)),
             stop,
         }
     }
@@ -291,7 +296,7 @@ impl Server {
         let limit = bounded(limits::REQUEST_BODY_BYTES, max_bytes);
         if let Some((bytes, total)) = self
             .workspace
-            .read_request_chunk_optional(thread, request, 0, limit)
+            .read_request_body(thread, request, limit)
             .await?
         {
             whole("request body", total, limit)?;
@@ -466,16 +471,16 @@ handlers! {
             let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
             let (bytes, total, mime) = server
                 .workspace
-                .read_attachment_chunk(thread, &attachment, variant, 0, limit)
+                .read_attachment(thread, &attachment, variant, limit)
                 .await?;
             whole("attachment", total, limit)?;
             Ok(AttachmentContent { mime, data: Base64Bytes(bytes) })
         }
         ReadFileBytes, |server, _ctx, ReadFileBytes { root, path, variant, max_bytes }| {
             let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
-            let (bytes, total, mime, _) = server
+            let (bytes, total, mime) = server
                 .workspace
-                .read_file_chunk(root, &path, variant, 0, limit)
+                .read_file(root, &path, variant, limit)
                 .await?;
             whole("file", total, limit)?;
             Ok(FileBytes { mime, data: Base64Bytes(bytes) })
@@ -484,7 +489,7 @@ handlers! {
             let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
             let (bytes, total, revision) = server
                 .workspace
-                .read_entry_chunk(thread, entry, None, 0, limit)
+                .read_entry(thread, entry, limit)
                 .await?;
             whole("entry", total, limit)?;
             Ok(EntryContent { revision, data: Base64Bytes(bytes) })

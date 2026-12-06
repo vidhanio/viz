@@ -77,19 +77,19 @@ pub(crate) fn raw_params<'a>(request: &'a Request<'_>) -> &'a str {
         .map_or("{}", serde_json::value::RawValue::get)
 }
 
-#[derive(Serialize)]
-#[serde(transparent)]
-pub(crate) struct Response<'a, T>(JsonResponse<'a, T>);
-
-impl<'a, T> Response<'a, T> {
-    pub(crate) fn new(id: Id<'a>, result: Result<T, Error>) -> Self {
-        Self(JsonResponse::new(
-            id,
-            result.map_err(|error| RpcError {
-                code: error_code(&error),
-                message: viz_rpc::report(&error),
-                data: git_failure(&error).and_then(|failure| serde_json::to_value(failure).ok()),
-            }),
-        ))
+/// Maps a server error to the JSON-RPC error carried on the wire.
+pub(crate) fn rpc_error(error: &Error) -> RpcError {
+    RpcError {
+        code: error_code(error),
+        message: viz_rpc::report(error),
+        data: git_failure(error).and_then(|failure| serde_json::to_value(failure).ok()),
     }
+}
+
+/// Encodes one JSON-RPC reply, shared by the hello handshake and sessions.
+pub(crate) fn encode_reply<T: Serialize>(
+    id: Id<'_>,
+    result: Result<T, RpcError>,
+) -> serde_json::Result<String> {
+    serde_json::to_string(&JsonResponse::new(id, result))
 }
